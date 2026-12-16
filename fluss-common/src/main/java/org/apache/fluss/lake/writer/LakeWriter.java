@@ -18,7 +18,7 @@
 package org.apache.fluss.lake.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
-import org.apache.fluss.exception.LakeTableTieringStoppedException;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.record.LogRecord;
 
 import java.io.Closeable;
@@ -49,7 +49,7 @@ public interface LakeWriter<WriteResult> extends Closeable {
      * <p>Called only for tables with deletion vectors that have a base snapshot, on the thread that
      * calls {@link #write}, before {@link #complete()}. A data file may come several times. The
      * writer consumes the positions before it returns. A data file the base snapshot does not have
-     * fails with {@link LakeTableTieringStoppedException}, here or in {@link #complete()}.
+     * fails with {@link TableNoLongerTierableException}, here or in {@link #complete()}.
      *
      * @param dataFile the name of a data file of the base snapshot
      * @param positions the zero-based positions of the deleted rows

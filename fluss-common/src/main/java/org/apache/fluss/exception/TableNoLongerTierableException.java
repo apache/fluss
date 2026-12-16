@@ -15,21 +15,35 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.lake.committer;
+package org.apache.fluss.exception;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
+import javax.annotation.Nullable;
+
 /**
- * Thrown by a {@link LakeCommitter} when the lake table changed after the commit's base snapshot.
- *
- * @since 1.1
+ * Thrown when a table with deletion vectors can no longer be tiered safely, for example because its
+ * lake table's history cannot be traced back to the snapshot Fluss registered last.
  */
 @PublicEvolving
-public class LakeBaseChangedException extends LakeCommitRejectedException {
+public class TableNoLongerTierableException extends FlussRuntimeException {
 
     private static final long serialVersionUID = 1L;
 
-    public LakeBaseChangedException(String message, Throwable cause) {
-        super(message, cause);
+    @Nullable private final Long lakeSnapshotId;
+
+    public TableNoLongerTierableException(String message) {
+        this(message, null);
+    }
+
+    public TableNoLongerTierableException(String message, @Nullable Long lakeSnapshotId) {
+        super(message);
+        this.lakeSnapshotId = lakeSnapshotId;
+    }
+
+    /** Returns the lake snapshot the table was tiered up to, -1 for none, or null if unknown. */
+    @Nullable
+    public Long lakeSnapshotId() {
+        return lakeSnapshotId;
     }
 }

@@ -63,6 +63,10 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
     /**
      * Commits the given committable object.
      *
+     * <p>For a table with deletion vectors, the data and delete files must land in one lake commit,
+     * on the base snapshot ({@link CommitContext#baseSnapshotId()}) or on a later one that rewrote
+     * no data file. The commit must also keep the snapshot Fluss registered last from expiring.
+     *
      * @param committable the committable object
      * @param context the snapshot properties and tiered log end offsets for this commit
      * @return the commit result, which always includes the latest committed snapshot ID and may
@@ -127,6 +131,9 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
 
     /**
      * Aborts the given committable object.
+     *
+     * <p>For a table with deletion vectors, it deletes only files the committable wrote, never one
+     * a lake snapshot references.
      *
      * @param committable the committable object
      * @throws IOException if an I/O error occurs
