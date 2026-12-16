@@ -29,7 +29,10 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.PartitionKey;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
@@ -41,9 +44,13 @@ import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.data.GenericAppenderFactory;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
+import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.EqualityDeleteWriter;
+import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
@@ -51,7 +58,9 @@ import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.TaskWriter;
+import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -61,6 +70,7 @@ import java.io.File;
 import java.io.IOException;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -172,6 +182,38 @@ class IcebergLakeCommitterTest {
     }
 
     @Test
+    void testRewriteOnPrimaryKeyTableKeepsDeletedRowsDeleted() throws Exception {
+        Table table = createPrimaryKeyTable();
+        AppendFiles append = table.newAppend();
+        for (int i = 0; i < 3; i++) {
+            append.appendFile(writePrimaryKeyDataFile(table, i * 3, 3));
+        }
+        append.commit();
+        // Key 1 is deleted before the rewrite is planned. The rewrite reads with deletes applied,
+        // so its files no longer hold the row, although they get the delete's sequence number.
+        table.newRowDelta().addDeletes(writeEqualityDelete(table, 1)).commit();
+        table.refresh();
+        RewriteDataFileResult rewrite = planRewrite(table);
+
+        // The round deletes key 4, which one of the rewritten files holds, and inserts key 9.
+        // Iceberg skips equality deletes when validating a rewrite with a fixed sequence number,
+        // so the rewrite commits, and the delete still applies to the rewritten files because it
+        // has a higher sequence number.
+        LakeCommitResult result =
+                commit(
+                        icebergCatalog,
+                        Collections.singletonList(writePrimaryKeyDataFile(table, 9, 1)),
+                        Collections.singletonList(writeEqualityDelete(table, 4)),
+                        rewrite);
+
+        table.refresh();
+        assertThat(table.snapshot(result.getCommittedSnapshotId()).operation())
+                .isEqualTo(DataOperations.REPLACE);
+        assertThat(currentDataFiles(table)).containsAll(locationsOf(rewrite.addedDataFiles()));
+        assertThat(readKeys(table)).containsExactlyInAnyOrder(0, 2, 3, 5, 6, 7, 8, 9);
+    }
+
+    @Test
     void testRewriteDeletesAddedFilesWhenConflictingWithConcurrentDelete() throws Exception {
         Table table = createTableWithSmallFiles();
         RewriteDataFileResult rewrite = planRewrite(table);
@@ -227,6 +269,16 @@ class IcebergLakeCommitterTest {
     private LakeCommitResult commit(
             Catalog catalog, List<DataFile> dataFiles, RewriteDataFileResult... rewrites)
             throws Exception {
+        return commit(catalog, dataFiles, Collections.emptyList(), rewrites);
+    }
+
+    /** Commits a tiering round that carries the given data files, delete files and rewrites. */
+    private LakeCommitResult commit(
+            Catalog catalog,
+            List<DataFile> dataFiles,
+            List<DeleteFile> deleteFiles,
+            RewriteDataFileResult... rewrites)
+            throws Exception {
         IcebergCatalogProvider provider =
                 new IcebergCatalogProvider(configuration) {
                     @Override
@@ -236,6 +288,7 @@ class IcebergLakeCommitterTest {
                 };
         IcebergCommittable.Builder committable = IcebergCommittable.builder();
         dataFiles.forEach(committable::addDataFile);
+        deleteFiles.forEach(committable::addDeleteFile);
         for (RewriteDataFileResult rewrite : rewrites) {
             committable.addRewriteDataFileResult(rewrite);
         }
@@ -296,6 +349,80 @@ class IcebergLakeCommitterTest {
         append.commit();
         table.refresh();
         return table;
+    }
+
+    /** Creates a legacy primary key table whose key is {@code c1}. */
+    private Table createPrimaryKeyTable() {
+        SupportsNamespaces namespaces = (SupportsNamespaces) icebergCatalog;
+        Namespace namespace = Namespace.of(TABLE_PATH.getDatabaseName());
+        if (!namespaces.namespaceExists(namespace)) {
+            namespaces.createNamespace(namespace);
+        }
+        Schema schema =
+                new Schema(
+                        Arrays.asList(
+                                Types.NestedField.required(1, "c1", Types.IntegerType.get()),
+                                Types.NestedField.required(
+                                        2, BUCKET_COLUMN_NAME, Types.IntegerType.get()),
+                                Types.NestedField.required(
+                                        3, OFFSET_COLUMN_NAME, Types.LongType.get()),
+                                Types.NestedField.required(
+                                        4, TIMESTAMP_COLUMN_NAME, Types.TimestampType.withZone())),
+                        Collections.singleton(1));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity(BUCKET_COLUMN_NAME).build();
+        return icebergCatalog.createTable(toIceberg(TABLE_PATH), schema, spec);
+    }
+
+    /** Writes a data file holding the keys {@code [firstKey, firstKey + count)}. */
+    private static DataFile writePrimaryKeyDataFile(Table table, int firstKey, int count)
+            throws Exception {
+        try (TaskWriter<Record> writer = TaskWriterFactory.createTaskWriter(table, null, BUCKET)) {
+            for (int key = firstKey; key < firstKey + count; key++) {
+                Record record = GenericRecord.create(table.schema());
+                record.setField("c1", key);
+                record.setField(BUCKET_COLUMN_NAME, BUCKET);
+                record.setField(OFFSET_COLUMN_NAME, (long) key);
+                record.setField(TIMESTAMP_COLUMN_NAME, OffsetDateTime.now(ZoneOffset.UTC));
+                writer.write(record);
+            }
+            WriteResult result = writer.complete();
+            assertThat(result.deleteFiles()).isEmpty();
+            assertThat(result.dataFiles()).hasSize(1);
+            return result.dataFiles()[0];
+        }
+    }
+
+    /** Writes an equality delete file for {@code key}, as a tiering round of an update does. */
+    private static DeleteFile writeEqualityDelete(Table table, int key) throws IOException {
+        Schema deleteSchema = table.schema().select("c1");
+        GenericAppenderFactory appenderFactory =
+                new GenericAppenderFactory(
+                        table.schema(), table.spec(), new int[] {1}, deleteSchema, null);
+        Record keyRecord = GenericRecord.create(table.schema());
+        keyRecord.setField(BUCKET_COLUMN_NAME, BUCKET);
+        PartitionKey partition = new PartitionKey(table.spec(), table.schema());
+        partition.partition(new InternalRecordWrapper(table.schema().asStruct()).wrap(keyRecord));
+        EncryptedOutputFile outputFile =
+                OutputFileFactory.builderFor(table, BUCKET, 1)
+                        .format(FileFormat.PARQUET)
+                        .build()
+                        .newOutputFile(partition);
+        EqualityDeleteWriter<Record> writer =
+                appenderFactory.newEqDeleteWriter(outputFile, FileFormat.PARQUET, partition);
+        try (EqualityDeleteWriter<Record> closing = writer) {
+            closing.write(GenericRecord.create(deleteSchema).copy("c1", key));
+        }
+        return writer.toDeleteFile();
+    }
+
+    private static Set<Integer> readKeys(Table table) throws IOException {
+        Set<Integer> keys = new HashSet<>();
+        try (CloseableIterable<Record> records = IcebergGenerics.read(table).build()) {
+            for (Record record : records) {
+                assertThat(keys.add((Integer) record.getField("c1"))).isTrue();
+            }
+        }
+        return keys;
     }
 
     private static RewriteDataFileResult planRewrite(Table table) {
