@@ -1617,7 +1617,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 Map<String, IndexTableInfo> indexes = Collections.emptyMap();
                 if (replica.hasIndexes()
                         && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
-                    indexes = activationTables.loadSourceIndexes(replica.getTableInfo());
+                    indexes = activationTables.getOrLoadIndexes(replica.getTableInfo());
                 }
                 replica.makeLeader(data, indexes);
                 // start the remote log tiering tasks for leaders

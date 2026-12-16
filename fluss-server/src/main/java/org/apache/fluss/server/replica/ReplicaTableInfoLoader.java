@@ -1,7 +1,7 @@
 /*
  * Licensed to the Apache Software Foundation (ASF) under one or more
  * contributor license agreements.  See the NOTICE file distributed with
- * this work for additional information regarding copyright mainTableship.
+ * this work for additional information regarding copyright ownership.
  * The ASF licenses this file to You under the Apache License, Version 2.0
  * (the "License"); you may not use this file except in compliance with
  * the License.  You may obtain a copy of the License at
@@ -64,15 +64,8 @@ final class ReplicaTableInfoLoader {
         throw new IllegalStateException("Cannot resolve physical table " + id + " for " + path);
     }
 
-    // A source needs every declared index. A target needs only its own registration.
-    Map<String, IndexTableInfo> loadSourceIndexes(TableInfo table) {
-        Map<String, IndexTableInfo> loaded = getOrLoadIndexes(table);
-        return loaded.size() == table.getSchema().getIndexes().size()
-                ? loaded
-                : Collections.emptyMap();
-    }
-
-    private Map<String, IndexTableInfo> getOrLoadIndexes(TableInfo owner) {
+    /** Returns the successfully resolved subset of the indexes declared by the owner. */
+    Map<String, IndexTableInfo> getOrLoadIndexes(TableInfo owner) {
         // Share a failed read only within this batch to avoid retrying once per bucket.
         return indexesBySchema.computeIfAbsent(
                 Tuple2.of(owner.getTableId(), owner.getSchemaId()), key -> loadIndexes(owner));
@@ -97,26 +90,20 @@ final class ReplicaTableInfoLoader {
         for (Schema.Index index : owner.getSchema().getIndexes()) {
             String name = index.getIndexName();
             IndexRegistration registration = registrations.get(name);
-            if (registration == null) {
-                LOG.warn(
-                        "Missing registration for index {} of {} (table {}, schema {})",
-                        name,
-                        path,
-                        owner.getTableId(),
-                        owner.getSchemaId());
-                continue;
-            }
             try {
-                Optional<IndexTableInfo> info = registration.toIndexTableInfo(owner, name);
+                Optional<IndexTableInfo> info =
+                        registration == null
+                                ? Optional.empty()
+                                : registration.toIndexTableInfo(owner, name);
                 if (info.isPresent()) {
                     loaded.put(name, info.get());
                 } else {
                     LOG.warn(
-                            "Index {} of {} belongs to table {}, expected {} (schema {})",
+                            "Invalid registration for index {} of {} (expected table {}, registered table {}, schema {})",
                             name,
                             path,
-                            registration.getMainTableId(),
                             owner.getTableId(),
+                            registration == null ? "missing" : registration.getMainTableId(),
                             owner.getSchemaId());
                 }
             } catch (RuntimeException e) {

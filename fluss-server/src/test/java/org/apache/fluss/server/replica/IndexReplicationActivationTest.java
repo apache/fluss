@@ -24,12 +24,11 @@ import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableDescriptor;
-import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
-import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 
@@ -37,9 +36,11 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
@@ -47,21 +48,15 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.tuple;
-import static org.mockito.ArgumentMatchers.any;
-import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.Mockito.clearInvocations;
-import static org.mockito.Mockito.doCallRealMethod;
-import static org.mockito.Mockito.doReturn;
-import static org.mockito.Mockito.doThrow;
-import static org.mockito.Mockito.never;
-import static org.mockito.Mockito.spy;
-import static org.mockito.Mockito.times;
-import static org.mockito.Mockito.verify;
 
 /** Tests index registration checks during source leader activation. */
 class IndexReplicationActivationTest extends ReplicaTestBase {
 
-    private ZooKeeperClient client;
+    private static final TableBucket SOURCE = new TableBucket(INDEXED_ID, 0);
+    private static final TableBucket TARGET = new TableBucket(INDEX_ID, 0);
+    private static final TableBucket SECOND_TARGET = new TableBucket(INDEX_ID, 1);
+
+    private RegistrationClient client;
 
     @Override
     protected Configuration getServerConf() {
@@ -71,200 +66,28 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
 
     @Override
     protected ReplicaManager buildReplicaManager(CoordinatorGateway gateway) throws Exception {
-        client = spy(zkClient);
+        client = new RegistrationClient();
         return buildReplicaManager(gateway, client);
     }
 
     @Test
     void testCreationSharesRegistrationsButActivationReloadsEachIndexBucket() throws Exception {
         registerIndexedTable(IndexVisibility.ASYNC);
-        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
         List<NotifyLeaderAndIsrData> batch =
-                Arrays.asList(
-                        leader(path, new TableBucket(INDEXED_ID, 0)),
-                        leader(path, new TableBucket(INDEX_ID, 0)),
-                        leader(path, new TableBucket(INDEX_ID, 1)));
-
-        replicaManager.becomeLeaderOrFollower(
-                INITIAL_COORDINATOR_EPOCH,
-                batch,
-                results ->
-                        assertThat(results)
-                                .hasSize(3)
-                                .allMatch(NotifyLeaderAndIsrResultForBucket::succeeded));
-
+                Arrays.asList(leader(SOURCE), leader(TARGET), leader(SECOND_TARGET));
+        assertBatchSucceeds(batch);
         // One shared creation read, then one owner read per KV recovery.
-        verify(client, times(4)).getTable(INDEXED_PATH);
-        // Creation and source activation each read the full set. Each target reads its own.
-        verify(client, times(2)).getIndexRegistrations(eq(INDEXED_PATH), any());
-        verify(client, times(2)).getIndexRegistration(INDEXED_PATH, "by_b");
-
-        clearInvocations(client);
-        makeLeaderAndFollower(batch);
-        verify(client, never()).getTable(INDEXED_PATH);
-        verify(client, never()).getIndexRegistration(any(), any());
-        verify(client, never()).getIndexRegistrations(any(), any());
+        assertThat(client.tableReads).isEqualTo(4);
+        assertThat(client.batchReads).isEqualTo(2);
+        assertThat(client.indexReads).isEqualTo(2);
+        assertIsrUpdateDoesNotReadMetadata(batch);
     }
 
     @Test
-    void testSourceActivationDoesNotReuseCreationRegistrations() throws Exception {
-        registerIndexedTable(IndexVisibility.SYNC);
-        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
-        NotifyLeaderAndIsrData source = leader(path, new TableBucket(INDEXED_ID, 0));
-        NotifyLeaderAndIsrData target = leader(path, new TableBucket(INDEX_ID, 0));
-        doCallRealMethod()
-                .doReturn(Collections.emptyMap())
-                .doCallRealMethod()
-                .when(client)
-                .getIndexRegistrations(eq(INDEXED_PATH), any());
-
-        makeLeaderAndFollower(Arrays.asList(source, target));
-        Replica replica = replicaManager.getReplicaOrException(source.getTableBucket());
-        assertThat(replica.isLeader()).isFalse();
-        assertThat(replica.getKvTablet()).isNull();
-        assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
-        assertThat(replicaManager.getReplicaOrException(target.getTableBucket()).isLeader())
-                .isTrue();
-
-        makeLeaderAndFollower(Collections.singletonList(source));
-        assertThat(replica.isLeader()).isTrue();
-    }
-
-    @Test
-    void testFailedIndexCreationDoesNotBlockSourceOrNextBatch() throws Exception {
-        registerIndexedTable(IndexVisibility.ASYNC);
-        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
-        NotifyLeaderAndIsrData source = leader(path, new TableBucket(INDEXED_ID, 0));
-        NotifyLeaderAndIsrData first = leader(path, new TableBucket(INDEX_ID, 0));
-        NotifyLeaderAndIsrData second = leader(path, new TableBucket(INDEX_ID, 1));
-        doThrow(new IOException("Registration unavailable"))
-                .doCallRealMethod()
-                .when(client)
-                .getIndexRegistrations(eq(INDEXED_PATH), any());
-
-        makeLeaderAndFollower(Arrays.asList(first, second, source));
-        assertThat(replicaManager.getReplica(first.getTableBucket()))
-                .isInstanceOf(ReplicaManager.NoneReplica.class);
-        assertThat(replicaManager.getReplica(second.getTableBucket()))
-                .isInstanceOf(ReplicaManager.NoneReplica.class);
-        assertThat(replicaManager.getReplicaOrException(source.getTableBucket()).isLeader())
-                .isTrue();
-
-        makeLeaderAndFollower(Arrays.asList(first, second));
-        assertThat(replicaManager.getReplicaOrException(first.getTableBucket()).isLeader())
-                .isTrue();
-        assertThat(replicaManager.getReplicaOrException(second.getTableBucket()).isLeader())
-                .isTrue();
-    }
-
-    @Test
-    void testIndexRecoveryRejectsReplacedRegistrationWithinBatch() throws Exception {
-        registerIndexedTable(IndexVisibility.ASYNC);
-        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
-        NotifyLeaderAndIsrData first = leader(path, new TableBucket(INDEX_ID, 0));
-        NotifyLeaderAndIsrData second = leader(path, new TableBucket(INDEX_ID, 1));
-        IndexRegistration replacement =
-                new IndexRegistration(
-                        INDEXED_ID, INDEX_ID + 1, 3, Collections.emptyMap(), remoteDataDir);
-        doCallRealMethod()
-                .doReturn(Optional.of(replacement))
-                .when(client)
-                .getIndexRegistration(INDEXED_PATH, "by_b");
-
-        makeLeaderAndFollower(Arrays.asList(first, second));
-        assertThat(replicaManager.getReplicaOrException(first.getTableBucket()).isLeader())
-                .isTrue();
-        Replica replica = replicaManager.getReplicaOrException(second.getTableBucket());
-        assertThat(replica.isLeader()).isFalse();
-        assertThat(replica.getKvTablet()).isNull();
-
-        doCallRealMethod().when(client).getIndexRegistration(INDEXED_PATH, "by_b");
-        makeLeaderAndFollower(Collections.singletonList(second));
-        assertThat(replica.isLeader()).isTrue();
-    }
-
-    @Test
-    void testIndexRecoveryRetriesTransientRegistrationFailure() throws Exception {
-        registerIndexedTable(IndexVisibility.ASYNC);
-        TableBucket target = new TableBucket(INDEX_ID, 0);
-        doThrow(new IOException("Registration unavailable"))
-                .doCallRealMethod()
-                .when(client)
-                .getIndexRegistration(INDEXED_PATH, "by_b");
-        makeLeaderAndFollower(
-                Collections.singletonList(leader(PhysicalTablePath.of(INDEXED_PATH), target)));
-        assertThat(replicaManager.getReplicaOrException(target).isLeader()).isTrue();
-        verify(client, times(2)).getIndexRegistration(INDEXED_PATH, "by_b");
-    }
-
-    @Test
-    void testRegistrationFailureIsSharedOnlyWithinOneTableAndBatch() throws Exception {
-        registerIndexedTable(IndexVisibility.ASYNC);
-        TableBucket first = new TableBucket(INDEXED_ID, 0);
-        TableBucket second = new TableBucket(INDEXED_ID, 1);
-        TableBucket plain = new TableBucket(DATA1_TABLE_ID, 0);
-        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
-        List<NotifyLeaderAndIsrData> batch =
-                Arrays.asList(
-                        leader(path, first),
-                        leader(path, second),
-                        leader(DATA1_PHYSICAL_TABLE_PATH, plain));
-
-        doThrow(new IOException("Registration unavailable"))
-                .doCallRealMethod()
-                .when(client)
-                .getIndexRegistrations(eq(INDEXED_PATH), any());
-        replicaManager.becomeLeaderOrFollower(
-                INITIAL_COORDINATOR_EPOCH,
-                batch,
-                results ->
-                        assertThat(results)
-                                .extracting(
-                                        NotifyLeaderAndIsrResultForBucket::getTableBucket,
-                                        NotifyLeaderAndIsrResultForBucket::succeeded)
-                                .containsExactlyInAnyOrder(
-                                        tuple(first, false),
-                                        tuple(second, false),
-                                        tuple(plain, true)));
-        verify(client).getIndexRegistrations(any(), any());
-        Replica replica = replicaManager.getReplicaOrException(first);
-        assertThat(replica.isLeader()).isFalse();
-        assertThat(replica.getKvTablet()).isNull();
-
-        clearInvocations(client);
-        replicaManager.becomeLeaderOrFollower(
-                INITIAL_COORDINATOR_EPOCH,
-                batch,
-                results ->
-                        assertThat(results)
-                                .hasSize(3)
-                                .allMatch(NotifyLeaderAndIsrResultForBucket::succeeded));
-        verify(client).getIndexRegistrations(any(), any());
-        assertThat(replica.isLeader()).isTrue();
-        assertThat(replicaManager.getReplicaOrException(second).isLeader()).isTrue();
-
-        clearInvocations(client);
-        replicaManager.becomeLeaderOrFollower(
-                INITIAL_COORDINATOR_EPOCH,
-                batch,
-                results ->
-                        assertThat(results).allMatch(NotifyLeaderAndIsrResultForBucket::succeeded));
-        verify(client, never()).getIndexRegistrations(any(), any());
-    }
-
-    @Test
-    void testPartialRegistrationsOnlyFailTheAffectedSchema() throws Exception {
-        registerIndexedTable(IndexVisibility.SYNC);
-        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
-        NotifyLeaderAndIsrData first = leader(path, new TableBucket(INDEXED_ID, 0));
-        NotifyLeaderAndIsrData second = leader(path, new TableBucket(INDEXED_ID, 1));
-        Replica stale = replicaManager.maybeCreateReplica(first).get();
-        Replica current = replicaManager.maybeCreateReplica(second).get();
-        TableInfo table = current.getTableInfo();
-        // One replica still declares an index whose registration has already been dropped.
-        Schema beforeDrop =
+    void testSourceRequiresAllRegistrationsAtActivation() throws Exception {
+        Schema schema =
                 Schema.newBuilder()
-                        .fromSchema(table.getSchema())
+                        .fromSchema(indexedSchema(IndexVisibility.SYNC))
                         .index(
                                 "by_b_a",
                                 IndexType.SECONDARY,
@@ -272,68 +95,106 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
                                 IndexVisibility.SYNC,
                                 null)
                         .build();
-        stale.updateTableInfo(
-                TableInfo.of(
-                        INDEXED_PATH,
-                        INDEXED_ID,
-                        table.getSchemaId() - 1,
-                        TableDescriptor.builder().schema(beforeDrop).distributedBy(3, "a").build(),
-                        table.getRemoteDataDir(),
-                        0,
-                        0));
+        registerIndexedTable(
+                zkClient, INDEXED_PATH, INDEXED_ID, schema, remoteDataDir, TABLET_SERVER_ID);
+        // Lose a sibling registration between creation and activation.
+        client.missingOnRead = 2;
+        client.missingIndex = "by_b_a";
+        assertThat(notifyReplicas(Arrays.asList(leader(SOURCE), leader(TARGET))))
+                .extracting(r -> r.getTableBucket(), r -> r.getErrorCode())
+                .containsExactlyInAnyOrder(
+                        tuple(SOURCE, Errors.LEADER_NOT_AVAILABLE_EXCEPTION.code()),
+                        tuple(TARGET, Errors.NONE.code()));
+        Replica replica = replica(SOURCE);
+        assertThat(replica.isLeader()).isFalse();
+        assertThat(replica.getKvTablet()).isNull();
+        assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
+        assertThat(replica(TARGET).isLeader()).isTrue();
+        assertThat(client.tableReads).isEqualTo(2);
+        assertBatchSucceeds(Collections.singletonList(leader(SOURCE)));
+        assertThat(replica.isLeader()).isTrue();
+    }
 
-        clearInvocations(client);
-        makeLeaderAndFollower(Arrays.asList(first, second));
-        assertThat(stale.isLeader()).isFalse();
-        assertThat(current.isLeader()).isTrue();
-        verify(client).getTable(INDEXED_PATH);
+    @Test
+    void testFailedIndexCreationDoesNotBlockSourceOrNextBatch() throws Exception {
+        registerIndexedTable(IndexVisibility.ASYNC);
+        client.failBatchRead = 1;
+        makeLeaderAndFollower(Arrays.asList(leader(TARGET), leader(SECOND_TARGET), leader(SOURCE)));
+        assertThat(replicaManager.getReplica(TARGET))
+                .isInstanceOf(ReplicaManager.NoneReplica.class);
+        assertThat(replicaManager.getReplica(SECOND_TARGET))
+                .isInstanceOf(ReplicaManager.NoneReplica.class);
+        assertThat(replica(SOURCE).isLeader()).isTrue();
+        assertBatchSucceeds(Arrays.asList(leader(TARGET), leader(SECOND_TARGET)));
+        assertThat(replica(TARGET).isLeader()).isTrue();
+        assertThat(replica(SECOND_TARGET).isLeader()).isTrue();
+    }
 
-        stale.updateTableInfo(table);
-        makeLeaderAndFollower(Collections.singletonList(first));
-        assertThat(stale.isLeader()).isTrue();
+    @Test
+    void testIndexRecoveryRejectsReplacedIndexAndRetriesTransientFailure() throws Exception {
+        registerIndexedTable(IndexVisibility.ASYNC);
+        client.replaceIndexAfterFirstRead = true;
+        makeLeaderAndFollower(Arrays.asList(leader(TARGET), leader(SECOND_TARGET)));
+        assertThat(replica(TARGET).isLeader()).isTrue();
+        Replica second = replica(SECOND_TARGET);
+        assertThat(second.isLeader()).isFalse();
+        assertThat(second.getKvTablet()).isNull();
+
+        client.replaceIndexAfterFirstRead = false;
+        int reads = client.indexReads;
+        client.failIndexRead = reads + 1;
+        assertBatchSucceeds(Collections.singletonList(leader(SECOND_TARGET)));
+        assertThat(second.isLeader()).isTrue();
+        assertThat(client.indexReads - reads).isEqualTo(2);
+    }
+
+    @Test
+    void testRegistrationFailureIsSharedOnlyWithinOneTableAndBatch() throws Exception {
+        registerIndexedTable(IndexVisibility.ASYNC);
+        TableBucket second = new TableBucket(INDEXED_ID, 1);
+        TableBucket plain = new TableBucket(DATA1_TABLE_ID, 0);
+        List<NotifyLeaderAndIsrData> batch =
+                Arrays.asList(
+                        leader(SOURCE),
+                        leader(second),
+                        notification(DATA1_PHYSICAL_TABLE_PATH, plain, TABLET_SERVER_ID));
+
+        client.failBatchRead = 1;
+        assertThat(notifyReplicas(batch))
+                .extracting(r -> r.getTableBucket(), r -> r.succeeded())
+                .containsExactlyInAnyOrder(
+                        tuple(SOURCE, false), tuple(second, false), tuple(plain, true));
+        assertThat(client.batchReads).isOne();
+        Replica replica = replica(SOURCE);
+        assertThat(replica.isLeader()).isFalse();
+        assertThat(replica.getKvTablet()).isNull();
+
+        assertBatchSucceeds(batch);
+        assertThat(client.batchReads).isEqualTo(2);
+        assertThat(replica.isLeader()).isTrue();
+        assertThat(replica(second).isLeader()).isTrue();
+        assertIsrUpdateDoesNotReadMetadata(batch);
     }
 
     @Test
     void testPromotionRejectsMissingAndStaleRegistrationsBeforeKvRecovery() throws Exception {
         registerIndexedTable(IndexVisibility.SYNC);
-        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
-        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, 2);
         makeLeaderAndFollower(
                 Collections.singletonList(
-                        new NotifyLeaderAndIsrData(
-                                PhysicalTablePath.of(INDEXED_PATH),
-                                bucket,
-                                replicas,
-                                new LeaderAndIsr(
-                                        2,
-                                        0,
-                                        replicas,
-                                        Collections.emptyList(),
-                                        INITIAL_COORDINATOR_EPOCH,
-                                        0),
-                                TEST_ROUTING_BUCKET_COUNT,
-                                0L)));
-        Replica replica = replicaManager.getReplicaOrException(bucket);
-        verify(client, never()).getIndexRegistrations(any(), any());
-
-        IndexRegistration stale =
-                new IndexRegistration(
-                        INDEXED_ID - 1, INDEX_ID, 3, Collections.emptyMap(), remoteDataDir);
-        doReturn(Collections.emptyMap())
-                .doReturn(Collections.singletonMap("by_b", stale))
-                .doCallRealMethod()
-                .when(client)
-                .getIndexRegistrations(eq(INDEXED_PATH), any());
-
-        clearInvocations(client);
-        promote(bucket, 1);
+                        notification(PhysicalTablePath.of(INDEXED_PATH), SOURCE, 2)));
+        Replica replica = replica(SOURCE);
+        assertThat(client.batchReads).isZero();
+        client.missingOnRead = 1;
+        client.staleOnRead = 2;
+        int tableReads = client.tableReads;
+        promote();
         assertThat(replica.isLeader()).isFalse();
         assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1);
-        promote(bucket, 1);
+        promote();
         assertThat(replica.isLeader()).isFalse();
-        verify(client, never()).getTable(INDEXED_PATH);
+        assertThat(client.tableReads).isEqualTo(tableReads);
 
-        promote(bucket, 1);
+        promote();
         assertThat(replica.isLeader()).isTrue();
     }
 
@@ -341,46 +202,113 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
     void testFailedReactivationFencesPreviousLeader() throws Exception {
         Replica replica = makeIndexedLeader();
         assertThat(remoteLogTaskScheduler.getActivePeriodicScheduledTask()).hasSize(1);
-        doThrow(new IOException("Registration unavailable"))
-                .doCallRealMethod()
-                .when(client)
-                .getIndexRegistrations(eq(INDEXED_PATH), any());
-        promote(replica.getTableBucket(), 1);
+        client.failBatchRead = client.batchReads + 1;
+        promote();
         assertThat(replica.isLeader()).isFalse();
         assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
         assertThat(remoteLogTaskScheduler.getActivePeriodicScheduledTask()).isEmpty();
         assertThat(replica.getIsr()).isEmpty();
 
-        promote(replica.getTableBucket(), 1);
+        promote();
         assertThat(replica.isLeader()).isTrue();
         assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNotNull();
         assertThat(remoteLogTaskScheduler.getActivePeriodicScheduledTask()).hasSize(1);
     }
 
-    private void promote(TableBucket bucket, int epoch) {
+    private List<NotifyLeaderAndIsrResultForBucket> notifyReplicas(
+            List<NotifyLeaderAndIsrData> batch) {
+        List<NotifyLeaderAndIsrResultForBucket> results = new ArrayList<>();
+        replicaManager.becomeLeaderOrFollower(INITIAL_COORDINATOR_EPOCH, batch, results::addAll);
+        return results;
+    }
+
+    private void assertBatchSucceeds(List<NotifyLeaderAndIsrData> batch) {
+        assertThat(notifyReplicas(batch))
+                .hasSize(batch.size())
+                .allMatch(NotifyLeaderAndIsrResultForBucket::succeeded);
+    }
+
+    private void assertIsrUpdateDoesNotReadMetadata(List<NotifyLeaderAndIsrData> batch) {
+        int reads = client.tableReads + client.batchReads + client.indexReads;
+        assertBatchSucceeds(batch);
+        assertThat(client.tableReads + client.batchReads + client.indexReads).isEqualTo(reads);
+    }
+
+    private void promote() {
         makeKvTableAsLeader(
-                bucket,
+                SOURCE,
                 INDEXED_PATH,
                 Arrays.asList(TABLET_SERVER_ID, 2),
                 Collections.singletonList(TABLET_SERVER_ID),
-                epoch,
+                1,
                 false);
     }
 
-    private static NotifyLeaderAndIsrData leader(PhysicalTablePath path, TableBucket bucket) {
-        List<Integer> replicas = Collections.singletonList(TABLET_SERVER_ID);
+    private Replica replica(TableBucket bucket) {
+        return replicaManager.getReplicaOrException(bucket);
+    }
+
+    private static NotifyLeaderAndIsrData leader(TableBucket bucket) {
+        return notification(PhysicalTablePath.of(INDEXED_PATH), bucket, TABLET_SERVER_ID);
+    }
+
+    private static NotifyLeaderAndIsrData notification(
+            PhysicalTablePath path, TableBucket bucket, int leader) {
+        List<Integer> replicas =
+                leader == TABLET_SERVER_ID
+                        ? Collections.singletonList(leader)
+                        : Arrays.asList(TABLET_SERVER_ID, leader);
         return new NotifyLeaderAndIsrData(
                 path,
                 bucket,
                 replicas,
                 new LeaderAndIsr(
-                        TABLET_SERVER_ID,
-                        0,
-                        replicas,
-                        Collections.emptyList(),
-                        INITIAL_COORDINATOR_EPOCH,
-                        0),
+                        leader, 0, replicas, Collections.emptyList(), INITIAL_COORDINATOR_EPOCH, 0),
                 TEST_ROUTING_BUCKET_COUNT,
                 0L);
+    }
+
+    private static IndexRegistration registration(long ownerId, long indexId) {
+        return new IndexRegistration(ownerId, indexId, 3, Collections.emptyMap(), remoteDataDir);
+    }
+
+    private class RegistrationClient extends CountingZooKeeperClient {
+        int batchReads;
+        int indexReads;
+        int failBatchRead;
+        int failIndexRead;
+        boolean replaceIndexAfterFirstRead;
+        int missingOnRead;
+        String missingIndex = "by_b";
+        int staleOnRead;
+
+        @Override
+        public Map<String, IndexRegistration> getIndexRegistrations(TablePath path, Schema schema)
+                throws Exception {
+            if (++batchReads == failBatchRead) {
+                throw new IOException("Registration unavailable");
+            }
+            if (batchReads == staleOnRead) {
+                return Collections.singletonMap("by_b", registration(INDEXED_ID - 1, INDEX_ID));
+            }
+            Map<String, IndexRegistration> registrations =
+                    super.getIndexRegistrations(path, schema);
+            if (batchReads == missingOnRead) {
+                registrations.remove(missingIndex);
+            }
+            return registrations;
+        }
+
+        @Override
+        public Optional<IndexRegistration> getIndexRegistration(TablePath path, String name)
+                throws Exception {
+            if (++indexReads == failIndexRead) {
+                throw new IOException("Registration unavailable");
+            }
+            if (replaceIndexAfterFirstRead && indexReads > 1) {
+                return Optional.of(registration(INDEXED_ID, INDEX_ID + 1));
+            }
+            return super.getIndexRegistration(path, name);
+        }
     }
 }

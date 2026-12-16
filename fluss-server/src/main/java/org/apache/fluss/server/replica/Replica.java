@@ -612,7 +612,8 @@ public final class Replica {
                             boolean activate = requiresLeaderActivation(requestLeaderEpoch);
                             if (activate
                                     && indexReplicationSupervisor != null
-                                    && indexTables.isEmpty()) {
+                                    && indexTables.size()
+                                            != tableInfo.getSchema().getIndexes().size()) {
                                 // Fence the old leader but allow another activation at this epoch.
                                 leaderReplicaIdOpt.set(null);
                                 remoteLogManager.stopLogTiering(this);
