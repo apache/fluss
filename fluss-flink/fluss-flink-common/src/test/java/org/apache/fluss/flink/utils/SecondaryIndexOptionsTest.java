@@ -35,16 +35,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for secondary index options in Flink catalog tables. */
 class SecondaryIndexOptionsTest {
-    @ParameterizedTest
-    @ValueSource(strings = {"a,b", "[a", " a "})
-    void testRoundTrip(String specialColumn) {
+    @Test
+    void testRoundTrip() {
         Map<String, String> options = new LinkedHashMap<>();
         options.put("secondary-index.z.columns", "b, a");
         options.put("secondary-index.z.visibility", "async");
         options.put("secondary-index.z.bucket.num", "32");
-        options.put("secondary-index.a.columns", "[\"b\",\"a\"]");
-        String json = "[\"" + specialColumn + "\"]";
-        options.put("secondary-index.special.columns", json);
+        options.put("secondary-index.a.columns", "b,a");
+        options.put("secondary-index.special.columns", "[a");
         Schema schema = parse(options);
         assertThat(options).isEmpty();
         assertThat(schema.getIndexes())
@@ -59,7 +57,7 @@ class SecondaryIndexOptionsTest {
                 .containsEntry("secondary-index.z.columns", "b,a")
                 .containsEntry("secondary-index.z.visibility", "async")
                 .containsEntry("secondary-index.z.bucket.num", "32")
-                .containsEntry("secondary-index.special.columns", json)
+                .containsEntry("secondary-index.special.columns", "[a")
                 .doesNotContainKey("secondary-index.a.bucket.num");
         assertThat(parse(options)).isEqualTo(schema);
     }
@@ -69,16 +67,14 @@ class SecondaryIndexOptionsTest {
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
                         .column("b", DataTypes.INT())
-                        .column("a,b", DataTypes.INT())
                         .column("[a", DataTypes.INT())
-                        .column(" a ", DataTypes.INT())
                         .primaryKey("a");
         SecondaryIndexOptions.extractAndRemove(options, builder);
         return builder.build();
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"", "a,", "[]", "[1]", "[null]", "[", "[\"a\"] true"})
+    @ValueSource(strings = {"", ",a", "a,", "a, ,b"})
     void testInvalidColumns(String value) {
         Map<String, String> options = new HashMap<>();
         options.put("secondary-index.idx.columns", value);

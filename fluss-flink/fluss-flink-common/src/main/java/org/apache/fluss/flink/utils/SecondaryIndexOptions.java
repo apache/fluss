@@ -20,10 +20,6 @@ package org.apache.fluss.flink.utils;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonProcessingException;
-import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
-import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
-import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 
 import org.apache.flink.table.catalog.exceptions.CatalogException;
 
@@ -42,8 +38,6 @@ final class SecondaryIndexOptions {
     private static final String COLUMNS = "columns";
     private static final String VISIBILITY = "visibility";
     private static final String BUCKETS = "bucket.num";
-    private static final ObjectMapper JSON =
-            new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
 
     private SecondaryIndexOptions() {}
 
@@ -105,28 +99,12 @@ final class SecondaryIndexOptions {
             throw new CatalogException(error);
         }
         List<String> columns = new ArrayList<>();
-        if (value.trim().startsWith("[")) {
-            try {
-                JsonNode array = JSON.readTree(value);
-                if (!array.isArray()) {
-                    throw new CatalogException(error);
-                }
-                for (JsonNode column : array) {
-                    if (!column.isTextual()) {
-                        throw new CatalogException(error);
-                    }
-                    columns.add(column.textValue());
-                }
-            } catch (JsonProcessingException e) {
-                throw new CatalogException(error, e);
+        for (String column : value.split(",", -1)) {
+            String name = column.trim();
+            if (name.isEmpty()) {
+                throw new CatalogException(error);
             }
-        } else {
-            for (String column : value.split(",", -1)) {
-                columns.add(column.trim());
-            }
-        }
-        if (columns.isEmpty() || columns.stream().anyMatch(String::isEmpty)) {
-            throw new CatalogException(error);
+            columns.add(name);
         }
         return columns;
     }
@@ -134,21 +112,7 @@ final class SecondaryIndexOptions {
     static void write(Schema schema, Map<String, String> options) {
         for (Schema.Index index : schema.getIndexes()) {
             String prefix = SECONDARY_INDEX_PREFIX + index.getIndexName() + ".";
-            List<String> names = index.getColumnNames();
-            boolean needsJson =
-                    names.stream()
-                            .anyMatch(
-                                    name ->
-                                            name.contains(",")
-                                                    || name.startsWith("[")
-                                                    || !name.equals(name.trim()));
-            try {
-                options.put(
-                        prefix + COLUMNS,
-                        needsJson ? JSON.writeValueAsString(names) : String.join(",", names));
-            } catch (JsonProcessingException e) {
-                throw new CatalogException("Cannot serialize " + prefix + COLUMNS, e);
-            }
+            options.put(prefix + COLUMNS, String.join(",", index.getColumnNames()));
             options.put(prefix + VISIBILITY, index.getVisibility().name().toLowerCase(Locale.ROOT));
             if (index.getBucketCount() != null) {
                 options.put(prefix + BUCKETS, index.getBucketCount().toString());
