@@ -24,9 +24,14 @@ import org.apache.flink.metrics.MetricGroup;
 import java.io.Serializable;
 
 /**
- * Registers additional Flink metrics once per tiering source reader, before any lake writers are
- * created. Flink serializes the registrar with the source, so look up storage clients on the
- * TaskManager instead of capturing them when building the job.
+ * Registers additional Flink metrics once per tiering source reader, before the reader creates any
+ * lake writers.
+ *
+ * <p>Flink serializes the registrar with the source. Look up storage clients on the TaskManager to
+ * avoid capturing live clients when building the job.
+ *
+ * <p>If readers share a storage client, they may report the same client-wide counters. Include each
+ * client's counters only once when aggregating across readers.
  *
  * @since 1.1
  */
