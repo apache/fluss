@@ -350,6 +350,8 @@ public class FlinkConnectorOptions {
     // modification disallowed connector options
     // --------------------------------------------------------------------------------------------
 
+    public static final String SECONDARY_INDEX_PREFIX = "secondary-index.";
+
     public static final List<String> ALTER_DISALLOW_OPTIONS =
             Arrays.asList(
                     AUTO_INCREMENT_FIELDS.key(),

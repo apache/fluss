@@ -21,13 +21,13 @@ import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.types.DataTypes;
 
-import org.apache.flink.table.catalog.TableChange;
 import org.apache.flink.table.catalog.exceptions.CatalogException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -35,14 +35,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for secondary index options in Flink catalog tables. */
 class SecondaryIndexOptionsTest {
-    @Test
-    void testRoundTrip() {
-        Map<String, String> options = new HashMap<>();
+    @ParameterizedTest
+    @ValueSource(strings = {"a,b", "[a", " a "})
+    void testRoundTrip(String specialColumn) {
+        Map<String, String> options = new LinkedHashMap<>();
         options.put("secondary-index.z.columns", "b, a");
         options.put("secondary-index.z.visibility", "async");
         options.put("secondary-index.z.bucket.num", "32");
         options.put("secondary-index.a.columns", "[\"b\",\"a\"]");
-        options.put("secondary-index.special.columns", "[\"a,b\"]");
+        String json = "[\"" + specialColumn + "\"]";
+        options.put("secondary-index.special.columns", json);
         Schema schema = parse(options);
         assertThat(options).isEmpty();
         assertThat(schema.getIndexes())
@@ -57,7 +59,7 @@ class SecondaryIndexOptionsTest {
                 .containsEntry("secondary-index.z.columns", "b,a")
                 .containsEntry("secondary-index.z.visibility", "async")
                 .containsEntry("secondary-index.z.bucket.num", "32")
-                .containsEntry("secondary-index.special.columns", "[\"a,b\"]")
+                .containsEntry("secondary-index.special.columns", json)
                 .doesNotContainKey("secondary-index.a.bucket.num");
         assertThat(parse(options)).isEqualTo(schema);
     }
@@ -68,6 +70,8 @@ class SecondaryIndexOptionsTest {
                         .column("a", DataTypes.INT())
                         .column("b", DataTypes.INT())
                         .column("a,b", DataTypes.INT())
+                        .column("[a", DataTypes.INT())
+                        .column(" a ", DataTypes.INT())
                         .primaryKey("a");
         SecondaryIndexOptions.extract(options, builder);
         return builder.build();
@@ -101,16 +105,5 @@ class SecondaryIndexOptionsTest {
         assertThatThrownBy(() -> parse(options))
                 .isInstanceOf(CatalogException.class)
                 .hasMessageContaining("secondary-index.idx.columns");
-    }
-
-    @Test
-    void testAlterOptions() {
-        String key = "secondary-index.idx.columns";
-        assertThatThrownBy(() -> FlinkConversions.toFlussTableChanges(TableChange.set(key, "a")))
-                .isInstanceOf(CatalogException.class)
-                .hasMessageContaining(key);
-        assertThatThrownBy(() -> FlinkConversions.toFlussTableChanges(TableChange.reset(key)))
-                .isInstanceOf(CatalogException.class)
-                .hasMessageContaining(key);
     }
 }

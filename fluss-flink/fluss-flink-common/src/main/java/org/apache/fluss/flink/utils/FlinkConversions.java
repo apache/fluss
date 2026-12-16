@@ -535,7 +535,6 @@ public class FlinkConversions {
 
     private static TableChange convertSetOption(
             org.apache.flink.table.catalog.TableChange.SetOption flinkSetOption) {
-        SecondaryIndexOptions.checkAlterOption(flinkSetOption.getKey());
         if (BUCKET_NUMBER.key().equals(flinkSetOption.getKey())) {
             return TableChange.modifyBucketCount(Integer.parseInt(flinkSetOption.getValue()));
         }
@@ -544,7 +543,6 @@ public class FlinkConversions {
 
     private static TableChange.ResetOption convertResetOption(
             org.apache.flink.table.catalog.TableChange.ResetOption flinkResetOption) {
-        SecondaryIndexOptions.checkAlterOption(flinkResetOption.getKey());
         return TableChange.reset(flinkResetOption.getKey());
     }
 

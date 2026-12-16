@@ -353,6 +353,18 @@ abstract class FlinkCatalogITCase {
                 .rootCause()
                 .isInstanceOf(CatalogException.class)
                 .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        for (String change :
+                Arrays.asList(
+                        "set ('secondary-index.idx.columns' = 'a')",
+                        "reset ('secondary-index.idx.columns')",
+                        "set ('secondary-index.idx.visibility' = 'async')")) {
+            String sql = "alter table test_alter_table_append_only " + change;
+            assertThatThrownBy(() -> tEnv.executeSql(sql))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("secondary-index.idx.");
+        }
     }
 
     @Test

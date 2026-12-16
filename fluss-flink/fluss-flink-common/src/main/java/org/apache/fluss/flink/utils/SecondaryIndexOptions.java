@@ -35,9 +35,10 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.TreeMap;
 
+import static org.apache.fluss.flink.FlinkConnectorOptions.SECONDARY_INDEX_PREFIX;
+
 /** Converts Flink secondary index declarations to and from Fluss schema metadata. */
 final class SecondaryIndexOptions {
-    private static final String PREFIX = "secondary-index.";
     private static final String COLUMNS = "columns";
     private static final String VISIBILITY = "visibility";
     private static final String BUCKETS = "bucket.num";
@@ -46,28 +47,21 @@ final class SecondaryIndexOptions {
 
     private SecondaryIndexOptions() {}
 
-    static void checkAlterOption(String key) {
-        if (key.startsWith(PREFIX)) {
-            throw new CatalogException(
-                    "Cannot alter secondary index option '" + key + "' using SET or RESET.");
-        }
-    }
-
     static void extract(Map<String, String> options, Schema.Builder builder) {
-        // Flink options have no guaranteed iteration order. Keep column order within each index.
+        // Flink options are unordered. Sort indexes by name and preserve each index's column order.
         Map<String, Map<String, String>> indexes = new TreeMap<>();
         Iterator<Map.Entry<String, String>> entries = options.entrySet().iterator();
         while (entries.hasNext()) {
             Map.Entry<String, String> entry = entries.next();
             String key = entry.getKey();
-            if (!key.startsWith(PREFIX)) {
+            if (!key.startsWith(SECONDARY_INDEX_PREFIX)) {
                 continue;
             }
-            int dot = key.indexOf('.', PREFIX.length());
-            if (dot <= PREFIX.length()) {
+            int dot = key.indexOf('.', SECONDARY_INDEX_PREFIX.length());
+            if (dot <= SECONDARY_INDEX_PREFIX.length()) {
                 throw new CatalogException("Invalid secondary index option '" + key + "'.");
             }
-            String name = key.substring(PREFIX.length(), dot);
+            String name = key.substring(SECONDARY_INDEX_PREFIX.length(), dot);
             String field = key.substring(dot + 1);
             if (!COLUMNS.equals(field) && !VISIBILITY.equals(field) && !BUCKETS.equals(field)) {
                 throw new CatalogException(
@@ -82,7 +76,7 @@ final class SecondaryIndexOptions {
     }
 
     private static void addIndex(Schema.Builder builder, String name, Map<String, String> fields) {
-        String prefix = PREFIX + name + ".";
+        String prefix = SECONDARY_INDEX_PREFIX + name + ".";
         List<String> columns = parseColumns(prefix + COLUMNS, fields.get(COLUMNS));
         IndexVisibility visibility;
         try {
@@ -139,7 +133,7 @@ final class SecondaryIndexOptions {
 
     static void write(Schema schema, Map<String, String> options) {
         for (Schema.Index index : schema.getIndexes()) {
-            String prefix = PREFIX + index.getIndexName() + ".";
+            String prefix = SECONDARY_INDEX_PREFIX + index.getIndexName() + ".";
             List<String> names = index.getColumnNames();
             boolean needsJson =
                     names.stream()
