@@ -197,7 +197,6 @@ public final class IndexReplicationManager implements AutoCloseable {
         return closed;
     }
 
-    /** Stops dispatch before the shared RPC client is closed. */
     @Override
     public synchronized void close() {
         if (closed) {

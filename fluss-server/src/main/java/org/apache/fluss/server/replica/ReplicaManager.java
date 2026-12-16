@@ -2900,8 +2900,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 .reduce(0L, Math::max);
     }
 
-    /** Detaches active leaders and stops index senders before RPC teardown. */
-    public void shutdownIndexReplication() {
+    private void shutdownIndexReplication() {
         inLock(
                 replicaStateChangeLock,
                 () -> {
