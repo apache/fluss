@@ -79,8 +79,9 @@ final class IndexSender implements AutoCloseable {
     private final Object lifecycleLock = new Object();
     private volatile boolean closed;
 
+    // Closing can finish local request handling before the underlying RPC completes.
     @GuardedBy("lifecycleLock")
-    private int outstandingAsyncOperations;
+    private int pendingRequests;
 
     IndexSender(
             IndexSendBuffer sendBuffer,
@@ -105,7 +106,7 @@ final class IndexSender implements AutoCloseable {
         for (int index = 0; index < numWorkers; index++) {
             workers[index] = new SenderWorker(index);
         }
-        sendBuffer.setBucketAvailabilityListener(this::enqueue);
+        sendBuffer.setBucketScheduler(this::enqueue);
     }
 
     void start() {
@@ -155,7 +156,7 @@ final class IndexSender implements AutoCloseable {
             }
             closed = true;
         }
-        sendBuffer.setBucketAvailabilityListener((bucket, delay) -> {});
+        sendBuffer.setBucketScheduler((bucket, delay) -> {});
         closeSignal.complete(null);
         for (SenderWorker worker : workers) {
             worker.initiateShutdown();
@@ -163,7 +164,7 @@ final class IndexSender implements AutoCloseable {
         IndexReplicationManager.awaitShutdown(workers);
         boolean interrupted = false;
         synchronized (lifecycleLock) {
-            while (outstandingAsyncOperations != 0) {
+            while (pendingRequests != 0) {
                 try {
                     lifecycleLock.wait();
                 } catch (InterruptedException ignored) {
@@ -244,28 +245,32 @@ final class IndexSender implements AutoCloseable {
                     delayed.clear();
                 }
             }
-            Map<Tuple2<Integer, Long>, List<IndexBatch>> groups = new HashMap<>();
+            Map<Tuple2<Integer, Long>, List<IndexBatch>> batchesByServerAndTable = new HashMap<>();
             for (TableBucket bucket : candidates) {
-                IndexBatch batch = sendBuffer.claimHead(bucket);
+                IndexBatch batch = sendBuffer.tryClaimHead(bucket);
                 if (batch != null) {
-                    route(batch, groups);
+                    route(batch, batchesByServerAndTable);
                 }
             }
-            groups.forEach((key, batches) -> sendGroup(key.f0, key.f1, batches));
+            batchesByServerAndTable.forEach(
+                    (key, batches) -> splitAndSend(key.f0, key.f1, batches));
         }
     }
 
-    private void route(IndexBatch batch, Map<Tuple2<Integer, Long>, List<IndexBatch>> groups) {
+    private void route(
+            IndexBatch batch,
+            Map<Tuple2<Integer, Long>, List<IndexBatch>> batchesByServerAndTable) {
         TableBucket bucket = batch.targetBucket;
         if (closed || !batch.window.acceptsBatches()) {
-            sendBuffer.completeClaim(batch);
+            sendBuffer.removeClaimedBatch(batch);
             return;
         }
         try {
             OptionalInt leader =
                     leaderResolver.resolveLeader(bucket.getTableId(), bucket.getBucket());
             if (leader.isPresent()) {
-                groups.computeIfAbsent(
+                batchesByServerAndTable
+                        .computeIfAbsent(
                                 Tuple2.of(leader.getAsInt(), bucket.getTableId()),
                                 ignored -> new ArrayList<>())
                         .add(batch);
@@ -291,7 +296,7 @@ final class IndexSender implements AutoCloseable {
         retry(batch);
     }
 
-    private void sendGroup(int serverId, long indexTableId, List<IndexBatch> batches) {
+    private void splitAndSend(int serverId, long indexTableId, List<IndexBatch> batches) {
         long base =
                 IndexRequestFactory.baseFramedBytes(
                         indexTableId,
@@ -299,33 +304,33 @@ final class IndexSender implements AutoCloseable {
                         requestTimeoutMs);
         long framedBytes = base;
         long payloadBytes = 0;
-        List<IndexBatch> batchChunk = new ArrayList<>();
+        List<IndexBatch> requestBatches = new ArrayList<>();
         for (IndexBatch batch : batches) {
             long wireBytes = IndexRequestFactory.bucketWireBytes(batch);
             long bytes = batch.records.getBytesLength();
-            if (!batchChunk.isEmpty()
+            if (!requestBatches.isEmpty()
                     && (payloadBytes + bytes > targetRequestBytes
                             || IndexRequestFactory.exceedsFrameLimit(
                                     framedBytes + wireBytes, maxTransportRequestBytes))) {
-                dispatch(serverId, indexTableId, batchChunk);
-                batchChunk = new ArrayList<>();
+                sendRequest(serverId, indexTableId, requestBatches);
+                requestBatches = new ArrayList<>();
                 framedBytes = base;
                 payloadBytes = 0;
             }
-            batchChunk.add(batch);
+            requestBatches.add(batch);
             framedBytes += wireBytes;
             payloadBytes += bytes;
         }
-        dispatch(serverId, indexTableId, batchChunk);
+        sendRequest(serverId, indexTableId, requestBatches);
     }
 
-    private void dispatch(int serverId, long indexTableId, List<IndexBatch> batches) {
+    private void sendRequest(int serverId, long indexTableId, List<IndexBatch> batches) {
         batches.removeIf(
                 batch -> {
                     if (batch.window.acceptsBatches()) {
                         return false;
                     }
-                    sendBuffer.completeClaim(batch);
+                    sendBuffer.removeClaimedBatch(batch);
                     return true;
                 });
         if (batches.isEmpty()) {
@@ -345,7 +350,7 @@ final class IndexSender implements AutoCloseable {
             if (closed) {
                 return;
             }
-            outstandingAsyncOperations++;
+            pendingRequests++;
         }
         long startNanos = System.nanoTime();
         CompletableFuture<Object> completion;
@@ -359,15 +364,23 @@ final class IndexSender implements AutoCloseable {
                             "PutIndex timed out for table " + indexTableId);
             completion = CompletableFuture.anyOf(timedFuture, closeSignal);
         } catch (Throwable error) {
-            onRequestComplete(batches, startNanos, null, error);
+            onRequestComplete(serverId, indexTableId, batches, startNanos, null, error);
             return;
         }
         completion.whenComplete(
                 (response, error) ->
-                        onRequestComplete(batches, startNanos, (PutIndexResponse) response, error));
+                        onRequestComplete(
+                                serverId,
+                                indexTableId,
+                                batches,
+                                startNanos,
+                                (PutIndexResponse) response,
+                                error));
     }
 
     private void onRequestComplete(
+            int serverId,
+            long indexTableId,
             List<IndexBatch> batches,
             long startNanos,
             @Nullable PutIndexResponse response,
@@ -383,33 +396,37 @@ final class IndexSender implements AutoCloseable {
             long elapsed = System.nanoTime() - startNanos;
             batches.get(0).window.recordRequestLatency(elapsed);
             if (cause != null) {
+                LOG.warn(
+                        "PutIndex failed for server {}, index table {} (batches={})",
+                        serverId,
+                        indexTableId,
+                        batches.size(),
+                        cause);
                 for (IndexBatch batch : batches) {
-                    LOG.warn(
-                            "PutIndex failed for {} from {} at window end {}: {}",
+                    LOG.debug(
+                            "PutIndex failed for {} from {} at window end {}",
                             batch.targetBucket,
                             batch.window.sourceBucket,
-                            batch.window.windowEndOffset,
-                            cause.toString(),
-                            cause);
+                            batch.window.windowEndOffset);
                     retry(batch);
                 }
             } else {
-                completeBatches(batches, response);
+                handleBucketResults(batches, response);
             }
         } catch (Error fatal) {
-            batches.forEach(sendBuffer::completeClaim);
+            batches.forEach(sendBuffer::removeClaimedBatch);
             // Shutdown waits for this callback and may also join the sending thread.
             CompletableFuture.runAsync(() -> fatalErrorHandler.onFatalError(fatal));
         } finally {
             synchronized (lifecycleLock) {
-                if (--outstandingAsyncOperations == 0) {
+                if (--pendingRequests == 0) {
                     lifecycleLock.notifyAll();
                 }
             }
         }
     }
 
-    private void completeBatches(List<IndexBatch> batches, PutIndexResponse response) {
+    private void handleBucketResults(List<IndexBatch> batches, PutIndexResponse response) {
         Map<Integer, PbPutIndexRespForBucket> results = new HashMap<>();
         for (PbPutIndexRespForBucket result : response.getBucketsRespsList()) {
             results.put(result.getIndexBucketId(), result);
@@ -425,7 +442,7 @@ final class IndexSender implements AutoCloseable {
                         batch.window.windowEndOffset,
                         result == null ? "missing response" : ApiError.fromErrorMessage(result));
                 retry(batch);
-            } else if (sendBuffer.completeClaim(batch)) {
+            } else if (sendBuffer.removeClaimedBatch(batch)) {
                 acknowledged.add(batch);
             }
         }
@@ -437,7 +454,7 @@ final class IndexSender implements AutoCloseable {
     }
 
     private void retry(IndexBatch batch) {
-        if (!closed && sendBuffer.retryClaim(batch)) {
+        if (!closed && sendBuffer.scheduleRetry(batch)) {
             onRetry.run();
         }
     }

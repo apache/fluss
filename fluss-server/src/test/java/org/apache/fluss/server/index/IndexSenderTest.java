@@ -29,6 +29,8 @@ import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
+import org.apache.fluss.utils.ExponentialBackoff;
+import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -67,6 +69,50 @@ class IndexSenderTest {
     private static Histogram latency(IndexReplicationMetricGroup.Source source) {
         return (Histogram)
                 source.group().getMetrics().get(MetricNames.INDEX_REPLICATION_REQUEST_LATENCY_MS);
+    }
+
+    @Test
+    void testPublishSchedulesOnlyNewHeadsAndRetainsAllTargets() {
+        TableBucket first = new TableBucket(2L, 0);
+        TableBucket second = new TableBucket(2L, 1);
+        List<TableBucket> scheduled = new ArrayList<>();
+        buffer.setBucketScheduler((bucket, delay) -> scheduled.add(bucket));
+        publish(1);
+        IndexBatch claim = buffer.tryClaimHead(first);
+        IndexReplicationWindow mixed =
+                createWindow(new TableBucket(1L, 1), 3, (owner, bytes) -> {});
+        publish(2, mixed, 0);
+        assertThat(scheduled).containsExactly(first, second);
+
+        buffer.retireWindows(Collections.singleton(mixed));
+        assertThat(buffer.reservedBytes()).isEqualTo(64);
+        assertThat(buffer.removeClaimedBatch(claim)).isTrue();
+        assertThat(buffer.reservedBytes()).isZero();
+        assertThat(scheduled).containsExactly(first, second);
+    }
+
+    @Test
+    void testTailWaitsForRetryingHead() {
+        ManualClock clock = new ManualClock();
+        IndexReplicationWindow head =
+                new IndexReplicationWindow(
+                        SOURCE,
+                        2,
+                        new IndexReplicationRetryState(
+                                new ExponentialBackoff(10, 2, 100, 0), clock),
+                        source.group(),
+                        (owner, bytes) -> {});
+        TableBucket target = new TableBucket(2L, 0);
+        List<Long> delays = new ArrayList<>();
+        buffer.setBucketScheduler((bucket, delay) -> delays.add(delay));
+        publish(1, head, 0);
+        assertThat(buffer.scheduleRetry(buffer.tryClaimHead(target))).isTrue();
+        publish(1, createWindow(new TableBucket(1L, 1), 3, (owner, bytes) -> {}), 0);
+        assertThat(delays).containsExactly(0L, TimeUnit.MILLISECONDS.toNanos(10));
+
+        clock.advanceTime(10, TimeUnit.MILLISECONDS);
+        assertThat(buffer.removeClaimedBatch(buffer.tryClaimHead(target))).isTrue();
+        assertThat(delays).containsExactly(0L, TimeUnit.MILLISECONDS.toNanos(10), 0L);
     }
 
     @Test
@@ -149,6 +195,21 @@ class IndexSenderTest {
     }
 
     @Test
+    void testFailedRequestRetriesEveryBucket() throws Exception {
+        try (IndexSender sender = sender(1024, 1024)) {
+            publish(2);
+            sender.start();
+            Call call = gateway.next();
+            assertThat(call.request.getBucketsReqsCount()).isEqualTo(2);
+            call.response.completeExceptionally(new IllegalStateException("failed request"));
+            assertThat(ackRetriedBuckets(2)).containsExactlyInAnyOrder(0, 1);
+            assertThat(completed.get(5, TimeUnit.SECONDS)).isEqualTo(128);
+        }
+        assertThat(retries).hasValue(2);
+        assertThat(buffer.reservedBytes()).isZero();
+    }
+
+    @Test
     void testMissingAndFailedBucketsRetriedIndependently() throws Exception {
         try (IndexSender sender = sender(1024, 1024)) {
             publish(3);
@@ -158,15 +219,7 @@ class IndexSenderTest {
             partial.addBucketsResp().setIndexBucketId(0);
             partial.addBucketsResp().setIndexBucketId(1).setErrorCode(1);
             call.response.complete(partial);
-            List<Integer> retried = new ArrayList<>();
-            while (retried.size() < 2) {
-                Call retry = gateway.next();
-                retry.request
-                        .getBucketsReqsList()
-                        .forEach(bucket -> retried.add(bucket.getIndexBucketId()));
-                retry.ack();
-            }
-            assertThat(retried).containsExactlyInAnyOrder(1, 2);
+            assertThat(ackRetriedBuckets(2)).containsExactlyInAnyOrder(1, 2);
             assertThat(completed.get(5, TimeUnit.SECONDS)).isEqualTo(192);
         }
         assertThat(retries).hasValue(2);
@@ -269,7 +322,7 @@ class IndexSenderTest {
             publish(1, createWindow(SOURCE, 3, (owner, bytes) -> second.complete(bytes)), 0);
             Call call = gateway.next();
             assertThat(call.request.getBucketsReqAt(0).getWindowEndOffset()).isEqualTo(2);
-            assertThat(buffer.claimHead(new TableBucket(2L, 0))).isNull();
+            assertThat(buffer.tryClaimHead(new TableBucket(2L, 0))).isNull();
             call.ack();
             Call next = gateway.next();
             assertThat(next.request.getBucketsReqAt(0).getWindowEndOffset()).isEqualTo(3);
@@ -348,9 +401,21 @@ class IndexSenderTest {
             hung.ack();
         }
         assertThat(buffer.reservedBytes()).isZero();
-        assertThat(buffer.claimHead(new TableBucket(2L, 0))).isNull();
-        assertThat(buffer.claimHead(new TableBucket(2L, 1))).isNull();
+        assertThat(buffer.tryClaimHead(new TableBucket(2L, 0))).isNull();
+        assertThat(buffer.tryClaimHead(new TableBucket(2L, 1))).isNull();
         assertThat(completed).isNotDone();
+    }
+
+    private List<Integer> ackRetriedBuckets(int count) throws InterruptedException {
+        List<Integer> retried = new ArrayList<>();
+        while (retried.size() < count) {
+            Call retry = gateway.next();
+            retry.request
+                    .getBucketsReqsList()
+                    .forEach(bucket -> retried.add(bucket.getIndexBucketId()));
+            retry.ack();
+        }
+        return retried;
     }
 
     private long twoBatchFrameBytes() {

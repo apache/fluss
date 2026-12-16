@@ -26,7 +26,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
-/** One target bucket's payload, retaining whole pages until its claim is released. */
+/** One target bucket's payload, charged for whole pages until it leaves the queue. */
 @Internal
 @ThreadSafe
 final class IndexBatch {

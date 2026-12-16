@@ -90,9 +90,9 @@ class IndexSendBufferTest {
     @Test
     void testUnownedRetry() {
         IndexReplicationWindow window = publish();
-        IndexBatch batch = buffer.claimHead(target);
-        assertThat(buffer.completeClaim(batch)).isTrue();
-        assertThat(buffer.retryClaim(batch)).isFalse();
+        IndexBatch batch = buffer.tryClaimHead(target);
+        assertThat(buffer.removeClaimedBatch(batch)).isTrue();
+        assertThat(buffer.scheduleRetry(batch)).isFalse();
         assertThat(window.hasWindowFailure()).isFalse();
     }
 
@@ -100,13 +100,13 @@ class IndexSendBufferTest {
     void testRetiringHeadWakesSuccessor() {
         IndexReplicationWindow head = publish();
         IndexReplicationWindow tail = publish();
-        IndexBatch claim = buffer.claimHead(target);
+        IndexBatch claim = buffer.tryClaimHead(target);
         List<TableBucket> ready = new ArrayList<>();
-        buffer.setBucketAvailabilityListener((bucket, delay) -> ready.add(bucket));
+        buffer.setBucketScheduler((bucket, delay) -> ready.add(bucket));
         buffer.retireWindows(Collections.singleton(head));
         assertThat(ready).containsExactly(target);
-        assertThat(buffer.claimHead(target).window).isSameAs(tail);
-        assertThat(buffer.completeClaim(claim)).isFalse();
+        assertThat(buffer.tryClaimHead(target).window).isSameAs(tail);
+        assertThat(buffer.removeClaimedBatch(claim)).isFalse();
         assertThat(buffer.reservedBytes()).isEqualTo(64);
     }
 
@@ -114,21 +114,21 @@ class IndexSendBufferTest {
     void testRetiringTailKeepsClaim() {
         publish();
         IndexReplicationWindow tail = publish();
-        IndexBatch claim = buffer.claimHead(target);
+        IndexBatch claim = buffer.tryClaimHead(target);
         buffer.retireWindows(Collections.singleton(tail));
-        assertThat(buffer.completeClaim(claim)).isTrue();
+        assertThat(buffer.removeClaimedBatch(claim)).isTrue();
         assertThat(buffer.reservedBytes()).isZero();
     }
 
     @Test
     void testRetiringBothDoesNotWakeEmptyBucket() {
         List<IndexReplicationWindow> both = Arrays.asList(publish(), publish());
-        buffer.claimHead(target);
+        buffer.tryClaimHead(target);
         List<TableBucket> ready = new ArrayList<>();
-        buffer.setBucketAvailabilityListener((bucket, delay) -> ready.add(bucket));
+        buffer.setBucketScheduler((bucket, delay) -> ready.add(bucket));
         buffer.retireWindows(both);
         assertThat(ready).isEmpty();
-        assertThat(buffer.claimHead(target)).isNull();
+        assertThat(buffer.tryClaimHead(target)).isNull();
         assertThat(buffer.reservedBytes()).isZero();
     }
 

@@ -246,7 +246,7 @@ class IndexReplicatorAndSchedulerTest {
                                 (offset, limit) -> {
                                     if (offset == 1 && !asyncAck.isDone()) {
                                         IndexBatch async = claim(3);
-                                        assertThat(buffer.completeClaim(async)).isTrue();
+                                        assertThat(buffer.removeClaimedBatch(async)).isTrue();
                                         // The read holds the source lock, so the ACK cannot publish
                                         // progress yet.
                                         asyncAck.complete(async.window);
@@ -305,7 +305,7 @@ class IndexReplicatorAndSchedulerTest {
         poll();
         ack(2);
         IndexBatch failed = claim(3);
-        buffer.retryClaim(failed);
+        buffer.scheduleRetry(failed);
         poll();
         assertThat(source.sourceRetry.hasFailure()).isTrue();
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
@@ -322,11 +322,11 @@ class IndexReplicatorAndSchedulerTest {
         IndexReplicator source = start(Arrays.asList(batch(0, 1), batch(1, 2)), 0);
         poll();
         IndexBatch original = claim(2);
-        buffer.retryClaim(original);
+        buffer.scheduleRetry(original);
         clock.advanceTime(9900, TimeUnit.MILLISECONDS);
         assertThat(scheduler.poll(0)).isFalse();
         assertThat(buffer.reservedBytes()).isEqualTo(PAGE);
-        buffer.retryClaim(claim(2));
+        buffer.scheduleRetry(claim(2));
         assertThat(scheduler.poll(0)).isFalse();
         assertThat(buffer.reservedBytes()).isZero();
         assertThat(source.indexes.get(0).retryWindowEndOffset).isOne();
@@ -580,7 +580,7 @@ class IndexReplicatorAndSchedulerTest {
 
     private IndexBatch claim(long table) {
         for (int id = 0; id < INDEX_BUCKETS; id++) {
-            IndexBatch batch = buffer.claimHead(new TableBucket(table, id));
+            IndexBatch batch = buffer.tryClaimHead(new TableBucket(table, id));
             if (batch != null) {
                 return batch;
             }
@@ -666,9 +666,9 @@ class IndexReplicatorAndSchedulerTest {
     private void ack(long table) {
         boolean found = false;
         for (int id = 0; id < INDEX_BUCKETS; id++) {
-            IndexBatch batch = buffer.claimHead(new TableBucket(table, id));
+            IndexBatch batch = buffer.tryClaimHead(new TableBucket(table, id));
             if (batch != null) {
-                assertThat(buffer.completeClaim(batch)).isTrue();
+                assertThat(buffer.removeClaimedBatch(batch)).isTrue();
                 batch.window.onBatchAcked();
                 found = true;
             }
