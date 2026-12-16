@@ -198,7 +198,7 @@ public class FlinkConversions {
     public static TableDescriptor toFlussTable(ResolvedCatalogBaseTable<?> catalogBaseTable) {
         Map<String, String> options = new HashMap<>(catalogBaseTable.getOptions());
         Schema.Builder schemBuilder = Schema.newBuilder();
-        SecondaryIndexOptions.extract(options, schemBuilder);
+        SecondaryIndexOptions.extractAndRemove(options, schemBuilder);
         Configuration flinkTableConf = Configuration.fromMap(options);
         String connector = flinkTableConf.get(CONNECTOR);
         if (!StringUtils.isNullOrWhitespaceOnly(connector)

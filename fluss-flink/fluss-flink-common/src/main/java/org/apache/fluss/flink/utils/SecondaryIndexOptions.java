@@ -47,7 +47,7 @@ final class SecondaryIndexOptions {
 
     private SecondaryIndexOptions() {}
 
-    static void extract(Map<String, String> options, Schema.Builder builder) {
+    static void extractAndRemove(Map<String, String> options, Schema.Builder builder) {
         // Flink options are unordered. Sort indexes by name and preserve each index's column order.
         Map<String, Map<String, String>> indexes = new TreeMap<>();
         Iterator<Map.Entry<String, String>> entries = options.entrySet().iterator();

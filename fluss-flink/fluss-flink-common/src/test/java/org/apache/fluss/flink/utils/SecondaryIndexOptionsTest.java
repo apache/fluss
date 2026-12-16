@@ -73,7 +73,7 @@ class SecondaryIndexOptionsTest {
                         .column("[a", DataTypes.INT())
                         .column(" a ", DataTypes.INT())
                         .primaryKey("a");
-        SecondaryIndexOptions.extract(options, builder);
+        SecondaryIndexOptions.extractAndRemove(options, builder);
         return builder.build();
     }
 
