@@ -160,8 +160,9 @@ class KvSnapshotConcurrencyTest {
                             })
                     .get(10, SECONDS);
             assertThat(fixture.tablet.getFlushedLogOffset()).isEqualTo(2);
-            assertThat(fixture.tablet.getRowCount()).isEqualTo(2);
-            assertThat(fixture.state().getAutoIncIDRanges()).isNotEqualTo(capturedRanges);
+            TabletState current = fixture.state();
+            assertThat(current.getRowCount()).isEqualTo(2L);
+            assertThat(current.getAutoIncIDRanges()).isNotEqualTo(capturedRanges);
         } finally {
             fixture.remoteFs.release.countDown();
         }
@@ -296,6 +297,7 @@ class KvSnapshotConcurrencyTest {
 
         private void flush() throws Exception {
             flushAndWait(tablet, log.localLogEndOffset());
+            tablet.maybeAdvanceHighWatermark(log.getLocalEndOffsetMetadata());
         }
 
         private void putAndFlush(int id) throws Exception {

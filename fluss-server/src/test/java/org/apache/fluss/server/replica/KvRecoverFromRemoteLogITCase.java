@@ -59,6 +59,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.server.testutils.KvTestUtils.assertLookupResponse;
+import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createTable;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newLookupRequest;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequest;
@@ -221,10 +222,9 @@ class KvRecoverFromRemoteLogITCase {
         byte[] encodedKey = BytesUtils.toArray(allRecords.get(allRecords.size() - 1).getKey());
         assertThat(leaderReplica.getKvTablet()).isNotNull();
         byte[] leaderValue =
-                leaderReplica
-                        .getKvTablet()
-                        .getRocksDBKv()
-                        .multiGet(Collections.singletonList(encodedKey))
+                readRawValues(
+                                leaderReplica.getKvTablet().getRocksDBKv(),
+                                Collections.singletonList(encodedKey))
                         .get(0);
         long originalTag = KvValueLayout.TAGGED.readValueTag(MemorySegment.wrap(leaderValue));
         assertThat(originalTag)
@@ -339,10 +339,9 @@ class KvRecoverFromRemoteLogITCase {
 
         assertThat(followerReplica.getKvTablet()).isNotNull();
         byte[] recovered =
-                followerReplica
-                        .getKvTablet()
-                        .getRocksDBKv()
-                        .multiGet(Collections.singletonList(encodedKey))
+                readRawValues(
+                                followerReplica.getKvTablet().getRocksDBKv(),
+                                Collections.singletonList(encodedKey))
                         .get(0);
         assertThat(KvValueLayout.TAGGED.readValueTag(MemorySegment.wrap(recovered)))
                 .isEqualTo(originalTag);
