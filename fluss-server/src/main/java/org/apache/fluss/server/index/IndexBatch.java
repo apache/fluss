@@ -23,10 +23,15 @@ import org.apache.fluss.record.bytesview.BytesView;
 
 import javax.annotation.concurrent.ThreadSafe;
 
+import java.util.concurrent.atomic.AtomicBoolean;
+
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
-/** One target bucket's payload, charged for whole pages until it leaves the queue. */
+/**
+ * One target bucket's payload. A sender holding a claim keeps the pages charged even if the window
+ * is retired and the batch leaves the queue.
+ */
 @Internal
 @ThreadSafe
 final class IndexBatch {
@@ -34,6 +39,10 @@ final class IndexBatch {
     final BytesView records;
     final long retainedBytes;
     final IndexReplicationWindow window;
+
+    private final AtomicBoolean budgetReleased = new AtomicBoolean(false);
+    private long retryAttempts;
+    private volatile long retryDeadlineNanos;
 
     IndexBatch(
             TableBucket targetBucket,
@@ -46,5 +55,20 @@ final class IndexBatch {
                 retainedBytes >= records.getBytesLength(), "Retained pages must cover the payload");
         this.retainedBytes = retainedBytes;
         this.window = checkNotNull(window);
+    }
+
+    long takeRetainedBytesForRelease() {
+        return budgetReleased.compareAndSet(false, true) ? retainedBytes : 0L;
+    }
+
+    long recordRetryFailure() {
+        long delayNanos = window.nextBatchBackoffNanos(retryAttempts++);
+        retryDeadlineNanos = window.nowNanos() + delayNanos;
+        return delayNanos;
+    }
+
+    long remainingRetryDelayNanos() {
+        long deadline = retryDeadlineNanos;
+        return deadline == 0L ? 0L : Math.max(0L, deadline - window.nowNanos());
     }
 }

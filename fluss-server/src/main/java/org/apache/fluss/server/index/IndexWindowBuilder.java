@@ -48,7 +48,7 @@ import java.util.List;
 @Internal
 final class IndexWindowBuilder implements AutoCloseable {
     final IndexReplicationWindow window;
-    final IndexSendBuffer.Reservation reservation;
+    final IndexBufferBudget.Reservation reservation;
     final List<IndexBatch> batches = new ArrayList<>();
     private final IndexReplicationEncoder encoder;
     private final int pageSize;
@@ -62,12 +62,12 @@ final class IndexWindowBuilder implements AutoCloseable {
     IndexWindowBuilder(
             IndexReplicationEncoder encoder,
             IndexReplicationWindow window,
-            IndexSendBuffer buffer,
+            IndexBufferBudget budget,
             int pageSize,
             long maxTransportRequestBytes) {
         this.encoder = encoder;
         this.window = window;
-        this.reservation = buffer.newReservation();
+        this.reservation = budget.newReservation();
         this.pageSize = pageSize;
         this.maxTransportRequestBytes = maxTransportRequestBytes;
     }
@@ -222,7 +222,7 @@ final class IndexWindowBuilder implements AutoCloseable {
 
         private BucketBatchBuilder(
                 IndexTableInfo indexTable,
-                IndexSendBuffer.Reservation reservation,
+                IndexBufferBudget.Reservation reservation,
                 int pageSize,
                 long maxTransportRequestBytes) {
 

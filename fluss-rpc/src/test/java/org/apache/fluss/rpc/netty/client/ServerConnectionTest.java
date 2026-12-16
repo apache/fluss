@@ -90,6 +90,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 
+import java.lang.ref.WeakReference;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.Arrays;
@@ -116,6 +117,7 @@ import static org.apache.fluss.rpc.netty.NettyUtils.getClientSocketChannelClass;
 import static org.apache.fluss.rpc.netty.NettyUtils.newEventLoopGroup;
 import static org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat.DELETED_TABLE_ID;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.NetUtils.getAvailablePort;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -217,6 +219,50 @@ public class ServerConnectionTest {
                 .hasMessageContaining("Cannot send request to server");
         future = connection.close();
         assertThat(future.isDone()).isTrue();
+    }
+
+    @Test
+    void testInflightRequestReleasesEncodedMessage() throws Exception {
+        CompletableFuture<Void> received = new CompletableFuture<>();
+        CompletableFuture<PutKvResponse> reply = new CompletableFuture<>();
+        nettyServer.close();
+        buildNettyServer(
+                new TestingTabletGatewayService() {
+                    @Override
+                    public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
+                        received.complete(null);
+                        return reply;
+                    }
+                });
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            PutKvRequest request = putKvRequest(null);
+            WeakReference<ApiMessage> reference = new WeakReference<>(request);
+            CompletableFuture<ApiMessage> response = connection.send(ApiKeys.PUT_KV, request);
+            request = null;
+            received.get(10, TimeUnit.SECONDS);
+            waitUntil(
+                    () -> {
+                        System.gc();
+                        return reference.get() == null;
+                    },
+                    Duration.ofSeconds(5),
+                    "Encoded request is still reachable");
+            assertThat(connection.numInflightRequests()).isOne();
+            reply.complete(new PutKvResponse());
+            assertThat(response.get(10, TimeUnit.SECONDS)).isInstanceOf(PutKvResponse.class);
+        } finally {
+            connection.close();
+        }
     }
 
     @Test

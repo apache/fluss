@@ -20,8 +20,9 @@ package org.apache.fluss.server.index;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.exception.RecordTooLargeException;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
-import org.apache.fluss.server.index.IndexSendBuffer.BufferFullException;
+import org.apache.fluss.server.index.IndexBufferBudget.BufferFullException;
 import org.apache.fluss.server.index.IndexSourceReader.ReadResult;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
@@ -51,7 +52,14 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  */
 @Internal
 @ThreadSafe
-final class IndexReplicator implements AutoCloseable {
+public final class IndexReplicator implements AutoCloseable {
+    /** Receives exclusive synchronous and all-index progress boundaries. */
+    @FunctionalInterface
+    public interface IndexProgressListener {
+        /** Publishes progress for the current leader run. */
+        void onProgress(long sync, long all);
+    }
+
     private static final Logger LOG = LoggerFactory.getLogger(IndexReplicator.class);
     private static final long PAYLOAD_RETENTION_TARGET_NS = TimeUnit.SECONDS.toNanos(10);
     static final long REQUEST_TIMEOUT_MS = 30000L;
@@ -60,12 +68,13 @@ final class IndexReplicator implements AutoCloseable {
     private final LogRecordReadContext readContext;
     private final int sourceReadTargetBytes;
     private final long maxTransportRequestBytes;
-    private final IndexReplicationSupervisor.IndexProgressListener progressListener;
+    private final IndexProgressListener progressListener;
     private final IndexReplicationScheduler scheduler;
     private final Runnable wakeup;
     private final Runnable onRetry;
+    private final Runnable onClose;
     private final Object lifecycleLock = new Object();
-    final List<IndexReplicationState> indexes = new ArrayList<>();
+    final List<IndexReplicationState> indexes;
     final IndexReplicationRetryState sourceRetry;
     private long sourceFailureOffset = -1L;
 
@@ -84,13 +93,14 @@ final class IndexReplicator implements AutoCloseable {
             LogRecordReadContext context,
             long start,
             int readTargetBytes,
-            IndexReplicationSupervisor.IndexProgressListener listener,
+            IndexProgressListener listener,
             IndexReplicationScheduler scheduler,
             Runnable wakeup,
             ExponentialBackoff backoff,
             Clock clock,
             Runnable onRetry,
-            long maxTransportRequestBytes) {
+            long maxTransportRequestBytes,
+            Runnable onClose) {
         sourceReader = reader;
         sendBuffer = buffer;
         readContext = context;
@@ -99,41 +109,91 @@ final class IndexReplicator implements AutoCloseable {
         this.scheduler = scheduler;
         this.wakeup = wakeup;
         this.onRetry = onRetry;
+        this.onClose = onClose;
         this.maxTransportRequestBytes = maxTransportRequestBytes;
         sourceRetry = new IndexReplicationRetryState(backoff, clock);
+        ImmutableList.Builder<IndexReplicationState> states = ImmutableList.builder();
         for (IndexReplicationEncoder encoder : encoders) {
-            indexes.add(
+            states.add(
                     new IndexReplicationState(
                             encoder,
                             start,
                             new IndexReplicationRetryState(backoff, clock),
                             metrics.get(encoder.indexTable.getIndexName())));
         }
+        indexes = states.build();
     }
 
-    /** Fences callbacks before retiring the run's queued and in-flight payloads. */
+    /** Wakes the reader for newly committed WAL. */
+    public void onHighWatermarkAdvanced() {
+        if (!closed) {
+            for (IndexReplicationState state : indexes) {
+                state.metrics.onHighWatermarkAdvanced();
+            }
+            wakeup();
+        }
+    }
+
+    /** Reports sources with sustained lag. */
+    public void logIfStalled() {
+        if (closed) {
+            return;
+        }
+        for (IndexReplicationState state : indexes) {
+            long elapsed = state.metrics.noProgressMs();
+            if (elapsed >= 60000L) {
+                LOG.warn(
+                        "Index replication stalled for {} index {}: HW={}, acknowledged={}, no-progress time={} ms",
+                        sourceBucket(),
+                        state.encoder.indexTable.getIndexName(),
+                        state.metrics.highWatermark(),
+                        state.metrics.acknowledgedOffset(),
+                        elapsed);
+            }
+        }
+    }
+
+    /** Fences callbacks before retiring this leader term. */
     @Override
     public void close() {
-        synchronized (lifecycleLock) {
-            if (closed) {
-                return;
+        boolean unregister = false;
+        try {
+            synchronized (lifecycleLock) {
+                if (closed) {
+                    return;
+                }
+                closed = true;
+                unregister = true;
+                closeResources();
             }
-            closed = true;
-            scheduler.removeSourceWaits(this);
-            releaseRead();
-            List<IndexReplicationWindow> retiring = new ArrayList<>();
-            for (IndexReplicationState state : indexes) {
-                if (state.inFlightWindow != null) {
-                    retiring.add(state.inFlightWindow);
-                    state.inFlightWindow = null;
+        } finally {
+            // Unregister outside the lifecycle lock, even if resource cleanup failed.
+            if (unregister) {
+                onClose.run();
+            }
+        }
+    }
+
+    private void closeResources() {
+        scheduler.removeSourceWaits(this);
+        releaseRead();
+        List<IndexReplicationWindow> retiring = new ArrayList<>();
+        for (IndexReplicationState state : indexes) {
+            IndexReplicationWindow window = state.inFlightWindow;
+            if (window != null) {
+                state.inFlightWindow = null;
+                if (window.tryRetire()) {
+                    retiring.add(window);
                 }
             }
-            sendBuffer.retireWindows(retiring);
-            try {
-                sourceReader.close();
-            } finally {
-                readContext.close();
-            }
+        }
+        if (!retiring.isEmpty()) {
+            sendBuffer.removeWindowBatches(retiring);
+        }
+        try {
+            sourceReader.close();
+        } finally {
+            readContext.close();
         }
     }
 
@@ -192,7 +252,7 @@ final class IndexReplicator implements AutoCloseable {
                 // A retry consumes its turn only when the read starts.
                 return pending.plan.isRetry ? PollResult.RETRY_RESUMED : PollResult.HEALTHY;
             }
-            if (sendBuffer.requestCapacityWakeupIfInsufficient(1)) {
+            if (sendBuffer.budget().requestCapacityWakeupIfInsufficient(1)) {
                 return PollResult.IDLE;
             }
             long highWatermark = sourceReader.highWatermark();
@@ -308,7 +368,7 @@ final class IndexReplicator implements AutoCloseable {
                 && (sourceRetry.hasFailure() || index.retry.hasFailure()) == isRetry;
     }
 
-    private boolean hasFailure() {
+    boolean hasFailure() {
         if (sourceRetry.hasFailure()) {
             return true;
         }
@@ -366,7 +426,7 @@ final class IndexReplicator implements AutoCloseable {
             if (pending.blocked != null) {
                 Map.Entry<IndexReplicationState, Long> head =
                         pending.blocked.entrySet().iterator().next();
-                if (sendBuffer.requestCapacityWakeupIfInsufficient(head.getValue())) {
+                if (sendBuffer.budget().requestCapacityWakeupIfInsufficient(head.getValue())) {
                     return false;
                 }
                 selected = Collections.singletonList(head.getKey());
@@ -421,7 +481,7 @@ final class IndexReplicator implements AutoCloseable {
                 state.retryWindowEndOffset = window.windowEndOffset;
                 state.inFlightWindow = null;
                 state.retry.deferRetryAfterYield();
-                sendBuffer.retireWindows(Collections.singletonList(window));
+                sendBuffer.removeWindowBatches(Collections.singletonList(window));
                 released = true;
             }
         }
@@ -482,8 +542,8 @@ final class IndexReplicator implements AutoCloseable {
                     new IndexWindowBuilder(
                             state.encoder,
                             window,
-                            sendBuffer,
-                            IndexSendBuffer.PAGE_SIZE,
+                            sendBuffer.budget(),
+                            IndexBufferBudget.PAGE_SIZE,
                             maxTransportRequestBytes));
         }
         IndexWindowBuilder.build(
@@ -500,7 +560,7 @@ final class IndexReplicator implements AutoCloseable {
                         }
                         primaryRead.blocked.merge(state, required, Math::max);
                         scheduler.onCapacityBlocked(this);
-                        sendBuffer.requestCapacityWakeupIfInsufficient(required);
+                        sendBuffer.budget().requestCapacityWakeupIfInsufficient(required);
                     }
                     continue;
                 }
@@ -517,7 +577,8 @@ final class IndexReplicator implements AutoCloseable {
                         && (input.isByteLimited() || input.hasMoreInRange())
                         && state.adaptiveReadTargetBytes == primaryRead.readTargetBytes
                         && result.largestFrameBytes <= maxTransportRequestBytes / 2
-                        && result.reservation.retainedBytes() <= sendBuffer.capacityBytes() / 2) {
+                        && result.reservation.retainedBytes()
+                                <= sendBuffer.budget().capacityBytes() / 2) {
                     state.adaptiveReadTargetBytes =
                             (int) Math.min(sourceReadTargetBytes, 2L * primaryRead.readTargetBytes);
                 }
@@ -526,6 +587,14 @@ final class IndexReplicator implements AutoCloseable {
         } finally {
             builders.values().forEach(IndexWindowBuilder::close);
         }
+    }
+
+    private static int smallerReadBytes(List<LogRecordBatch> batches) {
+        int bytes = 0;
+        for (int position = 0; position < batches.size() / 2; position++) {
+            bytes += batches.get(position).sizeInBytes();
+        }
+        return bytes;
     }
 
     private void publish(IndexReplicationState state, IndexWindowBuilder result) {
@@ -540,7 +609,7 @@ final class IndexReplicator implements AutoCloseable {
 
     private void onBuildFailure(IndexReplicationState state, ReadResult input, Throwable failure) {
         if (failure instanceof RecordTooLargeException) {
-            int smaller = input.smallerReadBytes();
+            int smaller = smallerReadBytes(input.batches());
             if (smaller > 0) {
                 state.adaptiveReadTargetBytes = smaller;
                 return;

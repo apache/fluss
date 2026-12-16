@@ -18,8 +18,6 @@
 package org.apache.fluss.server.index;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.exception.RecordTooLargeException;
-import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
@@ -42,74 +40,43 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * Charges whole pages until batch removal or window retirement. Retirement immediately releases
- * accounted pages and unblocks the target bucket even with an RPC in flight. Claim identity and
- * window retirement fence late completions. Callbacks run outside the lock.
+ * Retirement unblocks the target bucket immediately. Unclaimed batches return their pages on
+ * removal. Claimed batches remain charged until the sender finishes with them.
  */
 @Internal
 @ThreadSafe
 final class IndexSendBuffer {
-    static final int PAGE_SIZE = 4096;
-
     @FunctionalInterface
     interface BucketScheduler {
         void scheduleBucket(TableBucket bucket, long delayNanos);
     }
 
-    private final long maxBufferBytes;
+    private final IndexBufferBudget budget;
     private final Object bufferLock = new Object();
 
     @GuardedBy("bufferLock")
     private final Map<TableBucket, BucketQueue> queues = new HashMap<>();
 
-    @GuardedBy("bufferLock")
-    private long reservedBytes;
-
-    @GuardedBy("bufferLock")
-    private boolean waitingForCapacity;
-
     private volatile BucketScheduler bucketScheduler = (bucket, delay) -> {};
-    private volatile Runnable capacityListener = () -> {};
 
     IndexSendBuffer(long maxBufferBytes) {
-        this.maxBufferBytes = maxBufferBytes;
+        this(new IndexBufferBudget(maxBufferBytes));
+    }
+
+    IndexSendBuffer(IndexBufferBudget budget) {
+        this.budget = budget;
+    }
+
+    IndexBufferBudget budget() {
+        return budget;
     }
 
     void setBucketScheduler(BucketScheduler scheduler) {
         bucketScheduler = checkNotNull(scheduler, "scheduler");
     }
 
-    void setCapacityListener(Runnable listener) {
-        capacityListener = checkNotNull(listener, "listener");
-    }
-
-    long capacityBytes() {
-        return maxBufferBytes;
-    }
-
-    long reservedBytes() {
-        synchronized (bufferLock) {
-            return reservedBytes;
-        }
-    }
-
-    boolean requestCapacityWakeupIfInsufficient(long requiredFreeBytes) {
-        checkArgument(requiredFreeBytes > 0, "Required bytes must be positive");
-        synchronized (bufferLock) {
-            if (reservedBytes <= maxBufferBytes - requiredFreeBytes) {
-                return false;
-            }
-            waitingForCapacity = true;
-            return true;
-        }
-    }
-
-    Reservation newReservation() {
-        return new Reservation();
-    }
-
     /** Transfers ownership once, before notifying any sender of the admitted window. */
-    void publishWindow(List<IndexBatch> batches, Reservation reservation) {
+    void publishWindow(List<IndexBatch> batches, IndexBufferBudget.Reservation reservation) {
         checkArgument(!batches.isEmpty(), "Missing window batches");
         IndexReplicationWindow window = batches.get(0).window;
         Set<TableBucket> targets = new HashSet<>();
@@ -122,20 +89,19 @@ final class IndexSendBuffer {
             retainedBytes += batch.retainedBytes;
             payloadBytes += batch.records.getBytesLength();
         }
-        reservation.checkTransfer(this, retainedBytes);
+        reservation.checkTransfer(budget, retainedBytes);
         window.admit(payloadBytes, targets);
         List<TableBucket> newHeads = null;
         synchronized (bufferLock) {
             for (IndexBatch batch : batches) {
                 BucketQueue queue =
                         queues.computeIfAbsent(batch.targetBucket, ignored -> new BucketQueue());
-                if (queue.batches.isEmpty()) {
+                if (queue.enqueue(batch)) {
                     if (newHeads == null) {
                         newHeads = new ArrayList<>();
                     }
                     newHeads.add(batch.targetBucket);
                 }
-                queue.batches.addLast(batch);
             }
             reservation.markTransferred();
         }
@@ -153,14 +119,12 @@ final class IndexSendBuffer {
         long delay;
         synchronized (bufferLock) {
             BucketQueue queue = queues.get(bucket);
-            if (queue == null || queue.claimed != null) {
+            if (queue == null || queue.hasClaimed()) {
                 return null;
             }
-            IndexBatch head = queue.batches.getFirst();
-            delay = head.window.remainingRetryDelayNanos();
+            delay = queue.headRetryDelayNanos();
             if (delay == 0) {
-                queue.claimed = head;
-                return head;
+                return queue.tryClaimHead();
             }
         }
         bucketScheduler.scheduleBucket(bucket, delay);
@@ -169,60 +133,62 @@ final class IndexSendBuffer {
 
     boolean removeClaimedBatch(IndexBatch batch) {
         TableBucket bucket = batch.targetBucket;
+        boolean wasClaimed;
         boolean more;
         synchronized (bufferLock) {
             BucketQueue queue = queues.get(bucket);
-            if (queue == null || queue.claimed != batch) {
-                return false;
-            }
-            queue.claimed = null;
-            queue.batches.removeFirst();
-            more = !queue.batches.isEmpty();
-            if (!more) {
+            wasClaimed = queue != null && queue.complete(batch);
+            more = wasClaimed && !queue.isEmpty();
+            if (wasClaimed && !more) {
                 queues.remove(bucket);
             }
         }
-        release(batch.retainedBytes);
+        budget.release(batch.takeRetainedBytesForRelease());
         if (more) {
             scheduleNow(bucket);
         }
-        return true;
+        return wasClaimed;
     }
 
     /** Returns true if the batch remains queued for retry. */
     boolean scheduleRetry(IndexBatch batch) {
         TableBucket bucket = batch.targetBucket;
+        boolean claimed;
         boolean active;
+        long delayNanos = 0;
         synchronized (bufferLock) {
             BucketQueue queue = queues.get(bucket);
-            if (queue == null || queue.claimed != batch) {
-                return false;
-            }
-            active = batch.window.recordFailure();
+            claimed = queue != null && queue.isClaimed(batch);
+            active = claimed && batch.window.recordFailure();
             if (active) {
-                queue.claimed = null;
+                delayNanos = batch.recordRetryFailure();
+                queue.retry(batch);
             }
+        }
+        if (!claimed) {
+            budget.release(batch.takeRetainedBytesForRelease());
+            return false;
         }
         if (!active) {
             removeClaimedBatch(batch);
             return false;
         }
-        bucketScheduler.scheduleBucket(bucket, batch.window.remainingRetryDelayNanos());
+        bucketScheduler.scheduleBucket(bucket, delayNanos);
         return true;
     }
 
-    void retireWindows(Collection<IndexReplicationWindow> windows) {
+    void removeWindowBatches(Collection<IndexReplicationWindow> windows) {
         Set<TableBucket> ready = new HashSet<>();
         long released = 0;
         for (IndexReplicationWindow window : windows) {
-            window.tryRetire();
+            checkState(!window.isActive(), "Window must be retired before removing batches");
             synchronized (bufferLock) {
                 for (TableBucket bucket : window.targetBuckets()) {
                     released += removeWindowBatch(bucket, window, ready);
                 }
             }
         }
-        release(released);
+        budget.release(released);
         ready.forEach(this::scheduleNow);
     }
 
@@ -233,123 +199,118 @@ final class IndexSendBuffer {
         if (queue == null) {
             return 0;
         }
-        for (Iterator<IndexBatch> iterator = queue.batches.iterator(); iterator.hasNext(); ) {
-            IndexBatch batch = iterator.next();
-            if (batch.window != window) {
-                continue;
-            }
-            boolean wasHead = batch == queue.batches.getFirst();
-            if (batch == queue.claimed) {
-                queue.claimed = null;
-            }
-            iterator.remove();
-            if (queue.batches.isEmpty()) {
-                queues.remove(bucket);
-                ready.remove(bucket);
-            } else if (wasHead) {
-                ready.add(bucket);
-            }
-            return batch.retainedBytes;
+        RemovedBatch removed = queue.removeWindow(window);
+        if (removed == null) {
+            return 0;
         }
-        return 0;
+        if (queue.isEmpty()) {
+            queues.remove(bucket);
+            ready.remove(bucket);
+        } else if (removed.wasHead) {
+            ready.add(bucket);
+        }
+        return removed.wasClaimed ? 0L : removed.batch.takeRetainedBytesForRelease();
     }
 
     void discardClaims() {
         List<IndexBatch> claims = new ArrayList<>();
         synchronized (bufferLock) {
             for (BucketQueue queue : queues.values()) {
-                if (queue.claimed != null) {
-                    claims.add(queue.claimed);
+                IndexBatch claim = queue.claimed();
+                if (claim != null) {
+                    claims.add(claim);
                 }
             }
         }
         claims.forEach(this::removeClaimedBatch);
     }
 
-    private void release(long bytes) {
-        if (bytes == 0) {
-            return;
-        }
-        synchronized (bufferLock) {
-            checkState(reservedBytes >= bytes, "Reserved bytes underflow");
-            reservedBytes -= bytes;
-            if (!waitingForCapacity) {
-                return;
-            }
-            waitingForCapacity = false;
-        }
-        capacityListener.run();
-    }
-
-    /** Owned by a single builder until publication or close. */
-    final class Reservation implements AutoCloseable {
-        private long windowBytes;
-        private boolean closed;
-
-        long retainedBytes() {
-            return windowBytes;
-        }
-
-        MemorySegment allocatePage(int pageSize) {
-            checkState(!closed, "Closed reservation");
-            checkArgument(pageSize > 0, "Page size must be positive");
-            if (windowBytes > maxBufferBytes - pageSize) {
-                throw new RecordTooLargeException(
-                        "Index window exceeds budget of " + maxBufferBytes + " bytes");
-            }
-            synchronized (bufferLock) {
-                if (reservedBytes > maxBufferBytes - pageSize) {
-                    throw new BufferFullException(windowBytes + pageSize);
-                }
-                reservedBytes += pageSize;
-            }
-            try {
-                MemorySegment page = MemorySegment.allocateHeapMemory(pageSize);
-                windowBytes += pageSize;
-                return page;
-            } catch (RuntimeException | Error failure) {
-                release(pageSize);
-                throw failure;
-            }
-        }
-
-        private void checkTransfer(IndexSendBuffer owner, long retainedBytes) {
-            checkState(
-                    !closed && owner == IndexSendBuffer.this && windowBytes == retainedBytes,
-                    "Reservation does not own the window pages");
-        }
-
-        private void markTransferred() {
-            closed = true;
-        }
-
-        /** Releases only pages not already transferred to the queue. */
-        @Override
-        public void close() {
-            if (!closed) {
-                closed = true;
-                release(windowBytes);
-            }
-        }
-    }
-
-    static final class BufferFullException extends RuntimeException {
-        private static final long serialVersionUID = 1L;
-        final long requiredFreeBytes;
-
-        private BufferFullException(long requiredFreeBytes) {
-            this.requiredFreeBytes = requiredFreeBytes;
-        }
-
-        /** Capacity contention is normal flow control. */
-        @Override
-        public Throwable fillInStackTrace() {
-            return this;
-        }
-    }
-
+    /** All queue operations are guarded by the enclosing buffer lock. */
     private static final class BucketQueue {
         private final Deque<IndexBatch> batches = new ArrayDeque<>();
         @Nullable private IndexBatch claimed;
+
+        boolean enqueue(IndexBatch batch) {
+            boolean becameHead = batches.isEmpty();
+            batches.addLast(batch);
+            return becameHead;
+        }
+
+        boolean hasClaimed() {
+            return claimed != null;
+        }
+
+        boolean isClaimed(IndexBatch batch) {
+            return claimed == batch;
+        }
+
+        boolean isEmpty() {
+            return batches.isEmpty();
+        }
+
+        @Nullable
+        IndexBatch claimed() {
+            return claimed;
+        }
+
+        long headRetryDelayNanos() {
+            return batches.getFirst().remainingRetryDelayNanos();
+        }
+
+        @Nullable
+        IndexBatch tryClaimHead() {
+            if (claimed != null || batches.isEmpty()) {
+                return null;
+            }
+            claimed = batches.getFirst();
+            return claimed;
+        }
+
+        boolean complete(IndexBatch batch) {
+            if (claimed != batch) {
+                return false;
+            }
+            claimed = null;
+            IndexBatch head = batches.removeFirst();
+            checkState(head == batch, "Claimed batch must be queue head");
+            return true;
+        }
+
+        boolean retry(IndexBatch batch) {
+            if (claimed != batch) {
+                return false;
+            }
+            claimed = null;
+            return true;
+        }
+
+        @Nullable
+        RemovedBatch removeWindow(IndexReplicationWindow window) {
+            for (Iterator<IndexBatch> iterator = batches.iterator(); iterator.hasNext(); ) {
+                IndexBatch batch = iterator.next();
+                if (batch.window == window) {
+                    boolean wasHead = batch == batches.getFirst();
+                    boolean wasClaimed = batch == claimed;
+                    if (wasClaimed) {
+                        claimed = null;
+                    }
+                    iterator.remove();
+                    return new RemovedBatch(batch, wasHead, wasClaimed);
+                }
+            }
+            return null;
+        }
+    }
+
+    private static final class RemovedBatch {
+        private final IndexBatch batch;
+        private final boolean wasHead;
+        private final boolean wasClaimed;
+
+        private RemovedBatch(IndexBatch batch, boolean wasHead, boolean wasClaimed) {
+            this.batch = batch;
+            this.wasHead = wasHead;
+            this.wasClaimed = wasClaimed;
+        }
     }
 }

@@ -26,7 +26,7 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.GenericRow;
-import org.apache.fluss.server.index.IndexSendBuffer.BufferFullException;
+import org.apache.fluss.server.index.IndexBufferBudget.BufferFullException;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -46,7 +46,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class IndexWindowBuilderTest {
     private static final TableBucket SOURCE = new TableBucket(1L, 0);
     private final TableInfo main = IndexReplicationTestUtils.table(1);
-    private final IndexSendBuffer buffer = new IndexSendBuffer(256);
+    private final IndexBufferBudget budget = new IndexBufferBudget(256);
 
     @Test
     void testRollbackAfterPartialFanout() throws Exception {
@@ -64,9 +64,9 @@ class IndexWindowBuilderTest {
             assertThat(((BufferFullException) split.failure).requiredFreeBytes).isEqualTo(256L);
             assertThat(single.failure).isNull();
             assertThat(single.batches).hasSize(1);
-            assertThat(buffer.reservedBytes()).isEqualTo(single.batches.get(0).retainedBytes);
+            assertThat(budget.reservedBytes()).isEqualTo(single.batches.get(0).retainedBytes);
         }
-        assertThat(buffer.reservedBytes()).isZero();
+        assertThat(budget.reservedBytes()).isZero();
     }
 
     @ParameterizedTest
@@ -78,7 +78,7 @@ class IndexWindowBuilderTest {
                 IndexWindowBuilder async = target(encoder(1, 1))) {
             assertThatThrownBy(() -> build(sync, async, invalid, 2))
                     .isInstanceOf(CorruptMessageException.class);
-            assertThat(buffer.reservedBytes()).isZero();
+            assertThat(budget.reservedBytes()).isZero();
         }
     }
 
@@ -94,7 +94,7 @@ class IndexWindowBuilderTest {
 
     private IndexWindowBuilder target(IndexReplicationEncoder encoder) {
         return new IndexWindowBuilder(
-                encoder, createWindow(SOURCE, 2, (owner, bytes) -> {}), buffer, 128, 4096);
+                encoder, createWindow(SOURCE, 2, (owner, bytes) -> {}), budget, 128, 4096);
     }
 
     private void build(

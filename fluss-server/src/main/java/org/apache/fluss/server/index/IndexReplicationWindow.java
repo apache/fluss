@@ -81,8 +81,12 @@ final class IndexReplicationWindow {
         return !terminal;
     }
 
-    long remainingRetryDelayNanos() {
-        return retryState.remainingDelayNanos();
+    long nextBatchBackoffNanos(long attempt) {
+        return retryState.backoffNanos(attempt);
+    }
+
+    long nowNanos() {
+        return retryState.nowNanos();
     }
 
     /** Unlike retry history, this flag applies only to the current payload. */

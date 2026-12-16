@@ -49,6 +49,14 @@ final class IndexReplicationRetryState {
         deadlineNanos = clock.nanoseconds();
     }
 
+    long backoffNanos(long attempt) {
+        return TimeUnit.MILLISECONDS.toNanos(backoff.backoff(attempt));
+    }
+
+    long nowNanos() {
+        return clock.nanoseconds();
+    }
+
     /** Coalesce failures of sibling buckets within one backoff window. */
     synchronized void onFailure() {
         long now = clock.nanoseconds();

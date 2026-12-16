@@ -17,42 +17,18 @@
 
 package org.apache.fluss.server.index;
 
-import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.server.index.IndexReplicator.PollResult;
-
-import org.apache.commons.collections4.map.LinkedMap;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import javax.annotation.Nullable;
 
 import java.util.Collections;
-import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
-/**
- * Worker-local rotation with node-wide input admission and contended construction protection.
- *
- * <p>Schedules reader work without owning replication progress or payload resources.
- */
+/** Coordinates read admission and contended buffer capacity across all reader workers. */
 final class IndexReplicationScheduler {
-
-    private static final Logger LOG = LoggerFactory.getLogger(IndexReplicationScheduler.class);
-
-    private final ConcurrentMap<Integer, WorkerState> workers = new ConcurrentHashMap<>();
-    private final ConcurrentMap<IndexReplicator, SourceSchedulingState> sources =
-            new ConcurrentHashMap<>();
-
-    private final Object capacityLock = new Object();
     private final int maxAdmittedSources;
     private final Set<IndexReplicator> readAdmittedSources =
             Collections.newSetFromMap(new IdentityHashMap<>());
@@ -70,271 +46,54 @@ final class IndexReplicationScheduler {
         this.maxAdmittedSources = maxAdmittedSources;
     }
 
-    void register(int workerId, IndexReplicator source) {
-        WorkerState worker = workers.computeIfAbsent(workerId, ignored -> new WorkerState());
-        synchronized (worker) {
-            TableBucket bucket = source.sourceBucket();
-            TableSources table =
-                    worker.tables.computeIfAbsent(bucket.getTableId(), TableSources::new);
-            checkState(!table.sources.containsKey(bucket), "Source already registered: %s", bucket);
-            SourceSchedulingState state = new SourceSchedulingState(source, table);
-            sources.put(source, state);
-            table.sources.put(bucket, state);
-            worker.sourceCount++;
-        }
-        source.wakeup();
-    }
-
-    void unregister(int workerId, IndexReplicator expectedSource) {
-        WorkerState worker = workers.get(workerId);
-        if (worker == null) {
-            return;
-        }
-        synchronized (worker) {
-            TableSources table = worker.tables.get(expectedSource.sourceBucket().getTableId());
-            SourceSchedulingState state =
-                    table == null ? null : table.sources.get(expectedSource.sourceBucket());
-            if (state == null || state.replicator != expectedSource) {
-                return;
-            }
-            removeTableSource(worker, table, state);
-            sources.remove(expectedSource);
-            worker.sourceCount--;
-            if (table.sources.isEmpty()) {
-                if (worker.scanTable == table) {
-                    advanceTable(worker);
-                }
-                worker.tables.remove(table.tableId);
-                worker.remainingTables.remove(table);
-            }
-        }
-        removeSourceWaits(expectedSource);
-        synchronized (capacityLock) {
-            removeReadWaitLocked(expectedSource);
-        }
-    }
-
-    /** Performs a bounded scan, stopping after the first actual read or construction attempt. */
-    boolean poll(int workerId) {
-        WorkerState worker = workers.get(workerId);
-        if (worker == null) {
+    synchronized boolean tryAcquireReadSlot(IndexReplicator source) {
+        if (source.isClosed()) {
             return false;
         }
-        synchronized (worker) {
-            finishRound(worker);
-            startRound(worker);
-        }
-        IndexReplicator preferred = refreshCapacityWaiter();
-        boolean preferRetry = worker.retryTurnOwed;
-        if (pollOrder(worker, preferred, preferRetry)) {
+        if (readAdmittedSources.contains(source)) {
             return true;
         }
-        // If no healthy work can start, retries need not wait for their turn.
-        synchronized (worker) {
-            if (preferRetry || worker.deferredRetrySources.isEmpty()) {
-                return false;
-            }
+        if (readWaitersByTable.isEmpty() && readAdmittedSources.size() < maxAdmittedSources) {
+            return readAdmittedSources.add(source);
         }
-        return pollOrder(worker, preferred, true);
-    }
-
-    private boolean pollOrder(
-            WorkerState worker, @Nullable IndexReplicator preferred, boolean preferRetry) {
-        SourceSchedulingState priority = preferred == null ? null : sources.get(preferred);
-        synchronized (worker) {
-            worker.scanTable =
-                    worker.tables.isEmpty() ? null : worker.tables.get(worker.tables.firstKey());
-            worker.lastScannedSource = null;
-            worker.scanRemaining = worker.sourceCount;
-            if (priority != null && worker.tables.get(priority.table.tableId) != priority.table) {
-                priority = null;
-            }
-            if (priority == null && preferRetry && !worker.deferredRetrySources.isEmpty()) {
-                priority = worker.deferredRetrySources.iterator().next();
-                worker.deferredRetrySources.remove(priority);
-            }
-        }
-        SourceSchedulingState state = priority == null ? nextSource(worker, null) : priority;
-        while (state != null) {
-            if (sources.get(state.replicator) == state) {
-                try {
-                    PollResult result = state.replicator.poll(preferRetry);
-                    if (result != PollResult.IDLE && recordPollResult(worker, state, result)) {
-                        return true;
-                    }
-                } catch (RuntimeException failure) {
-                    LOG.error(
-                            "Error polling index replicator for {}",
-                            state.replicator.sourceBucket(),
-                            failure);
-                }
-            }
-            state = nextSource(worker, priority);
-        }
+        readWaitersByTable
+                .computeIfAbsent(
+                        source.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
+                .add(source);
         return false;
-    }
-
-    private boolean recordPollResult(
-            WorkerState worker, SourceSchedulingState state, PollResult result) {
-        synchronized (worker) {
-            if (sources.get(state.replicator) != state) {
-                return false;
-            }
-            if (result == PollResult.RETRY_DEFERRED
-                    || result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
-                worker.deferredRetrySources.add(state);
-                if (result == PollResult.RETRY_DEFERRED) {
-                    return false;
-                }
-            }
-            TableBucket bucket = state.replicator.sourceBucket();
-            state.table.sources.remove(bucket);
-            state.table.sources.put(bucket, state);
-            worker.tables.remove(state.table.tableId);
-            worker.tables.put(state.table.tableId, state.table);
-            if (result == PollResult.RETRY_STARTED) {
-                worker.deferredRetrySources.remove(state);
-                worker.retryTurnOwed = false;
-            } else if (result == PollResult.HEALTHY
-                    || result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
-                startRound(worker);
-                worker.roundHadHealthyWork = true;
-                worker.remainingTables.remove(state.table);
-                finishRound(worker);
-            }
-            return true;
-        }
-    }
-
-    @Nullable
-    private static SourceSchedulingState nextSource(
-            WorkerState worker, @Nullable SourceSchedulingState priority) {
-        synchronized (worker) {
-            while (worker.scanTable != null) {
-                TableSources table = worker.scanTable;
-                TableBucket bucket =
-                        worker.lastScannedSource == null
-                                ? table.sources.firstKey()
-                                : table.sources.nextKey(worker.lastScannedSource);
-                if (bucket == null) {
-                    // No ordinary work attempt was available in this table during the bounded scan.
-                    worker.remainingTables.remove(table);
-                    finishRound(worker);
-                    advanceTable(worker);
-                    continue;
-                }
-                if (worker.scanRemaining-- <= 0) {
-                    return null;
-                }
-                worker.lastScannedSource = bucket;
-                SourceSchedulingState source = table.sources.get(bucket);
-                if (source != priority) {
-                    return source;
-                }
-            }
-            return null;
-        }
-    }
-
-    private static void startRound(WorkerState worker) {
-        if (!worker.roundOpen && !worker.tables.isEmpty()) {
-            // Capture membership, not readiness: every source is still checked by its real poll.
-            worker.remainingTables.addAll(worker.tables.values());
-            worker.roundHadHealthyWork = false;
-            worker.roundOpen = true;
-        }
-    }
-
-    private static void finishRound(WorkerState worker) {
-        if (worker.roundOpen && worker.remainingTables.isEmpty()) {
-            worker.retryTurnOwed |= worker.roundHadHealthyWork;
-            worker.roundOpen = false;
-        }
-    }
-
-    private static void removeTableSource(
-            WorkerState worker, TableSources table, SourceSchedulingState source) {
-        TableBucket bucket = source.replicator.sourceBucket();
-        if (worker.scanTable == table && bucket.equals(worker.lastScannedSource)) {
-            // Resume after the predecessor when the last visited source is removed.
-            worker.lastScannedSource = table.sources.previousKey(bucket);
-        }
-        worker.deferredRetrySources.remove(source);
-        table.sources.remove(bucket);
-    }
-
-    private static void advanceTable(WorkerState worker) {
-        Long next = worker.tables.nextKey(worker.scanTable.tableId);
-        worker.scanTable = next == null ? null : worker.tables.get(next);
-        worker.lastScannedSource = null;
-    }
-
-    boolean tryAcquireReadSlot(IndexReplicator source) {
-        synchronized (capacityLock) {
-            if (!sources.containsKey(source) || source.isClosed()) {
-                return false;
-            }
-            if (readAdmittedSources.contains(source)) {
-                return true;
-            }
-            if (readWaitersByTable.isEmpty() && readAdmittedSources.size() < maxAdmittedSources) {
-                readAdmittedSources.add(source);
-                return true;
-            }
-            readWaitersByTable
-                    .computeIfAbsent(
-                            source.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
-                    .add(source);
-            return false;
-        }
     }
 
     /** A capacity retry keeps its read slot. */
     void releaseReadSlot(IndexReplicator source) {
-        IndexReplicator next;
-        synchronized (capacityLock) {
+        IndexReplicator next = null;
+        synchronized (this) {
             if (capacityContended && isWaitingLocked(source)) {
                 return;
             }
             if (!readAdmittedSources.remove(source)) {
-                removeReadWaitLocked(source);
+                long id = source.sourceBucket().getTableId();
+                Set<IndexReplicator> waiting = readWaitersByTable.get(id);
+                if (waiting != null && waiting.remove(source) && waiting.isEmpty()) {
+                    readWaitersByTable.remove(id);
+                }
                 return;
             }
-            next = grantReadSlotLocked();
+            while (!readWaitersByTable.isEmpty()) {
+                Long tableId = readWaitersByTable.keySet().iterator().next();
+                LinkedHashSet<IndexReplicator> queue = readWaitersByTable.remove(tableId);
+                IndexReplicator candidate = queue.iterator().next();
+                queue.remove(candidate);
+                if (!queue.isEmpty()) {
+                    readWaitersByTable.put(tableId, queue);
+                }
+                if (!candidate.isClosed()) {
+                    readAdmittedSources.add(candidate);
+                    next = candidate;
+                    break;
+                }
+            }
         }
         wake(next);
-    }
-
-    @Nullable
-    private IndexReplicator grantReadSlotLocked() {
-        while (!readWaitersByTable.isEmpty()) {
-            Map.Entry<Long, LinkedHashSet<IndexReplicator>> entry =
-                    readWaitersByTable.entrySet().iterator().next();
-            long tableId = entry.getKey();
-            LinkedHashSet<IndexReplicator> queue = entry.getValue();
-            IndexReplicator source = queue.iterator().next();
-            queue.remove(source);
-            readWaitersByTable.remove(tableId);
-            if (!queue.isEmpty()) {
-                readWaitersByTable.put(tableId, queue);
-            }
-            if (sources.containsKey(source) && !source.isClosed()) {
-                readAdmittedSources.add(source);
-                return source;
-            }
-        }
-        return null;
-    }
-
-    private void removeReadWaitLocked(IndexReplicator source) {
-        LinkedHashSet<IndexReplicator> queue =
-                readWaitersByTable.get(source.sourceBucket().getTableId());
-        if (queue != null) {
-            queue.remove(source);
-            if (queue.isEmpty()) {
-                readWaitersByTable.remove(source.sourceBucket().getTableId());
-            }
-        }
     }
 
     boolean isCapacityContended() {
@@ -346,7 +105,7 @@ final class IndexReplicationScheduler {
             return true;
         }
         IndexReplicator wake;
-        synchronized (capacityLock) {
+        synchronized (this) {
             wake = selectCapacityWaiterLocked();
             if (wake == source) {
                 protectedForBuild = true;
@@ -362,8 +121,8 @@ final class IndexReplicationScheduler {
 
     void onCapacityBlocked(IndexReplicator wait) {
         IndexReplicator wake;
-        synchronized (capacityLock) {
-            if (!sources.containsKey(wait) || wait.isClosed()) {
+        synchronized (this) {
+            if (wait.isClosed()) {
                 return;
             }
             capacityWaitsByTable
@@ -371,7 +130,6 @@ final class IndexReplicationScheduler {
                             wait.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
                     .add(wait);
             capacityContended = true;
-            // Only a retry can lose protection. Siblings from the first build share one turn.
             if (protectedForBuild) {
                 clearSelectionLocked(wait);
             }
@@ -393,7 +151,7 @@ final class IndexReplicationScheduler {
             return;
         }
         IndexReplicator wake;
-        synchronized (capacityLock) {
+        synchronized (this) {
             long id = source.sourceBucket().getTableId();
             LinkedHashSet<IndexReplicator> table = capacityWaitsByTable.get(id);
             if (table == null || !table.remove(source)) {
@@ -403,11 +161,10 @@ final class IndexReplicationScheduler {
             if (more) {
                 table.add(source);
             }
-            if (table.isEmpty() || rotate) {
+            if (table.isEmpty()) {
                 capacityWaitsByTable.remove(id);
-                if (!table.isEmpty()) {
-                    capacityWaitsByTable.put(id, table);
-                }
+            } else if (rotate) {
+                capacityWaitsByTable.put(id, capacityWaitsByTable.remove(id));
             }
             clearSelectionLocked(source);
             capacityContended = !capacityWaitsByTable.isEmpty();
@@ -424,16 +181,24 @@ final class IndexReplicationScheduler {
     private void clearSelectionLocked(IndexReplicator source) {
         if (nextCapacityWaiter == source) {
             nextCapacityWaiter = null;
-            protectedForBuild = false;
+            if (protectedForBuild) {
+                protectedForBuild = false;
+                // Other completed reads may be waiting only for this protected build to end.
+                for (IndexReplicator reader : readAdmittedSources) {
+                    if (reader != source) {
+                        reader.wakeup();
+                    }
+                }
+            }
         }
     }
 
     @Nullable
-    private IndexReplicator refreshCapacityWaiter() {
+    IndexReplicator refreshCapacityWaiter() {
         if (!capacityContended) {
             return null;
         }
-        synchronized (capacityLock) {
+        synchronized (this) {
             return selectCapacityWaiterLocked();
         }
     }
@@ -441,14 +206,14 @@ final class IndexReplicationScheduler {
     @Nullable
     private IndexReplicator selectCapacityWaiterLocked() {
         if (nextCapacityWaiter != null) {
-            if (canResumeBuild(nextCapacityWaiter)) {
+            if (nextCapacityWaiter.canResumeBuild()) {
                 return nextCapacityWaiter;
             }
             clearSelectionLocked(nextCapacityWaiter);
         }
         for (Set<IndexReplicator> table : capacityWaitsByTable.values()) {
             for (IndexReplicator source : table) {
-                if (canResumeBuild(source)) {
+                if (source.canResumeBuild()) {
                     nextCapacityWaiter = source;
                     return source;
                 }
@@ -457,46 +222,9 @@ final class IndexReplicationScheduler {
         return null;
     }
 
-    private boolean canResumeBuild(IndexReplicator source) {
-        return sources.containsKey(source) && source.canResumeBuild();
-    }
-
     private static void wake(@Nullable IndexReplicator source) {
         if (source != null) {
             source.wakeup();
-        }
-    }
-
-    private static final class WorkerState {
-        private final LinkedMap<Long, TableSources> tables = new LinkedMap<>();
-        private final Set<TableSources> remainingTables = new HashSet<>();
-        // Healthy service can move a table behind the same failing source every round.
-        private final Set<SourceSchedulingState> deferredRetrySources = new LinkedHashSet<>();
-        @Nullable private TableSources scanTable;
-        @Nullable private TableBucket lastScannedSource;
-        private int sourceCount;
-        private int scanRemaining;
-        private boolean roundOpen;
-        private boolean roundHadHealthyWork;
-        private boolean retryTurnOwed;
-    }
-
-    private static final class TableSources {
-        private final long tableId;
-        private final LinkedMap<TableBucket, SourceSchedulingState> sources = new LinkedMap<>();
-
-        private TableSources(long tableId) {
-            this.tableId = tableId;
-        }
-    }
-
-    private static final class SourceSchedulingState {
-        private final IndexReplicator replicator;
-        private final TableSources table;
-
-        private SourceSchedulingState(IndexReplicator source, TableSources table) {
-            this.replicator = source;
-            this.table = table;
         }
     }
 }

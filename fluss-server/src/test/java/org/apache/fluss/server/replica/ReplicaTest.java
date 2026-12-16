@@ -151,6 +151,7 @@ import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObje
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
 import static org.apache.fluss.testutils.DataTestUtils.getKeyValuePairs;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -860,6 +861,29 @@ final class ReplicaTest extends ReplicaTestBase {
                 .withSchema(DATA2_ROW_TYPE)
                 .withSchemaGetter(schemaGetter)
                 .isEqualTo(expected);
+    }
+
+    @Test
+    void testStalledIndexStopsOnDemotion() throws Exception {
+        Replica replica = makeIndexedLeader();
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k", new Object[] {1, "v"})));
+        Gauge<?> stalled =
+                (Gauge<?>)
+                        replica.tableMetrics()
+                                .getIndexReplicationMetricGroup("by_b")
+                                .getMetrics()
+                                .get(MetricNames.INDEX_REPLICATION_MAX_NO_PROGRESS_TIME_MS);
+        waitUntil(
+                () -> {
+                    manualClock.advanceTime(60, TimeUnit.SECONDS);
+                    return stalled.getValue().equals(60000L);
+                },
+                Duration.ofSeconds(5),
+                "The high watermark did not start the index stall timer");
+        replica.logIfIndexReplicationStalled();
+
+        makeKvReplicaAsFollower(replica, INITIAL_LEADER_EPOCH + 1);
+        assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
     }
 
     @Test

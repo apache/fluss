@@ -165,7 +165,7 @@ class IndexReplicationITCase {
                                 IndexSender.leaderResolver(
                                         cluster.getTabletServerById(0).getMetadataCache()),
                                 cluster::newTabletServerClientForNode,
-                                () -> {},
+                                ignored -> {},
                                 cluster.getTabletServerById(0),
                                 1,
                                 65536,
@@ -180,7 +180,12 @@ class IndexReplicationITCase {
                 IndexReplicationWindow window =
                         createWindow(bucket, end, (owner, bytes) -> ack.complete(bytes));
                 try (IndexWindowBuilder result =
-                        new IndexWindowBuilder(encoder, window, buffer, 4096, 65536)) {
+                        new IndexWindowBuilder(
+                                encoder,
+                                window,
+                                buffer.budget(),
+                                IndexBufferBudget.PAGE_SIZE,
+                                65536)) {
                     IndexWindowBuilder.build(
                             bucket, context, input, Collections.singletonList(result), 10000);
                     assertThat(result.failure).isNull();

@@ -170,56 +170,43 @@ final class IndexSourceReader implements AutoCloseable {
 
     private void readRemote(ReadResult result, long handoff) throws Exception {
         // Acquire on the executor so a queued task never owns a fetcher during shutdown.
-        IdleRemoteSession previous = sessions.take(this);
+        RemoteLogSession session = sessions.take(this);
         if (closed) {
-            if (previous != null) {
-                previous.fetcher.close();
+            if (session != null) {
+                session.close();
             }
             return;
         }
-        if (previous != null
-                && (previous.nextOffset != result.nextOffset || previous.handoff != handoff)) {
-            previous.fetcher.close();
-            previous = null;
+        if (session != null && !session.canResume(result.nextOffset, handoff)) {
+            session.close();
+            session = null;
         }
-        RemoteLogFetcher fetcher = previous == null ? remoteFactory.get() : previous.fetcher;
-        IdleRemoteSession continuation = null;
+        if (session == null) {
+            session = RemoteLogSession.open(remoteFactory.get(), result.nextOffset, handoff);
+        }
+        boolean keepSession = false;
         try {
-            long end = Math.min(handoff, result.readEndOffset);
-            Iterator<LogRecordBatch> iterator =
-                    previous == null
-                            ? fetcher.fetch(result.nextOffset, handoff).iterator()
-                            : previous.iterator;
-            LogRecordBatch overflow =
-                    result.collect(iterator, previous == null ? null : previous.bufferedBatch, end);
-            if (result.nextOffset < end) {
-                if (!result.isByteLimited()) {
-                    throw result.corruption("Missing remote batch at " + result.nextOffset);
-                }
-                continuation =
-                        new IdleRemoteSession(
-                                fetcher, iterator, overflow, result.nextOffset, handoff);
-            }
+            keepSession = session.readInto(result);
         } finally {
-            if (continuation == null) {
-                fetcher.close();
+            if (keepSession) {
+                sessions.release(this, session);
             } else {
-                sessions.release(this, continuation);
+                session.close();
             }
         }
     }
 
     private void closeIdleSession() {
-        IdleRemoteSession session = sessions.take(this);
+        RemoteLogSession session = sessions.take(this);
         if (session != null) {
-            session.fetcher.close();
+            session.close();
         }
     }
 
     /** Node-wide bound on idle downloads. An active reader owns its fetcher exclusively. */
     static final class RemoteSessions {
         private final int limit;
-        private final LinkedHashMap<IndexSourceReader, IdleRemoteSession> idle =
+        private final LinkedHashMap<IndexSourceReader, RemoteLogSession> idle =
                 new LinkedHashMap<>();
 
         RemoteSessions(int limit) {
@@ -227,12 +214,12 @@ final class IndexSourceReader implements AutoCloseable {
         }
 
         @Nullable
-        private synchronized IdleRemoteSession take(IndexSourceReader reader) {
+        private synchronized RemoteLogSession take(IndexSourceReader reader) {
             return idle.remove(reader);
         }
 
-        private void release(IndexSourceReader reader, IdleRemoteSession session) {
-            IdleRemoteSession discarded;
+        private void release(IndexSourceReader reader, RemoteLogSession session) {
+            RemoteLogSession discarded;
             synchronized (this) {
                 if (reader.closed) {
                     discarded = session;
@@ -244,7 +231,7 @@ final class IndexSourceReader implements AutoCloseable {
                     discarded = idle.remove(idle.keySet().iterator().next());
                 }
             }
-            discarded.fetcher.close();
+            discarded.close();
         }
     }
 
@@ -253,24 +240,56 @@ final class IndexSourceReader implements AutoCloseable {
         Iterable<LogRecordBatch> read(long offset, int readTargetBytes) throws IOException;
     }
 
-    private static final class IdleRemoteSession {
+    private static final class RemoteLogSession implements AutoCloseable {
         private final RemoteLogFetcher fetcher;
         private final Iterator<LogRecordBatch> iterator;
-        @Nullable private final LogRecordBatch bufferedBatch;
-        private final long nextOffset;
+        @Nullable private LogRecordBatch bufferedBatch;
+        private long nextOffset;
         private final long handoff;
 
-        private IdleRemoteSession(
+        private RemoteLogSession(
                 RemoteLogFetcher fetcher,
                 Iterator<LogRecordBatch> iterator,
-                @Nullable LogRecordBatch bufferedBatch,
-                long nextOffset,
+                long startOffset,
                 long handoff) {
             this.fetcher = fetcher;
             this.iterator = iterator;
-            this.bufferedBatch = bufferedBatch;
-            this.nextOffset = nextOffset;
+            this.nextOffset = startOffset;
             this.handoff = handoff;
+        }
+
+        static RemoteLogSession open(RemoteLogFetcher fetcher, long startOffset, long handoff)
+                throws Exception {
+            try {
+                Iterator<LogRecordBatch> iterator = fetcher.fetch(startOffset, handoff).iterator();
+                return new RemoteLogSession(fetcher, iterator, startOffset, handoff);
+            } catch (Throwable failure) {
+                fetcher.close();
+                throw failure;
+            }
+        }
+
+        boolean canResume(long offset, long handoff) {
+            return nextOffset == offset && this.handoff == handoff;
+        }
+
+        /** Returns whether the next read can continue this download. */
+        boolean readInto(ReadResult result) {
+            long end = Math.min(handoff, result.readEndOffset);
+            bufferedBatch = result.collect(iterator, bufferedBatch, end);
+            nextOffset = result.nextOffset;
+            if (nextOffset < end) {
+                if (!result.isByteLimited()) {
+                    throw result.corruption("Missing remote batch at " + nextOffset);
+                }
+                return true;
+            }
+            return false;
+        }
+
+        @Override
+        public void close() {
+            fetcher.close();
         }
     }
 
@@ -301,14 +320,6 @@ final class IndexSourceReader implements AutoCloseable {
 
         long bytes() {
             return bytesRead;
-        }
-
-        int smallerReadBytes() {
-            int bytes = 0;
-            for (int position = 0; position < batches.size() / 2; position++) {
-                bytes += batches.get(position).sizeInBytes();
-            }
-            return bytes;
         }
 
         boolean isByteLimited() {

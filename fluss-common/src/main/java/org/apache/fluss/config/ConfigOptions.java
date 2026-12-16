@@ -987,13 +987,13 @@ public class ConfigOptions {
                     .withDescription(
                             "Number of reader workers and maximum concurrent source read/build cycles per TabletServer. Must be positive.");
 
-    /** Soft WAL read target for one replication window. */
+    /** Soft WAL read target for each index replication cycle. */
     public static final ConfigOption<MemorySize> INDEX_REPLICATION_SOURCE_MAX_BYTES =
             key("index.replication.source.max-bytes")
                     .memoryType()
                     .defaultValue(MemorySize.parse("8mb"))
                     .withDescription(
-                            "Source WAL bytes per window (1 to 2147483647). The first complete batch may exceed this target.");
+                            "The target number of bytes to read from a source bucket's committed WAL in each index replication cycle. The first complete WAL batch is always included, even if it exceeds this target. Valid values range from 1 to 2147483647 bytes.");
 
     /** Workers dispatching encoded index batches. */
     public static final ConfigOption<Integer> INDEX_REPLICATION_SENDER_THREADS =

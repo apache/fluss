@@ -51,7 +51,6 @@ import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
@@ -407,18 +406,15 @@ final class ServerConnection {
                 }
             }
 
-            InflightRequest inflight =
-                    new InflightRequest(
-                            apiKey.id, version, requestCount++, rawRequest, responseFuture);
-            inflightRequests.put(inflight.requestId, inflight);
-
-            // TODO: maybe we need to add timeout for the inflight requests
+            int requestId = requestCount++;
             ByteBuf byteBuf = null;
             try {
-                byteBuf = inflight.toByteBuf(channel.alloc());
+                byteBuf =
+                        MessageCodec.encodeRequest(
+                                channel.alloc(), apiKey.id, version, requestId, rawRequest);
                 connectionMetrics.updateMetricsBeforeSendRequest(apiKey, rawRequest.totalSize());
             } catch (Throwable t) {
-                LOG.error("Failed to encode request for '{}'.", ApiKeys.forId(inflight.apiKey), t);
+                LOG.error("Failed to encode request for '{}'.", apiKey, t);
                 if (byteBuf != null) {
                     try {
                         byteBuf.release();
@@ -428,20 +424,18 @@ final class ServerConnection {
                         }
                     }
                 }
-                inflightRequests.remove(inflight.requestId);
                 if (t instanceof Error) {
                     responseFuture.completeExceptionally(t);
                     return responseFuture;
                 }
                 responseFuture.completeExceptionally(
                         new FlussRuntimeException(
-                                String.format(
-                                        "Failed to encode request for '%s'",
-                                        ApiKeys.forId(inflight.apiKey)),
-                                t));
+                                String.format("Failed to encode request for '%s'", apiKey), t));
                 return responseFuture;
             }
 
+            InflightRequest inflight = new InflightRequest(apiKey.id, requestId, responseFuture);
+            inflightRequests.put(requestId, inflight);
             channel.writeAndFlush(byteBuf)
                     .addListener(
                             (ChannelFutureListener)
@@ -722,30 +716,16 @@ final class ServerConnection {
 
     /** A request has been sent to server but waiting for response. */
     private static class InflightRequest {
-
         final short apiKey;
-        final short apiVersion;
         final int requestId;
-        final ApiMessage request;
         final long requestStartTime;
         final CompletableFuture<ApiMessage> responseFuture;
 
-        InflightRequest(
-                short apiKey,
-                short apiVersion,
-                int requestId,
-                ApiMessage request,
-                CompletableFuture<ApiMessage> responseFuture) {
+        InflightRequest(short apiKey, int requestId, CompletableFuture<ApiMessage> responseFuture) {
             this.apiKey = apiKey;
-            this.apiVersion = apiVersion;
             this.requestId = requestId;
-            this.request = request;
             this.responseFuture = responseFuture;
             this.requestStartTime = System.currentTimeMillis();
-        }
-
-        ByteBuf toByteBuf(ByteBufAllocator allocator) {
-            return MessageCodec.encodeRequest(allocator, apiKey, apiVersion, requestId, request);
         }
     }
 

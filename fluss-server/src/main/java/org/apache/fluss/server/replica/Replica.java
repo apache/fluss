@@ -66,7 +66,7 @@ import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.index.IndexReplicationManager;
-import org.apache.fluss.server.index.IndexReplicationSupervisor;
+import org.apache.fluss.server.index.IndexReplicator;
 import org.apache.fluss.server.kv.IndexReplicationApplier;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
@@ -186,7 +186,8 @@ public final class Replica {
     private final LogManager logManager;
     private final LogTablet logTablet;
     @Nullable private final KvReplicaWatermarks kvWatermarks;
-    @Nullable private final IndexReplicationSupervisor indexReplicationSupervisor;
+    @Nullable private final IndexReplicationManager indexReplicationManager;
+    private final AtomicReference<IndexReplicator> indexReplicator = new AtomicReference<>();
 
     private final long replicaMaxLagTime;
     /** A closeable registry to register all registered {@link Closeable}s. */
@@ -331,14 +332,7 @@ public final class Replica {
                 isKvTable()
                         ? new KvReplicaWatermarks(logTablet, tableInfo.getSchema(), watermarkReader)
                         : null;
-        indexReplicationSupervisor =
-                hasIndexes() && indexReplicationManager != null
-                        ? indexReplicationManager.createSupervisor(
-                                logTablet,
-                                schemaGetter,
-                                this::updateIndexProgress,
-                                bucketMetricGroup.getTableMetricGroup())
-                        : null;
+        this.indexReplicationManager = indexReplicationManager;
         this.remoteDataDir = remoteDataDir;
         this.clock = clock;
         this.remoteLogManager = remoteLogManager;
@@ -435,15 +429,21 @@ public final class Replica {
         return offset >= 0 && isLeader() ? Math.min(logTablet.getHighWatermark(), offset) : -1L;
     }
 
+    private boolean isIndexReplicationEnabled() {
+        return hasIndexes() && indexReplicationManager != null;
+    }
+
     void logIfIndexReplicationStalled() {
-        if (indexReplicationSupervisor != null) {
-            indexReplicationSupervisor.logIfStalled();
+        IndexReplicator replicator = indexReplicator.get();
+        if (replicator != null) {
+            replicator.logIfStalled();
         }
     }
 
     void stopIndexReplication() {
-        if (indexReplicationSupervisor != null) {
-            indexReplicationSupervisor.stop();
+        IndexReplicator replicator = indexReplicator.getAndSet(null);
+        if (replicator != null) {
+            replicator.close();
         }
     }
 
@@ -609,7 +609,7 @@ public final class Replica {
                             int requestLeaderEpoch = data.getLeaderEpoch();
                             boolean activate = requiresLeaderActivation(requestLeaderEpoch);
                             if (activate
-                                    && indexReplicationSupervisor != null
+                                    && isIndexReplicationEnabled()
                                     && indexTables.size()
                                             != tableInfo.getSchema().getIndexes().size()) {
                                 // Fence the old leader but allow another activation at this epoch.
@@ -924,8 +924,18 @@ public final class Replica {
         }
         try {
             kvWatermarks.onLeaderActivated(restoreStartOffset);
-            if (indexReplicationSupervisor != null) {
-                indexReplicationSupervisor.start(tableInfo, getAllIndexAckedOffset(), indexTables);
+            if (isIndexReplicationEnabled()) {
+                stopIndexReplication();
+                IndexReplicator replicator =
+                        indexReplicationManager.startReplication(
+                                tableInfo,
+                                logTablet,
+                                schemaGetter,
+                                getAllIndexAckedOffset(),
+                                indexTables,
+                                this::updateIndexProgress,
+                                bucketMetricGroup.getTableMetricGroup());
+                indexReplicator.set(replicator);
             }
         } catch (RuntimeException e) {
             cleanupFailedKvInitialization(e);
@@ -1732,8 +1742,9 @@ public final class Replica {
         Optional<LogOffsetMetadata> oldWatermark =
                 leaderLog.maybeIncrementHighWatermark(newHighWatermark);
         if (oldWatermark.isPresent()) {
-            if (indexReplicationSupervisor != null) {
-                indexReplicationSupervisor.onHighWatermarkAdvanced();
+            IndexReplicator replicator = indexReplicator.get();
+            if (replicator != null) {
+                replicator.onHighWatermarkAdvanced();
             }
             LOG.debug(
                     "High watermark update from {} to {} for bucket {}.",

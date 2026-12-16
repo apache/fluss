@@ -29,6 +29,7 @@ import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
@@ -87,6 +88,19 @@ final class IndexReplicationTestUtils {
     static IndexReplicationMetricGroup.Source addSource(TableMetricGroup table) {
         return table.addIndexReplicationSource(
                 SCHEMA.getIndexes().get(0), SystemClock.getInstance(), () -> 0L, 0L);
+    }
+
+    static void publish(IndexSendBuffer buffer, int count, IndexReplicationWindow window) {
+        List<IndexBatch> batches = new ArrayList<>();
+        try (IndexBufferBudget.Reservation reservation = buffer.budget().newReservation()) {
+            for (int bucket = 0; bucket < count; bucket++) {
+                TableBucket target = new TableBucket(2L, bucket);
+                MemorySegmentBytesView records =
+                        new MemorySegmentBytesView(reservation.allocatePage(64), 0, 64);
+                batches.add(new IndexBatch(target, records, 64, window));
+            }
+            buffer.publishWindow(batches, reservation);
+        }
     }
 
     static IndexReplicationWindow createWindow(

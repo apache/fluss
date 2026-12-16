@@ -51,6 +51,7 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 import java.util.function.IntFunction;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -66,11 +67,13 @@ final class IndexSender implements AutoCloseable {
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(IndexSender.class);
+    static final long DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000L;
+    private final long shutdownTimeoutMs;
     private final IndexSendBuffer sendBuffer;
     private final LeaderResolver leaderResolver;
     private final IntFunction<TabletServerGateway> gatewayProvider;
     private final CompletableFuture<Void> closeSignal = new CompletableFuture<>();
-    private final Runnable onRetry;
+    private final Consumer<TableBucket> onRetry;
     private final FatalErrorHandler fatalErrorHandler;
     private final SenderWorker[] workers;
     private final long targetRequestBytes;
@@ -87,12 +90,38 @@ final class IndexSender implements AutoCloseable {
             IndexSendBuffer sendBuffer,
             LeaderResolver leaderResolver,
             IntFunction<TabletServerGateway> gatewayProvider,
-            Runnable onRetry,
+            Consumer<TableBucket> onRetry,
             FatalErrorHandler fatalErrorHandler,
             int numWorkers,
             long targetRequestBytes,
             long maxTransportRequestBytes,
             long requestTimeoutMs) {
+        this(
+                sendBuffer,
+                leaderResolver,
+                gatewayProvider,
+                onRetry,
+                fatalErrorHandler,
+                numWorkers,
+                targetRequestBytes,
+                maxTransportRequestBytes,
+                requestTimeoutMs,
+                DEFAULT_SHUTDOWN_TIMEOUT_MS);
+    }
+
+    IndexSender(
+            IndexSendBuffer sendBuffer,
+            LeaderResolver leaderResolver,
+            IntFunction<TabletServerGateway> gatewayProvider,
+            Consumer<TableBucket> onRetry,
+            FatalErrorHandler fatalErrorHandler,
+            int numWorkers,
+            long targetRequestBytes,
+            long maxTransportRequestBytes,
+            long requestTimeoutMs,
+            long shutdownTimeoutMs) {
+        checkArgument(shutdownTimeoutMs > 0, "Shutdown timeout must be positive");
+        this.shutdownTimeoutMs = shutdownTimeoutMs;
         checkArgument(maxTransportRequestBytes > 0, "Request limit must be positive");
         this.sendBuffer = checkNotNull(sendBuffer, "sendBuffer");
         this.leaderResolver = checkNotNull(leaderResolver, "leaderResolver");
@@ -147,32 +176,51 @@ final class IndexSender implements AutoCloseable {
         workers[Math.floorMod(bucket.hashCode(), workers.length)].enqueue(bucket, delayNanos);
     }
 
-    /** Stops claiming and fences late responses before releasing outstanding claims. */
+    /**
+     * Workers and pending callbacks share a shutdown deadline. On timeout they retain their claims
+     * and release the pages themselves when they finish.
+     */
     @Override
     public synchronized void close() {
+        long deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(shutdownTimeoutMs);
         synchronized (lifecycleLock) {
             if (closed) {
                 return;
             }
             closed = true;
+            sendBuffer.setBucketScheduler((bucket, delay) -> {});
+            closeSignal.complete(null);
+            for (SenderWorker worker : workers) {
+                worker.initiateShutdown();
+            }
         }
-        sendBuffer.setBucketScheduler((bucket, delay) -> {});
-        closeSignal.complete(null);
-        for (SenderWorker worker : workers) {
-            worker.initiateShutdown();
-        }
-        IndexReplicationManager.awaitShutdown(workers);
-        boolean interrupted = false;
+        List<String> stillRunningWorkers = ShutdownableThread.awaitShutdown(workers, deadlineNanos);
+        // Preserve interruptions from the worker wait across draining and timeout logging.
+        boolean interrupted = Thread.interrupted();
+        int remainingPending;
         synchronized (lifecycleLock) {
             while (pendingRequests != 0) {
+                long remainingNanos = deadlineNanos - System.nanoTime();
+                if (remainingNanos <= 0L) {
+                    break;
+                }
                 try {
-                    lifecycleLock.wait();
+                    TimeUnit.NANOSECONDS.timedWait(lifecycleLock, remainingNanos);
                 } catch (InterruptedException ignored) {
                     interrupted = true;
                 }
             }
+            remainingPending = pendingRequests;
         }
-        sendBuffer.discardClaims();
+        if (stillRunningWorkers.isEmpty() && remainingPending == 0) {
+            sendBuffer.discardClaims();
+        } else {
+            LOG.warn(
+                    "Index sender shutdown timed out after {} ms. Still running workers: {}, pending requests: {}. Workers and callbacks retain in-flight claims and will release them on completion.",
+                    shutdownTimeoutMs,
+                    stillRunningWorkers,
+                    remainingPending);
+        }
         if (interrupted) {
             Thread.currentThread().interrupt();
         }
@@ -326,11 +374,16 @@ final class IndexSender implements AutoCloseable {
             batches.forEach(this::retry);
             return;
         }
+        boolean send;
         synchronized (lifecycleLock) {
-            if (closed) {
-                return;
+            send = !closed;
+            if (send) {
+                pendingRequests++;
             }
-            pendingRequests++;
+        }
+        if (!send) {
+            batches.forEach(sendBuffer::removeClaimedBatch);
+            return;
         }
         long startNanos = System.nanoTime();
         CompletableFuture<Object> completion;
@@ -371,6 +424,7 @@ final class IndexSender implements AutoCloseable {
                 ExceptionUtils.rethrowIfFatalErrorOrOOM(cause);
             }
             if (closed) {
+                batches.forEach(sendBuffer::removeClaimedBatch);
                 return;
             }
             long elapsed = System.nanoTime() - startNanos;
@@ -434,8 +488,10 @@ final class IndexSender implements AutoCloseable {
     }
 
     private void retry(IndexBatch batch) {
-        if (!closed && sendBuffer.scheduleRetry(batch)) {
-            onRetry.run();
+        if (closed) {
+            sendBuffer.removeClaimedBatch(batch);
+        } else if (sendBuffer.scheduleRetry(batch)) {
+            onRetry.accept(batch.window.sourceBucket);
         }
     }
 }

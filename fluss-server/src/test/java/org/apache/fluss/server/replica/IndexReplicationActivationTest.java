@@ -19,6 +19,7 @@ package org.apache.fluss.server.replica;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -29,6 +30,11 @@ import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
+import org.apache.fluss.server.entity.StopReplicaData;
+import org.apache.fluss.server.entity.StopReplicaResultForBucket;
+import org.apache.fluss.server.index.IndexReplicationManager;
+import org.apache.fluss.server.index.IndexReplicator;
+import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 
@@ -42,12 +48,21 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.spy;
 
 /** Tests index registration checks during source leader activation. */
 class IndexReplicationActivationTest extends ReplicaTestBase {
@@ -85,18 +100,7 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
 
     @Test
     void testSourceRequiresAllRegistrationsAtActivation() throws Exception {
-        Schema schema =
-                Schema.newBuilder()
-                        .fromSchema(indexedSchema(IndexVisibility.SYNC))
-                        .index(
-                                "by_b_a",
-                                IndexType.SECONDARY,
-                                Arrays.asList("b", "a"),
-                                IndexVisibility.SYNC,
-                                null)
-                        .build();
-        registerIndexedTable(
-                zkClient, INDEXED_PATH, INDEXED_ID, schema, remoteDataDir, TABLET_SERVER_ID);
+        registerTwoIndexes();
         // Lose a sibling registration between creation and activation.
         client.missingOnRead = 2;
         client.missingIndex = "by_b_a";
@@ -113,6 +117,75 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
         assertThat(client.tableReads).isEqualTo(2);
         assertBatchSucceeds(Collections.singletonList(leader(SOURCE)));
         assertThat(replica.isLeader()).isTrue();
+    }
+
+    private void registerTwoIndexes() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .fromSchema(indexedSchema(IndexVisibility.SYNC))
+                        .index(
+                                "by_b_a",
+                                IndexType.SECONDARY,
+                                Arrays.asList("b", "a"),
+                                IndexVisibility.SYNC,
+                                null)
+                        .build();
+        registerIndexedTable(
+                zkClient, INDEXED_PATH, INDEXED_ID, schema, remoteDataDir, TABLET_SERVER_ID);
+    }
+
+    @Test
+    void testFailedStartRemovesOnlyItsOwnSources() throws Exception {
+        registerTwoIndexes();
+        assertBatchSucceeds(Collections.singletonList(leader(SOURCE)));
+        Replica replica = replica(SOURCE);
+        replica.stopIndexReplication();
+        TableMetricGroup metrics = spy(replica.tableMetrics());
+        Map<String, IndexTableInfo> tables =
+                new ReplicaTableInfoLoader(client).getOrLoadIndexes(replica.getTableInfo());
+        try (IndexReplicationManager manager =
+                new IndexReplicationManager(
+                        conf,
+                        serverMetadataCache,
+                        rpcClient,
+                        remoteLogManager,
+                        Runnable::run,
+                        metrics.getServerMetricGroup(),
+                        manualClock,
+                        error -> {
+                            throw new AssertionError(error);
+                        })) {
+            doThrow(new IllegalStateException("second index"))
+                    .doCallRealMethod()
+                    .when(metrics)
+                    .addIndexReplicationSource(
+                            eq(replica.getTableInfo().getSchema().getIndexes().get(1)),
+                            any(),
+                            any(),
+                            anyLong());
+            Supplier<IndexReplicator> start =
+                    () ->
+                            manager.startReplication(
+                                    replica.getTableInfo(),
+                                    replica.getLogTablet(),
+                                    replica.getSchemaGetter(),
+                                    0,
+                                    tables,
+                                    (sync, all) -> {},
+                                    metrics);
+            assertThatThrownBy(start::get).hasMessage("second index");
+            assertThat(metrics.getIndexReplicationMetricGroup("by_b")).isNull();
+
+            IndexReplicator source = start.get();
+            assertThatThrownBy(start::get).hasMessageContaining("Source already registered");
+            assertThat(metrics.getIndexReplicationMetricGroup("by_b")).isNotNull();
+            CompletableFuture<Void> closing = CompletableFuture.runAsync(source::close);
+            source.close();
+            closing.get(5, TimeUnit.SECONDS);
+            assertThat(metrics.getIndexReplicationMetricGroup("by_b")).isNull();
+            assertThat(metrics.getIndexReplicationMetricGroup("by_b_a")).isNull();
+            start.get().close();
+        }
     }
 
     @Test
@@ -199,6 +272,24 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
     }
 
     @Test
+    void testStopReplicaUnregistersSourceWithoutDeletingTablet() throws Exception {
+        Replica replica = makeIndexedLeader();
+        replicaManager.stopReplicas(
+                INITIAL_COORDINATOR_EPOCH,
+                Collections.singletonList(
+                        new StopReplicaData(
+                                SOURCE,
+                                false,
+                                false,
+                                INITIAL_COORDINATOR_EPOCH,
+                                replica.getLeaderEpoch())),
+                results ->
+                        assertThat(results)
+                                .containsExactly(new StopReplicaResultForBucket(SOURCE)));
+        assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
+    }
+
+    @Test
     void testFailedReactivationFencesPreviousLeader() throws Exception {
         Replica replica = makeIndexedLeader();
         assertThat(remoteLogTaskScheduler.getActivePeriodicScheduledTask()).hasSize(1);
@@ -213,6 +304,10 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
         assertThat(replica.isLeader()).isTrue();
         assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNotNull();
         assertThat(remoteLogTaskScheduler.getActivePeriodicScheduledTask()).hasSize(1);
+
+        replicaManager.shutdown();
+        replicaManager = null;
+        assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
     }
 
     private List<NotifyLeaderAndIsrResultForBucket> notifyReplicas(
