@@ -30,7 +30,6 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.TopicResult;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter;
-import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter.EncodedTarget;
 import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter.GroupedPartitionRows;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.KafkaTableSchema;
@@ -177,17 +176,11 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
             GroupedPartitionRows flussPartitionRows =
                     converter.groupByPartition(
                             kafkaPartitionId, kafkaPartition.records(), table, maxTargets);
-            Map<String, PartitionMetadata> flussPartitions =
-                    resolveFlussPartitions(table, flussPartitionRows.flussPartitionNames());
-            List<EncodedTarget> targets =
-                    converter.encodePartitions(
-                            kafkaPartitionId,
-                            table,
-                            flussPartitionRows,
-                            flussPartitions,
-                            maxOutputBytes);
+            Map<ServerNode, List<ResolvedTarget>> byLeader =
+                    resolveTargets(
+                            table, kafkaPartitionId, flussPartitionRows.flussPartitionNames());
             List<PreparedRequest> requests =
-                    prepareRequests(table, acks, timeoutMs, targets, flussPartitions);
+                    prepareRequests(table, acks, timeoutMs, flussPartitionRows, byLeader);
             return forwardBatch(kafkaPartitionId, requests);
         } catch (Exception failure) {
             return CompletableFuture.completedFuture(failedPartition(kafkaPartitionId, failure));
@@ -232,44 +225,64 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
         }
     }
 
+    private Map<ServerNode, List<ResolvedTarget>> resolveTargets(
+            TableInfo table, int kafkaPartitionId, Set<String> flussPartitionNames) {
+        Map<String, PartitionMetadata> flussPartitions =
+                resolveFlussPartitions(table, flussPartitionNames);
+        Map<ServerNode, List<ResolvedTarget>> byLeader = new LinkedHashMap<>();
+        for (String flussPartitionName : flussPartitionNames) {
+            PartitionMetadata flussPartition = flussPartitions.get(flussPartitionName);
+            // TODO: Bucket keys are intentionally ignored for now. Add bucket-key routing in a
+            // follow-up PR.
+            int flussBucketId = kafkaPartitionId % flussPartition.getBucketCount();
+            ServerNode node;
+            try {
+                node = resolveLeader(flussPartition, flussBucketId);
+            } catch (LeaderNotAvailableException failure) {
+                routing.refreshFlussPartitionsAsync(
+                        Collections.singletonList(
+                                PhysicalTablePath.of(table.getTablePath(), flussPartitionName)));
+                throw failure;
+            }
+            byLeader.computeIfAbsent(node, ignored -> new ArrayList<>())
+                    .add(new ResolvedTarget(flussPartition, flussBucketId));
+        }
+        return byLeader;
+    }
+
     private List<PreparedRequest> prepareRequests(
             TableInfo table,
             short acks,
             int timeoutMs,
-            List<EncodedTarget> targets,
-            Map<String, PartitionMetadata> flussPartitions) {
-        Map<ServerNode, List<EncodedTarget>> byLeader = new LinkedHashMap<>();
-        for (EncodedTarget target : targets) {
-            PartitionMetadata flussPartition = flussPartitions.get(target.flussPartitionName());
-            ServerNode node;
-            try {
-                node = resolveLeader(flussPartition, target.flussBucket().getBucket());
-            } catch (LeaderNotAvailableException failure) {
-                routing.refreshFlussPartitionsAsync(
-                        Collections.singletonList(
-                                PhysicalTablePath.of(
-                                        table.getTablePath(), target.flussPartitionName())));
-                throw failure;
-            }
-            byLeader.computeIfAbsent(node, ignored -> new ArrayList<>()).add(target);
-        }
+            GroupedPartitionRows flussPartitionRows,
+            Map<ServerNode, List<ResolvedTarget>> byLeader)
+            throws Exception {
         List<PreparedRequest> prepared = new ArrayList<>(byLeader.size());
-        for (Map.Entry<ServerNode, List<EncodedTarget>> entry : byLeader.entrySet()) {
+        long remainingBytes = maxOutputBytes;
+        for (Map.Entry<ServerNode, List<ResolvedTarget>> entry : byLeader.entrySet()) {
             ProduceLogRequest message =
                     new ProduceLogRequest()
                             .setTableId(table.getTableId())
                             .setAcks(acks)
                             .setTimeoutMs(timeoutMs);
             Map<TableBucket, PhysicalTablePath> expectedFlussBuckets = new HashMap<>();
-            for (EncodedTarget target : entry.getValue()) {
+            for (ResolvedTarget target : entry.getValue()) {
+                PartitionMetadata flussPartition = target.flussPartition;
+                String flussPartitionName = flussPartition.getPartitionName();
+                byte[] bytes =
+                        converter.encodePartition(
+                                table, flussPartitionRows, flussPartitionName, remainingBytes);
+                remainingBytes -= bytes.length;
                 expectedFlussBuckets.put(
-                        target.flussBucket(),
-                        PhysicalTablePath.of(table.getTablePath(), target.flussPartitionName()));
-                byte[] bytes = target.recordBytes();
+                        new TableBucket(
+                                table.getTableId(),
+                                flussPartition.getPartitionId(),
+                                target.flussBucketId),
+                        PhysicalTablePath.of(table.getTablePath(), flussPartitionName));
                 message.addBucketsReq()
-                        .setPartitionId(target.flussBucket().getPartitionId())
-                        .setBucketId(target.flussBucket().getBucket())
-                        .setRoutingBucketCount(target.flussBucketCount())
+                        .setPartitionId(flussPartition.getPartitionId())
+                        .setBucketId(target.flussBucketId)
+                        .setRoutingBucketCount(flussPartition.getBucketCount())
                         .setRecordsBytesView(
                                 new MemorySegmentBytesView(
                                         MemorySegment.wrap(bytes), 0, bytes.length));
@@ -346,7 +359,8 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
             }
             PartitionResult result = kafkaPartitionResult(kafkaPartitionId, flussBucket);
             if (result.error() == Errors.NOT_LEADER_OR_FOLLOWER
-                    || result.error() == Errors.LEADER_NOT_AVAILABLE) {
+                    || result.error() == Errors.LEADER_NOT_AVAILABLE
+                    || result.error() == Errors.UNKNOWN_TOPIC_OR_PARTITION) {
                 routing.refreshFlussPartitionsAsync(Collections.singletonList(path));
             }
             results.add(result);
@@ -396,6 +410,16 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
     public void close() {
         forwarder.close();
         converter.close();
+    }
+
+    private static final class ResolvedTarget {
+        private final PartitionMetadata flussPartition;
+        private final int flussBucketId;
+
+        private ResolvedTarget(PartitionMetadata flussPartition, int flussBucketId) {
+            this.flussPartition = flussPartition;
+            this.flussBucketId = flussBucketId;
+        }
     }
 
     private static final class PreparedRequest {

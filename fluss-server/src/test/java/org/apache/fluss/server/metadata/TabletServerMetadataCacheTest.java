@@ -57,6 +57,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
@@ -1093,6 +1094,28 @@ public class TabletServerMetadataCacheTest {
                 Collections.singletonList(new TableMetadata(parent, Collections.emptyList())),
                 Collections.emptyList());
         assertPartitionsRemoved(partitionId1, partitionId2, replacementPartitionId);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    void testBackgroundRefreshRetriesOnlyOnceOnSnapshotConflict(int conflicts) {
+        updateMetadata(tableMetadataList, Collections.emptyList());
+        PhysicalTablePath path = PhysicalTablePath.of(partitionedTablePath, partitionName1);
+        AtomicInteger reads = new AtomicInteger();
+        Runnable concurrentUpdate =
+                () -> {
+                    if (reads.incrementAndGet() <= conflicts) {
+                        serverMetadataCache.updatePartitionMetadata(partitionMetadataList.get(1));
+                    }
+                };
+        try (ZooKeeperClient zkClient = new TestingZooKeeperClient(concurrentUpdate)) {
+            new TabletServerMetadataProvider(zkClient, metadataManager, serverMetadataCache)
+                    .refreshPartitionMetadataFromZK(path);
+        }
+
+        assertThat(reads).hasValue(conflicts == 0 ? 1 : 2);
+        assertThat(serverMetadataCache.getPartitionMetadata(path).isPresent())
+                .isEqualTo(conflicts < 2);
     }
 
     @ParameterizedTest

@@ -73,6 +73,10 @@ final class KafkaLogForwarder implements AutoCloseable {
     /** Admits all leader frames for a Kafka partition batch before any of them are sent. */
     void reserve(long totalBytes) {
         checkArgument(totalBytes > 0, "The Kafka forwarding reservation must be positive.");
+        if (totalBytes > maxInflightBytes) {
+            throw new RecordTooLargeException(
+                    "Native forwarding batch exceeds " + maxInflightBytes + " bytes.");
+        }
         long current;
         do {
             current = inflightBytes.get();

@@ -21,15 +21,12 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
-import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
-import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.RowPartitionGetter;
-import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.PartitionUtils;
 
@@ -46,6 +43,7 @@ import java.util.Set;
 
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Groups Kafka records by Fluss partition and converts each group to an Arrow WAL batch. */
 @Internal
@@ -80,18 +78,13 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
                 Short.MAX_VALUE);
         KafkaTopicWritePlan plan =
                 writePlanCache.getOrCompile(
-                        tableInfo,
-                        () ->
-                                new KafkaTopicWritePlan(
-                                        KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
-                                        formats));
+                        tableInfo, () -> new KafkaTopicWritePlan(tableInfo, formats));
         long ingestionTime = System.currentTimeMillis();
-        RowPartitionGetter partitionGetter =
-                new RowPartitionGetter(tableInfo.getRowType(), tableInfo.getPartitionKeys());
+        RowPartitionGetter flussPartitionGetter = checkNotNull(plan.flussPartitionGetter());
         Map<String, List<GenericRow>> flussPartitionRows = new LinkedHashMap<>();
         for (Record record : records) {
             GenericRow row = plan.rowAssembler().assemble(record, kafkaPartitionId, ingestionTime);
-            String flussPartitionName = flussPartitionName(row, tableInfo, partitionGetter);
+            String flussPartitionName = flussPartitionName(row, tableInfo, flussPartitionGetter);
             flussPartitionRows
                     .computeIfAbsent(flussPartitionName, ignored -> new ArrayList<>())
                     .add(row);
@@ -102,54 +95,17 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
     }
 
     /**
-     * Encodes the groups from {@link #groupByPartition} using validated metadata for each name.
-     * Each target owns its WAL bytes. The converter releases pooled pages and clears each group's
-     * row list before encoding the next group.
+     * Consumes one group and returns its owned Arrow WAL bytes. The pooled pages are released
+     * before the caller starts encoding the next group.
      */
-    public List<EncodedTarget> encodePartitions(
-            int kafkaPartitionId,
-            TableInfo tableInfo,
-            GroupedPartitionRows flussPartitionRows,
-            Map<String, PartitionMetadata> flussPartitions,
-            long maxOutputBytes)
-            throws Exception {
-        checkArgument(maxOutputBytes > 0, "The maximum output size must be positive.");
-        List<EncodedTarget> targets = new ArrayList<>(flussPartitionRows.rowsByName.size());
-        long remainingBytes = maxOutputBytes;
-        for (Map.Entry<String, List<GenericRow>> entry : flussPartitionRows.rowsByName.entrySet()) {
-            PartitionMetadata flussPartition = flussPartitions.get(entry.getKey());
-            // TODO: Bucket keys are intentionally ignored for now. Add bucket-key routing in a
-            // follow-up PR.
-            int flussBucketId = kafkaPartitionId % flussPartition.getBucketCount();
-            EncodedTarget target =
-                    encodeFlussBucket(
-                            tableInfo,
-                            flussPartition,
-                            flussBucketId,
-                            entry.getValue(),
-                            remainingBytes);
-            targets.add(target);
-            remainingBytes -= target.recordBytes().length;
-            entry.getValue().clear();
-        }
-        return targets;
-    }
-
-    /** Closes cached Arrow writers; shared memory resources remain owned by the caller. */
-    @Override
-    public void close() {
-        arrowEncoder.close();
-    }
-
-    private EncodedTarget encodeFlussBucket(
+    public byte[] encodePartition(
             TableInfo table,
-            PartitionMetadata flussPartition,
-            int flussBucketId,
-            List<GenericRow> rows,
+            GroupedPartitionRows flussPartitionRows,
+            String flussPartitionName,
             long remainingBytes)
             throws Exception {
-        TableBucket flussBucket =
-                new TableBucket(table.getTableId(), flussPartition.getPartitionId(), flussBucketId);
+        List<GenericRow> rows = flussPartitionRows.rowsByName.remove(flussPartitionName);
+        checkArgument(rows != null, "Unknown or already encoded partition: %s", flussPartitionName);
         try (EncodedRecords encoded = arrowEncoder.encodeRows(rows, table, remainingBytes)) {
             MemoryLogRecords records = encoded.records();
             if (records.sizeInBytes() > remainingBytes) {
@@ -158,12 +114,14 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
             }
             byte[] recordBytes = new byte[records.sizeInBytes()];
             records.getMemorySegment().get(records.getPosition(), recordBytes);
-            return new EncodedTarget(
-                    flussPartition.getPartitionName(),
-                    flussBucket,
-                    flussPartition.getBucketCount(),
-                    recordBytes);
+            return recordBytes;
         }
+    }
+
+    /** Closes cached Arrow writers. The shared memory resources remain owned by the caller. */
+    @Override
+    public void close() {
+        arrowEncoder.close();
     }
 
     private static String flussPartitionName(
@@ -195,9 +153,7 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
         }
     }
 
-    /**
-     * Decoded rows for a single call to {@link KafkaPartitionedRecordConverter#encodePartitions}.
-     */
+    /** Decoded rows grouped by Fluss partition, consumed one group at a time. */
     public static final class GroupedPartitionRows {
         private final Map<String, List<GenericRow>> rowsByName;
 
@@ -205,50 +161,9 @@ public final class KafkaPartitionedRecordConverter implements AutoCloseable {
             this.rowsByName = rowsByName;
         }
 
-        /** Returns the distinct Fluss partition names in input order. */
+        /** Returns the remaining Fluss partition names in input order. */
         public Set<String> flussPartitionNames() {
             return Collections.unmodifiableSet(rowsByName.keySet());
-        }
-    }
-
-    /** An encoded physical destination and its owned WAL bytes. */
-    public static final class EncodedTarget {
-        private final String flussPartitionName;
-        private final TableBucket flussBucket;
-        private final int flussBucketCount;
-        private final byte[] recordBytes;
-
-        private EncodedTarget(
-                String flussPartitionName,
-                TableBucket flussBucket,
-                int flussBucketCount,
-                byte[] recordBytes) {
-            this.flussPartitionName = flussPartitionName;
-            this.flussBucket = flussBucket;
-            this.flussBucketCount = flussBucketCount;
-            this.recordBytes = recordBytes;
-        }
-
-        /** Returns the Fluss partition name used to resolve routing metadata. */
-        public String flussPartitionName() {
-            return flussPartitionName;
-        }
-
-        /** Returns the pinned table, Fluss partition and Fluss bucket identity. */
-        public TableBucket flussBucket() {
-            return flussBucket;
-        }
-
-        /** Returns the actual Fluss partition bucket count used when selecting the bucket. */
-        public int flussBucketCount() {
-            return flussBucketCount;
-        }
-
-        /**
-         * Returns the owned Arrow WAL bytes for forwarding. Callers must treat them as read-only.
-         */
-        public byte[] recordBytes() {
-            return recordBytes;
         }
     }
 }

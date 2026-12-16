@@ -37,7 +37,8 @@ final class BoundedMemorySegmentPool implements MemorySegmentPool {
 
     BoundedMemorySegmentPool(LazyMemorySegmentPool delegate, long remainingBytes) {
         this.delegate = delegate;
-        this.maxPages = remainingBytes / delegate.pageSize();
+        // The converter checks the exact encoded size, so the last page may be partially used.
+        this.maxPages = remainingBytes <= 0 ? 0 : (remainingBytes - 1) / delegate.pageSize() + 1;
     }
 
     /** Returns the shared pool's page size. */
@@ -49,7 +50,7 @@ final class BoundedMemorySegmentPool implements MemorySegmentPool {
     /** Returns the capacity available to this target when the shared pool is idle. */
     @Override
     public long totalSize() {
-        return Math.min(delegate.totalSize(), maxPages * pageSize());
+        return Math.min(delegate.totalSize() / pageSize(), maxPages) * pageSize();
     }
 
     /** Borrows the next page without waiting on the request processor. */

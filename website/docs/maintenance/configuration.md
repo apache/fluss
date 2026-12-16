@@ -364,7 +364,7 @@ Kafka protocol compatibility is still in development.
 | kafka.listener.names           | String   | KAFKA   | The listener names for Kafka wire protocol communication. Support multiple listener names, separated by comma.     |
 | kafka.default.database         | String   | fluss   | Database used for unqualified Kafka topic names. When Kafka is enabled, the coordinator creates this database if missing, including `fluss`. |
 | kafka.partitioned-write.max-targets | Integer | 256 | Maximum number of physical buckets per Kafka partition batch. |
-| kafka.partitioned-write.max-output-bytes | MemorySize | 32 MiB | Maximum encoded WAL bytes per Kafka partition batch. Each destination must fit in the remaining budget in whole server buffer pages. |
+| kafka.partitioned-write.max-output-bytes | MemorySize | 32 MiB | Maximum total encoded WAL bytes across all destinations in a Kafka partition batch. |
 | kafka.partitioned-write.max-inflight-bytes | MemorySize | 128 MiB | Maximum combined size of outstanding forwarding RPCs per ingress TabletServer, including frame overhead. |
 
 Kafka listeners share `netty.connection.max-idle-time` with native Fluss RPC listeners (see [Netty](#netty)).

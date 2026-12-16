@@ -24,7 +24,6 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegmentPool;
-import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.InternalRow;
@@ -91,11 +90,7 @@ public final class ArrowKafkaRecordTranscoder implements KafkaRecordTranscoder {
                 Short.MAX_VALUE);
         KafkaTopicWritePlan plan =
                 writePlanCache.getOrCompile(
-                        tableInfo,
-                        () ->
-                                new KafkaTopicWritePlan(
-                                        KafkaTableSchema.resolve(tableInfo.toTableDescriptor()),
-                                        formats));
+                        tableInfo, () -> new KafkaTopicWritePlan(tableInfo, formats));
         KafkaRowAssembler assembler = plan.rowAssembler();
         long ingestionTime = System.currentTimeMillis();
         return encode(

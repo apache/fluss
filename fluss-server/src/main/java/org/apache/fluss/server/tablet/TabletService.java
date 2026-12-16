@@ -253,9 +253,7 @@ public final class TabletService extends RpcServiceBase
                 new TabletServerMetadataProvider(zkClient, metadataManager, metadataCache);
         this.partitionRefresher =
                 new PartitionMetadataRefresher(
-                        path ->
-                                metadataFunctionProvider.getPartitionsMetadataFromZK(
-                                        Collections.singletonList(path)));
+                        metadataFunctionProvider::refreshPartitionMetadataFromZK);
         this.scannerManager = scannerManager;
         this.coordinatorGateway = coordinatorGateway;
         this.interListenerName = interListenerName;
@@ -302,8 +300,9 @@ public final class TabletService extends RpcServiceBase
     }
 
     /** Returns only complete cached partitions, without accessing ZooKeeper on the write path. */
-    public List<PartitionMetadata> getPartitionsForWrite(Collection<PhysicalTablePath> paths) {
-        return new ArrayList<>(metadataCache.getPartitionsMetadata(paths).values());
+    public Collection<PartitionMetadata> getPartitionsForWrite(
+            Collection<PhysicalTablePath> paths) {
+        return metadataCache.getPartitionsMetadata(paths).values();
     }
 
     /** Schedules best-effort refreshes for missing or stale partition routes. */

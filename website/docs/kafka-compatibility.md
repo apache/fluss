@@ -195,10 +195,11 @@ from the cache, the broker requests a background refresh and returns
 `UNKNOWN_TOPIC_OR_PARTITION` before forwarding the batch. This can happen even for a newly
 created partition. A destination without a known leader returns `LEADER_NOT_AVAILABLE`.
 
-Once all destinations are ready, the broker sends one request per leader. If a leader returns
-`NOT_LEADER_OR_FOLLOWER` or `LEADER_NOT_AVAILABLE`, the broker requests a background refresh
-for the affected partition and returns the error to the producer. Refreshes are bounded and
-deduplicated. Enable producer retries to allow time for metadata to refresh.
+The broker resolves all destination leaders before Arrow encoding and sends one request per
+leader. If a leader returns `NOT_LEADER_OR_FOLLOWER`, `LEADER_NOT_AVAILABLE`, or
+`UNKNOWN_TOPIC_OR_PARTITION`, the broker requests a background refresh for the affected
+partition and returns the error to the producer. Refreshes are bounded and deduplicated.
+Enable producer retries to allow time for metadata to refresh.
 
 A producer that retries the whole batch after an error can duplicate records already appended to
 other physical buckets. Partitioned Produce returns a base offset of `-1` because a logical
@@ -212,18 +213,17 @@ Kafka partition can write to several independent Fluss logs.
 | `kafka.partitioned-write.max-output-bytes` | 32 MiB | Total encoded WAL bytes per batch |
 | `kafka.partitioned-write.max-inflight-bytes` | 128 MiB | Combined frame size of outstanding forwarding RPCs per ingress broker |
 
-During encoding, each destination must fit in the remaining output budget in whole
-`server.buffer.page-size` pages. The broker counts the actual encoded bytes of completed
-destinations against the batch limit. Exceeding the limit returns `MESSAGE_TOO_LARGE`.
+The broker counts only the encoded bytes in each buffer page toward the batch limit.
+Each destination can use a partial final page. Exceeding the limit returns `MESSAGE_TOO_LARGE`.
 If the server buffer pool has no free page, the broker immediately returns
 `REQUEST_TIMED_OUT` without waiting for `server.buffer.wait-timeout`.
 
-The ingress broker checks every destination frame and reserves space for all frames in a
-Kafka partition batch before forwarding any of them. If a frame exceeds `netty.server.max-request-size` or
-`kafka.partitioned-write.max-inflight-bytes`, including framing overhead, the batch returns
-`MESSAGE_TOO_LARGE`. If the combined frames exceed the remaining in-flight budget, the
-broker returns `REQUEST_TIMED_OUT` without sending any RPCs for that batch. Each admitted
-RPC releases its share of the budget when it completes.
+The ingress broker reserves space for all frames in a Kafka partition batch before sending
+any RPCs. It returns `MESSAGE_TOO_LARGE` if one frame exceeds `netty.server.max-request-size`
+or the combined frames exceed `kafka.partitioned-write.max-inflight-bytes`, including framing
+overhead. If the batch fits the configured limits but other in-flight RPCs leave too little
+space, the broker returns `REQUEST_TIMED_OUT`. Each RPC releases its share of the budget
+when it completes.
 
 ### JSON values
 

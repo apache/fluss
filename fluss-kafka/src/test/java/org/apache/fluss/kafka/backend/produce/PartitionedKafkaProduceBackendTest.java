@@ -92,6 +92,7 @@ import static org.apache.fluss.config.ConfigOptions.KAFKA_PARTITIONED_WRITE_MAX_
 import static org.apache.fluss.rpc.protocol.Errors.LEADER_NOT_AVAILABLE_EXCEPTION;
 import static org.apache.fluss.rpc.protocol.Errors.NONE;
 import static org.apache.fluss.rpc.protocol.Errors.NOT_LEADER_OR_FOLLOWER;
+import static org.apache.fluss.rpc.protocol.Errors.PARTITION_NOT_EXISTS;
 import static org.apache.fluss.rpc.protocol.Errors.RECORD_TOO_LARGE_EXCEPTION;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -132,8 +133,10 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
-    @Test
-    void testPartialFanoutReturnsRoutingErrorWithoutRetry() throws Exception {
+    @ParameterizedTest
+    @MethodSource("routingErrors")
+    void testPartialFanoutReturnsRoutingErrorWithoutRetry(
+            org.apache.fluss.rpc.protocol.Errors flussError, Errors kafkaError) throws Exception {
         try (WriteFixture fixture = new WriteFixture(new Configuration())) {
             CompletableFuture<PartitionResult> result = fixture.write("101", "102", "103");
             assertThat(fixture.requests).hasSize(2);
@@ -150,17 +153,24 @@ class PartitionedKafkaProduceBackendTest {
             assertThat(second.request.getBucketsReqsList())
                     .extracting(PbProduceLogReqForBucket::getPartitionId)
                     .containsExactly(102L);
-            second.reply(NOT_LEADER_OR_FOLLOWER);
+            second.reply(flussError);
             PartitionResult failure = result.get(10, TimeUnit.SECONDS);
-            assertThat(failure.error()).isEqualTo(Errors.NOT_LEADER_OR_FOLLOWER);
+            assertThat(failure.error()).isEqualTo(kafkaError);
             assertThat(failure.baseOffset()).isEqualTo(-1L);
             assertThat(fixture.refreshes).containsExactly(PhysicalTablePath.of(PATH, "102"));
             assertThat(fixture.requests).hasSize(2);
         }
     }
 
+    private static Stream<Arguments> routingErrors() {
+        return Stream.of(
+                Arguments.of(NOT_LEADER_OR_FOLLOWER, Errors.NOT_LEADER_OR_FOLLOWER),
+                Arguments.of(PARTITION_NOT_EXISTS, Errors.UNKNOWN_TOPIC_OR_PARTITION));
+    }
+
     @Test
-    void testIncompletePartitionMetadataRejectsBatchBeforeDispatch() throws Exception {
+    void testIncompletePartitionMetadataRejectsBatchBeforeEncoding() throws Exception {
+        // Encoding even the first target would exceed the output limit.
         Configuration conf =
                 new Configuration()
                         .set(KAFKA_PARTITIONED_WRITE_MAX_OUTPUT_BYTES, new MemorySize(1));
@@ -172,7 +182,7 @@ class PartitionedKafkaProduceBackendTest {
                     .contains("actual bucket count for partition '102'");
             assertThat(fixture.requests).isEmpty();
         }
-        try (WriteFixture fixture = new WriteFixture(new Configuration())) {
+        try (WriteFixture fixture = new WriteFixture(conf)) {
             fixture.setPartition("102", null, 1);
             assertThat(fixture.write("101", "102").get(10, TimeUnit.SECONDS).error())
                     .isEqualTo(Errors.LEADER_NOT_AVAILABLE);
@@ -255,6 +265,29 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPartialFinalPageAdmitsTargetsInEitherOrder(boolean largerFirst) throws Exception {
+        // Two single-row batches fill one page. Writing the larger batch first leaves less
+        // than a page for the last target, but the same total output still fits in two pages.
+        long pageBytes = 2L * oneBucketRequest().getBucketsReqAt(0).getRecordsSize();
+        Configuration conf =
+                new Configuration()
+                        .set(ConfigOptions.SERVER_BUFFER_PAGE_SIZE, new MemorySize(pageBytes))
+                        .set(
+                                KAFKA_PARTITIONED_WRITE_MAX_OUTPUT_BYTES,
+                                new MemorySize(2 * pageBytes));
+        try (WriteFixture fixture = new WriteFixture(conf)) {
+            CompletableFuture<PartitionResult> result =
+                    largerFirst
+                            ? fixture.write("101", "101", "101", "102", "103")
+                            : fixture.write("102", "103", "101", "101", "101");
+            fixture.requests.forEach(write -> write.reply(NONE));
+            assertThat(result.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+            assertThat(fixture.pool.usedPages()).isZero();
+        }
+    }
+
     @Test
     void testDistinctBucketsRetainTheirBatchesWithOnePooledPage() throws Exception {
         Configuration conf =
@@ -329,21 +362,26 @@ class PartitionedKafkaProduceBackendTest {
 
     private static Stream<Arguments> writeLimits() throws Exception {
         ProduceLogRequest request = oneBucketRequest();
-        MemorySize page = ConfigOptions.SERVER_BUFFER_PAGE_SIZE.defaultValue();
         MemorySize frame = new MemorySize(frameBytes(request));
         return Stream.of(
                 Arguments.of(
                         new Configuration().set(KAFKA_PARTITIONED_WRITE_MAX_TARGETS, 2),
                         "physical write targets"),
                 Arguments.of(
-                        new Configuration().set(KAFKA_PARTITIONED_WRITE_MAX_OUTPUT_BYTES, page),
+                        new Configuration().set(KAFKA_PARTITIONED_WRITE_MAX_OUTPUT_BYTES, frame),
                         "output exceeds"),
                 Arguments.of(
                         new Configuration().set(ConfigOptions.NETTY_SERVER_MAX_REQUEST_SIZE, frame),
                         "frame exceeds"),
                 Arguments.of(
                         new Configuration().set(KAFKA_PARTITIONED_WRITE_MAX_INFLIGHT_BYTES, frame),
-                        "frame exceeds"));
+                        "frame exceeds"),
+                Arguments.of(
+                        new Configuration()
+                                .set(
+                                        KAFKA_PARTITIONED_WRITE_MAX_INFLIGHT_BYTES,
+                                        new MemorySize(2 * frame.getBytes())),
+                        "batch exceeds"));
     }
 
     @Test

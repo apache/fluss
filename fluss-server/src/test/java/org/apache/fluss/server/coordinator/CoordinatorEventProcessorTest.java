@@ -59,6 +59,8 @@ import org.apache.fluss.server.coordinator.event.AdjustIsrReceivedEvent;
 import org.apache.fluss.server.coordinator.event.CommitKvSnapshotEvent;
 import org.apache.fluss.server.coordinator.event.CommitRemoteLogManifestEvent;
 import org.apache.fluss.server.coordinator.event.CoordinatorEventManager;
+import org.apache.fluss.server.coordinator.event.DeadTabletServerEvent;
+import org.apache.fluss.server.coordinator.event.NewTabletServerEvent;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrRequestContext;
 import org.apache.fluss.server.coordinator.event.NotifyLeaderAndIsrResponseReceivedEvent;
 import org.apache.fluss.server.coordinator.event.RetryOfflineLeaderEvent;
@@ -308,6 +310,48 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         eventProcessor.startup();
 
         assertThat(replicaCapacityController.getKvLeaderReplicaCount()).isEqualTo(N_BUCKETS);
+    }
+
+    @Test
+    void testBootstrapKafkaTableWithoutPartitions() throws Exception {
+        eventProcessor.shutdown();
+        TablePath kafkaPath = TablePath.of(defaultDatabase, "bootstrap_kafka");
+        TableDescriptor kafkaTable =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("region", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("region")
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build()
+                        .withReplicationFactor(1);
+        metadataManager.createTable(kafkaPath, remoteDataDir, kafkaTable, null, false);
+        metadataManager.createTable(
+                TablePath.of(defaultDatabase, "bootstrap_invalid_flag"),
+                remoteDataDir,
+                TableDescriptor.builder(kafkaTable)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED.key(), "invalid")
+                        .build(),
+                null,
+                false);
+        TableMetadata expected =
+                new TableMetadata(metadataManager.getTable(kafkaPath), Collections.emptyList());
+
+        initCoordinatorChannel();
+        eventProcessor = buildCoordinatorEventProcessor();
+        eventProcessor.startup();
+        verifyMetadataUpdateRequest(3, expected);
+
+        // A rejoining tablet server has no metadata from the coordinator's startup broadcast.
+        ServerInfo server = fromCtx(ctx -> ctx.getLiveTabletServers().get(0));
+        initCoordinatorChannel();
+        eventProcessor.getCoordinatorEventManager().put(new DeadTabletServerEvent(0));
+        eventProcessor.getCoordinatorEventManager().put(new NewTabletServerEvent(server));
+        assertThat(fromCtx(CoordinatorContext::liveTabletServerSet)).contains(0);
+        verifyMetadataUpdateRequest(1, expected);
     }
 
     @Test

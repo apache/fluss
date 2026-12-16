@@ -21,13 +21,14 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.kafka.format.KafkaFieldDecoder;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
 import org.apache.fluss.metadata.KafkaTableSchema;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.row.RowPartitionGetter;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
 import java.util.List;
-
-import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * Immutable conversion plan shared across requests without retaining records or Arrow resources.
@@ -36,9 +37,11 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @ThreadSafe
 final class KafkaTopicWritePlan {
     private final KafkaRowAssembler rowAssembler;
+    @Nullable private final RowPartitionGetter flussPartitionGetter;
 
-    KafkaTopicWritePlan(KafkaTableSchema topicSchema, KafkaFormatFactoryRegistry formats) {
-        KafkaFieldDecoder valueDecoder = formats.createDecoder(checkNotNull(topicSchema));
+    KafkaTopicWritePlan(TableInfo tableInfo, KafkaFormatFactoryRegistry formats) {
+        KafkaTableSchema topicSchema = KafkaTableSchema.resolve(tableInfo.toTableDescriptor());
+        KafkaFieldDecoder valueDecoder = formats.createDecoder(topicSchema);
         List<KafkaPartitionExtractor> extractors = new ArrayList<>();
         topicSchema
                 .partitionMappings()
@@ -50,9 +53,19 @@ final class KafkaTopicWritePlan {
                                             column, position, source, topicSchema.rowType()));
                         });
         this.rowAssembler = new KafkaRowAssembler(topicSchema, valueDecoder, extractors);
+        this.flussPartitionGetter =
+                topicSchema.isPartitioned()
+                        ? new RowPartitionGetter(
+                                topicSchema.rowType(), tableInfo.getPartitionKeys())
+                        : null;
     }
 
     KafkaRowAssembler rowAssembler() {
         return rowAssembler;
+    }
+
+    @Nullable
+    RowPartitionGetter flussPartitionGetter() {
+        return flussPartitionGetter;
     }
 }

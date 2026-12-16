@@ -659,15 +659,19 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
     /**
      * Publishes a cache-aside load only if no metadata update occurred while ZK was being read. In
      * particular, an in-flight lookup must not restore a replaced partition or an outdated leader.
+     *
+     * @return false if a concurrent update invalidated the snapshot
      */
-    public void updatePartitionMetadata(
+    public boolean updatePartitionMetadata(
             Collection<PartitionMetadata> partitions, ServerMetadataSnapshot expectedSnapshot) {
-        inLock(
+        return inLock(
                 metadataLock,
                 () -> {
-                    if (serverMetadataSnapshot == expectedSnapshot) {
-                        partitions.forEach(this::updatePartitionMetadata);
+                    if (serverMetadataSnapshot != expectedSnapshot) {
+                        return false;
                     }
+                    partitions.forEach(this::updatePartitionMetadata);
+                    return true;
                 });
     }
 

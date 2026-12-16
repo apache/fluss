@@ -22,7 +22,6 @@ import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.format.KafkaFormatFactoryRegistry;
-import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -63,6 +62,7 @@ class KafkaCompiledWritePlanCacheTest {
         KafkaTopicWritePlan reused =
                 cache.getOrCompile(original, () -> compile(original, compileCount));
         assertThat(reused).isSameAs(first);
+        assertThat(first.flussPartitionGetter()).isNull();
         assertThat(cache.getIfPresent(original)).isSameAs(first);
 
         TableInfo equivalent = tableInfo("orders", 1L, 1, "v1");
@@ -121,6 +121,7 @@ class KafkaCompiledWritePlanCacheTest {
                 first.rowAssembler().assemble(record("{\"source\":5,\"region\":\"west\"}"), 1, 0L);
         assertThat(originalRow.getLong(1)).isEqualTo(5L);
         assertThat(originalRow.getString(2).toString()).isEqualTo("west");
+        assertThat(first.flussPartitionGetter().getPartition(originalRow)).isEqualTo("5$west");
         GenericRow remappedRow = timestamp.rowAssembler().assemble(record("{\"source\":5}"), 1, 0L);
         assertThat(remappedRow.getLong(1)).isEqualTo(1_000L);
         assertThat(remappedRow.getString(2).toString()).isEqualTo("1");
@@ -263,8 +264,7 @@ class KafkaCompiledWritePlanCacheTest {
     }
 
     private static KafkaTopicWritePlan compile(TableInfo tableInfo) {
-        KafkaTableSchema schema = KafkaTableSchema.resolve(tableInfo.toTableDescriptor());
-        return new KafkaTopicWritePlan(schema, new KafkaFormatFactoryRegistry());
+        return new KafkaTopicWritePlan(tableInfo, new KafkaFormatFactoryRegistry());
     }
 
     private static TableInfo tableInfo(

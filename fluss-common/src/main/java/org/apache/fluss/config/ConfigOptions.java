@@ -3447,8 +3447,7 @@ public class ConfigOptions {
                     .memoryType()
                     .defaultValue(MemorySize.ofMebiBytes(32))
                     .withDescription(
-                            "Maximum encoded WAL bytes per Kafka partition batch. Each destination "
-                                    + "must fit in the remaining budget in whole server buffer pages.");
+                            "Maximum total encoded WAL bytes across all destinations in a Kafka partition batch.");
 
     /** Maximum combined frame size of the forwarding RPCs in flight. */
     public static final ConfigOption<MemorySize> KAFKA_PARTITIONED_WRITE_MAX_INFLIGHT_BYTES =
