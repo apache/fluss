@@ -276,14 +276,14 @@ public final class IndexReplicationManager implements AutoCloseable {
             return;
         }
         closed = true;
-        long deadlineNanos =
-                System.nanoTime()
-                        + TimeUnit.MILLISECONDS.toNanos(IndexSender.DEFAULT_SHUTDOWN_TIMEOUT_MS);
-        sender.close();
         for (ReplicatorWorker worker : workers) {
             worker.initiateShutdown();
             worker.wakeup();
         }
+        sender.close();
+        long deadlineNanos =
+                System.nanoTime()
+                        + TimeUnit.MILLISECONDS.toNanos(IndexSender.DEFAULT_SHUTDOWN_TIMEOUT_MS);
         List<String> stillRunning = ShutdownableThread.awaitShutdown(workers, deadlineNanos);
         if (!stillRunning.isEmpty()) {
             LOG.warn(

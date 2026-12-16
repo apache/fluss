@@ -289,6 +289,33 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
+    void testIdleWorkerSweepsBackoffOnlyAtTimerInterval() throws Exception {
+        clock.advanceTime(1, TimeUnit.SECONDS);
+        worker = newWorker();
+        AtomicInteger checks = new AtomicInteger();
+        IndexReplicator retry =
+                idleSource(
+                        0,
+                        () -> {
+                            checks.incrementAndGet();
+                            return 1;
+                        });
+        retry.indexes.get(0).retry.onFailure();
+        assertThat(worker.poll()).isFalse();
+        checks.set(0);
+        clock.advanceTime(49, TimeUnit.MILLISECONDS);
+        assertThat(worker.poll()).isFalse();
+        assertThat(worker.poll()).isFalse();
+        assertThat(checks.get()).isZero();
+        clock.advanceTime(1, TimeUnit.MILLISECONDS);
+        assertThat(worker.poll()).isFalse();
+        assertThat(checks.get()).isOne();
+        clock.advanceTime(50, TimeUnit.MILLISECONDS);
+        poll();
+        assertThat(retry.getAllIndexAckedOffset()).isOne();
+    }
+
+    @Test
     void testBusyWorkerRevisitsBackoffAndCapacityWaits() throws Exception {
         buffer.budget().setCapacityListener(worker::onCapacityAvailable);
         IndexReplicator retry = idleSource(0, () -> 1);

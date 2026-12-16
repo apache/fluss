@@ -35,6 +35,7 @@ import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.index.IndexReplicationManager;
 import org.apache.fluss.server.index.IndexReplicator;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
+import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 
@@ -49,6 +50,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Supplier;
 
@@ -132,6 +134,52 @@ class IndexReplicationActivationTest extends ReplicaTestBase {
                         .build();
         registerIndexedTable(
                 zkClient, INDEXED_PATH, INDEXED_ID, schema, remoteDataDir, TABLET_SERVER_ID);
+    }
+
+    @Test
+    void testReadersExitWhileSenderShutdownIsBlocked() throws Exception {
+        Configuration config =
+                new Configuration(conf)
+                        .set(ConfigOptions.INDEX_REPLICATION_READER_THREADS, 1)
+                        .set(ConfigOptions.INDEX_REPLICATION_SENDER_THREADS, 1);
+        ThreadGroup group = new ThreadGroup("index-shutdown");
+        FutureTask<IndexReplicationManager> start =
+                new FutureTask<>(
+                        () ->
+                                new IndexReplicationManager(
+                                        config,
+                                        serverMetadataCache,
+                                        rpcClient,
+                                        remoteLogManager,
+                                        Runnable::run,
+                                        TestingMetricGroups.TABLET_SERVER_METRICS,
+                                        manualClock,
+                                        error -> {
+                                            throw new AssertionError(error);
+                                        }));
+        new Thread(group, start).start();
+        try (IndexReplicationManager manager = start.get(5, TimeUnit.SECONDS)) {
+            Thread[] threads = new Thread[3];
+            group.enumerate(threads);
+            Thread reader = findWorker(threads, "index-replicator-0");
+            Thread sender = findWorker(threads, "index-sender-0");
+            CompletableFuture<Void> closing;
+            // ShutdownableThread.initiateShutdown synchronizes on the worker.
+            synchronized (sender) {
+                closing = CompletableFuture.runAsync(manager::close);
+                reader.join(5000);
+                assertThat(reader.isAlive()).isFalse();
+                assertThat(closing).isNotDone();
+            }
+            closing.get(5, TimeUnit.SECONDS);
+        }
+    }
+
+    private static Thread findWorker(Thread[] threads, String name) {
+        return Arrays.stream(threads)
+                .filter(thread -> thread != null && name.equals(thread.getName()))
+                .findFirst()
+                .orElseThrow(AssertionError::new);
     }
 
     @Test

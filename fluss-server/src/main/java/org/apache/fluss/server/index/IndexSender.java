@@ -188,11 +188,11 @@ final class IndexSender implements AutoCloseable {
                 return;
             }
             closed = true;
-            sendBuffer.setBucketScheduler((bucket, delay) -> {});
-            closeSignal.complete(null);
-            for (SenderWorker worker : workers) {
-                worker.initiateShutdown();
-            }
+        }
+        sendBuffer.setBucketScheduler((bucket, delay) -> {});
+        closeSignal.complete(null);
+        for (SenderWorker worker : workers) {
+            worker.initiateShutdown();
         }
         List<String> stillRunningWorkers = ShutdownableThread.awaitShutdown(workers, deadlineNanos);
         // Preserve interruptions from the worker wait across draining and timeout logging.

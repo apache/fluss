@@ -75,6 +75,7 @@ final class WorkerScheduler {
         this.coordinator = coordinator;
         this.clock = clock;
         this.timerSweepIntervalNanos = timerSweepIntervalNanos;
+        this.lastTimerSweepNanos = clock.nanoseconds();
         this.unparkWorker = unparkWorker;
     }
 
@@ -156,7 +157,7 @@ final class WorkerScheduler {
         }
         if (!timedSources.isEmpty()) {
             long now = clock.nanoseconds();
-            if (readySources.isEmpty() || now - lastTimerSweepNanos >= timerSweepIntervalNanos) {
+            if (now - lastTimerSweepNanos >= timerSweepIntervalNanos) {
                 for (IndexReplicator source : timedSources) {
                     if (isRegistered(source)) {
                         enqueue(source);
@@ -300,9 +301,13 @@ final class WorkerScheduler {
         }
     }
 
-    private static <K, V> void moveToEnd(LinkedHashMap<K, V> map, K key) {
-        if (map.size() > 1) {
-            map.put(key, map.remove(key));
+    private static <K, V> void moveToEnd(@Nullable LinkedHashMap<K, V> map, K key) {
+        if (map == null || map.size() <= 1) {
+            return;
+        }
+        V value = map.remove(key);
+        if (value != null) {
+            map.put(key, value);
         }
     }
 
