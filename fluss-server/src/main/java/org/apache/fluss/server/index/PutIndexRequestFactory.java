@@ -29,39 +29,40 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Shares the wire fields between request construction and incremental sizing. */
 @Internal
-final class IndexRequestFactory {
+final class PutIndexRequestFactory {
     /** Field number of PutIndexRequest.buckets_req in FlussApi.proto. */
     private static final int PUT_INDEX_BUCKETS_REQ_FIELD_NUMBER = 4;
 
-    private static final int TAG_BYTES =
+    private static final int BUCKETS_REQ_TAG_BYTES =
             ProtoCodecUtils.computeVarIntSize(
                     (PUT_INDEX_BUCKETS_REQ_FIELD_NUMBER << ProtoCodecUtils.TAG_TYPE_BITS)
                             | ProtoCodecUtils.WIRETYPE_LENGTH_DELIMITED);
 
-    private IndexRequestFactory() {}
+    private PutIndexRequestFactory() {}
 
     static PutIndexRequest build(
             long indexTableId, List<IndexBatch> batches, long requestTimeoutMs) {
         checkArgument(!batches.isEmpty(), "Missing PutIndex batches");
         long mainTableId = batches.get(0).window.sourceBucket.getTableId();
-        PutIndexRequest request = newRequest(indexTableId, mainTableId, requestTimeoutMs);
+        PutIndexRequest request = newEmptyRequest(indexTableId, mainTableId, requestTimeoutMs);
         for (IndexBatch batch : batches) {
             checkArgument(
                     mainTableId == batch.window.sourceBucket.getTableId(),
                     "Cannot mix main tables");
-            fill(request.addBucketsReq(), batch);
+            fillBucketRequest(request.addBucketsReq(), batch);
         }
         return request;
     }
 
-    private static PutIndexRequest newRequest(long indexTableId, long mainTableId, long timeoutMs) {
+    private static PutIndexRequest newEmptyRequest(
+            long indexTableId, long mainTableId, long timeoutMs) {
         return new PutIndexRequest()
                 .setIndexTableId(indexTableId)
                 .setMainTableId(mainTableId)
                 .setTimeoutMs(Math.toIntExact(timeoutMs));
     }
 
-    private static void fill(PbPutIndexReqForBucket request, IndexBatch batch) {
+    private static void fillBucketRequest(PbPutIndexReqForBucket request, IndexBatch batch) {
         request.setIndexBucketId(batch.targetBucket.getBucket())
                 .setSourceBucketId(batch.window.sourceBucket.getBucket())
                 .setWindowEndOffset(batch.window.windowEndOffset)
@@ -72,17 +73,19 @@ final class IndexRequestFactory {
         }
     }
 
-    static long baseFramedBytes(long indexTableId, long mainTableId, long requestTimeoutMs) {
-        return (long) newRequest(indexTableId, mainTableId, requestTimeoutMs).totalSize()
+    static long emptyRequestFrameBytes(long indexTableId, long mainTableId, long requestTimeoutMs) {
+        return (long) newEmptyRequest(indexTableId, mainTableId, requestTimeoutMs).totalSize()
                 + REQUEST_HEADER_LENGTH
                 + Integer.BYTES;
     }
 
-    static long bucketWireBytes(IndexBatch batch) {
+    static long bucketFieldBytes(IndexBatch batch) {
         PbPutIndexReqForBucket bucket = new PbPutIndexReqForBucket();
-        fill(bucket, batch);
+        fillBucketRequest(bucket, batch);
         int size = bucket.totalSize();
-        return TAG_BYTES + ProtoCodecUtils.computeVarIntSize(size) + Integer.toUnsignedLong(size);
+        return BUCKETS_REQ_TAG_BYTES
+                + ProtoCodecUtils.computeVarIntSize(size)
+                + Integer.toUnsignedLong(size);
     }
 
     static boolean exceedsFrameLimit(long framedBytes, long maxTransportRequestBytes) {

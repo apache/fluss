@@ -246,8 +246,8 @@ class IndexSenderTest {
                         new MemorySegmentBytesView(MemorySegment.allocateHeapMemory(64), 0, 64),
                         64,
                         createWindow(SOURCE, 2, (owner, bytes) -> {}));
-        return IndexRequestFactory.baseFramedBytes(2, 1, REQUEST_TIMEOUT_MS)
-                + 2 * IndexRequestFactory.bucketWireBytes(batch);
+        return PutIndexRequestFactory.emptyRequestFrameBytes(2, 1, REQUEST_TIMEOUT_MS)
+                + 2 * PutIndexRequestFactory.bucketFieldBytes(batch);
     }
 
     private IndexSender sender(long soft, long hard) {

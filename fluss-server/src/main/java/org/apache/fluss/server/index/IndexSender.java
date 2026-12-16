@@ -297,29 +297,29 @@ final class IndexSender implements AutoCloseable {
     }
 
     private void splitAndSend(int serverId, long indexTableId, List<IndexBatch> batches) {
-        long base =
-                IndexRequestFactory.baseFramedBytes(
+        long emptyFrameBytes =
+                PutIndexRequestFactory.emptyRequestFrameBytes(
                         indexTableId,
                         batches.get(0).window.sourceBucket.getTableId(),
                         requestTimeoutMs);
-        long framedBytes = base;
+        long framedBytes = emptyFrameBytes;
         long payloadBytes = 0;
         List<IndexBatch> requestBatches = new ArrayList<>();
         for (IndexBatch batch : batches) {
-            long wireBytes = IndexRequestFactory.bucketWireBytes(batch);
-            long bytes = batch.records.getBytesLength();
+            long bucketFieldBytes = PutIndexRequestFactory.bucketFieldBytes(batch);
+            long batchPayloadBytes = batch.records.getBytesLength();
             if (!requestBatches.isEmpty()
-                    && (payloadBytes + bytes > targetRequestBytes
-                            || IndexRequestFactory.exceedsFrameLimit(
-                                    framedBytes + wireBytes, maxTransportRequestBytes))) {
+                    && (payloadBytes + batchPayloadBytes > targetRequestBytes
+                            || PutIndexRequestFactory.exceedsFrameLimit(
+                                    framedBytes + bucketFieldBytes, maxTransportRequestBytes))) {
                 sendRequest(serverId, indexTableId, requestBatches);
                 requestBatches = new ArrayList<>();
-                framedBytes = base;
+                framedBytes = emptyFrameBytes;
                 payloadBytes = 0;
             }
             requestBatches.add(batch);
-            framedBytes += wireBytes;
-            payloadBytes += bytes;
+            framedBytes += bucketFieldBytes;
+            payloadBytes += batchPayloadBytes;
         }
         sendRequest(serverId, indexTableId, requestBatches);
     }
@@ -340,7 +340,7 @@ final class IndexSender implements AutoCloseable {
         PutIndexRequest request;
         try {
             gateway = gatewayProvider.apply(serverId);
-            request = IndexRequestFactory.build(indexTableId, batches, requestTimeoutMs);
+            request = PutIndexRequestFactory.build(indexTableId, batches, requestTimeoutMs);
         } catch (RuntimeException failure) {
             LOG.warn("Cannot prepare PutIndex for server {}", serverId, failure);
             batches.forEach(this::retry);
