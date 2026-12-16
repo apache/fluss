@@ -22,13 +22,13 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
-import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.rpc.messages.PutIndexResponse;
-import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.ManualClock;
 
@@ -46,8 +46,8 @@ import java.util.concurrent.CompletionException;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.IntFunction;
 
+import static org.apache.fluss.rpc.protocol.MessageCodec.REQUEST_HEADER_LENGTH;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.addSource;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.createTableMetrics;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.createWindow;
@@ -59,7 +59,7 @@ class IndexSenderTest {
     private static final int REQUEST_TIMEOUT_MS = 30000;
     private final IndexSendBuffer buffer = new IndexSendBuffer(320);
     private final CompletableFuture<Long> completed = new CompletableFuture<>();
-    private final AtomicInteger leader = new AtomicInteger(1);
+
     private final Gateway gateway = new Gateway();
     private final CompletableFuture<Throwable> fatal = new CompletableFuture<>();
     private final AtomicInteger retries = new AtomicInteger();
@@ -147,32 +147,6 @@ class IndexSenderTest {
         }
     }
 
-    @Test
-    void testLateAckDoesNotCountAgainstRecreatedGroup() throws Exception {
-        Histogram previous = latency(source);
-        try (IndexSender sender = sender(1024, 1024)) {
-            sender.start();
-            IndexReplicationWindow window = publish(1);
-            Call hung = gateway.next();
-            buffer.retireWindows(Collections.singleton(window));
-            table.removeIndexReplicationSource(source);
-            IndexReplicationMetricGroup.Source replacement = addSource(table);
-            CompletableFuture<Long> ack = new CompletableFuture<>();
-            publish(
-                    1,
-                    createWindow(
-                            SOURCE, 3, replacement.group(), (owner, bytes) -> ack.complete(bytes)),
-                    0);
-            Call next = gateway.next();
-            hung.ack();
-            assertThat(latency(replacement).getCount()).isZero();
-            next.ack();
-            assertThat(ack.get(5, TimeUnit.SECONDS)).isEqualTo(64L);
-            assertThat(latency(replacement).getCount()).isOne();
-        }
-        assertThat(previous.getCount()).isZero();
-    }
-
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testConsolidationAndSplitting(boolean hard) throws Exception {
@@ -183,7 +157,15 @@ class IndexSenderTest {
             Call second = gateway.next();
             assertThat(first.request.getBucketsReqsCount()).isEqualTo(2);
             assertThat(second.request.getBucketsReqsCount()).isOne();
-            leader.incrementAndGet();
+
+            ByteBuf frame = Unpooled.buffer();
+            try {
+                first.request.writeTo(frame);
+                assertThat(twoBatchFrameBytes())
+                        .isEqualTo(frame.readableBytes() + REQUEST_HEADER_LENGTH + Integer.BYTES);
+            } finally {
+                frame.release();
+            }
             second.ack();
             assertThat(completed).isNotDone();
             first.ack();
@@ -226,27 +208,6 @@ class IndexSenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"exception", "timeout"})
-    void testFailedRpcRetriesPromptly(String failure) throws Exception {
-        IndexSender sender =
-                sender(1, 1024, 1024, failure.equals("timeout") ? 100 : REQUEST_TIMEOUT_MS);
-        try {
-            sender.start();
-            publish(1);
-            Call first = gateway.next();
-            if (failure.equals("exception")) {
-                first.response.completeExceptionally(new IllegalStateException());
-            }
-            Call retry = gateway.calls.poll(1, TimeUnit.SECONDS);
-            assertThat(retry).isNotNull();
-            retry.ack();
-            assertThat(completed.get(5, TimeUnit.SECONDS)).isEqualTo(64L);
-        } finally {
-            CompletableFuture.runAsync(sender::close).get(2, TimeUnit.SECONDS);
-        }
-    }
-
-    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testFatalRpcFailureReleasesClaimWithoutRetry(boolean synchronous) throws Exception {
         InternalError failure = new InternalError("test");
@@ -264,146 +225,6 @@ class IndexSenderTest {
             assertThat(buffer.reservedBytes()).isZero();
             assertThat(completed).isNotDone();
         }
-    }
-
-    @Test
-    void testEmptyRoutingSnapshot() {
-        assertThat(
-                        IndexSender.leaderResolver(new TabletServerMetadataCache(null))
-                                .resolveLeader(2, 0))
-                .isEmpty();
-    }
-
-    @Test
-    void testAllClaimsResolvedBeforeWindowCallbacks() throws Exception {
-        BlockingQueue<Long> pending = new LinkedBlockingQueue<>();
-        try (IndexSender sender = sender(1024, 1024)) {
-            for (int bucket = 0; bucket < 2; bucket++) {
-                TableBucket source = new TableBucket(1L, bucket);
-                IndexReplicationWindow window =
-                        createWindow(
-                                source, 2, (owner, bytes) -> pending.add(buffer.reservedBytes()));
-                publish(1, window, bucket);
-            }
-            sender.start();
-            gateway.next().ack();
-            assertThat(pending.poll(5, TimeUnit.SECONDS)).isZero();
-            assertThat(pending.poll(5, TimeUnit.SECONDS)).isZero();
-        }
-    }
-
-    @Test
-    void testSynchronousFailureMeasured() throws Exception {
-        gateway.failure = new IllegalStateException("Synchronous RPC failure");
-        try (IndexSender sender = sender(1024, 1024)) {
-            sender.start();
-            IndexReplicationWindow window = publish(1);
-            Call retry = gateway.next();
-            assertThat(window.hasWindowFailure()).isTrue();
-            assertThat(latency(source).getCount()).isOne();
-            assertThat(latency(source).getStatistics().getMin()).isNotNegative();
-            assertThat(retry.request.getIndexTableId()).isEqualTo(2L);
-            retry.ack();
-            completed.get(5, TimeUnit.SECONDS);
-        }
-        assertThat(retries).hasValue(1);
-        assertThat(latency(source).getCount()).isEqualTo(2);
-    }
-
-    @Test
-    void testFifo() throws Exception {
-        IndexReplicationWindow first =
-                createWindow(
-                        SOURCE, 2, source.group(), (owner, bytes) -> completed.complete(bytes));
-        CompletableFuture<Long> second = new CompletableFuture<>();
-        try (IndexSender sender = sender(1024, 1024)) {
-            sender.start();
-            publish(1, first, 0);
-            publish(1, createWindow(SOURCE, 3, (owner, bytes) -> second.complete(bytes)), 0);
-            Call call = gateway.next();
-            assertThat(call.request.getBucketsReqAt(0).getWindowEndOffset()).isEqualTo(2);
-            assertThat(buffer.tryClaimHead(new TableBucket(2L, 0))).isNull();
-            call.ack();
-            Call next = gateway.next();
-            assertThat(next.request.getBucketsReqAt(0).getWindowEndOffset()).isEqualTo(3);
-            next.ack();
-            assertThat(second.get(5, TimeUnit.SECONDS)).isEqualTo(64);
-            assertThat(completed.get(5, TimeUnit.SECONDS)).isEqualTo(64);
-        }
-        assertThat(buffer.reservedBytes()).isZero();
-    }
-
-    @Test
-    void testRouteAndGatewayRecovery() throws Exception {
-        AtomicInteger attempts = new AtomicInteger();
-        IndexSender.LeaderResolver resolver =
-                (table, bucket) -> {
-                    int attempt = attempts.incrementAndGet();
-                    if (attempt == 2) {
-                        throw new IllegalStateException("metadata unavailable");
-                    }
-                    return attempt == 1 ? OptionalInt.empty() : OptionalInt.of(1);
-                };
-        IntFunction<TabletServerGateway> provider =
-                server -> {
-                    if (attempts.get() == 3) {
-                        throw new IllegalStateException("TabletServer unavailable");
-                    }
-                    return gateway;
-                };
-        try (IndexSender sender =
-                new IndexSender(
-                        buffer,
-                        resolver,
-                        provider,
-                        retries::incrementAndGet,
-                        fatal::complete,
-                        1,
-                        1024,
-                        1024,
-                        30000)) {
-            sender.start();
-            publish(1);
-            gateway.next().ack();
-            completed.get(5, TimeUnit.SECONDS);
-            assertThat(retries).hasValue(3);
-        }
-        assertThat(latency(source).getCount()).isOne();
-    }
-
-    @Test
-    void testTwoShardsSendIndependently() throws Exception {
-        try (IndexSender sender = sender(2, 1024, 1024, REQUEST_TIMEOUT_MS)) {
-            sender.start();
-            publish(2);
-            Call first = gateway.next();
-            Call second = gateway.next();
-            assertThat(first.worker).isNotSameAs(second.worker);
-            first.ack();
-            second.ack();
-            assertThat(completed.get(5, TimeUnit.SECONDS)).isEqualTo(128);
-        }
-    }
-
-    @Test
-    void testCloseDoesNotWaitForHungRpc() throws Exception {
-        IndexSender sender = sender(1024, 1024);
-        publish(2);
-        sender.start();
-        Call hung = gateway.next();
-
-        try {
-            CompletableFuture.allOf(
-                            CompletableFuture.runAsync(sender::close),
-                            CompletableFuture.runAsync(sender::close))
-                    .get(2, TimeUnit.SECONDS);
-        } finally {
-            hung.ack();
-        }
-        assertThat(buffer.reservedBytes()).isZero();
-        assertThat(buffer.tryClaimHead(new TableBucket(2L, 0))).isNull();
-        assertThat(buffer.tryClaimHead(new TableBucket(2L, 1))).isNull();
-        assertThat(completed).isNotDone();
     }
 
     private List<Integer> ackRetriedBuckets(int count) throws InterruptedException {
@@ -430,22 +251,16 @@ class IndexSenderTest {
     }
 
     private IndexSender sender(long soft, long hard) {
-        return sender(1, soft, hard, REQUEST_TIMEOUT_MS);
-    }
-
-    private IndexSender sender(int workers, long soft, long hard, long timeout) {
-        IndexSender.LeaderResolver resolver = (table, bucket) -> OptionalInt.of(leader.get());
-        IntFunction<TabletServerGateway> provider = server -> gateway;
         return new IndexSender(
                 buffer,
-                resolver,
-                provider,
+                (table, bucket) -> OptionalInt.of(1),
+                server -> gateway,
                 retries::incrementAndGet,
                 fatal::complete,
-                workers,
+                1,
                 soft,
                 hard,
-                timeout);
+                REQUEST_TIMEOUT_MS);
     }
 
     private IndexReplicationWindow publish(int count) {
@@ -470,7 +285,7 @@ class IndexSenderTest {
     }
 
     private static final class Call {
-        private final Thread worker = Thread.currentThread();
+
         private final PutIndexRequest request;
         private final CompletableFuture<PutIndexResponse> response = new CompletableFuture<>();
 

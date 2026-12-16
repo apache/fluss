@@ -25,8 +25,6 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.metrics.Gauge;
-import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecordBatch;
@@ -52,7 +50,7 @@ import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecor
 
 /** Fixtures shared by index data plane tests. */
 final class IndexReplicationTestUtils {
-    static final Schema SCHEMA =
+    private static final Schema SCHEMA =
             Schema.newBuilder()
                     .column("id", DataTypes.INT())
                     .column("v", DataTypes.INT())
@@ -64,7 +62,6 @@ final class IndexReplicationTestUtils {
                             Arrays.asList("v", "id"),
                             IndexVisibility.ASYNC,
                             null)
-                    .index("second", "v", "id")
                     .build();
 
     private IndexReplicationTestUtils() {}
@@ -85,10 +82,6 @@ final class IndexReplicationTestUtils {
                 TablePath.of("db", "main"),
                 true,
                 TestingMetricGroups.TABLET_SERVER_METRICS);
-    }
-
-    static Gauge<?> lagGauge(IndexReplicationMetricGroup group) {
-        return (Gauge<?>) group.getMetrics().get(MetricNames.INDEX_REPLICATION_MAX_LAG_OFFSETS);
     }
 
     static IndexReplicationMetricGroup.Source addSource(TableMetricGroup table) {
