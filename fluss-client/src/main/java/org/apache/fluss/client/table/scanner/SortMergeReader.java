@@ -78,7 +78,8 @@ public class SortMergeReader {
         this.userKeyComparator = userKeyComparator;
         this.snapshotProjectedPkRow = ProjectedRow.from(pkIndexes);
         this.snapshotRecordIterator =
-                ConcatRecordIterator.wrap(snapshotRecordIterators, userKeyComparator, pkIndexes);
+                MergedSnapshotRecordIterator.wrap(
+                        snapshotRecordIterators, userKeyComparator, pkIndexes);
         this.changeLogIterator = changeLogIterator;
         this.projectedRow = projectedFields == null ? null : ProjectedRow.from(projectedFields);
     }
@@ -207,13 +208,13 @@ public class SortMergeReader {
     }
 
     /** An iterator that merges sorted snapshot record streams by primary key. */
-    private static class ConcatRecordIterator implements CloseableIterator<LogRecord> {
+    private static class MergedSnapshotRecordIterator implements CloseableIterator<LogRecord> {
         private final PriorityQueue<SingleElementHeadIterator<LogRecord>> priorityQueue;
         private final ProjectedRow snapshotProjectedPkRow1;
         private final ProjectedRow snapshotProjectedPkRow2;
         private @Nullable SingleElementHeadIterator<LogRecord> currentIterator;
 
-        public ConcatRecordIterator(
+        public MergedSnapshotRecordIterator(
                 List<CloseableIterator<LogRecord>> iteratorList,
                 int[] pkIndexes,
                 Comparator<InternalRow> comparator) {
@@ -242,7 +243,7 @@ public class SortMergeReader {
             if (iteratorList.isEmpty()) {
                 return CloseableIterator.wrap(Collections.emptyIterator());
             }
-            return new ConcatRecordIterator(iteratorList, pkIndexes, comparator);
+            return new MergedSnapshotRecordIterator(iteratorList, pkIndexes, comparator);
         }
 
         private InternalRow getComparableRow(

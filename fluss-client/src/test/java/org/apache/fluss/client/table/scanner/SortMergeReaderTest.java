@@ -164,38 +164,16 @@ class SortMergeReaderTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testReadBatchPreservesReusedSnapshotRowAndClosesIterator(boolean consumeAll) {
-        AtomicBoolean closed = new AtomicBoolean();
-        CloseableIterator<LogRecord> snapshotRecords =
-                new CloseableIterator<LogRecord>() {
-                    private final GenericRow reusedRow = row(0);
-                    private int nextKey;
-
-                    @Override
-                    public void close() {
-                        closed.set(true);
-                    }
-
-                    @Override
-                    public boolean hasNext() {
-                        return nextKey < 4;
-                    }
-
-                    @Override
-                    public LogRecord next() {
-                        if (!hasNext()) {
-                            throw new NoSuchElementException();
-                        }
-                        reusedRow.setField(0, nextKey);
-                        nextKey += 2;
-                        return new ScanRecord(reusedRow);
-                    }
-                };
+    void testReadBatchMergesInterleavedSnapshotsWithReusedRows(boolean consumeAll) {
+        AtomicBoolean evenKeysClosed = new AtomicBoolean();
+        AtomicBoolean oddKeysClosed = new AtomicBoolean();
         SortMergeReader reader =
                 new SortMergeReader(
                         null,
                         new int[] {0},
-                        snapshotRecords,
+                        Arrays.asList(
+                                reusingSnapshotRows(evenKeysClosed, 0, 2),
+                                reusingSnapshotRows(oddKeysClosed, 1, 3)),
                         new FlussRowComparator(0),
                         CloseableIterator.emptyIterator());
 
@@ -204,11 +182,14 @@ class SortMergeReaderTest {
             assertThat(iterator.hasNext()).isTrue();
             assertThat(iterator.next().getInt(0)).isZero();
             if (consumeAll) {
-                assertThat(iterator.next().getInt(0)).isEqualTo(2);
+                for (int key = 1; key < 4; key++) {
+                    assertThat(iterator.next().getInt(0)).isEqualTo(key);
+                }
                 assertThat(iterator.hasNext()).isFalse();
             }
         }
-        assertThat(closed).isTrue();
+        assertThat(evenKeysClosed).isTrue();
+        assertThat(oddKeysClosed).isTrue();
     }
 
     @Test
@@ -338,5 +319,32 @@ class SortMergeReaderTest {
                             true));
         }
         return deleteRecords;
+    }
+
+    private static CloseableIterator<LogRecord> reusingSnapshotRows(
+            AtomicBoolean closed, int... keys) {
+        return new CloseableIterator<LogRecord>() {
+            private final GenericRow reusedRow = row(0);
+            private int index;
+
+            @Override
+            public void close() {
+                closed.set(true);
+            }
+
+            @Override
+            public boolean hasNext() {
+                return index < keys.length;
+            }
+
+            @Override
+            public LogRecord next() {
+                if (!hasNext()) {
+                    throw new NoSuchElementException();
+                }
+                reusedRow.setField(0, keys[index++]);
+                return new ScanRecord(reusedRow);
+            }
+        };
     }
 }
