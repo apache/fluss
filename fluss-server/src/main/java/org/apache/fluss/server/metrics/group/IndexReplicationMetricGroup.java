@@ -62,7 +62,8 @@ public final class IndexReplicationMetricGroup extends AbstractMetricGroup {
         requestLatency =
                 histogram(
                         MetricNames.INDEX_REPLICATION_REQUEST_LATENCY_MS,
-                        new DescriptiveStatisticsHistogram(1024));
+                        new DescriptiveStatisticsHistogram(
+                                1024, DescriptiveStatisticsHistogram.DEFAULT_MAX_AGE));
         gauge(
                 MetricNames.INDEX_REPLICATION_MAX_LAG_OFFSETS,
                 () -> sources.stream().mapToLong(Source::lag).max().orElse(0L));

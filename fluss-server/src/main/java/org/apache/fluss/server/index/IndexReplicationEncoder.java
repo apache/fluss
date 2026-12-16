@@ -76,7 +76,7 @@ final class IndexReplicationEncoder {
         RowType physicalRowType = indexTable.getRowType();
         fieldGetters = new InternalRow.FieldGetter[physicalRowType.getFieldCount()];
         for (int i = 0; i < fieldGetters.length; i++) {
-            String name = physicalRowType.getFieldNames().get(i);
+            String name = physicalRowType.getFields().get(i).getName();
             if (partitionId != null && IndexTableInfo.PARTITION_ID_COLUMN_NAME.equals(name)) {
                 fieldGetters[i] = ignored -> partitionId;
             } else {

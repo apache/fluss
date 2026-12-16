@@ -119,11 +119,11 @@ final class KvReplicaWatermarks {
         logTablet.updateMinRetainOffset(minRetainOffset);
     }
 
-    void onIndexAcked(long syncAckedOffset, long acknowledgedOffset) {
+    void onIndexAcked(long syncAckedOffset, long allAckedOffset) {
         checkArgument(
-                acknowledgedOffset >= 0,
+                allAckedOffset >= 0,
                 "Acknowledged offset must be non-negative: %s",
-                acknowledgedOffset);
+                allAckedOffset);
         long minRetainOffset;
         synchronized (this) {
             if (snapshotRetainOffset < 0) {
@@ -134,7 +134,7 @@ final class KvReplicaWatermarks {
                 syncIndexAckedOffset =
                         Math.min(highWatermark, Math.max(syncIndexAckedOffset, syncAckedOffset));
             }
-            long ackedOffset = Math.min(acknowledgedOffset, highWatermark);
+            long ackedOffset = Math.min(allAckedOffset, highWatermark);
             if (ackedOffset <= allIndexAckedOffset) {
                 return;
             }

@@ -2891,14 +2891,13 @@ public class ReplicaManager implements ServerReconfigurable {
     public static final class OfflineReplica implements HostedReplica {}
 
     long maxSyncIndexLagOffsets() {
-        long maximum = 0L;
-        for (Replica replica : getOnlineReplicaList()) {
-            long offset = replica.getSyncIndexAckedOffset();
-            if (offset >= 0) {
-                maximum = Math.max(maximum, replica.getLogHighWatermark() - offset);
-            }
-        }
-        return maximum;
+        return onlineReplicas()
+                .mapToLong(
+                        replica -> {
+                            long offset = replica.getSyncIndexAckedOffset();
+                            return offset < 0 ? 0L : replica.getLogHighWatermark() - offset;
+                        })
+                .reduce(0L, Math::max);
     }
 
     /** Detaches active leaders and stops index senders before RPC teardown. */

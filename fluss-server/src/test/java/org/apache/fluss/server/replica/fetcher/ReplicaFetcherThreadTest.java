@@ -186,10 +186,10 @@ public class ReplicaFetcherThreadTest {
             followerFetcher.shutdown();
         }
         if (leaderRM != null) {
-            leaderRM.getDelayedFetchLogManager().shutdown();
+            leaderRM.shutdown();
         }
         if (followerRM != null) {
-            followerRM.getDelayedFetchLogManager().shutdown();
+            followerRM.shutdown();
         }
         if (leaderKvManager != null) {
             leaderKvManager.shutdown();

@@ -113,8 +113,9 @@ final class IndexWindowBuilder implements AutoCloseable {
                     String.format("Unexpected %s for %s at %d", type, source, record.logOffset()));
         }
         if (type != ChangeType.INSERT) {
+            InternalRow before = record.getRow();
             for (IndexWindowBuilder output : outputs) {
-                output.captureOldIndexKey(record.getRow());
+                output.captureOldIndexKey(before);
             }
         }
         if (type == ChangeType.UPDATE_BEFORE) {
