@@ -141,10 +141,6 @@ final class IndexReplicator implements AutoCloseable {
         return sourceReader.tableBucket();
     }
 
-    boolean requestCapacityWakeupIfInsufficient(long bytes) {
-        return sendBuffer.requestCapacityWakeupIfInsufficient(bytes);
-    }
-
     void wakeup() {
         wakeup.run();
     }
@@ -368,10 +364,17 @@ final class IndexReplicator implements AutoCloseable {
         }
         try {
             ReadResult result = pending.future.join();
-            List<IndexReplicationState> selected =
-                    scheduler.trySelectIndexesForBuild(this, pending.plan.indexes);
-            if (selected == null) {
+            if (!scheduler.tryAcquireBuild(this)) {
                 return false;
+            }
+            List<IndexReplicationState> selected = pending.plan.indexes;
+            if (pending.blocked != null) {
+                Map.Entry<IndexReplicationState, Long> head =
+                        pending.blocked.entrySet().iterator().next();
+                if (sendBuffer.requestCapacityWakeupIfInsufficient(head.getValue())) {
+                    return false;
+                }
+                selected = Collections.singletonList(head.getKey());
             }
             buildIndexWindows(selected, result, pending);
             if (coversRead(pending.plan, result.nextOffset())) {
@@ -386,7 +389,7 @@ final class IndexReplicator implements AutoCloseable {
                 sourceFailureOffset = -1L;
                 sourceRetry.reset();
             }
-            if (pending.remainingIndexes == 0) {
+            if (pending.blocked == null || pending.blocked.isEmpty()) {
                 releaseRead();
             }
             return true;
@@ -457,7 +460,7 @@ final class IndexReplicator implements AutoCloseable {
 
     /**
      * A null primaryRead denotes opportunistic ASYNC reuse. These windows neither wait for capacity
-     * nor count toward completion of the primary read.
+     * nor retain the input for a retry.
      */
     private void buildIndexWindows(
             List<IndexReplicationState> selected,
@@ -490,15 +493,20 @@ final class IndexReplicator implements AutoCloseable {
                 if (result.failure instanceof BufferFullException) {
                     if (primaryRead != null) {
                         long required = ((BufferFullException) result.failure).requiredFreeBytes;
-                        scheduler.onCapacityBlocked(this, state, required);
-                        requestCapacityWakeupIfInsufficient(required);
+                        if (primaryRead.blocked == null) {
+                            primaryRead.blocked = new LinkedHashMap<>();
+                        }
+                        primaryRead.blocked.merge(state, required, Math::max);
+                        scheduler.onCapacityBlocked(this);
+                        sendBuffer.requestCapacityWakeupIfInsufficient(required);
                     }
                     continue;
                 }
-                if (primaryRead != null) {
-                    primaryRead.remainingIndexes--;
+                if (primaryRead != null
+                        && primaryRead.blocked != null
+                        && primaryRead.blocked.remove(state) != null) {
+                    scheduler.finishCapacityTurn(this, !primaryRead.blocked.isEmpty());
                 }
-                scheduler.releaseCapacityWait(this, state);
                 if (result.failure != null) {
                     onBuildFailure(state, input, result.failure);
                     continue;
@@ -637,15 +645,14 @@ final class IndexReplicator implements AutoCloseable {
         private final ReadPlan plan;
         private final CompletableFuture<ReadResult> future;
         private final int readTargetBytes;
-        // Keep the same WAL input while a capacity waiter retries a single index.
-        private int remainingIndexes;
+        // Retain the original WAL input and retry blocked indexes in plan order.
+        @Nullable private LinkedHashMap<IndexReplicationState, Long> blocked;
 
         private PendingRead(
                 ReadPlan plan, CompletableFuture<ReadResult> future, int readTargetBytes) {
             this.plan = plan;
             this.future = future;
             this.readTargetBytes = readTargetBytes;
-            this.remainingIndexes = plan.indexes.size();
         }
     }
 }

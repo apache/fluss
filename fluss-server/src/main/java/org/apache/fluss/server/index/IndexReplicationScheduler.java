@@ -18,7 +18,6 @@
 package org.apache.fluss.server.index;
 
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.server.index.IndexReplicator.IndexReplicationState;
 import org.apache.fluss.server.index.IndexReplicator.PollResult;
 
 import org.apache.commons.collections4.map.LinkedMap;
@@ -27,10 +26,8 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
@@ -63,10 +60,10 @@ final class IndexReplicationScheduler {
     private final LinkedHashMap<Long, LinkedHashSet<IndexReplicator>> readWaitersByTable =
             new LinkedHashMap<>();
 
-    private final LinkedHashMap<Long, TableWaits> capacityWaitsByTable = new LinkedHashMap<>();
-    private final Map<IndexReplicationState, CapacityWait> capacityWaitsByIndex =
-            new IdentityHashMap<>();
-    @Nullable private CapacityWait nextCapacityWaiter;
+    private final LinkedHashMap<Long, LinkedHashSet<IndexReplicator>> capacityWaitsByTable =
+            new LinkedHashMap<>();
+    @Nullable private IndexReplicator nextCapacityWaiter;
+    private boolean protectedForBuild;
     private volatile boolean capacityContended;
 
     IndexReplicationScheduler(int maxAdmittedSources) {
@@ -316,7 +313,7 @@ final class IndexReplicationScheduler {
     void releaseReadSlot(IndexReplicator source) {
         List<IndexReplicator> wakeups = new ArrayList<>();
         synchronized (capacityLock) {
-            if (capacityContended && capacityWaitsForSourceLocked(source) != null) {
+            if (capacityContended && isWaitingLocked(source)) {
                 return;
             }
             readAdmittedSources.remove(source);
@@ -360,73 +357,39 @@ final class IndexReplicationScheduler {
         return capacityContended;
     }
 
-    /** A protected waiter retries only its blocked index using the original read. */
-    @Nullable
-    List<IndexReplicationState> trySelectIndexesForBuild(
-            IndexReplicator source, List<IndexReplicationState> indexes) {
+    boolean tryAcquireBuild(IndexReplicator source) {
         if (!capacityContended) {
-            return indexes;
+            return true;
         }
         IndexReplicator wake;
         synchronized (capacityLock) {
             wake = selectCapacityWaiterLocked();
-            CapacityWait owner = nextCapacityWaiter;
-            if (owner != null && owner.sourceSchedule.replicator == source) {
-                owner.protectedForBuild = true;
-                return source.requestCapacityWakeupIfInsufficient(owner.requiredBytes)
-                        ? null
-                        : Collections.singletonList(owner.index);
+            if (wake == source) {
+                protectedForBuild = true;
+                return true;
             }
-            // A partial build may already have published siblings from the same read.
-            if ((owner != null && owner.protectedForBuild)
-                    || capacityWaitsForSourceLocked(source) != null) {
-                return null;
+            if (protectedForBuild || isWaitingLocked(source)) {
+                return false;
             }
         }
         wake(wake);
-        return indexes;
+        return true;
     }
 
-    void onCapacityBlocked(
-            IndexReplicator source, IndexReplicationState index, long requiredBytes) {
-        SourceSchedulingState state = sources.get(source);
-        if (state == null || source.isClosed()) {
-            return;
-        }
+    void onCapacityBlocked(IndexReplicator wait) {
         IndexReplicator wake;
         synchronized (capacityLock) {
-            CapacityWait wait = capacityWaitsByIndex.get(index);
-            if (wait != null && wait.start != index.ackedOffset) {
-                removeWaitLocked(wait, false);
-                wait = null;
+            if (!sources.containsKey(wait) || wait.isClosed()) {
+                return;
             }
-            if (wait == null) {
-                wait = new CapacityWait(state, index, index.ackedOffset);
-                capacityWaitsByIndex.put(index, wait);
-                capacityContended = true;
-                capacityWaitsByTable
-                        .computeIfAbsent(
-                                source.sourceBucket().getTableId(), ignored -> new TableWaits())
-                        .sources
-                        .computeIfAbsent(source, ignored -> new ArrayDeque<>())
-                        .addLast(wait);
-            }
-            wait.requiredBytes = Math.max(wait.requiredBytes, requiredBytes);
-            clearSelectionLocked(wait);
-            wake = selectCapacityWaiterLocked();
-        }
-        wake(wake);
-    }
-
-    void releaseCapacityWait(IndexReplicator source, IndexReplicationState index) {
-        if (!capacityContended) {
-            return;
-        }
-        IndexReplicator wake;
-        synchronized (capacityLock) {
-            CapacityWait wait = capacityWaitsByIndex.get(index);
-            if (wait != null && wait.sourceSchedule.replicator == source) {
-                removeWaitLocked(wait, true);
+            capacityWaitsByTable
+                    .computeIfAbsent(
+                            wait.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
+                    .add(wait);
+            capacityContended = true;
+            // Only a retry can lose protection. Siblings from the first build share one turn.
+            if (protectedForBuild) {
+                clearSelectionLocked(wait);
             }
             wake = selectCapacityWaiterLocked();
         }
@@ -434,58 +397,50 @@ final class IndexReplicationScheduler {
     }
 
     void removeSourceWaits(IndexReplicator source) {
+        finishCapacityTurn(source, false, false);
+    }
+
+    void finishCapacityTurn(IndexReplicator source, boolean more) {
+        finishCapacityTurn(source, true, more);
+    }
+
+    private void finishCapacityTurn(IndexReplicator source, boolean completed, boolean more) {
         if (!capacityContended) {
             return;
         }
         IndexReplicator wake;
         synchronized (capacityLock) {
-            Deque<CapacityWait> waits = capacityWaitsForSourceLocked(source);
-            while (waits != null && !waits.isEmpty()) {
-                removeWaitLocked(waits.getFirst(), false);
+            long id = source.sourceBucket().getTableId();
+            LinkedHashSet<IndexReplicator> table = capacityWaitsByTable.get(id);
+            if (table == null || !table.remove(source)) {
+                return;
             }
+            boolean rotate = completed && nextCapacityWaiter == source && protectedForBuild;
+            if (more) {
+                table.add(source);
+            }
+            if (table.isEmpty() || rotate) {
+                capacityWaitsByTable.remove(id);
+                if (!table.isEmpty()) {
+                    capacityWaitsByTable.put(id, table);
+                }
+            }
+            clearSelectionLocked(source);
+            capacityContended = !capacityWaitsByTable.isEmpty();
             wake = selectCapacityWaiterLocked();
         }
         wake(wake);
     }
 
-    @Nullable
-    private Deque<CapacityWait> capacityWaitsForSourceLocked(IndexReplicator source) {
-        TableWaits table = capacityWaitsByTable.get(source.sourceBucket().getTableId());
-        return table == null ? null : table.sources.get(source);
+    private boolean isWaitingLocked(IndexReplicator source) {
+        Set<IndexReplicator> table = capacityWaitsByTable.get(source.sourceBucket().getTableId());
+        return table != null && table.contains(source);
     }
 
-    private void removeWaitLocked(CapacityWait wait, boolean rotate) {
-        capacityWaitsByIndex.remove(wait.index);
-        capacityContended = !capacityWaitsByIndex.isEmpty();
-        unlinkCapacityWaitLocked(wait, rotate);
-    }
-
-    private void unlinkCapacityWaitLocked(CapacityWait wait, boolean rotate) {
-        // Only the protected builder spends the table's turn.
-        rotate &= wait.protectedForBuild;
-        long tableId = wait.sourceSchedule.table.tableId;
-        TableWaits table = capacityWaitsByTable.get(tableId);
-        Deque<CapacityWait> source = table.sources.get(wait.sourceSchedule.replicator);
-        source.remove(wait);
-        if (source.isEmpty() || rotate) {
-            table.sources.remove(wait.sourceSchedule.replicator);
-            if (!source.isEmpty()) {
-                table.sources.put(wait.sourceSchedule.replicator, source);
-            }
-        }
-        if (table.sources.isEmpty() || rotate) {
-            capacityWaitsByTable.remove(tableId);
-            if (!table.sources.isEmpty()) {
-                capacityWaitsByTable.put(tableId, table);
-            }
-        }
-        clearSelectionLocked(wait);
-    }
-
-    private void clearSelectionLocked(CapacityWait wait) {
-        if (nextCapacityWaiter == wait) {
+    private void clearSelectionLocked(IndexReplicator source) {
+        if (nextCapacityWaiter == source) {
             nextCapacityWaiter = null;
-            wait.protectedForBuild = false;
+            protectedForBuild = false;
         }
     }
 
@@ -501,39 +456,25 @@ final class IndexReplicationScheduler {
 
     @Nullable
     private IndexReplicator selectCapacityWaiterLocked() {
-        capacityWaitsByIndex.values().removeIf(this::unlinkStaleWaitLocked);
-        capacityContended = !capacityWaitsByIndex.isEmpty();
-        if (nextCapacityWaiter != null && canResumeBuild(nextCapacityWaiter)) {
-            return nextCapacityWaiter.sourceSchedule.replicator;
-        }
         if (nextCapacityWaiter != null) {
+            if (canResumeBuild(nextCapacityWaiter)) {
+                return nextCapacityWaiter;
+            }
             clearSelectionLocked(nextCapacityWaiter);
         }
-        for (TableWaits table : capacityWaitsByTable.values()) {
-            for (Deque<CapacityWait> source : table.sources.values()) {
-                for (CapacityWait wait : source) {
-                    if (canResumeBuild(wait)) {
-                        nextCapacityWaiter = wait;
-                        return wait.sourceSchedule.replicator;
-                    }
+        for (Set<IndexReplicator> table : capacityWaitsByTable.values()) {
+            for (IndexReplicator source : table) {
+                if (canResumeBuild(source)) {
+                    nextCapacityWaiter = source;
+                    return source;
                 }
             }
         }
         return null;
     }
 
-    private boolean unlinkStaleWaitLocked(CapacityWait wait) {
-        if (sources.get(wait.sourceSchedule.replicator) == wait.sourceSchedule
-                && !wait.sourceSchedule.replicator.isClosed()
-                && wait.index.ackedOffset == wait.start) {
-            return false;
-        }
-        unlinkCapacityWaitLocked(wait, false);
-        return true;
-    }
-
-    private static boolean canResumeBuild(CapacityWait wait) {
-        return wait.sourceSchedule.replicator.canResumeBuild();
+    private boolean canResumeBuild(IndexReplicator source) {
+        return sources.containsKey(source) && source.canResumeBuild();
     }
 
     private static void wake(@Nullable IndexReplicator source) {
@@ -572,26 +513,6 @@ final class IndexReplicationScheduler {
         private SourceSchedulingState(IndexReplicator source, TableSources table) {
             this.replicator = source;
             this.table = table;
-        }
-    }
-
-    private static final class TableWaits {
-        private final LinkedHashMap<IndexReplicator, Deque<CapacityWait>> sources =
-                new LinkedHashMap<>();
-    }
-
-    private static final class CapacityWait {
-        private final SourceSchedulingState sourceSchedule;
-        private final IndexReplicationState index;
-        private final long start;
-        private long requiredBytes;
-        private boolean protectedForBuild;
-
-        private CapacityWait(
-                SourceSchedulingState sourceSchedule, IndexReplicationState index, long start) {
-            this.sourceSchedule = sourceSchedule;
-            this.index = index;
-            this.start = start;
         }
     }
 }
