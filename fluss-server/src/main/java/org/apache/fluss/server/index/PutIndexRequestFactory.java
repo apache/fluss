@@ -22,7 +22,9 @@ import org.apache.fluss.rpc.messages.PbPutIndexReqForBucket;
 import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.utils.ProtoCodecUtils;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import static org.apache.fluss.rpc.protocol.MessageCodec.REQUEST_HEADER_LENGTH;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -39,6 +41,41 @@ final class PutIndexRequestFactory {
                             | ProtoCodecUtils.WIRETYPE_LENGTH_DELIMITED);
 
     private PutIndexRequestFactory() {}
+
+    /** Emits each complete request group synchronously, transferring ownership of its list. */
+    static void splitBySize(
+            List<IndexBatch> batches,
+            long requestTimeoutMs,
+            long targetRequestBytes,
+            long maxTransportRequestBytes,
+            Consumer<List<IndexBatch>> send) {
+        IndexBatch first = batches.get(0);
+        long emptyFrameBytes =
+                emptyRequestFrameBytes(
+                        first.targetBucket.getTableId(),
+                        first.window.sourceBucket.getTableId(),
+                        requestTimeoutMs);
+        long framedBytes = emptyFrameBytes;
+        long payloadBytes = 0;
+        List<IndexBatch> requestBatches = new ArrayList<>();
+        for (IndexBatch batch : batches) {
+            long bucketFieldBytes = bucketFieldBytes(batch);
+            long batchPayloadBytes = batch.records.getBytesLength();
+            if (!requestBatches.isEmpty()
+                    && (payloadBytes + batchPayloadBytes > targetRequestBytes
+                            || exceedsFrameLimit(
+                                    framedBytes + bucketFieldBytes, maxTransportRequestBytes))) {
+                send.accept(requestBatches);
+                requestBatches = new ArrayList<>();
+                framedBytes = emptyFrameBytes;
+                payloadBytes = 0;
+            }
+            requestBatches.add(batch);
+            framedBytes += bucketFieldBytes;
+            payloadBytes += batchPayloadBytes;
+        }
+        send.accept(requestBatches);
+    }
 
     static PutIndexRequest build(
             long indexTableId, List<IndexBatch> batches, long requestTimeoutMs) {

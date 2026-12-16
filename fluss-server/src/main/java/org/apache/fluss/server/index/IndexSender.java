@@ -252,8 +252,16 @@ final class IndexSender implements AutoCloseable {
                     route(batch, batchesByServerAndTable);
                 }
             }
-            batchesByServerAndTable.forEach(
-                    (key, batches) -> splitAndSend(key.f0, key.f1, batches));
+            for (Map.Entry<Tuple2<Integer, Long>, List<IndexBatch>> entry :
+                    batchesByServerAndTable.entrySet()) {
+                Tuple2<Integer, Long> key = entry.getKey();
+                PutIndexRequestFactory.splitBySize(
+                        entry.getValue(),
+                        requestTimeoutMs,
+                        targetRequestBytes,
+                        maxTransportRequestBytes,
+                        group -> sendRequest(key.f0, key.f1, group));
+            }
         }
     }
 
@@ -294,34 +302,6 @@ final class IndexSender implements AutoCloseable {
                     failure);
         }
         retry(batch);
-    }
-
-    private void splitAndSend(int serverId, long indexTableId, List<IndexBatch> batches) {
-        long emptyFrameBytes =
-                PutIndexRequestFactory.emptyRequestFrameBytes(
-                        indexTableId,
-                        batches.get(0).window.sourceBucket.getTableId(),
-                        requestTimeoutMs);
-        long framedBytes = emptyFrameBytes;
-        long payloadBytes = 0;
-        List<IndexBatch> requestBatches = new ArrayList<>();
-        for (IndexBatch batch : batches) {
-            long bucketFieldBytes = PutIndexRequestFactory.bucketFieldBytes(batch);
-            long batchPayloadBytes = batch.records.getBytesLength();
-            if (!requestBatches.isEmpty()
-                    && (payloadBytes + batchPayloadBytes > targetRequestBytes
-                            || PutIndexRequestFactory.exceedsFrameLimit(
-                                    framedBytes + bucketFieldBytes, maxTransportRequestBytes))) {
-                sendRequest(serverId, indexTableId, requestBatches);
-                requestBatches = new ArrayList<>();
-                framedBytes = emptyFrameBytes;
-                payloadBytes = 0;
-            }
-            requestBatches.add(batch);
-            framedBytes += bucketFieldBytes;
-            payloadBytes += batchPayloadBytes;
-        }
-        sendRequest(serverId, indexTableId, requestBatches);
     }
 
     private void sendRequest(int serverId, long indexTableId, List<IndexBatch> batches) {

@@ -61,7 +61,6 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.SequenceIDCounter;
-import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
@@ -241,7 +240,6 @@ public final class Replica {
     private volatile int leaderEpoch = LeaderAndIsr.INITIAL_LEADER_EPOCH - 1;
     private volatile int bucketEpoch = LeaderAndIsr.INITIAL_BUCKET_EPOCH;
     private volatile int coordinatorEpoch = CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
-    private volatile boolean isStandbyReplica = false;
 
     // null if table without pk or haven't become leader
     private volatile @Nullable KvTablet kvTablet;
@@ -620,7 +618,7 @@ public final class Replica {
                                 clearAssignmentAndIsr();
                                 leaderEpoch = requestLeaderEpoch;
                                 bucketEpoch = requestBucketEpoch;
-                                onBecomeNewFollower(-1);
+                                dropKvAndCloseLakeTieringMetrics();
                                 throw new LeaderNotAvailableException(
                                         "Missing index registrations for " + tableBucket);
                             }
@@ -716,10 +714,7 @@ public final class Replica {
                                 tableBucket,
                                 requestLeaderEpoch,
                                 logTablet.localLogEndOffset());
-                        // Currently, we only support one standby replica.
-                        List<Integer> standbyReplicas = data.getStandbyReplicas();
-                        onBecomeNewFollower(
-                                standbyReplicas.isEmpty() ? -1 : standbyReplicas.get(0));
+                        dropKvAndCloseLakeTieringMetrics();
                     } else if (requestLeaderEpoch == leaderEpoch) {
                         LOG.info(
                                 "Skipped the become-follower state change for bucket {} since "
@@ -780,9 +775,6 @@ public final class Replica {
 
     private void onBecomeNewLeader(
             @Nullable KvRecovery recovery, Map<String, IndexTableInfo> indexTables) {
-        // Clear standby flag — a leader is never a standby replica.
-        isStandbyReplica = false;
-
         if (isDataLakeEnabled()) {
             registerLakeTieringMetrics();
         }
@@ -823,25 +815,8 @@ public final class Replica {
                 () -> logTablet.getPendingRecordsLag(clock.milliseconds()));
     }
 
-    private void onBecomeNewFollower(int standbyReplica) {
+    private void dropKvAndCloseLakeTieringMetrics() {
         if (isKvTable()) {
-            boolean isNowStandby = (standbyReplica == localTabletServerId);
-            boolean wasLeader = isLeader();
-            boolean wasStandby = this.isStandbyReplica;
-            if (isNowStandby) {
-                // Mark as standby immediately to ensure coordinator's state is consistent.
-                isStandbyReplica = true;
-            } else {
-                if (wasStandby || wasLeader) {
-                    // standby -> follower or leader -> follower
-                    if (wasStandby) {
-                        isStandbyReplica = false;
-                    }
-                }
-                // follower -> follower: do nothing.
-            }
-
-            // it should be from leader to follower, we need to destroy the kv tablet
             dropKv();
         }
 
@@ -1015,35 +990,6 @@ public final class Replica {
         }
     }
 
-    private TableInfo loadRecoveryTableInfo() throws Exception {
-        ZooKeeperClient client = snapshotContext.getZooKeeperClient();
-        TableInfo owner = TabletManagerBase.getTableInfo(client, getTablePath());
-        if (owner.getTableId() == tableBucket.getTableId()) {
-            return owner;
-        }
-        checkState(tableInfo.isIndexTable(), "Stale table for %s", tableBucket);
-        IndexTableInfo index = (IndexTableInfo) tableInfo;
-        String name = index.getIndexName();
-        checkState(owner.getTableId() == index.getMainTableId(), "Stale owner for %s", tableBucket);
-        IndexTableInfo current =
-                client.getIndexRegistration(getTablePath(), name)
-                        .flatMap(registration -> registration.toIndexTableInfo(owner, name))
-                        .orElseThrow(
-                                () ->
-                                        new IllegalStateException(
-                                                "Missing or stale registration for "
-                                                        + name
-                                                        + " of "
-                                                        + getTablePath()));
-        checkState(
-                current.getTableId() == tableBucket.getTableId()
-                        && current.getSchema().equals(index.getSchema()),
-                "Stale index %s for %s",
-                name,
-                tableBucket);
-        return current;
-    }
-
     /**
      * Initializes the KV tablet from the available snapshot and WAL.
      *
@@ -1062,7 +1008,12 @@ public final class Replica {
             }
 
             // A registration may have changed during the download or since the previous attempt.
-            TableInfo recoveryTableInfo = loadRecoveryTableInfo();
+            TableInfo recoveryTableInfo =
+                    ReplicaTableInfoLoader.loadRecoveryTableInfo(
+                            snapshotContext.getZooKeeperClient(),
+                            getTablePath(),
+                            tableBucket,
+                            tableInfo);
             TableConfig tableConfig = recoveryTableInfo.getTableConfig();
             KvValueTagSpec valueTagSpec = null;
             if (recoveryTableInfo instanceof IndexTableInfo

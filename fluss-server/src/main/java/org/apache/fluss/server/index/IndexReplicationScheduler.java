@@ -26,19 +26,18 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * Worker-local rotation with node-wide input admission and contended construction protection.
@@ -73,33 +72,15 @@ final class IndexReplicationScheduler {
 
     void register(int workerId, IndexReplicator source) {
         WorkerState worker = workers.computeIfAbsent(workerId, ignored -> new WorkerState());
-        SourceSchedulingState previous;
         synchronized (worker) {
-            long tableId = source.sourceBucket().getTableId();
-            TableSources table = worker.tables.get(tableId);
-            if (table == null) {
-                table = new TableSources(tableId);
-                worker.tables.put(tableId, table);
-            }
-            previous = table.sources.get(source.sourceBucket());
-            if (previous != null && previous.replicator == source) {
-                return;
-            }
-            if (previous != null) {
-                removeTableSource(worker, table, previous);
-                sources.remove(previous.replicator);
-                worker.sourceCount--;
-            }
+            TableBucket bucket = source.sourceBucket();
+            TableSources table =
+                    worker.tables.computeIfAbsent(bucket.getTableId(), TableSources::new);
+            checkState(!table.sources.containsKey(bucket), "Source already registered: %s", bucket);
             SourceSchedulingState state = new SourceSchedulingState(source, table);
             sources.put(source, state);
-            table.sources.put(source.sourceBucket(), state);
+            table.sources.put(bucket, state);
             worker.sourceCount++;
-        }
-        if (previous != null) {
-            removeSourceWaits(previous.replicator);
-            synchronized (capacityLock) {
-                removeReadWaitLocked(previous.replicator);
-            }
         }
         source.wakeup();
     }
@@ -275,7 +256,7 @@ final class IndexReplicationScheduler {
             WorkerState worker, TableSources table, SourceSchedulingState source) {
         TableBucket bucket = source.replicator.sourceBucket();
         if (worker.scanTable == table && bucket.equals(worker.lastScannedSource)) {
-            // Resume after the predecessor when the last visited source is removed or replaced.
+            // Resume after the predecessor when the last visited source is removed.
             worker.lastScannedSource = table.sources.previousKey(bucket);
         }
         worker.deferredRetrySources.remove(source);
@@ -289,42 +270,44 @@ final class IndexReplicationScheduler {
     }
 
     boolean tryAcquireReadSlot(IndexReplicator source) {
-        List<IndexReplicator> wakeups = new ArrayList<>();
-        boolean admitted;
         synchronized (capacityLock) {
-            if (!sources.containsKey(source)) {
+            if (!sources.containsKey(source) || source.isClosed()) {
                 return false;
             }
-            if (!readAdmittedSources.contains(source)) {
-                LinkedHashSet<IndexReplicator> queue =
-                        readWaitersByTable.computeIfAbsent(
-                                source.sourceBucket().getTableId(),
-                                ignored -> new LinkedHashSet<>());
-                queue.add(source);
-                grantReadSlotsLocked(wakeups);
+            if (readAdmittedSources.contains(source)) {
+                return true;
             }
-            admitted = readAdmittedSources.contains(source);
+            if (readWaitersByTable.isEmpty() && readAdmittedSources.size() < maxAdmittedSources) {
+                readAdmittedSources.add(source);
+                return true;
+            }
+            readWaitersByTable
+                    .computeIfAbsent(
+                            source.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
+                    .add(source);
+            return false;
         }
-        wakeups.forEach(IndexReplicationScheduler::wake);
-        return admitted;
     }
 
     /** A capacity retry keeps its read slot. */
     void releaseReadSlot(IndexReplicator source) {
-        List<IndexReplicator> wakeups = new ArrayList<>();
+        IndexReplicator next;
         synchronized (capacityLock) {
             if (capacityContended && isWaitingLocked(source)) {
                 return;
             }
-            readAdmittedSources.remove(source);
-            removeReadWaitLocked(source);
-            grantReadSlotsLocked(wakeups);
+            if (!readAdmittedSources.remove(source)) {
+                removeReadWaitLocked(source);
+                return;
+            }
+            next = grantReadSlotLocked();
         }
-        wakeups.forEach(IndexReplicationScheduler::wake);
+        wake(next);
     }
 
-    private void grantReadSlotsLocked(List<IndexReplicator> wakeups) {
-        while (readAdmittedSources.size() < maxAdmittedSources && !readWaitersByTable.isEmpty()) {
+    @Nullable
+    private IndexReplicator grantReadSlotLocked() {
+        while (!readWaitersByTable.isEmpty()) {
             Map.Entry<Long, LinkedHashSet<IndexReplicator>> entry =
                     readWaitersByTable.entrySet().iterator().next();
             long tableId = entry.getKey();
@@ -337,9 +320,10 @@ final class IndexReplicationScheduler {
             }
             if (sources.containsKey(source) && !source.isClosed()) {
                 readAdmittedSources.add(source);
-                wakeups.add(source);
+                return source;
             }
         }
+        return null;
     }
 
     private void removeReadWaitLocked(IndexReplicator source) {

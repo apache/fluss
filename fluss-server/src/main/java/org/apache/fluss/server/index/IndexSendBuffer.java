@@ -299,7 +299,6 @@ final class IndexSendBuffer {
             }
             synchronized (bufferLock) {
                 if (reservedBytes > maxBufferBytes - pageSize) {
-                    waitingForCapacity = true;
                     throw new BufferFullException(windowBytes + pageSize);
                 }
                 reservedBytes += pageSize;

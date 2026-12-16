@@ -19,6 +19,7 @@ package org.apache.fluss.server.replica;
 
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.TabletManagerBase;
@@ -34,7 +35,9 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
 
-/** Loads table metadata for one replica creation or leader activation batch. */
+import static org.apache.fluss.utils.Preconditions.checkState;
+
+/** Loads replica metadata. Each instance caches reads for one creation or activation batch. */
 final class ReplicaTableInfoLoader {
     private static final Logger LOG = LoggerFactory.getLogger(ReplicaTableInfoLoader.class);
 
@@ -45,6 +48,37 @@ final class ReplicaTableInfoLoader {
 
     ReplicaTableInfoLoader(ZooKeeperClient client) {
         this.client = client;
+    }
+
+    /** Revalidates metadata after snapshot download without using the batch caches. */
+    static TableInfo loadRecoveryTableInfo(
+            ZooKeeperClient client, TablePath path, TableBucket bucket, TableInfo expected)
+            throws Exception {
+        TableInfo owner = TabletManagerBase.getTableInfo(client, path);
+        if (owner.getTableId() == bucket.getTableId()) {
+            return owner;
+        }
+        checkState(expected.isIndexTable(), "Stale table for %s", bucket);
+        IndexTableInfo index = (IndexTableInfo) expected;
+        String name = index.getIndexName();
+        checkState(owner.getTableId() == index.getMainTableId(), "Stale owner for %s", bucket);
+        IndexTableInfo current =
+                client.getIndexRegistration(path, name)
+                        .flatMap(registration -> registration.toIndexTableInfo(owner, name))
+                        .orElseThrow(
+                                () ->
+                                        new IllegalStateException(
+                                                "Missing or stale registration for "
+                                                        + name
+                                                        + " of "
+                                                        + path));
+        checkState(
+                current.getTableId() == bucket.getTableId()
+                        && current.getSchema().equals(index.getSchema()),
+                "Stale index %s for %s",
+                name,
+                bucket);
+        return current;
     }
 
     TableInfo loadPhysicalTable(TablePath path, long id) throws Exception {

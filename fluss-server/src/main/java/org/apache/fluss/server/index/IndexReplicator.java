@@ -575,7 +575,7 @@ final class IndexReplicator implements AutoCloseable {
             }
             state.retry.reset();
             asyncTurnOwed = state.encoder.isSync();
-            state.metrics.onProgress(bytes);
+            state.metrics.onProgress(state.ackedOffset, bytes);
             progressListener.onProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
             wakeup();
         }
@@ -599,7 +599,6 @@ final class IndexReplicator implements AutoCloseable {
             ackedOffset = start;
             this.retry = retry;
             this.metrics = metrics;
-            metrics.observeProgress(() -> ackedOffset);
         }
 
         boolean canReuse(ReadResult input) {

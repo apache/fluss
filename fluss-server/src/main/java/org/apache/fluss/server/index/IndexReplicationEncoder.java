@@ -89,7 +89,9 @@ final class IndexReplicationEncoder {
         dataKeyEncoder =
                 KeyEncoder.ofIndexKeyEncoder(physicalRowType, indexTable.getPhysicalPrimaryKeys());
         bucketKeyEncoder =
-                KeyEncoder.ofIndexKeyEncoder(physicalRowType, indexTable.getBucketKeys());
+                indexTable.isDefaultBucketKey()
+                        ? dataKeyEncoder
+                        : KeyEncoder.ofIndexKeyEncoder(physicalRowType, indexTable.getBucketKeys());
     }
 
     static List<IndexReplicationEncoder> createAll(
@@ -125,10 +127,11 @@ final class IndexReplicationEncoder {
             rowEncoder.encodeField(i, fieldGetters[i].getFieldOrNull(row));
         }
         BinaryRow value = rowEncoder.finishRow();
-        int bucket =
-                FlussBucketingFunction.bucketForRowKey(
-                        bucketKeyEncoder.encodeKey(value), indexTable.getNumBuckets());
-        return new IndexEntry(dataKeyEncoder.encodeKey(value), value, bucket);
+        byte[] key = dataKeyEncoder.encodeKey(value);
+        byte[] bucketKey =
+                bucketKeyEncoder == dataKeyEncoder ? key : bucketKeyEncoder.encodeKey(value);
+        int bucket = FlussBucketingFunction.bucketForRowKey(bucketKey, indexTable.getNumBuckets());
+        return new IndexEntry(key, value, bucket);
     }
 
     /** Only the key and bucket remain stable across encoding calls. */

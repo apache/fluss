@@ -183,7 +183,7 @@ final class IndexSourceReader implements AutoCloseable {
             previous = null;
         }
         RemoteLogFetcher fetcher = previous == null ? remoteFactory.get() : previous.fetcher;
-        RemoteLogFetcher toClose = fetcher;
+        IdleRemoteSession continuation = null;
         try {
             long end = Math.min(handoff, result.readEndOffset);
             Iterator<LogRecordBatch> iterator =
@@ -196,15 +196,15 @@ final class IndexSourceReader implements AutoCloseable {
                 if (!result.isByteLimited()) {
                     throw result.corruption("Missing remote batch at " + result.nextOffset);
                 }
-                toClose =
-                        sessions.retainAndGetFetcherToClose(
-                                this,
-                                new IdleRemoteSession(
-                                        fetcher, iterator, overflow, result.nextOffset, handoff));
+                continuation =
+                        new IdleRemoteSession(
+                                fetcher, iterator, overflow, result.nextOffset, handoff);
             }
         } finally {
-            if (toClose != null) {
-                toClose.close();
+            if (continuation == null) {
+                fetcher.close();
+            } else {
+                sessions.release(this, continuation);
             }
         }
     }
@@ -231,17 +231,20 @@ final class IndexSourceReader implements AutoCloseable {
             return idle.remove(reader);
         }
 
-        @Nullable
-        private synchronized RemoteLogFetcher retainAndGetFetcherToClose(
-                IndexSourceReader reader, IdleRemoteSession session) {
-            if (reader.closed) {
-                return session.fetcher;
+        private void release(IndexSourceReader reader, IdleRemoteSession session) {
+            IdleRemoteSession discarded;
+            synchronized (this) {
+                if (reader.closed) {
+                    discarded = session;
+                } else {
+                    idle.put(reader, session);
+                    if (idle.size() <= limit) {
+                        return;
+                    }
+                    discarded = idle.remove(idle.keySet().iterator().next());
+                }
             }
-            idle.put(reader, session);
-            // Taking and returning an entry moves it to the end of insertion order.
-            return idle.size() > limit
-                    ? idle.remove(idle.keySet().iterator().next()).fetcher
-                    : null;
+            discarded.fetcher.close();
         }
     }
 

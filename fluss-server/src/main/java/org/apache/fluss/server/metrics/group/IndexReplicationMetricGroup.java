@@ -105,24 +105,19 @@ public final class IndexReplicationMetricGroup extends AbstractMetricGroup {
     public final class Source {
         private final Clock clock;
         private final LongSupplier hw;
-        private volatile LongSupplier offset;
+        private volatile long acknowledgedOffset;
         private volatile long behindSince = Long.MIN_VALUE;
 
         private Source(Clock clock, LongSupplier hw, long start) {
             this.clock = clock;
             this.hw = hw;
-            observeProgress(() -> start);
+            this.acknowledgedOffset = start;
+            onHighWatermarkAdvanced();
         }
 
         /** Returns the group shared by all local leaders of this index. */
         public IndexReplicationMetricGroup group() {
             return IndexReplicationMetricGroup.this;
-        }
-
-        /** Switches from the recovery floor to the live cursor. */
-        public synchronized void observeProgress(LongSupplier progress) {
-            offset = progress;
-            onHighWatermarkAdvanced();
         }
 
         /** Starts timing only when the source first falls behind. */
@@ -135,7 +130,8 @@ public final class IndexReplicationMetricGroup extends AbstractMetricGroup {
         }
 
         /** Restarts the timer on progress or clears it when caught up. */
-        public synchronized void onProgress(long bytes) {
+        public synchronized void onProgress(long offset, long bytes) {
+            acknowledgedOffset = offset;
             completedBytes.inc(bytes);
             behindSince = lag() == 0 ? Long.MIN_VALUE : clock.nanoseconds();
         }
@@ -147,7 +143,7 @@ public final class IndexReplicationMetricGroup extends AbstractMetricGroup {
 
         /** Returns the current replay cursor for stall diagnostics. */
         public long acknowledgedOffset() {
-            return offset.getAsLong();
+            return acknowledgedOffset;
         }
 
         private long lag() {
