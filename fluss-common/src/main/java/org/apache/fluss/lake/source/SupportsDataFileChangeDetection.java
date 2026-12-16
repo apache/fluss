@@ -18,39 +18,39 @@
 package org.apache.fluss.lake.source;
 
 import org.apache.fluss.annotation.PublicEvolving;
-import org.apache.fluss.exception.LakeTableTieringStoppedException;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
 
 /**
- * A {@link LakeSource} that can plan how the data files of a table changed between two snapshots.
+ * A {@link LakeSource} that can detect how the data files of a table changed between two snapshots.
  * Tables with deletion vectors require it.
  *
  * @param <Split> the split type of the lake source
  * @since 1.1
  */
 @PublicEvolving
-public interface SupportsFileChangePlanning<Split extends LakeSplit> {
+public interface SupportsDataFileChangeDetection<Split extends LakeSplit> {
 
     /**
-     * Plans how the data files changed from one snapshot to another, such as by a compaction. It
+     * Returns how the data files changed from one snapshot to another, such as by a compaction. It
      * compares the live data files of the two snapshots and returns the added ones as splits and
      * the names of the removed ones.
      *
-     * <p>Appends need no plan, as the tiering writer indexes the files it writes, so the method
-     * returns null if no data file was removed.
+     * <p>It returns null if no data file was removed: the tiering writer already indexes the files
+     * it appends.
      *
-     * @param baseSnapshotId the snapshot to compare from, -1 for none
-     * @param targetSnapshotId the snapshot to compare to, null for the current one
-     * @return the plan, or null if there is no base, the target is the base, or no data file was
-     *     removed
-     * @throws LakeTableTieringStoppedException if the target does not descend from the base, or its
-     *     history since the base expired
+     * @param fromSnapshotId the snapshot to compare from, -1 for none
+     * @param toSnapshotId the snapshot to compare to, null for the current one
+     * @return the changes, or null if there is no {@code from} snapshot, the two snapshots are the
+     *     same, or no data file was removed
+     * @throws TableNoLongerTierableException if the {@code to} snapshot does not descend from the
+     *     {@code from} snapshot, or its history since then expired
      * @throws IOException if an I/O error occurs
      */
     @Nullable
-    FileChangePlan<Split> planFileChanges(long baseSnapshotId, @Nullable Long targetSnapshotId)
+    DataFileChanges<Split> getDataFileChanges(long fromSnapshotId, @Nullable Long toSnapshotId)
             throws IOException;
 }

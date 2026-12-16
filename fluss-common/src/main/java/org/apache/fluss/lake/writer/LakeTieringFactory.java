@@ -19,14 +19,9 @@ package org.apache.fluss.lake.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.lake.committer.CommitterInitContext;
-import org.apache.fluss.lake.committer.LakeBaseChangedException;
-import org.apache.fluss.lake.committer.LakeCommitRejectedException;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.PartitionMarkDoneCommitter;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
-import org.apache.fluss.lake.source.LakeSplit;
-import org.apache.fluss.lake.source.SupportsFileChangePlanning;
-import org.apache.fluss.lake.source.SupportsRowPositions;
 
 import java.io.IOException;
 import java.io.Serializable;
@@ -78,33 +73,6 @@ public interface LakeTieringFactory<WriteResult, CommittableT> extends Serializa
      * enables mark-done.
      */
     default boolean supportsPartitionMarkDone() {
-        return false;
-    }
-
-    /**
-     * Returns whether this factory tiers tables with deletion vectors. It must not access lake
-     * resources.
-     *
-     * <p>A factory that does provide, for such tables:
-     *
-     * <ul>
-     *   <li>lake writers that write delete files ({@link LakeWriter#writePositionDeletes});
-     *   <li>a lake source that implements {@link SupportsFileChangePlanning}, whose record readers
-     *       implement {@link SupportsRowPositions} and whose splits name their data files ({@link
-     *       LakeSplit#fileNames()});
-     *   <li>a lake committer that commits the data and delete files of a commit in one lake commit,
-     *       only on its base snapshot ({@link LakeCommitter.CommitContext#baseSnapshotId()}) or a
-     *       later one that rewrote no data file, and keeps the snapshot Fluss registered last from
-     *       expiring. It throws {@link LakeCommitRejectedException} if the lake surely rejected a
-     *       commit and {@link LakeBaseChangedException} if the table changed after the base; any
-     *       other exception leaves the outcome unknown. Its abort deletes only files the
-     *       committable wrote, never one a lake snapshot references.
-     * </ul>
-     *
-     * @return whether this factory tiers tables with deletion vectors
-     * @since 1.1
-     */
-    default boolean supportsDeletionVectors() {
         return false;
     }
 

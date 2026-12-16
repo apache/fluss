@@ -825,9 +825,6 @@ pub struct GetLakeSnapshotRequest {
     /// If true, returns the latest readable snapshot
     #[prost(bool, optional, tag = "3")]
     pub readable: ::core::option::Option<bool>,
-    /// If true, also returns the position index registrations of a table with deletion vectors.
-    #[prost(bool, optional, tag = "4")]
-    pub include_index_history: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLakeSnapshotResponse {
@@ -837,9 +834,6 @@ pub struct GetLakeSnapshotResponse {
     pub snapshot_id: i64,
     #[prost(message, repeated, tag = "3")]
     pub bucket_snapshots: ::prost::alloc::vec::Vec<PbLakeSnapshotForBucket>,
-    /// The position index registrations, oldest first, if include_index_history is set.
-    #[prost(message, repeated, tag = "4")]
-    pub index_history: ::prost::alloc::vec::Vec<PbLakeIndexRegistration>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetFileSystemSecurityTokenRequest {}
@@ -1450,9 +1444,9 @@ pub struct ListInProgressBulkLoadsResponse {
     #[prost(message, repeated, tag = "1")]
     pub transactions: ::prost::alloc::vec::Vec<PbBulkLoadStatus>,
 }
-/// get deletion vector snapshot request and response
+/// get deletion vectors request and response
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct GetDvSnapshotRequest {
+pub struct GetDeletionVectorsRequest {
     #[prost(int64, required, tag = "1")]
     pub table_id: i64,
     #[prost(int32, required, tag = "2")]
@@ -1464,7 +1458,7 @@ pub struct GetDvSnapshotRequest {
     pub partition_id: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
-pub struct GetDvSnapshotResponse {
+pub struct GetDeletionVectorsResponse {
     #[prost(message, repeated, tag = "1")]
     pub lake_dv_entries: ::prost::alloc::vec::Vec<PbLakeDvEntry>,
     /// Serialized Roaring64Bitmap of the masked log offsets; unset if none.
@@ -2322,20 +2316,6 @@ pub struct PbLakeTableSnapshotMetadata {
     /// The position index recovery manifest of a table with deletion vectors.
     #[prost(string, optional, tag = "6")]
     pub index_manifest: ::core::option::Option<::prost::alloc::string::String>,
-}
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct PbLakeIndexRegistration {
-    #[prost(int64, required, tag = "1")]
-    pub snapshot_id: i64,
-    /// -1 for the empty lake.
-    #[prost(int64, required, tag = "2")]
-    pub base_snapshot_id: i64,
-    /// The path of the change's recovery manifest.
-    #[prost(string, required, tag = "3")]
-    pub manifest: ::prost::alloc::string::String,
-    /// -1 for none.
-    #[prost(int64, required, tag = "4")]
-    pub max_file_id: i64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbLakeTableSnapshotInfo {

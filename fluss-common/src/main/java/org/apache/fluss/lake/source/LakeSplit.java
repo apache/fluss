@@ -69,7 +69,7 @@ public interface LakeSplit extends java.io.Serializable {
 
     /**
      * Returns the names of the data files this split reads, their last path segments, or null if
-     * unknown.
+     * unknown. Tables with deletion vectors require them.
      *
      * @return the data file names, or null
      */

@@ -59,8 +59,8 @@ import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
-import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
-import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -1008,10 +1008,11 @@ public final class TabletService extends RpcServiceBase
     }
 
     @Override
-    public CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request) {
-        CompletableFuture<GetDvSnapshotResponse> response = new CompletableFuture<>();
+    public CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            GetDeletionVectorsRequest request) {
+        CompletableFuture<GetDeletionVectorsResponse> response = new CompletableFuture<>();
         response.completeExceptionally(
-                new UnsupportedOperationException("getDvSnapshot is not supported yet"));
+                new UnsupportedOperationException("getDeletionVectors is not supported yet"));
         return response;
     }
 

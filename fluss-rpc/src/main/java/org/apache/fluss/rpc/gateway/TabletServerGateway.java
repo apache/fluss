@@ -30,8 +30,8 @@ import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
-import org.apache.fluss.rpc.messages.GetDvSnapshotRequest;
-import org.apache.fluss.rpc.messages.GetDvSnapshotResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -262,11 +262,12 @@ public interface TabletServerGateway extends RpcGateway, AdminReadOnlyGateway {
     CompletableFuture<ScanKvResponse> scanKv(ScanKvRequest request);
 
     /**
-     * Get the deletion vector masks of a bucket of a table with deletion vectors from its leader.
+     * Get the deletion vectors of a bucket from its leader.
      *
-     * @param request the get deletion vector snapshot request
+     * @param request the get deletion vectors request
      * @return the masks, with the lake snapshot and the log range they cover
      */
-    @RPC(api = ApiKeys.GET_DV_SNAPSHOT)
-    CompletableFuture<GetDvSnapshotResponse> getDvSnapshot(GetDvSnapshotRequest request);
+    @RPC(api = ApiKeys.GET_DELETION_VECTORS)
+    CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            GetDeletionVectorsRequest request);
 }

@@ -25,39 +25,43 @@ import java.util.Map;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
- * How the data files of a lake table changed between two snapshots: the added files, one split per
- * file, and the names of the removed files.
+ * The changes to the data files of a lake table between two snapshots: the added files, one split
+ * per file, and the names of the removed files, as returned by {@link
+ * SupportsDataFileChangeDetection#getDataFileChanges}.
  *
  * @param <Split> the type of data split
  * @since 1.1
  */
 @PublicEvolving
-public final class FileChangePlan<Split extends LakeSplit> {
+public final class DataFileChanges<Split extends LakeSplit> {
 
-    private final long targetSnapshotId;
+    private final long snapshotId;
     private final List<Split> addedFiles;
     private final Map<String, Map<Integer, List<String>>> removedFiles;
 
     /**
-     * Creates a plan.
+     * Creates the result of a comparison.
      *
-     * @param targetSnapshotId the lake snapshot the plan leads to
+     * @param snapshotId the snapshot the comparison ended at
      * @param addedFiles the added data files, one split each
      * @param removedFiles the names of the removed data files by partition name, null for a
      *     non-partitioned table, and bucket
      */
-    public FileChangePlan(
-            long targetSnapshotId,
+    public DataFileChanges(
+            long snapshotId,
             List<Split> addedFiles,
             Map<String, Map<Integer, List<String>>> removedFiles) {
-        this.targetSnapshotId = targetSnapshotId;
+        this.snapshotId = snapshotId;
         this.addedFiles = checkNotNull(addedFiles);
         this.removedFiles = checkNotNull(removedFiles);
     }
 
-    /** Returns the lake snapshot the plan leads to. */
-    public long getTargetSnapshotId() {
-        return targetSnapshotId;
+    /**
+     * Returns the snapshot the comparison ended at: the {@code toSnapshotId} the caller passed, or
+     * the current snapshot if it passed null.
+     */
+    public long getSnapshotId() {
+        return snapshotId;
     }
 
     /** Returns the added data files, one split each. */
