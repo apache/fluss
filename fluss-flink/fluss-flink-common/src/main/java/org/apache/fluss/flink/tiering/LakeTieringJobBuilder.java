@@ -110,8 +110,10 @@ public class LakeTieringJobBuilder {
 
         // build tiering source
         TieringSource.Builder<?> tieringSourceBuilder =
-                new TieringSource.Builder<>(flussConfig, lakeTieringConfig, lakeTieringFactory)
-                        .withReaderMetricsRegistrar(readerMetricsRegistrar);
+                new TieringSource.Builder<>(flussConfig, lakeTieringConfig, lakeTieringFactory);
+        if (readerMetricsRegistrar != null) {
+            tieringSourceBuilder.withReaderMetricsRegistrar(readerMetricsRegistrar);
+        }
         if (flussConfig.get(POLL_TIERING_TABLE_INTERVAL) != null) {
             tieringSourceBuilder.withPollTieringTableIntervalMs(
                     flussConfig.get(POLL_TIERING_TABLE_INTERVAL).toMillis());

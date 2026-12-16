@@ -54,6 +54,7 @@ import static org.apache.fluss.flink.tiering.source.TieringSourceOptions.POLL_TI
 import static org.apache.fluss.flink.tiering.source.TieringSplitReader.DEFAULT_POLL_TIMEOUT;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getClientScannerIoTmpDir;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getLakeTieringIoTmpDirs;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * The flink source implementation for tiering data from Fluss to downstream lake.
@@ -183,8 +184,8 @@ public class TieringSource<WriteResult>
 
         /** Sets the optional registrar invoked when each source reader is created. */
         public Builder<WriteResult> withReaderMetricsRegistrar(
-                @Nullable TieringReaderMetricsRegistrar readerMetricsRegistrar) {
-            this.readerMetricsRegistrar = readerMetricsRegistrar;
+                TieringReaderMetricsRegistrar readerMetricsRegistrar) {
+            this.readerMetricsRegistrar = checkNotNull(readerMetricsRegistrar);
             return this;
         }
 

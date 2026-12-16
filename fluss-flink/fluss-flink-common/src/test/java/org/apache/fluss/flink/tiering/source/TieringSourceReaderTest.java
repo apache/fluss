@@ -55,6 +55,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class TieringSourceReaderTest extends FlinkTestBase {
 
     @Test
+    void testRejectNullReaderMetricsRegistrar() {
+        TieringSource.Builder<TestingWriteResult> builder =
+                new TieringSource.Builder<>(
+                        new Configuration(), new Configuration(), new TestingLakeTieringFactory());
+
+        assertThatThrownBy(() -> builder.withReaderMetricsRegistrar(null))
+                .isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
     void testReaderMetricsRegistrationFailure() {
         IllegalStateException failure = new IllegalStateException("Failed to register metrics");
         TieringSource<TestingWriteResult> source =
