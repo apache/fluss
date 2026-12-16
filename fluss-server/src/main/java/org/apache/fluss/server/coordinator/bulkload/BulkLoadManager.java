@@ -136,6 +136,10 @@ public final class BulkLoadManager {
         if (!table.getSchema().getAutoIncrementColumnNames().isEmpty()) {
             throw new InvalidRequestException("BulkLoad does not support auto-increment columns.");
         }
+        if (!table.getSchema().getSequenceGroups().isEmpty()) {
+            throw new InvalidRequestException(
+                    "BulkLoad does not support tables with sequence groups.");
+        }
         if (table.getTableConfig().getMergeEngineType().isPresent()) {
             throw new InvalidRequestException(
                     "BulkLoad does not support tables with a merge engine.");

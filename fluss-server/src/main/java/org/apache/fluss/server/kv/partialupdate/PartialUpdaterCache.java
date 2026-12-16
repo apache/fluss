@@ -19,11 +19,11 @@ package org.apache.fluss.server.kv.partialupdate;
 
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.server.kv.rowmerger.SequenceGroups;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
@@ -34,15 +34,8 @@ import java.util.Arrays;
 public class PartialUpdaterCache {
 
     private final Cache<String, PartialUpdater> rowPartialUpdaters;
-    private final boolean arbitrateSequenceGroups;
 
-    /**
-     * @param arbitrateSequenceGroups whether the cached updaters arbitrate the sequence groups
-     *     declared on the schema; otherwise they replace the target columns blindly, as required
-     *     when recovering by overwriting an already decided value
-     */
-    public PartialUpdaterCache(boolean arbitrateSequenceGroups) {
-        this.arbitrateSequenceGroups = arbitrateSequenceGroups;
+    public PartialUpdaterCache() {
         // currently, the cache is used per-bucket, so we limit the cache size to 5 to have a
         // maximal 5 parallel partial updaters. This is a temporary solution and should be
         // shared across all buckets in the future.
@@ -53,21 +46,27 @@ public class PartialUpdaterCache {
                         .build();
     }
 
-    // TODO: extend to tableId and schemaId when the cache is shared across all tables
+    /**
+     * Returns the cached updater for the schema and target columns, creating it if necessary.
+     *
+     * @param targetColumns the column indexes to update, or {@code null} for a full-row write
+     */
     public PartialUpdater getOrCreatePartialUpdater(
-            KvFormat kvFormat, short schemaId, Schema schema, int[] targetColumns) {
+            KvFormat kvFormat,
+            short schemaId,
+            Schema schema,
+            @Nullable int[] targetColumns,
+            boolean enforceSequenceGroups) {
+        // TODO: extend to tableId and schemaId when the cache is shared across all tables
         return rowPartialUpdaters.get(
-                getPartialUpdaterKey(targetColumns, schemaId),
+                getPartialUpdaterKey(targetColumns, schemaId, enforceSequenceGroups),
                 k ->
                         new PartialUpdater(
-                                kvFormat,
-                                schemaId,
-                                schema,
-                                targetColumns,
-                                arbitrateSequenceGroups ? SequenceGroups.create(schema) : null));
+                                kvFormat, schemaId, schema, targetColumns, enforceSequenceGroups));
     }
 
-    private String getPartialUpdaterKey(int[] targetColumns, int schemaId) {
-        return schemaId + "_" + Arrays.toString(targetColumns);
+    private String getPartialUpdaterKey(
+            @Nullable int[] targetColumns, int schemaId, boolean enforceSequenceGroups) {
+        return schemaId + "_" + enforceSequenceGroups + "_" + Arrays.toString(targetColumns);
     }
 }

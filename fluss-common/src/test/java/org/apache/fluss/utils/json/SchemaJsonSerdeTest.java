@@ -154,6 +154,10 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                         Schema.fromJsonBytes(SCHEMA_JSON_0.getBytes(StandardCharsets.UTF_8))
                                 .getIndexes())
                 .isEmpty();
+        assertThat(
+                        Schema.fromJsonBytes(SCHEMA_JSON_0.getBytes(StandardCharsets.UTF_8))
+                                .getSequenceGroups())
+                .isEmpty();
         assertThat(new String(SCHEMA_0.toJsonBytes(), StandardCharsets.UTF_8))
                 .isEqualTo(SCHEMA_JSON_0);
     }
@@ -207,6 +211,28 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                         .build();
         byte[] json = JsonSerdeUtils.writeValueAsBytes(schema, SchemaJsonSerde.INSTANCE);
         assertEquals(JsonSerdeUtils.readValue(json, SchemaJsonSerde.INSTANCE), schema);
+    }
+
+    @Test
+    void testSequenceGroupsRoundTrip() {
+        String[] protectedColumns = {"c", "b"};
+        Schema schema =
+                Schema.newBuilder()
+                        .fromSchema(SCHEMA_1)
+                        .column("ts", DataTypes.INT())
+                        .column("x", DataTypes.INT())
+                        .column("y", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .sequenceGroup("ts", protectedColumns)
+                        .sequenceGroup(Arrays.asList("y", "x"), Collections.singletonList("v"))
+                        .build();
+        protectedColumns[0] = "changed";
+        Schema restored = Schema.fromJsonBytes(schema.toJsonBytes());
+        assertThat(restored).isEqualTo(schema);
+        assertThat(restored.getSequenceGroups().get(0).getProtectedColumnNames())
+                .containsExactly("c", "b");
+        assertThat(restored.getSequenceGroups().get(1).getSequenceColumnNames())
+                .containsExactly("y", "x");
     }
 
     @Test

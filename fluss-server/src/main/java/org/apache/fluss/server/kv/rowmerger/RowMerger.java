@@ -45,9 +45,11 @@ public interface RowMerger {
      *
      * @param oldValue the old value, or null if this is a first insert (no existing row)
      * @param newValue the new row
-     * @return the merged value, if the returned row is the same to the old row, then nothing
-     *     happens to the row (no update, no delete).
+     * @return the merged value, or the same {@code oldValue} for a no-op. Returning null on a first
+     *     insert skips both state mutation and changelog emission. When {@code oldValue} is
+     *     non-null the result must be non-null: a merge cannot delete a row.
      */
+    @Nullable
     BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue);
 
     /**

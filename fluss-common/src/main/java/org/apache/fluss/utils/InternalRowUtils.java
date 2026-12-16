@@ -139,6 +139,31 @@ public class InternalRowUtils {
         return o;
     }
 
+    /** Returns whether {@link #compare(Object, Object, DataTypeRoot)} supports this type. */
+    public static boolean isComparable(DataTypeRoot type) {
+        switch (type) {
+            case BOOLEAN:
+            case TINYINT:
+            case SMALLINT:
+            case INTEGER:
+            case BIGINT:
+            case FLOAT:
+            case DOUBLE:
+            case DECIMAL:
+            case CHAR:
+            case STRING:
+            case BINARY:
+            case BYTES:
+            case DATE:
+            case TIME_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return true;
+            default:
+                return false;
+        }
+    }
+
     /**
      * Compares two objects based on their data type.
      *
@@ -151,6 +176,9 @@ public class InternalRowUtils {
     public static int compare(Object x, Object y, DataTypeRoot type) {
         int ret;
         switch (type) {
+            case BOOLEAN:
+                ret = Boolean.compare((boolean) x, (boolean) y);
+                break;
             case DECIMAL:
                 Decimal xDD = (Decimal) x;
                 Decimal yDD = (Decimal) y;

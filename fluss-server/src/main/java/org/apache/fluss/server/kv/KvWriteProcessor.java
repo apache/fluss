@@ -159,7 +159,7 @@ public final class KvWriteProcessor {
         this.rowMerger = rowMerger;
         // Pre-create DefaultRowMerger for OVERWRITE mode to avoid creating new instances
         // on every putAsLeader call. Used for undo recovery scenarios.
-        this.overwriteRowMerger = DefaultRowMerger.forBlindOverwrite(kvFormat);
+        this.overwriteRowMerger = DefaultRowMerger.forOverwrite(kvFormat);
         this.arrowCompressionInfo = arrowCompressionInfo;
         this.schemaGetter = schemaGetter;
         this.changelogImage = changelogImage;
@@ -321,7 +321,8 @@ public final class KvWriteProcessor {
                     && kvRecord.getRow() != null
                     && canSkipOldValueLookup(
                             writeContext.rowMerger, writeContext.autoIncrementUpdater)) {
-                // A full-row WAL upsert establishes the state without reading its previous value.
+                // A plain full-row WAL upsert establishes the state without reading its previous
+                // value.
                 probedKeys.add(wrappedKey);
                 continue;
             }
@@ -560,11 +561,14 @@ public final class KvWriteProcessor {
 
         BinaryValue oldValue =
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
+        BinaryValue newValue = currentMerger.merge(oldValue, currentValue);
+        if (newValue == oldValue) {
+            return logOffset;
+        }
         if (oldValue == null) {
-            BinaryValue valueToInsert = currentMerger.merge(null, currentValue);
             return applyInsert(
                     key,
-                    valueToInsert,
+                    newValue,
                     walBuilder,
                     latestSchemaRow,
                     logOffset,
@@ -572,14 +576,7 @@ public final class KvWriteProcessor {
                     stateAccessor);
         }
 
-        BinaryValue newValue = currentMerger.merge(oldValue, currentValue);
-
-        boolean skipWrite =
-                skipUnchangedUpsert
-                        ? BytewiseRowEqualizer.equals(oldValue, newValue)
-                        : newValue == oldValue;
-        if (skipWrite) {
-            // no actual change, skip this record
+        if (skipUnchangedUpsert && BytewiseRowEqualizer.equals(oldValue, newValue)) {
             return logOffset;
         }
 
@@ -665,9 +662,8 @@ public final class KvWriteProcessor {
 
     private boolean canSkipOldValueLookup(
             RowMerger currentMerger, AutoIncrementUpdater autoIncrementUpdater) {
-        // A full-row WAL upsert does not need the old value: its result is always the incoming row,
-        // and WAL mode emits only UPDATE_AFTER. Partial updates and auto-increment writes still
-        // need the old value to construct the final row or distinguish an insert from an update.
+        // Only plain full-row WAL writes can emit UPDATE_AFTER without a lookup. Partial
+        // updates, sequence groups and auto-increment columns depend on the previous value.
         return changelogImage == ChangelogImage.WAL
                 && !autoIncrementUpdater.hasAutoIncrement()
                 && currentMerger instanceof DefaultRowMerger;
