@@ -28,6 +28,7 @@ import org.apache.fluss.row.arrow.writers.ArrowFieldWriter;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.BaseFixedWidthVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.BaseVariableWidthVector;
+import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.BitVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.FieldVector;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.vector.VectorUnloader;
@@ -43,11 +44,17 @@ import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ArrowUtils;
 import org.apache.fluss.utils.PagedMemorySegmentWritableChannel;
 
+import javax.annotation.Nullable;
+
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
+import java.util.ArrayList;
+import java.util.List;
 
+import static org.apache.fluss.shaded.arrow.org.apache.arrow.vector.util.DataSizeRoundingUtil.divideBy8Ceil;
+import static org.apache.fluss.shaded.arrow.org.apache.arrow.vector.util.DataSizeRoundingUtil.roundUpTo8Multiple;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -94,6 +101,8 @@ public class ArrowWriter implements AutoCloseable {
      * An array of writers which are responsible for the serialization of each column of the rows.
      */
     private final ArrowFieldWriter[] fieldWriters;
+
+    private final @Nullable FlatSizeEstimator flatSizeEstimator;
 
     /** The provider which manages the {@link ArrowWriter} instances. */
     private final ArrowWriterProvider provider;
@@ -155,6 +164,7 @@ public class ArrowWriter implements AutoCloseable {
             initFieldVector(fieldVector);
             fieldWriters[i] = ArrowUtils.createArrowFieldWriter(fieldVector, schema.getTypeAt(i));
         }
+        this.flatSizeEstimator = FlatSizeEstimator.tryCreate(root, fieldWriters.length);
     }
 
     public int getRecordsCount() {
@@ -171,7 +181,6 @@ public class ArrowWriter implements AutoCloseable {
 
     public boolean isFull() {
         if (recordsCount >= nextSizeCheckRecordsCount) {
-            root.setRowCount(recordsCount);
             int metadataLength = getMetadataLength();
             int estimatedBodyLength = estimatedBytesWritten(getBodyLength());
             int currentSize = metadataLength + estimatedBodyLength;
@@ -245,9 +254,9 @@ public class ArrowWriter implements AutoCloseable {
      * this root.
      */
     public int getBodyLength() {
-        long length = ArrowUtils.estimateArrowBodyLength(root);
-        checkState(length <= Integer.MAX_VALUE, "The arrow batch body length is too large.");
-        return (int) length;
+        return flatSizeEstimator == null
+                ? setRowCountAndGetBodyLength()
+                : checkedBodyLength(flatSizeEstimator.estimate(recordsCount));
     }
 
     /**
@@ -255,7 +264,6 @@ public class ArrowWriter implements AutoCloseable {
      * root. Return the estimated compressed size if compression is enabled.
      */
     public int estimatedSizeInBytes() {
-        root.setRowCount(recordsCount);
         int metadataLength = getMetadataLength();
         int estimatedBodyLength = estimatedBytesWritten(getBodyLength());
         return metadataLength + estimatedBodyLength;
@@ -281,11 +289,7 @@ public class ArrowWriter implements AutoCloseable {
             return 0;
         }
 
-        // update row count only when we try to write records to the output.
-        root.setRowCount(recordsCount);
-
-        // update the uncompressed body size.
-        int uncompressedBodySizeInBytes = getBodyLength();
+        int uncompressedBodySizeInBytes = setRowCountAndGetBodyLength();
         try (ArrowRecordBatch arrowBatch =
                 new VectorUnloader(root, true, compressionCodec, true).getRecordBatch()) {
             PagedMemorySegmentWritableChannel channel =
@@ -340,6 +344,16 @@ public class ArrowWriter implements AutoCloseable {
         this.recycle(epoch);
     }
 
+    private int setRowCountAndGetBodyLength() {
+        root.setRowCount(recordsCount);
+        return checkedBodyLength(ArrowUtils.estimateArrowBodyLength(root));
+    }
+
+    private static int checkedBodyLength(long length) {
+        checkState(length <= Integer.MAX_VALUE, "The arrow batch body length is too large.");
+        return (int) length;
+    }
+
     private void initFieldVector(FieldVector fieldVector) {
         fieldVector.setInitialCapacity(INITIAL_CAPACITY);
 
@@ -381,5 +395,65 @@ public class ArrowWriter implements AutoCloseable {
     @VisibleForTesting
     public ArrowCompressionRatioEstimator getCompressionRatioEstimator() {
         return compressionRatioEstimator;
+    }
+
+    /** Computes the IPC body length without finalizing vectors during flat batch size checks. */
+    private static final class FlatSizeEstimator {
+        private final long[] padding = new long[8];
+        private final List<BaseVariableWidthVector> variableVectors = new ArrayList<>();
+        private long fixedBytesPerRow;
+        private int bitmapCount;
+
+        @Nullable
+        static FlatSizeEstimator tryCreate(VectorSchemaRoot root, int fieldCount) {
+            FlatSizeEstimator estimator = new FlatSizeEstimator();
+            // Each vector has a validity bitmap. Boolean data is a second bitmap.
+            estimator.bitmapCount = fieldCount;
+            for (int i = 0; i < fieldCount; i++) {
+                FieldVector vector = root.getVector(i);
+                if (vector instanceof BitVector) {
+                    estimator.bitmapCount++;
+                } else if (vector instanceof BaseFixedWidthVector) {
+                    estimator.addFixedWidth(((BaseFixedWidthVector) vector).getTypeWidth());
+                } else if (vector instanceof BaseVariableWidthVector) {
+                    estimator.variableVectors.add((BaseVariableWidthVector) vector);
+                } else {
+                    // Nested vectors need recursive accounting of their child buffers.
+                    return null;
+                }
+            }
+            return estimator;
+        }
+
+        private void addFixedWidth(int width) {
+            fixedBytesPerRow += width;
+            // IPC pads each buffer separately. The padding repeats every eight rows.
+            for (int i = 1; i < padding.length; i++) {
+                long bytes = (long) width * i;
+                padding[i] += roundUpTo8Multiple(bytes) - bytes;
+            }
+        }
+
+        long estimate(int rows) {
+            if (rows == 0) {
+                return 0;
+            }
+            long bytes = fixedBytesPerRow * rows + padding[rows % padding.length];
+            bytes += bitmapCount * roundUpTo8Multiple(divideBy8Ceil((long) rows));
+            bytes +=
+                    variableVectors.size()
+                            * roundUpTo8Multiple(
+                                    (rows + 1L) * BaseVariableWidthVector.OFFSET_WIDTH);
+            for (int i = 0; i < variableVectors.size(); i++) {
+                BaseVariableWidthVector vector = variableVectors.get(i);
+                // Trailing nulls may have no offset yet. A failed append may have written
+                // a later offset, so only consider rows that were fully appended.
+                int last = Math.min(rows - 1, vector.getLastSet());
+                if (last >= 0) {
+                    bytes += roundUpTo8Multiple((long) vector.getEndOffset(last));
+                }
+            }
+            return bytes;
+        }
     }
 }
