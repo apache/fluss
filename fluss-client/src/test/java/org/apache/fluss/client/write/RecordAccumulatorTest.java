@@ -45,6 +45,7 @@ import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.GenericRow;
@@ -55,6 +56,7 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExponentialBackoff;
@@ -65,6 +67,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.Isolated;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
@@ -766,6 +769,175 @@ class RecordAccumulatorTest {
                 DATA1_TABLE_INFO.getComment().orElse(null),
                 DATA1_TABLE_INFO.getCreatedTime(),
                 DATA1_TABLE_INFO.getModifiedTime());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void testRetractBatchLayout(boolean useMutationType, boolean precedingLegacyUpsert)
+            throws Exception {
+        BucketLocation bucket =
+                new BucketLocation(
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        DATA1_TABLE_ID_PK,
+                        0,
+                        node1.id(),
+                        serverNodes);
+        Cluster pkCluster =
+                new Cluster(
+                        Collections.singletonMap(node1.id(), node1),
+                        cluster.getCoordinatorServer(),
+                        Collections.singletonMap(
+                                DATA1_PHYSICAL_TABLE_PATH_PK, Collections.singletonList(bucket)),
+                        Collections.singletonMap(DATA1_TABLE_PATH_PK, DATA1_TABLE_ID_PK),
+                        Collections.emptyMap(),
+                        Collections.emptyMap(),
+                        Collections.emptyMap());
+
+        BinaryRow row = compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"});
+        byte[] key =
+                new CompactedKeyEncoder(DATA1_ROW_TYPE, DATA1_SCHEMA_PK.getPrimaryKeyIndexes())
+                        .encodeKey(row);
+        WriteRecord upsert =
+                useMutationType
+                        ? WriteRecord.forMutation(
+                                MutationType.UPSERT,
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                row,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT)
+                        : WriteRecord.forUpsert(
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                row,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT);
+        WriteRecord retract =
+                WriteRecord.forRetract(
+                        DATA1_TABLE_INFO_PK,
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        row,
+                        key,
+                        key,
+                        WriteFormat.COMPACTED_KV,
+                        null,
+                        MergeMode.DEFAULT);
+        WriteRecord delete =
+                useMutationType
+                        ? WriteRecord.forMutation(
+                                MutationType.DELETE,
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                null,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT)
+                        : WriteRecord.forDelete(
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT);
+        if (useMutationType && !precedingLegacyUpsert) {
+            assertThat(upsert.getMutationType()).isEqualTo(MutationType.UPSERT);
+            assertThat(retract.getMutationType()).isEqualTo(MutationType.RETRACT);
+            assertThat(delete.getMutationType()).isEqualTo(MutationType.DELETE);
+            assertThat(upsert.getEstimatedSizeInBytes())
+                    .isEqualTo(
+                            DefaultKvRecord.sizeOf(key, row, true)
+                                    + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
+            assertThat(delete.getEstimatedSizeInBytes())
+                    .isEqualTo(
+                            DefaultKvRecord.sizeOf(key, null, true)
+                                    + DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE);
+            assertThat(retract.getEstimatedSizeInBytes())
+                    .isEqualTo(upsert.getEstimatedSizeInBytes());
+        } else if (!useMutationType) {
+            assertThat(upsert.getMutationType()).isNull();
+            assertThat(delete.getMutationType()).isNull();
+        }
+        WriteRecord first =
+                precedingLegacyUpsert
+                        ? WriteRecord.forUpsert(
+                                DATA1_TABLE_INFO_PK,
+                                DATA1_PHYSICAL_TABLE_PATH_PK,
+                                row,
+                                key,
+                                key,
+                                WriteFormat.COMPACTED_KV,
+                                null,
+                                MergeMode.DEFAULT)
+                        : upsert;
+        List<WriteRecord> records = new ArrayList<>();
+        records.add(first);
+        if (precedingLegacyUpsert) {
+            records.add(upsert);
+        }
+        records.addAll(Arrays.asList(retract, upsert, delete));
+        boolean[] batchFormats =
+                useMutationType && !precedingLegacyUpsert
+                        ? new boolean[] {true}
+                        : new boolean[] {false, true};
+        RecordAccumulator accum = createTestRecordAccumulator(64 * 1024, Integer.MAX_VALUE);
+        try {
+            for (WriteRecord record : records) {
+                accum.append(record, writeCallback, pkCluster);
+            }
+            for (boolean typed : batchFormats) {
+                List<ReadyWriteBatch> batches =
+                        accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
+                                .getOrDefault(node1.id(), Collections.emptyList());
+                try {
+                    assertThat(batches).hasSize(1);
+                    DefaultKvRecordBatch batch =
+                            DefaultKvRecordBatch.pointToBytesView(
+                                    batches.get(0).writeBatch().build());
+                    batch.ensureValid();
+                    assertThat(batch.hasMutationType()).isEqualTo(typed);
+                    List<MutationType> expected = new ArrayList<>();
+                    if (!typed || useMutationType) {
+                        expected.add(MutationType.UPSERT);
+                    }
+                    if (typed) {
+                        expected.addAll(
+                                Arrays.asList(
+                                        MutationType.RETRACT,
+                                        MutationType.UPSERT,
+                                        MutationType.DELETE));
+                    }
+                    assertThat(
+                                    batch.records(
+                                            KvRecordReadContext.createReadContext(
+                                                    KvFormat.COMPACTED,
+                                                    new TestingSchemaGetter(1, DATA1_SCHEMA))))
+                            .extracting(KvRecord::getMutationType)
+                            .containsExactlyElementsOf(expected);
+                } finally {
+                    batches.forEach(batch -> accum.deallocate(batch.writeBatch()));
+                }
+            }
+            List<ReadyWriteBatch> leftover =
+                    accum.drain(pkCluster, Collections.singleton(node1.id()), Integer.MAX_VALUE)
+                            .getOrDefault(node1.id(), Collections.emptyList());
+            try {
+                assertThat(leftover).isEmpty();
+            } finally {
+                leftover.forEach(batch -> accum.deallocate(batch.writeBatch()));
+            }
+        } finally {
+            accum.close();
+            accum.destroyResources();
+        }
     }
 
     private Cluster updateCluster(List<BucketLocation> bucketLocations) {
@@ -1488,7 +1660,8 @@ class RecordAccumulatorTest {
                 key,
                 key,
                 WriteFormat.COMPACTED_KV,
-                null);
+                null,
+                MergeMode.DEFAULT);
     }
 
     private void drainAndDeallocate(RecordAccumulator accum, Cluster cluster) throws Exception {

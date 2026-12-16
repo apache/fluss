@@ -86,4 +86,47 @@ public class FieldProductAgg extends FieldAggregator {
         }
         return product;
     }
+
+    @Override
+    public void validateRetract(String columnName, DataType inputType) {}
+
+    /**
+     * Divides by the retracted contribution without reconstructing earlier values. A null
+     * accumulator remains null, and a null contribution leaves it unchanged. Division follows the
+     * numeric type's rules, including integer truncation and decimal division failures.
+     */
+    @Override
+    public Object retract(Object accumulator, Object retractField) {
+        if (accumulator == null || retractField == null) {
+            return accumulator;
+        }
+        switch (typeRoot) {
+            case DECIMAL:
+                Decimal acc = (Decimal) accumulator;
+                Decimal input = (Decimal) retractField;
+                assert acc.scale() == input.scale() : "Inconsistent scale of aggregate Decimal!";
+                assert acc.precision() == input.precision()
+                        : "Inconsistent precision of aggregate Decimal!";
+                return fromBigDecimal(
+                        acc.toBigDecimal().divide(input.toBigDecimal()),
+                        acc.precision(),
+                        acc.scale());
+            case TINYINT:
+                return (byte) ((byte) accumulator / (byte) retractField);
+            case SMALLINT:
+                return (short) ((short) accumulator / (short) retractField);
+            case INTEGER:
+                return (int) accumulator / (int) retractField;
+            case BIGINT:
+                return (long) accumulator / (long) retractField;
+            case FLOAT:
+                return (float) accumulator / (float) retractField;
+            case DOUBLE:
+                return (double) accumulator / (double) retractField;
+            default:
+                throw new IllegalArgumentException(
+                        String.format(
+                                "Type %s is not supported in %s", typeRoot, getClass().getName()));
+        }
+    }
 }

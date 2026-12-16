@@ -21,6 +21,7 @@ import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -32,6 +33,7 @@ import org.apache.fluss.rpc.messages.PbAclInfo;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbPartitionSpec;
+import org.apache.fluss.rpc.messages.PbPutKvReqForBucket;
 import org.apache.fluss.rpc.messages.PbRemoteLogFetchInfo;
 import org.apache.fluss.rpc.messages.PbRemoteLogSegment;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -82,6 +84,24 @@ public class CommonRpcMessageUtils {
     public static boolean hasHistoricalPut(PutKvRequest putKvRequest) {
         return putKvRequest.getBucketsReqsCount() > 0
                 && putKvRequest.getBucketsReqAt(0).hasOriginalPartitionName();
+    }
+
+    /** Returns whether any batch in a put-KV request carries explicit mutation types. */
+    public static boolean hasKvMutationType(PutKvRequest request) {
+        int headerSize = DefaultKvRecordBatch.RECORD_BATCH_HEADER_SIZE;
+        for (int i = 0; i < request.getBucketsReqsCount(); i++) {
+            PbPutKvReqForBucket bucketReq = request.getBucketsReqAt(i);
+            if (!bucketReq.hasRecords()) {
+                continue;
+            }
+            ByteBuf records = bucketReq.getRecordsSlice();
+            if (records.readableBytes() >= headerSize
+                    && DefaultKvRecordBatch.hasMutationType(
+                            records.nioBuffer(records.readerIndex(), headerSize))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

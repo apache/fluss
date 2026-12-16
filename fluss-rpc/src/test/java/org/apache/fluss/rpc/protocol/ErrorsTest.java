@@ -17,6 +17,9 @@
 
 package org.apache.fluss.rpc.protocol;
 
+import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.exception.InvalidRecordException;
+
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -26,6 +29,17 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for {@link Errors}. */
 class ErrorsTest {
+
+    @Test
+    void testInvalidKvMutationErrorPreservesLegacyRecordMapping() {
+        assertThat(Errors.forException(new InvalidKvMutationException("invalid mutation")))
+                .isEqualTo(Errors.INVALID_KV_MUTATION);
+        assertThat(Errors.forCode(89).exception("invalid mutation"))
+                .isInstanceOf(InvalidKvMutationException.class)
+                .hasMessage("invalid mutation");
+        assertThat(Errors.forException(new InvalidRecordException("legacy record")))
+                .isEqualTo(Errors.UNKNOWN_SERVER_ERROR);
+    }
 
     @Test
     void testErrorCodesAreContinuous() {

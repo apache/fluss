@@ -28,6 +28,7 @@ import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
@@ -68,6 +69,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -1873,6 +1875,246 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         expectedRows = Arrays.asList("+I[2, 77, null]");
 
         assertResultsIgnoreOrder(rowIter, expectedRows, true);
+    }
+
+    @Test
+    void testInsertOnlyWithRetractEnabledOnMax() throws Exception {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
+        String target = tableNames.tableName("retract_insert_max");
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + " (id INT NOT NULL, amount BIGINT, PRIMARY KEY (id) NOT ENFORCED)"
+                        + " WITH ('table.merge-engine' = 'aggregation', 'fields.amount.agg' = 'max')");
+        // Retract-enabled sinks fail fast during planning when idempotence is disabled.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                "INSERT INTO "
+                                                        + target
+                                                        + " /*+ OPTIONS('sink.enable-retract' = 'true', "
+                                                        + "'client.writer.enable-idempotence' = 'false') */ "
+                                                        + "VALUES (1, CAST(10 AS BIGINT))")
+                                        .await(30, TimeUnit.SECONDS))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
+
+        // Field retract support is validated when a retract is applied, so insert-only writes on a
+        // MAX column succeed with retract enabled.
+        tEnv.executeSql(
+                        "INSERT INTO "
+                                + target
+                                + " /*+ OPTIONS('sink.enable-retract' = 'true') */ "
+                                + "VALUES (1, CAST(10 AS BIGINT)), (1, CAST(5 AS BIGINT))")
+                .await(30, TimeUnit.SECONDS);
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                Table table = connection.getTable(TablePath.of(DEFAULT_DB, target))) {
+            assertThat(
+                            table.newLookup()
+                                    .createLookuper()
+                                    .lookup(GenericRow.of(1))
+                                    .get()
+                                    .getSingletonRow()
+                                    .getLong(1))
+                    .isEqualTo(10L);
+        }
+    }
+
+    @Test
+    @MultiVersionTest
+    void testBatchDeleteStatementRejectedOnRetractEnabledAggregationTable() throws Exception {
+        String target = tableNames.tableName("retract_batch_delete_agg");
+        TablePath tablePath = TablePath.of(DEFAULT_DB, target);
+        tBatchEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + " (id INT NOT NULL, total BIGINT, PRIMARY KEY (id) NOT ENFORCED)"
+                        + " WITH ('table.merge-engine' = 'aggregation', "
+                        + "'fields.total.agg' = 'sum', "
+                        + "'table.delete.behavior' = 'allow', "
+                        + "'sink.enable-retract' = 'true')");
+        tBatchEnv.executeSql("INSERT INTO " + target + " VALUES (1, CAST(10 AS BIGINT))").await();
+
+        assertThatThrownBy(() -> tBatchEnv.executeSql("DELETE FROM " + target + " WHERE id = 1"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage(
+                        "Table %s uses the 'AGGREGATION' merge engine which does not support DELETE or UPDATE statements.",
+                        tablePath);
+        assertThatThrownBy(() -> tBatchEnv.executeSql("DELETE FROM " + target + " WHERE total > 0"))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessage(
+                        "Table %s uses the 'AGGREGATION' merge engine which does not support DELETE or UPDATE statements.",
+                        tablePath);
+
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                Table table = connection.getTable(tablePath)) {
+            assertThat(
+                            table.newLookup()
+                                    .createLookuper()
+                                    .lookup(GenericRow.of(1))
+                                    .get()
+                                    .getSingletonRow()
+                                    .getLong(1))
+                    .isEqualTo(10L);
+        }
+    }
+
+    @Test
+    @MultiVersionTest
+    void testPartialSinkRetractsContributionsFromDistinctRows() throws Exception {
+        String input = tableNames.tableName("contribution_input");
+        String target = tableNames.tableName("contribution_agg");
+        disableSinkRequireOnConflict();
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + input
+                        + " ("
+                        + "id INT NOT NULL, k INT NOT NULL, amount BIGINT, "
+                        + "PRIMARY KEY (id) NOT ENFORCED)");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + " ("
+                        + "k INT NOT NULL, total BIGINT, untouched INT, PRIMARY KEY (k) NOT ENFORCED) WITH ("
+                        + "'table.merge-engine' = 'aggregation', 'sink.enable-retract' = 'true', "
+                        + "'fields.total.agg' = 'sum', 'fields.untouched.agg' = 'last_value')");
+        String insert = "INSERT INTO " + target + " (k, total) SELECT k, amount FROM " + input;
+        assertThatThrownBy(() -> tEnv.explainSql(insert))
+                .rootCause()
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("SET 'table.exec.sink.upsert-materialize' = 'NONE'");
+        String insertWithoutRetract =
+                "INSERT INTO "
+                        + target
+                        + " /*+ OPTIONS('sink.enable-retract'='false') */ "
+                        + "VALUES (1, 0, 7), (2, 0, 7)";
+        assertThat(tEnv.explainSql(insertWithoutRetract)).contains(target);
+        tEnv.executeSql(insertWithoutRetract).await();
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
+        JobClient pipelineJob = tEnv.executeSql(insert).getJobClient().get();
+        try (AutoCloseable pipelineCleanup = () -> cancelAndWait(pipelineJob)) {
+            TableResult queryResult = tEnv.executeSql("SELECT k, total, untouched FROM " + target);
+            try (CloseableIterator<Row> rows = queryResult.collect()) {
+                assertResultsIgnoreOrder(rows, Arrays.asList("+I[1, 0, 7]", "+I[2, 0, 7]"), false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 1, 10)").await();
+                assertResultsIgnoreOrder(rows, Arrays.asList("-U[1, 0, 7]", "+U[1, 10, 7]"), false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (102, 1, 20)").await();
+                assertResultsIgnoreOrder(
+                        rows, Arrays.asList("-U[1, 10, 7]", "+U[1, 30, 7]"), false);
+
+                tBatchEnv.executeSql("DELETE FROM " + input + " WHERE id = 102").await();
+                assertResultsIgnoreOrder(
+                        rows, Arrays.asList("-U[1, 30, 7]", "+U[1, 10, 7]"), false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 1, 15)").await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList("-U[1, 10, 7]", "+U[1, 0, 7]", "-U[1, 0, 7]", "+U[1, 15, 7]"),
+                        false);
+
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, 15)").await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList("-U[1, 15, 7]", "+U[1, 0, 7]", "-U[2, 0, 7]", "+U[2, 15, 7]"),
+                        false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, CAST(NULL AS BIGINT))")
+                        .await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList("-U[2, 15, 7]", "+U[2, 0, 7]", "-U[2, 0, 7]", "+U[2, 0, 7]"),
+                        false);
+                tEnv.executeSql("INSERT INTO " + input + " VALUES (101, 2, 7)").await();
+                assertResultsIgnoreOrder(rows, Arrays.asList("-U[2, 0, 7]", "+U[2, 7, 7]"), false);
+            } finally {
+                waitForJobTermination(queryResult.getJobClient().get());
+            }
+        }
+    }
+
+    @Test
+    void testSqlRetractPreservesCollectionPayloads() throws Exception {
+        String input = tableNames.tableName("collection_input");
+        String target = tableNames.tableName("collection_target");
+        disableSinkRequireOnConflict();
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_RESOURCE_DEFAULT_PARALLELISM, 1);
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
+        String columns = "k INT NOT NULL, items ARRAY<INT>, attrs MAP<INT, STRING>";
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + input
+                        + " (id INT NOT NULL, "
+                        + columns
+                        + ", PRIMARY KEY (id) NOT ENFORCED)");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + " ("
+                        + columns
+                        + ", PRIMARY KEY (k) NOT ENFORCED)"
+                        + " WITH ('table.merge-engine' = 'aggregation', 'sink.enable-retract' = 'true', "
+                        + "'fields.items.agg' = 'collect', 'fields.attrs.agg' = 'merge_map')");
+        JobClient pipelineJob =
+                tEnv.executeSql("INSERT INTO " + target + " SELECT k, items, attrs FROM " + input)
+                        .getJobClient()
+                        .get();
+        try (AutoCloseable pipelineCleanup = () -> cancelAndWait(pipelineJob)) {
+            TableResult query =
+                    tEnv.executeSql(
+                            "SELECT k, CARDINALITY(items), items[1], items[2], "
+                                    + "CARDINALITY(attrs), attrs[1], attrs[2], attrs[3] FROM "
+                                    + target);
+            try (CloseableIterator<Row> rows = query.collect()) {
+                tEnv.executeSql(
+                                "INSERT INTO "
+                                        + input
+                                        + " VALUES (101, 1, ARRAY[1, 2], MAP[1, 'a', 2, 'shared'])")
+                        .await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Collections.singletonList("+I[1, 2, 1, 2, 2, a, shared, null]"),
+                        false);
+                tEnv.executeSql(
+                                "INSERT INTO "
+                                        + input
+                                        + " VALUES (102, 1, ARRAY[2, 3], MAP[2, 'shared', 3, 'b'])")
+                        .await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList(
+                                "-U[1, 2, 1, 2, 2, a, shared, null]",
+                                "+U[1, 4, 1, 2, 3, a, shared, b]"),
+                        false);
+                tBatchEnv.executeSql("DELETE FROM " + input + " WHERE id = 101").await();
+                assertResultsIgnoreOrder(
+                        rows,
+                        Arrays.asList(
+                                "-U[1, 4, 1, 2, 3, a, shared, b]",
+                                "+U[1, 2, 2, 3, 1, null, null, b]"),
+                        false);
+            } finally {
+                waitForJobTermination(query.getJobClient().get());
+            }
+        }
+    }
+
+    private static void cancelAndWait(JobClient jobClient) throws Exception {
+        try {
+            jobClient.cancel().get(30, TimeUnit.SECONDS);
+        } finally {
+            waitForJobTermination(jobClient);
+        }
+    }
+
+    private static void waitForJobTermination(JobClient jobClient) throws Exception {
+        // Cancellation completes exceptionally. The result future also works after a local
+        // job has shut down its mini-cluster, when status queries are no longer available.
+        jobClient.getJobExecutionResult().handle((result, error) -> null).get(30, TimeUnit.SECONDS);
     }
 
     private InsertAndExpectValues rowsToInsertInto(Collection<String> partitions) {

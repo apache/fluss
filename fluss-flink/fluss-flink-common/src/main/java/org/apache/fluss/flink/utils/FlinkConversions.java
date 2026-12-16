@@ -62,10 +62,12 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.table.factories.FactoryUtil.CONNECTOR;
@@ -217,12 +219,24 @@ public class FlinkConversions {
         boolean isAggregationEngine = isAggregationMergeEngine(flinkTableConf);
 
         // Build schema with physical columns
+        Set<String> physicalColumns = new HashSet<>();
         resolvedSchema.getColumns().stream()
                 .filter(Column::isPhysical)
                 .forEachOrdered(
-                        column ->
-                                addColumnToSchema(
-                                        schemBuilder, column, flinkTableConf, isAggregationEngine));
+                        column -> {
+                            physicalColumns.add(column.getName());
+                            addColumnToSchema(
+                                    schemBuilder, column, flinkTableConf, isAggregationEngine);
+                        });
+        for (String key : flinkTableConf.keySet()) {
+            if (FlinkAggFunctionParser.isIgnoreRetractOption(key)) {
+                String column = FlinkAggFunctionParser.ignoreRetractColumn(key);
+                if (!isAggregationEngine || !physicalColumns.contains(column)) {
+                    throw new IllegalArgumentException(
+                            "Option '" + key + "' requires a known aggregation table column.");
+                }
+            }
+        }
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
         if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {
@@ -802,6 +816,7 @@ public class FlinkConversions {
             Configuration allProperties, Map<String, String> flussTableProperties) {
         Map<String, String> customProperties = new HashMap<>(allProperties.toMap());
         customProperties.keySet().removeAll(flussTableProperties.keySet());
+        customProperties.keySet().removeIf(FlinkAggFunctionParser::isIgnoreRetractOption);
         // Remove bucket key and bucket num which is stored as table distribution rather than custom
         // properties.
         customProperties.remove(BUCKET_KEY.key());

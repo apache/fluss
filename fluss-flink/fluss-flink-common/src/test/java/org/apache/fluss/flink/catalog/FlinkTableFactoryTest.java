@@ -45,6 +45,7 @@ import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
 import org.apache.flink.table.catalog.ResolvedSchema;
 import org.apache.flink.table.catalog.UniqueConstraint;
+import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.connector.source.DynamicTableSource;
 import org.apache.flink.table.connector.source.LookupTableSource;
@@ -58,6 +59,7 @@ import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.flink.table.functions.AsyncLookupFunction;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.runtime.connector.source.LookupRuntimeProviderContext;
+import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -857,6 +859,49 @@ abstract class FlinkTableFactoryTest {
         }
     }
 
+    @Test
+    void testRetractOptionValidation() {
+        ResolvedSchema schema = createBasicSchema();
+        Map<String, String> options = getBasicOptionsWithBucketKey();
+        options.put(ConfigOptions.TABLE_MERGE_ENGINE.key(), "aggregation");
+        options.put(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true");
+        options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "false");
+
+        assertThatThrownBy(() -> createTableSink(schema, options))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("'table.exec.sink.upsert-materialize' = 'NONE'");
+        Configuration noMaterializer = new Configuration();
+        noMaterializer.setString("table.exec.sink.upsert-materialize", "NONE");
+        assertThat(
+                        createTableSink(OBJECT_IDENTIFIER, schema, options, noMaterializer)
+                                .getChangelogMode(ChangelogMode.all()))
+                .isEqualTo(ChangelogMode.all());
+
+        Configuration batchMode = new Configuration();
+        batchMode.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+        assertThat(createTableSink(OBJECT_IDENTIFIER, schema, options, batchMode))
+                .isInstanceOf(FlinkTableSink.class);
+
+        // Sink-level validation runs before the session upsert-materialize check.
+        Map<String, String> nonIdempotentOptions = new HashMap<>(options);
+        nonIdempotentOptions.put(ConfigOptions.CLIENT_WRITER_ENABLE_IDEMPOTENCE.key(), "false");
+        assertThatThrownBy(() -> createTableSink(schema, nonIdempotentOptions))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
+
+        options.put(FlinkConnectorOptions.SINK_IGNORE_DELETE.key(), "true");
+        assertThatThrownBy(() -> createTableSink(schema, options))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("sink.enable-retract")
+                .hasMessageContaining("sink.ignore-delete");
+
+        options.put(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "false");
+        DynamicTableSink sink = createTableSink(schema, options);
+        assertThat(sink).isInstanceOf(FlinkTableSink.class);
+        assertThat(sink.getChangelogMode(ChangelogMode.all()).getContainedKinds())
+                .containsExactlyInAnyOrder(RowKind.INSERT, RowKind.UPDATE_AFTER, RowKind.DELETE);
+    }
+
     private ResolvedSchema createBasicSchema() {
         return new ResolvedSchema(
                 Arrays.asList(
@@ -996,7 +1041,14 @@ abstract class FlinkTableFactoryTest {
 
     private DynamicTableSink createTableSink(
             ObjectIdentifier objectIdentifier, ResolvedSchema schema, Map<String, String> options) {
+        return createTableSink(objectIdentifier, schema, options, new Configuration());
+    }
 
+    private DynamicTableSink createTableSink(
+            ObjectIdentifier objectIdentifier,
+            ResolvedSchema schema,
+            Map<String, String> options,
+            Configuration configuration) {
         FlinkTableFactory tableFactory = createFlinkTableFactory();
         FactoryUtil.DefaultDynamicTableContext context =
                 new FactoryUtil.DefaultDynamicTableContext(
@@ -1009,7 +1061,7 @@ abstract class FlinkTableFactoryTest {
                                         options),
                                 schema),
                         Collections.emptyMap(),
-                        new Configuration(),
+                        configuration,
                         Thread.currentThread().getContextClassLoader(),
                         false);
         return tableFactory.createDynamicTableSink(context);

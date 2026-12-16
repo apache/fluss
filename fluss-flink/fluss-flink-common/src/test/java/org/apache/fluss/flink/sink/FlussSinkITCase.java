@@ -22,12 +22,14 @@ import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.row.OperationType;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.FlussSerializationSchema;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.flink.utils.FlussRowToFlinkRowConverter;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -44,6 +46,8 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.Serializable;
 import java.time.Duration;
@@ -54,6 +58,7 @@ import java.util.Objects;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkRowKind;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Integration tests for the Fluss sink connector in Flink. */
 public class FlussSinkITCase extends FlinkTestBase {
@@ -308,6 +313,110 @@ public class FlussSinkITCase extends FlinkTestBase {
         assertThat(rows.containsAll(orders)).isTrue();
 
         logScanner.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCustomRetractUsesWriterProjection(boolean partial) throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "custom_retract");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.INT(), AggFunctions.SUM())
+                        .column("other", DataTypes.INT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build());
+        try (Table table = conn.getTable(path)) {
+            table.newUpsert().createWriter().upsert(row(1, 0, 100)).get();
+        }
+        FlussSinkBuilder<Integer> builder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true")
+                        .setSerializationSchema(new ContributionSerializer());
+        if (partial) {
+            builder.setPartialUpdateColumns("id", "total");
+        }
+        env.setParallelism(1);
+        env.fromData(5, -3).sinkTo(builder.build());
+        env.execute("Write and retract contributions");
+
+        try (Table table = conn.getTable(path)) {
+            InternalRow actual =
+                    table.newLookup().createLookuper().lookup(row(1)).get().getSingletonRow();
+            assertThat(actual.getInt(1)).isEqualTo(2);
+            assertThat(actual.getInt(2)).isEqualTo(partial ? 100 : 102);
+        }
+    }
+
+    @Test
+    void testEnableRetractRequiresAggregationTable() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "non_aggregation_retract");
+        createTable(path, pkTableDescriptor);
+        FlussSinkBuilder<Integer> builder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setSerializationSchema(new ContributionSerializer())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true");
+        assertThatThrownBy(builder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sink.enable-retract requires an aggregation table");
+    }
+
+    @Test
+    void testEnableRetractOptionValidation() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "retract_option_validation");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("total", DataTypes.INT(), AggFunctions.SUM())
+                        .primaryKey("id")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property("table.merge-engine", "aggregation")
+                        .distributedBy(1)
+                        .build());
+
+        FlussSinkBuilder<Integer> nonIdempotentBuilder =
+                FlussSink.<Integer>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setSerializationSchema(new ContributionSerializer())
+                        .setOption(FlinkConnectorOptions.SINK_ENABLE_RETRACT.key(), "true")
+                        .setOption("client.writer.enable-idempotence", "false");
+        assertThatThrownBy(nonIdempotentBuilder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("client.writer.enable-idempotence");
+    }
+
+    private static class ContributionSerializer implements FlussSerializationSchema<Integer> {
+        private static final long serialVersionUID = 1L;
+
+        @Override
+        public void open(InitializationContext context) {}
+
+        @Override
+        public RowWithOp serialize(Integer value) {
+            int amount = Math.abs(value);
+            return new RowWithOp(
+                    row(1, amount, amount),
+                    value < 0 ? OperationType.RETRACT : OperationType.UPSERT);
+        }
     }
 
     @Test

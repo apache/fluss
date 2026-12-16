@@ -55,7 +55,9 @@ public enum ApiKeys {
     //            KV storage engine rejects a write under pressure; older versions receive the
     //            retriable KV_STORAGE_EXCEPTION instead.
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
-    PUT_KV(1016, 0, 3, PUBLIC),
+    // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
+    //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
+    PUT_KV(1016, 0, 4, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -142,6 +144,9 @@ public enum ApiKeys {
     GET_BULK_LOAD_INFO(1081, 0, 0, PUBLIC),
     LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC),
     PUT_INDEX(1083, 0, 0, PRIVATE);
+
+    /** First PUT_KV version supporting batches with per-record mutation types. */
+    public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

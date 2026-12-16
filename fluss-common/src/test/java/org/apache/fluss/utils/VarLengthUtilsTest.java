@@ -17,6 +17,7 @@
 
 package org.apache.fluss.utils;
 
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.MemorySegmentInputView;
 import org.apache.fluss.memory.MemorySegmentOutputView;
 
@@ -42,6 +43,35 @@ public class VarLengthUtilsTest {
     @BeforeEach
     public void before() {
         out = new MemorySegmentOutputView(4096);
+    }
+
+    @Test
+    void testBoundedUnsignedVarInt() {
+        MemorySegment segment = out.getMemorySegment();
+        segment.put(0, (byte) 0x00);
+        assertThat(VarLengthUtils.readUnsignedVarInt(segment, 0, 1)).isEqualTo(0);
+        segment.put(0, (byte) 0x7f);
+        assertThat(VarLengthUtils.readUnsignedVarInt(segment, 0, 1)).isEqualTo(127);
+
+        segment.put(0, (byte) 0xac);
+        segment.put(1, (byte) 0x02);
+        assertThat(VarLengthUtils.readUnsignedVarInt(segment, 0, 2)).isEqualTo(300);
+        assertThatThrownBy(() -> VarLengthUtils.readUnsignedVarInt(segment, 0, 1))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        segment.put(0, (byte) 0x80);
+        segment.put(1, (byte) 0x00);
+        assertThatThrownBy(() -> VarLengthUtils.readUnsignedVarInt(segment, 0, 2))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // 5-byte value exceeding Integer.MAX_VALUE (0x80000000L)
+        segment.put(0, (byte) 0x80);
+        segment.put(1, (byte) 0x80);
+        segment.put(2, (byte) 0x80);
+        segment.put(3, (byte) 0x80);
+        segment.put(4, (byte) 0x08);
+        assertThatThrownBy(() -> VarLengthUtils.readUnsignedVarInt(segment, 0, 5))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

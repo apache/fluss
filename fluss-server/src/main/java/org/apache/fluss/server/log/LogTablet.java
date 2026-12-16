@@ -69,6 +69,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -373,6 +375,30 @@ public final class LogTablet {
     @VisibleForTesting
     public WriterStateManager writerStateManager() {
         return writerStateManager;
+    }
+
+    /**
+     * Looks up an already committed writer batch under the tablet lock.
+     *
+     * <p>Intended only for cold-path duplicate recovery when a batch fails before reaching {@link
+     * #appendAsLeader}; do not call this as a pre-append check on the normal write path.
+     */
+    public Optional<LogAppendInfo> findDuplicateBatch(long writerId, int batchSequence) {
+        if (writerId == NO_WRITER_ID || batchSequence == NO_BATCH_SEQUENCE) {
+            return Optional.empty();
+        }
+        synchronized (lock) {
+            localLog.checkIfMemoryMappedBufferClosed();
+            return writerStateManager
+                    .lastEntry(writerId)
+                    .flatMap(entry -> entry.findDuplicateBatch(batchSequence))
+                    .map(
+                            batch ->
+                                    LogAppendInfo.duplicated(
+                                            batch.firstOffset(),
+                                            batch.lastOffset,
+                                            batch.timestamp));
+        }
     }
 
     public static LogTablet create(
