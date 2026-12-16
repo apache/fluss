@@ -32,6 +32,7 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
@@ -67,6 +68,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 
@@ -528,7 +530,7 @@ final class FlussSplitManagerTest extends FlussTrinoTestBase {
                                                 .column("category", DataTypes.STRING())
                                                 .primaryKey("id", "region", "category")
                                                 .build())
-                                .partitionedBy("region", "category")
+                                .partitionedBy("category", "region")
                                 .distributedBy(1, "id")
                                 .build()));
         for (String region : Arrays.asList("east", "west")) {
@@ -551,7 +553,7 @@ final class FlussSplitManagerTest extends FlussTrinoTestBase {
         Map<String, Long> partitions = CLUSTER.waitUntilPartitionsCreated(tablePath, 4);
         assertThat(splits)
                 .extracting(split -> ((FlussSplit) split).getBucket().getPartitionId().get())
-                .containsExactly(partitions.get("east$A"));
+                .containsExactly(partitions.get("A$east"));
     }
 
     @Test
@@ -563,6 +565,26 @@ final class FlussSplitManagerTest extends FlussTrinoTestBase {
         Map<String, Long> partitions = CLUSTER.waitUntilPartitionsCreated(tablePath, 3);
         long west = partitions.get("west");
         long south = partitions.get("south");
+        AtomicInteger predicateListings = new AtomicInteger();
+        useAdmin(
+                new TestingAdmin(testMetadataUpdater(), sharedRpcClient()) {
+                    @Override
+                    public CompletableFuture<List<PartitionInfo>> listPartitionInfosByPredicate(
+                            TableInfo table, Predicate predicate, boolean includeSystemPartitions) {
+                        assertThat(table.getTableId()).isEqualTo(info.getTableId());
+                        assertThat(includeSystemPartitions).isFalse();
+                        predicateListings.incrementAndGet();
+                        return super.listPartitionInfosByPredicate(
+                                        table, predicate, includeSystemPartitions)
+                                .thenApply(
+                                        selected -> {
+                                            assertThat(selected)
+                                                    .extracting(PartitionInfo::getPartitionName)
+                                                    .containsExactlyInAnyOrder("west", "south");
+                                            return selected;
+                                        });
+                    }
+                });
         for (Domain domain :
                 Arrays.asList(
                         Domain.create(
@@ -574,6 +596,7 @@ final class FlussSplitManagerTest extends FlussTrinoTestBase {
                     .extracting(split -> ((FlussSplit) split).getBucket().getPartitionId().get())
                     .containsExactlyInAnyOrder(west, west, south, south);
         }
+        assertThat(predicateListings).hasValue(2);
     }
 
     @Test
