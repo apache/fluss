@@ -21,24 +21,21 @@ package org.apache.fluss.metrics;
 public class MetricNames {
 
     /** Encoded bytes in fully acknowledged windows per second. */
-    public static final String INDEX_REPLICATION_COMPLETED_BYTES_RATE =
-            "indexReplicationCompletedBytesPerSecond";
+    public static final String INDEX_REPLICATION_COMPLETED_BYTES_RATE = "completedBytesPerSecond";
     /** Fraction of the shared page budget currently reserved. */
     public static final String INDEX_REPLICATION_BUFFER_USAGE_RATIO =
             "indexReplicationBufferUsageRatio";
     /** PutIndex latency including unsuccessful requests. */
-    public static final String INDEX_REPLICATION_REQUEST_LATENCY_MS =
-            "indexReplicationRequestLatencyMs";
+    public static final String INDEX_REPLICATION_REQUEST_LATENCY_MS = "requestLatencyMs";
     /** Node-wide replication retry events. */
     public static final String INDEX_REPLICATION_RETRIES_TOTAL = "indexReplicationRetriesTotal";
     /** Largest local source lag for an index. */
-    public static final String INDEX_REPLICATION_MAX_LAG_OFFSETS = "indexReplicationMaxLagOffsets";
+    public static final String INDEX_REPLICATION_MAX_LAG_OFFSETS = "maxLagOffsets";
     /** Largest local gap between HW and the synchronous index watermark. */
     public static final String INDEX_REPLICATION_MAX_SYNC_LAG_OFFSETS =
             "indexReplicationMaxSyncLagOffsets";
     /** Longest time without progress among lagging local sources. */
-    public static final String INDEX_REPLICATION_MAX_NO_PROGRESS_TIME_MS =
-            "indexReplicationMaxNoProgressTimeMs";
+    public static final String INDEX_REPLICATION_MAX_NO_PROGRESS_TIME_MS = "maxNoProgressTimeMs";
 
     // --------------------------------------------------------------------------------------------
     // metrics for requests
