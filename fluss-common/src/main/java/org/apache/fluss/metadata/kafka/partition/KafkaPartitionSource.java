@@ -25,47 +25,41 @@ import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.PartitionUtils;
 
-import javax.annotation.Nullable;
-
+import java.time.ZoneId;
+import java.util.Collections;
 import java.util.List;
-import java.util.function.Function;
 
-/** A scalar field bound to a Kafka record or an assembled table row at schema resolution time. */
+/** Binds Kafka metadata and scalar field paths in the assembled table row. */
 final class KafkaPartitionSource {
-    final String name;
-    final DataTypeRoot type;
-    private final Function<KafkaRecordEvalContext, Object> reader;
+    private KafkaPartitionSource() {}
 
-    private KafkaPartitionSource(
-            String name, DataTypeRoot type, Function<KafkaRecordEvalContext, Object> reader) {
-        this.name = name;
-        this.type = type;
-        this.reader = reader;
-    }
-
-    @Nullable
-    static KafkaPartitionSource metadataSource(String name) {
+    static KafkaPartitionExpression bind(
+            List<String> fields, RowType rowType, List<String> partitionKeys, ZoneId defaultZone) {
+        String name = String.join(".", fields);
         switch (name) {
             case "metadata.timestamp":
-                return new KafkaPartitionSource(
-                        name, DataTypeRoot.BIGINT, KafkaRecordEvalContext::timestamp);
+                return new KafkaPartitionExpression(
+                        name,
+                        Collections.emptyList(),
+                        DataTypeRoot.BIGINT,
+                        defaultZone,
+                        KafkaRecordEvalContext::timestamp);
             case "metadata.partition":
-                return new KafkaPartitionSource(
-                        name, DataTypeRoot.INTEGER, KafkaRecordEvalContext::partition);
+                return new KafkaPartitionExpression(
+                        name,
+                        Collections.emptyList(),
+                        DataTypeRoot.INTEGER,
+                        defaultZone,
+                        KafkaRecordEvalContext::partition);
             case "metadata.ingestion_time":
-                return new KafkaPartitionSource(
-                        name, DataTypeRoot.BIGINT, KafkaRecordEvalContext::ingestionTime);
+                return new KafkaPartitionExpression(
+                        name,
+                        Collections.emptyList(),
+                        DataTypeRoot.BIGINT,
+                        defaultZone,
+                        KafkaRecordEvalContext::ingestionTime);
             default:
-                return null;
-        }
-    }
-
-    static KafkaPartitionSource bind(
-            List<String> fields, RowType rowType, List<String> partitionKeys) {
-        String name = String.join(".", fields);
-        KafkaPartitionSource metadata = metadataSource(name);
-        if (metadata != null) {
-            return metadata;
+                break;
         }
         if (partitionKeys.contains(fields.get(0))) {
             throw new InvalidTableException(
@@ -93,9 +87,11 @@ final class KafkaPartitionSource {
             throw new InvalidTableException(
                     "Unsupported Kafka partition source type " + type + ".");
         }
-        return new KafkaPartitionSource(
+        return new KafkaPartitionExpression(
                 name,
+                Collections.emptyList(),
                 type.getTypeRoot(),
+                defaultZone,
                 record -> {
                     Object value = record.row();
                     for (InternalRow.FieldGetter getter : getters) {
@@ -106,11 +102,5 @@ final class KafkaPartitionSource {
                     }
                     return value instanceof BinaryString ? value.toString() : value;
                 });
-    }
-
-    /** Reads this source from the current record, returning null for an absent field. */
-    @Nullable
-    Object read(KafkaRecordEvalContext record) {
-        return reader.apply(record);
     }
 }

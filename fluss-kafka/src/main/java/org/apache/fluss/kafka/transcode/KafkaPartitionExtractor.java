@@ -19,7 +19,6 @@ package org.apache.fluss.kafka.transcode;
 
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression.ConversionKind;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Evaluator;
 import org.apache.fluss.metadata.kafka.partition.KafkaRecordEvalContext;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.TimestampLtz;
@@ -47,21 +46,21 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 final class KafkaPartitionExtractor {
     private final String column;
     private final int position;
-    private final Evaluator evaluator;
+    private final KafkaPartitionExpression expression;
     private final Function<Object, Object> convert;
 
     KafkaPartitionExtractor(
             String column, int position, KafkaPartitionExpression expression, DataType target) {
         this.column = column;
         this.position = position;
-        this.evaluator = expression.compile();
+        this.expression = expression;
         this.convert = converter(expression.conversion(column, target), target);
     }
 
     void setField(GenericRow row, KafkaRecordEvalContext context) {
         try {
             Object value =
-                    checkNotNull(evaluator.eval(context), "Partition expression returned null.");
+                    checkNotNull(expression.eval(context), "Partition expression returned null.");
             row.setField(position, convert.apply(value));
         } catch (RuntimeException e) {
             throw new KafkaRecordEncodingException(

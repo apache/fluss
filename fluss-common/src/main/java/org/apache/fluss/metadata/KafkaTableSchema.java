@@ -25,7 +25,6 @@ import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.types.ArrayType;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
@@ -197,7 +196,7 @@ public final class KafkaTableSchema {
     }
 
     private static Map<String, KafkaPartitionExpression> resolveMappings(
-            TableDescriptor table, Configuration options, KafkaValueConversionType valueType) {
+            TableDescriptor table, Configuration options) {
         Map<String, String> expressions = partitionExpressions(table);
         if (expressions.isEmpty()) {
             return Collections.emptyMap();
@@ -212,13 +211,8 @@ public final class KafkaTableSchema {
             throw new InvalidTableException(
                     "Invalid table.auto-partition.time-zone for Kafka partition mapping.", e);
         }
-        return new KafkaPartitionFunctionRegistry()
-                .resolve(
-                        expressions,
-                        table.getPartitionKeys(),
-                        table.getSchema().getRowType(),
-                        valueType,
-                        zone);
+        return KafkaPartitionExpression.resolveAll(
+                expressions, table.getPartitionKeys(), table.getSchema().getRowType(), zone);
     }
 
     /** Checks whether the canonical topic name satisfies Fluss and Kafka name restrictions. */
@@ -270,8 +264,7 @@ public final class KafkaTableSchema {
         }
 
         RowType rowType = table.getSchema().getRowType();
-        Map<String, KafkaPartitionExpression> mappings =
-                resolveMappings(table, options, valueConversionType);
+        Map<String, KafkaPartitionExpression> mappings = resolveMappings(table, options);
         if (valueConversionLayout != KafkaValueConversionLayout.FLAT) {
             for (String key : table.getPartitionKeys()) {
                 if (!mappings.containsKey(key)) {

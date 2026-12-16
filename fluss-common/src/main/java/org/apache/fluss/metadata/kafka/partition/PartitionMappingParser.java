@@ -17,9 +17,8 @@
 
 package org.apache.fluss.metadata.kafka.partition;
 
-import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
+import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 
 import java.time.ZoneId;
@@ -32,8 +31,6 @@ final class PartitionMappingParser {
     private static final int MAX_DEPTH = 64;
 
     private final String input;
-    private final KafkaPartitionFunctionRegistry registry;
-    private final KafkaValueConversionType valueType;
     private final RowType rowType;
     private final List<String> partitionKeys;
     private final ZoneId zone;
@@ -42,19 +39,11 @@ final class PartitionMappingParser {
     private Token token;
     private String value;
 
-    PartitionMappingParser(
-            String input,
-            KafkaPartitionFunctionRegistry registry,
-            KafkaValueConversionType valueType,
-            ZoneId zone,
-            RowType rowType,
-            List<String> partitionKeys) {
+    PartitionMappingParser(String input, RowType rowType, List<String> partitionKeys, ZoneId zone) {
         this.input = input;
-        this.registry = registry;
-        this.valueType = valueType;
-        this.zone = zone;
         this.rowType = rowType;
         this.partitionKeys = partitionKeys;
+        this.zone = zone;
         next();
     }
 
@@ -69,7 +58,7 @@ final class PartitionMappingParser {
             throw error("Partition expression exceeds nesting limit of " + MAX_DEPTH);
         }
         if (token == Token.STRING) {
-            return new KafkaPartitionExpression(take(Token.STRING), Type.STRING);
+            return new KafkaPartitionExpression(take(Token.STRING), DataTypeRoot.STRING);
         }
         if (token == Token.INTEGER) {
             long number;
@@ -80,21 +69,18 @@ final class PartitionMappingParser {
             }
             next();
             if (number >= Integer.MIN_VALUE && number <= Integer.MAX_VALUE) {
-                return new KafkaPartitionExpression((int) number, Type.INT);
+                return new KafkaPartitionExpression((int) number, DataTypeRoot.INTEGER);
             }
-            return new KafkaPartitionExpression(number, Type.BIGINT);
+            return new KafkaPartitionExpression(number, DataTypeRoot.BIGINT);
         }
         String name = take(Token.IDENTIFIER);
-        if ("null".equals(name)) {
-            return new KafkaPartitionExpression(null, Type.NULL);
-        }
         if (!consume(Token.OPEN)) {
             List<String> path = new ArrayList<>();
             path.add(name);
             while (consume(Token.DOT)) {
                 path.add(take(Token.IDENTIFIER));
             }
-            return registry.bindSource(path, rowType, partitionKeys, zone);
+            return KafkaPartitionSource.bind(path, rowType, partitionKeys, zone);
         }
         List<KafkaPartitionExpression> args = new ArrayList<>();
         if (!consume(Token.CLOSE)) {
@@ -103,7 +89,7 @@ final class PartitionMappingParser {
             } while (consume(Token.COMMA));
             take(Token.CLOSE);
         }
-        return registry.bind(name, Collections.unmodifiableList(args), valueType, zone);
+        return BuiltInPartitionFunctions.bind(name, Collections.unmodifiableList(args), zone);
     }
 
     private boolean consume(Token expected) {
@@ -157,7 +143,10 @@ final class PartitionMappingParser {
                                     || Character.isLetterOrDigit(input.charAt(cursor)))) {
                         cursor++;
                     }
-                } else if (Character.isDigit(ch) || ch == '-') {
+                } else if (Character.isDigit(ch)
+                        || (ch == '-'
+                                && cursor < input.length()
+                                && Character.isDigit(input.charAt(cursor)))) {
                     token = Token.INTEGER;
                     while (cursor < input.length() && Character.isDigit(input.charAt(cursor))) {
                         cursor++;

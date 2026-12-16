@@ -185,7 +185,7 @@ record key, declare `_kafka_key BYTES` and use `_kafka_key`. In string or binary
 
 Patterns and time zones must be string literals. Omitting the zone uses
 `table.auto-partition.time-zone` when configured and UTC otherwise. Expressions can nest function
-calls and use single-quoted strings, signed integer literals, and `null`. DDL checks field paths,
+calls and use single-quoted strings and signed integer literals. DDL checks field paths,
 argument types, and the assignment to the partition column.
 
 String results use the target type's Fluss partition text format. For example,

@@ -19,23 +19,25 @@ package org.apache.fluss.metadata.kafka.partition;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.BoundCall;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Evaluator;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.PartitionUtils;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.ZoneId;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
-import java.util.stream.Collectors;
+import java.util.function.Function;
 
-/** A validated partition expression. Safe to retain and compile once per write plan. */
+/** A validated Kafka partition expression that can be shared across records and write plans. */
 @Internal
+@ThreadSafe
 public final class KafkaPartitionExpression {
     /** Assignment to apply before enforcing the target's width or temporal precision. */
     public enum ConversionKind {
@@ -52,60 +54,100 @@ public final class KafkaPartitionExpression {
     private final @Nullable String name;
     private final @Nullable Object literal;
     private final List<KafkaPartitionExpression> args;
-    private final BoundCall call;
+    private final DataTypeRoot type;
     private final @Nullable ZoneId defaultZone;
+    private final Function<KafkaRecordEvalContext, Object> evaluator;
 
     KafkaPartitionExpression(
-            String name, List<KafkaPartitionExpression> args, BoundCall call, ZoneId defaultZone) {
+            String name,
+            List<KafkaPartitionExpression> args,
+            DataTypeRoot type,
+            ZoneId defaultZone,
+            Function<KafkaRecordEvalContext, Object> evaluator) {
         this.name = name;
         this.literal = null;
         this.args = args;
-        this.call = call;
+        this.type = type;
         this.defaultZone = defaultZone;
+        this.evaluator = evaluator;
     }
 
-    KafkaPartitionExpression(@Nullable Object literal, Type type) {
+    KafkaPartitionExpression(Object literal, DataTypeRoot type) {
         this.name = null;
         this.literal = literal;
         this.args = Collections.emptyList();
-        this.call = new BoundCall(type, ignored -> record -> literal);
+        this.type = type;
         this.defaultZone = null;
+        this.evaluator = record -> literal;
+    }
+
+    /** Binds a mapping to its sources and validates the assignment to the partition column. */
+    public static KafkaPartitionExpression resolve(
+            String expression,
+            String column,
+            DataType targetType,
+            RowType rowType,
+            List<String> partitionKeys,
+            ZoneId defaultZone) {
+        if (expression == null) {
+            throw new InvalidTableException(
+                    "Expected a Kafka partition expression for column '" + column + "'.");
+        }
+        KafkaPartitionExpression result =
+                new PartitionMappingParser(expression, rowType, partitionKeys, defaultZone).parse();
+        result.conversion(column, targetType);
+        return result;
+    }
+
+    /** Resolves the explicit partition mappings in declaration order. */
+    public static Map<String, KafkaPartitionExpression> resolveAll(
+            Map<String, String> mappings,
+            List<String> partitionKeys,
+            RowType rowType,
+            ZoneId defaultZone) {
+        Map<String, KafkaPartitionExpression> result = new LinkedHashMap<>();
+        for (Map.Entry<String, String> mapping : mappings.entrySet()) {
+            String column = mapping.getKey();
+            int position = rowType.getFieldIndex(column);
+            if (position < 0 || !partitionKeys.contains(column)) {
+                throw new InvalidTableException("Unknown partition column '" + column + "'.");
+            }
+            result.put(
+                    column,
+                    resolve(
+                            mapping.getValue(),
+                            column,
+                            rowType.getTypeAt(position),
+                            rowType,
+                            partitionKeys,
+                            defaultZone));
+        }
+        return Collections.unmodifiableMap(result);
     }
 
     /** Returns the inferred result type, independently of nullability. */
-    public Type type() {
-        return call.type;
+    public DataTypeRoot type() {
+        return type;
     }
 
-    /** Returns whether the argument was a literal, including the null literal. */
-    public boolean isLiteral() {
-        return name == null;
-    }
-
-    /** Returns the literal value, or null for a non-literal or the null literal. */
+    /** Evaluates the expression before target conversion, returning null for missing inputs. */
     @Nullable
-    public Object literal() {
-        return literal;
-    }
-
-    /** Compiles this tree into a record evaluator. No parsing or reflection occurs per record. */
-    public Evaluator compile() {
-        return call.compile(
-                args.stream().map(KafkaPartitionExpression::compile).collect(Collectors.toList()));
+    public Object eval(KafkaRecordEvalContext record) {
+        return evaluator.apply(record);
     }
 
     /** Resolves the assignment from this expression's result to a partition column. */
     public ConversionKind conversion(String column, DataType target) {
         DataTypeRoot root = target.getTypeRoot();
         if (PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES.contains(root)) {
-            ConversionKind kind = assignment(type(), root);
+            ConversionKind kind = assignment(type, root);
             if (kind != null) {
                 return kind;
             }
         }
         throw new InvalidTableException(
                 "Cannot assign Kafka partition expression of type "
-                        + type()
+                        + type
                         + " to column '"
                         + column
                         + "' of type "
@@ -113,42 +155,7 @@ public final class KafkaPartitionExpression {
                         + ".");
     }
 
-    private static @Nullable ConversionKind assignment(Type source, DataTypeRoot target) {
-        switch (source) {
-            case NULL:
-                return ConversionKind.IDENTITY;
-            case CHAR:
-            case STRING:
-                // Convert Java strings from evaluators to the target's internal representation.
-                return ConversionKind.PARTITION_TEXT;
-            case BINARY:
-            case BYTES:
-                return target == DataTypeRoot.BYTES || target == DataTypeRoot.BINARY
-                        ? ConversionKind.IDENTITY
-                        : null;
-            case INT:
-                if (target == DataTypeRoot.INTEGER) {
-                    return ConversionKind.IDENTITY;
-                }
-                if (target == DataTypeRoot.BIGINT) {
-                    return ConversionKind.INTEGER_TO_BIGINT;
-                }
-                if (target == DataTypeRoot.STRING || target == DataTypeRoot.CHAR) {
-                    return ConversionKind.PARTITION_TEXT;
-                }
-                // fall through
-            case BIGINT:
-                if (target == DataTypeRoot.BIGINT) {
-                    return ConversionKind.IDENTITY;
-                }
-                return target == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
-                        ? ConversionKind.EPOCH_MILLIS_TO_TIMESTAMP_LTZ
-                        : null;
-            default:
-                return source.name().equals(target.name()) ? ConversionKind.IDENTITY : null;
-        }
-    }
-
+    /** Compares the bound expression structure independently of evaluator identity. */
     @Override
     public boolean equals(Object other) {
         if (!(other instanceof KafkaPartitionExpression)) {
@@ -158,12 +165,48 @@ public final class KafkaPartitionExpression {
         return Objects.equals(name, that.name)
                 && Objects.equals(literal, that.literal)
                 && args.equals(that.args)
-                && type() == that.type()
+                && type == that.type
                 && Objects.equals(defaultZone, that.defaultZone);
     }
 
+    /** Returns the hash of the bound expression structure. */
     @Override
     public int hashCode() {
-        return Objects.hash(name, literal, args, type(), defaultZone);
+        return Objects.hash(name, literal, args, type, defaultZone);
+    }
+
+    @Nullable
+    Object literal() {
+        return literal;
+    }
+
+    private static @Nullable ConversionKind assignment(DataTypeRoot source, DataTypeRoot target) {
+        switch (source) {
+            case CHAR:
+            case STRING:
+                // Convert Java strings from evaluators to the target's internal representation.
+                return ConversionKind.PARTITION_TEXT;
+            case BINARY:
+            case BYTES:
+                return target == DataTypeRoot.BYTES || target == DataTypeRoot.BINARY
+                        ? ConversionKind.IDENTITY
+                        : null;
+            case INTEGER:
+                if (target == DataTypeRoot.BIGINT) {
+                    return ConversionKind.INTEGER_TO_BIGINT;
+                }
+                if (target == DataTypeRoot.STRING || target == DataTypeRoot.CHAR) {
+                    return ConversionKind.PARTITION_TEXT;
+                }
+                // fall through
+            case BIGINT:
+                if (target == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+                    return ConversionKind.EPOCH_MILLIS_TO_TIMESTAMP_LTZ;
+                }
+                break;
+            default:
+                break;
+        }
+        return source == target ? ConversionKind.IDENTITY : null;
     }
 }

@@ -17,13 +17,11 @@
 
 package org.apache.fluss.kafka.transcode;
 
-import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.Record;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.RecordHeader;
 import org.apache.fluss.kafka.backend.produce.KafkaProduceCommand.TimestampType;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.TimestampLtz;
@@ -118,6 +116,23 @@ class KafkaPartitionedTextTest {
                 .isEqualTo(Errors.INVALID_RECORD);
     }
 
+    @Test
+    void testMissingHeaderInNestedFunctionIsAnInvalidRecord() {
+        Throwable failure =
+                catchThrowable(
+                        () ->
+                                extract(
+                                        DataTypes.STRING(),
+                                        "lower(header('region'))",
+                                        "unused",
+                                        Collections.emptyList()));
+        assertThat(failure)
+                .isInstanceOf(KafkaRecordEncodingException.class)
+                .hasMessageContaining("Partition expression returned null");
+        assertThat(KafkaErrorMapper.failedPartition(0, failure).error())
+                .isEqualTo(Errors.INVALID_RECORD);
+    }
+
     private static Object extract(DataType target, String value) {
         return extract(target, "source", value, Collections.emptyList());
     }
@@ -127,14 +142,8 @@ class KafkaPartitionedTextTest {
         RowType type =
                 RowType.builder().field("source", DataTypes.STRING()).field("p", target).build();
         KafkaPartitionExpression expression =
-                new KafkaPartitionFunctionRegistry()
-                        .resolve(
-                                Collections.singletonMap("p", mapping),
-                                Collections.singletonList("p"),
-                                type,
-                                KafkaValueConversionType.PARSE_JSON,
-                                ZoneOffset.UTC)
-                        .get("p");
+                KafkaPartitionExpression.resolve(
+                        mapping, "p", target, type, Collections.singletonList("p"), ZoneOffset.UTC);
         GenericRow row = GenericRow.of(BinaryString.fromString(value), null);
         Record record = new Record(0L, TimestampType.UNKNOWN, null, null, headers);
         new KafkaPartitionExtractor("p", 1, expression, target)

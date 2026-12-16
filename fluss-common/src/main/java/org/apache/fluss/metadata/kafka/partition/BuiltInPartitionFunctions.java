@@ -17,11 +17,9 @@
 
 package org.apache.fluss.metadata.kafka.partition;
 
-import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.BoundCall;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunction.Type;
 import org.apache.fluss.row.TimestampLtz;
+import org.apache.fluss.types.DataTypeRoot;
 
 import java.time.DateTimeException;
 import java.time.Instant;
@@ -32,142 +30,98 @@ import java.time.temporal.ChronoField;
 import java.time.temporal.TemporalAccessor;
 import java.util.List;
 import java.util.Locale;
-import java.util.function.Consumer;
 import java.util.function.Function;
 
-/** Built-in binders validate once and capture constants in the compiled call. */
-final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
-    private final String name;
-    private final int minArgs;
-    private final int maxArgs;
-    private final Binder binder;
+/** Validates built-in calls and binds their constant arguments at schema resolution time. */
+final class BuiltInPartitionFunctions {
+    private BuiltInPartitionFunctions() {}
 
-    private BuiltInPartitionFunctions(String name, int minArgs, int maxArgs, Binder binder) {
-        this.name = name;
-        this.minArgs = minArgs;
-        this.maxArgs = maxArgs;
-        this.binder = binder;
-    }
-
-    static void register(Consumer<KafkaPartitionFunction> registry) {
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "header",
-                        1,
-                        1,
-                        (args, type, zone) -> {
-                            String name = stringLiteral(args.get(0));
-                            return new BoundCall(
-                                    Type.STRING, ignored -> record -> record.header(name));
-                        }));
-
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "date_format", 2, 3, (args, type, zone) -> format(args, zone, false)));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "from_unixtime", 2, 3, (args, type, zone) -> format(args, zone, true)));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "to_date",
-                        1,
-                        2,
-                        (args, type, zone) -> {
-                            requireTimestamp(args.get(0));
-                            ZoneId tz = zone(args, 1, zone);
-                            return unary(
-                                    Type.DATE,
-                                    value ->
-                                            Math.toIntExact(
-                                                    instant(value)
-                                                            .atZone(tz)
-                                                            .toLocalDate()
-                                                            .toEpochDay()));
-                        }));
-        registry.accept(
-                new BuiltInPartitionFunctions(
-                        "parse_timestamp",
-                        2,
-                        3,
-                        (args, type, zone) -> {
-                            requireType(args.get(0), Type.STRING);
-                            DateTimeFormatter format = formatter(args, zone);
-                            return unary(
-                                    Type.BIGINT,
-                                    value -> {
-                                        TemporalAccessor parsed = format.parse((String) value);
-                                        if (parsed.isSupported(ChronoField.INSTANT_SECONDS)) {
-                                            return Instant.from(parsed).toEpochMilli();
-                                        }
-                                        return LocalDate.from(parsed)
-                                                .atStartOfDay(format.getZone())
-                                                .toInstant()
-                                                .toEpochMilli();
-                                    });
-                        }));
-
-        registry.accept(stringFunction("lower", s -> s.toLowerCase(Locale.ROOT)));
-        registry.accept(stringFunction("upper", s -> s.toUpperCase(Locale.ROOT)));
-    }
-
-    @Override
-    public String name() {
-        return name;
-    }
-
-    @Override
-    public BoundCall bind(
-            List<KafkaPartitionExpression> args,
-            KafkaValueConversionType valueType,
-            ZoneId defaultZone) {
-        if (args.size() < minArgs || args.size() > maxArgs) {
-            throw invalid("Wrong number of arguments to " + name + " (got " + args.size() + ")");
-        }
+    static KafkaPartitionExpression bind(
+            String name, List<KafkaPartitionExpression> args, ZoneId defaultZone) {
+        DataTypeRoot resultType;
+        Function<Object, Object> transform;
         try {
-            return binder.bind(args, valueType, defaultZone);
+            switch (name) {
+                case "header":
+                    requireArity(name, args, 1, 1);
+                    String header = stringLiteral(args.get(0));
+                    return new KafkaPartitionExpression(
+                            name,
+                            args,
+                            DataTypeRoot.STRING,
+                            defaultZone,
+                            record -> record.header(header));
+                case "date_format":
+                    requireArity(name, args, 2, 3);
+                    requireTimestamp(args.get(0));
+                    DateTimeFormatter dateFormat = formatter(args, defaultZone);
+                    resultType = DataTypeRoot.STRING;
+                    transform = value -> dateFormat.format(instant(value));
+                    break;
+                case "from_unixtime":
+                    requireArity(name, args, 2, 3);
+                    requireType(args.get(0), DataTypeRoot.BIGINT);
+                    DateTimeFormatter unixFormat = formatter(args, defaultZone);
+                    resultType = DataTypeRoot.STRING;
+                    transform =
+                            value ->
+                                    unixFormat.format(
+                                            Instant.ofEpochSecond(((Number) value).longValue()));
+                    break;
+                case "to_date":
+                    requireArity(name, args, 1, 2);
+                    requireTimestamp(args.get(0));
+                    ZoneId zone = zone(args, 1, defaultZone);
+                    resultType = DataTypeRoot.DATE;
+                    transform =
+                            value ->
+                                    Math.toIntExact(
+                                            instant(value).atZone(zone).toLocalDate().toEpochDay());
+                    break;
+                case "parse_timestamp":
+                    requireArity(name, args, 2, 3);
+                    requireType(args.get(0), DataTypeRoot.STRING);
+                    DateTimeFormatter parser = formatter(args, defaultZone);
+                    resultType = DataTypeRoot.BIGINT;
+                    transform = value -> parseTimestamp((String) value, parser);
+                    break;
+                case "lower":
+                case "upper":
+                    requireArity(name, args, 1, 1);
+                    requireType(args.get(0), DataTypeRoot.STRING);
+                    resultType = DataTypeRoot.STRING;
+                    transform =
+                            "lower".equals(name)
+                                    ? value -> ((String) value).toLowerCase(Locale.ROOT)
+                                    : value -> ((String) value).toUpperCase(Locale.ROOT);
+                    break;
+                default:
+                    throw new InvalidTableException(
+                            "Unknown Kafka partition function '" + name + "'.");
+            }
         } catch (DateTimeException | IllegalArgumentException e) {
             throw new InvalidTableException(
                     "Invalid constant in " + name + ": " + e.getMessage(), e);
         }
-    }
 
-    private static BuiltInPartitionFunctions stringFunction(
-            String name, Function<String, String> transform) {
-        return new BuiltInPartitionFunctions(
+        KafkaPartitionExpression input = args.get(0);
+        return new KafkaPartitionExpression(
                 name,
-                1,
-                1,
-                (args, type, zone) -> {
-                    requireType(args.get(0), Type.STRING);
-                    return unary(Type.STRING, v -> transform.apply((String) v));
+                args,
+                resultType,
+                defaultZone,
+                record -> {
+                    Object value = input.eval(record);
+                    return value == null ? null : transform.apply(value);
                 });
     }
 
-    private static BoundCall unary(Type result, Function<Object, Object> transform) {
-        return new BoundCall(
-                result,
-                args ->
-                        record -> {
-                            Object value = args.get(0).eval(record);
-                            return value == null ? null : transform.apply(value);
-                        });
-    }
-
-    private static BoundCall format(
-            List<KafkaPartitionExpression> args, ZoneId zone, boolean seconds) {
-        if (seconds) {
-            requireType(args.get(0), Type.BIGINT);
-        } else {
-            requireTimestamp(args.get(0));
+    private static long parseTimestamp(String value, DateTimeFormatter parser) {
+        TemporalAccessor parsed = parser.parse(value);
+        if (parsed.isSupported(ChronoField.INSTANT_SECONDS)) {
+            return Instant.from(parsed).toEpochMilli();
         }
-        DateTimeFormatter format = formatter(args, zone);
-        return unary(
-                Type.STRING,
-                v ->
-                        format.format(
-                                seconds
-                                        ? Instant.ofEpochSecond(((Number) v).longValue())
-                                        : instant(v)));
+        return LocalDate.from(parsed).atStartOfDay(parser.getZone()).toInstant().toEpochMilli();
     }
 
     private static DateTimeFormatter formatter(
@@ -194,31 +148,29 @@ final class BuiltInPartitionFunctions implements KafkaPartitionFunction {
         return (String) arg.literal();
     }
 
-    private static void requireTimestamp(KafkaPartitionExpression arg) {
-        if (arg.type() != Type.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
-            requireType(arg, Type.BIGINT);
+    private static void requireArity(
+            String name, List<KafkaPartitionExpression> args, int min, int max) {
+        if (args.size() < min || args.size() > max) {
+            throw invalid("Wrong number of arguments to " + name + " (got " + args.size() + ")");
         }
     }
 
-    private static void requireType(KafkaPartitionExpression arg, Type expected) {
-        Type type = arg.type();
+    private static void requireTimestamp(KafkaPartitionExpression arg) {
+        if (arg.type() != DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+            requireType(arg, DataTypeRoot.BIGINT);
+        }
+    }
+
+    private static void requireType(KafkaPartitionExpression arg, DataTypeRoot expected) {
+        DataTypeRoot type = arg.type();
         if (type != expected
-                && type != Type.NULL
-                && !(expected == Type.STRING && type == Type.CHAR)
-                && !(expected == Type.BIGINT && type == Type.INT)) {
+                && !(expected == DataTypeRoot.STRING && type == DataTypeRoot.CHAR)
+                && !(expected == DataTypeRoot.BIGINT && type == DataTypeRoot.INTEGER)) {
             throw invalid("Expected " + expected + " argument, found " + type);
         }
     }
 
     private static InvalidTableException invalid(String message) {
         return new InvalidTableException(message + " in Kafka partition expression.");
-    }
-
-    @FunctionalInterface
-    private interface Binder {
-        BoundCall bind(
-                List<KafkaPartitionExpression> args,
-                KafkaValueConversionType valueType,
-                ZoneId zone);
     }
 }

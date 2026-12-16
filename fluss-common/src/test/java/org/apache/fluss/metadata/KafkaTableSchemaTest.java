@@ -24,7 +24,6 @@ import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
 import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression.ConversionKind;
-import org.apache.fluss.metadata.kafka.partition.KafkaPartitionFunctionRegistry;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -675,14 +674,13 @@ class KafkaTableSchemaTest {
                         DataTypes.FIELD("l", DataTypes.BIGINT()),
                         DataTypes.FIELD("p", target));
         KafkaPartitionExpression expression =
-                new KafkaPartitionFunctionRegistry()
-                        .resolve(
-                                Collections.singletonMap("p", source),
-                                Collections.singletonList("p"),
-                                rowType,
-                                KafkaValueConversionType.PARSE_JSON,
-                                ZoneOffset.UTC)
-                        .get("p");
+                KafkaPartitionExpression.resolve(
+                        source,
+                        "p",
+                        target,
+                        rowType,
+                        Collections.singletonList("p"),
+                        ZoneOffset.UTC);
         return expression.conversion("p", target);
     }
 
