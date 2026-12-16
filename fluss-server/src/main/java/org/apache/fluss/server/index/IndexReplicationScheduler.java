@@ -19,12 +19,10 @@ package org.apache.fluss.server.index;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
-import java.util.List;
 import java.util.Set;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -106,28 +104,23 @@ final class IndexReplicationScheduler {
         if (!capacityContended) {
             return true;
         }
-        IndexReplicator wake = null;
-        List<IndexReplicator> extras;
-        boolean acquired;
+        IndexReplicator wake;
         synchronized (this) {
-            extras = selectCapacityWaiterLocked(null);
-            if (nextCapacityWaiter == source) {
+            wake = selectCapacityWaiterLocked();
+            if (wake == source) {
                 protectedForBuild = true;
-                acquired = true;
-            } else {
-                acquired = !protectedForBuild && !isWaitingLocked(source);
-                if (acquired) {
-                    wake = nextCapacityWaiter;
-                }
+                return true;
+            }
+            if (protectedForBuild || isWaitingLocked(source)) {
+                return false;
             }
         }
-        wakeAll(wake, extras);
-        return acquired;
+        wake(wake);
+        return true;
     }
 
     void onCapacityBlocked(IndexReplicator wait) {
         IndexReplicator wake;
-        List<IndexReplicator> extras;
         synchronized (this) {
             if (wait.isClosed()) {
                 return;
@@ -137,10 +130,12 @@ final class IndexReplicationScheduler {
                             wait.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
                     .add(wait);
             capacityContended = true;
-            extras = selectCapacityWaiterLocked(protectedForBuild ? wait : null);
-            wake = nextCapacityWaiter;
+            if (protectedForBuild) {
+                clearSelectionLocked(wait);
+            }
+            wake = selectCapacityWaiterLocked();
         }
-        wakeAll(wake, extras);
+        wake(wake);
     }
 
     void removeSourceWaits(IndexReplicator source) {
@@ -156,7 +151,6 @@ final class IndexReplicationScheduler {
             return;
         }
         IndexReplicator wake;
-        List<IndexReplicator> extras;
         synchronized (this) {
             long id = source.sourceBucket().getTableId();
             LinkedHashSet<IndexReplicator> table = capacityWaitsByTable.get(id);
@@ -172,11 +166,11 @@ final class IndexReplicationScheduler {
             } else if (rotate) {
                 capacityWaitsByTable.put(id, capacityWaitsByTable.remove(id));
             }
+            clearSelectionLocked(source);
             capacityContended = !capacityWaitsByTable.isEmpty();
-            extras = selectCapacityWaiterLocked(source);
-            wake = nextCapacityWaiter;
+            wake = selectCapacityWaiterLocked();
         }
-        wakeAll(wake, extras);
+        wake(wake);
     }
 
     private boolean isWaitingLocked(IndexReplicator source) {
@@ -184,64 +178,48 @@ final class IndexReplicationScheduler {
         return table != null && table.contains(source);
     }
 
+    private void clearSelectionLocked(IndexReplicator source) {
+        if (nextCapacityWaiter == source) {
+            nextCapacityWaiter = null;
+            if (protectedForBuild) {
+                protectedForBuild = false;
+                // Other completed reads may be waiting only for this protected build to end.
+                for (IndexReplicator reader : readAdmittedSources) {
+                    if (reader != source) {
+                        reader.wakeup();
+                    }
+                }
+            }
+        }
+    }
+
     @Nullable
     IndexReplicator refreshCapacityWaiter() {
         if (!capacityContended) {
             return null;
         }
-        IndexReplicator selected;
-        List<IndexReplicator> extras;
         synchronized (this) {
-            extras = selectCapacityWaiterLocked(null);
-            selected = nextCapacityWaiter;
+            return selectCapacityWaiterLocked();
         }
-        wakeAll(null, extras);
-        return selected;
     }
 
-    /** Updates nextCapacityWaiter and returns other readers released by the previous build. */
     @Nullable
-    private List<IndexReplicator> selectCapacityWaiterLocked(@Nullable IndexReplicator released) {
-        if (nextCapacityWaiter != null
-                && nextCapacityWaiter != released
-                && nextCapacityWaiter.canResumeBuild()) {
-            return null;
-        }
-        List<IndexReplicator> extras = null;
-        if (protectedForBuild) {
-            protectedForBuild = false;
-            // Other completed reads may be waiting only for this protected build to end.
-            for (IndexReplicator reader : readAdmittedSources) {
-                if (reader != nextCapacityWaiter) {
-                    if (extras == null) {
-                        extras = new ArrayList<>();
-                    }
-                    extras.add(reader);
-                }
+    private IndexReplicator selectCapacityWaiterLocked() {
+        if (nextCapacityWaiter != null) {
+            if (nextCapacityWaiter.canResumeBuild()) {
+                return nextCapacityWaiter;
             }
+            clearSelectionLocked(nextCapacityWaiter);
         }
-        nextCapacityWaiter = null;
         for (Set<IndexReplicator> table : capacityWaitsByTable.values()) {
             for (IndexReplicator source : table) {
                 if (source.canResumeBuild()) {
                     nextCapacityWaiter = source;
-                    return extras;
+                    return source;
                 }
             }
         }
-        return extras;
-    }
-
-    private static void wakeAll(
-            @Nullable IndexReplicator primary, @Nullable List<IndexReplicator> extras) {
-        wake(primary);
-        if (extras != null) {
-            for (IndexReplicator reader : extras) {
-                if (reader != primary) {
-                    wake(reader);
-                }
-            }
-        }
+        return null;
     }
 
     private static void wake(@Nullable IndexReplicator source) {

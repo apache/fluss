@@ -301,13 +301,9 @@ final class WorkerScheduler {
         }
     }
 
-    private static <K, V> void moveToEnd(@Nullable LinkedHashMap<K, V> map, K key) {
-        if (map == null || map.size() <= 1) {
-            return;
-        }
-        V value = map.remove(key);
-        if (value != null) {
-            map.put(key, value);
+    private static <K, V> void moveToEnd(LinkedHashMap<K, V> map, K key) {
+        if (map.size() > 1) {
+            map.put(key, map.remove(key));
         }
     }
 
