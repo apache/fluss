@@ -22,6 +22,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
@@ -132,6 +133,7 @@ import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.kv.SystemKvCodec.INDEX_PROGRESS_SCHEMA;
 import static org.apache.fluss.server.kv.SystemKvCodec.INDEX_PROGRESS_SCHEMA_ID;
 import static org.apache.fluss.server.kv.SystemKvCodec.NO_PARTITION_ID;
+import static org.apache.fluss.server.testutils.KvTestUtils.readPrefix;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
@@ -616,7 +618,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                         KvNamespace.DATA, keys.encodeKey(row("old-schema", 3)));
         assertThat(tablet.lookupPhysicalKey(truncatedKey).value()).isNull();
         assertProgress(replica, 1, 20L);
-        assertThat(tablet.getRowCount()).isEqualTo(3);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(3);
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(committedEnd);
     }
 
@@ -649,7 +651,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         snapshotScheduler.triggerAllNonPeriodicTasks();
         CompletedSnapshot snapshot =
                 snapshotStore.waitUntilSnapshotComplete(replica.getTableBucket(), 0);
-        assertThat(replica.getKvTablet().getRowCount()).isEqualTo(3);
+        assertThat(replica.getKvTablet().getMaterializedRowCount()).isEqualTo(3);
         holdableKvFlushScheduler.holdFlushes();
         KvRecordBatch source =
                 serializedBatch(
@@ -675,7 +677,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         byte[] committedData = tablet.getRocksDBKv().get(new byte[] {0, 2});
         assertDataValue(replica, 1, committedData, row(2, "second"));
         assertThat(tablet.getRocksDBKv().get(progressKey(1))).isNotNull();
-        assertThat(tablet.getRowCount()).isEqualTo(2);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(2);
         long remoteEnd = log.localLogEndOffset();
         remoteLogManager.registerReplica(replica);
         remoteLogManager.startLogTiering(replica);
@@ -735,9 +737,9 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                 pendingProgress,
                 row(NO_PARTITION_ID, 1, 30L));
         assertThat(tablet.getFlushedLogOffset()).isLessThan(log.localLogEndOffset());
-        assertThat(tablet.getRowCount()).isEqualTo(2);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(2);
         flushNamespaced(replica);
-        assertThat(tablet.getRowCount()).isEqualTo(2);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(2);
         assertThat(tablet.getRocksDBKv().get(new byte[] {0, 3})).isEqualTo(pendingData);
         assertThat(tablet.getRocksDBKv().get(progressKey(1))).isEqualTo(pendingProgress);
         assertThat(tablet.getRocksDBKv().get(progressKey(2))).isNull();
@@ -842,7 +844,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         flushNamespaced(replica);
         KvTablet tablet = replica.getKvTablet();
         assertRocksDbProgress(replica, 1, 30L);
-        assertThat(tablet.getRowCount()).isZero();
+        assertThat(tablet.getMaterializedRowCount()).isZero();
         assertThat(tablet.limitScan(10)).isEmpty();
         assertThat(tablet.openScan("namespaced-empty-data", -1L, 0L).getContext()).isNull();
         KvRecordTestUtils.KvRecordFactory rows =
@@ -855,7 +857,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(beforeDelete + 1);
         flushNamespaced(replica);
         assertRocksDbProgress(replica, 1, 40L);
-        assertThat(tablet.getRowCount()).isZero();
+        assertThat(tablet.getMaterializedRowCount()).isZero();
         KvRecordBatch mixed =
                 factory.ofRecords(
                         Collections.singletonList(
@@ -952,12 +954,12 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(before);
         assertThat(tablet.lookupPhysicalKey(new byte[] {0, 1}).isPresent()).isFalse();
         assertThat(tablet.lookupPhysicalKey(progressKey(1)).isPresent()).isFalse();
-        assertThat(tablet.getRowCount()).isZero();
+        assertThat(tablet.getMaterializedRowCount()).isZero();
         put(replica, factory.ofRecords(data, 100L, 1), progress);
         flushNamespaced(replica);
         assertThat(tablet.getRocksDBKv().get(new byte[] {0, 1})).isNotNull();
         assertThat(tablet.getRocksDBKv().get(progressKey(1))).isNotNull();
-        assertThat(tablet.getRowCount()).isEqualTo(1);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(1);
     }
 
     @Test
@@ -991,7 +993,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         flushNamespaced(replica);
         assertThat(tablet.getRocksDBKv().get(new byte[] {0, 1})).isNotNull();
         assertThat(tablet.getRocksDBKv().get(progressKey(1))).isNotNull();
-        assertThat(tablet.getRowCount()).isEqualTo(1);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(1);
     }
 
     @Test
@@ -1060,8 +1062,13 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         assertThat(tablet.getRocksDBKv().get(new byte[] {0, 1, 2})).isNotNull();
         assertThat(replica.prefixLookup(new byte[] {0, 0})).hasSize(1);
         assertThat(replica.prefixLookup(new byte[] {0})).hasSize(2);
-        assertThat(tablet.prefixLookup(new byte[] {1})).hasSize(1);
-        assertThat(tablet.multiGet(Collections.singletonList(progressKey(1)))).doesNotContainNull();
+        assertThatThrownBy(() -> replica.prefixLookup(new byte[] {0}, 1))
+                .isInstanceOf(LookupLimitExceededException.class);
+        assertThat(replica.limitKvScan(1).getRecordCount()).isEqualTo(1);
+        try (RocksDBKv.ReadView view = tablet.getRocksDBKv().openReadView()) {
+            assertThat(readPrefix(view, new byte[] {1}, 0)).hasSize(1);
+        }
+        assertThat(tablet.getRocksDBKv().get(progressKey(1))).isNotNull();
         for (byte[] invalid : new byte[][] {new byte[0], new byte[] {1}, new byte[] {2}}) {
             assertThatThrownBy(() -> replica.lookups(Collections.singletonList(invalid)))
                     .isInstanceOf(InvalidRequestException.class);
@@ -1079,7 +1086,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         assertThat(replica.lookups(Collections.singletonList(new byte[] {0, 0, 2})))
                 .containsOnlyNulls();
         assertThat(replica.lookups(Collections.singletonList(keys.get(1)))).doesNotContainNull();
-        assertThat(tablet.getRowCount()).isEqualTo(1);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(1);
         assertThat(tablet.limitScan(10)).hasSize(1);
         try (ScannerContext scan = tablet.openScan("namespaced-data", -1L, 0L).getContext()) {
             assertThat(scan).isNotNull();
@@ -1090,10 +1097,10 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         put(replica, data(replica, 1), progress(ChangeType.DELETE, 1, null));
         assertThat(tablet.lookupPhysicalKey(progressKey(1)).isDeleted()).isTrue();
         flushNamespaced(replica);
-        assertThat(tablet.getRowCount()).isEqualTo(1);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(1);
         List<byte[]> values = new ArrayList<>();
-        try (RocksDBKv.PrefixLookup lookup = tablet.getRocksDBKv().openPrefixLookup(new byte[0])) {
-            lookup.forEachUpTo(10, (key, value) -> values.add(value));
+        try (RocksDBKv.ReadView view = tablet.getRocksDBKv().openReadView()) {
+            view.forEachPrefixUpTo(new byte[0], 10, null, (key, value) -> values.add(value));
         }
         assertThat(values).hasSize(1);
     }

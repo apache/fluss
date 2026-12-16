@@ -59,7 +59,6 @@ import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
-import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
@@ -102,6 +101,8 @@ import java.util.stream.Stream;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.testutils.KvTestUtils.readPrefix;
+import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -348,8 +349,8 @@ final class KvManagerTest {
         for (byte[] key : keys) {
             assertThat(kv.get(key)).isEqualTo(key);
         }
-        try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(prefix)) {
-            assertThat(lookup.readAll()).containsExactlyElementsOf(prefixMatches);
+        try (RocksDBKv.ReadView view = kv.openReadView()) {
+            assertThat(readPrefix(view, prefix, 0)).containsExactlyElementsOf(prefixMatches);
         }
     }
 
@@ -863,9 +864,9 @@ final class KvManagerTest {
         }
 
         // check kv1
-        assertThat(toByteArrays(kv1.multiGet(kv1Keys))).containsExactlyElementsOf(kv1Values);
+        assertThat(readRawValues(kv1.getRocksDBKv(), kv1Keys)).containsExactlyElementsOf(kv1Values);
         // check kv2
-        assertThat(toByteArrays(kv2.multiGet(kv2Keys))).containsExactlyElementsOf(kv2Values);
+        assertThat(readRawValues(kv2.getRocksDBKv(), kv2Keys)).containsExactlyElementsOf(kv2Values);
     }
 
     @ParameterizedTest
@@ -888,7 +889,7 @@ final class KvManagerTest {
         // Reopen preserved local state directly, without TabletServer startup cleanup.
 
         KvTablet reopened = getOrCreateKv(tablePath1, partitionName, tableBucket1);
-        assertThat(toByteArrays(reopened.multiGet(Collections.singletonList(key))))
+        assertThat(readRawValues(reopened.getRocksDBKv(), Collections.singletonList(key)))
                 .containsExactly((byte[]) null);
     }
 
@@ -949,7 +950,7 @@ final class KvManagerTest {
         }
 
         // check kv1
-        assertThat(toByteArrays(kv1.multiGet(kvKeys))).containsExactlyElementsOf(kvValues);
+        assertThat(readRawValues(kv1.getRocksDBKv(), kvKeys)).containsExactlyElementsOf(kvValues);
     }
 
     @ParameterizedTest
@@ -987,7 +988,7 @@ final class KvManagerTest {
 
         kv1 = getOrCreateKv(tablePath1, partitionName, tableBucket1);
         assertThat(kv1.getKvTabletDir()).exists();
-        assertThat(toByteArrays(kv1.multiGet(Collections.singletonList(key))))
+        assertThat(readRawValues(kv1.getRocksDBKv(), Collections.singletonList(key)))
                 .containsExactly((byte[]) null);
         assertThat(kvManager.getKv(tableBucket1)).isPresent();
     }
@@ -1296,16 +1297,9 @@ final class KvManagerTest {
 
     private void verifyMultiGet(KvTablet kvTablet, byte[] key, byte[] expectedValue)
             throws IOException {
-        List<byte[]> gotValues = toByteArrays(kvTablet.multiGet(Collections.singletonList(key)));
+        List<byte[]> gotValues =
+                readRawValues(kvTablet.getRocksDBKv(), Collections.singletonList(key));
         assertThat(gotValues).containsExactly(expectedValue);
-    }
-
-    private static List<byte[]> toByteArrays(List<ByteArraySlice> slices) {
-        List<byte[]> values = new ArrayList<>(slices.size());
-        for (ByteArraySlice slice : slices) {
-            values.add(slice == null ? null : slice.toByteArray());
-        }
-        return values;
     }
 
     private static long gaugeValue(TabletServerMetricGroup metricGroup, String metricName) {

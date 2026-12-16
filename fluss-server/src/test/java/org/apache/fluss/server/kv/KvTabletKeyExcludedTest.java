@@ -147,6 +147,7 @@ class KvTabletKeyExcludedTest {
                                                 keyEncoder.encodeKey(secondRow), secondFields)),
                         null);
                 flushAndWait(tablet, Long.MAX_VALUE);
+                tablet.maybeAdvanceHighWatermark(log.getLocalEndOffsetMetadata());
                 byte[] stored = tablet.getRocksDBKv().get(key);
                 assertThat(KvValueLayout.TAGGED.readValueTag(MemorySegment.wrap(stored)))
                         .isEqualTo(eventTime);
@@ -237,6 +238,7 @@ class KvTabletKeyExcludedTest {
                         MergeMode.DEFAULT,
                         systemRecords);
                 flushAndWait(tablet, Long.MAX_VALUE);
+                tablet.maybeAdvanceHighWatermark(log.getLocalEndOffsetMetadata());
                 assertThat(tablet.prefixLookup(dataPrefix, 3)).hasSize(3);
                 Object[] update = {7, "", 43};
                 long tailOffset = log.localLogEndOffset();
@@ -246,6 +248,7 @@ class KvTabletKeyExcludedTest {
                                 records.ofRecord(deletedKey, null)),
                         null);
                 flushAndWait(tablet, Long.MAX_VALUE);
+                tablet.maybeAdvanceHighWatermark(log.getLocalEndOffsetMetadata());
                 BinaryRow updated = compactedRow(schema.getRowType(), update);
                 LogRecordBatch tail =
                         log.read(

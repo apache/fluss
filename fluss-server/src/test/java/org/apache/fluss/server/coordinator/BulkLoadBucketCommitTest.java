@@ -203,6 +203,12 @@ class BulkLoadBucketCommitTest {
     private TestCoordinatorChannelManager publicationChannel;
     private final FlussScheduler publicationScheduler = new FlussScheduler(1);
 
+    private final Configuration clusterConf =
+            new Configuration()
+                    .set(ConfigOptions.KV_MAX_RETAINED_SNAPSHOTS, 1)
+                    .set(ConfigOptions.COORDINATOR_BULKLOAD_MAX_TARGETS, 2)
+                    .set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofHours(1))
+                    .set(ConfigOptions.SERVER_IO_POOL_SIZE, 1);
     private FlussClusterExtension cluster;
     private TabletServerGateway leader;
     private CoordinatorGateway coordinator;
@@ -393,16 +399,10 @@ class BulkLoadBucketCommitTest {
 
     private void start(TableDescriptor descriptor, String partitionName, int replicas)
             throws Exception {
-        Configuration conf =
-                new Configuration()
-                        .set(ConfigOptions.KV_MAX_RETAINED_SNAPSHOTS, 1)
-                        .set(ConfigOptions.COORDINATOR_BULKLOAD_MAX_TARGETS, 2)
-                        .set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofHours(1))
-                        .set(ConfigOptions.SERVER_IO_POOL_SIZE, 1);
         cluster =
                 FlussClusterExtension.builder()
                         .setNumOfTabletServers(replicas)
-                        .setClusterConf(conf)
+                        .setClusterConf(clusterConf)
                         .build();
         cluster.start();
         long tableId = createTable(cluster, TABLE, descriptor.withReplicationFactor(replicas));
@@ -1155,6 +1155,8 @@ class BulkLoadBucketCommitTest {
 
     @Test
     void testLeaseProtectsImportedSstUntilReleased() throws Exception {
+        // Keep the imported SST in the next snapshot until the explicit compaction below.
+        clusterConf.set(ConfigOptions.KV_COMPACTION_STYLE, ConfigOptions.CompactionStyle.NONE);
         start();
         allocate();
         Tuple2<byte[], byte[]> imported =
