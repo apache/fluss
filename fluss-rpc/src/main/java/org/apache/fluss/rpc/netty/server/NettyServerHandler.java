@@ -36,7 +36,6 @@ import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
 import org.apache.fluss.shaded.netty4.io.netty.handler.codec.CorruptedFrameException;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleState;
@@ -64,16 +63,14 @@ import static org.apache.fluss.rpc.protocol.MessageCodec.encodeServerFailure;
 import static org.apache.fluss.rpc.protocol.MessageCodec.encodeSuccessResponse;
 
 /** Implementation of the channel handler to process inbound requests for RPC server. */
-public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
+public final class NettyServerHandler extends ConnectionRequestAdmission {
 
     private static final Logger LOG = LoggerFactory.getLogger(NettyServerHandler.class);
 
-    private final ConnectionRequestAdmission requestAdmission;
     private final ApiManager apiManager;
     private final boolean isInternal;
     private final String listenerName;
     private final RequestsMetrics requestsMetrics;
-    private volatile ChannelHandlerContext ctx;
     private SocketAddress remoteAddress;
 
     private final ServerAuthenticator authenticator;
@@ -88,12 +85,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
             boolean isInternal,
             RequestsMetrics requestsMetrics,
             ServerAuthenticator authenticator) {
-        this.requestAdmission =
-                new ConnectionRequestAdmission(
-                        requestChannel,
-                        this::bypassesRequestQueue,
-                        this::processFrame,
-                        this::handleFailure);
+        super(requestChannel);
         this.apiManager = apiManager;
         this.listenerName = listenerName;
         this.isInternal = isInternal;
@@ -102,33 +94,13 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         this.state = ConnectionState.START;
     }
 
-    @Override
-    public void handlerAdded(ChannelHandlerContext ctx) {
-        this.ctx = ctx;
-        requestAdmission.bind(ctx);
-    }
-
-    @Override
-    public void channelRead(ChannelHandlerContext ctx, Object message) {
-        requestAdmission.onFrame(ctx, (ByteBuf) message);
-    }
-
-    @Override
-    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        requestAdmission.onException(ctx, cause);
-    }
-
-    @Override
-    public void handlerRemoved(ChannelHandlerContext ctx) {
-        requestAdmission.close();
-    }
-
     /**
      * Peeks the 2-byte API key after the 4-byte length prefix ({@code initialBytesToStrip = 0}) so
      * authentication frames can proceed without blocking on a saturated worker queue. Truncated
      * frames also bypass queuing to fail fast in {@link #processFrame} without claiming a slot.
      */
-    private boolean bypassesRequestQueue(ByteBuf frame) {
+    @Override
+    protected boolean bypassesRequestQueue(ByteBuf frame) {
         if (frame.readableBytes() < Integer.BYTES + Short.BYTES) {
             return true;
         }
@@ -140,7 +112,8 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                 || (state.isAuthenticating() && apiKey != ApiKeys.API_VERSIONS.id);
     }
 
-    private void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
+    @Override
+    protected void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
         if (buffer.readableBytes() < Integer.BYTES + MessageCodec.REQUEST_HEADER_LENGTH) {
             buffer.release();
             handleFailure(ctx, new CorruptedFrameException("RPC frame is shorter than its header"));
@@ -188,7 +161,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
 
             boolean authenticationFrame = isAuthenticationFrame(apiKey);
             if (!authenticationFrame) {
-                if (!requestAdmission.enqueue(request)) {
+                if (!enqueue(request)) {
                     close();
                     return;
                 }
@@ -216,7 +189,6 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         super.channelActive(ctx);
-        this.ctx = ctx;
         this.remoteAddress = ctx.channel().remoteAddress();
         switchState(
                 authenticator.isCompleted()
@@ -231,7 +203,6 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         try {
             IOUtils.closeQuietly(authenticator);
         } finally {
-            requestAdmission.close();
             super.channelInactive(ctx);
         }
     }
@@ -247,7 +218,8 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
+    @Override
+    protected void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
         // debug level to avoid too many logs if NLB(Network Load Balancer is mounted, see
         // more detail in #377
         // may revert to warn level if we found warn level is necessary
@@ -264,7 +236,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void close() {
-        requestAdmission.close();
+        closeAdmission();
         switchState(ConnectionState.CLOSE);
         IOUtils.closeQuietly(authenticator);
         ctx.close();

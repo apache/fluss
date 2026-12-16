@@ -46,7 +46,7 @@ final class RequestProcessorPool {
     // bubbles between worker claim and EventLoop resume.
     private static final int DEFAULT_MAX_PENDING_REQUESTS_PER_CONNECTION = 5;
 
-    private final RequestChannel[] requestChannels;
+    private final RequestChannel.ChannelGroup group;
     private final RequestProcessor[] processors;
     private final String threadName;
 
@@ -62,7 +62,7 @@ final class RequestProcessorPool {
             int processorIndexOffset,
             String threadName) {
         this.processors = new RequestProcessor[numProcessors];
-        this.requestChannels =
+        this.group =
                 RequestChannel.forGroup(
                         numProcessors,
                         totalQueueCapacity,
@@ -70,7 +70,7 @@ final class RequestProcessorPool {
         this.threadName = threadName;
 
         for (int i = 0; i < numProcessors; i++) {
-            RequestChannel requestChannel = requestChannels[i];
+            RequestChannel requestChannel = group.workers[i];
             int processorIndex = processorIndexOffset + i;
             processors[i] =
                     new RequestProcessor(processorIndex, requestChannel, service, requestHandlers);
@@ -83,11 +83,11 @@ final class RequestProcessorPool {
     }
 
     public int getRequestQueueSize() {
-        return Arrays.stream(requestChannels).mapToInt(RequestChannel::requestsCount).sum();
+        return group.requestsCount();
     }
 
     public RequestChannel[] getRequestChannels() {
-        return requestChannels;
+        return group.workers;
     }
 
     public synchronized void start() {
@@ -107,8 +107,8 @@ final class RequestProcessorPool {
         LOG.info("Shutting down Fluss request processor pool.");
         List<CompletableFuture<Void>> shutdownFutures = new ArrayList<>();
         if (workerPool != null) {
+            group.close();
             for (RequestProcessor processor : processors) {
-                processor.initiateShutdown();
                 shutdownFutures.add(processor.getShutdownFuture());
             }
         }
@@ -121,7 +121,6 @@ final class RequestProcessorPool {
                             }
                         });
         return closeFuture;
-        // service and requestChannel shutdown is handled outside.
     }
 
     static RequestHandler<?>[] createRequestHandlers(

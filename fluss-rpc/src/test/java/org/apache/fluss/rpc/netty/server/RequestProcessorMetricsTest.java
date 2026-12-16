@@ -123,7 +123,7 @@ class RequestProcessorMetricsTest {
                 connection,
                 new TestingKafkaRequest(
                         requestsMetrics.getMetrics(KAFKA_PRODUCE_REQUEST_NAME).get()));
-        processor.initiateShutdown();
+        channel.group.close();
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {

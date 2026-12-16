@@ -19,64 +19,68 @@ package org.apache.fluss.rpc.netty.server;
 
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
 import org.apache.fluss.shaded.netty4.io.netty.handler.codec.CorruptedFrameException;
 import org.apache.fluss.shaded.netty4.io.netty.handler.codec.TooLongFrameException;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.util.ArrayDeque;
-import java.util.function.BiConsumer;
-import java.util.function.Predicate;
 
 /**
  * Admits complete inbound frames in wire order on a single connection's Netty EventLoop.
  *
- * <p>When a queue slot is unavailable, frames are buffered in {@code bufferedFrames} and {@code
- * autoRead} is disabled until the queue drains. {@code hasReservedSlot} tracks the EventLoop-side
- * reservation for the frame currently being dispatched: {@link #enqueue(RpcRequest)} transfers it
- * into the connection FIFO, while any path that returns without enqueuing (parse failure, inactive
- * channel, or uncaught exception) returns the unused slot in {@code dispatch}'s {@code finally}.
+ * <p>A complete frame may wait here before parsing. The connection owns the slot, including grants
+ * made before the EventLoop wakes up. During dispatch, the EventLoop must return an unused slot
+ * unless {@link #enqueue(RpcRequest)} transfers it to the FIFO.
  */
 @NotThreadSafe
-public final class ConnectionRequestAdmission {
+public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAdapter {
     private final RequestChannel.Connection connection;
-    private final Predicate<ByteBuf> bypassesQueue;
-    private final BiConsumer<ChannelHandlerContext, ByteBuf> frameHandler;
-    private final BiConsumer<ChannelHandlerContext, Throwable> failureHandler;
     private final Runnable resumeTask = this::resumeReads;
-    private ChannelHandlerContext ctx;
+    protected volatile ChannelHandlerContext ctx;
     private ArrayDeque<ByteBuf> bufferedFrames;
     private Throwable deferredFramingFailure;
-    private boolean hasReservedSlot;
+    private boolean releaseSlotOnReturn;
     private boolean closed;
 
-    /** The frame handler takes ownership of each dispatched frame and enqueues synchronously. */
-    public ConnectionRequestAdmission(
-            RequestChannel requestChannel,
-            Predicate<ByteBuf> bypassesQueue,
-            BiConsumer<ChannelHandlerContext, ByteBuf> frameHandler,
-            BiConsumer<ChannelHandlerContext, Throwable> failureHandler) {
+    protected ConnectionRequestAdmission(RequestChannel requestChannel) {
         this.connection = requestChannel.newConnection(() -> ctx.executor().execute(resumeTask));
-        this.bypassesQueue = bypassesQueue;
-        this.frameHandler = frameHandler;
-        this.failureHandler = failureHandler;
     }
 
-    /** Binds read resumption to the protocol handler's executor. */
-    public void bind(ChannelHandlerContext ctx) {
+    /** Returns whether the protocol handles this frame without a worker. */
+    protected abstract boolean bypassesRequestQueue(ByteBuf frame);
+
+    /** Takes ownership of the frame and enqueues any worker request synchronously. */
+    protected abstract void processFrame(ChannelHandlerContext ctx, ByteBuf frame);
+
+    /** Handles a transport failure after any preceding valid frames have been dispatched. */
+    protected abstract void handleFailure(ChannelHandlerContext ctx, Throwable cause);
+
+    @Override
+    public final void handlerAdded(ChannelHandlerContext ctx) {
         this.ctx = ctx;
     }
 
-    /** Takes ownership of a complete frame, buffering it if an earlier frame is waiting. */
-    public void onFrame(ChannelHandlerContext ctx, ByteBuf frame) {
-        if (this.ctx == null) {
-            bind(ctx);
-        }
+    @Override
+    public final void handlerRemoved(ChannelHandlerContext ctx) {
+        closeAdmission();
+    }
+
+    @Override
+    public void channelInactive(ChannelHandlerContext ctx) throws Exception {
+        closeAdmission();
+        super.channelInactive(ctx);
+    }
+
+    @Override
+    public final void channelRead(ChannelHandlerContext ctx, Object message) {
+        ByteBuf frame = (ByteBuf) message;
         if (closed || deferredFramingFailure != null) {
             frame.release();
             return;
         }
-        if (!hasBufferedFrames() && (bypassesQueue.test(frame) || tryAcquireSlot())) {
+        if (!hasBufferedFrames() && (bypassesRequestQueue(frame) || tryAcquireSlot())) {
             dispatch(ctx, frame);
             return;
         }
@@ -88,7 +92,8 @@ public final class ConnectionRequestAdmission {
     }
 
     /** Delivers a framing failure only after valid frames preceding the malformed suffix. */
-    public void onException(ChannelHandlerContext ctx, Throwable cause) {
+    @Override
+    public final void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         if (hasBufferedFrames()
                 && (cause instanceof CorruptedFrameException
                         || cause instanceof TooLongFrameException)) {
@@ -99,13 +104,13 @@ public final class ConnectionRequestAdmission {
             }
             return;
         }
-        failureHandler.accept(ctx, cause);
+        handleFailure(ctx, cause);
     }
 
     /** Returns whether the connection FIFO took ownership of the request. */
-    public boolean enqueue(RpcRequest request) {
+    protected final boolean enqueue(RpcRequest request) {
         RequestChannel.EnqueueResult result = connection.enqueue(request);
-        hasReservedSlot = false;
+        releaseSlotOnReturn = false;
         if (result == RequestChannel.EnqueueResult.CLOSED) {
             return false;
         }
@@ -116,7 +121,7 @@ public final class ConnectionRequestAdmission {
     }
 
     /** Stops admission immediately, even when channelInactive is deferred. */
-    public void close() {
+    protected final void closeAdmission() {
         if (closed) {
             return;
         }
@@ -129,16 +134,16 @@ public final class ConnectionRequestAdmission {
     }
 
     private boolean tryAcquireSlot() {
-        hasReservedSlot = connection.tryAcquireSlot();
-        return hasReservedSlot;
+        releaseSlotOnReturn = connection.tryAcquireSlot();
+        return releaseSlotOnReturn;
     }
 
     private void dispatch(ChannelHandlerContext ctx, ByteBuf frame) {
         try {
-            frameHandler.accept(ctx, frame);
+            processFrame(ctx, frame);
         } finally {
-            if (hasReservedSlot) {
-                hasReservedSlot = false;
+            if (releaseSlotOnReturn) {
+                releaseSlotOnReturn = false;
                 connection.releaseSlot();
             }
         }
@@ -147,7 +152,7 @@ public final class ConnectionRequestAdmission {
     private void resumeReads() {
         while (!closed && hasBufferedFrames()) {
             ByteBuf nextFrame = bufferedFrames.peekFirst();
-            if (bypassesQueue.test(nextFrame)) {
+            if (bypassesRequestQueue(nextFrame)) {
                 // grantWaitingSlot() may have pre-reserved a slot for this wakeup; if auth state
                 // changed while buffered, return that slot to the next waiter before dispatching.
                 connection.releaseSlot();
@@ -164,8 +169,8 @@ public final class ConnectionRequestAdmission {
         }
         if (deferredFramingFailure != null) {
             Throwable failure = deferredFramingFailure;
-            close();
-            failureHandler.accept(ctx, failure);
+            closeAdmission();
+            handleFailure(ctx, failure);
         } else if (connection.hasLocalCapacity()) {
             ctx.channel().config().setAutoRead(true);
         }

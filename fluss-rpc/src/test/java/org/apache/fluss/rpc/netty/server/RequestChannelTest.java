@@ -35,7 +35,7 @@ class RequestChannelTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testLocalLimitResumesAfterClaim(boolean bufferedFrame) {
-        RequestChannel worker = RequestChannel.forGroup(1, 2, 1)[0];
+        RequestChannel worker = RequestChannel.forGroup(1, 1, 1).workers[0];
         FutureTask<Void> resume = new FutureTask<>(() -> null);
         RequestChannel.Connection connection = worker.newConnection(resume);
         RpcRequest request = new TestRequest();
@@ -50,6 +50,9 @@ class RequestChannelTest {
         assertThat(worker.pollRequest(0)).isSameAs(request);
         assertThat(resume.isDone()).isTrue();
         assertThat(connection.hasLocalCapacity()).isTrue();
+        RequestChannel.Connection newcomer = worker.newConnection(() -> {});
+        assertThat(newcomer.tryAcquireSlot()).isEqualTo(!bufferedFrame);
+        newcomer.close();
         assertThat(connection.tryAcquireSlot()).isTrue();
         connection.releaseSlot();
         worker.requestFinished();
@@ -83,7 +86,7 @@ class RequestChannelTest {
         RequestChannel worker = new RequestChannel(1);
         RequestChannel.Connection connection = worker.newConnection(() -> {});
         assertThat(connection.tryAcquireSlot()).isTrue();
-        worker.close();
+        worker.group.close();
         assertThat(connection.enqueue(new TestRequest()))
                 .isEqualTo(RequestChannel.EnqueueResult.CLOSED);
         assertThat(worker.requestsCount()).isZero();
@@ -98,7 +101,7 @@ class RequestChannelTest {
         RpcRequest second = new TestRequest();
         submit(connection, first);
         submit(connection, second);
-        channel.close();
+        channel.group.close();
 
         assertThat(channel.pollRequest(0)).isSameAs(first);
         channel.requestFinished();
@@ -109,9 +112,9 @@ class RequestChannelTest {
 
     @Test
     void testIdleWorkerTakesConnectionAndKeepsItsNextRequests() {
-        RequestChannel[] channels = RequestChannel.forGroup(2, 16, 5);
-        RequestChannel firstWorker = channels[0];
-        RequestChannel secondWorker = channels[1];
+        RequestChannel.ChannelGroup group = RequestChannel.forGroup(2, 16, 5);
+        RequestChannel firstWorker = group.workers[0];
+        RequestChannel secondWorker = group.workers[1];
         RequestChannel.Connection busy = firstWorker.newConnection(() -> {});
         RequestChannel.Connection transferable = firstWorker.newConnection(() -> {});
         RpcRequest first = new TestRequest();
@@ -123,6 +126,7 @@ class RequestChannelTest {
         submit(transferable, second);
         submit(transferable, third);
         assertThat(secondWorker.pollRequest(0)).isSameAs(second);
+        assertThat(group.requestsCount()).isOne();
         assertThat(firstWorker.requestsCount()).isZero();
         assertThat(secondWorker.requestsCount()).isOne();
 
@@ -141,7 +145,7 @@ class RequestChannelTest {
 
     @Test
     void testStealsOldestEligibleHeadAcrossWorkers() {
-        RequestChannel[] workers = RequestChannel.forGroup(3, 16, 3);
+        RequestChannel[] workers = RequestChannel.forGroup(3, 16, 3).workers;
         RequestChannel busy = workers[0];
         RequestChannel donor = workers[1];
         RequestChannel idle = workers[2];
@@ -168,7 +172,7 @@ class RequestChannelTest {
     @ParameterizedTest
     @ValueSource(ints = {2, 66})
     void testRunnableHeadWakesAnIdleWorker(int workerCount) throws Exception {
-        RequestChannel[] workers = RequestChannel.forGroup(workerCount, 16, 3);
+        RequestChannel[] workers = RequestChannel.forGroup(workerCount, 16, 3).workers;
         RequestChannel busyWorker = workers[workerCount - 2];
         RequestChannel waitingWorker = workers[workerCount - 1];
         RequestChannel.Connection busy = busyWorker.newConnection(() -> {});
@@ -197,7 +201,7 @@ class RequestChannelTest {
 
     @Test
     void testLocalClaimByWokenThiefWakesRemainingWorker() throws Exception {
-        RequestChannel[] workers = RequestChannel.forGroup(3, 3, 1);
+        RequestChannel[] workers = RequestChannel.forGroup(3, 3, 1).workers;
         RequestChannel donor = workers[0];
         RequestChannel thief = workers[1];
         RequestChannel idle = workers[2];
@@ -230,7 +234,7 @@ class RequestChannelTest {
             idle.requestFinished();
             donor.requestFinished();
         } finally {
-            donor.close();
+            donor.group.close();
             firstWorker.join();
             secondWorker.join();
         }

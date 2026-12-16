@@ -283,12 +283,12 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
     }
 
     @Test
-    void testShutdownRejectsKafkaRequest() {
+    void testClosedConnectionRejectsDecodedKafkaRequest() {
         RequestChannel worker = new RequestChannel(1);
         KafkaCommandDecoder decoder =
                 new KafkaCommandDecoder(worker, "KAFKA", null, createRequestMetrics()) {
                     @Override
-                    void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
+                    protected void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
                         closeAdmission();
                         super.processFrame(ctx, buffer);
                     }

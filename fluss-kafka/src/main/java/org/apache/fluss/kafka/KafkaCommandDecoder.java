@@ -17,7 +17,6 @@
 
 package org.apache.fluss.kafka;
 
-import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.kafka.security.KafkaSaslConnection;
 import org.apache.fluss.rpc.netty.server.ConnectionRequestAdmission;
 import org.apache.fluss.rpc.netty.server.RequestChannel;
@@ -28,7 +27,6 @@ import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleState;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleStateEvent;
 import org.apache.fluss.shaded.netty4.io.netty.util.ReferenceCountUtil;
@@ -62,10 +60,9 @@ import static org.apache.kafka.common.protocol.ApiKeys.PRODUCE;
  * A decoder that decodes the incoming ByteBuf into Kafka requests and sends them to the
  * corresponding RequestChannel.
  */
-public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
+public class KafkaCommandDecoder extends ConnectionRequestAdmission {
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCommandDecoder.class);
 
-    private final ConnectionRequestAdmission requestAdmission;
     private final String listenerName;
     private final KafkaSaslConnection saslConnection;
     private final RequestsMetrics requestMetrics;
@@ -76,7 +73,6 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
     private final ConcurrentLinkedDeque<KafkaRequest> inflightResponses =
             new ConcurrentLinkedDeque<>();
     protected final AtomicBoolean isActive = new AtomicBoolean(true);
-    protected volatile ChannelHandlerContext ctx;
     protected SocketAddress remoteAddress;
 
     /** Creates a decoder with listener metrics and optional SASL authentication. */
@@ -85,46 +81,22 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
             String listenerName,
             @Nullable Supplier<ServerAuthenticator> authenticatorSupplier,
             RequestsMetrics requestMetrics) {
+        super(requestChannel);
         this.listenerName = listenerName;
         this.requestMetrics = requestMetrics;
         this.saslConnection =
                 authenticatorSupplier == null
                         ? KafkaSaslConnection.plaintext()
                         : KafkaSaslConnection.sasl(authenticatorSupplier);
-        this.requestAdmission =
-                new ConnectionRequestAdmission(
-                        requestChannel,
-                        frame -> saslConnection.isAuthenticatingWithRawTokens(),
-                        this::processFrame,
-                        this::handleFailure);
     }
 
     @Override
-    public void handlerAdded(ChannelHandlerContext ctx) {
-        requestAdmission.bind(ctx);
+    protected boolean bypassesRequestQueue(ByteBuf frame) {
+        return saslConnection.isAuthenticatingWithRawTokens();
     }
 
     @Override
-    public void channelRead(ChannelHandlerContext ctx, Object message) {
-        requestAdmission.onFrame(ctx, (ByteBuf) message);
-    }
-
-    @Override
-    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        requestAdmission.onException(ctx, cause);
-    }
-
-    @Override
-    public void handlerRemoved(ChannelHandlerContext ctx) {
-        requestAdmission.close();
-    }
-
-    @VisibleForTesting
-    void closeAdmission() {
-        requestAdmission.close();
-    }
-
-    void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
+    protected void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
         CompletableFuture<AbstractResponse> future = new CompletableFuture<>();
         KafkaRequest request = null;
         try {
@@ -151,7 +123,7 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
                     parseRequest(
                             ctx, future, buffer, listenerName, saslConnection, header, nioBuffer);
             request.setMetrics(resolveMetrics(request.apiKey()));
-            if (!requestAdmission.enqueue(request)) {
+            if (!enqueue(request)) {
                 request.cancel();
                 request.releaseBuffer();
                 close();
@@ -193,7 +165,6 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
     @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         super.channelActive(ctx);
-        this.ctx = ctx;
         this.remoteAddress = ctx.channel().remoteAddress();
         isActive.set(true);
         LOG.info("New connection from {}", ctx.channel().remoteAddress());
@@ -204,7 +175,6 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         LOG.info("Connection closed from {}", ctx.channel().remoteAddress());
         deactivate();
-        requestAdmission.close();
         super.channelInactive(ctx);
         // TODO Channel metrics
     }
@@ -271,7 +241,7 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
                 updateRequestMetrics(request);
                 if (request.shouldCloseConnectionAfterResponse()) {
                     isActive.set(false);
-                    requestAdmission.close();
+                    closeAdmission();
                     saslConnection.close();
                     responseFuture.addListener(
                             ignored -> {
@@ -288,7 +258,7 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
     }
 
     protected void close() {
-        requestAdmission.close();
+        closeAdmission();
         deactivate();
         if (ctx != null) {
             ctx.close();
@@ -342,7 +312,8 @@ public class KafkaCommandDecoder extends ChannelInboundHandlerAdapter {
         }
     }
 
-    private void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
+    @Override
+    protected void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
         LOG.error("Exception caught on channel {}", remoteAddress, cause);
         close();
     }

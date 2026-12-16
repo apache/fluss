@@ -49,7 +49,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  */
 @ThreadSafe
 public class RequestChannel {
-    private final ChannelGroup group;
+    final ChannelGroup group;
     private final Condition available;
     private final ArrayDeque<Connection> ready = new ArrayDeque<>();
     private Connection running;
@@ -69,13 +69,13 @@ public class RequestChannel {
         this.available = group.lock.newCondition();
     }
 
-    static RequestChannel[] forGroup(int workers, int capacity, int maxPendingPerConnection) {
+    static ChannelGroup forGroup(int workers, int capacity, int maxPendingPerConnection) {
         ChannelGroup group = new ChannelGroup(workers, capacity, maxPendingPerConnection);
         RequestChannel[] channels = group.workers;
         for (int i = 0; i < workers; i++) {
             channels[i] = new RequestChannel(group, i);
         }
-        return channels;
+        return group;
     }
 
     /** Claims a connection head and advances that connection only after synchronous completion. */
@@ -101,14 +101,14 @@ public class RequestChannel {
             }
             running = connection;
             queued--;
-            // Transitioning running from null to non-null drops this worker's stealable threshold
-            // from 2 to 1; also re-signal if a woken thief claimed local work instead of stealing.
+            // A worker woken to steal may have claimed local work instead. Wake another thief.
             wakeIdleWorkerIfStealable();
+            boolean wasFull = connection.pending.size() == group.maxPendingPerConnection;
             RpcRequest request = connection.pending.removeFirst();
             // Slots bound queued/reserved work rather than worker execution (already capped by
             // worker count), so release on claim to allow pipelining; requestFinished() enforces
             // the single-in-flight ordering per connection.
-            group.releaseQueueSlot(connection);
+            group.releaseQueueSlot(connection, wasFull);
             return request;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -143,29 +143,13 @@ public class RequestChannel {
         return new Connection(this, onResume);
     }
 
-    void close() {
-        group.lock.lock();
-        try {
-            if (group.closed) {
-                return;
-            }
-            group.closed = true;
-            group.slotWaiters.clear();
-            for (RequestChannel worker : group.workers) {
-                worker.signal();
-            }
-        } finally {
-            group.lock.unlock();
-        }
-    }
-
     private void makeReady(Connection connection) {
         connection.readyOrder = group.nextReadyOrder++;
         ready.addLast(connection);
-        updateStealableState();
+        boolean stealable = updateStealableState();
         if (group.waitingWorkers.get(workerIndex)) {
             signal();
-        } else if (hasStealableConnection()) {
+        } else if (stealable) {
             wakeIdleWorkerIfStealable();
         }
     }
@@ -197,12 +181,10 @@ public class RequestChannel {
 
     // Claiming local work replaces one ready connection with one running connection,
     // so the donor set changes only on enqueue, completion or a steal from this worker.
-    private void updateStealableState() {
-        group.stealableWorkers.set(workerIndex, hasStealableConnection());
-    }
-
-    private boolean hasStealableConnection() {
-        return ready.size() > (running == null ? 1 : 0);
+    private boolean updateStealableState() {
+        boolean stealable = ready.size() > (running == null ? 1 : 0);
+        group.stealableWorkers.set(workerIndex, stealable);
+        return stealable;
     }
 
     private Connection peekStealableConnection() {
@@ -227,10 +209,8 @@ public class RequestChannel {
     }
 
     private void signal() {
-        if (group.waitingWorkers.get(workerIndex)) {
-            group.waitingWorkers.clear(workerIndex);
-            available.signal();
-        }
+        group.waitingWorkers.clear(workerIndex);
+        available.signal();
     }
 
     enum EnqueueResult {
@@ -246,7 +226,8 @@ public class RequestChannel {
         private final Runnable onResume;
         private RequestChannel owner;
         private long readyOrder;
-        private BackpressureState backpressureState = BackpressureState.NONE;
+        private boolean waitingForLocalSlot;
+        // Includes slots granted before the EventLoop runs its resume task.
         private boolean slotReserved;
         private boolean closed;
 
@@ -271,9 +252,8 @@ public class RequestChannel {
                     return true;
                 }
                 if (pending.size() == group.maxPendingPerConnection) {
-                    backpressureState = BackpressureState.WAITING_CONNECTION_SLOT;
+                    waitingForLocalSlot = true;
                 } else if (group.usedSlots == group.capacity) {
-                    backpressureState = BackpressureState.WAITING_GROUP_SLOT;
                     group.slotWaiters.add(this);
                 } else {
                     group.reserveSlot(this);
@@ -301,7 +281,6 @@ public class RequestChannel {
                     owner.makeReady(this);
                 }
                 if (size == group.maxPendingPerConnection) {
-                    backpressureState = BackpressureState.PAUSED_AT_CONNECTION_LIMIT;
                     return EnqueueResult.CONNECTION_LIMIT_REACHED;
                 }
                 return EnqueueResult.ACCEPTED;
@@ -331,10 +310,7 @@ public class RequestChannel {
         void close() {
             group.lock.lock();
             try {
-                if (backpressureState == BackpressureState.WAITING_GROUP_SLOT) {
-                    group.slotWaiters.remove(this);
-                }
-                backpressureState = BackpressureState.NONE;
+                group.slotWaiters.remove(this);
                 closed = true;
                 group.releaseReservedSlot(this);
             } finally {
@@ -343,20 +319,9 @@ public class RequestChannel {
         }
     }
 
-    private enum BackpressureState {
-        /** No read resumption is pending. */
-        NONE,
-        /** The last enqueue filled the FIFO; no frame is waiting for a slot. */
-        PAUSED_AT_CONNECTION_LIMIT,
-        /** A buffered frame must wait for space in this FIFO before joining group waiters. */
-        WAITING_CONNECTION_SLOT,
-        /** A buffered frame is waiting in group order for a reservation. */
-        WAITING_GROUP_SLOT
-    }
-
-    private static final class ChannelGroup {
+    static final class ChannelGroup {
         private final ReentrantLock lock = new ReentrantLock();
-        private final RequestChannel[] workers;
+        final RequestChannel[] workers;
         private final int capacity;
         private final int maxPendingPerConnection;
         private final LinkedHashSet<Connection> slotWaiters = new LinkedHashSet<>();
@@ -374,10 +339,36 @@ public class RequestChannel {
             this.maxPendingPerConnection = Math.max(1, maxPendingPerConnection);
         }
 
+        int requestsCount() {
+            // A steal moves all pending requests between workers in one critical section.
+            lock.lock();
+            try {
+                int total = 0;
+                for (RequestChannel worker : workers) {
+                    total += worker.queued;
+                }
+                return total;
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        void close() {
+            lock.lock();
+            try {
+                closed = true;
+                slotWaiters.clear();
+                for (RequestChannel worker : workers) {
+                    worker.signal();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
         private void reserveSlot(Connection connection) {
             usedSlots++;
             connection.slotReserved = true;
-            connection.backpressureState = BackpressureState.NONE;
         }
 
         private void releaseReservedSlot(Connection connection) {
@@ -388,18 +379,15 @@ public class RequestChannel {
             }
         }
 
-        private void releaseQueueSlot(Connection connection) {
+        private void releaseQueueSlot(Connection connection, boolean wasFull) {
             usedSlots--;
-            BackpressureState state = connection.backpressureState;
-            if (state == BackpressureState.WAITING_CONNECTION_SLOT) {
-                // A frame is already buffered; now that this FIFO has room, join group waiters so
-                // freed slots are granted in fair FIFO order across connections.
-                connection.backpressureState = BackpressureState.WAITING_GROUP_SLOT;
-                slotWaiters.add(connection);
-            } else if (state == BackpressureState.PAUSED_AT_CONNECTION_LIMIT) {
-                // No frame is buffered; just resume autoRead so the next frame competes normally.
-                connection.backpressureState = BackpressureState.NONE;
-                if (!closed) {
+            if (wasFull && !closed && !connection.closed) {
+                if (connection.waitingForLocalSlot) {
+                    // An already buffered frame competes in arrival order with other waiters.
+                    connection.waitingForLocalSlot = false;
+                    slotWaiters.add(connection);
+                } else {
+                    // Resume socket reads without reserving a slot for a possibly idle connection.
                     scheduleResume(connection);
                 }
             }

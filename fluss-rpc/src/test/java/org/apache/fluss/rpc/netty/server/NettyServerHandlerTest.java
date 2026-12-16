@@ -252,7 +252,7 @@ final class NettyServerHandlerTest {
                     records.getMemorySegment().put(lastByte, (byte) (value ^ 1));
                 }
 
-                processor.initiateShutdown();
+                channel.group.close();
                 continueAppend.complete(null);
                 processor.getShutdownFuture().get(5, TimeUnit.SECONDS);
                 processorTask.get(5, TimeUnit.SECONDS);
@@ -278,7 +278,7 @@ final class NettyServerHandlerTest {
             } finally {
                 continueAppend.complete(null);
                 if (!processor.getShutdownFuture().isDone()) {
-                    processor.initiateShutdown();
+                    channel.group.close();
                 }
                 executor.shutdownNow();
                 embeddedChannel.finishAndReleaseAll();
@@ -810,7 +810,7 @@ final class NettyServerHandlerTest {
     @ParameterizedTest
     @ValueSource(ints = {2, 3, 5})
     void testPendingLimitStopsAndResumesFlussFramesInOrder(int depth) {
-        RequestChannel worker = RequestChannel.forGroup(1, 100, depth)[0];
+        RequestChannel worker = RequestChannel.forGroup(1, 100, depth).workers[0];
         TestEmbeddedChannel connection = new TestEmbeddedChannel(newServerHandler(worker));
         try {
             for (int id = 0; id <= depth; id++) {
@@ -875,7 +875,7 @@ final class NettyServerHandlerTest {
                             @Override
                             boolean tryAcquireSlot() {
                                 boolean acquired = super.tryAcquireSlot();
-                                worker.close();
+                                worker.group.close();
                                 return acquired;
                             }
                         };
