@@ -1451,7 +1451,7 @@ All metrics are registered under the `fluss.tieringService` metric group, as a c
         <tr>
             <td>readBytesPerSecond</td>
             <td>Flink Source Operator</td>
-            <td>Read throughput in bytes per second, calculated from <code>readBytes</code> over a 60-second sliding window. Slow lake writes can lower this rate because the reader updates the counter only after each write returns.</td>
+            <td>The read throughput rate in bytes per second, derived from the readBytes counter using a 60-second sliding window.</td>
             <td>Meter</td>
         </tr>
         <tr>
