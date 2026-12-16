@@ -55,6 +55,14 @@ final class IndexChangeReader {
             throw new IOException(
                     "Index change of " + entry + " is gone (dropped, or never complete).", e);
         }
+        // The coordinator registers a change on the base its recovery manifest names, so the two
+        // differ only if the registration names the wrong change.
+        if (recovery.baseSnapshotId() != entry.parentSnapshotId) {
+            throw new IOException(
+                    String.format(
+                            "Index change of %s applies to snapshot %s, not to %s.",
+                            entry, recovery.baseSnapshotId(), entry.parentSnapshotId));
+        }
         if (!recovery.touches(bucket)) {
             return BucketData.EMPTY;
         }

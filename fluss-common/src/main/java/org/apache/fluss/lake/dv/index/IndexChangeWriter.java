@@ -39,6 +39,7 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -58,6 +59,7 @@ import static org.apache.fluss.lake.dv.index.IndexFiles.writeBytes;
 import static org.apache.fluss.lake.dv.index.IndexLayout.CHANGE_STARTED;
 import static org.apache.fluss.lake.dv.index.IndexSsts.publishSst;
 import static org.apache.fluss.lake.dv.index.RecoveryManifest.partitionKey;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
  * Writes, completes and deletes the changes of a {@link FlussPositionIndexStore}. A change writes
@@ -155,7 +157,6 @@ final class IndexChangeWriter {
             long maxFileId,
             Map<TableBucket, BucketChange> buckets)
             throws IOException {
-        markStarted(changeId);
         Map<Long, Map<Integer, List<RowPosSstIndex.SstFileEntry>>> ssts = new TreeMap<>();
         Map<Long, Map<Integer, Map<Long, String>>> added = new HashMap<>();
         Map<Long, Map<Integer, List<String>>> removed = new HashMap<>();
@@ -166,11 +167,14 @@ final class IndexChangeWriter {
                 // untouched buckets are left out
                 continue;
             }
-            for (RowPosSstIndex.SstFileEntry f : c.part.files) {
-                FsPath p = new FsPath(layout.bucketDir(changeId, tb), f.getFileName());
-                if (!exists(p)) {
-                    throw new IOException("Index change " + changeId + ": " + p + " is missing.");
-                }
+            for (long fileId : c.addedFiles.keySet()) {
+                // The next change takes ids above maxFileId, so a higher id here would be reused.
+                checkArgument(
+                        fileId <= maxFileId,
+                        "Index change %s adds file id %s, above its max file id %s.",
+                        changeId,
+                        fileId,
+                        maxFileId);
             }
             long pid = partitionKey(tb);
             ssts.computeIfAbsent(pid, k -> new HashMap<>()).put(tb.getBucket(), c.part.files);
@@ -181,21 +185,38 @@ final class IndexChangeWriter {
             }
         }
         Map<Long, Set<Integer>> touched = new TreeMap<>();
+        for (Map.Entry<Long, Map<Integer, List<RowPosSstIndex.SstFileEntry>>> e : ssts.entrySet()) {
+            touched.put(e.getKey(), new TreeSet<>(e.getValue().keySet()));
+        }
+        RecoveryManifest recovery = new RecoveryManifest(baseSnapshotId, maxFileId, touched);
+        FsPath path = layout.recoveryManifestPath(changeId);
+        byte[] json = recovery.toJsonBytes();
+        byte[] existing = readBytesIfExists(path);
+        if (existing != null) {
+            // A complete change never changes. A retry of its commit writes the same recovery
+            // manifest, so it gets the registration without writing anything.
+            if (!Arrays.equals(existing, json)) {
+                throw new IOException(
+                        String.format(
+                                "Index change %s is already complete with another recovery"
+                                        + " manifest.",
+                                changeId));
+            }
+            return recovery.registration(path.toString());
+        }
+
+        markStarted(changeId);
         for (long pid : ssts.keySet()) {
-            FsPath manifest = layout.manifestPath(changeId, pid == -1L ? null : pid);
             writeBytes(
-                    manifest,
+                    layout.manifestPath(changeId, pid == -1L ? null : pid),
                     RowPosSstIndex.manifest(
                                     ssts.get(pid),
                                     added.get(pid),
                                     removed.getOrDefault(pid, Collections.emptyMap()))
                             .toJsonBytes());
-            touched.put(pid, new TreeSet<>(ssts.get(pid).keySet()));
         }
         // Written last: the change is complete once this file exists.
-        RecoveryManifest recovery = new RecoveryManifest(baseSnapshotId, maxFileId, touched);
-        FsPath path = layout.recoveryManifestPath(changeId);
-        writeBytes(path, recovery.toJsonBytes());
+        writeBytes(path, json, FileSystem.WriteMode.NO_OVERWRITE);
         return recovery.registration(path.toString());
     }
 

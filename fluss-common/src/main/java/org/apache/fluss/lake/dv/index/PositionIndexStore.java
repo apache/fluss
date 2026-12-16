@@ -88,13 +88,16 @@ public interface PositionIndexStore {
             throws IOException;
 
     /**
-     * Completes a change: checks that every bucket part is stored, then writes the manifests and,
-     * last, the recovery manifest, which makes the change visible. Buckets without SSTs, added or
-     * removed files are left out.
+     * Completes a change: writes the manifests and, last, the recovery manifest, which makes the
+     * change visible. Buckets without SSTs, added or removed files are left out.
+     *
+     * <p>A complete change never changes. Committing it again returns its registration if the
+     * recovery manifest would be the same, and fails otherwise.
      *
      * @param baseSnapshotId the snapshot the change applies to, {@link
      *     LakeIndexRegistration#EMPTY_LAKE} for the first
-     * @param maxFileId the largest file id the index uses with this change
+     * @param maxFileId the largest file id the index uses with this change, at least every file id
+     *     the change adds
      * @return the registration of the snapshot the change leads to
      */
     LakeIndexRegistration commitChange(
@@ -116,7 +119,8 @@ public interface PositionIndexStore {
 
     /**
      * Reads one bucket's part of a registered change into {@code localDir}. The part is empty if
-     * the change does not touch the bucket; a missing file throws.
+     * the change does not touch the bucket. A missing file throws, and so does a change whose base
+     * is not the snapshot the entry names as its parent.
      */
     BucketData readChange(ChainEntry entry, TableBucket bucket, File localDir) throws IOException;
 

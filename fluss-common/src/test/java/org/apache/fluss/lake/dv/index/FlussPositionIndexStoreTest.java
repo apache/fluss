@@ -170,20 +170,55 @@ class FlussPositionIndexStoreTest {
     }
 
     @Test
-    void testCommitChangeChecksParts() throws Exception {
-        PositionIndexStore.BucketPart part = store.writeBucket(5, B0, entries("a", 1, 0));
-        Files.delete(root.resolve("rowPos/5/0/" + part.files.get(0).getFileName()));
-        assertThatThrownBy(() -> commit(5, change(B0, part))).hasMessageContaining("is missing");
-        assertThat(indexDir(5).resolve(RecoveryManifest.FILE_NAME)).doesNotExist();
+    void testCommitChangeRejectsAnAddedFileIdAboveItsMaxFileId() throws Exception {
+        PositionIndexStore.BucketPart part = store.writeBucket(5, B0, entries("a", 2, 0));
+        Map<TableBucket, PositionIndexStore.BucketChange> change =
+                Collections.singletonMap(
+                        B0,
+                        new PositionIndexStore.BucketChange(
+                                part,
+                                Collections.singletonMap(2L, "b.parquet"),
+                                Collections.emptyList()));
 
-        PositionIndexStore.BucketPart again = store.writeBucket(5, B0, entries("a", 1, 0));
-        LakeIndexRegistration registration = commit(5, change(B0, again));
-        assertThat(registration.manifest())
-                .isEqualTo(
-                        new FsPath(
-                                        new FsPath(root.toUri()),
-                                        "rowPos/5/" + RecoveryManifest.FILE_NAME)
-                                .toString());
+        assertThatThrownBy(() -> store.commitChange(5, LakeIndexRegistration.EMPTY_LAKE, 1, change))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("adds file id 2, above its max file id 1");
+        assertThat(indexDir(5).resolve(RecoveryManifest.FILE_NAME)).doesNotExist();
+    }
+
+    @Test
+    void testCommitOfACompleteChangeChangesNothing() throws Exception {
+        PositionIndexStore.BucketPart part = store.writeBucket(5, B0, entries("a", 1, 0));
+        LakeIndexRegistration registration =
+                store.commitChange(
+                        5, LakeIndexRegistration.EMPTY_LAKE, 1, addsFile(part, "a.parquet"));
+        Path manifest = indexDir(5).resolve("rowpos.manifest");
+        byte[] manifestBytes = Files.readAllBytes(manifest);
+
+        // a retry of the same commit gets the same registration
+        assertThat(
+                        store.commitChange(
+                                5,
+                                LakeIndexRegistration.EMPTY_LAKE,
+                                1,
+                                addsFile(part, "a.parquet")))
+                .isEqualTo(registration);
+        // another commit is refused before it writes anything
+        assertThatThrownBy(() -> store.commitChange(5, 7, 1, addsFile(part, "other.parquet")))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("already complete");
+        assertThat(Files.readAllBytes(manifest)).isEqualTo(manifestBytes);
+    }
+
+    @Test
+    void testReadingAChangeRegisteredOnAnotherBaseFails() throws Exception {
+        commit(5, change(B0, store.writeBucket(5, B0, entries("a", 1, 0))));
+        PositionIndexStore.ChainEntry wrongBase =
+                new PositionIndexStore.ChainEntry(7, 8, completed.get(5L).manifest());
+
+        assertThatThrownBy(() -> store.readChange(wrongBase, B0, dl()))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("applies to snapshot -1, not to 7");
     }
 
     @Test
@@ -608,6 +643,15 @@ class FlussPositionIndexStoreTest {
             reader.open(sst.toString());
             return reader.getTableProperties().getNumDeletions();
         }
+    }
+
+    /** A change of B0 that adds data file {@code file} as file id 1. */
+    private static Map<TableBucket, PositionIndexStore.BucketChange> addsFile(
+            PositionIndexStore.BucketPart part, String file) {
+        return Collections.singletonMap(
+                B0,
+                new PositionIndexStore.BucketChange(
+                        part, Collections.singletonMap(1L, file), Collections.emptyList()));
     }
 
     private static Map<TableBucket, PositionIndexStore.BucketChange> change(
