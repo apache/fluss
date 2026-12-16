@@ -50,7 +50,6 @@ import javax.annotation.Nullable;
 
 import java.util.Iterator;
 import java.util.Objects;
-import java.util.function.LongConsumer;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
 final class KvDedupWriteProcessor implements AutoCloseable {
@@ -121,7 +120,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
             int bucketCount,
             @Nullable String partitionName,
             KvStateAccessor stateAccessor,
-            LongConsumer flushBudgetCheck)
+            Runnable flushBudgetCheck)
             throws Exception {
         if (readContext == null || schemaId != tableInfo.getSchemaId()) {
             close();
@@ -157,64 +156,45 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                 kvValueLayout.hasValueTag()
                         ? Math.max(logTablet.localMaxTimestamp(), clock.milliseconds())
                         : 0L;
-        byte[] marker = encodePresenceMarker(kvValueLayout, commitTimestamp);
+        KvPreWriteBuffer.Value marker =
+                KvPreWriteBuffer.Value.of(encodePresenceMarker(kvValueLayout, commitTimestamp));
         int recordCount = batch.getRecordCount();
-        KvPreWriteBuffer.Key[] uniqueKeys = new KvPreWriteBuffer.Key[recordCount];
-        // Store one-based row indexes so empty slots need no initialization.
-        int[] slots = new int[Integer.highestOneBit(recordCount + recordCount / 2) << 1];
         byte[] changeTypes = null;
-        long estimatedStateBytes = 0L;
-        try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
-            for (int index = 0; rows.hasNext(); index++) {
-                InternalRow row = rows.next().getRow();
-                if (partitionGetter != null
-                        && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
-                    throw new InvalidTableException("ProduceLog row does not match its partition.");
-                }
-                byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
-                byte[] keyBytes =
-                        bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
-                KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, null);
-                int bucket =
-                        key.get() == bucketKey
-                                        && bucketKey.length != 0
-                                        && bucketingFunction instanceof FlussBucketingFunction
-                                ? FlussBucketingFunction.bucketForKeyHash(
-                                        key.hashCode(), bucketCount)
-                                : bucketingFunction.bucketing(bucketKey, bucketCount);
-                if (bucket != tableBucket.getBucket()) {
-                    throw new InvalidTableException("ProduceLog row does not match its bucket.");
-                }
-                int slot = key.hashCode() & (slots.length - 1);
-                while (slots[slot] != 0 && !key.equals(uniqueKeys[slots[slot] - 1])) {
-                    slot = (slot + 1) & (slots.length - 1);
-                }
-                if (slots[slot] == 0) {
-                    slots[slot] = index + 1;
-                    uniqueKeys[index] = key;
-                    estimatedStateBytes += key.get().length + (long) marker.length;
-                } else {
-                    changeTypes = markSkipped(changeTypes, recordCount, index);
-                }
-            }
-        }
-        flushBudgetCheck.accept(estimatedStateBytes);
-
-        KvPreWriteBuffer.Value markerValue = KvPreWriteBuffer.Value.of(marker);
         int retained = 0;
         try {
-            for (int index = 0; index < recordCount; index++) {
-                KvPreWriteBuffer.Key key = uniqueKeys[index];
-                if (key == null) {
-                    continue;
-                }
-                if (stateAccessor.containsKey(key)) {
-                    changeTypes = markSkipped(changeTypes, recordCount, index);
-                } else {
-                    stateAccessor.insert(key, markerValue, startOffset + index);
-                    retained++;
+            try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
+                for (int index = 0; rows.hasNext(); index++) {
+                    InternalRow row = rows.next().getRow();
+                    if (partitionGetter != null
+                            && !Objects.equals(partitionName, partitionGetter.getPartition(row))) {
+                        throw new InvalidTableException(
+                                "ProduceLog row does not match its partition.");
+                    }
+                    byte[] bucketKey = encodeKey(bucketKeyEncoder, row);
+                    byte[] keyBytes =
+                            bucketKeyEncoder == keyEncoder ? bucketKey : encodeKey(keyEncoder, row);
+                    KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, null);
+                    int bucket =
+                            key.get() == bucketKey
+                                            && bucketKey.length != 0
+                                            && bucketingFunction instanceof FlussBucketingFunction
+                                    ? FlussBucketingFunction.bucketForKeyHash(
+                                            key.hashCode(), bucketCount)
+                                    : bucketingFunction.bucketing(bucketKey, bucketCount);
+                    if (bucket != tableBucket.getBucket()) {
+                        throw new InvalidTableException(
+                                "ProduceLog row does not match its bucket.");
+                    }
+                    if (stateAccessor.containsKey(key)) {
+                        changeTypes = markSkipped(changeTypes, recordCount, index);
+                    } else {
+                        stateAccessor.insert(key, marker, startOffset + index);
+                        retained++;
+                    }
                 }
             }
+            // The pre-write buffer already accounts for all markers accepted from this batch.
+            flushBudgetCheck.run();
             LogAppendInfo appendInfo =
                     logTablet.appendDedupAsLeader(records, batch, changeTypes, retained);
             if (appendInfo.duplicated()) {

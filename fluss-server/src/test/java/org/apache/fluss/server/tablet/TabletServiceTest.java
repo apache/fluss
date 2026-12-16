@@ -60,6 +60,7 @@ import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
@@ -513,33 +514,6 @@ class TabletServiceTest extends ReplicaTestBase {
                 tableId,
                 Collections.singletonList(TABLET_SERVER_ID));
         TabletService service = createService();
-        byte[] payload = new byte[7680];
-        new Random(42).nextBytes(payload);
-        MemoryLogRecords wideBatch =
-                createRecordsWithoutBaseLogOffset(
-                        schema.getRowType(),
-                        DEFAULT_SCHEMA_ID,
-                        0L,
-                        0L,
-                        CURRENT_LOG_MAGIC_VALUE,
-                        Collections.singletonList(
-                                new Object[] {-1, Base64.getEncoder().encodeToString(payload)}),
-                        LogFormat.ARROW,
-                        true);
-        byte[] wideRecords = new byte[wideBatch.sizeInBytes()];
-        assertThat(wideRecords.length).isGreaterThan(4 * 1024);
-        wideBatch.getMemorySegment().get(wideBatch.getPosition(), wideRecords);
-        ProduceLogRequest wideRequest =
-                new ProduceLogRequest().setTableId(tableId).setAcks(1).setTimeoutMs(1000);
-        wideRequest.addBucketsReq().setBucketId(0).setRecords(wideRecords);
-        PbProduceLogRespForBucket wideResult =
-                service.produceLog(wideRequest).get(10, TimeUnit.SECONDS).getBucketsRespAt(0);
-        assertThat(
-                        wideResult.hasErrorCode()
-                                ? Errors.forCode(wideResult.getErrorCode())
-                                : Errors.NONE)
-                .isEqualTo(Errors.NONE);
-
         MemoryLogRecords batch =
                 createRecordsWithoutBaseLogOffset(
                         schema.getRowType(),
@@ -575,6 +549,42 @@ class TabletServiceTest extends ReplicaTestBase {
                                     : Errors.STORAGE_BACKPRESSURE_EXCEPTION);
             assertThat(result.getErrorMessage()).contains("Retry after backoff");
         }
+
+        // A rejected batch must not suppress a later write of the same key.
+        byte[] payload = new byte[7680];
+        new Random(42).nextBytes(payload);
+        MemoryLogRecords wideBatch =
+                createRecordsWithoutBaseLogOffset(
+                        schema.getRowType(),
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        Collections.singletonList(
+                                new Object[] {0, Base64.getEncoder().encodeToString(payload)}),
+                        LogFormat.ARROW,
+                        true);
+        byte[] wideRecords = new byte[wideBatch.sizeInBytes()];
+        assertThat(wideRecords.length).isGreaterThan(4 * 1024);
+        wideBatch.getMemorySegment().get(wideBatch.getPosition(), wideRecords);
+        ProduceLogRequest wideRequest =
+                new ProduceLogRequest().setTableId(tableId).setAcks(1).setTimeoutMs(1000);
+        wideRequest.addBucketsReq().setBucketId(0).setRecords(wideRecords);
+        PbProduceLogRespForBucket wideResult =
+                service.produceLog(wideRequest).get(10, TimeUnit.SECONDS).getBucketsRespAt(0);
+        assertThat(
+                        wideResult.hasErrorCode()
+                                ? Errors.forCode(wideResult.getErrorCode())
+                                : Errors.NONE)
+                .isEqualTo(Errors.NONE);
+        LogTablet log =
+                replicaManager.getReplicaOrException(new TableBucket(tableId, 0)).getLogTablet();
+        assertThat(
+                        log.read(0L, wideRecords.length, FetchIsolation.LOG_END, true)
+                                .getRecords()
+                                .batches())
+                .singleElement()
+                .satisfies(batchOnDisk -> assertThat(batchOnDisk.getRecordCount()).isOne());
     }
 
     private void makeDedupLeader(
