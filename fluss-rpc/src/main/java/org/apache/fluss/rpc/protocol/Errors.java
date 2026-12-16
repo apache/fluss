@@ -353,16 +353,16 @@ public enum Errors {
             88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new),
     INVALID_KV_MUTATION(89, "The KV mutation is invalid.", InvalidKvMutationException::new),
     DELETION_VECTORS_NOT_READY(
-            89,
+            90,
             "The bucket's deletion vectors are rebuilding, switching to a lake snapshot or"
                     + " replaying their pending deletes; retry later.",
             DeletionVectorsNotReadyException::new),
     STALE_SNAPSHOT(
-            90,
+            91,
             "The bucket's deletion vectors cover a newer lake snapshot than the requested one.",
             StaleSnapshotException::new),
     DELETION_VECTORS_TOO_LARGE(
-            91,
+            92,
             "The bucket's deletion vector masks are larger than one answer may carry.",
             DeletionVectorsTooLargeException::new);
 

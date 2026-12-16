@@ -55,9 +55,9 @@ class ErrorsTest {
 
     @Test
     void testDeletionVectorErrorsCrossTheRpc() {
-        assertCrossesTheRpc(new DeletionVectorsNotReadyException("not ready"), 89, true);
-        assertCrossesTheRpc(new StaleSnapshotException("stale"), 90, false);
-        assertCrossesTheRpc(new DeletionVectorsTooLargeException("too large"), 91, false);
+        assertCrossesTheRpc(new DeletionVectorsNotReadyException("not ready"), 90, true);
+        assertCrossesTheRpc(new StaleSnapshotException("stale"), 91, false);
+        assertCrossesTheRpc(new DeletionVectorsTooLargeException("too large"), 92, false);
     }
 
     private static void assertCrossesTheRpc(ApiException error, int code, boolean retriable) {
