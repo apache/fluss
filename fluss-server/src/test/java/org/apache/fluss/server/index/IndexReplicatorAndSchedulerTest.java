@@ -98,7 +98,7 @@ class IndexReplicatorAndSchedulerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testCapacityRetryPreservesProbeCredit(boolean earnAnotherCredit) throws Exception {
+    void testCapacityWaitPreservesRetryTurn(boolean earnAnotherRetryTurn) throws Exception {
         scheduler = new IndexReplicationScheduler(2);
         List<TableBucket> reads = new ArrayList<>();
         IndexReplicator blocked = start(Collections.singletonList(batch(0, 1)), 0);
@@ -111,36 +111,36 @@ class IndexReplicatorAndSchedulerTest {
 
         try (IndexSendBuffer.Reservation occupied = buffer.newReservation()) {
             occupied.allocatePage(4 * PAGE - 1);
-            poll(); // Healthy read earns the first probe.
-            poll(); // First probe spends the credit but cannot allocate a page.
+            poll(); // A healthy read earns a retry turn.
+            poll(); // The retry consumes its turn but cannot allocate a page.
             assertThat(limits).hasSize(1);
             assertThat(reads).containsExactly(healthy);
-            if (earnAnotherCredit) {
+            if (earnAnotherRetryTurn) {
                 poll();
                 assertThat(reads).containsExactly(healthy, healthy);
             }
         }
 
-        poll(); // Resuming the blocked probe neither earns nor spends a credit.
+        poll(); // Resuming the blocked retry neither earns nor consumes a turn.
         ack(2);
         assertThat(blocked.getAllIndexAckedOffset()).isOne();
         assertThat(limits).hasSize(1);
         poll();
-        assertThat(reads).endsWith(earnAnotherCredit ? next.sourceBucket() : healthy);
-        assertThat(next.getAllIndexAckedOffset()).isEqualTo(earnAnotherCredit ? 1L : 0L);
+        assertThat(reads).endsWith(earnAnotherRetryTurn ? next.sourceBucket() : healthy);
+        assertThat(next.getAllIndexAckedOffset()).isEqualTo(earnAnotherRetryTurn ? 1L : 0L);
     }
 
     @Test
-    void testPendingProbeResumesWithoutAnotherRead() throws Exception {
+    void testPendingRetryResumesWithoutAnotherRead() throws Exception {
         IndexReplicator source = start(Collections.singletonList(batch(0, 1)), 0);
         source.indexes.get(0).retry.onFailure();
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
         try (IndexSendBuffer.Reservation occupied = buffer.newReservation()) {
             occupied.allocatePage(4 * PAGE - 1);
-            assertThat(source.poll(true)).isEqualTo(IndexReplicator.PollResult.PROBE);
+            assertThat(source.poll(true)).isEqualTo(IndexReplicator.PollResult.RETRY_STARTED);
             assertThat(source.poll(false)).isEqualTo(IndexReplicator.PollResult.IDLE);
         }
-        assertThat(source.poll(false)).isEqualTo(IndexReplicator.PollResult.CONTINUED_PROBE);
+        assertThat(source.poll(false)).isEqualTo(IndexReplicator.PollResult.RETRY_RESUMED);
         assertThat(limits).hasSize(1);
         ack(2);
         assertThat(source.getAllIndexAckedOffset()).isOne();
@@ -227,7 +227,7 @@ class IndexReplicatorAndSchedulerTest {
         assertThat(source.getSyncIndexAckedOffset()).isOne();
         poll();
         ack(secondSyncIndex);
-        // Only aligned SYNC groups can share their read with ASYNC.
+        // ASYNC indexes can reuse only an aligned SYNC read.
         poll();
         ack(asyncIndex);
         assertThat(source.getAllIndexAckedOffset()).isEqualTo(2);
@@ -459,7 +459,7 @@ class IndexReplicatorAndSchedulerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testHealthyTurnsDoNotStarveRetryProbesAcrossTables(boolean sameSource) throws Exception {
+    void testHealthyTurnsDoNotStarveRetriesAcrossTables(boolean sameSource) throws Exception {
         List<TableBucket> reads = new ArrayList<>();
         TableBucket failed = new TableBucket(8L, 0);
         TableBucket recovered = new TableBucket(1L, 1);
@@ -521,7 +521,7 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
-    void testSyncProbeDoesNotReuseReadForAsync() throws Exception {
+    void testSyncRetryDoesNotReuseReadForAsync() throws Exception {
         IndexReplicator source = start(Collections.singletonList(batch(0, 1)), 0, 1);
         source.indexes.get(0).retry.onFailure();
         clock.advanceTime(100, TimeUnit.MILLISECONDS);

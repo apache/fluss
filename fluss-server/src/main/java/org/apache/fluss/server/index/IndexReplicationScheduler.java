@@ -147,13 +147,13 @@ final class IndexReplicationScheduler {
             startRound(worker);
         }
         IndexReplicator preferred = refreshCapacityWaiter();
-        boolean allowRetryProbe = worker.retryProbeOwed;
-        if (pollOrder(worker, preferred, allowRetryProbe)) {
+        boolean preferRetry = worker.retryTurnOwed;
+        if (pollOrder(worker, preferred, preferRetry)) {
             return true;
         }
-        // No source could start ordinary work; probes may run without waiting for a credit.
+        // If no healthy work can start, retries need not wait for their turn.
         synchronized (worker) {
-            if (allowRetryProbe || worker.deferredProbeSources.isEmpty()) {
+            if (preferRetry || worker.deferredRetrySources.isEmpty()) {
                 return false;
             }
         }
@@ -161,7 +161,7 @@ final class IndexReplicationScheduler {
     }
 
     private boolean pollOrder(
-            WorkerState worker, @Nullable IndexReplicator preferred, boolean allowRetryProbe) {
+            WorkerState worker, @Nullable IndexReplicator preferred, boolean preferRetry) {
         SourceSchedulingState priority = preferred == null ? null : sources.get(preferred);
         synchronized (worker) {
             worker.scanTable =
@@ -171,16 +171,16 @@ final class IndexReplicationScheduler {
             if (priority != null && worker.tables.get(priority.table.tableId) != priority.table) {
                 priority = null;
             }
-            if (priority == null && allowRetryProbe && !worker.deferredProbeSources.isEmpty()) {
-                priority = worker.deferredProbeSources.iterator().next();
-                worker.deferredProbeSources.remove(priority);
+            if (priority == null && preferRetry && !worker.deferredRetrySources.isEmpty()) {
+                priority = worker.deferredRetrySources.iterator().next();
+                worker.deferredRetrySources.remove(priority);
             }
         }
         SourceSchedulingState state = priority == null ? nextSource(worker, null) : priority;
         while (state != null) {
             if (sources.get(state.replicator) == state) {
                 try {
-                    PollResult result = state.replicator.poll(allowRetryProbe);
+                    PollResult result = state.replicator.poll(preferRetry);
                     if (result != PollResult.IDLE && recordPollResult(worker, state, result)) {
                         return true;
                     }
@@ -202,9 +202,10 @@ final class IndexReplicationScheduler {
             if (sources.get(state.replicator) != state) {
                 return false;
             }
-            if (result == PollResult.DEFERRED || result == PollResult.HEALTHY_WITH_DEFERRED) {
-                worker.deferredProbeSources.add(state);
-                if (result == PollResult.DEFERRED) {
+            if (result == PollResult.RETRY_DEFERRED
+                    || result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
+                worker.deferredRetrySources.add(state);
+                if (result == PollResult.RETRY_DEFERRED) {
                     return false;
                 }
             }
@@ -213,10 +214,11 @@ final class IndexReplicationScheduler {
             state.table.sources.put(bucket, state);
             worker.tables.remove(state.table.tableId);
             worker.tables.put(state.table.tableId, state.table);
-            if (result == PollResult.PROBE) {
-                worker.deferredProbeSources.remove(state);
-                worker.retryProbeOwed = false;
-            } else if (result == PollResult.HEALTHY || result == PollResult.HEALTHY_WITH_DEFERRED) {
+            if (result == PollResult.RETRY_STARTED) {
+                worker.deferredRetrySources.remove(state);
+                worker.retryTurnOwed = false;
+            } else if (result == PollResult.HEALTHY
+                    || result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
                 startRound(worker);
                 worker.roundHadHealthyWork = true;
                 worker.remainingTables.remove(state.table);
@@ -267,7 +269,7 @@ final class IndexReplicationScheduler {
 
     private static void finishRound(WorkerState worker) {
         if (worker.roundOpen && worker.remainingTables.isEmpty()) {
-            worker.retryProbeOwed |= worker.roundHadHealthyWork;
+            worker.retryTurnOwed |= worker.roundHadHealthyWork;
             worker.roundOpen = false;
         }
     }
@@ -279,7 +281,7 @@ final class IndexReplicationScheduler {
             // Resume after the predecessor when the last visited source is removed or replaced.
             worker.lastScannedSource = table.sources.previousKey(bucket);
         }
-        worker.deferredProbeSources.remove(source);
+        worker.deferredRetrySources.remove(source);
         table.sources.remove(bucket);
     }
 
@@ -544,14 +546,14 @@ final class IndexReplicationScheduler {
         private final LinkedMap<Long, TableSources> tables = new LinkedMap<>();
         private final Set<TableSources> remainingTables = new HashSet<>();
         // Healthy service can move a table behind the same failing source every round.
-        private final Set<SourceSchedulingState> deferredProbeSources = new LinkedHashSet<>();
+        private final Set<SourceSchedulingState> deferredRetrySources = new LinkedHashSet<>();
         @Nullable private TableSources scanTable;
         @Nullable private TableBucket lastScannedSource;
         private int sourceCount;
         private int scanRemaining;
         private boolean roundOpen;
         private boolean roundHadHealthyWork;
-        private boolean retryProbeOwed;
+        private boolean retryTurnOwed;
     }
 
     private static final class TableSources {

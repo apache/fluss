@@ -165,25 +165,25 @@ final class IndexReplicator implements AutoCloseable {
         PendingRead pending = pendingRead;
         return !closed
                 && pending != null
-                && pending.group.startOffset == start
-                && pending.group.states.contains(index)
+                && pending.plan.startOffset == start
+                && pending.plan.indexes.contains(index)
                 && pending.future.isDone()
                 && !pending.future.isCompletedExceptionally()
                 && index.ackedOffset == start
-                && index.canRead(pending.group.endOffset)
+                && index.canRead(pending.plan.endOffset)
                 && sourceRetry.remainingDelayNanos() == 0;
     }
 
     enum PollResult {
         IDLE,
-        DEFERRED,
+        RETRY_DEFERRED,
         HEALTHY,
-        HEALTHY_WITH_DEFERRED,
-        PROBE,
-        CONTINUED_PROBE
+        HEALTHY_WITH_DEFERRED_RETRY,
+        RETRY_STARTED,
+        RETRY_RESUMED
     }
 
-    PollResult poll(boolean allowRetryProbe) {
+    PollResult poll(boolean preferRetry) {
         synchronized (lifecycleLock) {
             if (closed) {
                 return PollResult.IDLE;
@@ -201,45 +201,45 @@ final class IndexReplicator implements AutoCloseable {
                 if (!consumePendingRead(pending)) {
                     return PollResult.IDLE;
                 }
-                // Charge a probe when its read starts, never again on completion or capacity retry.
-                return pending.group.probe ? PollResult.CONTINUED_PROBE : PollResult.HEALTHY;
+                // A retry consumes its turn only when the read starts.
+                return pending.plan.isRetry ? PollResult.RETRY_RESUMED : PollResult.HEALTHY;
             }
             if (sendBuffer.requestCapacityWakeupIfInsufficient(1)) {
                 return PollResult.IDLE;
             }
             long highWatermark = sourceReader.highWatermark();
-            ReadGroup group = selectReadGroup(highWatermark, allowRetryProbe);
-            if (group == null && allowRetryProbe) {
-                group = selectReadGroup(highWatermark, false);
+            ReadPlan plan = planRead(highWatermark, preferRetry);
+            if (plan == null && preferRetry) {
+                plan = planRead(highWatermark, false);
             }
-            boolean deferred =
-                    !allowRetryProbe
-                            && (group == null || group.states.size() < indexes.size())
+            boolean retryDeferred =
+                    !preferRetry
+                            && (plan == null || plan.indexes.size() < indexes.size())
                             && hasFailure()
-                            && selectReadGroup(highWatermark, true) != null;
-            if (group == null) {
-                if (readRequested && !deferred) {
+                            && planRead(highWatermark, true) != null;
+            if (plan == null) {
+                if (readRequested && !retryDeferred) {
                     releaseRead();
                 }
-                return deferred ? PollResult.DEFERRED : PollResult.IDLE;
+                return retryDeferred ? PollResult.RETRY_DEFERRED : PollResult.IDLE;
             }
             readRequested = true;
             if (!scheduler.tryAcquireReadSlot(this)) {
-                return deferred ? PollResult.DEFERRED : PollResult.IDLE;
+                return retryDeferred ? PollResult.RETRY_DEFERRED : PollResult.IDLE;
             }
-            startGroupRead(group);
-            if (group.probe) {
-                return PollResult.PROBE;
+            startRead(plan);
+            if (plan.isRetry) {
+                return PollResult.RETRY_STARTED;
             }
-            return deferred ? PollResult.HEALTHY_WITH_DEFERRED : PollResult.HEALTHY;
+            return retryDeferred ? PollResult.HEALTHY_WITH_DEFERRED_RETRY : PollResult.HEALTHY;
         }
     }
 
-    private boolean alignedSyncGroup(ReadGroup group) {
-        if (group.probe) {
+    private boolean isAlignedSyncRead(ReadPlan plan) {
+        if (plan.isRetry) {
             return false;
         }
-        for (IndexReplicationState index : group.states) {
+        for (IndexReplicationState index : plan.indexes) {
             if (!index.encoder.isSync()) {
                 return false;
             }
@@ -250,11 +250,11 @@ final class IndexReplicator implements AutoCloseable {
                 syncCount++;
             }
         }
-        return syncCount == group.states.size();
+        return syncCount == plan.indexes.size();
     }
 
     @Nullable
-    private ReadGroup selectReadGroup(long highWatermark, boolean probe) {
+    private ReadPlan planRead(long highWatermark, boolean isRetry) {
         // Healthy in-flight windows extend coverage without advancing ACKs. The slowest SYNC
         // indexes bound where SYNC reads start. All SYNC indexes bound where ASYNC reads end.
         long syncStartLimit = syncStartLimit();
@@ -263,7 +263,7 @@ final class IndexReplicator implements AutoCloseable {
         long syncStart = Long.MAX_VALUE;
         long asyncStart = Long.MAX_VALUE;
         for (IndexReplicationState index : indexes) {
-            if (!eligible(index, highWatermark, probe)) {
+            if (!eligible(index, highWatermark, isRetry)) {
                 continue;
             }
             if (index.encoder.isSync()) {
@@ -282,9 +282,9 @@ final class IndexReplicator implements AutoCloseable {
             return null;
         }
         long end = highWatermark;
-        List<IndexReplicationState> group = new ArrayList<>();
+        List<IndexReplicationState> selectedIndexes = new ArrayList<>();
         for (IndexReplicationState index : indexes) {
-            if (index.ackedOffset != start || !eligible(index, highWatermark, probe)) {
+            if (index.ackedOffset != start || !eligible(index, highWatermark, isRetry)) {
                 continue;
             }
             if (index.encoder.isSync()) {
@@ -298,9 +298,9 @@ final class IndexReplicator implements AutoCloseable {
                 end = Math.min(end, asyncEndLimit);
             }
             end = Math.min(end, index.retryWindowEndOffset);
-            group.add(index);
+            selectedIndexes.add(index);
         }
-        return end > start ? new ReadGroup(start, end, group, probe) : null;
+        return end > start ? new ReadPlan(start, end, selectedIndexes, isRetry) : null;
     }
 
     private long syncStartLimit() {
@@ -329,9 +329,9 @@ final class IndexReplicator implements AutoCloseable {
         return limit;
     }
 
-    private boolean eligible(IndexReplicationState index, long highWatermark, boolean probe) {
+    private boolean eligible(IndexReplicationState index, long highWatermark, boolean isRetry) {
         return index.canRead(highWatermark)
-                && (sourceRetry.hasFailure() || index.retry.hasFailure()) == probe;
+                && (sourceRetry.hasFailure() || index.retry.hasFailure()) == isRetry;
     }
 
     private boolean hasFailure() {
@@ -346,17 +346,17 @@ final class IndexReplicator implements AutoCloseable {
         return false;
     }
 
-    /** Selects optional ASYNC work only after the original SYNC group has been published. */
+    /** Selects optional ASYNC work only after the original SYNC windows have been published. */
     private List<IndexReplicationState> selectAlignedAsyncIndexes(
-            ReadGroup syncGroup, ReadResult result) {
-        if (scheduler.isCapacityContended() || !alignedSyncGroup(syncGroup)) {
+            ReadPlan syncPlan, ReadResult result) {
+        if (scheduler.isCapacityContended() || !isAlignedSyncRead(syncPlan)) {
             return Collections.emptyList();
         }
         List<IndexReplicationState> selected = new ArrayList<>();
         for (IndexReplicationState index : indexes) {
             if (!index.encoder.isSync()
                     && !index.retry.hasFailure()
-                    && index.ackedOffset == syncGroup.startOffset
+                    && index.ackedOffset == syncPlan.startOffset
                     && index.canRead(result.nextOffset())
                     && index.canReuse(result)) {
                 selected.add(index);
@@ -365,14 +365,14 @@ final class IndexReplicator implements AutoCloseable {
         return selected;
     }
 
-    private void startGroupRead(ReadGroup group) {
+    private void startRead(ReadPlan plan) {
         int readTargetBytes = sourceReadTargetBytes;
-        for (IndexReplicationState state : group.states) {
+        for (IndexReplicationState state : plan.indexes) {
             readTargetBytes = Math.min(readTargetBytes, state.adaptiveReadTargetBytes);
         }
         CompletableFuture<ReadResult> future =
-                sourceReader.read(group.startOffset, group.endOffset, readTargetBytes);
-        pendingRead = new PendingRead(group, future, readTargetBytes);
+                sourceReader.read(plan.startOffset, plan.endOffset, readTargetBytes);
+        pendingRead = new PendingRead(plan, future, readTargetBytes);
         if (!future.isDone()) {
             future.whenComplete((ignored, failure) -> wakeup());
         }
@@ -386,19 +386,19 @@ final class IndexReplicator implements AutoCloseable {
         try {
             ReadResult result = pending.future.join();
             List<IndexReplicationState> selected =
-                    scheduler.trySelectIndexesForBuild(this, pending.group.states);
+                    scheduler.trySelectIndexesForBuild(this, pending.plan.indexes);
             if (selected == null) {
                 return false;
             }
             buildIndexWindows(selected, result, pending);
-            if (coversRead(pending.group, result.nextOffset())) {
+            if (coversRead(pending.plan, result.nextOffset())) {
                 List<IndexReplicationState> alignedAsyncIndexes =
-                        selectAlignedAsyncIndexes(pending.group, result);
+                        selectAlignedAsyncIndexes(pending.plan, result);
                 if (!alignedAsyncIndexes.isEmpty()) {
                     buildIndexWindows(alignedAsyncIndexes, result, null);
                 }
             }
-            if (pending.group.startOffset <= sourceFailureOffset
+            if (pending.plan.startOffset <= sourceFailureOffset
                     && result.nextOffset() > sourceFailureOffset) {
                 sourceFailureOffset = -1L;
                 sourceRetry.reset();
@@ -408,14 +408,14 @@ final class IndexReplicator implements AutoCloseable {
             }
             return true;
         } catch (RuntimeException failure) {
-            failSource(pending.group.startOffset, failure);
+            failSource(pending.plan.startOffset, failure);
             ExceptionUtils.rethrowIfFatalErrorOrOOM(ExceptionUtils.stripFutureException(failure));
             return false;
         }
     }
 
-    private boolean coversRead(ReadGroup group, long endOffset) {
-        for (IndexReplicationState index : group.states) {
+    private boolean coversRead(ReadPlan plan, long endOffset) {
+        for (IndexReplicationState index : plan.indexes) {
             if (index.ackedOffset < endOffset && index.healthyWindowEnd() < endOffset) {
                 return false;
             }
@@ -631,38 +631,38 @@ final class IndexReplicator implements AutoCloseable {
         }
     }
 
-    private static final class ReadGroup {
+    private static final class ReadPlan {
         final long startOffset;
         final long endOffset;
-        final List<IndexReplicationState> states;
-        final boolean probe;
+        final List<IndexReplicationState> indexes;
+        final boolean isRetry;
 
-        ReadGroup(
+        ReadPlan(
                 long startOffset,
                 long endOffset,
-                List<IndexReplicationState> states,
-                boolean probe) {
-            this.probe = probe;
-            checkArgument(!states.isEmpty(), "read group must contain an index");
+                List<IndexReplicationState> indexes,
+                boolean isRetry) {
+            this.isRetry = isRetry;
+            checkArgument(!indexes.isEmpty(), "read plan must contain an index");
             this.startOffset = startOffset;
             this.endOffset = endOffset;
-            this.states = ImmutableList.copyOf(states);
+            this.indexes = ImmutableList.copyOf(indexes);
         }
     }
 
     private static final class PendingRead {
-        private final ReadGroup group;
+        private final ReadPlan plan;
         private final CompletableFuture<ReadResult> future;
         private final int readTargetBytes;
         // Keep the same WAL input while a capacity waiter retries a single index.
         private int remainingIndexes;
 
         private PendingRead(
-                ReadGroup group, CompletableFuture<ReadResult> future, int readTargetBytes) {
-            this.group = group;
+                ReadPlan plan, CompletableFuture<ReadResult> future, int readTargetBytes) {
+            this.plan = plan;
             this.future = future;
             this.readTargetBytes = readTargetBytes;
-            this.remainingIndexes = group.states.size();
+            this.remainingIndexes = plan.indexes.size();
         }
     }
 }
