@@ -148,6 +148,38 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
+    void testFailedAsyncReadYieldsToSyncAfterBackoff() throws Exception {
+        buffer = new IndexSendBuffer(PAGE);
+        List<LogRecordBatch> wal = Arrays.asList(batch(0, 1), batch(1, 2));
+        IndexReplicator source =
+                register(
+                        IndexReplicationTestUtils.localLogReader(
+                                2,
+                                (offset, limit) -> {
+                                    if (offset == 0 && ++reads == 2) {
+                                        throw new IOException("Failed to reread offset 0");
+                                    }
+                                    return Collections.singletonList(wal.get((int) offset));
+                                }),
+                        0,
+                        1);
+
+        poll();
+        ack(2);
+        poll(); // ASYNC rereads offset 0 because only the SYNC window fit in the buffer.
+        assertThat(scheduler.poll(0)).isFalse();
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        poll();
+        ack(2);
+        assertThat(source.getSyncIndexAckedOffset()).isEqualTo(2L);
+        assertThat(source.getAllIndexAckedOffset()).isZero();
+
+        poll();
+        ack(3);
+        assertThat(source.getAllIndexAckedOffset()).isOne();
+    }
+
+    @Test
     void testOversizedSingleBatchNeverSkipped() throws Exception {
         buffer = new IndexSendBuffer(PAGE);
         IndexReplicator source =

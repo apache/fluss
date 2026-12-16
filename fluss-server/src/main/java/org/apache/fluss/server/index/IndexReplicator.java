@@ -224,13 +224,8 @@ final class IndexReplicator implements AutoCloseable {
     }
 
     private boolean isAlignedSyncRead(ReadPlan plan) {
-        if (plan.isRetry) {
+        if (plan.isRetry || !plan.isSync()) {
             return false;
-        }
-        for (IndexReplicationState index : plan.indexes) {
-            if (!index.encoder.isSync()) {
-                return false;
-            }
         }
         int syncCount = 0;
         for (IndexReplicationState index : indexes) {
@@ -394,7 +389,7 @@ final class IndexReplicator implements AutoCloseable {
             }
             return true;
         } catch (RuntimeException failure) {
-            failSource(pending.plan.startOffset, failure);
+            failSource(pending.plan, failure);
             ExceptionUtils.rethrowIfFatalErrorOrOOM(ExceptionUtils.stripFutureException(failure));
             return false;
         }
@@ -443,13 +438,20 @@ final class IndexReplicator implements AutoCloseable {
         return minimum == Long.MAX_VALUE ? -1L : minimum;
     }
 
-    private void failSource(long start, RuntimeException failure) {
-        sourceFailureOffset = Math.max(start, sourceFailureOffset);
+    private void failSource(ReadPlan plan, RuntimeException failure) {
+        if (!plan.isSync()) {
+            asyncTurnOwed = false;
+        }
+        sourceFailureOffset = Math.max(plan.startOffset, sourceFailureOffset);
         sourceRetry.onFailure();
         scheduler.removeSourceWaits(this);
         onRetry.run();
         releaseRead();
-        LOG.warn("Failed to read or decode {} at offset {}", sourceBucket(), start, failure);
+        LOG.warn(
+                "Failed to read or decode {} at offset {}",
+                sourceBucket(),
+                plan.startOffset,
+                failure);
     }
 
     private void releaseRead() {
@@ -637,6 +639,11 @@ final class IndexReplicator implements AutoCloseable {
             this.startOffset = startOffset;
             this.endOffset = endOffset;
             this.indexes = ImmutableList.copyOf(indexes);
+        }
+
+        boolean isSync() {
+            // A read plan groups indexes of the same visibility.
+            return indexes.get(0).encoder.isSync();
         }
     }
 
