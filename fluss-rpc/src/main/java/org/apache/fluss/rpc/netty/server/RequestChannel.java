@@ -20,6 +20,7 @@ package org.apache.fluss.rpc.netty.server;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayDeque;
+import java.util.BitSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.concurrent.RejectedExecutionException;
@@ -52,17 +53,18 @@ public class RequestChannel {
     private final Condition available;
     private final ArrayDeque<Connection> ready = new ArrayDeque<>();
     private Connection running;
-    private boolean waiting;
+    private final int workerIndex;
     // Updates still use the group lock. Per-worker gauges read a single snapshot.
     private volatile int queued;
 
     /** Creates a standalone request channel. */
     public RequestChannel(int queueCapacity) {
-        this(new ChannelGroup(1, queueCapacity, queueCapacity));
+        this(new ChannelGroup(1, queueCapacity, queueCapacity), 0);
         group.workers[0] = this;
     }
 
-    private RequestChannel(ChannelGroup group) {
+    private RequestChannel(ChannelGroup group, int workerIndex) {
+        this.workerIndex = workerIndex;
         this.group = group;
         this.available = group.lock.newCondition();
     }
@@ -71,7 +73,7 @@ public class RequestChannel {
         ChannelGroup group = new ChannelGroup(workers, capacity, maxPendingPerConnection);
         RequestChannel[] channels = group.workers;
         for (int i = 0; i < workers; i++) {
-            channels[i] = new RequestChannel(group);
+            channels[i] = new RequestChannel(group, i);
         }
         return channels;
     }
@@ -90,15 +92,11 @@ public class RequestChannel {
                 if (remaining <= 0) {
                     return null;
                 }
-                waiting = true;
-                group.waitingWorkers++;
+                group.waitingWorkers.set(workerIndex);
                 try {
                     remaining = available.awaitNanos(remaining);
                 } finally {
-                    if (waiting) {
-                        waiting = false;
-                        group.waitingWorkers--;
-                    }
+                    group.waitingWorkers.clear(workerIndex);
                 }
             }
             running = connection;
@@ -128,6 +126,8 @@ public class RequestChannel {
             running = null;
             if (!connection.pending.isEmpty()) {
                 makeReady(connection);
+            } else {
+                updateStealableState();
             }
         } finally {
             group.lock.unlock();
@@ -162,7 +162,8 @@ public class RequestChannel {
     private void makeReady(Connection connection) {
         connection.readyOrder = group.nextReadyOrder++;
         ready.addLast(connection);
-        if (waiting) {
+        updateStealableState();
+        if (group.waitingWorkers.get(workerIndex)) {
             signal();
         } else if (hasStealableConnection()) {
             wakeIdleWorkerIfStealable();
@@ -174,11 +175,9 @@ public class RequestChannel {
             return ready.removeFirst();
         }
         Connection oldest = null;
-        for (RequestChannel donor : group.workers) {
-            if (!donor.hasStealableConnection()) {
-                continue;
-            }
-            Connection candidate = donor.peekStealableConnection();
+        BitSet donors = group.stealableWorkers;
+        for (int i = donors.nextSetBit(0); i >= 0; i = donors.nextSetBit(i + 1)) {
+            Connection candidate = group.workers[i].peekStealableConnection();
             if (oldest == null || candidate.readyOrder < oldest.readyOrder) {
                 oldest = candidate;
             }
@@ -186,6 +185,7 @@ public class RequestChannel {
         if (oldest != null) {
             RequestChannel donor = oldest.owner;
             donor.ready.removeFirstOccurrence(oldest);
+            donor.updateStealableState();
             int pending = oldest.pending.size();
             donor.queued -= pending;
             queued += pending;
@@ -193,6 +193,12 @@ public class RequestChannel {
             return oldest;
         }
         return null;
+    }
+
+    // Claiming local work replaces one ready connection with one running connection,
+    // so the donor set changes only on enqueue, completion or a steal from this worker.
+    private void updateStealableState() {
+        group.stealableWorkers.set(workerIndex, hasStealableConnection());
     }
 
     private boolean hasStealableConnection() {
@@ -211,27 +217,18 @@ public class RequestChannel {
     }
 
     private void wakeIdleWorkerIfStealable() {
-        if (group.waitingWorkers == 0) {
+        if (group.stealableWorkers.isEmpty()) {
             return;
         }
-        boolean stealable = hasStealableConnection();
-        RequestChannel idle = null;
-        for (RequestChannel worker : group.workers) {
-            stealable = stealable || worker.hasStealableConnection();
-            if (worker != this && worker.waiting && idle == null) {
-                idle = worker;
-            }
-            if (stealable && idle != null) {
-                idle.signal();
-                return;
-            }
+        int idle = group.waitingWorkers.nextSetBit(0);
+        if (idle >= 0) {
+            group.workers[idle].signal();
         }
     }
 
     private void signal() {
-        if (waiting) {
-            waiting = false;
-            group.waitingWorkers--;
+        if (group.waitingWorkers.get(workerIndex)) {
+            group.waitingWorkers.clear(workerIndex);
             available.signal();
         }
     }
@@ -364,12 +361,15 @@ public class RequestChannel {
         private final int maxPendingPerConnection;
         private final LinkedHashSet<Connection> slotWaiters = new LinkedHashSet<>();
         private int usedSlots;
-        private int waitingWorkers;
+        private final BitSet waitingWorkers;
+        private final BitSet stealableWorkers;
         private long nextReadyOrder;
         private boolean closed;
 
         private ChannelGroup(int workers, int capacity, int maxPendingPerConnection) {
             this.workers = new RequestChannel[workers];
+            this.waitingWorkers = new BitSet(workers);
+            this.stealableWorkers = new BitSet(workers);
             this.capacity = Math.max(1, capacity);
             this.maxPendingPerConnection = Math.max(1, maxPendingPerConnection);
         }

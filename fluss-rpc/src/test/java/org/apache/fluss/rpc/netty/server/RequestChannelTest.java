@@ -165,11 +165,12 @@ class RequestChannelTest {
         busy.requestFinished();
     }
 
-    @Test
-    void testRunnableHeadWakesAnIdleWorker() throws Exception {
-        RequestChannel[] workers = RequestChannel.forGroup(2, 16, 3);
-        RequestChannel busyWorker = workers[0];
-        RequestChannel waitingWorker = workers[1];
+    @ParameterizedTest
+    @ValueSource(ints = {2, 66})
+    void testRunnableHeadWakesAnIdleWorker(int workerCount) throws Exception {
+        RequestChannel[] workers = RequestChannel.forGroup(workerCount, 16, 3);
+        RequestChannel busyWorker = workers[workerCount - 2];
+        RequestChannel waitingWorker = workers[workerCount - 1];
         RequestChannel.Connection busy = busyWorker.newConnection(() -> {});
         RequestChannel.Connection next = busyWorker.newConnection(() -> {});
         RpcRequest first = new TestRequest();
