@@ -29,6 +29,7 @@ import javax.annotation.Nullable;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -116,7 +117,9 @@ public interface PositionIndexStore {
     }
 
     /** A staged bucket part. */
-    final class StagedBucketDelta {
+    final class StagedBucketDelta implements Serializable {
+        private static final long serialVersionUID = 1L;
+
         private final TableBucket bucket;
         private final long baseSnapshotId;
         private final long stageId;

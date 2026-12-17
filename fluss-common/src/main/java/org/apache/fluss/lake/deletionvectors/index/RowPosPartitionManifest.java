@@ -22,6 +22,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
+import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -105,7 +106,9 @@ public final class RowPosPartitionManifest {
     }
 
     /** An SST file of a position index. */
-    public static final class SstFileEntry {
+    public static final class SstFileEntry implements Serializable {
+        private static final long serialVersionUID = 1L;
+
         private final String fileName;
         private final long fileSize;
 

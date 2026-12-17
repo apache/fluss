@@ -62,6 +62,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -81,6 +82,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
@@ -186,6 +188,24 @@ class IcebergTieringTest {
     }
 
     @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testRejectPositionDeletesWithoutDeletionVectors(boolean isPrimaryKeyTable)
+            throws Exception {
+        TablePath tablePath =
+                TablePath.of("iceberg", isPrimaryKeyTable ? "pk_without_dv" : "log_without_dv");
+        createTable(tablePath, isPrimaryKeyTable, false);
+        TableInfo tableInfo = createTableInfo(tablePath, isPrimaryKeyTable, false);
+        try (LakeWriter<IcebergWriteResult> writer =
+                createLakeWriter(tablePath, 0, null, null, tableInfo)) {
+            assertThatThrownBy(
+                            () ->
+                                    writer.writePositionDeletes(
+                                            "data.parquet", LongStream.of(0).iterator()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+        }
+    }
+
+    @ParameterizedTest
     @MethodSource("tieringWriteArgs")
     void testTieringWriteTable(boolean isPrimaryKeyTable, boolean isPartitionedTable)
             throws Exception {
@@ -240,6 +260,7 @@ class IcebergTieringTest {
                         writer.write(record);
                     }
                     IcebergWriteResult result = writer.complete();
+                    assertThat(result.stagedBucket()).isNull();
                     byte[] serialized = writeResultSerializer.serialize(result);
                     icebergWriteResults.add(
                             writeResultSerializer.deserialize(

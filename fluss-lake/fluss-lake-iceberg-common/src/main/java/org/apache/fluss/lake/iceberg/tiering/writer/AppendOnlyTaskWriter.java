@@ -25,6 +25,8 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.TaskWriter;
 
+import java.io.IOException;
+
 /** A {@link RecordWriter} to write to Iceberg's append-only table. */
 public class AppendOnlyTaskWriter extends RecordWriter {
 
@@ -34,13 +36,13 @@ public class AppendOnlyTaskWriter extends RecordWriter {
             TaskWriter<Record> taskWriter) {
         super(
                 taskWriter,
-                icebergTable.schema(),
+                icebergTable,
                 writerInitContext.tableInfo().getRowType(),
                 writerInitContext.tableBucket());
     }
 
     @Override
-    public void write(LogRecord record) throws Exception {
+    public void write(LogRecord record) throws IOException {
         flussRecordAsIcebergRecord.setFlussRecord(record);
         taskWriter.write(flussRecordAsIcebergRecord);
     }

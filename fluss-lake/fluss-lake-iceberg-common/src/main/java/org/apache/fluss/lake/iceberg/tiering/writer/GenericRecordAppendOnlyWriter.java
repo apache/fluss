@@ -21,9 +21,6 @@ package org.apache.fluss.lake.iceberg.tiering.writer;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.io.BaseTaskWriter;
-import org.apache.iceberg.io.FileAppenderFactory;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFileFactory;
 
 import javax.annotation.Nullable;
@@ -32,22 +29,30 @@ import java.io.IOException;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toPartition;
 
-/** A generic task writer to write {@link Record} for append-only table. * */
-public class GenericRecordAppendOnlyWriter extends BaseTaskWriter<Record> {
+/** Writes data files without generating deletes, even for tables with identifier fields. */
+public class GenericRecordAppendOnlyWriter extends BaseTaskWriterAdapter {
 
     private final RollingFileWriter currentWriter;
 
-    protected GenericRecordAppendOnlyWriter(
+    GenericRecordAppendOnlyWriter(
             Table icebergTable,
             FileFormat format,
-            FileAppenderFactory<Record> appenderFactory,
             OutputFileFactory fileFactory,
-            FileIO io,
             long targetFileSize,
             @Nullable String partitionName,
             int bucket) {
-        super(icebergTable.spec(), format, appenderFactory, fileFactory, io, targetFileSize);
+        super(icebergTable, format, fileFactory, targetFileSize, null);
         currentWriter = new RollingFileWriter(toPartition(icebergTable, partitionName, bucket));
+    }
+
+    /** Returns the path that will receive the next record. */
+    public CharSequence currentPath() {
+        return currentWriter.currentPath();
+    }
+
+    /** Returns the zero-based position of the next record in the current file. */
+    public long currentRows() {
+        return currentWriter.currentRows();
     }
 
     @Override
@@ -58,5 +63,6 @@ public class GenericRecordAppendOnlyWriter extends BaseTaskWriter<Record> {
     @Override
     public void close() throws IOException {
         currentWriter.close();
+        super.close();
     }
 }

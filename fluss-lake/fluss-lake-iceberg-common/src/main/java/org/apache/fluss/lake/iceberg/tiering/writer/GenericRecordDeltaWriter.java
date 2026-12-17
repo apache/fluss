@@ -24,9 +24,6 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.io.BaseTaskWriter;
-import org.apache.iceberg.io.FileAppenderFactory;
-import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFileFactory;
 
 import javax.annotation.Nullable;
@@ -35,21 +32,20 @@ import java.io.IOException;
 
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toPartition;
 
-/** A generic task equality delta writer. * */
-class GenericRecordDeltaWriter extends BaseTaskWriter<Record> {
+/** Writes records and deletes for tables with equality fields. */
+class GenericRecordDeltaWriter extends BaseTaskWriterAdapter {
     private final GenericEqualityDeltaWriter deltaWriter;
 
-    public GenericRecordDeltaWriter(
+    GenericRecordDeltaWriter(
             Table icebergTable,
             Schema deleteSchema,
+            int[] equalityFieldIds,
             FileFormat format,
-            FileAppenderFactory<Record> appenderFactory,
             OutputFileFactory fileFactory,
-            FileIO io,
             long targetFileSize,
             @Nullable String partition,
             int bucket) {
-        super(icebergTable.spec(), format, appenderFactory, fileFactory, io, targetFileSize);
+        super(icebergTable, format, fileFactory, targetFileSize, equalityFieldIds);
         this.deltaWriter =
                 new GenericEqualityDeltaWriter(
                         toPartition(icebergTable, partition, bucket),
@@ -62,6 +58,7 @@ class GenericRecordDeltaWriter extends BaseTaskWriter<Record> {
         deltaWriter.write(row);
     }
 
+    /** Deletes the row by position if written in this task, or by equality otherwise. */
     public void delete(Record row) throws IOException {
         deltaWriter.delete(row);
     }
@@ -69,6 +66,7 @@ class GenericRecordDeltaWriter extends BaseTaskWriter<Record> {
     @Override
     public void close() throws IOException {
         deltaWriter.close();
+        super.close();
     }
 
     private class GenericEqualityDeltaWriter extends BaseEqualityDeltaWriter {
