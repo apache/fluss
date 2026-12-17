@@ -22,8 +22,13 @@
 
 mod support;
 
+use async_trait::async_trait;
+use fluss_gateway::GatewayBuilder;
+use fluss_gateway::auth::{
+    AuthenticationError, AuthenticationRequest, Authenticator, Principal, Secret,
+};
 use fluss_gateway::lifecycle::RunningGateway;
-use support::{Api, start_gateway};
+use support::{Api, start_gateway, write_config};
 
 /// One in-process gateway plus a client bound to its address.
 async fn gateway() -> (RunningGateway, Api) {
@@ -45,14 +50,63 @@ async fn health_and_ready_answer_over_the_real_listener() {
 }
 
 #[tokio::test]
-async fn the_openapi_document_is_served_and_generated_from_the_router() {
-    let (gateway, api) = gateway().await;
-
-    let document = api.get_ok("/v1/openapi.json").await;
+async fn password_authentication_matches_the_openapi_contract() {
+    let mut config = support::gateway_config(false);
+    config.security.authentication = "password".into();
+    let password = "x".repeat(72);
+    let hash = bcrypt::hash(&password, 4).unwrap();
+    config.security.users = Some(Secret::new(format!(
+        "alice:p:a:ss,bob:bcrypt:{hash},用户:密:码"
+    )));
+    let gateway = fluss_gateway::lifecycle::start(config).await.unwrap();
+    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    let document = api
+        .basic_auth("alice", "p:a:ss")
+        .get_ok("/v1/openapi.json")
+        .await;
+    assert_eq!(document["security"], serde_json::json!([{"basicAuth": []}]));
     assert_eq!(document["openapi"], "3.1.0");
     assert_eq!(document["info"]["license"]["name"], "Apache-2.0");
     assert!(document["paths"]["/health"]["get"].is_object());
     assert!(document["components"]["schemas"]["ErrorEnvelope"].is_object());
+
+    for (path, item) in document["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+            let response = api.request(method, path).send().await.unwrap();
+            if matches!(path.as_str(), "/health" | "/ready") {
+                assert_eq!(response.status(), 200, "{path}");
+                continue;
+            }
+            assert_eq!(response.status(), 401, "{path}");
+            assert_eq!(
+                response.headers()["www-authenticate"],
+                "Basic realm=\"fluss-gateway\", charset=\"UTF-8\""
+            );
+            for status in ["401", "403", "429", "500", "503"] {
+                assert!(
+                    operation["responses"][status].is_object(),
+                    "{path} {status}"
+                );
+            }
+        }
+    }
+
+    for (user, password, expected) in [
+        ("bob", password.as_str(), 200),
+        ("bob", &format!("{password}x"), 401),
+        ("alice", "wrong", 401),
+        ("bob", "wrong", 401),
+        ("unknown", &password, 401),
+        ("用户", "密:码", 200),
+        ("alice", "", 401),
+        ("", "secret", 401),
+    ] {
+        let response = api.basic_auth(user, password).get("/v1/clusters").await;
+        assert_eq!(response.status(), expected);
+        let body = response.text().await.unwrap();
+        assert!(password.is_empty() || !body.contains(password));
+    }
 
     gateway.shutdown().await.expect("clean shutdown");
 }
@@ -275,4 +329,126 @@ async fn draining_rejects_guarded_routes_but_keeps_health_answering() {
     assert_eq!(api.get("/health").await.status(), 200);
     assert_eq!(api.get("/ready").await.status(), 503);
     assert_eq!(api.get("/v1/openapi.json").await.status(), 503);
+}
+
+struct Directory(&'static str);
+
+#[async_trait]
+impl Authenticator for Directory {
+    async fn authenticate(
+        &self,
+        request: &AuthenticationRequest<'_>,
+    ) -> Result<Principal, AuthenticationError> {
+        assert_eq!(request.method(), "GET");
+        assert!(request.uri().path().starts_with("/v1/"));
+        let authorization = request.headers().get("authorization");
+        match authorization.and_then(|v| v.to_str().ok()) {
+            Some("Example valid") => Principal::new("catalog-reader"),
+            Some("Example invalid") => Principal::new("anonymous"),
+            Some("Example denied") => Err(AuthenticationError::Forbidden),
+            Some("Example busy") => Err(AuthenticationError::ResourceExhausted),
+            Some("Example offline") => Err(AuthenticationError::Unavailable),
+            Some("Example wait") => std::future::pending().await,
+            _ => Err(AuthenticationError::Unauthenticated),
+        }
+    }
+
+    fn challenge(&self) -> &'static str {
+        self.0
+    }
+}
+
+#[tokio::test]
+async fn registered_authenticator_is_selected_by_name_before_binding() {
+    const CHALLENGE: &str = "Example realm=\"catalog\"";
+    let unused = || -> Result<Directory, _> { panic!("unselected factory ran") };
+    let builder = || {
+        GatewayBuilder::new()
+            .register_authenticator("unused", unused)
+            .unwrap()
+    };
+    for name in ["trust", "password", "unused", "", " invalid "] {
+        assert!(builder().register_authenticator(name, unused).is_err());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_config(
+        &dir,
+        0,
+        "gateway.rest.request-timeout: 1s\n\
+         gateway.cluster.default.connection.identity-mode: user\n\
+         gateway.cluster.default.connection.security.protocol: sasl\n\
+         gateway.cluster.default.connection.service.account: catalog-reader\n\
+         gateway.cluster.default.connection.service.secret: service-secret",
+    );
+    let mut env = [(
+        "FLUSS_GATEWAY__SECURITY__AUTHENTICATION".into(),
+        "directory".into(),
+    )]
+    .into();
+    let registered = builder()
+        .register_authenticator("directory", || Ok(Directory(CHALLENGE)))
+        .unwrap();
+    let load = |env: &_| registered.load_config(Some(&file), env, &Default::default());
+    let config = load(&env).unwrap();
+    env.insert(
+        "FLUSS_GATEWAY__SECURITY__USERS".into(),
+        "alice:secret".into(),
+    );
+    assert!(load(&env).is_err());
+    assert!(builder().start(config.clone()).await.is_err());
+
+    for (provider, expected) in [
+        (Err("private details".into()), "directory"),
+        (Ok(Directory("")), "challenge"),
+        (Ok(Directory("bad:scheme")), "challenge"),
+        (Ok(Directory("Example\r\nx-extra: injected")), "challenge"),
+    ] {
+        let result = builder()
+            .register_authenticator("directory", move || provider)
+            .unwrap()
+            .start(config.clone())
+            .await;
+        let error = result.err().unwrap().to_string();
+        assert!(
+            error.contains(expected) && !error.contains("private details"),
+            "{error}"
+        );
+    }
+
+    let gateway = registered.start(config).await.unwrap();
+    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    let caller = |credential| api.auth("Example", credential);
+    let document = caller("valid").get_ok("/v1/openapi.json").await;
+    assert_eq!(document["security"], serde_json::json!([{"httpAuth": []}]));
+    assert_eq!(
+        document["components"]["securitySchemes"]["httpAuth"]["scheme"],
+        "example"
+    );
+    // A verified caller cannot impersonate the Gateway service account.
+    let response = caller("valid").get("/v1/clusters/default/databases").await;
+    assert_eq!(response.status(), 403);
+    for (credential, expected) in [
+        ("valid", 200),
+        ("wrong", 401),
+        ("denied", 403),
+        ("busy", 429),
+        ("invalid", 500),
+        ("offline", 503),
+        ("wait", 504),
+    ] {
+        let response = caller(credential).get("/v1/clusters").await;
+        assert_eq!(response.status(), expected, "{credential}");
+        if matches!(expected, 429 | 503) {
+            assert!(response.headers().contains_key("retry-after"));
+        }
+        if expected == 401 {
+            assert_eq!(response.headers()["www-authenticate"], CHALLENGE);
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+                "unauthenticated"
+            );
+        }
+    }
+    gateway.shutdown().await.unwrap();
 }

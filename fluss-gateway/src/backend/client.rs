@@ -388,6 +388,8 @@ fn classify_rejected(error: FlussClientError) -> GatewayError {
 }
 
 fn classify_unknown(error: FlussClientError) -> GatewayError {
+    // TODO: Report an unknown outcome when fluss-rust can distinguish a denied retry
+    // whose earlier attempt may have committed.
     if matches!(
         error.api_error(),
         Some(

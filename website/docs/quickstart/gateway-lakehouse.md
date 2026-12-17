@@ -506,10 +506,9 @@ lake-enabled Fluss tables, not as code the application owns or operates.
 
 ## Preview limitations
 
-- The Gateway's 1.0 preview only implements `trust` mode security — it does
-  not authenticate callers or terminate TLS. Don't expose `$GATEWAY_URL`
-  directly in production; put it behind an authenticated, TLS-terminating
-  ingress.
+- This example uses anonymous `trust` mode. For production, configure
+  [HTTP authentication](/docs/gateway/index.md#security) and terminate TLS
+  at the ingress.
 - The Gateway does not support record reads, primary-key/prefix lookups, or
   log scans — this is why the guide reads back through Flink SQL.
 - HTTP 200 from a write request can still contain partial failures; always

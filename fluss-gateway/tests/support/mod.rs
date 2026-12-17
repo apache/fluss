@@ -23,16 +23,16 @@
 // Each test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use fluss_gateway::config::GatewayConfig;
 use fluss_gateway::lifecycle::RunningGateway;
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// A thin REST client bound to one gateway base URL.
-///
-/// The gateway has no authentication yet, so every request is sent bare.
 pub struct Api {
     client: reqwest::Client,
     base: String,
@@ -45,6 +45,27 @@ impl Api {
             client: reqwest::Client::new(),
             base: base_url.into(),
         }
+    }
+
+    pub fn basic_auth(&self, username: &str, password: &str) -> Self {
+        self.auth("Basic", &STANDARD.encode(format!("{username}:{password}")))
+    }
+
+    pub fn auth(&self, scheme: &str, credentials: &str) -> Self {
+        let value = format!("{scheme} {credentials}").parse().unwrap();
+        let headers = HeaderMap::from_iter([(AUTHORIZATION, value)]);
+        let client = reqwest::Client::builder()
+            .default_headers(headers)
+            .build()
+            .unwrap();
+        Self {
+            client,
+            base: self.base.clone(),
+        }
+    }
+
+    pub fn request(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
+        self.client.request(method, self.url(path))
     }
 
     /// Resolves one absolute request URL against the configured base URL.
@@ -166,7 +187,7 @@ async fn start(metrics: bool) -> RunningGateway {
         .expect("gateway starts")
 }
 
-fn gateway_config(metrics: bool) -> GatewayConfig {
+pub fn gateway_config(metrics: bool) -> GatewayConfig {
     let mut config = GatewayConfig::default();
     config.server.rest.bind_address = "127.0.0.1:0".parse().expect("valid");
     config.server.metrics.enabled = metrics;
@@ -200,11 +221,11 @@ pub async fn await_http_ok(url: &str, deadline: Duration) -> bool {
 }
 
 /// Writes a `gateway.yaml` that serves REST on `port` with the metrics listener off.
-pub fn write_config(dir: &tempfile::TempDir, port: u16) -> std::path::PathBuf {
+pub fn write_config(dir: &tempfile::TempDir, port: u16, settings: &str) -> std::path::PathBuf {
     let path = dir.path().join("gateway.yaml");
     let mut file = std::fs::File::create(&path).expect("config file");
     writeln!(file, "gateway.rest.listen: 127.0.0.1:{port}").expect("write");
-    writeln!(file, "gateway.metrics.enabled: false").expect("write");
+    writeln!(file, "gateway.metrics.enabled: false\n{settings}").expect("write");
     path
 }
 
