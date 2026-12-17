@@ -65,10 +65,28 @@ class SchemaSequenceGroupTest {
     }
 
     @Test
-    void testExclusiveColumnAssignment() {
-        assertInvalid(schema().sequenceGroup(asList("g", "g"), singletonList("a")), "'g'");
-        assertInvalid(schema().sequenceGroup("g", "a", "a"), "'a'");
-        assertInvalid(schema().sequenceGroup("g", "g"), "'g'");
+    void testDuplicateSequenceColumns() {
+        assertThatThrownBy(() -> new Schema.SequenceGroup(asList("g", "g"), singletonList("a")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'g'");
+    }
+
+    @Test
+    void testDuplicateProtectedColumns() {
+        assertThatThrownBy(() -> new Schema.SequenceGroup(singletonList("g"), asList("a", "a")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'a'");
+    }
+
+    @Test
+    void testOverlappingSequenceAndProtectedColumns() {
+        assertThatThrownBy(() -> new Schema.SequenceGroup(singletonList("g"), singletonList("g")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("'g'");
+    }
+
+    @Test
+    void testExclusiveColumnAssignmentAcrossGroups() {
         assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("g", "b"), "'g'");
         assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("b", "a"), "'a'");
         assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("a", "b"), "'a'");

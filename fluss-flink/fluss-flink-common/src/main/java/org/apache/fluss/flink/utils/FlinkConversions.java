@@ -62,7 +62,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -78,8 +77,6 @@ import static org.apache.flink.table.utils.EncodingUtils.encodeBytesToBase64;
 import static org.apache.flink.util.Preconditions.checkNotNull;
 import static org.apache.flink.util.Preconditions.checkState;
 import static org.apache.fluss.config.ConfigOptions.TABLE_MERGE_ENGINE;
-import static org.apache.fluss.config.FlussConfigUtils.SEQUENCE_GROUP_OPTION_PREFIX;
-import static org.apache.fluss.config.FlussConfigUtils.SEQUENCE_GROUP_OPTION_SUFFIX;
 import static org.apache.fluss.config.FlussConfigUtils.isTableStorageConfig;
 import static org.apache.fluss.flink.FlinkConnectorOptions.AUTO_INCREMENT_FIELDS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
@@ -131,8 +128,6 @@ public class FlinkConversions {
     /** Convert Fluss's table to Flink's table. */
     public static CatalogBaseTable toFlinkTable(TableInfo tableInfo) {
         Map<String, String> newOptions = new HashMap<>(tableInfo.getCustomProperties().toMap());
-        // Legacy custom properties can describe groups that the server never enforced.
-        newOptions.keySet().removeIf(FlussConfigUtils::isSequenceGroupOption);
 
         // put fluss table properties into flink options, to make the properties visible to users
         convertFlussTablePropertiesToFlinkOptions(tableInfo.getProperties().toMap(), newOptions);
@@ -144,6 +139,7 @@ public class FlinkConversions {
 
         Schema schema = tableInfo.getSchema();
         SecondaryIndexOptions.write(schema, newOptions);
+        SequenceGroupOptions.write(schema, newOptions);
 
         // convert aggregation functions to flink options
         for (Schema.Column column : schema.getColumns()) {
@@ -153,13 +149,6 @@ public class FlinkConversions {
             }
         }
 
-        for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
-            String key =
-                    SEQUENCE_GROUP_OPTION_PREFIX
-                            + formatGroupColumns(group.getSequenceColumnNames())
-                            + SEQUENCE_GROUP_OPTION_SUFFIX;
-            newOptions.put(key, formatGroupColumns(group.getProtectedColumnNames()));
-        }
         List<String> physicalColumns = schema.getColumnNames();
         int columnCount =
                 physicalColumns.size()
@@ -254,7 +243,7 @@ public class FlinkConversions {
             }
         }
 
-        addSequenceGroups(schemBuilder, catalogBaseTable.getOptions());
+        SequenceGroupOptions.addToSchema(catalogBaseTable.getOptions(), schemBuilder);
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
         if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {
@@ -811,77 +800,7 @@ public class FlinkConversions {
      * </pre>
      */
     public static List<Schema.SequenceGroup> parseSequenceGroups(Map<String, String> options) {
-        // Retain distinct raw keys until Schema validates duplicate assignments.
-        Map<String, List<String>> sequences = new HashMap<>();
-        for (String key : options.keySet()) {
-            if (FlussConfigUtils.isSequenceGroupOption(key)) {
-                String names =
-                        key.substring(
-                                SEQUENCE_GROUP_OPTION_PREFIX.length(),
-                                key.length() - SEQUENCE_GROUP_OPTION_SUFFIX.length());
-                sequences.put(key, splitColumns(names, key, "sequence columns"));
-            }
-        }
-        if (sequences.isEmpty()) {
-            return Collections.emptyList();
-        }
-        List<Schema.SequenceGroup> groups = new ArrayList<>(sequences.size());
-        List<String> keys = new ArrayList<>(sequences.keySet());
-        keys.sort(Comparator.comparing(key -> String.join(",", sequences.get(key))));
-        for (String key : keys) {
-            groups.add(
-                    new Schema.SequenceGroup(
-                            sequences.get(key),
-                            splitColumns(options.get(key), key, "protected columns")));
-        }
-        return groups;
-    }
-
-    private static void addSequenceGroups(
-            Schema.Builder schemaBuilder, Map<String, String> options) {
-        for (Schema.SequenceGroup group : parseSequenceGroups(options)) {
-            for (String column : group.getSequenceColumnNames()) {
-                String aggKey = "fields." + column + ".agg";
-                if (options.containsKey(aggKey)) {
-                    throw new IllegalArgumentException(
-                            "Option '" + aggKey + "' is not supported for a sequence column.");
-                }
-            }
-            schemaBuilder.sequenceGroup(
-                    group.getSequenceColumnNames(), group.getProtectedColumnNames());
-        }
-    }
-
-    private static String formatGroupColumns(List<String> columns) {
-        for (String column : columns) {
-            if (column.isEmpty() || column.contains(",") || !column.equals(column.trim())) {
-                throw new IllegalArgumentException(
-                        "Column '"
-                                + column
-                                + "' cannot be represented in a Flink sequence group option.");
-            }
-        }
-        return String.join(",", columns);
-    }
-
-    /**
-     * Splits a comma-separated list of column names, rejecting empty names.
-     *
-     * @param description names the parsed list in the rejection message
-     */
-    private static List<String> splitColumns(String value, String key, String description) {
-        List<String> columns = new ArrayList<>();
-        for (String column : value.split(",", -1)) {
-            String trimmed = column.trim();
-            if (trimmed.isEmpty()) {
-                throw new IllegalArgumentException(
-                        String.format(
-                                "Invalid option '%s': the %s must not be empty.",
-                                key, description));
-            }
-            columns.add(trimmed);
-        }
-        return columns;
+        return SequenceGroupOptions.parse(options);
     }
 
     /**

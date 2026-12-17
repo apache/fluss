@@ -3,6 +3,9 @@ title: Primary Key Table
 sidebar_position: 1
 ---
 
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
 # Primary Key Table
 
 ## Basic Concept
@@ -74,25 +77,33 @@ follows:
 | 1 | 2.0 | t1 |
 | 2 | 3.0 | t2 |
 
-### Handling out-of-order updates with sequence groups
+## Sequence Groups
 
-Partial update keeps the last written value of each column, whether or not it is actually the newest record. When
-several writers update the same row — a payment stream and a shipping stream, say — an out-of-order write silently
-overwrites values that are already newer.
+When multiple writers update the same primary-key row, the default merge engine keeps the last value written
+to each column. If writes arrive out of order, both full-row upserts and partial-column updates can silently
+overwrite newer data.
 
-A **sequence group** puts one or more columns under the order of a *sequence column*, so that those columns only take
-an incoming value when the sequence column is not older than the stored one. Every group is arbitrated on its own, so
-within a single write one group may move forward while another does not.
+A **sequence group** protects a set of columns by comparing the incoming and stored values of one or more
+sequence columns. Fluss evaluates each group independently. For example, a single write can update the payment
+status of an order while leaving a newer shipping status intact.
+
+:::warning
 
 Upgrade all TabletServers and the CoordinatorServer before declaring sequence groups. Older servers
 must not serve tables with sequence groups, including after a rollback.
 
-#### Define a sequence group
+:::
 
-A sequence group is declared with the `'fields.<sequence-column>.sequence-group'` property, whose value lists the
-columns it protects:
+### Defining a Sequence Group
 
-```sql title="Flink SQL"
+In this example, `pay_time` protects `pay_status`, and `ship_time` protects `ship_status`.
+
+<Tabs>
+<TabItem value="flink-sql" label="Flink SQL" default>
+
+Use `fields.<sequence-columns>.sequence-group` to list the protected columns, separated by commas.
+
+```sql
 CREATE TABLE orders (
     order_id    BIGINT,
     pay_status  STRING,
@@ -104,7 +115,33 @@ CREATE TABLE orders (
     'fields.pay_time.sequence-group'  = 'pay_status',
     'fields.ship_time.sequence-group' = 'ship_status'
 );
+```
 
+</TabItem>
+<TabItem value="java-client" label="Java API">
+
+```java
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.types.DataTypes;
+
+Schema schema = Schema.newBuilder()
+        .column("order_id", DataTypes.BIGINT())
+        .column("pay_status", DataTypes.STRING())
+        .column("pay_time", DataTypes.BIGINT())
+        .column("ship_status", DataTypes.STRING())
+        .column("ship_time", DataTypes.BIGINT())
+        .primaryKey("order_id")
+        .sequenceGroup("pay_time", "pay_status")
+        .sequenceGroup("ship_time", "ship_status")
+        .build();
+```
+
+</TabItem>
+</Tabs>
+
+The following writes show how each group advances independently:
+
+```sql
 INSERT INTO orders VALUES (1, 'paid', 100, 'shipped', 100);
 
 -- pay_time moves forward while ship_time falls behind,
@@ -129,7 +166,7 @@ SELECT * FROM orders;
 +----------+------------+----------+-------------+-----------+
 ```
 
-#### Use multiple sequence columns
+### Composite Sequence Columns
 
 Naming more than one sequence column declares a composite sequence key. The columns are compared in the declared
 order, and the first one that differs decides:
@@ -144,7 +181,7 @@ CREATE TABLE T (
 ) WITH ('fields.epoch,ts.sequence-group' = 'v');
 ```
 
-#### Update and delete behavior
+### Update and Delete Behavior
 
 - A group takes the incoming values when its sequence columns are **not older** than the stored ones. Equal sequences
   advance, so a replayed record still refreshes the group.
@@ -168,7 +205,7 @@ CREATE TABLE T (
   every sequence group rejects the update. For a new key, this can insert a row with all non-key
   columns set to `NULL`. Use a partial update to preserve columns outside the writer's target list.
 
-#### Limitations
+### Limitations
 
 Only the [Default Merge Engine](../merge-engines/default.md) supports sequence groups, for both full-row and
 partial-column writes. Fluss rejects sequence groups on Log Tables and on Primary Key Tables that use
@@ -190,6 +227,7 @@ A table is rejected at creation when:
   `DATE`, `TIME`, `TIMESTAMP`, and `TIMESTAMP_LTZ`. `ARRAY`, `MAP`, `ROW`, and `VARIANT` are not supported;
 - a primary key or auto-increment column is used as a sequence or protected column;
 - a sequence column is also a protected column;
+- all sequence columns in a group are nullable, but a protected column in that group is `NOT NULL`;
 - a column is listed more than once within a group or belongs to multiple groups.
 
 ## Merge Engines

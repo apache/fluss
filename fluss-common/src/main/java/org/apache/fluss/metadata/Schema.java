@@ -765,8 +765,9 @@ public final class Schema implements Serializable {
     /**
      * A sequence group, relating an ordered list of sequence columns to the columns they protect.
      *
-     * <p>The order of the sequence columns is semantically significant because it defines the
-     * composite comparison key.
+     * <p>{@code sequenceColumnNames} defines the composite comparison key in declaration order.
+     * Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration order,
+     * which matters for equality and hashing.
      *
      * @since 1.1
      */
@@ -782,10 +783,15 @@ public final class Schema implements Serializable {
             checkNotNull(protectedColumns, "Protected columns must not be null.");
             checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
             checkArgument(!protectedColumns.isEmpty(), "Protected columns must not be empty.");
-            sequenceColumns.forEach(
-                    name -> checkNotNull(name, "A sequence column name must not be null."));
-            protectedColumns.forEach(
-                    name -> checkNotNull(name, "A protected column name must not be null."));
+            Set<String> assignedColumns = new HashSet<>();
+            for (String name : sequenceColumns) {
+                checkNotNull(name, "A sequence column name must not be null.");
+                checkUniqueAssignment(assignedColumns, name);
+            }
+            for (String name : protectedColumns) {
+                checkNotNull(name, "A protected column name must not be null.");
+                checkUniqueAssignment(assignedColumns, name);
+            }
             this.sequenceColumnNames =
                     Collections.unmodifiableList(new ArrayList<>(sequenceColumns));
             this.protectedColumnNames =
@@ -1293,7 +1299,7 @@ public final class Schema implements Serializable {
     private static void checkUniqueAssignment(Set<String> assignedColumns, String name) {
         checkArgument(
                 assignedColumns.add(name),
-                "Column '%s' is assigned more than once across sequence group roles.",
+                "Column '%s' is assigned more than once in sequence groups.",
                 name);
     }
 

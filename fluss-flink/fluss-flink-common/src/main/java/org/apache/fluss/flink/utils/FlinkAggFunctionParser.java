@@ -57,6 +57,10 @@ public class FlinkAggFunctionParser {
     private static final String AGG_SUFFIX = ".agg";
     private static final String IGNORE_RETRACT_SUFFIX = ".ignore-retract";
 
+    static String aggFunctionKey(String columnName) {
+        return AGG_PREFIX + columnName + AGG_SUFFIX;
+    }
+
     /** Whether an option configures field-level retract behavior. */
     public static boolean isIgnoreRetractOption(String key) {
         return key.startsWith(AGG_PREFIX)
@@ -78,7 +82,7 @@ public class FlinkAggFunctionParser {
             String columnName, DataType dataType, Configuration options) {
 
         // Check column-level configuration: fields.<column>.agg
-        String columnFuncKey = AGG_PREFIX + columnName + AGG_SUFFIX;
+        String columnFuncKey = aggFunctionKey(columnName);
         String ignoreRetractKey = AGG_PREFIX + columnName + IGNORE_RETRACT_SUFFIX;
         boolean hasIgnoreRetract = options.containsKey(ignoreRetractKey);
         if (!options.containsKey(columnFuncKey) && !hasIgnoreRetract) {
@@ -134,7 +138,7 @@ public class FlinkAggFunctionParser {
     public static void formatAggFunctionToOptions(
             String columnName, AggFunction aggFunction, Map<String, String> options) {
         // Set function name
-        String funcKey = AGG_PREFIX + columnName + AGG_SUFFIX;
+        String funcKey = aggFunctionKey(columnName);
         // funcName has already in lower case
         String funcName = aggFunction.getType().toString();
         options.put(funcKey, funcName);
