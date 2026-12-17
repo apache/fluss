@@ -207,7 +207,7 @@ public class FlinkSourceEnumerator
     // Lazily instantiated or mutable fields.
     private Connection connection;
     private Admin flussAdmin;
-    private BucketOffsetsRetriever bucketOffsetsRetriever;
+    private BucketOffsetsRetrieverImpl bucketOffsetsRetriever;
     private TableInfo tableInfo;
 
     // This flag will be marked as true if periodically partition discovery is disabled AND the
@@ -1227,12 +1227,14 @@ public class FlinkSourceEnumerator
         }
 
         if (!bucketsNeedInitOffset.isEmpty()) {
+            BucketOffsetsRetriever retriever =
+                    bucketOffsetsRetriever.forPartition(tableInfo.getTableId(), partitionId);
             Map<Integer, Long> startingOffsets =
                     effectiveStartingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                            partitionName, bucketsNeedInitOffset, retriever);
             Map<Integer, Long> stoppingOffsets =
                     stoppingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                            partitionName, bucketsNeedInitOffset, retriever);
             for (Integer bucketId : bucketsNeedInitOffset) {
                 Long startingOffset = startingOffsets.get(bucketId);
                 Long stoppingOffset = stoppingOffsets.get(bucketId);

@@ -17,10 +17,13 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
+import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.server.metadata.SystemTables;
@@ -174,6 +177,32 @@ class ConsumerGroupAdminITCase extends ClientToServerITCaseBase {
         assertThat(listed)
                 .containsEntry(new TableBucket(2L, 10L, 0), new OffsetMetadata(200L, "p10"))
                 .containsEntry(new TableBucket(2L, 20L, 1), new OffsetMetadata(301L, "p20"));
+    }
+
+    @Test
+    void testCommittedOffsetsUseDiscoveredIdsWithoutTableLookup() throws Exception {
+        String groupId = uniqueGroupId("discovered-ids");
+        Map<TableBucket, OffsetMetadata> offsets = new HashMap<>();
+        offsets.put(new TableBucket(2L, 10L, 0), new OffsetMetadata(42L));
+        offsets.put(new TableBucket(2L, 20L, 0), new OffsetMetadata(7L));
+        offsets.put(new TableBucket(3L, 0), new OffsetMetadata(15L));
+        admin.alterConsumerGroupOffsets(groupId, offsets).all().get();
+
+        // No table exists at this path. Each lookup must use its own discovery result, even
+        // if a later discovery sees the same partition name with a different ID.
+        BucketOffsetsRetrieverImpl retriever =
+                new BucketOffsetsRetrieverImpl(admin, TablePath.of("db", "missing_table"));
+        OffsetsInitializer.BucketOffsetsRetriever first = retriever.forPartition(2L, 10L);
+        OffsetsInitializer.BucketOffsetsRetriever second = retriever.forPartition(2L, 20L);
+        assertThat(first.committedOffsets(groupId, "pt", Collections.singleton(0)))
+                .containsEntry(0, 42L);
+        assertThat(second.committedOffsets(groupId, "pt", Collections.singleton(0)))
+                .containsEntry(0, 7L);
+        assertThat(
+                        retriever
+                                .forPartition(3L, null)
+                                .committedOffsets(groupId, null, Collections.singleton(0)))
+                .containsEntry(0, 15L);
     }
 
     @Test
