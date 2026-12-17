@@ -56,7 +56,7 @@ class IndexSendBufferTest {
         assertThat(mixed.tryRetire()).isTrue();
         buffer.removeWindowBatches(Collections.singleton(mixed));
         assertThat(buffer.budget().reservedBytes()).isEqualTo(64);
-        assertThat(buffer.removeClaimedBatch(claim)).isTrue();
+        assertThat(buffer.completeClaimedBatch(claim)).isTrue();
         assertThat(buffer.budget().reservedBytes()).isZero();
         assertThat(scheduled).containsExactly(TARGET, new TableBucket(2L, 1));
     }
@@ -86,14 +86,14 @@ class IndexSendBufferTest {
             IndexBatch batch = buffer.tryClaimHead(healthy);
             assertThat(batch).isNotNull();
             assertThat(batch.window).isSameAs(window);
-            assertThat(buffer.removeClaimedBatch(batch)).isTrue();
+            assertThat(buffer.completeClaimedBatch(batch)).isTrue();
         }
         clock.advanceTime(10, TimeUnit.MILLISECONDS);
         assertThat(buffer.tryClaimHead(TARGET)).isSameAs(failed);
-        assertThat(buffer.removeClaimedBatch(failed)).isTrue();
+        assertThat(buffer.completeClaimedBatch(failed)).isTrue();
         IndexBatch last = buffer.tryClaimHead(TARGET);
         assertThat(last.window).isSameAs(tail);
-        assertThat(buffer.removeClaimedBatch(last)).isTrue();
+        assertThat(buffer.completeClaimedBatch(last)).isTrue();
         assertThat(buffer.budget().reservedBytes()).isZero();
     }
 
@@ -110,7 +110,7 @@ class IndexSendBufferTest {
         assertThat(buffer.budget().reservedBytes()).isEqualTo(128);
         assertThat(buffer.scheduleRetry(first)).isFalse();
         assertThat(buffer.budget().reservedBytes()).isEqualTo(64);
-        assertThat(buffer.removeClaimedBatch(next)).isTrue();
+        assertThat(buffer.completeClaimedBatch(next)).isTrue();
         assertThat(buffer.budget().reservedBytes()).isZero();
     }
 }

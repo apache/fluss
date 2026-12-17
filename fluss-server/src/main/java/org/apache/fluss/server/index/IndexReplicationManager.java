@@ -57,7 +57,12 @@ import java.util.concurrent.locks.LockSupport;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
-/** Owns node-wide routing, worker pools and payload admission. */
+/**
+ * Lock order: lifecycleLock precedes the coordinator, bufferLock and window locks. bufferLock may
+ * nest a window lock. Retry state and budget locks are leaves. Call budget.release and
+ * scheduleBucket outside bufferLock. Run capacityListener outside the budget lock and
+ * onWindowComplete outside the window lock so callbacks cannot invert the lock order.
+ */
 @Internal
 @ThreadSafe
 public final class IndexReplicationManager implements AutoCloseable {
@@ -279,6 +284,8 @@ public final class IndexReplicationManager implements AutoCloseable {
         long deadlineNanos =
                 System.nanoTime()
                         + TimeUnit.MILLISECONDS.toNanos(IndexSender.DEFAULT_SHUTDOWN_TIMEOUT_MS);
+        // Signal readers first to stop new polls while the sender drains. Time spent closing
+        // the sender counts against the reader deadline, so shutdown gets no second wait window.
         for (ReplicatorWorker worker : workers) {
             worker.initiateShutdown();
             worker.wakeup();

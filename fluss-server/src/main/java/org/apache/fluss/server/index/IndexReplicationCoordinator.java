@@ -30,7 +30,7 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /** Coordinates read admission and contended buffer capacity across all reader workers. */
 final class IndexReplicationCoordinator {
     private final int maxAdmittedReplicators;
-    private final Set<IndexReplicator> admittedReplicators =
+    private final Set<IndexReplicator> readAdmittedReplicators =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private final LinkedHashMap<Long, LinkedHashSet<IndexReplicator>> readWaitersByTable =
             new LinkedHashMap<>();
@@ -50,11 +50,12 @@ final class IndexReplicationCoordinator {
         if (replicator.isClosed()) {
             return false;
         }
-        if (admittedReplicators.contains(replicator)) {
+        if (readAdmittedReplicators.contains(replicator)) {
             return true;
         }
-        if (readWaitersByTable.isEmpty() && admittedReplicators.size() < maxAdmittedReplicators) {
-            return admittedReplicators.add(replicator);
+        if (readWaitersByTable.isEmpty()
+                && readAdmittedReplicators.size() < maxAdmittedReplicators) {
+            return readAdmittedReplicators.add(replicator);
         }
         readWaitersByTable
                 .computeIfAbsent(
@@ -70,7 +71,7 @@ final class IndexReplicationCoordinator {
             if (capacityContended && isWaitingLocked(replicator)) {
                 return;
             }
-            if (!admittedReplicators.remove(replicator)) {
+            if (!readAdmittedReplicators.remove(replicator)) {
                 long id = replicator.sourceBucket().getTableId();
                 Set<IndexReplicator> waiting = readWaitersByTable.get(id);
                 if (waiting != null && waiting.remove(replicator) && waiting.isEmpty()) {
@@ -87,7 +88,7 @@ final class IndexReplicationCoordinator {
                     readWaitersByTable.put(tableId, queue);
                 }
                 if (!candidate.isClosed()) {
-                    admittedReplicators.add(candidate);
+                    readAdmittedReplicators.add(candidate);
                     next = candidate;
                     break;
                 }
@@ -119,34 +120,36 @@ final class IndexReplicationCoordinator {
         return true;
     }
 
-    void onCapacityBlocked(IndexReplicator wait) {
+    void onCapacityBlocked(IndexReplicator replicator) {
         IndexReplicator wake;
         synchronized (this) {
-            if (wait.isClosed()) {
+            if (replicator.isClosed()) {
                 return;
             }
             capacityWaitsByTable
                     .computeIfAbsent(
-                            wait.sourceBucket().getTableId(), ignored -> new LinkedHashSet<>())
-                    .add(wait);
+                            replicator.sourceBucket().getTableId(),
+                            ignored -> new LinkedHashSet<>())
+                    .add(replicator);
             capacityContended = true;
             if (protectedForBuild) {
-                clearSelectionLocked(wait);
+                clearSelectionLocked(replicator);
             }
             wake = selectCapacityWaiterLocked();
         }
         wake(wake);
     }
 
-    void removeWaits(IndexReplicator replicator) {
-        finishCapacityTurn(replicator, false, false);
+    void removeReplicatorWaits(IndexReplicator replicator) {
+        completeCapacityWait(replicator, /* turnCompleted= */ false, /* requeue= */ false);
     }
 
-    void finishCapacityTurn(IndexReplicator replicator, boolean more) {
-        finishCapacityTurn(replicator, true, more);
+    void finishCapacityTurn(IndexReplicator replicator, boolean hasMoreBlockedWork) {
+        completeCapacityWait(replicator, /* turnCompleted= */ true, hasMoreBlockedWork);
     }
 
-    private void finishCapacityTurn(IndexReplicator replicator, boolean completed, boolean more) {
+    private void completeCapacityWait(
+            IndexReplicator replicator, boolean turnCompleted, boolean requeue) {
         if (!capacityContended) {
             return;
         }
@@ -157,8 +160,8 @@ final class IndexReplicationCoordinator {
             if (table == null || !table.remove(replicator)) {
                 return;
             }
-            boolean rotate = completed && nextCapacityWaiter == replicator && protectedForBuild;
-            if (more) {
+            boolean rotate = turnCompleted && nextCapacityWaiter == replicator && protectedForBuild;
+            if (requeue) {
                 table.add(replicator);
             }
             if (table.isEmpty()) {
@@ -185,7 +188,7 @@ final class IndexReplicationCoordinator {
             if (protectedForBuild) {
                 protectedForBuild = false;
                 // Other completed reads may be waiting only for this protected build to end.
-                for (IndexReplicator reader : admittedReplicators) {
+                for (IndexReplicator reader : readAdmittedReplicators) {
                     if (reader != replicator) {
                         reader.wakeup();
                     }
@@ -195,7 +198,7 @@ final class IndexReplicationCoordinator {
     }
 
     @Nullable
-    IndexReplicator refreshCapacityWaiter() {
+    IndexReplicator selectNextCapacityWaiter() {
         if (!capacityContended) {
             return null;
         }

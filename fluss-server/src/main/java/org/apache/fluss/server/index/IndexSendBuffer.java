@@ -131,7 +131,9 @@ final class IndexSendBuffer {
         return null;
     }
 
-    boolean removeClaimedBatch(IndexBatch batch) {
+    // Retirement may have detached the batch (wasClaimed == false). The sender still owns
+    // the reservation and must release it even when there is no queue entry to complete.
+    boolean completeClaimedBatch(IndexBatch batch) {
         TableBucket bucket = batch.targetBucket;
         boolean wasClaimed;
         boolean more;
@@ -170,7 +172,7 @@ final class IndexSendBuffer {
             return false;
         }
         if (!active) {
-            removeClaimedBatch(batch);
+            completeClaimedBatch(batch);
             return false;
         }
         bucketScheduler.scheduleBucket(bucket, delayNanos);
@@ -192,6 +194,8 @@ final class IndexSendBuffer {
         ready.forEach(this::scheduleNow);
     }
 
+    // Retirement releases only unclaimed batches. The sender releases a detached claim
+    // in completeClaimedBatch or when scheduleRetry finds that the claim is gone.
     @GuardedBy("bufferLock")
     private long removeWindowBatch(
             TableBucket bucket, IndexReplicationWindow window, Set<TableBucket> ready) {
@@ -222,7 +226,7 @@ final class IndexSendBuffer {
                 }
             }
         }
-        claims.forEach(this::removeClaimedBatch);
+        claims.forEach(this::completeClaimedBatch);
     }
 
     /** All queue operations are guarded by the enclosing buffer lock. */

@@ -273,7 +273,7 @@ class IndexReplicatorAndSchedulerTest {
         ack(2);
         IndexBatch late = claim(3);
         old.close();
-        buffer.removeClaimedBatch(late);
+        buffer.completeClaimedBatch(late);
         late.window.onBatchAcked();
         IndexReplicator replacement = start(wal, 0);
         worker.markReady(old);
@@ -539,7 +539,7 @@ class IndexReplicatorAndSchedulerTest {
         for (int id = 0; id < INDEX_BUCKETS; id++) {
             IndexBatch batch = buffer.tryClaimHead(new TableBucket(table, id));
             if (batch != null) {
-                assertThat(buffer.removeClaimedBatch(batch)).isTrue();
+                assertThat(buffer.completeClaimedBatch(batch)).isTrue();
                 batch.window.onBatchAcked();
                 found = true;
             }

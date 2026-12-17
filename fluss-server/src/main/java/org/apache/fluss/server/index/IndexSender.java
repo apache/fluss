@@ -318,7 +318,7 @@ final class IndexSender implements AutoCloseable {
             Map<Tuple2<Integer, Long>, List<IndexBatch>> batchesByServerAndTable) {
         TableBucket bucket = batch.targetBucket;
         if (closed || !batch.window.isActive()) {
-            sendBuffer.removeClaimedBatch(batch);
+            sendBuffer.completeClaimedBatch(batch);
             return;
         }
         try {
@@ -358,7 +358,7 @@ final class IndexSender implements AutoCloseable {
                     if (batch.window.isActive()) {
                         return false;
                     }
-                    sendBuffer.removeClaimedBatch(batch);
+                    sendBuffer.completeClaimedBatch(batch);
                     return true;
                 });
         if (batches.isEmpty()) {
@@ -382,7 +382,7 @@ final class IndexSender implements AutoCloseable {
             }
         }
         if (!send) {
-            batches.forEach(sendBuffer::removeClaimedBatch);
+            batches.forEach(sendBuffer::completeClaimedBatch);
             return;
         }
         long startNanos = System.nanoTime();
@@ -427,7 +427,7 @@ final class IndexSender implements AutoCloseable {
                 ExceptionUtils.rethrowIfFatalErrorOrOOM(cause);
             }
             if (closed) {
-                batches.forEach(sendBuffer::removeClaimedBatch);
+                batches.forEach(sendBuffer::completeClaimedBatch);
                 return;
             }
             long elapsed = System.nanoTime() - startNanos;
@@ -451,7 +451,7 @@ final class IndexSender implements AutoCloseable {
                 handleBucketResults(batches, response);
             }
         } catch (Error fatal) {
-            batches.forEach(sendBuffer::removeClaimedBatch);
+            batches.forEach(sendBuffer::completeClaimedBatch);
             // Shutdown waits for this callback and may also join the sending thread.
             CompletableFuture.runAsync(() -> fatalErrorHandler.onFatalError(fatal));
         } finally {
@@ -479,7 +479,7 @@ final class IndexSender implements AutoCloseable {
                         batch.window.windowEndOffset,
                         result == null ? "missing response" : ApiError.fromErrorMessage(result));
                 retry(batch);
-            } else if (sendBuffer.removeClaimedBatch(batch)) {
+            } else if (sendBuffer.completeClaimedBatch(batch)) {
                 acknowledged.add(batch);
             }
         }
@@ -492,7 +492,7 @@ final class IndexSender implements AutoCloseable {
 
     private void retry(IndexBatch batch) {
         if (closed) {
-            sendBuffer.removeClaimedBatch(batch);
+            sendBuffer.completeClaimedBatch(batch);
         } else if (sendBuffer.scheduleRetry(batch)) {
             onRetry.accept(batch.window.sourceBucket);
         }

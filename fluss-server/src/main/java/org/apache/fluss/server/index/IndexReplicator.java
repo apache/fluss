@@ -48,8 +48,9 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * One leader run. The reader owns selection and decoding; sender callbacks share its progress
- * fence.
+ * One reader selects and decodes reads for a leader term. Sender callbacks enqueue ACKs in {@code
+ * completedWindows} and wake the reader without taking {@code lifecycleLock}. Only {@link
+ * #poll(boolean)} applies ACKs and advances {@code ackedOffset}.
  */
 @Internal
 @ThreadSafe
@@ -62,6 +63,7 @@ public final class IndexReplicator implements AutoCloseable {
     }
 
     private static final Logger LOG = LoggerFactory.getLogger(IndexReplicator.class);
+    private static final long NO_SOURCE_FAILURE_OFFSET = -1L;
     private static final long PAYLOAD_RETENTION_TARGET_NS = TimeUnit.SECONDS.toNanos(10);
     static final long REQUEST_TIMEOUT_MS = 30000L;
     private final IndexSourceReader sourceReader;
@@ -79,7 +81,7 @@ public final class IndexReplicator implements AutoCloseable {
             new ConcurrentLinkedQueue<>();
     final List<IndexReplicationState> indexes;
     final IndexReplicationRetryState sourceRetry;
-    private long sourceFailureOffset = -1L;
+    private long sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
 
     private boolean asyncTurnOwed;
     // A waiting replicator may be granted a slot before its next poll.
@@ -92,9 +94,9 @@ public final class IndexReplicator implements AutoCloseable {
             IndexSourceReader reader,
             List<IndexReplicationEncoder> encoders,
             Map<String, IndexReplicationMetricGroup.Source> metrics,
-            IndexSendBuffer buffer,
-            LogRecordReadContext context,
-            long start,
+            IndexSendBuffer sendBuffer,
+            LogRecordReadContext readContext,
+            long startOffset,
             int readTargetBytes,
             IndexProgressListener listener,
             IndexReplicationCoordinator coordinator,
@@ -105,8 +107,8 @@ public final class IndexReplicator implements AutoCloseable {
             long maxTransportRequestBytes,
             Runnable onClose) {
         sourceReader = reader;
-        sendBuffer = buffer;
-        readContext = context;
+        this.sendBuffer = sendBuffer;
+        this.readContext = readContext;
         sourceReadTargetBytes = readTargetBytes;
         progressListener = listener;
         this.coordinator = coordinator;
@@ -120,7 +122,7 @@ public final class IndexReplicator implements AutoCloseable {
             states.add(
                     new IndexReplicationState(
                             encoder,
-                            start,
+                            startOffset,
                             new IndexReplicationRetryState(backoff, clock),
                             metrics.get(encoder.indexTable.getIndexName())));
         }
@@ -156,7 +158,10 @@ public final class IndexReplicator implements AutoCloseable {
         }
     }
 
-    /** Fences callbacks before retiring this leader term. */
+    /**
+     * Setting {@code closed} under {@code lifecycleLock} excludes concurrent polling, so late ACKs
+     * cannot advance progress. Unregistration runs outside the lock.
+     */
     @Override
     public void close() {
         boolean unregister = false;
@@ -179,8 +184,8 @@ public final class IndexReplicator implements AutoCloseable {
 
     private void closeResources() {
         completedWindows.clear();
-        coordinator.removeWaits(this);
-        releaseRead();
+        coordinator.removeReplicatorWaits(this);
+        releaseReadSlot();
         List<IndexReplicationWindow> retiring = new ArrayList<>();
         for (IndexReplicationState state : indexes) {
             IndexReplicationWindow window = state.inFlightWindow;
@@ -226,6 +231,10 @@ public final class IndexReplicator implements AutoCloseable {
         return !closed && sourceRetry.remainingDelayNanos() == 0;
     }
 
+    /**
+     * Only RETRY_STARTED consumes retryTurnOwed. RETRY_RESUMED continues the same read.
+     * HEALTHY_WITH_DEFERRED_RETRY adds the replicator to deferredRetryReplicators.
+     */
     enum PollResult {
         IDLE,
         RETRY_DEFERRED,
@@ -254,7 +263,6 @@ public final class IndexReplicator implements AutoCloseable {
                 if (!consumePendingRead(pending)) {
                     return PollResult.IDLE;
                 }
-                // A retry consumes its turn only when the read starts.
                 return pending.plan.isRetry ? PollResult.RETRY_RESUMED : PollResult.HEALTHY;
             }
             if (sendBuffer.budget().requestCapacityWakeupIfInsufficient(1)) {
@@ -268,11 +276,11 @@ public final class IndexReplicator implements AutoCloseable {
             boolean retryDeferred =
                     !preferRetry
                             && (plan == null || plan.indexes.size() < indexes.size())
-                            && hasFailure()
+                            && hasAnyFailure()
                             && hasEligibleRetry(highWatermark);
             if (plan == null) {
                 if (readRequested && !retryDeferred) {
-                    releaseRead();
+                    releaseReadSlot();
                 }
                 return retryDeferred ? PollResult.RETRY_DEFERRED : PollResult.IDLE;
             }
@@ -303,15 +311,16 @@ public final class IndexReplicator implements AutoCloseable {
 
     @Nullable
     private ReadPlan planRead(long highWatermark, boolean isRetry) {
-        // Healthy in-flight windows extend coverage without advancing ACKs. The slowest SYNC
-        // indexes bound where SYNC reads start. All SYNC indexes bound where ASYNC reads end.
+        // The slowest SYNC indexes bound SYNC starts. ASYNC reads stop at the least SYNC coverage.
+        // Healthy windows extend coverage, but only ACKs count toward recovery, so all-index
+        // progress cannot pass the slowest SYNC acknowledgement.
         long syncStartLimit = syncStartLimit();
         long asyncEndLimit = asyncEndLimit(highWatermark);
 
         long syncStart = Long.MAX_VALUE;
         long asyncStart = Long.MAX_VALUE;
         for (IndexReplicationState index : indexes) {
-            if (!eligible(index, highWatermark, isRetry)) {
+            if (!isEligibleForRead(index, highWatermark, isRetry)) {
                 continue;
             }
             if (index.encoder.isSync()) {
@@ -334,7 +343,7 @@ public final class IndexReplicator implements AutoCloseable {
         for (IndexReplicationState index : indexes) {
             if (index.encoder.isSync() == readSync
                     && index.ackedOffset == start
-                    && eligible(index, highWatermark, isRetry)) {
+                    && isEligibleForRead(index, highWatermark, isRetry)) {
                 end = Math.min(end, index.retryWindowEndOffset);
                 selectedIndexes.add(index);
             }
@@ -347,7 +356,7 @@ public final class IndexReplicator implements AutoCloseable {
         long asyncLimit = asyncEndLimit(highWatermark);
         for (int i = 0; i < indexes.size(); i++) {
             IndexReplicationState index = indexes.get(i);
-            if (eligible(index, highWatermark, true)
+            if (isEligibleForRead(index, highWatermark, true)
                     && (index.encoder.isSync()
                             ? index.ackedOffset <= syncLimit
                             : index.ackedOffset < asyncLimit)) {
@@ -385,12 +394,13 @@ public final class IndexReplicator implements AutoCloseable {
         return limit;
     }
 
-    private boolean eligible(IndexReplicationState index, long highWatermark, boolean isRetry) {
+    private boolean isEligibleForRead(
+            IndexReplicationState index, long highWatermark, boolean isRetry) {
         return index.canRead(highWatermark)
                 && (sourceRetry.hasFailure() || index.retry.hasFailure()) == isRetry;
     }
 
-    boolean hasFailure() {
+    boolean hasAnyFailure() {
         if (sourceRetry.hasFailure()) {
             return true;
         }
@@ -463,11 +473,11 @@ public final class IndexReplicator implements AutoCloseable {
             }
             if (pending.plan.startOffset <= sourceFailureOffset
                     && result.nextOffset() > sourceFailureOffset) {
-                sourceFailureOffset = -1L;
+                sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
                 sourceRetry.reset();
             }
             if (pending.blocked == null || pending.blocked.isEmpty()) {
-                releaseRead();
+                releaseReadSlot();
             }
             return true;
         } catch (RuntimeException failure) {
@@ -527,9 +537,9 @@ public final class IndexReplicator implements AutoCloseable {
         }
         sourceFailureOffset = Math.max(plan.startOffset, sourceFailureOffset);
         sourceRetry.onFailure();
-        coordinator.removeWaits(this);
+        coordinator.removeReplicatorWaits(this);
         onRetry.run();
-        releaseRead();
+        releaseReadSlot();
         LOG.warn(
                 "Failed to read or decode {} at offset {}",
                 sourceBucket(),
@@ -537,7 +547,7 @@ public final class IndexReplicator implements AutoCloseable {
                 failure);
     }
 
-    private void releaseRead() {
+    private void releaseReadSlot() {
         pendingRead = null;
         readRequested = false;
         coordinator.releaseReadSlot(this);
@@ -676,7 +686,7 @@ public final class IndexReplicator implements AutoCloseable {
 
     private void applyWindowCompletion(
             IndexReplicationState state, IndexReplicationWindow window, long bytes) {
-        state.onWindowComplete(window.windowEndOffset);
+        state.markWindowAcked(window.windowEndOffset);
         asyncTurnOwed = state.encoder.isSync();
         state.metrics.onProgress(state.ackedOffset, bytes);
         progressListener.onProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
@@ -705,16 +715,16 @@ public final class IndexReplicator implements AutoCloseable {
 
         private IndexReplicationState(
                 IndexReplicationEncoder encoder,
-                long start,
+                long startOffset,
                 IndexReplicationRetryState retry,
                 IndexReplicationMetricGroup.Source metrics) {
             this.encoder = encoder;
-            ackedOffset = start;
+            ackedOffset = startOffset;
             this.retry = retry;
             this.metrics = metrics;
         }
 
-        void onWindowComplete(long endOffset) {
+        void markWindowAcked(long endOffset) {
             ackedOffset = endOffset;
             inFlightWindow = null;
             if (ackedOffset >= retryWindowEndOffset) {

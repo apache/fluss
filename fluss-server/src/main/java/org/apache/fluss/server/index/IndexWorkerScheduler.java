@@ -108,9 +108,9 @@ final class IndexWorkerScheduler {
 
     boolean poll() {
         drainPendingEvents();
-        finishRound();
-        startRound();
-        IndexReplicator preferred = coordinator.refreshCapacityWaiter();
+        maybeCompleteTableRound();
+        maybeStartTableRound();
+        IndexReplicator preferred = coordinator.selectNextCapacityWaiter();
         if (preferred != null && !isRegistered(preferred)) {
             preferred = null;
         }
@@ -134,7 +134,7 @@ final class IndexWorkerScheduler {
                         table.putIfAbsent(bucket, replicator) == null,
                         "Replicator already registered: %s",
                         bucket);
-                enqueue(replicator);
+                enqueueReady(replicator);
             } else {
                 Map<TableBucket, IndexReplicator> table = replicators.get(tableId);
                 if (table != null && table.remove(bucket, replicator)) {
@@ -151,7 +151,7 @@ final class IndexWorkerScheduler {
             for (Map<TableBucket, IndexReplicator> table : replicators.values()) {
                 for (IndexReplicator replicator : table.values()) {
                     if (!replicator.isClosed()) {
-                        enqueue(replicator);
+                        enqueueReady(replicator);
                     }
                 }
             }
@@ -161,7 +161,7 @@ final class IndexWorkerScheduler {
             if (now - lastTimerSweepNanos >= timerSweepIntervalNanos) {
                 for (IndexReplicator replicator : timedReplicators) {
                     if (isRegistered(replicator)) {
-                        enqueue(replicator);
+                        enqueueReady(replicator);
                     }
                 }
                 timedReplicators.clear();
@@ -174,7 +174,7 @@ final class IndexWorkerScheduler {
                 // Remove before polling so a concurrent wakeup can queue the next turn.
                 it.remove();
                 if (isRegistered(replicator)) {
-                    enqueue(replicator);
+                    enqueueReady(replicator);
                 }
             }
         }
@@ -186,7 +186,7 @@ final class IndexWorkerScheduler {
         return !replicator.isClosed() && table != null && table.get(bucket) == replicator;
     }
 
-    private void enqueue(IndexReplicator replicator) {
+    private void enqueueReady(IndexReplicator replicator) {
         TableBucket bucket = replicator.sourceBucket();
         readyReplicators
                 .computeIfAbsent(bucket.getTableId(), ignored -> new LinkedHashMap<>())
@@ -210,11 +210,11 @@ final class IndexWorkerScheduler {
             deferredRetryReplicators.remove(priority);
         }
         if (priority != null) {
-            enqueue(priority);
+            enqueueReady(priority);
             PollResult result = pollSafely(priority, preferRetry);
             if (result == PollResult.IDLE) {
                 removeReady(priority);
-                finishRound();
+                maybeCompleteTableRound();
             } else if (result == PollResult.RETRY_DEFERRED) {
                 deferredRetryReplicators.add(priority);
             } else {
@@ -253,7 +253,7 @@ final class IndexWorkerScheduler {
                 tableIt.remove();
             }
             remainingTables.remove(table.getKey());
-            finishRound();
+            maybeCompleteTableRound();
         }
         if (progressed == null) {
             return false;
@@ -269,7 +269,7 @@ final class IndexWorkerScheduler {
         }
         try {
             PollResult result = replicator.poll(preferRetry);
-            if (result == PollResult.IDLE && replicator.hasFailure()) {
+            if (result == PollResult.IDLE && replicator.hasAnyFailure()) {
                 timedReplicators.add(replicator);
             }
             return result;
@@ -295,10 +295,10 @@ final class IndexWorkerScheduler {
             if (result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
                 deferredRetryReplicators.add(replicator);
             }
-            startRound();
+            maybeStartTableRound();
             roundHadHealthyWork = true;
             remainingTables.remove(tableId);
-            finishRound();
+            maybeCompleteTableRound();
         }
     }
 
@@ -308,7 +308,7 @@ final class IndexWorkerScheduler {
         }
     }
 
-    private void startRound() {
+    private void maybeStartTableRound() {
         if (!roundOpen && !readyReplicators.isEmpty()) {
             remainingTables.addAll(readyReplicators.keySet());
             roundHadHealthyWork = false;
@@ -316,7 +316,7 @@ final class IndexWorkerScheduler {
         }
     }
 
-    private void finishRound() {
+    private void maybeCompleteTableRound() {
         if (roundOpen && remainingTables.isEmpty()) {
             retryTurnOwed |= roundHadHealthyWork;
             roundOpen = false;
