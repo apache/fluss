@@ -93,6 +93,11 @@ public final class TableDescriptor implements Serializable {
 
         // validate and normalize bucket keys.
         this.tableDistribution = normalizeDistribution(schema, partitionKeys, tableDistribution);
+        if (!partitionKeys.isEmpty()) {
+            for (Schema.Index index : schema.getIndexes()) {
+                IndexTableInfo.validatePartitionedIndex(schema, index);
+            }
+        }
 
         // validate partition keys and bucket keys
         Set<String> columnNames =

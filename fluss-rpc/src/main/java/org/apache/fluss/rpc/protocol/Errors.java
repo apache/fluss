@@ -36,6 +36,8 @@ import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.DeletionVectorsTooLargeException;
 import org.apache.fluss.exception.DiskWriteLockedException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.FencedLeaderEpochException;
@@ -51,6 +53,7 @@ import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidDatabaseException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidProducerIdException;
 import org.apache.fluss.exception.InvalidReplicationFactorException;
@@ -93,6 +96,7 @@ import org.apache.fluss.exception.SecurityTokenException;
 import org.apache.fluss.exception.ServerNotExistException;
 import org.apache.fluss.exception.ServerTagAlreadyExistException;
 import org.apache.fluss.exception.ServerTagNotExistException;
+import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.TableAlreadyExistException;
@@ -346,7 +350,21 @@ public enum Errors {
     BULK_LOAD_INCOMPLETE(
             87, "BulkLoad transaction is incomplete.", BulkLoadIncompleteException::new),
     LOOKUP_LIMIT_EXCEEDED(
-            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new);
+            88, "The lookup candidate limit was exceeded.", LookupLimitExceededException::new),
+    INVALID_KV_MUTATION(89, "The KV mutation is invalid.", InvalidKvMutationException::new),
+    DELETION_VECTORS_NOT_READY(
+            90,
+            "The bucket's deletion vectors are rebuilding, switching to a lake snapshot or"
+                    + " replaying their pending deletes; retry later.",
+            DeletionVectorsNotReadyException::new),
+    STALE_SNAPSHOT(
+            91,
+            "The bucket's deletion vectors cover a newer lake snapshot than the requested one.",
+            StaleSnapshotException::new),
+    DELETION_VECTORS_TOO_LARGE(
+            92,
+            "The bucket's deletion vector masks are larger than one answer may carry.",
+            DeletionVectorsTooLargeException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

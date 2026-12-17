@@ -27,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -36,6 +37,61 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkAggFunctionParser}. */
 class FlinkAggFunctionParserTest {
+
+    @Test
+    void testIgnoreRetractRoundTripAndDefaultFunction() {
+        Configuration options = new Configuration();
+        options.setString("fields.maximum.agg", "max");
+        options.setString("fields.maximum.ignore-retract", "TRUE");
+        AggFunction function =
+                FlinkAggFunctionParser.parseAggFunction("maximum", DataTypes.INT(), options).get();
+        assertThat(function.isIgnoreRetract()).isTrue();
+        Map<String, String> roundTrip = new HashMap<>();
+        FlinkAggFunctionParser.formatAggFunctionToOptions("maximum", function, roundTrip);
+        options.setString("fields.maximum.ignore-retract", "true");
+        assertThat(roundTrip).isEqualTo(options.toMap());
+
+        Configuration onlyRule = new Configuration();
+        onlyRule.setString("fields.value.ignore-retract", "true");
+        AggFunction defaultFunction =
+                FlinkAggFunctionParser.parseAggFunction("value", DataTypes.INT(), onlyRule).get();
+        assertThat(defaultFunction.getType()).isEqualTo(AggFunctionType.LAST_VALUE_IGNORE_NULLS);
+        assertThat(defaultFunction.isIgnoreRetract()).isTrue();
+        onlyRule.setString("fields.value.ignore-retract", "invalid");
+        assertThatThrownBy(
+                        () ->
+                                FlinkAggFunctionParser.parseAggFunction(
+                                        "value", DataTypes.INT(), onlyRule))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.value.ignore-retract");
+
+        Configuration nested = new Configuration();
+        nested.setString("fields.value.agg", "sum");
+        nested.setString("fields.value.sum.ignore-retract", "true");
+        assertThatThrownBy(
+                        () ->
+                                FlinkAggFunctionParser.parseAggFunction(
+                                        "value", DataTypes.INT(), nested))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.value.ignore-retract");
+    }
+
+    @Test
+    void testExplicitFalseIgnoreRetractIsOmitted() {
+        Configuration options = new Configuration();
+        options.setString("fields.value.ignore-retract", "false");
+        assertThat(FlinkAggFunctionParser.parseAggFunction("value", DataTypes.INT(), options))
+                .isEmpty();
+
+        options.setString("fields.value.agg", "sum");
+        AggFunction function =
+                FlinkAggFunctionParser.parseAggFunction("value", DataTypes.INT(), options).get();
+        assertThat(function.isIgnoreRetract()).isFalse();
+        Map<String, String> roundTrip = new HashMap<>();
+        FlinkAggFunctionParser.formatAggFunctionToOptions("value", function, roundTrip);
+        assertThat(roundTrip)
+                .containsExactlyEntriesOf(Collections.singletonMap("fields.value.agg", "sum"));
+    }
 
     @Test
     void testParseNoAggFunction() {

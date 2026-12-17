@@ -347,13 +347,10 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                 }
             }
 
-            // Propagate the leader's KV snapshot retention boundary to the follower even when the
-            // successful response contains no records, so obsolete local log segments can be
-            // cleaned up.
+            // The leader can advance retention even when the fetch returns no records.
             Replica replica = replicaManager.getReplicaOrException(tableBucket);
-            if (replica.isKvTable() && replicaData.hasMinRetainOffset()) {
-                replica.getLogTablet().updateMinRetainOffset(replicaData.getMinRetainOffset());
-            }
+            replica.updateFollowerWatermarks(
+                    replicaData.getMinRetainOffset(), replicaData.getAllIndexAckedOffset());
 
             if (nextFetchOffset != -1L && fairBucketStatusMap.contains(tableBucket)) {
                 BucketFetchStatus newFetchStatus =

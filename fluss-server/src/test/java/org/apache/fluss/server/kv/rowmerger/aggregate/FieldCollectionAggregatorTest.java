@@ -43,6 +43,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.MapType;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -61,6 +62,102 @@ import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for collection aggregation semantics and encoding in both KV formats. */
 class FieldCollectionAggregatorTest {
+
+    @Test
+    void testCollectRetractMissingElementPreservesValues() {
+        InternalArray accumulated = GenericArray.of(1, 2);
+        InternalArray result =
+                (InternalArray)
+                        new FieldCollectAgg(DataTypes.ARRAY(DataTypes.INT()), false)
+                                .retract(accumulated, GenericArray.of(3));
+        assertThat(result).isSameAs(accumulated);
+    }
+
+    @ParameterizedTest
+    @EnumSource(KvFormat.class)
+    void testMergeMapRetractBeforeFirstWriteDoesNotRememberRemoval(KvFormat format) {
+        MapType type = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        Schema schema = schema(type, AggFunctions.MERGE_MAP());
+        AggregateRowMerger merger = merger(schema, format);
+        BinaryValue contribution = value(schema, format, GenericMap.of(1, 10));
+        BinaryValue absent = merger.retract(null, contribution);
+        assertThat(absent.row.isNullAt(1)).isTrue();
+        BinaryValue stored = new BinaryValue(absent.schemaId, absent.row.copy());
+        assertThatMap(merger.merge(stored, contribution).row.getMap(1))
+                .withMapType(type)
+                .isEqualTo(GenericMap.of(1, 10));
+    }
+
+    @ParameterizedTest
+    @MethodSource("binaryTypes")
+    void testMergeMapRetractMatchesBinaryKeysByContent(KvFormat format, DataType keyType) {
+        Schema schema = schema(DataTypes.MAP(keyType, DataTypes.BYTES()), AggFunctions.MERGE_MAP());
+        InternalMap accumulated =
+                new ColumnarMap(
+                        GenericArray.of(new byte[] {3, 4}, new byte[] {1, 2}, new byte[] {1, 2}),
+                        GenericArray.of(new byte[] {20}, new byte[] {10}, new byte[] {11}));
+        BinaryValue result =
+                merger(schema, format)
+                        .retract(
+                                value(schema, format, accumulated),
+                                value(schema, format, GenericMap.of(new byte[] {1, 2}, null)));
+        InternalMap actual = result.row.getMap(1);
+        assertThat(actual.size()).isEqualTo(1);
+        assertThat(
+                        (byte[])
+                                InternalArray.createElementGetter(keyType)
+                                        .getElementOrNull(actual.keyArray(), 0))
+                .containsExactly((byte) 3, (byte) 4);
+        assertThat(actual.valueArray().getBytes(0)).containsExactly((byte) 20);
+    }
+
+    @ParameterizedTest
+    @MethodSource("collectModes")
+    void testCollectRetractsOneOccurrencePerContribution(KvFormat format, boolean distinct) {
+        Schema schema = schema(DataTypes.ARRAY(DataTypes.INT()), AggFunctions.COLLECT(distinct));
+        AggregateRowMerger merger = merger(schema, format);
+        BinaryValue result =
+                copyValue(
+                        merger.merge(null, value(schema, format, GenericArray.of(1, 1, 2, null))));
+        result =
+                copyValue(
+                        merger.retract(
+                                result, value(schema, format, GenericArray.of(1, null, 99))));
+        assertCollectedValues(
+                result, DataTypes.INT(), distinct ? new Object[] {2} : new Object[] {1, 2});
+        result = copyValue(merger.retract(result, value(schema, format, null)));
+        assertCollectedValues(
+                result, DataTypes.INT(), distinct ? new Object[] {2} : new Object[] {1, 2});
+        result = copyValue(merger.retract(result, value(schema, format, GenericArray.of(1, 2))));
+        assertCollectedValues(result, DataTypes.INT());
+
+        BinaryValue absent =
+                copyValue(merger.retract(null, value(schema, format, GenericArray.of(1))));
+        assertThat(absent.row.isNullAt(1)).isTrue();
+        assertCollectedValues(
+                merger.merge(absent, value(schema, format, GenericArray.of(1))),
+                DataTypes.INT(),
+                1);
+    }
+
+    private static BinaryValue copyValue(BinaryValue value) {
+        return new BinaryValue(value.schemaId, value.row.copy());
+    }
+
+    @ParameterizedTest(name = "{0}, retract element={1}")
+    @MethodSource("collectRetractElements")
+    void testCollectRetractMatchesScalarAndBinaryElements(
+            KvFormat format, DataType elementType, Object first, Object second, Object third) {
+        Schema schema = schema(DataTypes.ARRAY(elementType), AggFunctions.COLLECT(false));
+        FieldCollectAgg aggregator = new FieldCollectAgg(DataTypes.ARRAY(elementType), false);
+        InternalArray encoded =
+                value(schema, format, GenericArray.of(first, null, first)).row.getArray(1);
+        InternalArray result =
+                (InternalArray)
+                        aggregator.retract(
+                                GenericArray.of(second, first, first, null, third, null), encoded);
+        assertCollectedValues(result, elementType, second, third, null);
+    }
 
     @ParameterizedTest
     @EnumSource(KvFormat.class)
@@ -172,47 +269,65 @@ class FieldCollectionAggregatorTest {
     }
 
     static Stream<Arguments> collectElements() {
-        Stream.Builder<Arguments> cases = Stream.builder();
-        for (KvFormat format : KvFormat.values()) {
-            for (boolean distinct : new boolean[] {false, true}) {
-                cases.add(Arguments.of(format, distinct, DataTypes.INT(), 1, 2, 3));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.STRING(),
-                                BinaryString.fromString("b"),
-                                BinaryString.fromString("a"),
-                                BinaryString.fromString("c")));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.BYTES(),
-                                new byte[] {2, 3},
-                                new byte[] {4},
-                                new byte[] {1, 4, 5}));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.ARRAY(DataTypes.INT()),
-                                GenericArray.of(1, null),
-                                GenericArray.of(1, 3),
-                                GenericArray.of(1, 4)));
-                cases.add(
-                        Arguments.of(
-                                format,
-                                distinct,
-                                DataTypes.ROW(
-                                        DataTypes.FIELD("id", DataTypes.INT()),
-                                        DataTypes.FIELD("name", DataTypes.STRING())),
-                                GenericRow.of(1, BinaryString.fromString("a")),
-                                GenericRow.of(1, BinaryString.fromString("b")),
-                                GenericRow.of(1, BinaryString.fromString("c"))));
-            }
-        }
-        return cases.build();
+        return collectModes()
+                .flatMap(
+                        mode -> {
+                            Object[] args = mode.get();
+                            return Stream.concat(
+                                            scalarAndBinaryElements(),
+                                            Stream.of(
+                                                    new Object[] {
+                                                        DataTypes.ARRAY(DataTypes.INT()),
+                                                        GenericArray.of(1, null),
+                                                        GenericArray.of(1, 3),
+                                                        GenericArray.of(1, 4)
+                                                    },
+                                                    new Object[] {
+                                                        DataTypes.ROW(
+                                                                DataTypes.FIELD(
+                                                                        "id", DataTypes.INT()),
+                                                                DataTypes.FIELD(
+                                                                        "name",
+                                                                        DataTypes.STRING())),
+                                                        GenericRow.of(
+                                                                1, BinaryString.fromString("a")),
+                                                        GenericRow.of(
+                                                                1, BinaryString.fromString("b")),
+                                                        GenericRow.of(
+                                                                1, BinaryString.fromString("c"))
+                                                    }))
+                                    .map(
+                                            values ->
+                                                    Arguments.of(
+                                                            args[0], args[1], values[0], values[1],
+                                                            values[2], values[3]));
+                        });
+    }
+
+    static Stream<Arguments> collectRetractElements() {
+        return Stream.of(KvFormat.values())
+                .flatMap(
+                        format ->
+                                scalarAndBinaryElements()
+                                        .map(
+                                                values ->
+                                                        Arguments.of(
+                                                                format, values[0], values[1],
+                                                                values[2], values[3])));
+    }
+
+    private static Stream<Object[]> scalarAndBinaryElements() {
+        return Stream.of(
+                new Object[] {DataTypes.INT(), 1, 2, 3},
+                new Object[] {
+                    DataTypes.STRING(),
+                    BinaryString.fromString("b"),
+                    BinaryString.fromString("a"),
+                    BinaryString.fromString("c")
+                },
+                new Object[] {
+                    DataTypes.BYTES(), new byte[] {2, 3}, new byte[] {4}, new byte[] {1, 4, 5}
+                });
     }
 
     @ParameterizedTest

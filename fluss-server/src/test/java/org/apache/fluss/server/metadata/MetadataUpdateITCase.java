@@ -38,10 +38,12 @@ import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkData;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -163,11 +165,15 @@ class MetadataUpdateITCase {
 
     private long createIndexedTable(TablePath path) {
         metadataManager.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
-        return metadataManager.createTable(
+        TableAssignment indexAssignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        return metadataManager.createTableWithIndexes(
                 path,
                 zkClient.getDefaultRemoteDataDir(),
                 indexedPartitionedTable("p"),
                 null,
+                Collections.singletonMap("by_id", indexAssignment),
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
                 false);
     }
 

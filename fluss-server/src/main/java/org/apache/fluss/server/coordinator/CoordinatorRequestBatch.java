@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -737,8 +738,29 @@ public class CoordinatorRequestBatch {
 
     private UpdateMetadataRequest buildUpdateMetadataRequest() {
         List<TableMetadata> tableMetadataList = new ArrayList<>();
+        Map<Long, List<TableMetadata.IndexMetadata>> indexUpdates = new HashMap<>();
+        Set<Long> owners = new HashSet<>();
         updateMetadataRequestBucketMap.forEach(
-                (tableId, buckets) -> addTableMetadata(tableMetadataList, tableId, buckets));
+                (tableId, buckets) -> {
+                    TableInfo table = coordinatorContext.getTableInfoById(tableId);
+                    if (table instanceof IndexTableInfo) {
+                        IndexTableInfo index = (IndexTableInfo) table;
+                        owners.add(index.getMainTableId());
+                        indexUpdates
+                                .computeIfAbsent(
+                                        index.getMainTableId(), ignored -> new ArrayList<>())
+                                .add(
+                                        new TableMetadata.IndexMetadata(
+                                                tableId,
+                                                index.getIndexName(),
+                                                table.getNumBuckets(),
+                                                buckets,
+                                                coordinatorContext.isTableQueuedForDeletion(
+                                                        tableId)));
+                    } else {
+                        owners.add(tableId);
+                    }
+                });
 
         List<PartitionMetadata> partitionMetadataList = new ArrayList<>();
         updateMetadataRequestPartitionMap.forEach(
@@ -769,10 +791,18 @@ public class CoordinatorRequestBatch {
                     }
                     // An ID-only partition deletion needs no parent metadata. Re-sending it
                     // could restore an old table if the deletion arrives after recreation.
-                    if (includeTable && !updateMetadataRequestBucketMap.containsKey(tableId)) {
-                        addTableMetadata(tableMetadataList, tableId, Collections.emptyList());
+                    if (includeTable) {
+                        owners.add(tableId);
                     }
                 });
+
+        for (long owner : owners) {
+            addTableMetadata(
+                    tableMetadataList,
+                    owner,
+                    updateMetadataRequestBucketMap.getOrDefault(owner, Collections.emptyList()),
+                    indexUpdates.getOrDefault(owner, Collections.emptyList()));
+        }
 
         // TODO Todo Distinguish which tablet servers need to be updated instead of sending all live
         // tablet servers.
@@ -785,7 +815,10 @@ public class CoordinatorRequestBatch {
     }
 
     private void addTableMetadata(
-            List<TableMetadata> result, long tableId, List<BucketMetadata> buckets) {
+            List<TableMetadata> result,
+            long tableId,
+            List<BucketMetadata> buckets,
+            List<TableMetadata.IndexMetadata> indexes) {
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
         if (coordinatorContext.isTableQueuedForDeletion(tableId)) {
             TableInfo tombstone =
@@ -797,14 +830,15 @@ public class CoordinatorRequestBatch {
                             EMPTY_REMOTE_DATA_DIR,
                             -1L,
                             -1L);
-            result.add(new TableMetadata(tombstone, buckets, true));
+            result.add(new TableMetadata(tombstone, buckets, true, null, indexes));
         } else if (tableInfo != null) {
             result.add(
                     new TableMetadata(
                             tableInfo,
                             buckets,
                             false,
-                            updateMetadataRequestTombstones.get(tableId)));
+                            updateMetadataRequestTombstones.get(tableId),
+                            indexes));
         }
     }
 }

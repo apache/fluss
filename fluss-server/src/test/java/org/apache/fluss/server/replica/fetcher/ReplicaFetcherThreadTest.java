@@ -24,8 +24,11 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -52,6 +55,7 @@ import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.storage.LocalDiskManager;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -284,6 +288,29 @@ public class ReplicaFetcherThreadTest {
         fetcher.doWork();
         assertThat(followerRM.getReplicaOrException(tb).getLocalLogEndOffset())
                 .isEqualTo(DATA1.size());
+    }
+
+    @Test
+    void testIndexedFollowerRequiresIndexProgressAndCapsItAtHighWatermark() throws Exception {
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
+        prepareIndexedReplicas(bucket);
+        Replica source = leaderRM.getReplicaOrException(bucket);
+        Replica follower = followerRM.getReplicaOrException(bucket);
+        follower.updateFollowerWatermarks(9L, -1L);
+        assertThat(follower.getLogTablet().getMinRetainOffset()).isZero();
+        follower.updateFollowerWatermarks(0L, 8L);
+        assertThat(follower.getAllIndexAckedOffset()).isZero();
+        source.getLogTablet().updateHighWatermark(10L);
+        source.updateAllIndexAckedOffset(8L);
+        source.getLogTablet().updateMinRetainOffset(5L);
+        followerFetcher.addBuckets(
+                Collections.singletonMap(
+                        bucket,
+                        new InitialFetchStatus(
+                                DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, leader.id(), 0L)));
+        followerFetcher.doWork();
+        assertThat(follower.getAllIndexAckedOffset()).isEqualTo(8L);
+        assertThat(follower.getLogTablet().getMinRetainOffset()).isEqualTo(5L);
     }
 
     @Test
@@ -605,6 +632,25 @@ public class ReplicaFetcherThreadTest {
         }
     }
 
+    private void prepareIndexedReplicas(TableBucket bucket) throws Exception {
+        Schema schema = ReplicaTestBase.indexedSchema(IndexVisibility.ASYNC);
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(3, "a").build();
+        zkClient.registerTable(
+                DATA1_TABLE_PATH_PK,
+                TableRegistration.newTable(DATA1_TABLE_ID_PK, DEFAULT_REMOTE_DATA_DIR, descriptor));
+        zkClient.registerFirstSchema(DATA1_TABLE_PATH_PK, schema);
+        makeLeaderAndFollower(PhysicalTablePath.of(DATA1_TABLE_PATH_PK), bucket);
+        Replica source = leaderRM.getReplicaOrException(bucket);
+        // Both retention and index progress must fall on batch boundaries.
+        source.appendRecordsToFollower(
+                genMemoryLogRecordsWithWriterId(DATA1.subList(0, 5), 100L, 0, 0L));
+        source.appendRecordsToFollower(
+                genMemoryLogRecordsWithWriterId(DATA1.subList(5, 8), 100L, 1, 5L));
+        source.appendRecordsToFollower(
+                genMemoryLogRecordsWithWriterId(DATA1.subList(8, 10), 100L, 2, 8L));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testRestoreWriterSnapshotFromNonDefaultRemoteDirectory(boolean partitioned)
@@ -640,12 +686,41 @@ public class ReplicaFetcherThreadTest {
         Replica followerReplica = followerRM.getReplicaOrException(bucket);
         long nextFetchOffset = DATA1.size();
         leaderReplica.appendRecordsToFollower(genMemoryLogRecordsWithWriterId(DATA1, 123L, 0, 0L));
-        LogTablet leaderLog = leaderReplica.getLogTablet();
-        leaderLog.writerStateManager().takeSnapshot();
         // Stale local writer state must be replaced, not merged with the remote snapshot.
         followerReplica.appendRecordsToFollower(
                 genMemoryLogRecordsWithWriterId(DATA1, 456L, 0, 0L));
 
+        fetchRemote(physicalTablePath, bucket, -1L, -1L);
+
+        LogTablet followerLog = followerReplica.getLogTablet();
+        assertThat(followerLog.writerStateManager().activeWriters()).containsOnlyKeys(123L);
+        WriterStateEntry writer = followerLog.writerStateManager().activeWriters().get(123L);
+        assertThat(writer.writerId()).isEqualTo(123L);
+        assertThat(writer.lastBatchSequence()).isZero();
+        assertThat(writer.lastDataOffset()).isEqualTo(nextFetchOffset - 1);
+        assertThat(followerLog.localLogEndOffset()).isEqualTo(nextFetchOffset);
+    }
+
+    @Test
+    void testIndexedFollowerAppliesRemoteFetchOffsets() throws Exception {
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
+        prepareIndexedReplicas(bucket);
+        fetchRemote(PhysicalTablePath.of(DATA1_TABLE_PATH_PK), bucket, 5L, 8L);
+
+        Replica follower = followerRM.getReplicaOrException(bucket);
+        assertThat(follower.getAllIndexAckedOffset()).isEqualTo(8L);
+        assertThat(follower.getLogTablet().getMinRetainOffset()).isEqualTo(5L);
+    }
+
+    private void fetchRemote(
+            PhysicalTablePath physicalTablePath,
+            TableBucket bucket,
+            long minRetainOffset,
+            long allIndexAckedOffset)
+            throws Exception {
+        long nextFetchOffset = DATA1.size();
+        LogTablet leaderLog = leaderRM.getReplicaOrException(bucket).getLogTablet();
+        leaderLog.writerStateManager().takeSnapshot();
         RemoteLogSegment segment =
                 RemoteLogSegment.Builder.builder()
                         .physicalTablePath(physicalTablePath)
@@ -658,7 +733,7 @@ public class ReplicaFetcherThreadTest {
         RemoteLogFetchInfo fetchInfo =
                 new RemoteLogFetchInfo(
                         remoteLogTabletDir.toString(),
-                        partitionName,
+                        physicalTablePath.getPartitionName(),
                         Collections.singletonList(segment),
                         0);
         FsPath segmentDir =
@@ -674,43 +749,33 @@ public class ReplicaFetcherThreadTest {
         Files.copy(
                 FlussPaths.writerSnapshotFile(leaderLog.getLogDir(), nextFetchOffset).toPath(),
                 remoteSnapshot);
+        FetchLogResultForBucket remote =
+                FetchLogResultForBucket.remote(
+                        bucket, fetchInfo, nextFetchOffset, minRetainOffset, allIndexAckedOffset);
         TestingLeaderEndpoint endpoint =
-                new TestingLeaderEndpoint(
-                        new Configuration(),
-                        leaderRM,
-                        new ServerNode(
-                                followerServerId,
-                                "localhost",
-                                10001,
-                                ServerType.TABLET_SERVER,
-                                "rack2")) {
+                new TestingLeaderEndpoint(new Configuration(), leaderRM, follower) {
                     @Override
                     public CompletableFuture<FetchData> fetchLog(FetchLogContext context) {
                         return CompletableFuture.completedFuture(
                                 new FetchData(
                                         new FetchLogResponse(),
-                                        Collections.singletonMap(
-                                                bucket,
-                                                FetchLogResultForBucket.remote(
-                                                        bucket, fetchInfo, nextFetchOffset))));
+                                        Collections.singletonMap(bucket, remote)));
                     }
                 };
         ReplicaFetcherThread fetcher =
                 new ReplicaFetcherThread("remote-snapshot-test", followerRM, endpoint, 0);
         fetcher.addBuckets(
                 Collections.singletonMap(
-                        bucket, new InitialFetchStatus(tableId, tablePath, leaderServerId, 0L)));
+                        bucket,
+                        new InitialFetchStatus(
+                                bucket.getTableId(),
+                                physicalTablePath.getTablePath(),
+                                leaderServerId,
+                                0L)));
 
         fetcher.doWork();
 
         assertThat(fetcher.fetchStatus(bucket).get().fetchOffset()).isEqualTo(nextFetchOffset);
-        LogTablet followerLog = followerReplica.getLogTablet();
-        assertThat(followerLog.writerStateManager().activeWriters()).containsOnlyKeys(123L);
-        WriterStateEntry writer = followerLog.writerStateManager().activeWriters().get(123L);
-        assertThat(writer.writerId()).isEqualTo(123L);
-        assertThat(writer.lastBatchSequence()).isZero();
-        assertThat(writer.lastDataOffset()).isEqualTo(nextFetchOffset - 1);
-        assertThat(followerLog.localLogEndOffset()).isEqualTo(nextFetchOffset);
     }
 
     private void registerTableInZkClient() throws Exception {

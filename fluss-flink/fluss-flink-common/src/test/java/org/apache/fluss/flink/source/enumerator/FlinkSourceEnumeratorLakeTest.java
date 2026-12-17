@@ -170,6 +170,7 @@ class FlinkSourceEnumeratorLakeTest extends TieringTestBase {
                         tableInfo.getRowType(),
                         null,
                         null,
+                        null,
                         OffsetsInitializer.earliest(),
                         new NoStoppingOffsetsInitializer(),
                         Boundedness.CONTINUOUS_UNBOUNDED,

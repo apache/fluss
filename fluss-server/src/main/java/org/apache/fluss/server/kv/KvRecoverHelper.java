@@ -112,7 +112,10 @@ public class KvRecoverHelper {
         this.kvFormat = tableConfig.getKvFormat();
         this.logFormat = tableConfig.getLogFormat();
         this.keyLayout = tableConfig.getKvKeyLayout();
-        this.systemCodec = keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec() : null;
+        this.systemCodec =
+                keyLayout == KvKeyLayout.NAMESPACED
+                        ? new SystemKvCodec(kvTablet.getKvValueLayout())
+                        : null;
         this.schemaGetter = schemaGetter;
         this.stateValueEncoder = kvTablet.getStateValueEncoder();
         this.rowTtlTimestampProvider = kvTablet.getRowTtlTimestampProvider();
@@ -388,21 +391,24 @@ public class KvRecoverHelper {
     private void initSchema(int schemaId) throws Exception {
         // todo, may need a cache,
         // but now, we get the schema from zk
-        TableInfo tableInfo = getTableInfo(recoverContext.zkClient, recoverContext.tablePath);
-        // todo: we need to check the schema's table id is equal to the
-        // kv tablet's table id or not. If not equal, it means other table with same
-        // table path has been created, so the kv tablet's table is consider to be
-        // deleted. We can ignore the restore operation
+        TableInfo tableInfo =
+                getTableInfo(
+                        recoverContext.zkClient,
+                        recoverContext.tablePath,
+                        kvTablet.getTableBucket().getTableId());
         currentRowType = schemaGetter.getSchema(schemaId).getRowType();
         DataType[] dataTypes = currentRowType.getChildren().toArray(new DataType[0]);
         currentSchemaId = schemaId;
 
         keyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        tableInfo.getRowType(),
-                        tableInfo.getPhysicalPrimaryKeys(),
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
+                tableInfo.isIndexTable()
+                        ? KeyEncoder.ofIndexKeyEncoder(
+                                tableInfo.getRowType(), tableInfo.getPhysicalPrimaryKeys())
+                        : KeyEncoder.ofPrimaryKeyEncoder(
+                                tableInfo.getRowType(),
+                                tableInfo.getPhysicalPrimaryKeys(),
+                                tableInfo.getTableConfig(),
+                                tableInfo.isDefaultBucketKey());
         if (historicalPartition) {
             List<String> partitionKeys = tableInfo.getPartitionKeys();
             checkArgument(

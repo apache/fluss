@@ -146,6 +146,7 @@ public class TableDescriptorValidation {
         checkHistoricalPartition(tableDescriptor, tableConf);
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
+        checkRocksDBMemory(tableConf, hasPrimaryKey);
         checkKvValueLayout(tableConf, hasPrimaryKey);
         checkKvValueEncoding(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
@@ -154,6 +155,7 @@ public class TableDescriptorValidation {
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
         checkLakeBranchSupported(tableConf, clusterDataLakeFormat);
+        checkDeletionVectors(tableDescriptor, tableConf, clusterDataLakeFormat);
     }
 
     /** Validates the schema after altering table columns. */
@@ -291,6 +293,47 @@ public class TableDescriptorValidation {
         }
     }
 
+    private static void checkDeletionVectors(
+            TableDescriptor tableDescriptor,
+            Configuration tableConf,
+            @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
+            return;
+        }
+
+        if (!tableDescriptor.hasPrimaryKey()) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for primary key tables.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
+        }
+
+        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' requires '%s' to be set to true.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            ConfigOptions.TABLE_DATALAKE_ENABLED.key()));
+        }
+
+        // only the Iceberg integration commits deletes with the data
+        DataLakeFormat lakeFormat =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(clusterDataLakeFormat);
+        if (lakeFormat != null && lakeFormat != DataLakeFormat.ICEBERG) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for the %s lake format, but the table uses %s.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            DataLakeFormat.ICEBERG,
+                            lakeFormat));
+        }
+
+        throw new InvalidTableException(
+                "Creating tables with deletion vectors is not supported yet.");
+    }
+
     public static void validateAlterTableProperties(
             TableInfo currentTable, Set<String> tableKeysToChange) {
         TableConfig currentConfig = currentTable.getTableConfig();
@@ -306,6 +349,16 @@ public class TableDescriptorValidation {
                             unsupportedKeys.stream()
                                     .map(k -> "'" + k + "'")
                                     .collect(Collectors.joining(", "))));
+        }
+
+        if (tableKeysToChange.contains(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key())
+                && !currentTable.hasPrimaryKey()) {
+            throw new InvalidAlterTableException(
+                    String.format(
+                            "'%s' can only be altered on primary key tables.",
+                            ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
+                                    .key()));
         }
 
         // Standby replica is only applicable to primary key tables
@@ -348,6 +401,22 @@ public class TableDescriptorValidation {
                                         .collect(Collectors.joining(", "))));
             }
         }
+    }
+
+    private static void checkRocksDBMemory(Configuration tableConf, boolean hasPrimaryKey) {
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
+                .ifPresent(
+                        value -> {
+                            if (!hasPrimaryKey || value.getBytes() <= 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be positive and is only supported for primary key tables.",
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
+                                                        .key()));
+                            }
+                        });
     }
 
     private static void checkSystemColumns(RowType schema) {

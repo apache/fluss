@@ -84,6 +84,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
@@ -101,6 +102,7 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The UT for tiering to Paimon via {@link PaimonLakeTieringFactory}. */
 class PaimonTieringTest {
@@ -317,6 +319,20 @@ class PaimonTieringTest {
         }
 
         assertHistoricalPartitions(writeResult);
+    }
+
+    @Test
+    void testPositionDeletesAreUnsupported() throws Exception {
+        TablePath tablePath = TablePath.of("paimon", "test_position_deletes_unsupported");
+        TableInfo tableInfo = createNonPartitionedLogTable(tablePath);
+        try (LakeWriter<PaimonWriteResult> lakeWriter =
+                createLakeWriter(tablePath, 0, null, null, tableInfo)) {
+            assertThatThrownBy(
+                            () ->
+                                    lakeWriter.writePositionDeletes(
+                                            "data-0.parquet", LongStream.of(1L).iterator()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+        }
     }
 
     @Test

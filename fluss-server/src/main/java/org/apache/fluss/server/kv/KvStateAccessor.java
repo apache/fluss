@@ -46,16 +46,19 @@ public final class KvStateAccessor {
     private final RocksDBKv rocksDBKv;
     private final boolean historicalPartition;
     private final KvKeyLayout keyLayout;
+    @Nullable private final KvVisibilityFilter visibilityFilter;
 
     KvStateAccessor(
             KvPreWriteBuffer preWriteBuffer,
             RocksDBKv rocksDBKv,
             boolean historicalPartition,
-            KvKeyLayout keyLayout) {
+            KvKeyLayout keyLayout,
+            @Nullable KvVisibilityFilter visibilityFilter) {
         this.keyLayout = keyLayout;
         this.preWriteBuffer = preWriteBuffer;
         this.rocksDBKv = rocksDBKv;
         this.historicalPartition = historicalPartition;
+        this.visibilityFilter = visibilityFilter;
     }
 
     /**
@@ -94,9 +97,10 @@ public final class KvStateAccessor {
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
     public KvStateLookupResult lookupLocal(Key key) throws IOException {
         KvStateLookupResult preWriteResult = lookupPreWriteBuffer(key);
-        return preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
-                ? lookupRocksDB(key)
-                : preWriteResult;
+        return filterInvisible(
+                preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
+                        ? lookupRocksDB(key)
+                        : preWriteResult);
     }
 
     /**
@@ -121,12 +125,15 @@ public final class KvStateAccessor {
             KvStateValueDecoder valueDecoder,
             @Nullable Supplier<BinaryValue> fallbackLookup)
             throws IOException {
-        KvStateLookupResult localResult = lookupPreWriteBuffer(storageKey);
-        if (localResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
-            if (fallbackLookup != null) {
+        KvStateLookupResult localResult;
+        if (fallbackLookup == null) {
+            localResult = lookupLocal(storageKey);
+        } else {
+            KvStateLookupResult preWriteResult = lookupPreWriteBuffer(storageKey);
+            if (preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND) {
                 return fallbackLookup.get();
             }
-            localResult = lookupRocksDB(storageKey);
+            localResult = filterInvisible(preWriteResult);
         }
         return localResult.isPresent()
                 ? valueDecoder.decode(storageKey.get(), localResult.value())
@@ -165,6 +172,11 @@ public final class KvStateAccessor {
         preWriteBuffer.truncateTo(logOffset, reason);
     }
 
+    /** Looks up flushed RocksDB state, applying the visibility filter. */
+    KvStateLookupResult lookupFlushed(Key key) throws IOException {
+        return filterInvisible(lookupRocksDB(key));
+    }
+
     /** Looks up the prewrite buffer, distinguishing missing keys from pending deletes. */
     private KvStateLookupResult lookupPreWriteBuffer(Key key) {
         KvPreWriteBuffer.Value preWriteValue = preWriteBuffer.get(key);
@@ -185,5 +197,13 @@ public final class KvStateAccessor {
         return historicalPartition && HistoricalKvTombstone.isTombstone(value)
                 ? KvStateLookupResult.deleted()
                 : KvStateLookupResult.present(value);
+    }
+
+    private KvStateLookupResult filterInvisible(KvStateLookupResult result) {
+        return visibilityFilter != null
+                        && result.isPresent()
+                        && !visibilityFilter.isVisible(result.value())
+                ? KvStateLookupResult.notFound()
+                : result;
     }
 }

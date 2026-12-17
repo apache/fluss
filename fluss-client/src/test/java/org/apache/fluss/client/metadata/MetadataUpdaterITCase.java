@@ -28,8 +28,10 @@ import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -42,7 +44,12 @@ import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
@@ -74,6 +81,69 @@ class MetadataUpdaterITCase {
             FlussClusterExtension.builder().setNumOfTabletServers(2).build();
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSecondaryIndexDiscoveryAndRouteRefresh(boolean partitioned) throws Exception {
+        FlussClusterExtension cluster = FLUSS_CLUSTER_EXTENSION;
+        TablePath path = tableNames.tablePath("fluss", "indexed");
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT());
+        TableDescriptor.Builder descriptor = TableDescriptor.builder();
+        if (partitioned) {
+            schemaBuilder.column("pt", DataTypes.STRING()).primaryKey("id", "pt");
+            descriptor.partitionedBy("pt");
+        } else {
+            schemaBuilder.primaryKey("id");
+        }
+        Schema schema = schemaBuilder.index("by_v", "v").index("by_id", "id").build();
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<String, TableAssignment> assignments = new HashMap<>();
+        assignments.put("by_v", assignment);
+        assignments.put("by_id", assignment);
+        long owner =
+                cluster.getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                cluster.getRemoteDataDir(),
+                                descriptor
+                                        .schema(schema)
+                                        .distributedBy(1)
+                                        .build()
+                                        .withReplicationFactor(1),
+                                partitioned ? null : assignment,
+                                assignments,
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        Map<String, IndexRegistration> registrations =
+                cluster.getZooKeeperClient().getIndexRegistrations(path, schema);
+        long index = registrations.get("by_v").getIndexTableId();
+        TableBucket sibling = new TableBucket(registrations.get("by_id").getIndexTableId(), 0);
+        cluster.waitAndGetLeaderReplica(sibling);
+        if (!partitioned) {
+            cluster.waitAndGetLeaderReplica(new TableBucket(owner, 0));
+        }
+        cluster.waitAndGetLeaderReplica(new TableBucket(index, 0));
+        MetadataUpdater updater =
+                new MetadataUpdater(cluster.getClientConfig(), cluster.getRpcClient());
+        IndexMetadata metadata = updater.resolveIndexMetadata(path, owner, "by_v");
+        assertThat(metadata.getIndexTableId()).isEqualTo(index);
+        TableBucket bucket = new TableBucket(index, 0);
+        Cluster before = updater.getCluster();
+        assertThat(before.leaderFor(bucket)).isZero();
+        updater.invalidPhysicalTableBucketMeta(
+                updater.getPhysicalTablePathByIds(Collections.singleton(index), null));
+        Cluster after = updater.getCluster();
+        assertThat(after.leaderFor(bucket)).isNull();
+        assertThat(after.leaderFor(sibling)).isZero();
+        assertThat(after.getBucketCount(TableOrPartition.ofTable(owner))).hasValue(1);
+        if (!partitioned) {
+            assertThat(after.leaderFor(new TableBucket(owner, 0))).isZero();
+        }
+        assertThat(before.leaderFor(bucket)).isZero();
+        assertThat(updater.leaderFor(path, bucket)).isZero();
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})

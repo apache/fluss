@@ -41,6 +41,7 @@ import org.apache.fluss.flink.lake.LakeFlinkCatalog;
 import org.apache.fluss.flink.procedure.FlussProcedureContext;
 import org.apache.fluss.flink.procedure.ProcedureManager;
 import org.apache.fluss.flink.utils.CatalogExceptionUtils;
+import org.apache.fluss.flink.utils.FlinkAggFunctionParser;
 import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseChange;
@@ -116,6 +117,7 @@ import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
 import static org.apache.flink.util.Preconditions.checkArgument;
 import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ALTER_DISALLOW_OPTIONS;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SECONDARY_INDEX_PREFIX;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.supportIndex;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.withIndex;
 import static org.apache.fluss.flink.utils.CatalogExceptionUtils.isPartitionAlreadyExists;
@@ -745,7 +747,10 @@ public class FlinkCatalog extends AbstractCatalog {
             } else if (change instanceof TableChange.ResetOption) {
                 key = ((TableChange.ResetOption) change).getKey();
             }
-            if (key != null && ALTER_DISALLOW_OPTIONS.contains(key)) {
+            if (key != null
+                    && (ALTER_DISALLOW_OPTIONS.contains(key)
+                            || FlinkAggFunctionParser.isIgnoreRetractOption(key)
+                            || key.startsWith(SECONDARY_INDEX_PREFIX))) {
                 throw new CatalogException(
                         "The option '" + key + "' is not supported to alter yet.");
             }

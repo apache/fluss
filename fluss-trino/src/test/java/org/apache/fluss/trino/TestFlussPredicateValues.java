@@ -18,10 +18,12 @@
 package org.apache.fluss.trino;
 
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.DataTypes;
@@ -42,7 +44,7 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static org.apache.fluss.trino.FlussPartitionPruner.extractPartitionSpec;
+import static org.apache.fluss.trino.FlussPartitionPruner.extractPartitionPredicate;
 import static org.apache.fluss.trino.FlussPredicateValues.toFlussValue;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -142,10 +144,21 @@ class TestFlussPredicateValues {
                                 new FlussColumnHandle("id", 1),
                                 Domain.singleValue(INTEGER, 10L)));
 
-        Optional<PartitionSpec> spec = extractPartitionSpec(table, constraint);
-        assertThat(spec).isPresent();
-        assertThat(spec.get().getSpecMap())
-                .containsExactlyInAnyOrderEntriesOf(Collections.singletonMap("dt", "2026-10-20"));
+        Optional<Predicate> predicate = extractPartitionPredicate(table, constraint);
+        assertThat(predicate)
+                .hasValueSatisfying(
+                        filter -> {
+                            assertThat(
+                                            filter.test(
+                                                    GenericRow.of(
+                                                            BinaryString.fromString("2026-10-20"))))
+                                    .isTrue();
+                            assertThat(
+                                            filter.test(
+                                                    GenericRow.of(
+                                                            BinaryString.fromString("2026-10-21"))))
+                                    .isFalse();
+                        });
     }
 
     @Test
@@ -162,7 +175,7 @@ class TestFlussPredicateValues {
                                 new FlussColumnHandle("dt", 0),
                                 Domain.singleValue(
                                         VARCHAR, Slices.wrappedBuffer((byte) 0xC3, (byte) 0x28))));
-        assertThat(extractPartitionSpec(table, constraint)).isEmpty();
+        assertThat(extractPartitionPredicate(table, constraint)).isEmpty();
     }
 
     @Test
@@ -179,7 +192,7 @@ class TestFlussPredicateValues {
                                 new FlussColumnHandle("dt", 0),
                                 Domain.singleValue(
                                         VARBINARY, Slices.wrappedBuffer(new byte[] {1, 2, 3}))));
-        assertThat(extractPartitionSpec(table, constraint)).isEmpty();
+        assertThat(extractPartitionPredicate(table, constraint)).isEmpty();
     }
 
     private static TableInfo partitionedTable(Schema schema) {

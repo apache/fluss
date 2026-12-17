@@ -38,8 +38,7 @@ class FlussLakeTieringTest {
         };
         FlussLakeTiering tiering = new FlussLakeTiering(args);
 
-        // Apply decorators - method now uses internal Configuration fields
-        tiering.loadAndApplyDecoratorPlugins();
+        tiering.createJobBuilder();
 
         // Verify that TestLakeTieringDecorator modified the configurations
         assertThat(tiering.flussConfig.getRawValue(TestLakeTieringDecorator.TEST_FLUSS_CONFIG_KEY))

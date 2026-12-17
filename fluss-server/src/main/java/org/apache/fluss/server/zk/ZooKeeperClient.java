@@ -56,6 +56,7 @@ import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
 import org.apache.fluss.server.zk.data.DatabaseRegistration;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
@@ -729,6 +730,12 @@ public class ZooKeeperClient implements AutoCloseable {
         return bytes.map(DatabaseZNode::decode);
     }
 
+    /** Reads a database registration and its ZooKeeper version in one operation. */
+    public Optional<VersionedData<DatabaseRegistration>> getDatabaseWithVersion(String databaseName)
+            throws Exception {
+        return getVersionedData(DatabaseZNode.path(databaseName), DatabaseZNode::decode);
+    }
+
     public void deleteDatabase(String database) throws Exception {
         String path = DatabaseZNode.path(database);
         zkClient.delete().deletingChildrenIfNeeded().forPath(path);
@@ -855,6 +862,42 @@ public class ZooKeeperClient implements AutoCloseable {
                                 PartitionTombstoneZNode.path(tablePath, tableRegistration.tableId),
                                 PartitionTombstoneZNode.encode(PartitionTombstone.EMPTY),
                                 CreateMode.PERSISTENT));
+    }
+
+    /** Publishes the main table, schema, indexes and assignments in one fenced transaction. */
+    public void registerTableWithIndexes(
+            TablePath tablePath,
+            int expectedDbVersion,
+            int coordinatorEpochVersion,
+            Schema firstSchema,
+            TableRegistration mainTableRegistration,
+            @Nullable TableAssignment mainTableAssignment,
+            Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes)
+            throws Exception {
+        ZkIndexOperations.registerTableWithIndexes(
+                this,
+                zkOp,
+                DEFAULT_SCHEMA_ID,
+                tablePath,
+                expectedDbVersion,
+                coordinatorEpochVersion,
+                firstSchema,
+                mainTableRegistration,
+                mainTableAssignment,
+                indexes);
+    }
+
+    /** Reads existing registrations for the indexes declared in the schema. */
+    public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath, Schema schema)
+            throws Exception {
+        return getIndexRegistrationsForTables(Collections.singletonMap(tablePath, schema))
+                .get(tablePath);
+    }
+
+    /** Reads index registrations keyed by the requested table paths. */
+    public Map<TablePath, Map<String, IndexRegistration>> getIndexRegistrationsForTables(
+            Map<TablePath, Schema> schemas) throws Exception {
+        return ZkIndexOperations.getIndexRegistrationsForTables(this, schemas);
     }
 
     /** Get the table in ZK. */
@@ -2583,8 +2626,7 @@ public class ZooKeeperClient implements AutoCloseable {
      * @return list of async responses for each path
      * @throws Exception if there is an error during the operation
      */
-    private List<ZkGetChildrenResponse> getChildrenInBackground(Collection<String> paths)
-            throws Exception {
+    List<ZkGetChildrenResponse> getChildrenInBackground(Collection<String> paths) throws Exception {
         List<ZkGetChildrenRequest> requests =
                 paths.stream().map(ZkGetChildrenRequest::new).collect(Collectors.toList());
         return handleRequestInBackground(requests, ZkGetChildrenResponse::create);

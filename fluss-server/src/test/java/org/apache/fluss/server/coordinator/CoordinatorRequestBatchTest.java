@@ -18,10 +18,13 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.exception.NetworkException;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
@@ -37,6 +40,7 @@ import org.apache.fluss.server.coordinator.event.EventManager;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -80,8 +84,7 @@ class CoordinatorRequestBatchTest {
         TableBucket tb = new TableBucket(tableId, 0);
         TablePath tablePath = TablePath.of("db1", "t1");
 
-        coordinatorContext.putTablePath(tableId, tablePath);
-        putTableInfo(tableId, tablePath);
+        registerTable(tableId, tablePath);
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Collections.singletonList(0)));
         coordinatorContext.updateBucketReplicaAssignment(tb, Collections.singletonList(0));
@@ -121,8 +124,7 @@ class CoordinatorRequestBatchTest {
         TableBucket otherLeaderTb = new TableBucket(tableId, 1);
         TablePath tablePath = TablePath.of("db1", "t2");
 
-        coordinatorContext.putTablePath(tableId, tablePath);
-        putTableInfo(tableId, tablePath);
+        registerTable(tableId, tablePath);
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Arrays.asList(0, 1)));
         coordinatorContext.updateBucketReplicaAssignment(followerTb, Arrays.asList(0, 1));
@@ -163,7 +165,6 @@ class CoordinatorRequestBatchTest {
         long tableId = 300L;
         TableBucket tb = new TableBucket(tableId, 0);
         TablePath tablePath = TablePath.of("db1", "t3");
-        coordinatorContext.putTablePath(tableId, tablePath);
         coordinatorContext.setLiveTabletServers(
                 CoordinatorTestUtils.createServers(Collections.singletonList(0)));
         LeaderAndIsr leaderAndIsr =
@@ -217,7 +218,7 @@ class CoordinatorRequestBatchTest {
         long tableId = 100L;
         TablePath path = TablePath.of("db", "orders");
         if (tableInfoPresent) {
-            putTableInfo(tableId, path);
+            registerTable(tableId, path);
         }
         coordinatorContext.queueTableDeletion(Collections.singleton(tableId));
 
@@ -258,7 +259,7 @@ class CoordinatorRequestBatchTest {
         long tableId = 100L;
         long partitionId = 200L;
         TablePath path = TablePath.of("db", "orders");
-        putTableInfo(tableId, path);
+        registerTable(tableId, path);
         if (nameInContext) {
             ResolvedPartitionSpec spec =
                     new ResolvedPartitionSpec(
@@ -284,6 +285,55 @@ class CoordinatorRequestBatchTest {
                         });
         // A delayed partition deletion must not re-publish a previously dropped parent table.
         assertThat(update.getTableMetadataList()).isEmpty();
+    }
+
+    @Test
+    void testIndexUpdatesAndDeletionAreNestedUnderMainTable() throws Exception {
+        TablePath path = TablePath.of("db", "indexed_orders");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "v")
+                        .build();
+        TableInfo main =
+                TableInfo.of(
+                        path,
+                        100,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(schema)
+                                .distributedBy(1)
+                                .build()
+                                .withReplicationFactor(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0,
+                        0);
+        TableInfo index =
+                IndexTableInfo.derive(
+                        main,
+                        schema.getIndexes().get(0),
+                        101,
+                        3,
+                        Collections.emptyMap(),
+                        DEFAULT_REMOTE_DATA_DIR);
+        coordinatorContext.registerTable(main);
+        coordinatorContext.registerTable(index);
+        for (boolean deleted : Arrays.asList(false, true)) {
+            if (deleted) {
+                coordinatorContext.queueTableDeletion(Collections.singleton(101L));
+            }
+            UpdateMetadataRequest request = roundTrip(sendMetadataUpdate(101, null));
+            assertThat(request.getTableMetadatasCount()).isEqualTo(1);
+            PbTableMetadata owner = request.getTableMetadataAt(0);
+            assertThat(owner.getTableId()).isEqualTo(100);
+            assertThat(owner.getIndexMetadatasCount()).isEqualTo(1);
+            assertThat(owner.getIndexMetadataAt(0).getIndexTableId()).isEqualTo(101);
+            assertThat(owner.getIndexMetadataAt(0).getIndexName()).isEqualTo("by_value");
+            assertThat(owner.getIndexMetadataAt(0).getBucketCount()).isEqualTo(3);
+            assertThat(owner.getIndexMetadataAt(0).isDeleted()).isEqualTo(deleted);
+        }
     }
 
     private UpdateMetadataRequest sendMetadataUpdate(long tableId, @Nullable Long partitionId)
@@ -317,8 +367,8 @@ class CoordinatorRequestBatchTest {
     }
 
     /** Registers table metadata so normal notifications carry the bucket layout epoch. */
-    private void putTableInfo(long tableId, TablePath tablePath) {
-        coordinatorContext.putTableInfo(
+    private void registerTable(long tableId, TablePath tablePath) {
+        coordinatorContext.registerTable(
                 TableInfo.of(
                         tablePath,
                         tableId,

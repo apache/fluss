@@ -47,6 +47,7 @@ public class FlussConfigUtils {
         CLIENT_OPTIONS = extractConfigOptions("client.");
         ALTERABLE_TABLE_OPTIONS =
                 Arrays.asList(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(),
                         ConfigOptions.TABLE_KAFKA_ENABLED.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(),
@@ -182,7 +183,7 @@ public class FlussConfigUtils {
 
                 // Verify that each weight is non-negative and that the total weight is greater than
                 // 0.
-                int totalWeight = 0;
+                long totalWeight = 0;
                 for (int i = 0; i < weights.size(); i++) {
                     int weight = weights.get(i);
                     if (weight < 0) {

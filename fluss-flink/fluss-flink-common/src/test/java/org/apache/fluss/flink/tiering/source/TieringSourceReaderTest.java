@@ -27,6 +27,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
+import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.TableBucket;
@@ -40,17 +41,65 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link TieringSourceReader}. */
 class TieringSourceReaderTest extends FlinkTestBase {
+
+    @Test
+    void testRejectNullReaderMetricsRegistrar() {
+        TieringSource.Builder<TestingWriteResult> builder =
+                new TieringSource.Builder<>(
+                        new Configuration(), new Configuration(), new TestingLakeTieringFactory());
+
+        assertThatThrownBy(() -> builder.addReaderMetricsRegistrar(null))
+                .isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void testReaderUsesRegistrarsPresentAtBuildTime() throws Exception {
+        List<String> registrations = new ArrayList<>();
+        TieringSource.Builder<TestingWriteResult> builder =
+                new TieringSource.Builder<>(
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                        new Configuration(),
+                        new TestingLakeTieringFactory());
+        builder.addReaderMetricsRegistrar(group -> registrations.add("first"));
+        builder.addReaderMetricsRegistrar(group -> registrations.add("second"));
+        TieringSource<TestingWriteResult> source = builder.build();
+        builder.addReaderMetricsRegistrar(group -> registrations.add("late"));
+
+        source.createReader(new TestingReaderContext()).close();
+
+        assertThat(registrations).containsExactlyInAnyOrder("first", "second");
+    }
+
+    @Test
+    void testReaderMetricsRegistrationFailure() {
+        IllegalStateException failure = new IllegalStateException("Failed to register metrics");
+        TieringSource<TestingWriteResult> source =
+                new TieringSource.Builder<>(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                                new Configuration(),
+                                new TestingLakeTieringFactory())
+                        .addReaderMetricsRegistrar(
+                                group -> {
+                                    throw failure;
+                                })
+                        .build();
+
+        assertThatThrownBy(() -> source.createReader(new TestingReaderContext())).isSameAs(failure);
+    }
 
     @Test
     void testHandleTieringReachMaxDurationEvent() throws Exception {
@@ -71,7 +120,9 @@ class TieringSourceReaderTest extends FlinkTestBase {
                             readerContext,
                             connection,
                             new TestingLakeTieringFactory(),
-                            Duration.ofMillis(500))) {
+                            new TieringMetrics(readerContext.metricGroup()),
+                            Duration.ofMillis(500),
+                            new String[0])) {
 
                 reader.start();
 

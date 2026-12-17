@@ -24,6 +24,8 @@ import org.apache.fluss.fs.local.LocalFileSystem;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -47,6 +49,12 @@ public class TestFileSystem extends LocalFileSystem {
 
     // number of upcoming create() calls that throw an IOException
     private static final AtomicInteger createFailuresRemaining = new AtomicInteger(0);
+
+    // creates and deletes recorded since recordWrites was turned on, in call order
+    private static final List<String> recordedWrites = new ArrayList<>();
+    private static volatile boolean recordingWrites = false;
+    // whether listings are recorded with the writes: see recordLists
+    private static volatile boolean recordingLists = false;
 
     private final Configuration configuration;
 
@@ -81,6 +89,48 @@ public class TestFileSystem extends LocalFileSystem {
         createFailuresRemaining.set(failures);
     }
 
+    /**
+     * Turns on or off recording the creates and deletes of files, and clears the record. A create
+     * is recorded as {@code create <mode> <path>} once it succeeds, a delete as {@code delete
+     * <path>} or {@code delete -r <path>} with its result.
+     */
+    public static void recordWrites(boolean enabled) {
+        synchronized (recordedWrites) {
+            recordedWrites.clear();
+            recordingWrites = enabled;
+        }
+    }
+
+    /**
+     * Turns on or off recording the listings of directories, as {@code list <path>}, with the
+     * creates and deletes {@link #recordWrites} records.
+     */
+    public static void recordLists(boolean enabled) {
+        recordingLists = enabled;
+    }
+
+    /** Returns the creates and deletes recorded since {@link #recordWrites}, in call order. */
+    public static List<String> getRecordedWrites() {
+        synchronized (recordedWrites) {
+            return new ArrayList<>(recordedWrites);
+        }
+    }
+
+    private static void record(String operation) {
+        if (recordingWrites) {
+            synchronized (recordedWrites) {
+                recordedWrites.add(operation);
+            }
+        }
+    }
+
+    @Override
+    public boolean delete(final FsPath f, final boolean recursive) throws IOException {
+        boolean deleted = super.delete(f, recursive);
+        record("delete " + (recursive ? "-r " : "") + f.getPath() + " " + deleted);
+        return deleted;
+    }
+
     @Override
     public FSDataOutputStream create(final FsPath filePath, final WriteMode overwrite)
             throws IOException {
@@ -89,6 +139,7 @@ public class TestFileSystem extends LocalFileSystem {
         }
         currentUnclosedOutputStream.compute(filePath, (k, v) -> v == null ? 1 : v + 1);
         LocalDataOutputStream stream = (LocalDataOutputStream) super.create(filePath, overwrite);
+        record("create " + overwrite + " " + filePath.getPath());
         return new TestOutputStream(stream, filePath);
     }
 
@@ -100,6 +151,9 @@ public class TestFileSystem extends LocalFileSystem {
 
     @Override
     public FileStatus[] listStatus(FsPath f) throws IOException {
+        if (recordingLists) {
+            record("list " + f.getPath());
+        }
         FileStatus[] stati = super.listStatus(f);
         LocalFileStatus[] newStati = new LocalFileStatus[stati.length];
         for (int i = 0; i < stati.length; i++) {

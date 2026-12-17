@@ -20,7 +20,6 @@ package org.apache.fluss.trino;
 
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.metadata.PartitionInfo;
-import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
 
@@ -32,8 +31,6 @@ import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.fluss.trino.FlussErrorCode.FLUSS_SPLIT_ERROR;
-import static org.apache.fluss.trino.FlussPartitionPruner.extractPartitionSpec;
-import static org.apache.fluss.trino.FlussPartitionPruner.prunePartitions;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 final class FlussSplitPlanner {
@@ -45,17 +42,11 @@ final class FlussSplitPlanner {
     }
 
     List<FlussSplit> plan(FlussTableHandle table, TableInfo tableInfo) {
-        Optional<PartitionSpec> partitionSpec =
-                extractPartitionSpec(tableInfo, table.getConstraint());
         Optional<FlussBucketPruner> pruner =
                 FlussBucketPruner.create(tableInfo, table.getConstraint());
         ImmutableList.Builder<FlussPhysicalBucket> buckets = ImmutableList.builder();
         if (tableInfo.isPartitioned()) {
-            for (PartitionInfo partition :
-                    prunePartitions(
-                            tableInfo,
-                            table.getConstraint(),
-                            metadataAccess.listScanPartitions(table, partitionSpec))) {
+            for (PartitionInfo partition : metadataAccess.listScanPartitions(table, tableInfo)) {
                 addBuckets(
                         buckets,
                         tableInfo.getTableId(),

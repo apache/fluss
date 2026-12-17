@@ -56,6 +56,11 @@ public class DefaultRowMerger implements RowMerger {
         return newValue;
     }
 
+    @Override
+    public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+        throw RowMerger.unsupportedRetract();
+    }
+
     @Nullable
     @Override
     public BinaryValue delete(BinaryValue oldRow) {
@@ -106,6 +111,11 @@ public class DefaultRowMerger implements RowMerger {
         @Override
         public BinaryValue merge(@Nullable BinaryValue oldValue, BinaryValue newValue) {
             return partialUpdater.updateRow(oldValue, newValue);
+        }
+
+        @Override
+        public BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue) {
+            throw RowMerger.unsupportedRetract();
         }
 
         @Nullable

@@ -18,6 +18,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -102,6 +103,12 @@ public class KeyRecordBatch implements KvRecordBatch {
     @Override
     public Iterable<KvRecord> records(ReadContext readContext) {
         return () -> new LazyKvRecordIterator(readContext);
+    }
+
+    @Override
+    @Internal
+    public boolean hasMutationType() {
+        return false;
     }
 
     @Override
@@ -241,6 +248,11 @@ public class KeyRecordBatch implements KvRecordBatch {
         @Override
         public BinaryRow getRow() {
             return row;
+        }
+
+        @Override
+        public MutationType getMutationType() {
+            return MutationType.UPSERT;
         }
 
         @Override

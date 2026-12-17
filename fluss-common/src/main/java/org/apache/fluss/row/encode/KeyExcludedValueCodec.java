@@ -70,6 +70,15 @@ public final class KeyExcludedValueCodec {
                 tableInfo.getTableConfig().getKvKeyLayout());
     }
 
+    /** Creates a codec from an explicit schema getter and persisted layouts. */
+    public static KeyExcludedValueCodec create(
+            SchemaGetter schemaGetter,
+            KvValueLayout layout,
+            List<String> physicalPrimaryKeys,
+            KvKeyLayout keyLayout) {
+        return new KeyExcludedValueCodec(schemaGetter, layout, physicalPrimaryKeys, keyLayout);
+    }
+
     KeyExcludedValueCodec(
             SchemaGetter schemaGetter, KvValueLayout layout, List<String> physicalPrimaryKeys) {
         this(schemaGetter, layout, physicalPrimaryKeys, KvKeyLayout.PLAIN);
@@ -199,7 +208,23 @@ public final class KeyExcludedValueCodec {
 
         /** Restores the complete logical row from its key and stored value. */
         public BinaryValue decode(byte[] physicalKey, byte[] rawValue) {
-            int keyOffset = keyLayout.dataKeyOffset(physicalKey);
+            return decode(KvNamespace.DATA, physicalKey, rawValue);
+        }
+
+        /** Restores a complete logical row from an explicitly identified namespace. */
+        public BinaryValue decode(KvNamespace namespace, byte[] physicalKey, byte[] rawValue) {
+            int keyOffset;
+            if (namespace == KvNamespace.DATA) {
+                keyOffset = keyLayout.dataKeyOffset(physicalKey);
+            } else {
+                checkArgument(
+                        keyLayout == KvKeyLayout.NAMESPACED
+                                && physicalKey.length > 0
+                                && physicalKey[0] == namespace.id(),
+                        "Physical key does not match namespace %s.",
+                        namespace);
+                keyOffset = 1;
+            }
             MemorySegment segment = MemorySegment.wrap(rawValue);
             short schemaId = layout.readSchemaId(segment);
             Plan plan = plan(schemaId);

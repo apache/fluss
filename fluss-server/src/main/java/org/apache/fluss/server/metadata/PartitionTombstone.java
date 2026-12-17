@@ -65,6 +65,11 @@ public final class PartitionTombstone {
         return deletedIds.contains(partitionId);
     }
 
+    /** Returns the deleted partition IDs as an independent array. */
+    public long[] toArray() {
+        return deletedIds.toArray();
+    }
+
     @Override
     public boolean equals(Object other) {
         return other instanceof PartitionTombstone

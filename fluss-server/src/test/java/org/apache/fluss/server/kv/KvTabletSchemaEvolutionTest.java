@@ -175,11 +175,13 @@ class KvTabletSchemaEvolutionTest {
                         null,
                         null,
                         new RocksDBStatisticsRegistry(),
+                        null,
                         flushScheduler,
                         null,
                         autoIncrementManager,
                         SystemClock.getInstance(),
-                        tableInfo);
+                        tableInfo,
+                        null);
     }
 
     @AfterEach

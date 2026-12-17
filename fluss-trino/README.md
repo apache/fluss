@@ -48,12 +48,14 @@ pushdown are evaluated by Trino.
 
 The connector captures Trino column-domain constraints in immutable table
 handles and intersects them across optimizer calls.
-For partitioned tables, single-value equality constraints on STRING, BOOLEAN,
-TINYINT, SMALLINT, INTEGER, BIGINT and DATE partition columns are used to
-restrict bucket discovery through Fluss's partition-aware Admin API. Multiple
-partition keys can be constrained independently, including partial partition
-specifications. The connector evaluates exact IN and range domains against
-the returned partition values before planning buckets and offsets.
+For partitioned tables, equality, IN and range constraints on STRING, BOOLEAN,
+TINYINT, SMALLINT, INTEGER, BIGINT and DATE partition columns are pushed to
+Fluss's predicate-based Admin API. The server filters partition names before
+reading matching partition registrations. Multiple partition keys can be
+constrained independently, including a subset of the partition keys. The Admin
+client also filters returned partitions for compatibility with older servers
+that ignore the predicate. Only selected partitions are validated and used to
+plan buckets and offsets.
 Unsupported predicates and partition types conservatively fall back to scanning
 all relevant buckets. The connector does not enforce row-level predicates, so
 all remaining filters continue to be evaluated by Trino.

@@ -153,15 +153,14 @@ class PrimaryKeyLookuperTest {
 
         LookupClient lookupClient = new LookupClient(new Configuration(), metadataUpdater);
         try {
-            Lookuper lookuper =
-                    new TableLookup(
-                                    tableInfo,
-                                    new TestingSchemaGetter(
-                                            tableInfo.getSchemaId(), tableInfo.getSchema()),
-                                    metadataUpdater,
-                                    lookupClient)
-                            .disableHistoricalPartitionFallback()
-                            .createLookuper();
+            PrimaryKeyLookuper lookuper =
+                    new PrimaryKeyLookuper(
+                            tableInfo,
+                            new TestingSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema()),
+                            metadataUpdater,
+                            lookupClient,
+                            false,
+                            false);
             GenericRow lookupKey = GenericRow.of(1, BinaryString.fromString(PARTITION_A));
             CompletableFuture<LookupResult> resultFuture = lookuper.lookup(lookupKey);
             PendingLookup normalLookup = gateway.pollLookup();

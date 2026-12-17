@@ -550,6 +550,11 @@ public final class FlussClusterExtension
                 .collect(Collectors.toList());
     }
 
+    /** Returns the cluster's metadata manager. */
+    public MetadataManager getMetadataManager() {
+        return metadataManager;
+    }
+
     public ZooKeeperClient getZooKeeperClient() {
         return zooKeeperClient;
     }

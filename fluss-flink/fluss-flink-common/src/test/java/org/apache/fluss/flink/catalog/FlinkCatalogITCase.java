@@ -339,6 +339,32 @@ abstract class FlinkCatalogITCase {
                 .rootCause()
                 .isInstanceOf(CatalogException.class)
                 .hasMessage("The option 'auto-increment.fields' is not supported to alter yet.");
+
+        String unSupportedDml6 =
+                "alter table test_alter_table_append_only set ('fields.b.ignore-retract' = 'true')";
+        assertThatThrownBy(() -> tEnv.executeSql(unSupportedDml6))
+                .rootCause()
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        String unSupportedDml7 =
+                "alter table test_alter_table_append_only reset ('fields.b.ignore-retract')";
+        assertThatThrownBy(() -> tEnv.executeSql(unSupportedDml7))
+                .rootCause()
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        for (String change :
+                Arrays.asList(
+                        "set ('secondary-index.idx.columns' = 'a')",
+                        "reset ('secondary-index.idx.columns')",
+                        "set ('secondary-index.idx.visibility' = 'async')")) {
+            String sql = "alter table test_alter_table_append_only " + change;
+            assertThatThrownBy(() -> tEnv.executeSql(sql))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("secondary-index.idx.");
+        }
     }
 
     @Test

@@ -610,6 +610,32 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExplicitManagedOverrideAndDisabledReset() throws Exception {
+        String key = ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key();
+        Configuration config = new Configuration();
+        config.setString(key, "0b");
+        DynamicConfigManager manager = createManager(config);
+        manager.startup();
+        AlterConfig reset = new AlterConfig(key, null, AlterConfigOpType.DELETE);
+        assertThatThrownBy(
+                        () ->
+                                manager.alterConfigs(
+                                        Arrays.asList(
+                                                new AlterConfig(key, "0b", AlterConfigOpType.SET),
+                                                reset)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(key);
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+        manager.alterConfigs(
+                Collections.singletonList(new AlterConfig(key, "8mb", AlterConfigOpType.SET)));
+        manager.alterConfigs(Collections.singletonList(reset));
+        assertThat(manager.describeConfigs())
+                .contains(
+                        new ConfigEntry(key, "0b", ConfigEntry.ConfigSource.INITIAL_SERVER_CONFIG));
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+    }
+
+    @Test
     void testDynamicSnapshotIntervalChange() throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofMinutes(10));
@@ -767,6 +793,53 @@ public class DynamicConfigChangeTest {
                                 "6",
                                 AlterConfigOpType.SET)));
         assertThat(recorder.value).isEqualTo(4);
+    }
+
+    @Test
+    void testRestoreDefaultRemoteDataDirAfterUpgrade() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        String key = ConfigOptions.REMOTE_DATA_DIRS.key();
+        String reordered = "/tmp/other," + DEFAULT_REMOTE_DATA_DIR;
+        String corrected = DEFAULT_REMOTE_DATA_DIR + ",/tmp/other";
+
+        // An older coordinator could persist a different first entry before the upgrade.
+        zookeeperClient.upsertServerEntityConfig(Collections.singletonMap(key, reordered));
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(configuration)) {
+            DynamicConfigManager manager = createManager(configuration);
+            manager.register(loader);
+            manager.startup();
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    "1,1",
+                                    AlterConfigOpType.SET)));
+            Map<String, String> beforeRepair = zookeeperClient.fetchEntityConfig();
+            assertThat(beforeRepair)
+                    .containsEntry(key, reordered)
+                    .containsEntry(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), "1,1");
+
+            AlterConfig addDirectory =
+                    new AlterConfig(key, reordered + ",/tmp/third", AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(addDirectory)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).isEqualTo(beforeRepair);
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(key, corrected, AlterConfigOpType.SET)));
+            assertThat(loader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo(DEFAULT_REMOTE_DATA_DIR);
+
+            AlterConfig invalid = new AlterConfig(key, reordered, AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(invalid)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).containsEntry(key, corrected);
+        }
     }
 
     @Test

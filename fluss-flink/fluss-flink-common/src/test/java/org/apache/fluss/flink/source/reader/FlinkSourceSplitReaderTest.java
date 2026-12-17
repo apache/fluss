@@ -17,10 +17,13 @@
 
 package org.apache.fluss.flink.source.reader;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.UpsertWriter;
@@ -47,7 +50,9 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.InstantiationUtils;
 
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.splitreader.SplitsAddition;
@@ -60,6 +65,7 @@ import org.apache.flink.table.api.ValidationException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.time.Duration;
@@ -84,6 +90,136 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Unit tests for {@link FlinkSourceSplitReader}. */
 class FlinkSourceSplitReaderTest extends FlinkTestBase {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testVariantFieldProjection(boolean shredding) throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "variant_projection");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("payload", DataTypes.VARIANT())
+                        .build();
+        long tableId =
+                createTable(
+                        path, TableDescriptor.builder().schema(schema).distributedBy(1).build());
+        Configuration conf = new Configuration(clientConf);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_ENABLED, shredding);
+        conf.set(ConfigOptions.CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE, 1);
+        List<Variant> values =
+                Arrays.asList(
+                        Variant.fromJson("{\"x\":1,\"unused\":10}"),
+                        Variant.fromJson("{\"x\":2,\"unused\":20}"),
+                        Variant.fromJson("{\"x\":null}"),
+                        Variant.fromJson("{}"),
+                        null,
+                        Variant.fromJson("[1]"),
+                        Variant.fromJson("{\"x\":\"changed\"}"));
+        try (Connection writerConnection = ConnectionFactory.createConnection(conf);
+                Table table = writerConnection.getTable(path)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            for (int i = 0; i < values.size(); i++) {
+                writer.append(row(i, values.get(i)));
+                // Closing a batch makes the inferred layout available to the next one.
+                writer.flush();
+            }
+        }
+        ScanProjection[] selections = {
+            ScanProjection.variantField("payload", "x"), ScanProjection.column("id")
+        };
+        selections =
+                InstantiationUtils.deserializeObject(
+                        InstantiationUtils.serializeObject(selections),
+                        getClass().getClassLoader());
+        RowType outputType =
+                DataTypes.ROW(
+                        DataTypes.FIELD("x_alias", DataTypes.VARIANT()),
+                        DataTypes.FIELD("id_alias", DataTypes.INT()));
+        LogSplit split = new LogSplit(new TableBucket(tableId, 0), null, 0L, (long) values.size());
+        List<String> actual = new ArrayList<>();
+        try (FlinkSourceSplitReader reader =
+                new FlinkSourceSplitReader(
+                        conf,
+                        path,
+                        outputType,
+                        null,
+                        selections,
+                        null,
+                        null,
+                        createMockSourceReaderMetrics())) {
+            reader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(split)));
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        RecordsWithSplitIds<RecordAndPos> records = reader.fetch();
+                        try {
+                            while (records.nextSplit() != null) {
+                                RecordAndPos record;
+                                while ((record = records.nextRecordFromSplit()) != null) {
+                                    InternalRow value = record.record().getRow();
+                                    actual.add(
+                                            value.getInt(1)
+                                                    + ":"
+                                                    + (value.isNullAt(0)
+                                                            ? "SQL_NULL"
+                                                            : value.getVariant(0).toJson()));
+                                }
+                            }
+                            assertThat(records.finishedSplits()).contains(split.splitId());
+                        } finally {
+                            records.recycle();
+                        }
+                    });
+        }
+        assertThat(actual)
+                .containsExactly(
+                        "0:1",
+                        "1:2",
+                        "2:null",
+                        "3:SQL_NULL",
+                        "4:SQL_NULL",
+                        "5:SQL_NULL",
+                        "6:\"changed\"");
+    }
+
+    @Test
+    void testVariantProjectionSchemaValidation() {
+        ScanProjection[] selections = {
+            ScanProjection.variantField("payload", "x"), ScanProjection.column("id")
+        };
+        RowType output =
+                DataTypes.ROW(
+                        DataTypes.FIELD("x_alias", DataTypes.VARIANT()),
+                        DataTypes.FIELD("id_alias", DataTypes.INT()));
+        assertThatThrownBy(
+                        () ->
+                                FlinkSourceSplitReader.validateVariantProjection(
+                                        DataTypes.ROW(DataTypes.FIELD("id", DataTypes.INT())),
+                                        output,
+                                        selections))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("Missing projected column");
+        assertThatThrownBy(
+                        () ->
+                                FlinkSourceSplitReader.validateVariantProjection(
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD("payload", DataTypes.STRING()),
+                                                DataTypes.FIELD("id", DataTypes.INT())),
+                                        output,
+                                        selections))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("no longer VARIANT");
+        assertThatThrownBy(
+                        () ->
+                                FlinkSourceSplitReader.validateVariantProjection(
+                                        DataTypes.ROW(
+                                                DataTypes.FIELD("payload", DataTypes.VARIANT()),
+                                                DataTypes.FIELD("id", DataTypes.BIGINT())),
+                                        output,
+                                        selections))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("type changed");
+    }
 
     @Test
     void testFilterUnchangedUpdates() {
@@ -241,6 +377,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                         projectedFields,
                         null,
                         null,
+                        null,
                         createMockSourceReaderMetrics())) {
             splitReader.handleSplitsChanges(new SplitsAddition<>(Collections.singletonList(split)));
             retry(
@@ -300,6 +437,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                         new int[] {1, 0},
                                         null,
                                         null,
+                                        null,
                                         createMockSourceReaderMetrics()))
                 .isInstanceOf(ValidationException.class)
                 .hasMessage(
@@ -318,6 +456,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                         null,
                                         null,
                                         null,
+                                        null,
                                         createMockSourceReaderMetrics()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Field name2 does not exist in the row type.");
@@ -329,6 +468,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                         DataTypes.ROW(
                                 DataTypes.FIELD("name", DataTypes.STRING()),
                                 DataTypes.FIELD("id", DataTypes.BIGINT().copy(false))),
+                        null,
                         null,
                         null,
                         null,
@@ -492,6 +632,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                         sourceConf,
                         tablePath,
                         schema.getRowType(),
+                        null,
                         null,
                         null,
                         null,
@@ -839,7 +980,14 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
 
     private FlinkSourceSplitReader createSplitReader(TablePath tablePath, RowType rowType) {
         return new FlinkSourceSplitReader(
-                clientConf, tablePath, rowType, null, null, null, createMockSourceReaderMetrics());
+                clientConf,
+                tablePath,
+                rowType,
+                null,
+                null,
+                null,
+                null,
+                createMockSourceReaderMetrics());
     }
 
     private FlinkSourceReaderMetrics createMockSourceReaderMetrics() {

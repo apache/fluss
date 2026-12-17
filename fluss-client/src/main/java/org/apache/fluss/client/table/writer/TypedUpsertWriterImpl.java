@@ -81,6 +81,14 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
     }
 
     @Override
+    public CompletableFuture<RetractResult> retract(T record) {
+        if (record instanceof InternalRow) {
+            return delegate.retract((InternalRow) record);
+        }
+        return delegate.retract(convertPojo(record, /*forDelete=*/ false));
+    }
+
+    @Override
     public CompletableFuture<DeleteResult> delete(T record) {
         if (record instanceof InternalRow) {
             return delegate.delete((InternalRow) record);

@@ -81,6 +81,17 @@ public final class LogAppendInfo {
         this.duplicated = false;
     }
 
+    /**
+     * Creates a synthetic {@link LogAppendInfo} representing an already committed duplicate writer
+     * batch resolved outside {@link LogTablet#appendAsLeader}.
+     */
+    public static LogAppendInfo duplicated(long firstOffset, long lastOffset, long maxTimestamp) {
+        LogAppendInfo info =
+                new LogAppendInfo(firstOffset, lastOffset, maxTimestamp, firstOffset, 1, 0, true);
+        info.setDuplicated(true);
+        return info;
+    }
+
     public long firstOffset() {
         return firstOffset;
     }

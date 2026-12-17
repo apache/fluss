@@ -209,15 +209,14 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
                         MemoryLogRecords memRecords = MemoryLogRecords.pointToByteBuffer(buffer);
                         long filteredEndOffset =
                                 value.hasFilteredEndOffset() ? value.getFilteredEndOffset() : -1L;
-                        long minRetainOffset =
-                                value.hasMinRetainOffset() ? value.getMinRetainOffset() : -1L;
                         FetchLogResultForBucket memoryResult =
                                 FetchLogResultForBucket.records(
                                         tb,
                                         memRecords,
                                         value.getHighWatermark(),
                                         filteredEndOffset,
-                                        minRetainOffset);
+                                        value.getMinRetainOffset(),
+                                        value.getAllIndexAckedOffset());
                         result.put(tb, memoryResult);
                     } else {
                         result.put(tb, value);

@@ -25,8 +25,10 @@ import org.apache.fluss.server.metadata.PartitionTombstone;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.ZkData.ServerIdZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
 
@@ -167,8 +169,16 @@ class CoordinatorPartitionTombstoneTest extends CoordinatorEventProcessorTestBas
     }
 
     private long createIndexedTable(TablePath path) {
-        return metadataManager.createTable(
-                path, remoteDataDir, indexedPartitionedTable("p"), null, false);
+        TableAssignment indexAssignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        return metadataManager.createTableWithIndexes(
+                path,
+                remoteDataDir,
+                indexedPartitionedTable("p"),
+                null,
+                Collections.singletonMap("by_id", indexAssignment),
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                false);
     }
 
     private void storeTombstone(String path, PartitionTombstone tombstone) throws Exception {

@@ -27,16 +27,20 @@ public class LogReadInfo {
     private final long highWatermark;
     private final long logEndOffset;
     private final long minRetainOffset;
+    private final long allIndexAckedOffset;
 
+    /** Creates a log read result with -1 for each omitted follower offset. */
     public LogReadInfo(
             FetchDataInfo fetchedData,
             long highWatermark,
             long logEndOffset,
-            long minRetainOffset) {
+            long minRetainOffset,
+            long allIndexAckedOffset) {
         this.fetchedData = fetchedData;
         this.highWatermark = highWatermark;
         this.logEndOffset = logEndOffset;
         this.minRetainOffset = minRetainOffset;
+        this.allIndexAckedOffset = allIndexAckedOffset;
     }
 
     public FetchDataInfo getFetchedData() {
@@ -51,12 +55,17 @@ public class LogReadInfo {
         return logEndOffset;
     }
 
-    public boolean hasMinRetainOffset() {
-        return minRetainOffset >= 0;
-    }
-
+    /** Returns the leader's safe WAL retention boundary, or -1 if absent. */
     public long getMinRetainOffset() {
         return minRetainOffset;
+    }
+
+    /**
+     * Returns the exclusive end of the source prefix acknowledged by every secondary index,
+     * including ASYNC indexes. Zero is valid and -1 indicates an absent field.
+     */
+    public long getAllIndexAckedOffset() {
+        return allIndexAckedOffset;
     }
 
     @Override
@@ -70,6 +79,8 @@ public class LogReadInfo {
                 + logEndOffset
                 + ", minRetainOffset="
                 + minRetainOffset
+                + ", allIndexAckedOffset="
+                + allIndexAckedOffset
                 + ')';
     }
 }
