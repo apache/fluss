@@ -17,6 +17,8 @@
 
 package org.apache.fluss.server.metrics.group;
 
+import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.CharacterFilter;
@@ -32,18 +34,22 @@ import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.registry.MetricRegistry;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
+import org.apache.fluss.utils.clock.Clock;
 
 import io.github.fluss_contrib.rocksdb.HistogramType;
 import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.TickerType;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.GuardedBy;
 
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 import java.util.function.ToLongFunction;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
@@ -57,6 +63,9 @@ import static org.apache.fluss.metrics.utils.MetricGroupUtils.makeScope;
 public class TableMetricGroup extends AbstractMetricGroup {
 
     private final Map<TableBucket, BucketMetricGroup> buckets = new ConcurrentHashMap<>();
+
+    @GuardedBy("this")
+    private final Map<String, IndexReplicationMetricGroup> indexMetrics = new HashMap<>();
 
     private final TablePath tablePath;
 
@@ -105,6 +114,34 @@ public class TableMetricGroup extends AbstractMetricGroup {
         }
     }
 
+    /** Returns the active group without creating a source. */
+    @VisibleForTesting
+    @Nullable
+    public synchronized IndexReplicationMetricGroup getIndexReplicationMetricGroup(String name) {
+        return indexMetrics.get(name);
+    }
+
+    /** Attaches a leader to the table's logical index metrics. */
+    public synchronized IndexReplicationMetricGroup.Source addIndexReplicationSource(
+            Schema.Index index, Clock clock, LongSupplier hw, long start) {
+        return indexMetrics
+                .computeIfAbsent(
+                        index.getIndexName(),
+                        name ->
+                                new IndexReplicationMetricGroup(
+                                        registry, this, name, index.getVisibility()))
+                .addSource(clock, hw, start);
+    }
+
+    /** Unregisters the group when its last local source leaves. */
+    public synchronized void removeIndexReplicationSource(
+            IndexReplicationMetricGroup.Source source) {
+        IndexReplicationMetricGroup group = source.group();
+        if (group.removeLastSource(source) && indexMetrics.remove(group.indexName, group)) {
+            group.close();
+        }
+    }
+
     @Override
     protected void putVariables(Map<String, String> variables) {
         variables.put("database", tablePath.getDatabaseName());
@@ -119,7 +156,9 @@ public class TableMetricGroup extends AbstractMetricGroup {
 
     /** Closes this table metric group and its directly created tablet metric groups. */
     @Override
-    public void close() {
+    public synchronized void close() {
+        indexMetrics.values().forEach(IndexReplicationMetricGroup::close);
+        indexMetrics.clear();
         if (kvMetrics != null) {
             kvMetrics.close();
         }

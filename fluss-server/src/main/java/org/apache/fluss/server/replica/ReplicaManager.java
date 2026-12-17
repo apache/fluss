@@ -42,6 +42,7 @@ import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -93,6 +94,7 @@ import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
 import org.apache.fluss.server.entity.UserContext;
+import org.apache.fluss.server.index.IndexReplicationManager;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvSnapshotResource;
 import org.apache.fluss.server.kv.scan.ScannerManager;
@@ -172,7 +174,6 @@ import java.util.stream.Stream;
 
 import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
-import static org.apache.fluss.server.TabletManagerBase.getTableInfo;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -246,6 +247,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     // for metrics
     private final TabletServerMetricGroup serverMetricGroup;
+    private final IndexReplicationManager indexReplicationManager;
     private final UserMetrics userMetrics;
     private final String internalListenerName;
 
@@ -385,11 +387,28 @@ public class ReplicaManager implements ServerReconfigurable {
                         dataDirVolumeBytes,
                         scheduler);
 
+        indexReplicationManager =
+                new IndexReplicationManager(
+                        conf,
+                        metadataCache,
+                        rpcClient,
+                        remoteLogManager,
+                        ioExecutor,
+                        serverMetricGroup,
+                        clock,
+                        fatalErrorHandler);
+        serverMetricGroup.registerIndexReplicationGauges(
+                indexReplicationManager::bufferUsageRatio, this::maxSyncIndexLagOffsets);
         registerMetrics();
     }
 
     public void startup() {
         historicalPartitionManager.startup(scheduler);
+        scheduler.schedule(
+                "index-replication-stalls",
+                () -> getOnlineReplicaList().forEach(Replica::logIfIndexReplicationStalled),
+                60000L,
+                60000L);
 
         // start up ISR expiration thread.
         // A follower can log behind leader for up tp configOptions#LOG_REPLICA_MAX_LAG_TIME x 1.5
@@ -612,6 +631,7 @@ public class ReplicaManager implements ServerReconfigurable {
                     List<NotifyLeaderAndIsrData> replicasToBeFollower = new ArrayList<>();
                     Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders =
                             new HashMap<>();
+                    ReplicaTableInfoLoader creationTables = new ReplicaTableInfoLoader(zkClient);
                     for (NotifyLeaderAndIsrData data : notifyLeaderAndIsrDataList) {
                         LOG.info(
                                 "Try to become leaderAndFollower for {} with isr {}, replicas: {}",
@@ -621,7 +641,8 @@ public class ReplicaManager implements ServerReconfigurable {
                         TableBucket tb = data.getTableBucket();
                         try {
                             boolean becomeLeader =
-                                    validateAndGetIsBecomeLeader(data, watermarkReaders);
+                                    validateAndGetIsBecomeLeader(
+                                            data, watermarkReaders, creationTables);
                             if (becomeLeader) {
                                 replicasToBeLeader.add(data);
                             } else {
@@ -1564,6 +1585,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         .map(NotifyLeaderAndIsrData::getTableBucket)
                         .collect(Collectors.toSet()));
 
+        ReplicaTableInfoLoader activationTables = new ReplicaTableInfoLoader(zkClient);
         for (NotifyLeaderAndIsrData data : replicasToBeLeader) {
             TableBucket tb = data.getTableBucket();
             try {
@@ -1592,8 +1614,12 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + " is not yet visible for "
                                     + tb);
                 }
-                replica.makeLeader(data);
-
+                Map<String, IndexTableInfo> indexes = Collections.emptyMap();
+                if (replica.hasIndexes()
+                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
+                    indexes = activationTables.getOrLoadIndexes(replica.getTableInfo());
+                }
+                replica.makeLeader(data, indexes);
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
@@ -2381,10 +2407,11 @@ public class ReplicaManager implements ServerReconfigurable {
      */
     private boolean validateAndGetIsBecomeLeader(
             NotifyLeaderAndIsrData data,
-            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
+            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders,
+            ReplicaTableInfoLoader creationTables) {
         TableBucket tb = data.getTableBucket();
         Replica replica =
-                maybeCreateReplica(data, watermarkReaders)
+                maybeCreateReplica(data, watermarkReaders, creationTables)
                         .orElseThrow(
                                 () ->
                                         new StorageException(
@@ -2497,6 +2524,7 @@ public class ReplicaManager implements ServerReconfigurable {
         HostedReplica replica = getReplica(tb);
         if (replica instanceof OnlineReplica) {
             Replica replicaToDelete = ((OnlineReplica) replica).getReplica();
+            replicaToDelete.stopIndexReplication();
             if (deleteLocal) {
                 if (allReplicas.remove(tb) != null) {
                     if (replicaToDelete.getTableInfo().isIndexTable()) {
@@ -2654,12 +2682,13 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** Loads a single replica outside an assignment batch. */
     protected Optional<Replica> maybeCreateReplica(NotifyLeaderAndIsrData data) {
-        return maybeCreateReplica(data, new HashMap<>());
+        return maybeCreateReplica(data, new HashMap<>(), new ReplicaTableInfoLoader(zkClient));
     }
 
     private Optional<Replica> maybeCreateReplica(
             NotifyLeaderAndIsrData data,
-            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders) {
+            Map<File, ReplicaWatermarkCheckpoints.Reader> watermarkReaders,
+            ReplicaTableInfoLoader creationTables) {
         Optional<Replica> replicaOpt = Optional.empty();
         try {
             TableBucket tb = data.getTableBucket();
@@ -2668,7 +2697,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 PhysicalTablePath physicalTablePath = data.getPhysicalTablePath();
                 TablePath tablePath = physicalTablePath.getTablePath();
 
-                TableInfo tableInfo = getTableInfo(zkClient, tablePath, tb.getTableId());
+                TableInfo tableInfo = creationTables.loadPhysicalTable(tablePath, tb.getTableId());
 
                 String remoteDataDir = getRemoteDataDir(tb, physicalTablePath, tableInfo);
 
@@ -2710,7 +2739,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                 remoteDataDir,
                                 clock,
                                 remoteLogManager,
-                                scannerManager);
+                                scannerManager,
+                                indexReplicationManager);
                 // Initialize the routing state before the replica becomes visible, so a
                 // ready leader always has its routing bucket count ready.
                 replica.updateRoutingState(data);
@@ -2860,7 +2890,29 @@ public class ReplicaManager implements ServerReconfigurable {
     /** This TabletServer hosts the {@link Replica}, but it is in an offline log directory. */
     public static final class OfflineReplica implements HostedReplica {}
 
+    long maxSyncIndexLagOffsets() {
+        return onlineReplicas()
+                .mapToLong(
+                        replica -> {
+                            long offset = replica.getSyncIndexAckedOffset();
+                            return offset < 0 ? 0L : replica.getLogHighWatermark() - offset;
+                        })
+                .reduce(0L, Math::max);
+    }
+
+    private void shutdownIndexReplication() {
+        inLock(
+                replicaStateChangeLock,
+                () -> {
+                    if (!indexReplicationManager.isClosed()) {
+                        getOnlineReplicaList().forEach(Replica::stopIndexReplication);
+                        indexReplicationManager.close();
+                    }
+                });
+    }
+
     public void shutdown() throws InterruptedException {
+        shutdownIndexReplication();
         // Close the resources for snapshot kv
         kvSnapshotResource.close();
         historicalPartitionManager.close();

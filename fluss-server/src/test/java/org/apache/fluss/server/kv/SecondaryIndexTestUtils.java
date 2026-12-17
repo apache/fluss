@@ -136,6 +136,17 @@ public final class SecondaryIndexTestUtils {
         return codec.encodeSystemRecords(Collections.singletonList(progress)).get(0).key;
     }
 
+    /** Checks the progress of source bucket zero on an unpartitioned table. */
+    public static void assertPlainProgress(KvTablet tablet, long end) throws Exception {
+        SystemKvCodec codec = new SystemKvCodec(KvValueLayout.PLAIN);
+        byte[] key = progressKey(codec, -1L);
+        byte[] value = tablet.getRocksDBKv().get(key);
+        assertThat(
+                        codec.decodeValue(KvNamespace.INDEX_PROGRESS, key, value)
+                                .getLong(SystemKvCodec.INDEX_PROGRESS_OFFSET_FIELD_INDEX))
+                .isEqualTo(end);
+    }
+
     /** Checks the flushed data and progress for source bucket zero. */
     public static void assertTaggedWindow(
             KvTablet tablet, byte[] key, long partitionId, long windowEndOffset) throws Exception {

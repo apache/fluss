@@ -21,14 +21,11 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
@@ -189,10 +186,10 @@ public class ReplicaFetcherThreadTest {
             followerFetcher.shutdown();
         }
         if (leaderRM != null) {
-            leaderRM.getDelayedFetchLogManager().shutdown();
+            leaderRM.shutdown();
         }
         if (followerRM != null) {
-            followerRM.getDelayedFetchLogManager().shutdown();
+            followerRM.shutdown();
         }
         if (leaderKvManager != null) {
             leaderKvManager.shutdown();
@@ -633,13 +630,14 @@ public class ReplicaFetcherThreadTest {
     }
 
     private void prepareIndexedReplicas(TableBucket bucket) throws Exception {
-        Schema schema = ReplicaTestBase.indexedSchema(IndexVisibility.ASYNC);
-        TableDescriptor descriptor =
-                TableDescriptor.builder().schema(schema).distributedBy(3, "a").build();
-        zkClient.registerTable(
+        ReplicaTestBase.registerIndexedTable(
+                zkClient,
                 DATA1_TABLE_PATH_PK,
-                TableRegistration.newTable(DATA1_TABLE_ID_PK, DEFAULT_REMOTE_DATA_DIR, descriptor));
-        zkClient.registerFirstSchema(DATA1_TABLE_PATH_PK, schema);
+                bucket.getTableId(),
+                ReplicaTestBase.indexedSchema(IndexVisibility.ASYNC),
+                DEFAULT_REMOTE_DATA_DIR,
+                leaderServerId,
+                followerServerId);
         makeLeaderAndFollower(PhysicalTablePath.of(DATA1_TABLE_PATH_PK), bucket);
         Replica source = leaderRM.getReplicaOrException(bucket);
         // Both retention and index progress must fall on batch boundaries.
@@ -809,7 +807,10 @@ public class ReplicaFetcherThreadTest {
                                         INITIAL_BUCKET_EPOCH),
                                 3,
                                 0L)),
-                result -> {});
+                results ->
+                        assertThat(results)
+                                .singleElement()
+                                .matches(NotifyLeaderAndIsrResultForBucket::succeeded));
         followerRM.becomeLeaderOrFollower(
                 INITIAL_COORDINATOR_EPOCH,
                 Collections.singletonList(
@@ -938,19 +939,13 @@ public class ReplicaFetcherThreadTest {
                 List<NotifyLeaderAndIsrData> notifyLeaderAndIsrDataList,
                 Consumer<List<NotifyLeaderAndIsrResultForBucket>> responseCallback) {
             for (NotifyLeaderAndIsrData data : notifyLeaderAndIsrDataList) {
-                Optional<Replica> replicaOpt = maybeCreateReplica(data);
-                if (replicaOpt.isPresent() && data.getReplicas().contains(serverId)) {
-                    Replica replica = replicaOpt.get();
-                    int leaderId = data.getLeader();
-                    if (leaderId == serverId) {
-                        try {
-                            replica.makeLeader(data);
-                        } catch (IOException e) {
-                            throw new FlussRuntimeException(e);
-                        }
-                    } else {
-                        replica.makeFollower(data);
-                    }
+                if (data.getLeader() == serverId) {
+                    super.becomeLeaderOrFollower(
+                            requestCoordinatorEpoch,
+                            Collections.singletonList(data),
+                            responseCallback);
+                } else if (data.getReplicas().contains(serverId)) {
+                    maybeCreateReplica(data).orElseThrow(AssertionError::new).makeFollower(data);
                 }
             }
         }

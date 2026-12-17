@@ -34,6 +34,7 @@ import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 import java.util.stream.Stream;
 
@@ -79,6 +80,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private final Counter isrShrinks;
     private final Counter isrExpands;
     private final Counter failedIsrUpdates;
+    private final Counter indexReplicationRetries;
 
     /** Suppliers for shared block cache usage, set by KvManager when shared cache is enabled. */
     private volatile LongSupplier sharedBlockCacheUsageSupplier = () -> 0L;
@@ -158,6 +160,8 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         isrShrinks = new SimpleCounter();
         meter(MetricNames.ISR_SHRINKS_RATE, new MeterView(isrShrinks));
         failedIsrUpdates = new SimpleCounter();
+        indexReplicationRetries =
+                counter(MetricNames.INDEX_REPLICATION_RETRIES_TOTAL, new ThreadSafeSimpleCounter());
         meter(MetricNames.FAILED_ISR_UPDATES_RATE, new MeterView(failedIsrUpdates));
 
         // Register server-level RocksDB aggregated metrics
@@ -352,6 +356,18 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
 
     public Counter failedIsrUpdates() {
         return failedIsrUpdates;
+    }
+
+    /** Returns the node-wide index retry counter. */
+    public Counter indexReplicationRetries() {
+        return indexReplicationRetries;
+    }
+
+    /** Registers gauges backed by live node and replica state. */
+    public void registerIndexReplicationGauges(
+            DoubleSupplier bufferUsageRatio, LongSupplier maxSyncLagOffsets) {
+        gauge(MetricNames.INDEX_REPLICATION_BUFFER_USAGE_RATIO, bufferUsageRatio::getAsDouble);
+        gauge(MetricNames.INDEX_REPLICATION_MAX_SYNC_LAG_OFFSETS, maxSyncLagOffsets::getAsLong);
     }
 
     // ------------------------------------------------------------------------

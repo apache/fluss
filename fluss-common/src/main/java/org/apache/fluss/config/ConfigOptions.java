@@ -58,6 +58,7 @@ import static org.apache.fluss.config.ConfigOptions.NoKeyAssigner.STICKY;
  */
 @PublicEvolving
 public class ConfigOptions {
+
     public static final String DEFAULT_LISTENER_NAME = "FLUSS";
 
     public static final int KV_FORMAT_VERSION_2 = 2;
@@ -977,6 +978,54 @@ public class ConfigOptions {
                                     + "The effective batch size is min(client-requested batch_size_bytes, "
                                     + "this value). Protects the tablet server from out-of-memory if a "
                                     + "client passes an excessively large batch size. The default value is 10mb.");
+
+    /** Concurrent source read and build cycles per TabletServer. */
+    public static final ConfigOption<Integer> INDEX_REPLICATION_READER_THREADS =
+            key("index.replication.reader.threads")
+                    .intType()
+                    .defaultValue(8)
+                    .withDescription(
+                            "Number of reader workers and maximum concurrent source read/build cycles per TabletServer. Must be positive.");
+
+    /** Soft WAL read target for each index replication cycle. */
+    public static final ConfigOption<MemorySize> INDEX_REPLICATION_SOURCE_MAX_BYTES =
+            key("index.replication.source.max-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("8mb"))
+                    .withDescription(
+                            "The target number of bytes to read from a source bucket's committed WAL in each index replication cycle. The first complete WAL batch is always included, even if it exceeds this target. Valid values range from 1 to 2147483647 bytes.");
+
+    /** Workers dispatching encoded index batches. */
+    public static final ConfigOption<Integer> INDEX_REPLICATION_SENDER_THREADS =
+            key("index.replication.sender.threads")
+                    .intType()
+                    .defaultValue(1)
+                    .withDescription(
+                            "Number of workers dispatching ready PutIndex batches per TabletServer. Must be positive.");
+
+    /** Soft aggregation target for a PutIndex request. */
+    public static final ConfigOption<MemorySize> INDEX_REPLICATION_REQUEST_TARGET_BYTES =
+            key("index.replication.request.target-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("1mb"))
+                    .withDescription(
+                            "Positive soft payload target when combining ready batches into a single PutIndex RPC.");
+
+    /** Hard node-wide limit for retained payload pages. */
+    public static final ConfigOption<MemorySize> INDEX_REPLICATION_BUFFER_MAX_BYTES =
+            key("index.replication.buffer.max-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("128mb"))
+                    .withDescription(
+                            "Hard budget for encoded pages under construction, queued or in flight on a TabletServer. Must be at least 4096 bytes (one page).");
+
+    /** Upper bound on exponential replication retry delays. */
+    public static final ConfigOption<Duration> INDEX_REPLICATION_RETRY_BACKOFF_MAX =
+            key("index.replication.retry-backoff-max")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(10))
+                    .withDescription(
+                            "Maximum retry delay (100 to 2147483647 ms). Delays double from 100 ms with 20% jitter. A maximum of 100 ms gives a fixed delay without jitter.");
 
     public static final ConfigOption<Integer> TABLET_SERVER_CONTROLLED_SHUTDOWN_MAX_RETRIES =
             key("tablet-server.controlled-shutdown.max-retries")

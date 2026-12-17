@@ -151,6 +151,7 @@ import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObje
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsWithWriterId;
 import static org.apache.fluss.testutils.DataTestUtils.getKeyValuePairs;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -863,6 +864,28 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     @Test
+    void testStalledIndexStopsOnDemotion() throws Exception {
+        Replica replica = makeIndexedLeader();
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k", new Object[] {1, "v"})));
+        Gauge<?> stalled =
+                (Gauge<?>)
+                        replica.tableMetrics()
+                                .getIndexReplicationMetricGroup("by_b")
+                                .getMetrics()
+                                .get(MetricNames.INDEX_REPLICATION_MAX_NO_PROGRESS_TIME_MS);
+        waitUntil(
+                () -> {
+                    manualClock.advanceTime(60, TimeUnit.SECONDS);
+                    return stalled.getValue().equals(60000L);
+                },
+                Duration.ofSeconds(5),
+                "The high watermark did not start the index stall timer");
+
+        makeKvReplicaAsFollower(replica, INITIAL_LEADER_EPOCH + 1);
+        assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();
+    }
+
+    @Test
     void testSnapshotNotificationSkipsOnlyIndexedMainTable() throws Exception {
         Replica main = makeIndexedLeader();
         makeKvTableAsLeader(INDEX_ID, INDEXED_PATH, 0);
@@ -896,8 +919,29 @@ final class ReplicaTest extends ReplicaTestBase {
         boolean sync = visibility == IndexVisibility.SYNC;
         assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 1L);
         replica.updateAllIndexAckedOffset(3L);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(sync ? 2L : -1L);
         assertThat(replica.getAllIndexAckedOffset()).isEqualTo(2L);
         assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(sync ? 0L : 2L);
+    }
+
+    @Test
+    void testSyncOnlyAdvanceDoesNotReleaseWalOrSurviveDemotion(@TempDir File dir) throws Exception {
+        Replica replica =
+                indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.SYNC, false);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "a"})));
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "b"})));
+        replica.updateAllIndexAckedOffset(1L);
+        replica.updateIndexProgress(3L, 1L);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(2L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(1L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
+
+        makeKvReplicaAsFollower(replica, 1);
+        replica.updateIndexProgress(2L, 2L);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
+        makeKvReplicaAsLeader(replica, 2);
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(1L);
     }
 
     @Test
@@ -1264,9 +1308,15 @@ final class ReplicaTest extends ReplicaTestBase {
                         snapshot.getAutoIncIDRanges());
         makeKvReplicaAsFollower(producer, 1);
         producer.truncateFullyAndStartAt(0L);
+        CountingZooKeeperClient recoveryClient = new CountingZooKeeperClient();
         AtomicBoolean failDownload = new AtomicBoolean(true);
         TestSnapshotContext context =
                 new TestSnapshotContext(snapshotDir.getPath()) {
+                    @Override
+                    public ZooKeeperClient getZooKeeperClient() {
+                        return recoveryClient;
+                    }
+
                     @Override
                     public FunctionWithException<TableBucket, CompletedSnapshot, Exception>
                             getLatestCompletedSnapshotProvider() {
@@ -1294,8 +1344,10 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThat(replica.isLeader()).isFalse();
         assertThat(replica.getLocalLogEndOffset()).isZero();
         assertThat(replica.getLogHighWatermark()).isZero();
+        assertThat(recoveryClient.tableReads).isZero();
         failDownload.set(false);
         makeKvReplicaAsLeader(replica, 3);
+        assertThat(recoveryClient.tableReads).isOne();
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(10_017L);
         assertThat(replica.getLogHighWatermark()).isEqualTo(10_017L);
         assertThat(replica.getLeaderEndOffsetSnapshot()).isEqualTo(10_017L);

@@ -710,6 +710,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
     /** Opens a restored KV tablet with an optional value tag specification. */
     public KvTablet loadKv(
             File tabletDir,
+            TableInfo tableInfo,
             SchemaGetter schemaGetter,
             @Nullable Runnable flushCompleteListener,
             @Nullable KvValueTagSpec valueTagSpec)
@@ -724,6 +725,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                 tabletDir,
                                 physicalTablePath,
                                 tableBucket,
+                                tableInfo,
                                 schemaGetter,
                                 flushCompleteListener,
                                 valueTagSpec));
@@ -733,6 +735,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             File tabletDir,
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
+            TableInfo tableInfo,
             SchemaGetter schemaGetter,
             @Nullable Runnable flushCompleteListener,
             @Nullable KvValueTagSpec valueTagSpec)
@@ -765,9 +768,12 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                                         tabletDir.getAbsolutePath(),
                                                         tabletDir.getAbsolutePath())));
 
-        // TODO: we should support recover schema from disk to decouple put and schema.
         TablePath tablePath = physicalTablePath.getTablePath();
-        TableInfo tableInfo = getTableInfo(zkClient, tablePath, tableBucket.getTableId());
+        checkState(
+                tableInfo.getTableId() == tableBucket.getTableId()
+                        && tableInfo.getTablePath().equals(tablePath),
+                "Mismatched table for %s",
+                tableBucket);
         TableConfig tableConfig = tableInfo.getTableConfig();
         RowMerger rowMerger =
                 RowMerger.create(tableConfig, tableConfig.getKvFormat(), schemaGetter);

@@ -149,7 +149,7 @@ public class ReplicaTestBase {
     protected static final TablePath INDEXED_PATH =
             TablePath.of(DATA1_TABLE_PATH_PK.getDatabaseName(), "indexed");
     protected static final long INDEXED_ID = 700001L;
-    protected static final long INDEX_ID = 700002L;
+    protected static final long INDEX_ID = INDEXED_ID + 1;
     private static final String TABLET_SERVER_RACK = "rack1";
     protected static ZooKeeperClient zkClient;
     protected static String remoteDataDir;
@@ -381,6 +381,11 @@ public class ReplicaTestBase {
 
     protected ReplicaManager buildReplicaManager(CoordinatorGateway coordinatorGateway)
             throws Exception {
+        return buildReplicaManager(coordinatorGateway, zkClient);
+    }
+
+    protected ReplicaManager buildReplicaManager(
+            CoordinatorGateway coordinatorGateway, ZooKeeperClient client) throws Exception {
         if (scannerManager == null) {
             scannerManager = new ScannerManager(conf, scheduler);
         }
@@ -389,7 +394,7 @@ public class ReplicaTestBase {
                 scheduler,
                 logManager,
                 kvManager,
-                zkClient,
+                client,
                 TABLET_SERVER_ID,
                 serverMetadataCache,
                 rpcClient,
@@ -495,30 +500,55 @@ public class ReplicaTestBase {
                                 0L)));
     }
 
-    /** Creates a main replica with a separately addressable physical index. */
-    protected Replica makeIndexedLeader() throws Exception {
-        Schema schema = indexedSchema(IndexVisibility.ASYNC);
+    protected void registerIndexedTable(IndexVisibility visibility) throws Exception {
+        registerIndexedTable(
+                zkClient,
+                INDEXED_PATH,
+                INDEXED_ID,
+                indexedSchema(visibility),
+                conf.get(ConfigOptions.REMOTE_DATA_DIR),
+                TABLET_SERVER_ID);
+    }
+
+    public static void registerIndexedTable(
+            ZooKeeperClient client,
+            TablePath path,
+            long tableId,
+            Schema schema,
+            String dir,
+            Integer... replicas)
+            throws Exception {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(schema)
                         .distributedBy(3, "a")
-                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, replicas.length)
                         .build();
-        String dir = conf.get(ConfigOptions.REMOTE_DATA_DIR);
-        IndexRegistration index =
-                IndexRegistration.newIndex(
-                        INDEXED_ID, INDEX_ID, descriptor, schema.getIndexes().get(0), dir);
         TableAssignment assignment =
-                TableAssignment.builder().add(0, BucketAssignment.of(TABLET_SERVER_ID)).build();
+                TableAssignment.builder().add(0, BucketAssignment.of(replicas)).build();
+        Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes = new HashMap<>();
+        long indexId = tableId + 1;
+        for (Schema.Index index : schema.getIndexes()) {
+            indexes.put(
+                    index.getIndexName(),
+                    Tuple2.of(
+                            IndexRegistration.newIndex(tableId, indexId++, descriptor, index, dir),
+                            assignment));
+        }
         int any = ZkVersion.MATCH_ANY_VERSION.getVersion();
-        zkClient.registerTableWithIndexes(
-                INDEXED_PATH,
+        client.registerTableWithIndexes(
+                path,
                 any,
                 any,
                 schema,
-                TableRegistration.newTable(INDEXED_ID, dir, descriptor),
+                TableRegistration.newTable(tableId, dir, descriptor),
                 assignment,
-                Collections.singletonMap("by_b", Tuple2.of(index, assignment)));
+                indexes);
+    }
+
+    /** Creates a main replica with a separately addressable physical index. */
+    protected Replica makeIndexedLeader() throws Exception {
+        registerIndexedTable(IndexVisibility.ASYNC);
         TableBucket bucket = new TableBucket(INDEXED_ID, 0);
         makeKvTableAsLeader(
                 bucket,
@@ -695,7 +725,8 @@ public class ReplicaTestBase {
                 remoteDataDir,
                 manualClock,
                 remoteLogManager,
-                scannerManager);
+                scannerManager,
+                null);
     }
 
     private void initRemoteLogEnv() throws Exception {
@@ -933,6 +964,20 @@ public class ReplicaTestBase {
             testKvSnapshotStore.removeSnapshot(snapshot.getTableBucket(), snapshot.getSnapshotID());
             // Discard the snapshot files async (similar to DefaultSnapshotContext implementation)
             snapshot.discardAsync(executorService);
+        }
+    }
+
+    protected class CountingZooKeeperClient extends ZooKeeperClient {
+        int tableReads;
+
+        CountingZooKeeperClient() {
+            super(ReplicaTestBase.zkClient.getCuratorFrameworkWrapper(), ReplicaTestBase.this.conf);
+        }
+
+        @Override
+        public Optional<TableRegistration> getTable(TablePath path) throws Exception {
+            tableReads++;
+            return super.getTable(path);
         }
     }
 }

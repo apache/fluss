@@ -43,4 +43,43 @@ class ShutdownableThreadTest {
         thread.shutdown();
         assertThat(thread.isRunning()).isFalse();
     }
+
+    @Test
+    void testSharedShutdownDeadlineReportsOnlyBlockedThreads() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        ShutdownableThread blocked =
+                new ShutdownableThread("blocked", false) {
+                    @Override
+                    public void doWork() throws InterruptedException {
+                        entered.countDown();
+                        release.await();
+                    }
+                };
+        ShutdownableThread stopped =
+                new ShutdownableThread("stopped") {
+                    @Override
+                    public void doWork() throws InterruptedException {
+                        release.await();
+                    }
+                };
+        stopped.start();
+        stopped.shutdown();
+        stopped.join(5000);
+        blocked.start();
+        try {
+            assertThat(entered.await(5, TimeUnit.SECONDS)).isTrue();
+            blocked.initiateShutdown();
+            assertThat(blocked.awaitShutdown(1, TimeUnit.MILLISECONDS)).isFalse();
+            assertThat(
+                            ShutdownableThread.awaitShutdown(
+                                    new ShutdownableThread[] {blocked, stopped},
+                                    System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(10)))
+                    .containsExactly("blocked");
+        } finally {
+            release.countDown();
+            blocked.shutdown();
+        }
+        assertThat(blocked.awaitShutdown(0, TimeUnit.NANOSECONDS)).isTrue();
+    }
 }

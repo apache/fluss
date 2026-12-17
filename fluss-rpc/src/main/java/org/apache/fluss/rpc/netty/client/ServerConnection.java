@@ -51,7 +51,6 @@ import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
@@ -79,6 +78,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
 import java.util.function.Supplier;
 
@@ -174,8 +174,15 @@ final class ServerConnection {
     }
 
     /** Send an RPC request to the server and return a future for the response. */
-    public CompletableFuture<ApiMessage> send(ApiKeys apikey, ApiMessage request) {
-        return doSend(apikey, request, new CompletableFuture<>(), false);
+    public CompletableFuture<ApiMessage> send(ApiKeys apiKey, ApiMessage request) {
+        synchronized (lock) {
+            if (!state.isReady() && !state.isDisconnected()) {
+                PendingRequest pending = new PendingRequest(apiKey, request);
+                pendingRequests.add(pending);
+                return pending;
+            }
+            return doSend(apiKey, request, new CompletableFuture<>());
+        }
     }
 
     /** Register a callback to be called when the connection is closed. */
@@ -218,7 +225,7 @@ final class ServerConnection {
             // notify all the pending requests
             PendingRequest pending;
             while ((pending = pendingRequests.pollFirst()) != null) {
-                pending.responseFuture.completeExceptionally(requestCause);
+                pending.completeExceptionally(requestCause);
             }
 
             if (channel != null) {
@@ -336,7 +343,7 @@ final class ServerConnection {
                         new ApiVersionsRequest()
                                 .setClientSoftwareName("fluss")
                                 .setClientSoftwareVersion("0.1.0");
-                doSend(ApiKeys.API_VERSIONS, request, new CompletableFuture<>(), true)
+                doSend(ApiKeys.API_VERSIONS, request, new CompletableFuture<>())
                         .whenComplete(this::handleApiVersionsResponse);
             } else {
                 LOG.error("Failed to establish connection to server {}.", node, future.cause());
@@ -354,115 +361,96 @@ final class ServerConnection {
                 && !(cause instanceof RetriableAuthenticationException);
     }
 
+    @GuardedBy("lock")
     private CompletableFuture<ApiMessage> doSend(
-            ApiKeys apiKey,
-            ApiMessage rawRequest,
-            CompletableFuture<ApiMessage> responseFuture,
-            boolean isInternalRequest) {
-        synchronized (lock) {
-            if (state.isDisconnected()) {
-                if (isAuthenticationFailure(closeCause)) {
-                    responseFuture.completeExceptionally(closeCause);
-                    return responseFuture;
-                }
-                Exception exception =
-                        new NetworkException(
-                                new DisconnectException(
-                                        "Cannot send request to server "
-                                                + node
-                                                + " because it is disconnected."));
-                responseFuture.completeExceptionally(exception);
+            ApiKeys apiKey, ApiMessage rawRequest, CompletableFuture<ApiMessage> responseFuture) {
+        if (state.isDisconnected()) {
+            if (isAuthenticationFailure(closeCause)) {
+                responseFuture.completeExceptionally(closeCause);
                 return responseFuture;
             }
-            // 1. connection is not established: all requests are queued
-            // 2. connection is established but not ready: internal requests are processed, other
-            // requests are queued
-            if (!state.isEstablished() || (!state.isReady() && !isInternalRequest)) {
-                pendingRequests.add(
-                        new PendingRequest(apiKey, rawRequest, isInternalRequest, responseFuture));
-                return responseFuture;
-            }
-
-            // version equals highestSupportedVersion might happen when requesting api version check
-            // before serverApiVersions is  initialized. We always use the highest version for api
-            // version checking.
-            short version = apiKey.highestSupportedVersion;
-            if (serverApiVersions != null) {
-                try {
-                    version = serverApiVersions.highestAvailableVersion(apiKey);
-                    validateVersionCompatibility(apiKey, version, rawRequest);
-                    if (apiKey == ApiKeys.FETCH_LOG) {
-                        rawRequest =
-                                FetchLogRequestCompat.forVersion(
-                                        (FetchLogRequest) rawRequest, version);
-                    }
-                    if (apiKey == ApiKeys.UPDATE_METADATA && version == 0) {
-                        rawRequest =
-                                UpdateMetadataRequestCompat.toVersion0(
-                                        (UpdateMetadataRequest) rawRequest);
-                    }
-                } catch (Throwable t) {
-                    responseFuture.completeExceptionally(t);
-                    return responseFuture;
-                }
-            }
-
-            InflightRequest inflight =
-                    new InflightRequest(
-                            apiKey.id, version, requestCount++, rawRequest, responseFuture);
-            inflightRequests.put(inflight.requestId, inflight);
-
-            // TODO: maybe we need to add timeout for the inflight requests
-            ByteBuf byteBuf = null;
-            try {
-                byteBuf = inflight.toByteBuf(channel.alloc());
-                connectionMetrics.updateMetricsBeforeSendRequest(apiKey, rawRequest.totalSize());
-            } catch (Throwable t) {
-                LOG.error("Failed to encode request for '{}'.", ApiKeys.forId(inflight.apiKey), t);
-                if (byteBuf != null) {
-                    try {
-                        byteBuf.release();
-                    } catch (Throwable releaseFailure) {
-                        if (releaseFailure != t) {
-                            t.addSuppressed(releaseFailure);
-                        }
-                    }
-                }
-                inflightRequests.remove(inflight.requestId);
-                if (t instanceof Error) {
-                    responseFuture.completeExceptionally(t);
-                    return responseFuture;
-                }
-                responseFuture.completeExceptionally(
-                        new FlussRuntimeException(
-                                String.format(
-                                        "Failed to encode request for '%s'",
-                                        ApiKeys.forId(inflight.apiKey)),
-                                t));
-                return responseFuture;
-            }
-
-            channel.writeAndFlush(byteBuf)
-                    .addListener(
-                            (ChannelFutureListener)
-                                    future -> {
-                                        if (!future.isSuccess()) {
-                                            connectionMetrics.updateMetricsAfterGetResponse(
-                                                    apiKey, inflight.requestStartTime, 0);
-                                            Throwable cause = future.cause();
-                                            if (cause instanceof IOException) {
-                                                // when server close the channel, the cause will be
-                                                // IOException, if the cause is IOException, we wrap
-                                                // it as retryable NetworkException to retry to
-                                                // connect
-                                                cause = new NetworkException(cause);
-                                            }
-                                            inflight.responseFuture.completeExceptionally(cause);
-                                            inflightRequests.remove(inflight.requestId);
-                                        }
-                                    });
-            return inflight.responseFuture;
+            Exception exception =
+                    new NetworkException(
+                            new DisconnectException(
+                                    "Cannot send request to server "
+                                            + node
+                                            + " because it is disconnected."));
+            responseFuture.completeExceptionally(exception);
+            return responseFuture;
         }
+        // version equals highestSupportedVersion might happen when requesting api version check
+        // before serverApiVersions is  initialized. We always use the highest version for api
+        // version checking.
+        short version = apiKey.highestSupportedVersion;
+        if (serverApiVersions != null) {
+            try {
+                version = serverApiVersions.highestAvailableVersion(apiKey);
+                validateVersionCompatibility(apiKey, version, rawRequest);
+                if (apiKey == ApiKeys.FETCH_LOG) {
+                    rawRequest =
+                            FetchLogRequestCompat.forVersion((FetchLogRequest) rawRequest, version);
+                }
+                if (apiKey == ApiKeys.UPDATE_METADATA && version == 0) {
+                    rawRequest =
+                            UpdateMetadataRequestCompat.toVersion0(
+                                    (UpdateMetadataRequest) rawRequest);
+                }
+            } catch (Throwable t) {
+                responseFuture.completeExceptionally(t);
+                return responseFuture;
+            }
+        }
+
+        int requestId = requestCount++;
+        InflightRequest inflight = new InflightRequest(apiKey.id, requestId, responseFuture);
+        ByteBuf byteBuf = null;
+        try {
+            byteBuf =
+                    MessageCodec.encodeRequest(
+                            channel.alloc(), apiKey.id, version, requestId, rawRequest);
+            connectionMetrics.updateMetricsBeforeSendRequest(apiKey, rawRequest.totalSize());
+        } catch (Throwable t) {
+            LOG.error("Failed to encode request for '{}'.", apiKey, t);
+            if (byteBuf != null) {
+                try {
+                    byteBuf.release();
+                } catch (Throwable releaseFailure) {
+                    if (releaseFailure != t) {
+                        t.addSuppressed(releaseFailure);
+                    }
+                }
+            }
+            if (t instanceof Error) {
+                responseFuture.completeExceptionally(t);
+                return responseFuture;
+            }
+            responseFuture.completeExceptionally(
+                    new FlussRuntimeException(
+                            String.format("Failed to encode request for '%s'", apiKey), t));
+            return responseFuture;
+        }
+
+        inflightRequests.put(requestId, inflight);
+        channel.writeAndFlush(byteBuf)
+                .addListener(
+                        (ChannelFutureListener)
+                                future -> {
+                                    if (!future.isSuccess()) {
+                                        connectionMetrics.updateMetricsAfterGetResponse(
+                                                apiKey, inflight.requestStartTime, 0);
+                                        Throwable cause = future.cause();
+                                        if (cause instanceof IOException) {
+                                            // when server close the channel, the cause will be
+                                            // IOException, if the cause is IOException, we wrap
+                                            // it as retryable NetworkException to retry to
+                                            // connect
+                                            cause = new NetworkException(cause);
+                                        }
+                                        inflight.responseFuture.completeExceptionally(cause);
+                                        inflightRequests.remove(inflight.requestId);
+                                    }
+                                });
+        return inflight.responseFuture;
     }
 
     @VisibleForTesting
@@ -600,7 +588,7 @@ final class ServerConnection {
                             new AuthenticateRequest()
                                     .setToken(token)
                                     .setProtocol(authenticator.protocol());
-                    doSend(ApiKeys.AUTHENTICATE, request, new CompletableFuture<>(), true)
+                    doSend(ApiKeys.AUTHENTICATE, request, new CompletableFuture<>())
                             .whenComplete(this::handleAuthenticateResponse);
                     return;
                 }
@@ -659,11 +647,10 @@ final class ServerConnection {
             // process pending requests
             PendingRequest pending;
             while ((pending = pendingRequests.pollFirst()) != null) {
-                doSend(
-                        pending.apikey,
-                        pending.request,
-                        pending.responseFuture,
-                        pending.isInternalRequest);
+                ApiMessage request = pending.request.getAndSet(null);
+                if (request != null && !pending.isDone()) {
+                    doSend(pending.apiKey, request, pending);
+                }
             }
         }
     }
@@ -692,60 +679,54 @@ final class ServerConnection {
             return this == DISCONNECTED;
         }
 
-        public boolean isEstablished() {
-            return this == CHECKING_API_VERSIONS || this == AUTHENTICATING || this == READY;
-        }
-
         public boolean isReady() {
             return this == READY;
         }
     }
 
     /** A pending request that is waiting for the connection to be ready. */
-    private static class PendingRequest {
-        final ApiKeys apikey;
-        final ApiMessage request;
-        final boolean isInternalRequest;
-        final CompletableFuture<ApiMessage> responseFuture;
+    private static final class PendingRequest extends CompletableFuture<ApiMessage> {
+        final ApiKeys apiKey;
+        final AtomicReference<ApiMessage> request;
 
-        public PendingRequest(
-                ApiKeys apikey,
-                ApiMessage request,
-                boolean isInternalRequest,
-                CompletableFuture<ApiMessage> responseFuture) {
-            this.apikey = apikey;
-            this.request = request;
-            this.isInternalRequest = isInternalRequest;
-            this.responseFuture = responseFuture;
+        PendingRequest(ApiKeys apiKey, ApiMessage request) {
+            this.apiKey = apiKey;
+            this.request = new AtomicReference<>(request);
+        }
+
+        // Drop queued payloads before completing the future. A dependent callback may
+        // immediately reuse the sender's budget, regardless of callback registration order.
+        @Override
+        public boolean complete(ApiMessage response) {
+            request.set(null);
+            return super.complete(response);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable failure) {
+            request.set(null);
+            return super.completeExceptionally(failure);
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            request.set(null);
+            return super.cancel(mayInterruptIfRunning);
         }
     }
 
     /** A request has been sent to server but waiting for response. */
     private static class InflightRequest {
-
         final short apiKey;
-        final short apiVersion;
         final int requestId;
-        final ApiMessage request;
         final long requestStartTime;
         final CompletableFuture<ApiMessage> responseFuture;
 
-        InflightRequest(
-                short apiKey,
-                short apiVersion,
-                int requestId,
-                ApiMessage request,
-                CompletableFuture<ApiMessage> responseFuture) {
+        InflightRequest(short apiKey, int requestId, CompletableFuture<ApiMessage> responseFuture) {
             this.apiKey = apiKey;
-            this.apiVersion = apiVersion;
             this.requestId = requestId;
-            this.request = request;
             this.responseFuture = responseFuture;
             this.requestStartTime = System.currentTimeMillis();
-        }
-
-        ByteBuf toByteBuf(ByteBufAllocator allocator) {
-            return MessageCodec.encodeRequest(allocator, apiKey, apiVersion, requestId, request);
         }
     }
 

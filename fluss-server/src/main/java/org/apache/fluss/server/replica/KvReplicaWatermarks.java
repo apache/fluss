@@ -34,6 +34,7 @@ final class KvReplicaWatermarks {
     private final boolean hasIndexes;
     private final boolean hasSyncIndex;
     private volatile long allIndexAckedOffset;
+    private volatile long syncIndexAckedOffset = -1L;
 
     /** A negative boundary fences snapshot callbacks after demotion. */
     @GuardedBy("this")
@@ -56,6 +57,10 @@ final class KvReplicaWatermarks {
         } else {
             allIndexAckedOffset = -1L;
         }
+    }
+
+    long syncIndexAckedOffset() {
+        return syncIndexAckedOffset;
     }
 
     long allIndexAckedOffset() {
@@ -89,6 +94,7 @@ final class KvReplicaWatermarks {
         synchronized (this) {
             allIndexAckedOffset =
                     Math.max(logStartOffset, Math.min(allIndexAckedOffset, highWatermark));
+            syncIndexAckedOffset = hasSyncIndex ? allIndexAckedOffset : -1L;
             snapshotRetainOffset = snapshotRetentionBoundary(restoreStartOffset);
             minRetainOffset = leaderMinRetainOffset();
         }
@@ -97,6 +103,7 @@ final class KvReplicaWatermarks {
 
     synchronized void onDemoted() {
         snapshotRetainOffset = -1L;
+        syncIndexAckedOffset = -1L;
     }
 
     void onSnapshotCommitted(long committedOffset) {
@@ -112,15 +119,23 @@ final class KvReplicaWatermarks {
         logTablet.updateMinRetainOffset(minRetainOffset);
     }
 
-    void onIndexAcked(long acknowledgedOffset) {
+    void onIndexAcked(long syncAckedOffset, long allAckedOffset) {
         checkArgument(
-                acknowledgedOffset >= 0,
+                allAckedOffset >= 0,
                 "Acknowledged offset must be non-negative: %s",
-                acknowledgedOffset);
+                allAckedOffset);
         long minRetainOffset;
         synchronized (this) {
-            long ackedOffset = Math.min(acknowledgedOffset, logTablet.getHighWatermark());
-            if (snapshotRetainOffset < 0 || ackedOffset <= allIndexAckedOffset) {
+            if (snapshotRetainOffset < 0) {
+                return;
+            }
+            long highWatermark = logTablet.getHighWatermark();
+            if (syncIndexAckedOffset >= 0) {
+                syncIndexAckedOffset =
+                        Math.min(highWatermark, Math.max(syncIndexAckedOffset, syncAckedOffset));
+            }
+            long ackedOffset = Math.min(allAckedOffset, highWatermark);
+            if (ackedOffset <= allIndexAckedOffset) {
                 return;
             }
             allIndexAckedOffset = ackedOffset;
@@ -147,7 +162,9 @@ final class KvReplicaWatermarks {
     }
 
     synchronized void onLogTruncated() {
-        allIndexAckedOffset = Math.min(allIndexAckedOffset, logTablet.getHighWatermark());
+        long highWatermark = logTablet.getHighWatermark();
+        allIndexAckedOffset = Math.min(allIndexAckedOffset, highWatermark);
+        syncIndexAckedOffset = Math.min(syncIndexAckedOffset, highWatermark);
     }
 
     private long snapshotRetentionBoundary(long snapshotOffset) {

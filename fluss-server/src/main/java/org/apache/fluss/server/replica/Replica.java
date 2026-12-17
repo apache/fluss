@@ -29,6 +29,7 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.InvalidTimestampException;
 import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.KvStorageException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.LogStorageException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotEnoughReplicasException;
@@ -64,6 +65,8 @@ import org.apache.fluss.server.TabletManagerBase.TabletType;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.PutIndexDataForBucket;
+import org.apache.fluss.server.index.IndexReplicationManager;
+import org.apache.fluss.server.index.IndexReplicator;
 import org.apache.fluss.server.kv.IndexReplicationApplier;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
@@ -183,6 +186,8 @@ public final class Replica {
     private final LogManager logManager;
     private final LogTablet logTablet;
     @Nullable private final KvReplicaWatermarks kvWatermarks;
+    @Nullable private final IndexReplicationManager indexReplicationManager;
+    private final AtomicReference<IndexReplicator> indexReplicator = new AtomicReference<>();
 
     private final long replicaMaxLagTime;
     /** A closeable registry to register all registered {@link Closeable}s. */
@@ -236,7 +241,6 @@ public final class Replica {
     private volatile int leaderEpoch = LeaderAndIsr.INITIAL_LEADER_EPOCH - 1;
     private volatile int bucketEpoch = LeaderAndIsr.INITIAL_BUCKET_EPOCH;
     private volatile int coordinatorEpoch = CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
-    private volatile boolean isStandbyReplica = false;
 
     // null if table without pk or haven't become leader
     private volatile @Nullable KvTablet kvTablet;
@@ -279,7 +283,8 @@ public final class Replica {
             String remoteDataDir,
             Clock clock,
             RemoteLogManager remoteLogManager,
-            ScannerManager scannerManager)
+            ScannerManager scannerManager,
+            @Nullable IndexReplicationManager indexReplicationManager)
             throws Exception {
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -327,6 +332,7 @@ public final class Replica {
                 isKvTable()
                         ? new KvReplicaWatermarks(logTablet, tableInfo.getSchema(), watermarkReader)
                         : null;
+        this.indexReplicationManager = indexReplicationManager;
         this.remoteDataDir = remoteDataDir;
         this.clock = clock;
         this.remoteLogManager = remoteLogManager;
@@ -409,8 +415,36 @@ public final class Replica {
     /** Advances index progress without releasing WAL still required for snapshot recovery. */
     @VisibleForTesting
     public void updateAllIndexAckedOffset(long acknowledgedOffset) {
+        updateIndexProgress(acknowledgedOffset, acknowledgedOffset);
+    }
+
+    void updateIndexProgress(long syncAckedOffset, long allAckedOffset) {
         checkState(hasIndexes(), "Replica %s has no secondary indexes.", tableBucket);
-        kvWatermarks.onIndexAcked(acknowledgedOffset);
+        kvWatermarks.onIndexAcked(syncAckedOffset, allAckedOffset);
+    }
+
+    /** Returns the synchronous leader boundary, or -1 when not applicable. */
+    public long getSyncIndexAckedOffset() {
+        long offset = kvWatermarks == null ? -1L : kvWatermarks.syncIndexAckedOffset();
+        return offset >= 0 && isLeader() ? Math.min(logTablet.getHighWatermark(), offset) : -1L;
+    }
+
+    private boolean isIndexReplicationEnabled() {
+        return hasIndexes() && indexReplicationManager != null;
+    }
+
+    void logIfIndexReplicationStalled() {
+        IndexReplicator replicator = indexReplicator.get();
+        if (replicator != null) {
+            replicator.logIfStalled();
+        }
+    }
+
+    void stopIndexReplication() {
+        IndexReplicator replicator = indexReplicator.getAndSet(null);
+        if (replicator != null) {
+            replicator.close();
+        }
     }
 
     public ArrowCompressionInfo getArrowCompressionInfo() {
@@ -558,7 +592,13 @@ public final class Replica {
                         && leaderReplicaIdOpt.get() == null);
     }
 
+    @VisibleForTesting
     public void makeLeader(NotifyLeaderAndIsrData data) throws IOException {
+        makeLeader(data, Collections.emptyMap());
+    }
+
+    void makeLeader(NotifyLeaderAndIsrData data, Map<String, IndexTableInfo> indexTables)
+            throws IOException {
         boolean leaderHWIncremented =
                 inWriteLock(
                         leaderIsrUpdateLock,
@@ -568,7 +608,22 @@ public final class Replica {
 
                             int requestLeaderEpoch = data.getLeaderEpoch();
                             boolean activate = requiresLeaderActivation(requestLeaderEpoch);
-                            // Resolve recovery metadata before changing role state or dropping KV.
+                            if (activate
+                                    && isIndexReplicationEnabled()
+                                    && indexTables.size()
+                                            != tableInfo.getSchema().getIndexes().size()) {
+                                // Fence the old leader but allow another activation at this epoch.
+                                leaderReplicaIdOpt.set(null);
+                                remoteLogManager.stopLogTiering(this);
+                                clearAssignmentAndIsr();
+                                leaderEpoch = requestLeaderEpoch;
+                                bucketEpoch = requestBucketEpoch;
+                                dropKvAndCloseLakeTieringMetrics();
+                                throw new LeaderNotAvailableException(
+                                        "Missing index registrations for " + tableBucket);
+                            }
+                            // Select the recovery snapshot before changing role state or dropping
+                            // KV.
                             KvRecovery recovery =
                                     activate && isKvTable() ? prepareKvRecovery() : null;
 
@@ -579,10 +634,7 @@ public final class Replica {
                             // Updating the assignment and ISR state is safe if the bucket epoch is
                             // larger or equal to the current bucket epoch.
                             updateAssignmentAndIsr(
-                                    data.getReplicas(),
-                                    true,
-                                    data.getIsr(),
-                                    data.getStandbyReplicas());
+                                    data.getReplicas(), data.getIsr(), data.getStandbyReplicas());
 
                             if (activate) {
                                 boolean isNewLeader = !isLeader();
@@ -592,7 +644,7 @@ public final class Replica {
                                     leaderReplicaIdOpt.set(null);
                                 }
                                 leaderEpoch = requestLeaderEpoch;
-                                onBecomeNewLeader(recovery);
+                                onBecomeNewLeader(recovery, indexTables);
                                 leaderReplicaIdOpt.set(localTabletServerId);
                                 // onBecomeNewLeader may recover a KV snapshot, so start the ISR lag
                                 // grace period after it completes.
@@ -652,11 +704,7 @@ public final class Replica {
                     coordinatorEpoch = data.getCoordinatorEpoch();
                     updateRoutingState(data);
 
-                    updateAssignmentAndIsr(
-                            Collections.emptyList(),
-                            false,
-                            Collections.emptyList(),
-                            Collections.emptyList());
+                    clearAssignmentAndIsr();
 
                     int requestLeaderEpoch = data.getLeaderEpoch();
                     boolean isNewLeaderEpoch = requestLeaderEpoch > leaderEpoch;
@@ -666,10 +714,7 @@ public final class Replica {
                                 tableBucket,
                                 requestLeaderEpoch,
                                 logTablet.localLogEndOffset());
-                        // Currently, we only support one standby replica.
-                        List<Integer> standbyReplicas = data.getStandbyReplicas();
-                        onBecomeNewFollower(
-                                standbyReplicas.isEmpty() ? -1 : standbyReplicas.get(0));
+                        dropKvAndCloseLakeTieringMetrics();
                     } else if (requestLeaderEpoch == leaderEpoch) {
                         LOG.info(
                                 "Skipped the become-follower state change for bucket {} since "
@@ -728,10 +773,8 @@ public final class Replica {
 
     // -------------------------------------------------------------------------------------------
 
-    private void onBecomeNewLeader(@Nullable KvRecovery recovery) {
-        // Clear standby flag — a leader is never a standby replica.
-        isStandbyReplica = false;
-
+    private void onBecomeNewLeader(
+            @Nullable KvRecovery recovery, Map<String, IndexTableInfo> indexTables) {
         if (isDataLakeEnabled()) {
             registerLakeTieringMetrics();
         }
@@ -742,7 +785,7 @@ public final class Replica {
             // if exist. Otherwise, it'll use still the old kv tablet which will cause data loss
             dropKv();
             // now, we can create a new kv tablet
-            createKv(checkNotNull(recovery));
+            createKv(checkNotNull(recovery), indexTables);
         }
 
         updateLeaderEndOffsetSnapshot();
@@ -772,25 +815,8 @@ public final class Replica {
                 () -> logTablet.getPendingRecordsLag(clock.milliseconds()));
     }
 
-    private void onBecomeNewFollower(int standbyReplica) {
+    private void dropKvAndCloseLakeTieringMetrics() {
         if (isKvTable()) {
-            boolean isNowStandby = (standbyReplica == localTabletServerId);
-            boolean wasLeader = isLeader();
-            boolean wasStandby = this.isStandbyReplica;
-            if (isNowStandby) {
-                // Mark as standby immediately to ensure coordinator's state is consistent.
-                isStandbyReplica = true;
-            } else {
-                if (wasStandby || wasLeader) {
-                    // standby -> follower or leader -> follower
-                    if (wasStandby) {
-                        isStandbyReplica = false;
-                    }
-                }
-                // follower -> follower: do nothing.
-            }
-
-            // it should be from leader to follower, we need to destroy the kv tablet
             dropKv();
         }
 
@@ -846,7 +872,7 @@ public final class Replica {
         }
     }
 
-    private void createKv(KvRecovery recovery) {
+    private void createKv(KvRecovery recovery, Map<String, IndexTableInfo> indexTables) {
         try {
             // create a closeable registry for the closable related to kv
             closeableRegistryForKv = new CloseableRegistry();
@@ -898,6 +924,19 @@ public final class Replica {
         }
         try {
             kvWatermarks.onLeaderActivated(restoreStartOffset);
+            if (isIndexReplicationEnabled()) {
+                stopIndexReplication();
+                IndexReplicator replicator =
+                        indexReplicationManager.startReplication(
+                                tableInfo,
+                                logTablet,
+                                schemaGetter,
+                                getAllIndexAckedOffset(),
+                                indexTables,
+                                this::updateIndexProgress,
+                                bucketMetricGroup.getTableMetricGroup());
+                indexReplicator.set(replicator);
+            }
         } catch (RuntimeException e) {
             cleanupFailedKvInitialization(e);
             throw e;
@@ -916,6 +955,7 @@ public final class Replica {
     }
 
     private void dropKv() {
+        stopIndexReplication();
         kvWatermarks.onDemoted();
         // Release scanner leases first; otherwise resourceGuard.close() inside kvTablet.close()
         // blocks waiting for them. Runs under leaderIsrUpdateLock(W), so no concurrent register.
@@ -967,60 +1007,45 @@ public final class Replica {
      */
     private long initKvTablet(KvRecovery recovery) {
         checkNotNull(kvManager);
-        TableInfo recoveryTableInfo = tableInfo;
-        TableConfig tableConfig = recoveryTableInfo.getTableConfig();
-        KvValueTagSpec valueTagSpec = null;
-        if (recoveryTableInfo instanceof IndexTableInfo
-                && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
-            IndexTableInfo index = (IndexTableInfo) recoveryTableInfo;
-            valueTagSpec =
-                    KvValueTagSpec.forPartitionedIndex(
-                            index,
-                            () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
-        }
         long startTime = clock.milliseconds();
         LOG.info("Start to init kv tablet for {} of table {}.", tableBucket, physicalPath);
-
-        // todo: we may need to handle the following cases:
-        // case1: no kv files in local, restore from remote snapshot; and apply
-        // the log;
-        // case2: kv files in local
-        //       - if no remote snapshot, restore from local and apply the log known to the local
-        // files.
-        //       - have snapshot, if the known offset to the local files is much less than(maybe
-        // some value configured)
-        //         the remote snapshot; restore from remote snapshot;
-
-        // currently for simplicity, we'll always download the snapshot files and restore from
-        // the snapshots as kv files won't exist in our current implementation for
-        // when replica become follower, we'll always delete the kv files.
-
-        // get the offset from which, we should restore from. default is 0
         long restoreStartOffset = isHistoricalPartition() ? historicalRecoveryStartOffset() : 0;
-        // Lake is the durable base for local historical KV state. Historical replicas therefore
-        // never restore a normal KV snapshot, even if one exists from older code.
-        Optional<CompletedSnapshot> optCompletedSnapshot = recovery.snapshot;
         try {
+            File tabletDir =
+                    kvManager.createTabletDir(logTablet.getDataDir(), physicalPath, tableBucket);
+            if (recovery.snapshot.isPresent()) {
+                downloadKvSnapshots(recovery.snapshot.get(), tabletDir.toPath());
+            }
+
+            // A registration may have changed during the download or since the previous attempt.
+            TableInfo recoveryTableInfo =
+                    ReplicaTableInfoLoader.loadRecoveryTableInfo(
+                            snapshotContext.getZooKeeperClient(),
+                            getTablePath(),
+                            tableBucket,
+                            tableInfo);
+            TableConfig tableConfig = recoveryTableInfo.getTableConfig();
+            KvValueTagSpec valueTagSpec = null;
+            if (recoveryTableInfo instanceof IndexTableInfo
+                    && KvValueLayout.fromTableConfig(tableConfig).hasValueTag()) {
+                IndexTableInfo index = (IndexTableInfo) recoveryTableInfo;
+                valueTagSpec =
+                        KvValueTagSpec.forPartitionedIndex(
+                                index,
+                                () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
+            }
+
             Long rowCount;
             AutoIncIDRange autoIncIDRange;
-            if (optCompletedSnapshot.isPresent()) {
-                LOG.info(
-                        "Use snapshot {} to restore kv tablet for {} of table {}.",
-                        optCompletedSnapshot.get(),
-                        tableBucket,
-                        physicalPath);
-                CompletedSnapshot completedSnapshot = optCompletedSnapshot.get();
-                // always create a new dir for the kv tablet
-                File tabletDir =
-                        kvManager.createTabletDir(
-                                logTablet.getDataDir(), physicalPath, tableBucket);
-                // down the snapshot to target tablet dir
-                downloadKvSnapshots(completedSnapshot, tabletDir.toPath());
-
-                // as we have downloaded kv files into the tablet dir, now, we can load it
+            if (recovery.snapshot.isPresent()) {
+                CompletedSnapshot completedSnapshot = recovery.snapshot.get();
                 kvTablet =
                         kvManager.loadKv(
-                                tabletDir, schemaGetter, this::onKvFlushComplete, valueTagSpec);
+                                tabletDir,
+                                recoveryTableInfo,
+                                schemaGetter,
+                                this::onKvFlushComplete,
+                                valueTagSpec);
 
                 checkNotNull(kvTablet, "kv tablet should not be null.");
                 restoreStartOffset = completedSnapshot.getLogOffset();
@@ -1037,11 +1062,6 @@ public final class Replica {
                         tableBucket,
                         physicalPath);
 
-                // Rebuild state in a fresh directory, as with snapshot recovery.
-                // Recovery retries can reuse the tablet opened by the first attempt.
-                if (kvTablet == null) {
-                    kvManager.createTabletDir(logTablet.getDataDir(), physicalPath, tableBucket);
-                }
                 kvTablet =
                         kvManager.getOrCreateKv(
                                 physicalPath,
@@ -1071,7 +1091,7 @@ public final class Replica {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
-            recoverKvTablet(restoreStartOffset, rowCount, autoIncIDRange);
+            recoverKvTablet(recoveryTableInfo, restoreStartOffset, rowCount, autoIncIDRange);
         } catch (Exception e) {
             throw new KvStorageException(
                     String.format(
@@ -1193,19 +1213,13 @@ public final class Replica {
     }
 
     private void recoverKvTablet(
+            TableInfo recoveryTableInfo,
             long startRecoverLogOffset,
             @Nullable Long rowCount,
             @Nullable AutoIncIDRange autoIncIDRange) {
-        TableConfig tableConfig = getTableConfig();
         long start = clock.milliseconds();
         checkNotNull(kvTablet, "kv tablet should not be null.");
         try {
-            KvRecoverHelper.KvRecoverContext recoverContext =
-                    new KvRecoverHelper.KvRecoverContext(
-                            getTablePath(),
-                            snapshotContext.getZooKeeperClient(),
-                            snapshotContext.maxFetchLogSizeInRecoverKv());
-
             // Temp directory is created lazily on first fetch().
             RemoteLogFetcher remoteLogFetcher =
                     new RemoteLogFetcher(
@@ -1223,8 +1237,8 @@ public final class Replica {
                                 startRecoverLogOffset,
                                 rowCount,
                                 autoIncIDRange,
-                                recoverContext,
-                                tableConfig,
+                                snapshotContext.maxFetchLogSizeInRecoverKv(),
+                                recoveryTableInfo,
                                 schemaGetter,
                                 remoteLogFetcher,
                                 isHistoricalPartition());
@@ -1728,6 +1742,10 @@ public final class Replica {
         Optional<LogOffsetMetadata> oldWatermark =
                 leaderLog.maybeIncrementHighWatermark(newHighWatermark);
         if (oldWatermark.isPresent()) {
+            IndexReplicator replicator = indexReplicator.get();
+            if (replicator != null) {
+                replicator.onHighWatermarkAdvanced();
+            }
             LOG.debug(
                     "High watermark update from {} to {} for bucket {}.",
                     oldWatermark.get(),
@@ -1749,34 +1767,30 @@ public final class Replica {
                 && isReplicaIsrEligible(followerId);
     }
 
-    private void updateAssignmentAndIsr(
-            List<Integer> replicas,
-            boolean isLeader,
-            List<Integer> isr,
-            List<Integer> standbyReplicas) {
-        if (isLeader) {
-            List<Integer> followers =
-                    replicas.stream()
-                            .filter(id -> id != localTabletServerId)
-                            .collect(Collectors.toList());
-            List<Integer> removedReplicas =
-                    followerReplicasMap.keySet().stream()
-                            .filter(id -> !followers.contains(id))
-                            .collect(Collectors.toList());
-            // Due to code paths accessing followerReplicasMap without a lock, first add the new
-            // replicas and then remove the old ones.
-            for (Integer replica : followers) {
-                followerReplicasMap.computeIfAbsent(
-                        replica, id -> new FollowerReplica(id, tableBucket));
-            }
-            for (Integer replica : removedReplicas) {
-                followerReplicasMap.remove(replica);
-            }
-        } else {
-            followerReplicasMap.clear();
-        }
+    private void clearAssignmentAndIsr() {
+        followerReplicasMap.clear();
+        isrState = new IsrState.CommittedIsrState(Collections.emptyList(), Collections.emptyList());
+    }
 
-        // update isr info.
+    private void updateAssignmentAndIsr(
+            List<Integer> replicas, List<Integer> isr, List<Integer> standbyReplicas) {
+        List<Integer> followers =
+                replicas.stream()
+                        .filter(id -> id != localTabletServerId)
+                        .collect(Collectors.toList());
+        List<Integer> removedReplicas =
+                followerReplicasMap.keySet().stream()
+                        .filter(id -> !followers.contains(id))
+                        .collect(Collectors.toList());
+        // Due to code paths accessing followerReplicasMap without a lock, first add the new
+        // replicas and then remove the old ones.
+        for (Integer replica : followers) {
+            followerReplicasMap.computeIfAbsent(
+                    replica, id -> new FollowerReplica(id, tableBucket));
+        }
+        for (Integer replica : removedReplicas) {
+            followerReplicasMap.remove(replica);
+        }
         isrState = new IsrState.CommittedIsrState(isr, standbyReplicas);
     }
 
