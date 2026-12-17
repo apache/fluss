@@ -2090,18 +2090,16 @@ public class ServerRpcMessageUtils {
     public static ListOffsetsResponse makeListOffsetsResponse(
             List<ListOffsetsResultForBucket> results) {
         ListOffsetsResponse listOffsetsResponse = new ListOffsetsResponse();
-        List<PbListOffsetsRespForBucket> respForBucketList = new ArrayList<>();
         for (ListOffsetsResultForBucket result : results) {
             PbListOffsetsRespForBucket respForBucket =
-                    new PbListOffsetsRespForBucket().setBucketId(result.getBucketId());
+                    listOffsetsResponse.addBucketsResp().setBucketId(result.getBucketId());
             if (result.failed()) {
                 respForBucket.setError(result.getErrorCode(), result.getErrorMessage());
             } else {
                 respForBucket.setOffset(result.getOffset());
+                result.getSplitOffsets().forEach(respForBucket::addSplitOffset);
             }
-            respForBucketList.add(respForBucket);
         }
-        listOffsetsResponse.addAllBucketsResps(respForBucketList);
         return listOffsetsResponse;
     }
 

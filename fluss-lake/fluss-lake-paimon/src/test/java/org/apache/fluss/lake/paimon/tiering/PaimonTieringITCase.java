@@ -68,8 +68,10 @@ import org.apache.paimon.Snapshot;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.variant.GenericVariant;
+import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.utils.CloseableIterator;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -77,6 +79,8 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
@@ -88,11 +92,13 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -104,6 +110,7 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** IT case for tiering tables to paimon. */
 class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
@@ -111,7 +118,11 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
             FlussClusterExtension.builder()
-                    .setClusterConf(initConfig())
+                    .setClusterConf(
+                            initConfig()
+                                    .set(
+                                            ConfigOptions.REMOTE_LOG_TASK_INTERVAL_DURATION,
+                                            Duration.ofSeconds(1)))
                     .setNumOfTabletServers(3)
                     .build();
 
@@ -130,6 +141,80 @@ class PaimonTieringITCase extends FlinkPaimonTieringTestBase {
         execEnv.setParallelism(2);
         execEnv.enableCheckpointing(1000);
         paimonCatalog = getPaimonCatalog();
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(ints = 2)
+    void testSegmentsPerSplit(Integer segmentsPerSplit) throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "segments_per_split_" + segmentsPerSplit);
+        Map<String, String> options =
+                Collections.singletonMap(ConfigOptions.TABLE_DATALAKE_FRESHNESS.key(), "5s");
+        TableBucket bucket =
+                new TableBucket(createLogTable(path, 1, false, options, Collections.emptyMap()), 0);
+        writeRows(path, Collections.singletonList(row(0, "v0")), true);
+        JobClient bootstrap = buildTieringJob(execEnv);
+        try {
+            assertReplicaStatus(bucket, 1);
+        } finally {
+            bootstrap.cancel().get();
+        }
+        // The previous round stopped at offset 1 inside the first archived segment.
+        writeRows(path, Arrays.asList(row(1, "v1"), row(2, "v2")), true);
+        getLeaderReplica(bucket).getLogTablet().roll(Optional.empty());
+        writeRows(path, Arrays.asList(row(3, "v3"), row(4, "v4")), true);
+        getLeaderReplica(bucket).getLogTablet().roll(Optional.empty());
+        writeRows(path, Arrays.asList(row(5, "v5"), row(6, "v6")), true);
+        retry(
+                Duration.ofMinutes(2),
+                () ->
+                        assertThat(admin.listRemoteLogManifests(bucket.getTableId(), null).get())
+                                .anyMatch(
+                                        info ->
+                                                info.getTableBucket().equals(bucket)
+                                                        && info.getRemoteLogEndOffset() == 5));
+        Configuration tieringConfig = new Configuration();
+        if (segmentsPerSplit != null) {
+            tieringConfig.set(ConfigOptions.LAKE_TIERING_SEGMENTS_PER_SPLIT, segmentsPerSplit);
+        }
+        JobClient job = buildTieringJob(execEnv, tieringConfig);
+        try {
+            assertReplicaStatus(bucket, 7);
+            writeRows(path, Collections.singletonList(row(7, "v7")), true);
+            assertReplicaStatus(bucket, 8);
+            checkFlussOffsetsInSnapshot(path, Collections.singletonMap(bucket, 8L));
+            FileStoreTable lake =
+                    (FileStoreTable)
+                            paimonCatalog.getTable(
+                                    Identifier.create(path.getDatabaseName(), path.getTableName()));
+            List<DataFileMeta> files = new ArrayList<>();
+            lake.newReadBuilder()
+                    .newScan()
+                    .plan()
+                    .splits()
+                    .forEach(split -> files.addAll(((DataSplit) split).dataFiles()));
+            files.sort(Comparator.comparingLong(DataFileMeta::minSequenceNumber));
+            assertThat(files)
+                    .extracting(DataFileMeta::minSequenceNumber, DataFileMeta::maxSequenceNumber)
+                    .containsExactlyElementsOf(
+                            segmentsPerSplit != null
+                                    ? Arrays.asList(
+                                            tuple(0L, 0L),
+                                            tuple(1L, 4L),
+                                            tuple(5L, 6L),
+                                            tuple(7L, 7L))
+                                    : Arrays.asList(tuple(0L, 0L), tuple(1L, 6L), tuple(7L, 7L)));
+            List<Integer> actual = new ArrayList<>();
+            try (CloseableIterator<org.apache.paimon.data.InternalRow> reader =
+                    getPaimonRowCloseableIterator(path)) {
+                while (reader.hasNext()) {
+                    actual.add(reader.next().getInt(0));
+                }
+            }
+            assertThat(actual).containsExactly(0, 1, 2, 3, 4, 5, 6, 7);
+        } finally {
+            job.cancel().get();
+        }
     }
 
     @Test

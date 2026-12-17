@@ -47,6 +47,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -290,6 +291,14 @@ public class RemoteLogManager implements Closeable {
      */
     public List<RemoteLogSegment> relevantRemoteLogSegments(TableBucket tableBucket, long offset) {
         return remoteLogTablet(tableBucket).relevantRemoteLogSegments(offset);
+    }
+
+    /** Returns the cached logical segments overlapping a bounded planning interval. */
+    public List<RemoteLogSegment> segmentsInRange(TableBucket bucket, long start, long end) {
+        RemoteLogTablet remote = remoteLogs.get(bucket);
+        return remote == null || start >= end
+                ? Collections.emptyList()
+                : remote.segmentsInRange(start, end);
     }
 
     /** Returns the maximal physically contiguous remote segment prefix for FetchLog v0. */

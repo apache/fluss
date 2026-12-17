@@ -76,6 +76,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.ListOffsetsRequest;
 import org.apache.fluss.rpc.messages.ListOffsetsResponse;
+import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
@@ -113,7 +114,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -2983,16 +2983,13 @@ class FlussAdminITCase extends ClientToServerITCaseBase {
                         Arrays.asList(0, 1, 2),
                         new OffsetSpec.LatestSpec(),
                         Cluster.empty());
-        Map<Integer, ListOffsetsRequest> leaderToRequestMap = new HashMap<>();
-        leaderToRequestMap.put(1, request);
 
-        Map<Integer, CompletableFuture<Long>> bucketToOffsetMap = new ConcurrentHashMap<>();
-        bucketToOffsetMap.put(0, new CompletableFuture<>());
-        bucketToOffsetMap.put(1, new CompletableFuture<>());
-        bucketToOffsetMap.put(2, new CompletableFuture<>());
-
-        FlussAdmin.sendListOffsetsRequest(metadataUpdater, leaderToRequestMap, bucketToOffsetMap);
-        ListOffsetsResult listOffsetsResult = new ListOffsetsResult(bucketToOffsetMap);
+        ListOffsetsResult listOffsetsResult =
+                new ListOffsetsResult(
+                        FlussAdmin.sendListOffsetsRequest(
+                                metadataUpdater,
+                                Collections.singletonMap(1, request),
+                                PbListOffsetsRespForBucket::getOffset));
         assertThatThrownBy(() -> listOffsetsResult.all().get())
                 .rootCause()
                 .isInstanceOf(NetworkException.class)

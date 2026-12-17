@@ -40,6 +40,7 @@ import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.server.log.LocalLog.SegmentDeletionReason;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
@@ -1295,6 +1296,40 @@ public final class LogTablet {
         synchronized (lock) {
             return localLog.getSegments().values(from, to);
         }
+    }
+
+    /** Combines the preferred remote ranges with local segment boundaries in the remaining gaps. */
+    public List<Long> segmentSplitOffsets(
+            long start, long end, List<RemoteLogSegment> remoteSegments, long remoteEnd) {
+        if (start >= end) {
+            return Collections.emptyList();
+        }
+        List<Long> cuts = new ArrayList<>();
+        long next = start;
+        for (RemoteLogSegment segment : remoteSegments) {
+            long from = segment.logicalStartOffset();
+            if (next < from && !addLocalRange(cuts, next, from)) {
+                return Collections.emptyList();
+            }
+            next = Math.min(remoteEnd, segment.logicalEndOffset());
+            cuts.add(next);
+        }
+        if (next < end && !addLocalRange(cuts, next, end)) {
+            return Collections.emptyList();
+        }
+        cuts.remove(cuts.size() - 1); // The high watermark is already in the response.
+        return cuts;
+    }
+
+    private boolean addLocalRange(List<Long> cuts, long start, long end) {
+        synchronized (lock) {
+            if (start < localLogStartOffset() || end > localLogEndOffset()) {
+                return false;
+            }
+            localLog.getSegments().addBaseOffsetsBetween(start, end, cuts);
+        }
+        cuts.add(end);
+        return true;
     }
 
     /** All the log segments in this log ordered from oldest to newest. */

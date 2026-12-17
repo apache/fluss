@@ -23,6 +23,7 @@ import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.server.log.LogTablet;
 
 import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -184,6 +185,26 @@ class RemoteLogTabletTest extends RemoteLogTestBase {
 
         // A non-positive current TTL disables expiration.
         assertThat(remoteLogTablet.expiredRemoteLogSegments(oneHourMs, Long.MAX_VALUE, -1L))
+                .isEmpty();
+    }
+
+    @Test
+    void testSegmentCutsAcrossRemoteAndLocalCopies() throws Exception {
+        LogTablet log = makeLogTabletAndAddSegments(false);
+        RemoteLogTablet remote = buildRemoteLogTablet(log);
+        RemoteLogSegment first = createLogSegmentWithMaxTimestamp(log, 0, 0, 20);
+        RemoteLogSegment second = createLogSegmentWithMaxTimestamp(log, 0, 15, 26);
+        RemoteLogSegment third = createLogSegmentWithMaxTimestamp(log, 0, 37, 40);
+        loadRemoteLogSegments(remote, log, Arrays.asList(first, second, third));
+        assertThat(log.segmentSplitOffsets(5, 45, remote.segmentsInRange(5, 45), 45))
+                .containsExactly(15L, 26L, 30L, 37L, 40L);
+        assertThat(log.segmentSplitOffsets(5, 45, Collections.emptyList(), 0))
+                .containsExactly(10L, 20L, 30L, 40L);
+        assertThat(log.segmentSplitOffsets(19, 31, remote.segmentsInRange(19, 22), 22))
+                .containsExactly(22L, 30L);
+        assertThat(
+                        log.segmentSplitOffsets(
+                                5, log.localLogEndOffset() + 1, Collections.emptyList(), 0))
                 .isEmpty();
     }
 

@@ -45,6 +45,8 @@ import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.function.BiPredicate;
 
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
 /**
  * The default impl of {@link LogScanner}.
  *
@@ -275,21 +277,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
 
     @Override
     public void subscribe(int bucket, long offset) {
-        if (isPartitionedTable) {
-            throw new IllegalStateException(
-                    "The table is a partitioned table, please use "
-                            + "\"subscribe(long partitionId, int bucket, long offset)\" to "
-                            + "subscribe a partitioned bucket instead.");
-        }
-        acquireAndEnsureOpen();
-        try {
-            TableBucket tableBucket = new TableBucket(tableId, bucket);
-            this.logFetcher.registerTable(scanSpec, schemaGetter);
-            this.metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
-            this.logScannerStatus.assignScanBuckets(Collections.singletonMap(tableBucket, offset));
-        } finally {
-            release();
-        }
+        subscribeRange(new TableBucket(tableId, bucket), offset, NO_STOPPING_OFFSET);
     }
 
     @Override
@@ -310,7 +298,28 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
 
     @Override
     public void subscribe(long partitionId, int bucket, long offset) {
-        if (!isPartitionedTable) {
+        subscribeRange(new TableBucket(tableId, partitionId, bucket), offset, NO_STOPPING_OFFSET);
+    }
+
+    /**
+     * Limits fetches to offsets below the exclusive stopping offset. Callers must still trim
+     * records from a batch or segment that straddles the boundary.
+     */
+    @Internal
+    public void subscribeRange(TableBucket bucket, long offset, long stoppingOffset) {
+        checkArgument(
+                bucket.getTableId() == tableId,
+                "Bucket %s does not belong to table %s",
+                bucket,
+                tableId);
+        Long partitionId = bucket.getPartitionId();
+        if (isPartitionedTable && partitionId == null) {
+            throw new IllegalStateException(
+                    "The table is a partitioned table, please use "
+                            + "\"subscribe(long partitionId, int bucket, long offset)\" to "
+                            + "subscribe a partitioned bucket instead.");
+        }
+        if (!isPartitionedTable && partitionId != null) {
             throw new IllegalStateException(
                     "The table is not a partitioned table, please use "
                             + "\"subscribe(int bucket, long offset)\" to "
@@ -318,14 +327,9 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
-            TableBucket tableBucket = new TableBucket(tableId, partitionId, bucket);
-            this.logFetcher.registerTable(scanSpec, schemaGetter);
-            // we make assumption that the partition id must belong to the current table
-            // if we can't find the partition id from the table path, we'll consider the table
-            // is not exist
-            metadataUpdater.checkAndUpdatePartitionMetadata(
-                    tablePath, Collections.singleton(partitionId));
-            logScannerStatus.assignScanBuckets(Collections.singletonMap(tableBucket, offset));
+            logFetcher.registerTable(scanSpec, schemaGetter);
+            metadataUpdater.checkAndUpdateMetadata(tablePath, bucket);
+            logScannerStatus.assignScanBucket(bucket, offset, stoppingOffset);
         } finally {
             release();
         }

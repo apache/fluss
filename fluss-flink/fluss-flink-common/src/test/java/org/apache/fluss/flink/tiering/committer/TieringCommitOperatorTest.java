@@ -20,6 +20,7 @@ package org.apache.fluss.flink.tiering.committer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.tiering.FlussTableLakeSnapshotCommitter;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
@@ -370,6 +371,73 @@ class TieringCommitOperatorTest extends FlinkTestBase {
         assertThat(factory.release).isCompleted();
         awaitCommitEvent();
         assertThat(output).hasSize(2);
+    }
+
+    @Test
+    void testRangeReplayAndPartialPrefix() throws Exception {
+        TablePath path = tableNames.tablePath("fluss", "partial_range_commit");
+        long id = createTable(path, DEFAULT_PK_TABLE_DESCRIPTOR);
+        TableBucket bucket = new TableBucket(id, 0);
+        committerOperator.processElement(
+                createTableBucketWriteResultStreamRecord(path, bucket, 0, 10, 1L, 1));
+        verifyLakeSnapshot(path, id, 1, Collections.singletonMap(bucket, 10L));
+        TieringLogSplit prefix =
+                TieringLogSplit.range(path, bucket, null, 10, 20, 10).copy(3, 0, 5);
+        TieringLogSplit suffix =
+                TieringLogSplit.range(path, bucket, null, 20, 30, 10).copy(3, 1, 5);
+        TieringLogSplit whole =
+                new TieringLogSplit(path, new TableBucket(id, 1), null, 1, 2, 3, 2, 5);
+        StreamRecord<TableBucketWriteResult<TestingWriteResult>> wholeBucket =
+                new StreamRecord<>(new TableBucketWriteResult<>(whole, null, -1, -1));
+        StreamRecord<TableBucketWriteResult<TestingWriteResult>> later =
+                new StreamRecord<>(
+                        new TableBucketWriteResult<>(suffix, new TestingWriteResult(2), 30, 2));
+        committerOperator.processElement(later);
+        committerOperator.processElement(later);
+        committerOperator.processElement(wholeBucket);
+        committerOperator.processElement(
+                new StreamRecord<>(
+                        new TableBucketWriteResult<>(prefix, new TestingWriteResult(1), 15, 1)));
+        verifyLakeSnapshot(path, id, 2, Collections.singletonMap(bucket, 15L));
+        assertThat(output.get(1).committable().writeResults()).containsExactly(1);
+
+        committerOperator.processElement(later);
+        committerOperator.processElement(wholeBucket);
+        committerOperator.processElement(
+                createTableBucketWriteResultStreamRecord(path, bucket, 3, 30, 3L, 1));
+        verifyLakeSnapshot(path, id, 3, Collections.singletonMap(bucket, 30L));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {10L, 20L})
+    void testMixedRoundChecksWholeBucketStart(long plannedStart) throws Exception {
+        TablePath path = tableNames.tablePath("fluss", "mixed_round_" + plannedStart);
+        long id = createTable(path, DEFAULT_LOG_TABLE_DESCRIPTOR);
+        TableBucket ranged = new TableBucket(id, 0);
+        TableBucket whole = new TableBucket(id, 1);
+        committerOperator.processElement(
+                createTableBucketWriteResultStreamRecord(path, ranged, 1, 10, 1, 2));
+        committerOperator.processElement(
+                createTableBucketWriteResultStreamRecord(path, whole, 2, 20, 2, 2));
+        awaitCommitEvent();
+
+        for (int i = 0; i < 2; i++) {
+            TieringLogSplit split =
+                    TieringLogSplit.range(path, ranged, null, 10 + i, 11 + i, 10).copy(3, i, 50);
+            committerOperator.processElement(
+                    new StreamRecord<>(new TableBucketWriteResult<>(split, null, -1, -1)));
+        }
+        TieringLogSplit split = new TieringLogSplit(path, whole, null, plannedStart, 30, 3, 2, 50);
+        committerOperator.processElement(
+                new StreamRecord<>(
+                        new TableBucketWriteResult<>(split, new TestingWriteResult(3), 30, 3)));
+        awaitCommitEvent();
+        boolean stale = plannedStart < 20;
+        assertThat(lastSourceEvent())
+                .isInstanceOf(stale ? FailedTieringEvent.class : FinishedTieringEvent.class);
+        assertThat(admin.getLatestLakeSnapshot(path).get().getTableBucketsOffset())
+                .containsEntry(ranged, 10L)
+                .containsEntry(whole, stale ? 20L : 30L);
     }
 
     @Test

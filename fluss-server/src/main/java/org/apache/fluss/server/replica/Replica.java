@@ -56,6 +56,7 @@ import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.rpc.entity.ListOffsetsResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
@@ -2117,7 +2118,9 @@ public final class Replica {
                 && !tableConfig.getKvTTL().isPresent();
     }
 
-    public long getOffset(RemoteLogManager remoteLogManager, ListOffsetsParam listOffsetsParam)
+    /** Lists the requested offset and any segment boundaries below the client high watermark. */
+    public ListOffsetsResultForBucket getOffset(
+            RemoteLogManager remoteLogManager, ListOffsetsParam listOffsetsParam)
             throws IOException {
         return inReadLock(
                 leaderIsrUpdateLock,
@@ -2130,23 +2133,40 @@ public final class Replica {
                     }
 
                     int offsetType = listOffsetsParam.getOffsetType();
+                    long offset;
+                    List<Long> cuts = Collections.emptyList();
                     if (offsetType == ListOffsetsParam.TIMESTAMP_OFFSET_TYPE) {
-                        return getOffsetByTimestamp(remoteLogManager, listOffsetsParam);
+                        offset = getOffsetByTimestamp(remoteLogManager, listOffsetsParam);
                     } else if (offsetType == ListOffsetsParam.EARLIEST_OFFSET_TYPE) {
-                        if (listOffsetsParam.getFollowerServerId() < 0) {
-                            // the request is come from client, return available start offset
-                            return logTablet.logStartOffset();
-                        } else {
-                            return logTablet.localLogStartOffset();
-                        }
+                        offset =
+                                listOffsetsParam.getFollowerServerId() < 0
+                                        ? logTablet.logStartOffset()
+                                        : logTablet.localLogStartOffset();
                     } else if (offsetType == ListOffsetsParam.LATEST_OFFSET_TYPE) {
-                        return getLatestOffset(listOffsetsParam.getFollowerServerId());
+                        offset = getLatestOffset(listOffsetsParam.getFollowerServerId());
+                        long start = listOffsetsParam.splitStart(tableBucket.getBucket());
+                        if (listOffsetsParam.getFollowerServerId() < 0
+                                && start >= 0
+                                && offset - start > 1) {
+                            long remoteEnd =
+                                    listOffsetsParam.remoteFirst()
+                                            ? offset
+                                            : Math.min(offset, logTablet.localLogStartOffset());
+                            cuts =
+                                    logTablet.segmentSplitOffsets(
+                                            start,
+                                            offset,
+                                            remoteLogManager.segmentsInRange(
+                                                    tableBucket, start, remoteEnd),
+                                            remoteEnd);
+                        }
                     } else if (offsetType == ListOffsetsParam.LEADER_END_OFFSET_SNAPSHOT_TYPE) {
-                        return logTablet.getLeaderEndOffsetSnapshot();
+                        offset = logTablet.getLeaderEndOffsetSnapshot();
                     } else {
                         throw new IllegalArgumentException(
                                 "Invalid list offset type: " + offsetType);
                     }
+                    return new ListOffsetsResultForBucket(tableBucket, offset, cuts);
                 });
     }
 

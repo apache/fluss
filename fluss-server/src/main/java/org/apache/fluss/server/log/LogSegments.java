@@ -123,6 +123,10 @@ public final class LogSegments {
         return new ArrayList<>(segments.values());
     }
 
+    void addBaseOffsetsBetween(long start, long end, List<Long> offsets) {
+        segments.subMap(start, false, end, false).keySet().forEach(offsets::add);
+    }
+
     /**
      * Get log segments in the range [from, to).
      *

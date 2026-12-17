@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.metadata.TableBucket;
@@ -31,6 +32,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -46,17 +48,16 @@ class TableBucketWriteResultSerializerTest {
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testSerializeAndDeserialize(boolean isPartitioned) throws Exception {
-        // verify when writeResult is not null
         TestingWriteResult testingWriteResult = new TestingWriteResult(2);
         TablePath tablePath = TablePath.of("db1", "tb1");
         TableBucket tableBucket =
                 isPartitioned ? new TableBucket(1, 1000L, 2) : new TableBucket(1, 2);
         String partitionName = isPartitioned ? "partition1" : null;
+        TieringLogSplit range =
+                TieringLogSplit.range(tablePath, tableBucket, partitionName, 8, 12, 5);
         TableBucketWriteResult<TestingWriteResult> tableBucketWriteResult =
-                new TableBucketWriteResult<>(
-                        tablePath, tableBucket, partitionName, testingWriteResult, 10, 30L, 20);
+                new TableBucketWriteResult<>(range.copy(20, 1, 42), testingWriteResult, 10, 30L);
 
-        // test serialize and deserialize
         byte[] serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         TableBucketWriteResult<TestingWriteResult> deserialized =
                 tableBucketWriteResultSerializer.deserialize(
@@ -70,11 +71,20 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserializedWriteResult.getWriteResult())
                 .isEqualTo(testingWriteResult.getWriteResult());
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(20);
+        assertThat(deserialized.roundTimestamp()).isEqualTo(42);
+        assertThat(deserialized.range()).isEqualTo(range);
+        assertThat(
+                        tableBucketWriteResultSerializer
+                                .deserialize(3, serialized)
+                                .plannedBucketStartOffset())
+                .isEqualTo(5L);
 
-        // verify when writeResult is null
         tableBucketWriteResult =
                 new TableBucketWriteResult<>(
-                        tablePath, tableBucket, partitionName, null, 20, 30L, 30);
+                        new TieringLogSplit(tablePath, tableBucket, partitionName, 12, 20, 30),
+                        null,
+                        20,
+                        30L);
         serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         deserialized =
                 tableBucketWriteResultSerializer.deserialize(
@@ -84,6 +94,15 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.partitionName()).isEqualTo(partitionName);
         assertThat(deserialized.writeResult()).isNull();
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(30);
+        assertThat(deserialized.range()).isNull();
+        assertThat(deserialized.plannedBucketStartOffset()).isEqualTo(12L);
+        // The V3 whole-bucket payload ended immediately after the range flag.
+        byte[] versionThree = Arrays.copyOf(serialized, serialized.length - 1 - Long.BYTES);
+        assertThat(
+                        tableBucketWriteResultSerializer
+                                .deserialize(3, versionThree)
+                                .plannedBucketStartOffset())
+                .isNull();
     }
 
     @Test
@@ -160,7 +179,7 @@ class TableBucketWriteResultSerializerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 3})
+    @ValueSource(ints = {0, 5})
     void testDeserializeUnknownVersion(int version) {
         assertThatThrownBy(() -> tableBucketWriteResultSerializer.deserialize(version, new byte[0]))
                 .isInstanceOf(IOException.class)

@@ -22,6 +22,9 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.messages.ListOffsetsRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 
+import java.util.Collections;
+import java.util.List;
+
 /** Result of {@link ListOffsetsRequest} for each table bucket. */
 @Internal
 public class ListOffsetsResultForBucket extends ResultForBucket {
@@ -32,17 +35,29 @@ public class ListOffsetsResultForBucket extends ResultForBucket {
      */
     private final long offset;
 
+    private final List<Long> splitOffsets;
+
     public ListOffsetsResultForBucket(TableBucket tableBucket, long offset) {
-        this(tableBucket, offset, ApiError.NONE);
+        this(tableBucket, offset, Collections.emptyList());
+    }
+
+    /** A high watermark with optional segment boundaries inside the pending interval. */
+    public ListOffsetsResultForBucket(
+            TableBucket tableBucket, long offset, List<Long> splitOffsets) {
+        super(tableBucket, ApiError.NONE);
+        this.offset = offset;
+        this.splitOffsets = splitOffsets;
     }
 
     public ListOffsetsResultForBucket(TableBucket tableBucket, ApiError error) {
-        this(tableBucket, -1, error);
+        super(tableBucket, error);
+        this.offset = -1;
+        this.splitOffsets = Collections.emptyList();
     }
 
-    private ListOffsetsResultForBucket(TableBucket tableBucket, long offset, ApiError error) {
-        super(tableBucket, error);
-        this.offset = offset;
+    /** Returns the ordered offsets strictly inside the requested interval. */
+    public List<Long> getSplitOffsets() {
+        return splitOffsets;
     }
 
     public long getOffset() {
@@ -61,7 +76,7 @@ public class ListOffsetsResultForBucket extends ResultForBucket {
             return false;
         }
         ListOffsetsResultForBucket that = (ListOffsetsResultForBucket) o;
-        return offset == that.offset;
+        return offset == that.offset && splitOffsets.equals(that.splitOffsets);
     }
 
     @Override

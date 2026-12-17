@@ -71,6 +71,7 @@ import java.io.IOException;
 import java.lang.reflect.Proxy;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
@@ -98,6 +99,23 @@ import static org.mockito.Mockito.when;
 class TieringSourceEnumeratorTest extends TieringTestBase {
 
     private static Configuration flussConf;
+
+    @Test
+    void testSegmentSplitsRotateBucketsAndPrioritizeBacklog() {
+        TableBucket a = new TableBucket(1, 10L, 0);
+        TableBucket b = new TableBucket(1, 20L, 0);
+        TableBucket c = new TableBucket(1, 20L, 1);
+        TieringSplit a1 = TieringLogSplit.range(defaultTablePath, a, "a", 10, 11, 10);
+        TieringSplit a2 = TieringLogSplit.range(defaultTablePath, a, "a", 11, 12, 10);
+        TieringSplit b1 = TieringLogSplit.range(defaultTablePath, b, "b", 20, 40, 20);
+        TieringSplit b2 = TieringLogSplit.range(defaultTablePath, b, "b", 40, 80, 20);
+        TieringSplit c1 = new TieringLogSplit(defaultTablePath, c, "b", 0, 10);
+        List<TieringSplit> splits = new ArrayList<>(Arrays.asList(c1, a1, a2, b1, b2));
+        TieringSourceEnumerator.orderSplits(splits, 0);
+        assertThat(splits).containsExactly(a1, b1, c1, a2, b2);
+        TieringSourceEnumerator.orderSplits(splits, 2);
+        assertThat(splits).containsExactly(c1, b1, a1, b2, a2);
+    }
 
     @BeforeAll
     protected static void beforeAll() {
@@ -612,6 +630,9 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         Map<String, Long> partitionNameByIds =
                 FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(
                         tablePath, TABLE_AUTO_PARTITION_NUM_PRECREATE.defaultValue());
+        for (long partitionId : partitionNameByIds.values()) {
+            FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, partitionId);
+        }
 
         int numSubtasks = 6;
         int expectNumberOfSplits = 6;
@@ -885,8 +906,8 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
 
             assertTieringSplitsMatch(actualAssignment, expectedAssignment);
 
-            // mock tiering fail by send tiering fail event
             context.getSplitsAssignmentSequence().clear();
+            enumerator.handleTableTieringReachMaxDuration(tablePath, tableId, 1L);
             enumerator.handleSourceEvent(1, new FailedTieringEvent(tableId, "test_reason"));
 
             // request tiering table splits, should get splits
@@ -1179,11 +1200,13 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             // Wait for initial assignment
             waitUntilTieringTableSplitAssignmentReady(context, 2, 200L);
 
+            List<SplitsAssignment<FlinkTieringSplit>> assignments =
+                    context.getSplitsAssignmentSequence();
+            FlinkTieringSplit returned =
+                    assignments.get(0).assignment().values().iterator().next().get(0);
             retry(
                     Duration.ofSeconds(30),
                     () -> {
-                        // Verify that TieringReachMaxDurationEvent was sent to all readers
-                        // Use reflection to access events sent to readers
                         Map<Integer, List<SourceEvent>> eventsToReaders =
                                 context.getSentSourceEvent();
                         assertThat(eventsToReaders).hasSize(numSubtasks);
@@ -1194,20 +1217,13 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                         }
                     });
 
-            // clear split assignment
-            context.getSplitsAssignmentSequence().clear();
-
-            // request a split again
+            assignments.clear();
             enumerator.handleSplitRequest(0, "localhost-0");
-
-            // the split should be marked as skipCurrentRound
-            waitUntilTieringTableSplitAssignmentReady(context, 1, 100L);
-
-            List<FlinkTieringSplit> assignedSplits = new ArrayList<>();
-            context.getSplitsAssignmentSequence()
-                    .forEach(a -> a.assignment().values().forEach(assignedSplits::addAll));
-            assertThat(assignedSplits).hasSize(1);
-            assertThat(assignedSplits.get(0).unwrap().shouldSkipCurrentRound()).isTrue();
+            enumerator.addSplitsBack(Collections.singletonList(returned), 0);
+            assertThat(assignments)
+                    .hasSize(2)
+                    .flatExtracting(a -> a.assignment().get(0))
+                    .allMatch(split -> split.unwrap().shouldSkipCurrentRound());
 
             // alter table freshness to 10 min to make sure we won't assign in
             // normal finish
