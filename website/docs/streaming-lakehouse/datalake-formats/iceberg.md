@@ -65,6 +65,10 @@ Fluss supports all Iceberg-compatible catalog types:
 - `nessie` - Nessie catalog
 - `jdbc` - JDBC catalog
 
+:::note
+Fluss does not support server-side scan planning. A REST catalog whose configuration requires it (`scan-planning-mode=server`) fails when Fluss creates it. If the REST server only sets it as a default, set `datalake.iceberg.scan-planning-mode: client`. If the server enforces it as an override, change the REST server configuration.
+:::
+
 **Custom Catalog Implementation:**
 For other catalog types, you can use:
 ```yaml

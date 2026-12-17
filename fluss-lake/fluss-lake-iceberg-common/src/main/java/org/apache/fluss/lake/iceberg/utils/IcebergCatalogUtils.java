@@ -33,62 +33,37 @@ public class IcebergCatalogUtils {
 
     public static final String ICEBERG_CATALOG_DEFAULT_NAME = "fluss-iceberg-catalog";
 
-    // Iceberg 1.10 does not define RESTCatalogProperties; match the Iceberg REST spec constants.
-    static final String SCAN_PLANNING_MODE = "scan-planning-mode";
-    static final String SCAN_PLANNING_MODE_CLIENT = "client";
-    static final String SCAN_PLANNING_MODE_SERVER = "server";
+    // Iceberg 1.10 does not define RESTCatalogProperties, so these are copied from the REST spec.
+    private static final String SCAN_PLANNING_MODE = "scan-planning-mode";
+    private static final String SCAN_PLANNING_MODE_SERVER = "server";
 
+    /**
+     * Creates the Iceberg catalog. Fails if it is a REST catalog whose effective configuration,
+     * after merging the defaults and overrides from the server, requires server-side scan planning,
+     * which Fluss does not support.
+     */
     public static Catalog createIcebergCatalog(Configuration configuration) {
         Map<String, String> icebergProps = configuration.toMap();
         String catalogName = icebergProps.getOrDefault("name", ICEBERG_CATALOG_DEFAULT_NAME);
         Catalog catalog =
                 buildIcebergCatalog(
                         catalogName, icebergProps, IcebergConfiguration.from(configuration).get());
-        try {
-            validateCatalog(catalog);
-        } catch (RuntimeException | Error e) {
-            if (catalog instanceof AutoCloseable) {
-                IOUtils.closeQuietly((AutoCloseable) catalog, catalogName);
+        if (catalog instanceof RESTCatalog) {
+            RESTCatalog restCatalog = (RESTCatalog) catalog;
+            if (SCAN_PLANNING_MODE_SERVER.equalsIgnoreCase(
+                    restCatalog.properties().get(SCAN_PLANNING_MODE))) {
+                IOUtils.closeQuietly(restCatalog, catalogName);
+                throw new UnsupportedOperationException(
+                        String.format(
+                                "Iceberg REST catalog '%s' requires server-side scan planning "
+                                        + "('scan-planning-mode=server'), which Fluss does not "
+                                        + "support. If the REST server sets it as a default, set "
+                                        + "'datalake.iceberg.scan-planning-mode: client' in "
+                                        + "server.yaml. If the REST server enforces it as an "
+                                        + "override, change the REST server configuration.",
+                                catalogName));
             }
-            throw e;
         }
         return catalog;
-    }
-
-    private static void validateCatalog(Catalog catalog) {
-        if (!(catalog instanceof RESTCatalog)) {
-            return;
-        }
-        RESTCatalog restCatalog = (RESTCatalog) catalog;
-        Map<String, String> properties = restCatalog.properties();
-        if (properties == null) {
-            return;
-        }
-        String scanPlanningMode = properties.get(SCAN_PLANNING_MODE);
-        if (scanPlanningMode == null
-                || SCAN_PLANNING_MODE_CLIENT.equalsIgnoreCase(scanPlanningMode)) {
-            return;
-        }
-        if (SCAN_PLANNING_MODE_SERVER.equalsIgnoreCase(scanPlanningMode)) {
-            throw new UnsupportedOperationException(
-                    String.format(
-                            "Server-side scan planning is not supported by Fluss, but the effective "
-                                    + "configuration of Iceberg REST catalog '%s' requires '%s=%s'. "
-                                    + "If '%s' is a catalog default, set 'datalake.iceberg.%s: %s' in "
-                                    + "server.yaml. If the REST catalog server enforces '%s' as an "
-                                    + "override, change the server configuration to allow client-side "
-                                    + "scan planning.",
-                            restCatalog.name(),
-                            SCAN_PLANNING_MODE,
-                            scanPlanningMode,
-                            SCAN_PLANNING_MODE_SERVER,
-                            SCAN_PLANNING_MODE,
-                            SCAN_PLANNING_MODE_CLIENT,
-                            SCAN_PLANNING_MODE_SERVER));
-        }
-        throw new IllegalArgumentException(
-                String.format(
-                        "Invalid scan planning mode: %s. Valid values are: %s, %s",
-                        scanPlanningMode, SCAN_PLANNING_MODE_CLIENT, SCAN_PLANNING_MODE_SERVER));
     }
 }
