@@ -18,8 +18,13 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest;
+import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.BucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifestJsonSerde;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
 import org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonGenerator;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.utils.json.JsonDeserializer;
@@ -28,9 +33,12 @@ import org.apache.fluss.utils.json.JsonSerializer;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.io.WriteResult;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
@@ -46,8 +54,8 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.writeSpe
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * Json serializer and deserializer for {@link IcebergWriteResult}, used by version 2 of {@link
- * IcebergWriteResultSerializer}.
+ * Json serializer and deserializer for {@link IcebergWriteResult}, used by versions 2 and 3 of
+ * {@link IcebergWriteResultSerializer}.
  *
  * <p>The serialized format includes:
  *
@@ -59,6 +67,7 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
  *       files
  *   <li>"rewritten_delete_files": the delete files rewritten by the {@link WriteResult}
  *   <li>"rewrite_result": the {@link RewriteDataFileResult}, or null if there is none
+ *   <li>"staged_bucket": the staged index metadata or null (since version 3)
  * </ul>
  *
  * <p>Specs, files and rewrite results are written as described in {@link IcebergJsonSerdeUtils}.
@@ -73,6 +82,7 @@ public class IcebergWriteResultJsonSerde
     private static final String REFERENCED_DATA_FILES_FIELD = "referenced_data_files";
     private static final String REWRITTEN_DELETE_FILES_FIELD = "rewritten_delete_files";
     private static final String REWRITE_RESULT_FIELD = "rewrite_result";
+    private static final String STAGED_BUCKET_FIELD = "staged_bucket";
 
     @Override
     public void serialize(IcebergWriteResult icebergWriteResult, JsonGenerator generator)
@@ -109,11 +119,26 @@ public class IcebergWriteResultJsonSerde
             generator.writeFieldName(REWRITE_RESULT_FIELD);
             writeRewriteDataFileResult(generator, rewriteDataFileResult, specs);
         }
+        StagedBucketDelta staged = icebergWriteResult.stagedBucket();
+        if (staged == null) {
+            generator.writeNullField(STAGED_BUCKET_FIELD);
+        } else {
+            writeStagedBucket(generator, staged);
+        }
         generator.writeEndObject();
     }
 
     @Override
     public IcebergWriteResult deserialize(JsonNode node) {
+        JsonNode staged = getField(node, STAGED_BUCKET_FIELD);
+        return deserialize(node, staged.isNull() ? null : readStagedBucket(staged));
+    }
+
+    IcebergWriteResult deserializeV2(JsonNode node) {
+        return deserialize(node, null);
+    }
+
+    private IcebergWriteResult deserialize(JsonNode node, @Nullable StagedBucketDelta staged) {
         Map<Integer, PartitionSpec> specs = readSpecs(node);
 
         List<CharSequence> referencedDataFiles = new ArrayList<>();
@@ -136,6 +161,59 @@ public class IcebergWriteResultJsonSerde
         JsonNode rewriteNode = getField(node, REWRITE_RESULT_FIELD);
         RewriteDataFileResult rewriteDataFileResult =
                 rewriteNode.isNull() ? null : readRewriteDataFileResult(rewriteNode, specs);
-        return new IcebergWriteResult(writeResult, specs, rewriteDataFileResult);
+        return new IcebergWriteResult(writeResult, specs, rewriteDataFileResult, staged);
+    }
+
+    private static void writeStagedBucket(JsonGenerator generator, StagedBucketDelta staged)
+            throws IOException {
+        TableBucket bucket = staged.getBucket();
+        generator.writeObjectFieldStart(STAGED_BUCKET_FIELD);
+        generator.writeNumberField("table_id", bucket.getTableId());
+        if (bucket.getPartitionId() == null) {
+            generator.writeNullField("partition_id");
+        } else {
+            generator.writeNumberField("partition_id", bucket.getPartitionId());
+        }
+        generator.writeNumberField("base_snapshot_id", staged.getBaseSnapshotId());
+        generator.writeNumberField("stage_id", staged.getStageId());
+        generator.writeNumberField("format_version", staged.getFormatVersion());
+        generator.writeFieldName("manifest");
+        BucketDelta delta =
+                new BucketDelta(staged.getSsts(), staged.getFiles(), staged.getRemovedFiles());
+        RowPosPartitionManifestJsonSerde.INSTANCE.serialize(
+                new RowPosPartitionManifest(Collections.singletonMap(bucket.getBucket(), delta)),
+                generator);
+        generator.writeEndObject();
+    }
+
+    private static StagedBucketDelta readStagedBucket(JsonNode node) {
+        Map<Integer, BucketDelta> buckets =
+                RowPosPartitionManifestJsonSerde.INSTANCE
+                        .deserialize(getField(node, "manifest"))
+                        .getBuckets();
+        checkArgument(buckets.size() == 1, "Expected exactly one staged bucket.");
+        Map.Entry<Integer, BucketDelta> entry = buckets.entrySet().iterator().next();
+        BucketDelta delta = entry.getValue();
+        TableBucket bucket =
+                new TableBucket(
+                        readLong(node, "table_id"),
+                        getField(node, "partition_id").isNull()
+                                ? null
+                                : readLong(node, "partition_id"),
+                        entry.getKey());
+        return new StagedBucketDelta(
+                bucket,
+                readLong(node, "base_snapshot_id"),
+                readLong(node, "stage_id"),
+                Math.toIntExact(readLong(node, "format_version")),
+                delta.getSsts(),
+                delta.getAddedFiles(),
+                delta.getRemovedFiles());
+    }
+
+    private static long readLong(JsonNode node, String field) {
+        JsonNode value = getField(node, field);
+        checkArgument(value.isIntegralNumber() && value.canConvertToLong(), "Invalid %s.", field);
+        return value.longValue();
     }
 }

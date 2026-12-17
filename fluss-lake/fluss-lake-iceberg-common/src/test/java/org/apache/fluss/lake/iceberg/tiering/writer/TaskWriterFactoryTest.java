@@ -45,7 +45,7 @@ import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Test for the Iceberg 1.12 {@link TaskWriterFactory}. */
+/** Verifies the shared {@link TaskWriterFactory} against each supported Iceberg version. */
 class TaskWriterFactoryTest {
 
     /** A primary key table with a non-key column. */
@@ -86,6 +86,26 @@ class TaskWriterFactoryTest {
             WriteResult result = writer.complete();
 
             assertThat(result.dataFiles()).hasSize(1);
+            assertThat(result.dataFiles()[0].recordCount()).isEqualTo(2);
+            assertThat(result.deleteFiles()).isEmpty();
+        }
+    }
+
+    @Test
+    void testAppendToPrimaryKeyTable() throws IOException {
+        Table table = createTable("pk_append", PK_SCHEMA);
+
+        try (GenericRecordAppendOnlyWriter writer =
+                TaskWriterFactory.createAppendWriter(table, null, 0)) {
+            assertThat(writer.currentRows()).isZero();
+            String path = writer.currentPath().toString();
+            writer.write(record(PK_SCHEMA, 1, "a"));
+            assertThat(writer.currentRows()).isOne();
+            writer.write(record(PK_SCHEMA, 1, "b"));
+            WriteResult result = writer.complete();
+
+            assertThat(result.dataFiles()).hasSize(1);
+            assertThat(result.dataFiles()[0].location()).isEqualTo(path);
             assertThat(result.dataFiles()[0].recordCount()).isEqualTo(2);
             assertThat(result.deleteFiles()).isEmpty();
         }
