@@ -47,6 +47,8 @@ import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementUpdater;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
+import org.apache.fluss.server.kv.deletionvectors.KeyChange;
 import org.apache.fluss.server.kv.historical.HistoricalValueLookup;
 import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
@@ -71,6 +73,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -127,6 +130,11 @@ public final class KvWriteProcessor {
     private final Clock clock;
     private final boolean skipUnchangedUpsert;
     @Nullable private final SystemKvCodec systemCodec;
+    private final KvValueLayout valueLayout;
+    // the deletion vector state the key changes are handed to, null without deletion vectors
+    @Nullable private final DeletionVectorManager deletionVectors;
+    // the version offset of the value getPreviousValue last read, or -1 if it read none
+    private long supersededVersionOffset = -1;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -147,9 +155,12 @@ public final class KvWriteProcessor {
             Clock clock,
             boolean skipUnchangedUpsert,
             KvKeyLayout keyLayout,
-            KvValueLayout valueLayout) {
+            KvValueLayout valueLayout,
+            @Nullable DeletionVectorManager deletionVectors) {
         this.systemCodec =
                 keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec(valueLayout) : null;
+        this.valueLayout = valueLayout;
+        this.deletionVectors = deletionVectors;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.arrowWriterProvider = arrowWriterProvider;
@@ -199,7 +210,10 @@ public final class KvWriteProcessor {
         PaddingRow latestSchemaRow = new PaddingRow(walRowType.getFieldCount());
         // get offset to track the offset corresponded to the kv record
         long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
+        // the batch's key changes for the deletion vectors, null without them
+        List<KeyChange> changes = deletionVectors == null ? null : new ArrayList<>();
 
+        LogAppendInfo logAppendInfo;
         try {
             walBuilder.setWriterState(kvRecords.writerId(), kvRecords.batchSequence());
             if (rowTtlTimestampProvider != null) {
@@ -215,7 +229,8 @@ public final class KvWriteProcessor {
                             logEndOffsetOfPrevBatch,
                             stateAccessor,
                             originalPartitionName,
-                            historicalValueLookup);
+                            historicalValueLookup,
+                            changes);
             if (codec != null) {
                 int walFieldCount = walRowType.getFieldCount();
                 for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
@@ -236,14 +251,13 @@ public final class KvWriteProcessor {
             // put a batch into file with recordCount 0 and offset plus 1L, it will
             // update the batchSequence corresponding to the writerId and also increment
             // the CDC log offset by 1.
-            LogAppendInfo logAppendInfo = logTablet.appendAsLeader(walBuilder.build());
+            logAppendInfo = logTablet.appendAsLeader(walBuilder.build());
 
             // if the batch is duplicated, we should truncate the state pre-write
             // buffer already written.
             if (logAppendInfo.duplicated()) {
                 stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
             }
-            return logAppendInfo;
         } catch (Throwable t) {
             if (t instanceof InvalidKvMutationException
                     && kvRecords.hasMutationType()
@@ -276,6 +290,29 @@ public final class KvWriteProcessor {
         } finally {
             // deallocate the memory and arrow writer used by the wal builder
             walBuilder.deallocate();
+        }
+        if (changes != null && !logAppendInfo.duplicated()) {
+            handOver(changes);
+        }
+        return logAppendInfo;
+    }
+
+    /**
+     * Hands the key changes of an appended batch to the deletion vectors, with the log end after
+     * the batch, even if there are no changes. The batch is already in the log, so a failed
+     * hand-off must not undo its KV state. The failure is handed over instead, and the changes are
+     * read from the log.
+     */
+    private void handOver(List<KeyChange> changes) {
+        try {
+            deletionVectors.handOver(changes, logTablet.localLogEndOffset());
+        } catch (Throwable t) {
+            LOG.warn(
+                    "Failed to hand the key changes of an appended batch of {} to its deletion"
+                            + " vectors; they are read from the log instead.",
+                    tableBucket,
+                    t);
+            deletionVectors.handOffFailed(t);
         }
     }
 
@@ -384,7 +421,8 @@ public final class KvWriteProcessor {
             long startLogOffset,
             KvStateAccessor stateAccessor,
             @Nullable String originalPartitionName,
-            @Nullable HistoricalValueLookup historicalValueLookup)
+            @Nullable HistoricalValueLookup historicalValueLookup,
+            @Nullable List<KeyChange> changes)
             throws Exception {
         long logOffset = startLogOffset;
         KvRecordBatch.ReadContext readContext =
@@ -413,7 +451,8 @@ public final class KvWriteProcessor {
                                     logOffset,
                                     stateAccessor,
                                     primaryKey,
-                                    historicalValueLookup);
+                                    historicalValueLookup,
+                                    changes);
                     break;
                 case DELETE:
                     if (value != null) {
@@ -429,7 +468,8 @@ public final class KvWriteProcessor {
                                     logOffset,
                                     stateAccessor,
                                     primaryKey,
-                                    historicalValueLookup);
+                                    historicalValueLookup,
+                                    changes);
                     break;
                 case RETRACT:
                     if (value == null) {
@@ -446,7 +486,8 @@ public final class KvWriteProcessor {
                                     logOffset,
                                     stateAccessor,
                                     primaryKey,
-                                    historicalValueLookup);
+                                    historicalValueLookup,
+                                    changes);
                     break;
                 default:
                     throw new InvalidKvMutationException(
@@ -465,7 +506,8 @@ public final class KvWriteProcessor {
             long logOffset,
             KvStateAccessor stateAccessor,
             ByteBuffer primaryKey,
-            @Nullable HistoricalValueLookup historicalValueLookup)
+            @Nullable HistoricalValueLookup historicalValueLookup,
+            @Nullable List<KeyChange> changes)
             throws Exception {
         BinaryValue oldValue =
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
@@ -482,6 +524,7 @@ public final class KvWriteProcessor {
                     e);
         }
         if (oldValue == null) {
+            addInsert(changes, key, logOffset);
             return applyInsert(
                     key,
                     newValue,
@@ -492,8 +535,17 @@ public final class KvWriteProcessor {
                     stateAccessor);
         }
         if (newValue != oldValue) {
-            return applyUpdate(
-                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+            long nextOffset =
+                    applyUpdate(
+                            key,
+                            oldValue,
+                            newValue,
+                            walBuilder,
+                            latestSchemaRow,
+                            logOffset,
+                            stateAccessor);
+            addUpdate(changes, key, nextOffset);
+            return nextOffset;
         }
         return logOffset;
     }
@@ -506,7 +558,8 @@ public final class KvWriteProcessor {
             long logOffset,
             KvStateAccessor stateAccessor,
             ByteBuffer primaryKey,
-            @Nullable HistoricalValueLookup historicalValueLookup)
+            @Nullable HistoricalValueLookup historicalValueLookup,
+            @Nullable List<KeyChange> changes)
             throws Exception {
         if (shouldIgnoreDeletion(currentMerger)) {
             return logOffset;
@@ -533,11 +586,21 @@ public final class KvWriteProcessor {
 
         // if newValue is null, it means the row should be deleted
         if (newValue == null) {
+            addDelete(changes, key, logOffset);
             return applyDelete(
                     key, oldValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         } else {
-            return applyUpdate(
-                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+            long nextOffset =
+                    applyUpdate(
+                            key,
+                            oldValue,
+                            newValue,
+                            walBuilder,
+                            latestSchemaRow,
+                            logOffset,
+                            stateAccessor);
+            addUpdate(changes, key, nextOffset);
+            return nextOffset;
         }
     }
 
@@ -551,7 +614,8 @@ public final class KvWriteProcessor {
             long logOffset,
             KvStateAccessor stateAccessor,
             ByteBuffer primaryKey,
-            @Nullable HistoricalValueLookup historicalValueLookup)
+            @Nullable HistoricalValueLookup historicalValueLookup,
+            @Nullable List<KeyChange> changes)
             throws Exception {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
             return applyUpdate(
@@ -562,6 +626,7 @@ public final class KvWriteProcessor {
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
         if (oldValue == null) {
             BinaryValue valueToInsert = currentMerger.merge(null, currentValue);
+            addInsert(changes, key, logOffset);
             return applyInsert(
                     key,
                     valueToInsert,
@@ -583,8 +648,43 @@ public final class KvWriteProcessor {
             return logOffset;
         }
 
-        return applyUpdate(
-                key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+        long nextOffset =
+                applyUpdate(
+                        key,
+                        oldValue,
+                        newValue,
+                        walBuilder,
+                        latestSchemaRow,
+                        logOffset,
+                        stateAccessor);
+        addUpdate(changes, key, nextOffset);
+        return nextOffset;
+    }
+
+    /** Records the insert at {@code logOffset} of a key that has no value. */
+    private void addInsert(
+            @Nullable List<KeyChange> changes, KvPreWriteBuffer.Key key, long logOffset) {
+        if (changes != null) {
+            changes.add(new KeyChange(key.get(), logOffset, true, -1));
+        }
+    }
+
+    /** Records the delete at {@code logOffset} of a key with a value. */
+    private void addDelete(
+            @Nullable List<KeyChange> changes, KvPreWriteBuffer.Key key, long logOffset) {
+        if (changes != null) {
+            changes.add(new KeyChange(key.get(), logOffset, false, supersededVersionOffset));
+        }
+    }
+
+    /**
+     * Records an update whose last record, the +U of the new version, is before {@code nextOffset}.
+     */
+    private void addUpdate(
+            @Nullable List<KeyChange> changes, KvPreWriteBuffer.Key key, long nextOffset) {
+        if (changes != null) {
+            changes.add(new KeyChange(key.get(), nextOffset - 1, false, supersededVersionOffset));
+        }
     }
 
     private long applyDelete(
@@ -655,6 +755,16 @@ public final class KvWriteProcessor {
             KvStateAccessor stateAccessor,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
+        if (deletionVectors != null) {
+            // the old value's tag is the offset of the version that a change to it supersedes
+            KvStateLookupResult result = stateAccessor.lookupLocal(localStateKey);
+            if (!result.isPresent()) {
+                supersededVersionOffset = -1;
+                return null;
+            }
+            supersededVersionOffset = valueLayout.readValueTag(result.value());
+            return localValueDecoder.decode(localStateKey.get(), result.value());
+        }
         return stateAccessor.lookup(
                 localStateKey,
                 localValueDecoder,
@@ -668,7 +778,9 @@ public final class KvWriteProcessor {
         // A full-row WAL upsert does not need the old value: its result is always the incoming row,
         // and WAL mode emits only UPDATE_AFTER. Partial updates and auto-increment writes still
         // need the old value to construct the final row or distinguish an insert from an update.
-        return changelogImage == ChangelogImage.WAL
+        // Deletion vectors need the offset of the version the upsert supersedes.
+        return deletionVectors == null
+                && changelogImage == ChangelogImage.WAL
                 && !autoIncrementUpdater.hasAutoIncrement()
                 && currentMerger instanceof DefaultRowMerger;
     }
