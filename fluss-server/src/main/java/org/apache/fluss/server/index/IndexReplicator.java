@@ -320,14 +320,13 @@ public final class IndexReplicator implements AutoCloseable {
         long syncStart = Long.MAX_VALUE;
         long asyncStart = Long.MAX_VALUE;
         for (IndexReplicationState index : indexes) {
-            if (!isEligibleForRead(index, highWatermark, isRetry)) {
+            if (!isEligibleForRead(index, highWatermark, isRetry)
+                    || !isWithinReadLimits(index, syncStartLimit, asyncEndLimit)) {
                 continue;
             }
             if (index.encoder.isSync()) {
-                if (index.ackedOffset <= syncStartLimit) {
-                    syncStart = Math.min(syncStart, index.ackedOffset);
-                }
-            } else if (index.ackedOffset < asyncEndLimit) {
+                syncStart = Math.min(syncStart, index.ackedOffset);
+            } else {
                 asyncStart = Math.min(asyncStart, index.ackedOffset);
             }
         }
@@ -357,13 +356,18 @@ public final class IndexReplicator implements AutoCloseable {
         for (int i = 0; i < indexes.size(); i++) {
             IndexReplicationState index = indexes.get(i);
             if (isEligibleForRead(index, highWatermark, true)
-                    && (index.encoder.isSync()
-                            ? index.ackedOffset <= syncLimit
-                            : index.ackedOffset < asyncLimit)) {
+                    && isWithinReadLimits(index, syncLimit, asyncLimit)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private boolean isWithinReadLimits(
+            IndexReplicationState index, long syncStartLimit, long asyncEndLimit) {
+        return index.encoder.isSync()
+                ? index.ackedOffset <= syncStartLimit
+                : index.ackedOffset < asyncEndLimit;
     }
 
     private long syncStartLimit() {

@@ -25,6 +25,8 @@ import org.apache.fluss.server.kv.RemoteLogFetcher;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.Iterators;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.PeekingIterator;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
@@ -35,7 +37,6 @@ import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -162,7 +163,9 @@ final class IndexSourceReader implements AutoCloseable {
     private void readLocal(ReadResult result) throws IOException {
         long start = result.nextOffset;
         int bytes = (int) (result.readTargetBytes - result.bytesRead);
-        result.collect(sourceLog.read(start, bytes).iterator(), null, result.readEndOffset);
+        result.collect(
+                Iterators.peekingIterator(sourceLog.read(start, bytes).iterator()),
+                result.readEndOffset);
         if (start == result.nextOffset && !result.isByteLimited()) {
             throw result.corruption("Missing local batch at " + start);
         }
@@ -242,14 +245,13 @@ final class IndexSourceReader implements AutoCloseable {
 
     private static final class RemoteLogSession implements AutoCloseable {
         private final RemoteLogFetcher fetcher;
-        private final Iterator<LogRecordBatch> iterator;
-        @Nullable private LogRecordBatch bufferedBatch;
+        private final PeekingIterator<LogRecordBatch> iterator;
         private long nextOffset;
         private final long handoff;
 
         private RemoteLogSession(
                 RemoteLogFetcher fetcher,
-                Iterator<LogRecordBatch> iterator,
+                PeekingIterator<LogRecordBatch> iterator,
                 long startOffset,
                 long handoff) {
             this.fetcher = fetcher;
@@ -261,7 +263,8 @@ final class IndexSourceReader implements AutoCloseable {
         static RemoteLogSession open(RemoteLogFetcher fetcher, long startOffset, long handoff)
                 throws Exception {
             try {
-                Iterator<LogRecordBatch> iterator = fetcher.fetch(startOffset, handoff).iterator();
+                PeekingIterator<LogRecordBatch> iterator =
+                        Iterators.peekingIterator(fetcher.fetch(startOffset, handoff).iterator());
                 return new RemoteLogSession(fetcher, iterator, startOffset, handoff);
             } catch (Throwable failure) {
                 fetcher.close();
@@ -276,7 +279,7 @@ final class IndexSourceReader implements AutoCloseable {
         /** Returns whether the next read can continue this download. */
         boolean readInto(ReadResult result) {
             long end = Math.min(handoff, result.readEndOffset);
-            bufferedBatch = result.collect(iterator, bufferedBatch, end);
+            result.collect(iterator, end);
             nextOffset = result.nextOffset;
             if (nextOffset < end) {
                 if (!result.isByteLimited()) {
@@ -335,18 +338,14 @@ final class IndexSourceReader implements AutoCloseable {
             return new CorruptMessageException("Corrupt source WAL for " + bucket + ": " + message);
         }
 
-        @Nullable
-        private LogRecordBatch collect(
-                Iterator<LogRecordBatch> source,
-                @Nullable LogRecordBatch buffered,
-                long upperBound) {
-            while (buffered != null || source.hasNext()) {
-                LogRecordBatch batch = buffered == null ? source.next() : buffered;
-                buffered = null;
+        private void collect(PeekingIterator<LogRecordBatch> source, long upperBound) {
+            while (source.hasNext()) {
+                LogRecordBatch batch = source.peek();
                 if (!batches.isEmpty() && bytesRead + batch.sizeInBytes() > readTargetBytes) {
                     byteLimitReached = true;
-                    return batch;
+                    return;
                 }
+                source.next();
                 // For remote FileChannelLogRecordBatch this also materializes bytes on heap
                 // before segment rollover or fetcher close deletes the temporary file.
                 batch.ensureValid();
@@ -371,7 +370,6 @@ final class IndexSourceReader implements AutoCloseable {
                     break;
                 }
             }
-            return null;
         }
     }
 }
