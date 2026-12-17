@@ -92,6 +92,10 @@ public class TieringCommitter<WriteResult, Committable> {
      *
      * <p>Always returns a non-null {@link TieringCommitResult}. When nothing needs to be committed,
      * {@link TieringCommitResult#getCommittable()} is {@code null} and stats are {@code null}.
+     *
+     * <p>If a bucket's round failed before its commit ({@link
+     * TableBucketWriteResult#failureReason()}), the table's round fails: the other buckets' files
+     * are aborted and nothing is committed.
      */
     public TieringCommitResult<Committable> commitWriteResults(
             long tableId,
@@ -103,6 +107,15 @@ public class TieringCommitter<WriteResult, Committable> {
                 committableWriteResults.stream()
                         .filter(r -> r.writeResult() != null)
                         .collect(Collectors.toList());
+        for (TableBucketWriteResult<WriteResult> writeResult : committableWriteResults) {
+            if (writeResult.failureReason() != null) {
+                abortRound(tableId, tablePath, nonEmptyResults);
+                throw new IllegalStateException(
+                        String.format(
+                                "The round of bucket %s of table %s failed: %s",
+                                writeResult.tableBucket(), tablePath, writeResult.failureReason()));
+            }
+        }
 
         // collect tiered offsets from all buckets, including those finished without writing
         // data, otherwise their splits would be regenerated forever; buckets with unknown
@@ -209,6 +222,35 @@ public class TieringCommitter<WriteResult, Committable> {
             return new TieringCommitResult<>(
                     hasTieringProgress ? committable : null,
                     hasTieringProgress ? lakeCommitResult.getTieringStats() : null);
+        }
+    }
+
+    /** Deletes, on a best-effort basis, the files of a round that fails before its commit. */
+    private void abortRound(
+            long tableId,
+            TablePath tablePath,
+            List<TableBucketWriteResult<WriteResult>> nonEmptyResults) {
+        if (nonEmptyResults.isEmpty()) {
+            return;
+        }
+        try {
+            TableInfo tableInfo = getAndValidateTableInfo(tablePath, tableId);
+            try (LakeCommitter<WriteResult, Committable> lakeCommitter =
+                    lakeTieringFactory.createLakeCommitter(
+                            new TieringCommitterInitContext(
+                                    tablePath, tableInfo, lakeTieringConfig, flussConf))) {
+                lakeCommitter.abort(
+                        lakeCommitter.toCommittable(
+                                nonEmptyResults.stream()
+                                        .map(TableBucketWriteResult::writeResult)
+                                        .collect(Collectors.toList())));
+            }
+        } catch (Exception e) {
+            LOG.warn(
+                    "Failed to delete the files of the failed round of table {}; they are left"
+                            + " for the orphan files cleanup.",
+                    tablePath,
+                    e);
         }
     }
 

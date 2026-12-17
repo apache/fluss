@@ -40,17 +40,26 @@ import static org.apache.fluss.client.tiering.TieringSplit.TIERING_SNAPSHOT_SPLI
  * <p>This serializer is only used to serialize and deserialize splits sent from {@link
  * TieringSourceEnumerator} to {@link TieringSource} for network transmission. Therefore, it does
  * not need to consider compatibility.
+ *
+ * <h3>Version Evolution:</h3>
+ *
+ * <ul>
+ *   <li><b>Version 0:</b> Initial version.
+ *   <li><b>Version 1 (Current):</b> Adds, after the stopping offset, whether a log split is a
+ *       planned round of a table with deletion vectors, and the lake snapshot it is based on.
+ * </ul>
  */
 public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTieringSplit> {
 
     public static final TieringSplitSerializer INSTANCE = new TieringSplitSerializer();
 
     private static final int VERSION_0 = 0;
+    private static final int VERSION_1 = 1;
 
     private static final ThreadLocal<DataOutputSerializer> SERIALIZER_CACHE =
             ThreadLocal.withInitial(() -> new DataOutputSerializer(64));
 
-    private static final int CURRENT_VERSION = VERSION_0;
+    private static final int CURRENT_VERSION = VERSION_1;
 
     @Override
     public int getVersion() {
@@ -107,6 +116,11 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
             out.writeLong(tieringLogSplit.getStartingOffset());
             // write stopping offset
             out.writeLong(tieringLogSplit.getStoppingOffset());
+            // since VERSION_1
+            out.writeBoolean(tieringLogSplit.isPlannedRound());
+            if (tieringLogSplit.isPlannedRound()) {
+                out.writeLong(tieringLogSplit.getRoundSnapshotId());
+            }
         }
 
         final byte[] result = out.getCopyOfBuffer();
@@ -116,7 +130,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
 
     @Override
     public FlinkTieringSplit deserialize(int version, byte[] serialized) throws IOException {
-        if (version != VERSION_0) {
+        if (version != VERSION_0 && version != VERSION_1) {
             throw new IOException("Unknown version " + version);
         }
         final DataInputDeserializer in = new DataInputDeserializer(serialized);
@@ -169,8 +183,12 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         } else if (splitKind == TIERING_LOG_SPLIT_FLAG) {
             // deserialize starting offset
             long startingOffset = in.readLong();
-            // deserialize starting offset
+            // deserialize stopping offset
             long stoppingOffset = in.readLong();
+            Long roundSnapshotId = null;
+            if (version >= VERSION_1 && in.readBoolean()) {
+                roundSnapshotId = in.readLong();
+            }
             tieringSplit =
                     new TieringLogSplit(
                             tablePath,
@@ -181,7 +199,8 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
                             numberOfSplits,
                             skipCurrentRound,
                             splitIndex,
-                            tieringRoundTimestamp);
+                            tieringRoundTimestamp,
+                            roundSnapshotId);
         } else {
             throw new IOException("Unknown split kind " + splitKind);
         }

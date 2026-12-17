@@ -20,6 +20,8 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.utils.FlussPaths;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -29,6 +31,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Collections;
 
+import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for the values of {@link PositionIndexStore}. */
@@ -55,6 +60,22 @@ class PositionIndexStoreTest {
         assertThat(entry.getManifest()).isEqualTo(MANIFEST);
     }
 
+    /**
+     * A table's position index lives under the table's own remote data directory, or else the
+     * default one.
+     */
+    @Test
+    void testLakeTableDirOfATable() {
+        assertThat(PositionIndexStore.lakeTableDirOf(tableInfo("oss://own"), () -> "oss://default"))
+                .isEqualTo(
+                        FlussPaths.remoteLakeTableSnapshotDir(
+                                "oss://own", DATA1_TABLE_PATH, DATA1_TABLE_ID));
+        assertThat(PositionIndexStore.lakeTableDirOf(tableInfo(null), () -> "oss://default"))
+                .isEqualTo(
+                        FlussPaths.remoteLakeTableSnapshotDir(
+                                "oss://default", DATA1_TABLE_PATH, DATA1_TABLE_ID));
+    }
+
     @Test
     void testClosingALocalBucketDeltaDeletesItsDirectory() throws Exception {
         File dir = Files.createDirectories(tempDir.resolve("delta")).toFile();
@@ -70,5 +91,10 @@ class PositionIndexStoreTest {
         assertThat(dir).doesNotExist();
         // the empty delta has no directory
         LocalBucketDelta.EMPTY.close();
+    }
+
+    private static TableInfo tableInfo(String remoteDataDir) {
+        return TableInfo.of(
+                DATA1_TABLE_PATH, DATA1_TABLE_ID, 1, DATA1_TABLE_DESCRIPTOR, remoteDataDir, 1L, 1L);
     }
 }

@@ -28,6 +28,7 @@ import org.apache.fluss.client.tiering.TieringSplitGenerator;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.metrics.FlinkMetricRegistry;
+import org.apache.fluss.flink.tiering.committer.ConsecutiveCommitFailureCounter;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
 import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
@@ -70,6 +71,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -111,6 +113,15 @@ public class TieringSourceEnumerator
     /** Delay between claims when draining consecutive empty tables, to pace the claim RPC rate. */
     private static final long EMPTY_TABLE_POLL_DELAY_MS = 1000L;
 
+    /** The wait before the round after a table's second failed round in a row; it then doubles. */
+    @VisibleForTesting static final long FIRST_RETRY_DELAY_MS = 1000L;
+
+    /** The longest wait before the next round of a table whose rounds keep failing. */
+    @VisibleForTesting static final long MAX_RETRY_DELAY_MS = 10 * 60_000L;
+
+    // the tables whose failed rounds are counted at most; see ConsecutiveCommitFailureCounter
+    private static final int MAX_TABLES_WITH_FAILED_ROUNDS = 10_000;
+
     private final Configuration flussConf;
     private final Configuration lakeTieringConfig;
     private final SplitEnumeratorContext<FlinkTieringSplit> context;
@@ -129,6 +140,20 @@ public class TieringSourceEnumerator
     private final Map<Long, Long> failedTableEpochs;
     private final Map<Long, TieringFinishInfo> finishedTables;
     private final Set<Long> tieringReachMaxDurationsTables;
+    // Counted here since the enumerator outlives the failovers of the readers and the committer.
+    // Coordinator thread only, like retryAtMs.
+    private final ConsecutiveCommitFailureCounter consecutiveFailedRounds =
+            new ConsecutiveCommitFailureCounter(MAX_TABLES_WITH_FAILED_ROUNDS);
+    // table id -> when the next round of a table whose rounds failed in a row may be planned
+    private final Map<Long, Long> retryAtMs =
+            new LinkedHashMap<Long, Long>() {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<Long, Long> eldest) {
+                    return size() > MAX_TABLES_WITH_FAILED_ROUNDS;
+                }
+            };
 
     // lazily instantiated
     private RpcClient rpcClient;
@@ -349,6 +374,7 @@ public class TieringSourceEnumerator
                         "The finished table {} is not in tiering table, won't report it to Fluss to mark as finished.",
                         finishedTableId);
             } else {
+                roundFinished(finishedTableId);
                 boolean isForceFinished = tieringReachMaxDurationsTables.remove(finishedTableId);
                 finishedTables.put(
                         finishedTableId,
@@ -372,6 +398,7 @@ public class TieringSourceEnumerator
                         failedTableId);
             } else {
                 failedTableEpochs.put(failedTableId, tieringEpoch);
+                roundFailed(failedTableId);
             }
         }
 
@@ -523,7 +550,7 @@ public class TieringSourceEnumerator
 
     private void generateTieringSplits(Tuple3<Long, Long, TablePath> tieringTable)
             throws FlinkRuntimeException {
-        if (tieringTable == null) {
+        if (tieringTable == null || waitsToRetry(tieringTable)) {
             return;
         }
         long start = System.currentTimeMillis();
@@ -588,7 +615,73 @@ public class TieringSourceEnumerator
             LOG.warn("Fail to generate Tiering splits for table {}.", tieringTable.f2, e);
             failedTableEpochs.put(tieringTable.f0, tieringTable.f1);
             tieringTableEpochs.remove(tieringTable.f0);
+            roundFailed(tieringTable.f0);
         }
+    }
+
+    /**
+     * Plans the round of a table whose rounds failed in a row only once its retry delay passed, so
+     * a round that fails at once does not run again in a loop. Until then the table stays this
+     * service's and other tables are tiered.
+     */
+    private boolean waitsToRetry(Tuple3<Long, Long, TablePath> tieringTable) {
+        Long retryAt = retryAtMs.get(tieringTable.f0);
+        long waitMs = retryAt == null ? 0 : retryAt - System.currentTimeMillis();
+        if (waitMs <= 0) {
+            retryAtMs.remove(tieringTable.f0);
+            return false;
+        }
+        LOG.info(
+                "The round of table {} is planned in {} ms, as its last {} rounds failed.",
+                tieringTable.f2,
+                waitMs,
+                consecutiveFailedRounds.getFailures(tieringTable.f0));
+        timerService.schedule(
+                () ->
+                        context.runInCoordinatorThread(
+                                () -> {
+                                    // not after a failover, which failed the round
+                                    if (!closed
+                                            && tieringTable.f1.equals(
+                                                    tieringTableEpochs.get(tieringTable.f0))) {
+                                        retryAtMs.remove(tieringTable.f0);
+                                        generateTieringSplits(tieringTable);
+                                        assignSplits();
+                                    }
+                                }),
+                waitMs,
+                TimeUnit.MILLISECONDS);
+        requestTableAndAssign(EMPTY_TABLE_POLL_DELAY_MS);
+        return true;
+    }
+
+    /**
+     * Returns the wait before the next round of a table whose last {@code failures} rounds failed.
+     */
+    @VisibleForTesting
+    static long retryDelayMs(int failures) {
+        // the first retry runs at once, as after a commit that lost a race with another engine
+        if (failures < 2) {
+            return 0;
+        }
+        return Math.min(MAX_RETRY_DELAY_MS, FIRST_RETRY_DELAY_MS << Math.min(failures - 2, 20));
+    }
+
+    private void roundFailed(long tableId) {
+        long delayMs = retryDelayMs(consecutiveFailedRounds.recordFailure(tableId));
+        if (delayMs > 0) {
+            retryAtMs.put(tableId, System.currentTimeMillis() + delayMs);
+        }
+    }
+
+    private void roundFinished(long tableId) {
+        consecutiveFailedRounds.recordSuccess(tableId);
+        retryAtMs.remove(tableId);
+    }
+
+    @VisibleForTesting
+    int getConsecutiveFailedRounds(long tableId) {
+        return consecutiveFailedRounds.getFailures(tableId);
     }
 
     /** Requests a tiering table and assigns its splits, immediately or after a delay. */

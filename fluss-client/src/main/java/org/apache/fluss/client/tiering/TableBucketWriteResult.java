@@ -57,6 +57,13 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     // for the round of tiering is finished
     private final int numberOfWriteResults;
 
+    // why the bucket's round failed before its commit, or null; a failure fails the table's round
+    @Nullable private final String failureReason;
+
+    /**
+     * Creates the write result of a bucket's round. A non-null {@code failureReason} means the
+     * round failed before its commit.
+     */
     public TableBucketWriteResult(
             TablePath tablePath,
             TableBucket tableBucket,
@@ -64,7 +71,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
             @Nullable WriteResult writeResult,
             long logEndOffset,
             long maxTimestamp,
-            int numberOfWriteResults) {
+            int numberOfWriteResults,
+            @Nullable String failureReason) {
         this.tablePath = tablePath;
         this.tableBucket = tableBucket;
         this.partitionName = partitionName;
@@ -72,6 +80,7 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
         this.logEndOffset = logEndOffset;
         this.maxTimestamp = maxTimestamp;
         this.numberOfWriteResults = numberOfWriteResults;
+        this.failureReason = failureReason;
     }
 
     public TablePath tablePath() {
@@ -102,5 +111,14 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
 
     public long maxTimestamp() {
         return maxTimestamp;
+    }
+
+    /**
+     * Returns why the bucket's round failed before its commit, or null. For example, the bucket
+     * leader's deletion vectors could not be read. A failure fails the table's round.
+     */
+    @Nullable
+    public String failureReason() {
+        return failureReason;
     }
 }

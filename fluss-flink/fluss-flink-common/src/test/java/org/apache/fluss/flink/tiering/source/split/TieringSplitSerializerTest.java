@@ -27,6 +27,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -96,6 +97,63 @@ class TieringSplitSerializerTest {
                 serializer.deserialize(serializer.getVersion(), serialized);
         TieringLogSplit deserializedSplit = deserializedFlinkSplit.unwrap().asTieringLogSplit();
         assertThat(deserializedSplit).isEqualTo(tieringSplit);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPlannedRoundSerde(Boolean isPartitionedTable) throws Exception {
+        TableBucket bucket = isPartitionedTable ? partitionedTableBucket : tableBucket;
+        TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
+        String partitionName = isPartitionedTable ? "1024" : null;
+        for (long snapshotId : new long[] {-1L, 7L}) {
+            TieringLogSplit plannedRound =
+                    TieringLogSplit.plannedRound(path, bucket, partitionName, 100, 200, snapshotId)
+                            .copy(40, 2, 2000L);
+            for (TieringLogSplit split :
+                    Arrays.asList(plannedRound, plannedRound.withStoppingOffset(300))) {
+                TieringLogSplit deserialized =
+                        serializer
+                                .deserialize(
+                                        serializer.getVersion(),
+                                        serializer.serialize(new FlinkTieringSplit(split)))
+                                .unwrap()
+                                .asTieringLogSplit();
+                assertThat(deserialized).isEqualTo(split);
+                assertThat(deserialized.getRoundSnapshotId()).isEqualTo(snapshotId);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPlannedRoundStringExpression(Boolean isPartitionedTable) throws Exception {
+        TableBucket bucket = isPartitionedTable ? partitionedTableBucket : tableBucket;
+        TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
+        String partitionName = isPartitionedTable ? "1024" : null;
+        String expectedSplitString =
+                isPartitionedTable
+                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, roundSnapshotId=7}"
+                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, roundSnapshotId=7}";
+        assertThat(
+                        TieringLogSplit.plannedRound(path, bucket, partitionName, 100, 200, 7)
+                                .toString())
+                .isEqualTo(expectedSplitString);
+    }
+
+    /** A version 0 split has no planned round; version 1 adds it at the end. */
+    @Test
+    void testVersion0LogSplitIsRead() throws Exception {
+        TieringLogSplit split = new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40);
+        byte[] serialized = serializer.serialize(new FlinkTieringSplit(split));
+        byte[] version0 = Arrays.copyOf(serialized, serialized.length - 1);
+
+        TieringLogSplit deserialized =
+                serializer.deserialize(0, version0).unwrap().asTieringLogSplit();
+        assertThat(deserialized).isEqualTo(split);
+        assertThat(deserialized.isPlannedRound()).isFalse();
+        assertThatThrownBy(() -> serializer.deserialize(2, serialized))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("Unknown version 2");
     }
 
     @Test

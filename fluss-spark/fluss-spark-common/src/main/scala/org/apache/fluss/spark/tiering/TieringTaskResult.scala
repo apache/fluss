@@ -70,7 +70,8 @@ case class SerializedTaskResult(
       result,
       logEndOffset,
       maxTimestamp,
-      numberOfSplits)
+      numberOfSplits,
+      null)
   }
 }
 

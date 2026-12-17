@@ -34,8 +34,10 @@ import org.apache.fluss.cluster.rebalance.RebalanceProgress;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.cluster.AlterConfig;
 import org.apache.fluss.config.cluster.ConfigEntry;
+import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
@@ -58,6 +60,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metadata.TableStats;
 import org.apache.fluss.predicate.Predicate;
@@ -93,6 +96,8 @@ import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataRequest;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotRequest;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
@@ -176,7 +181,7 @@ import static org.apache.fluss.utils.StringUtils.isNullOrWhitespaceOnly;
  *
  * <p>This class is thread-safe. The API of this class is evolving, see {@link Admin} for details.
  */
-public class FlussAdmin implements Admin {
+public class FlussAdmin implements Admin, DeletionVectorAdmin {
 
     private final AdminGateway gateway;
     private final AdminReadOnlyGateway readOnlyGateway;
@@ -1480,6 +1485,64 @@ public class FlussAdmin implements Admin {
         return retryableCoordinatorGateway
                 .describeCluster(new DescribeClusterRequest())
                 .thenApply(ClientRpcMessageUtils::toClusterDescription);
+    }
+
+    @Override
+    public CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            TablePath tablePath, GetDeletionVectorsRequest request) {
+        long tableId = request.getTableId();
+        Long partitionId = request.hasPartitionId() ? request.getPartitionId() : null;
+        TableBucket tableBucket = new TableBucket(tableId, partitionId, request.getBucketId());
+        TabletServerGateway leaderGateway;
+        try {
+            if (partitionId != null) {
+                // partition metadata is fetched only for a cached table
+                metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
+            }
+            leaderGateway =
+                    metadataUpdater.newTabletServerClientForNode(
+                            metadataUpdater.leaderFor(tablePath, tableBucket));
+        } catch (ApiException e) {
+            // e.g. a partition or table that does not exist
+            return FutureUtils.completedExceptionally(e);
+        } catch (RuntimeException e) {
+            return FutureUtils.completedExceptionally(
+                    new LeaderNotAvailableException(
+                            "No leader of bucket " + tableBucket + " is known: " + e.getMessage(),
+                            e));
+        }
+        if (leaderGateway == null) {
+            invalidateBucketMetadata(tablePath, tableId, partitionId);
+            return FutureUtils.completedExceptionally(
+                    new LeaderNotAvailableException(
+                            "The leader of bucket " + tableBucket + " is not in the metadata."));
+        }
+        return leaderGateway
+                .getDeletionVectors(request)
+                .whenComplete(
+                        (response, failure) -> {
+                            if (failure != null
+                                    && ExceptionUtils.findThrowable(
+                                                    failure, InvalidMetadataException.class)
+                                            .isPresent()) {
+                                invalidateBucketMetadata(tablePath, tableId, partitionId);
+                            }
+                        });
+    }
+
+    /**
+     * Drops the cached bucket leaders of a table or partition, so the next request looks them up
+     * again.
+     */
+    private void invalidateBucketMetadata(
+            TablePath tablePath, long tableId, @Nullable Long partitionId) {
+        Set<PhysicalTablePath> paths =
+                partitionId == null
+                        ? Collections.singleton(PhysicalTablePath.of(tablePath))
+                        : metadataUpdater.getPhysicalTablePathByIds(
+                                null,
+                                Collections.singleton(new TablePartition(tableId, partitionId)));
+        metadataUpdater.invalidPhysicalTableBucketMeta(paths);
     }
 
     @VisibleForTesting
