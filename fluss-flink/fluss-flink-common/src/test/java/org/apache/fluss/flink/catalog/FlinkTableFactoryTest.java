@@ -733,6 +733,40 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
+    void testIndexVirtualTableRestrictions() {
+        for (String name : new String[] {"tbl$indexes", "tbl$index$indexes"}) {
+            ObjectIdentifier identifier = ObjectIdentifier.of("default", "default", name);
+            Map<String, String> options = getBasicOptions();
+            assertThatThrownBy(() -> createTableSink(identifier, createBasicSchema(), options))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            Configuration config = new Configuration();
+            config.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
+            assertThatThrownBy(
+                            () ->
+                                    createTableSource(
+                                            identifier,
+                                            createBasicSchema(),
+                                            options,
+                                            Collections.emptyMap(),
+                                            config))
+                    .isInstanceOf(ValidationException.class)
+                    .hasStackTraceContaining("batch execution");
+            config.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
+            options.put("scan.startup.mode", "latest");
+            assertThatThrownBy(
+                            () ->
+                                    createTableSource(
+                                            identifier,
+                                            createBasicSchema(),
+                                            options,
+                                            Collections.emptyMap(),
+                                            config))
+                    .isInstanceOf(ValidationException.class)
+                    .hasStackTraceContaining("scan.startup.mode");
+        }
+    }
+
+    @Test
     void testVirtualTableSinkIsRejected() {
         assertThatThrownBy(
                         () ->

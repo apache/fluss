@@ -354,6 +354,18 @@ public final class TabletService extends RpcServiceBase
         return followerServerId < 0;
     }
 
+    private boolean isIndexBucket(TableBucket bucket) {
+        if (metadataCache.getSnapshot().isIndexTable(bucket.getTableId())) {
+            return true;
+        }
+        ReplicaManager.HostedReplica hosted = replicaManager.getReplica(bucket);
+        return hosted instanceof ReplicaManager.OnlineReplica
+                && ((ReplicaManager.OnlineReplica) hosted)
+                        .getReplica()
+                        .getTableInfo()
+                        .isIndexTable();
+    }
+
     @Override
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
@@ -376,6 +388,17 @@ public final class TabletService extends RpcServiceBase
                                         : 0,
                         FetchLogResultForBucket::error,
                         errorResponseMap);
+            }
+            for (TableBucket bucket : fetchLogData.keySet()) {
+                if (isIndexBucket(bucket)) {
+                    errorResponseMap.put(
+                            bucket,
+                            FetchLogResultForBucket.error(
+                                    bucket,
+                                    ApiError.fromThrowable(
+                                            new InvalidTableException(
+                                                    "External FetchLog cannot target an index table."))));
+                }
             }
             fetchLogData.keySet().removeAll(errorResponseMap.keySet());
         }
@@ -528,6 +551,16 @@ public final class TabletService extends RpcServiceBase
 
         if (request.hasInsertIfNotExists() && request.isInsertIfNotExists()) {
             authorizeTable(WRITE, request.getTableId());
+            if (metadataCache.getSnapshot().isIndexTable(tableId)
+                    || request.getBucketsReqsList().stream()
+                            .anyMatch(
+                                    bucket ->
+                                            isIndexBucket(
+                                                    new TableBucket(
+                                                            tableId, bucket.getBucketId())))) {
+                throw new InvalidTableException(
+                        "Lookup with insertIfNotExists is not supported for index tables.");
+            }
             if (hasHistoricalLookup(request)) {
                 throw new InvalidTableException(
                         "Lookup with insertIfNotExists is not supported for "

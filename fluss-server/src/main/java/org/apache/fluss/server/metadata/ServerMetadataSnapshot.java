@@ -224,6 +224,11 @@ public class ServerMetadataSnapshot {
         return Optional.ofNullable(pathByTableId.get(tableId));
     }
 
+    /** Returns whether the physical table ID belongs to a secondary index. */
+    public boolean isIndexTable(long tableId) {
+        return indexes.containsKey(tableId);
+    }
+
     Map<Long, IndexMetadataEntry> getIndexes() {
         return indexes;
     }

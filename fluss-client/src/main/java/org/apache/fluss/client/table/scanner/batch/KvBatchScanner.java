@@ -80,6 +80,7 @@ public final class KvBatchScanner implements BatchScanner {
 
     private final TablePath tablePath;
     private final TableBucket bucket;
+    private final boolean indexTable;
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final int targetSchemaId;
@@ -106,6 +107,7 @@ public final class KvBatchScanner implements BatchScanner {
             int batchSizeBytes,
             @Nullable int[] projectedColumns) {
         this.tablePath = tableInfo.getTablePath();
+        this.indexTable = tableInfo.isIndexTable();
         this.bucket = tableBucket;
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
@@ -275,7 +277,14 @@ public final class KvBatchScanner implements BatchScanner {
         // restarting here would silently swap the RocksDB snapshot, breaking snapshot isolation.
         if (error == Errors.NOT_LEADER_OR_FOLLOWER) {
             try {
-                metadataUpdater.checkAndUpdateMetadata(tablePath, bucket);
+                if (indexTable) {
+                    metadataUpdater.invalidPhysicalTableBucketMeta(
+                            metadataUpdater.getPhysicalTablePathByIds(
+                                    Collections.singleton(bucket.getTableId()), null));
+                    metadataUpdater.updateTableOrPartitionMetadata(tablePath, null);
+                } else {
+                    metadataUpdater.checkAndUpdateMetadata(tablePath, bucket);
+                }
             } catch (Exception refreshFailure) {
                 LOG.debug(
                         "Metadata refresh after NotLeaderOrFollower failed for bucket {}.",

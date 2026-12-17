@@ -30,6 +30,7 @@ import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.metadata.FixedSchemaGetter;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -56,7 +57,10 @@ public class FlussTable implements Table {
         this.tableInfo = tableInfo;
         this.hasPrimaryKey = tableInfo.hasPrimaryKey();
         this.schemaGetter =
-                new ClientSchemaGetter(tablePath, tableInfo.getSchemaInfo(), conn.getAdmin());
+                tableInfo.isIndexTable()
+                        ? new FixedSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema())
+                        : new ClientSchemaGetter(
+                                tablePath, tableInfo.getSchemaInfo(), conn.getAdmin());
     }
 
     @Override
@@ -85,6 +89,7 @@ public class FlussTable implements Table {
 
     @Override
     public Upsert newUpsert() {
+        checkWritable();
         checkState(
                 hasPrimaryKey,
                 "Table %s is not a Primary Key Table and doesn't support UpsertWriter.",
@@ -94,6 +99,7 @@ public class FlussTable implements Table {
 
     @Override
     public BulkLoad newBulkLoad() {
+        checkWritable();
         return new TableBulkLoad(
                 tablePath,
                 tableInfo.getTableId(),
@@ -105,5 +111,11 @@ public class FlussTable implements Table {
     public void close() throws Exception {
         // do nothing
         schemaGetter.release();
+    }
+
+    private void checkWritable() {
+        if (tableInfo.isIndexTable()) {
+            throw new UnsupportedOperationException("Index tables are read-only.");
+        }
     }
 }

@@ -119,6 +119,9 @@ public class TableLookup implements Lookup {
 
     @Override
     public Lookuper createLookuper() {
+        if (insertIfNotExists && tableInfo.isIndexTable()) {
+            throw new UnsupportedOperationException("Index tables are read-only.");
+        }
         if (lookupColumnNames == null) {
             if (insertIfNotExists) {
                 // get all non-nullable columns that are not primary key columns and auto increment

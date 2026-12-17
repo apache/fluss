@@ -112,6 +112,19 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkCatalog}. */
 class FlinkCatalogTest {
+    @Test
+    void testIndexNames() {
+        assertThat(FlinkCatalog.indexSuffix("tbl$indexes")).isEqualTo("$indexes");
+        for (String name : new String[] {"indexes", "buckets", "changelog", "binlog", "lake"}) {
+            assertThat(FlinkCatalog.indexSuffix("tbl$index$" + name)).isEqualTo("$index$" + name);
+        }
+        for (String name :
+                new String[] {
+                    "tbl$lake$indexes", "tbl$lake$index$foo", "tbl$index$", "tbl$index$a$b"
+                }) {
+            assertThat(FlinkCatalog.isVirtualTableName(name)).isFalse();
+        }
+    }
 
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =

@@ -17,6 +17,8 @@
 
 package org.apache.fluss.flink.catalog;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
@@ -29,10 +31,14 @@ import org.apache.fluss.flink.source.BinlogFlinkTableSource;
 import org.apache.fluss.flink.source.BucketsFlinkTableSource;
 import org.apache.fluss.flink.source.ChangelogFlinkTableSource;
 import org.apache.fluss.flink.source.FlinkTableSource;
+import org.apache.fluss.flink.source.IndexFlinkTableSource;
+import org.apache.fluss.flink.source.IndexesFlinkTableSource;
 import org.apache.fluss.flink.source.reader.LeaseContext;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -72,7 +78,6 @@ import static org.apache.fluss.config.FlussConfigUtils.TABLE_PREFIX;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_BRANCH_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_DATABASE_NAME_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_NAME_OPTION;
-import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_SPLITTER;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.resolveToLakeObjectName;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getBucketKeyIndexes;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getBucketKeys;
@@ -94,7 +99,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         // check whether should read from datalake
         ObjectIdentifier tableIdentifier = context.getObjectIdentifier();
         String tableName = tableIdentifier.getObjectName();
-        if (tableName.contains(LAKE_TABLE_SPLITTER)) {
+        if (FlinkCatalog.isLakeTableName(tableName)) {
             ObjectIdentifier lakeIdentifier =
                     resolveToLakeIdentifier(
                             tableIdentifier,
@@ -102,6 +107,15 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                             lakeFlinkCatalog.getLakeFormat());
             lakeTableFactory = mayInitLakeTableFactory();
             return lakeTableFactory.createDynamicTableSource(context, lakeIdentifier);
+        }
+
+        String suffix = FlinkCatalog.indexSuffix(tableName);
+        if (suffix != null) {
+            TablePath owner =
+                    TablePath.of(
+                            tableIdentifier.getDatabaseName(),
+                            tableName.substring(0, tableName.indexOf('$')));
+            return createIndexSource(context, owner, suffix);
         }
 
         // Check if this is a $changelog suffix in table name
@@ -530,6 +544,40 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
     }
 
     /** Creates a bounded source for a {@code $buckets} virtual table. */
+    private DynamicTableSource createIndexSource(Context context, TablePath path, String suffix) {
+        if (context.getConfiguration().get(ExecutionOptions.RUNTIME_MODE)
+                == RuntimeExecutionMode.STREAMING) {
+            throw new ValidationException("Index virtual tables only support batch execution.");
+        }
+        Map<String, String> options = context.getCatalogTable().getOptions();
+        for (String key : options.keySet()) {
+            if (!key.equals(ConfigOptions.BOOTSTRAP_SERVERS.key())
+                    && !key.startsWith(CLIENT_PREFIX)
+                    && !(FactoryUtil.CONNECTOR.key().equals(key)
+                            && FlinkCatalogFactory.IDENTIFIER.equals(options.get(key)))) {
+                throw new ValidationException("Unsupported index virtual table option: " + key);
+            }
+        }
+        Configuration config = toFlussClientConfig(options, context.getConfiguration());
+        RowType output = (RowType) context.getPhysicalRowDataType().getLogicalType();
+        if (suffix.equals(FlinkCatalog.INDEXES_TABLE_SUFFIX)) {
+            return new IndexesFlinkTableSource(path, config, output);
+        }
+        try (Connection connection = ConnectionFactory.createConnection(config)) {
+            TableInfo owner = connection.getAdmin().getTableInfo(path).get();
+            IndexTableInfo index =
+                    IndexFlinkTableSource.resolve(
+                            connection,
+                            owner,
+                            suffix.substring(FlinkCatalog.INDEX_TABLE_SPLITTER.length()));
+            return new IndexFlinkTableSource(config, owner, index, output);
+        } catch (ValidationException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ValidationException("Failed to resolve index for " + path, e);
+        }
+    }
+
     private DynamicTableSource createBucketsTableSource(
             Context context, ObjectIdentifier tableIdentifier, String tableName) {
         String baseTableName =

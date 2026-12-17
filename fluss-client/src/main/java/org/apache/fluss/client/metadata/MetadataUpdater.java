@@ -209,7 +209,16 @@ public class MetadataUpdater {
      */
     public void checkAndUpdateMetadata(TablePath tablePath, TableBucket tableBucket) {
         if (tableBucket.getPartitionId() == null) {
-            checkAndUpdateTableMetadata(Collections.singleton(tablePath));
+            Cluster snapshot = cluster;
+            if (snapshot.getTableId(tablePath)
+                            .filter(id -> id != tableBucket.getTableId())
+                            .isPresent()
+                    && (!snapshot.getIndexMetadata(tableBucket.getTableId()).isPresent()
+                            || snapshot.leaderFor(tableBucket) == null)) {
+                updateTableOrPartitionMetadata(tablePath, null);
+            } else {
+                checkAndUpdateTableMetadata(Collections.singleton(tablePath));
+            }
         } else {
             checkAndUpdatePartitionMetadata(
                     tablePath, Collections.singleton(tableBucket.getPartitionId()));

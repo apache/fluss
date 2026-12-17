@@ -18,6 +18,7 @@
 package org.apache.fluss.server.kv;
 
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.FixedSchemaGetter;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -34,7 +35,6 @@ import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
-import org.apache.fluss.server.metadata.FixedSchemaGetter;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;

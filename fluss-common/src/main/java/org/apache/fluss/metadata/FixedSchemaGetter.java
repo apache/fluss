@@ -15,12 +15,9 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.server.metadata;
+package org.apache.fluss.metadata;
 
 import org.apache.fluss.exception.SchemaNotExistException;
-import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.metadata.SchemaGetter;
-import org.apache.fluss.metadata.SchemaInfo;
 
 import java.util.concurrent.CompletableFuture;
 
