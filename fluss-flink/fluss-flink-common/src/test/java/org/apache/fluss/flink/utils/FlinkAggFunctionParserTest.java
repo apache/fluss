@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -302,5 +303,38 @@ class FlinkAggFunctionParserTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("distinct")
                 .hasMessageContaining("must be 'true' or 'false'");
+    }
+
+    @Test
+    void testParseFunctionNormalizesWhitespaceHyphensAndLocale() {
+        Configuration whitespaceOptions = new Configuration();
+        whitespaceOptions.setString("fields.tags.agg", " listagg ");
+        whitespaceOptions.setString("fields.tags.listagg.delimiter", ";");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction(
+                                "tags", DataTypes.STRING(), whitespaceOptions))
+                .contains(AggFunctions.LISTAGG(";"));
+
+        Configuration hyphenOptions = new Configuration();
+        hyphenOptions.setString("fields.events.agg", "last-n");
+        hyphenOptions.setString("fields.events.last-n.size", "3");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction(
+                                "events", DataTypes.ARRAY(DataTypes.STRING()), hyphenOptions))
+                .contains(AggFunctions.LAST_N(3));
+
+        Locale previousLocale = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            Configuration localeOptions = new Configuration();
+            localeOptions.setString("fields.tags.agg", "LISTAGG");
+            localeOptions.setString("fields.tags.listagg.delimiter", "|");
+            assertThat(
+                            FlinkAggFunctionParser.parseAggFunction(
+                                    "tags", DataTypes.STRING(), localeOptions))
+                    .contains(AggFunctions.LISTAGG("|"));
+        } finally {
+            Locale.setDefault(previousLocale);
+        }
     }
 }

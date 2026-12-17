@@ -356,6 +356,18 @@ abstract class FlinkCatalogITCase {
 
         for (String change :
                 Arrays.asList(
+                        "set ('fields.b.agg' = 'sum')",
+                        "reset ('fields.b.agg')",
+                        "set ('fields.b.listagg.delimiter' = ';')")) {
+            String sql = "alter table test_alter_table_append_only " + change;
+            assertThatThrownBy(() -> tEnv.executeSql(sql))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("is not supported to alter yet.");
+        }
+
+        for (String change :
+                Arrays.asList(
                         "set ('secondary-index.idx.columns' = 'a')",
                         "reset ('secondary-index.idx.columns')",
                         "set ('secondary-index.idx.visibility' = 'async')")) {
