@@ -26,23 +26,30 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
+import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
@@ -63,9 +70,11 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -510,6 +519,98 @@ class FlussAdminTest {
             response.addGroup().setGroupId("g1");
             pendingDelete.complete(response);
             assertThat(all).isCompleted();
+        }
+    }
+
+    /**
+     * A deletion vector request goes to the bucket's leader. A leader error drops the cached
+     * leaders, so the next request looks them up again. An unknown leader fails the request as
+     * retriable.
+     */
+    @Test
+    void testGetDeletionVectorsGoesToTheBucketsLeader() throws Exception {
+        TablePath tablePath = TablePath.of("db", "t");
+        List<ServerNode> contacted = new ArrayList<>();
+        AtomicReference<CompletableFuture<ApiMessage>> answer = new AtomicReference<>();
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, api) -> {
+                            assertThat(api).isEqualTo(ApiKeys.GET_DELETION_VECTORS);
+                            contacted.add(node);
+                            return answer.get();
+                        });
+        AtomicReference<Integer> leader = new AtomicReference<>(TABLET_SERVER.id());
+        List<Set<PhysicalTablePath>> invalidated = new ArrayList<>();
+        MetadataUpdater updater =
+                new MetadataUpdater(client, new Configuration(), Cluster.empty()) {
+                    @Override
+                    public int leaderFor(TablePath path, TableBucket tableBucket) {
+                        if (leader.get() == null) {
+                            throw new FlussRuntimeException("Leader not found");
+                        }
+                        return leader.get();
+                    }
+
+                    @Override
+                    public TabletServerGateway newTabletServerClientForNode(int serverId) {
+                        return serverId == TABLET_SERVER.id()
+                                ? newTabletServerClientForNode(TABLET_SERVER)
+                                : null;
+                    }
+
+                    @Override
+                    public void invalidPhysicalTableBucketMeta(Set<PhysicalTablePath> paths) {
+                        invalidated.add(paths);
+                    }
+                };
+        GetDeletionVectorsRequest request =
+                new GetDeletionVectorsRequest()
+                        .setTableId(1L)
+                        .setBucketId(0)
+                        .setRequestedSnapshotId(7L);
+        try (FlussAdmin admin = new FlussAdmin(client, updater)) {
+            GetDeletionVectorsResponse response =
+                    new GetDeletionVectorsResponse()
+                            .setReadableSnapshotId(7L)
+                            .setLogStartOffset(0L)
+                            .setLogEndOffset(10L);
+            answer.set(CompletableFuture.completedFuture(response));
+            assertThat(admin.getDeletionVectors(tablePath, request).get(10, TimeUnit.SECONDS))
+                    .isSameAs(response);
+            assertThat(contacted).containsExactly(TABLET_SERVER);
+            assertThat(invalidated).isEmpty();
+
+            answer.set(failed(new NotLeaderOrFollowerException("moved")));
+            assertThatThrownBy(
+                            () ->
+                                    admin.getDeletionVectors(tablePath, request)
+                                            .get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(NotLeaderOrFollowerException.class);
+            assertThat(invalidated)
+                    .containsExactly(Collections.singleton(PhysicalTablePath.of(tablePath)));
+
+            // a leader missing from the metadata
+            leader.set(5);
+            assertThatThrownBy(
+                            () ->
+                                    admin.getDeletionVectors(tablePath, request)
+                                            .get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(LeaderNotAvailableException.class);
+            assertThat(invalidated).hasSize(2);
+
+            // no leader known
+            leader.set(null);
+            assertThatThrownBy(
+                            () ->
+                                    admin.getDeletionVectors(tablePath, request)
+                                            .get(10, TimeUnit.SECONDS))
+                    .cause()
+                    .isInstanceOf(LeaderNotAvailableException.class)
+                    .hasMessageContaining("Leader not found")
+                    .hasCauseInstanceOf(FlussRuntimeException.class);
+            assertThat(contacted).hasSize(2);
         }
     }
 

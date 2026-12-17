@@ -183,6 +183,15 @@ public class TieringSplitGenerator {
             int numBuckets,
             @Nullable LakeSnapshot lakeSnapshotInfo,
             Map<Integer, Long> latestBucketsOffset) {
+        if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+            return plannedRoundSplits(
+                    tableInfo,
+                    partitionId,
+                    partitionName,
+                    numBuckets,
+                    lakeSnapshotInfo,
+                    latestBucketsOffset);
+        }
         List<TieringSplit> splits = new ArrayList<>();
 
         if (tableInfo.hasPrimaryKey()) {
@@ -245,6 +254,43 @@ public class TieringSplitGenerator {
             }
         }
 
+        return splits;
+    }
+
+    /**
+     * Returns the planned rounds of a table with deletion vectors, based on the latest lake
+     * snapshot. Such a table is tiered from its log only, because each round derives its deletes
+     * from the log's changes. A round starts at the bucket's offset in the snapshot, or at 0 if the
+     * snapshot doesn't have the bucket. A bucket with no changes after that start gets no split.
+     */
+    private List<TieringSplit> plannedRoundSplits(
+            TableInfo tableInfo,
+            @Nullable Long partitionId,
+            @Nullable String partitionName,
+            int numBuckets,
+            @Nullable LakeSnapshot lakeSnapshotInfo,
+            Map<Integer, Long> latestBucketsOffset) {
+        long snapshotId = lakeSnapshotInfo == null ? -1L : lakeSnapshotInfo.getSnapshotId();
+        List<TieringSplit> splits = new ArrayList<>();
+        for (int bucket = 0; bucket < numBuckets; bucket++) {
+            TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucket);
+            Long tieredOffset =
+                    lakeSnapshotInfo == null
+                            ? null
+                            : lakeSnapshotInfo.getTableBucketsOffset().get(tableBucket);
+            long startingOffset = tieredOffset == null ? 0L : tieredOffset;
+            long latestBucketOffset = latestBucketsOffset.get(bucket);
+            if (latestBucketOffset > startingOffset) {
+                splits.add(
+                        TieringLogSplit.plannedRound(
+                                tableInfo.getTablePath(),
+                                tableBucket,
+                                partitionName,
+                                startingOffset,
+                                latestBucketOffset,
+                                snapshotId));
+            }
+        }
         return splits;
     }
 

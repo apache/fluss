@@ -17,7 +17,9 @@
 
 package org.apache.fluss.client.tiering;
 
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.writer.WriterInitContext;
+import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -37,7 +39,16 @@ public class TieringWriterInitContext implements WriterInitContext {
     private final long tieringRoundTimestamp;
     private final int bucketCount;
     @Nullable private final String[] ioTmpDirs;
+    // only for a table with deletion vectors
+    private final long baseSnapshotId;
+    @Nullable private final FsPath positionIndexDir;
+    @Nullable private final WriterMemoryPool writerMemoryPool;
 
+    /**
+     * Creates the context of a lake writer. For a table with deletion vectors, the writer writes a
+     * round based on lake snapshot {@code baseSnapshotId}, or -1 for none; other tables pass -1 and
+     * no position index directory or memory pool.
+     */
     public TieringWriterInitContext(
             TablePath tablePath,
             TableBucket tableBucket,
@@ -46,7 +57,10 @@ public class TieringWriterInitContext implements WriterInitContext {
             int splitIndex,
             long tieringRoundTimestamp,
             @Nullable Integer bucketCount,
-            @Nullable String[] ioTmpDirs) {
+            @Nullable String[] ioTmpDirs,
+            long baseSnapshotId,
+            @Nullable FsPath positionIndexDir,
+            @Nullable WriterMemoryPool writerMemoryPool) {
         this.tablePath = tablePath;
         this.tableBucket = tableBucket;
         this.partition = partition;
@@ -54,6 +68,9 @@ public class TieringWriterInitContext implements WriterInitContext {
         this.splitIndex = splitIndex;
         this.tieringRoundTimestamp = tieringRoundTimestamp;
         this.ioTmpDirs = ioTmpDirs;
+        this.baseSnapshotId = baseSnapshotId;
+        this.positionIndexDir = positionIndexDir;
+        this.writerMemoryPool = writerMemoryPool;
         if (tableBucket.getPartitionId() == null) {
             this.bucketCount = tableInfo.getNumBuckets();
         } else {
@@ -109,5 +126,22 @@ public class TieringWriterInitContext implements WriterInitContext {
     @Override
     public int bucketCount() {
         return bucketCount;
+    }
+
+    @Override
+    public long baseSnapshotId() {
+        return baseSnapshotId;
+    }
+
+    @Nullable
+    @Override
+    public FsPath positionIndexDir() {
+        return positionIndexDir;
+    }
+
+    @Nullable
+    @Override
+    public WriterMemoryPool writerMemoryPool() {
+        return writerMemoryPool;
     }
 }

@@ -27,6 +27,7 @@ import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.tiering.source.state.TieringSplitState;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
+import org.apache.fluss.utils.clock.SystemClock;
 
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReader;
@@ -98,7 +99,8 @@ public final class TieringSourceReader<WriteResult>
                                 userClassLoader,
                                 pollTimeout,
                                 tieringMetrics,
-                                ioTmpDirs),
+                                ioTmpDirs,
+                                SystemClock.getInstance()),
                 context.getConfiguration(),
                 (ignore) -> {});
     }

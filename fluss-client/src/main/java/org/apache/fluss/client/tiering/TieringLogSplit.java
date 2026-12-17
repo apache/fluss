@@ -24,7 +24,15 @@ import javax.annotation.Nullable;
 
 import java.util.Objects;
 
-/** The table split for tiering service. It's used to describe the log data of a table bucket. */
+import static org.apache.fluss.utils.Preconditions.checkState;
+
+/**
+ * The table split for tiering service. It's used to describe the log data of a table bucket.
+ *
+ * <p>For a table with deletion vectors, a split is a planned round on a lake snapshot. It ends
+ * where the bucket leader's deletion vectors for that snapshot end, not at the planned stopping
+ * offset.
+ */
 public class TieringLogSplit extends TieringSplit {
 
     private static final long serialVersionUID = 1L;
@@ -33,6 +41,8 @@ public class TieringLogSplit extends TieringSplit {
 
     private final long startingOffset;
     private final long stoppingOffset;
+    // the lake snapshot a planned round is based on, -1 for the empty lake; null for other splits
+    @Nullable private final Long roundSnapshotId;
 
     public TieringLogSplit(
             TablePath tablePath,
@@ -84,7 +94,8 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 false,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                null);
     }
 
     public TieringLogSplit(
@@ -104,7 +115,8 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 UNKNOWN_SPLIT_INDEX,
-                UNKNOWN_TIERING_ROUND_TIMESTAMP);
+                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                null);
     }
 
     public TieringLogSplit(
@@ -116,7 +128,8 @@ public class TieringLogSplit extends TieringSplit {
             int numberOfSplits,
             boolean skipCurrentRound,
             int splitIndex,
-            long tieringRoundTimestamp) {
+            long tieringRoundTimestamp,
+            @Nullable Long roundSnapshotId) {
         super(
                 tablePath,
                 tableBucket,
@@ -127,6 +140,32 @@ public class TieringLogSplit extends TieringSplit {
                 tieringRoundTimestamp);
         this.startingOffset = startingOffset;
         this.stoppingOffset = stoppingOffset;
+        this.roundSnapshotId = roundSnapshotId;
+    }
+
+    /**
+     * Returns the split of a planned round of a table with deletion vectors, based on lake snapshot
+     * {@code roundSnapshotId} (-1 for the empty lake). The bucket's log ended at {@code
+     * stoppingOffset} when the round was planned.
+     */
+    public static TieringLogSplit plannedRound(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            @Nullable String partitionName,
+            long startingOffset,
+            long stoppingOffset,
+            long roundSnapshotId) {
+        return new TieringLogSplit(
+                tablePath,
+                tableBucket,
+                partitionName,
+                startingOffset,
+                stoppingOffset,
+                UNKNOWN_NUMBER_OF_SPLITS,
+                false,
+                UNKNOWN_SPLIT_INDEX,
+                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                roundSnapshotId);
     }
 
     @Override
@@ -140,6 +179,33 @@ public class TieringLogSplit extends TieringSplit {
 
     public long getStoppingOffset() {
         return stoppingOffset;
+    }
+
+    /** Returns whether the split is a planned round of a table with deletion vectors. */
+    public boolean isPlannedRound() {
+        return roundSnapshotId != null;
+    }
+
+    /** Returns the lake snapshot the planned round is based on, or -1 for the empty lake. */
+    public long getRoundSnapshotId() {
+        checkState(roundSnapshotId != null, "Split %s is not a planned round.", splitId());
+        return roundSnapshotId;
+    }
+
+    /** Returns a copy of this planned round that ends at {@code stoppingOffset}. */
+    public TieringLogSplit withStoppingOffset(long stoppingOffset) {
+        checkState(roundSnapshotId != null, "Split %s is not a planned round.", splitId());
+        return new TieringLogSplit(
+                tablePath,
+                tableBucket,
+                partitionName,
+                startingOffset,
+                stoppingOffset,
+                numberOfSplits,
+                skipCurrentRound,
+                splitIndex,
+                tieringRoundTimestamp,
+                roundSnapshotId);
     }
 
     @Override
@@ -164,6 +230,7 @@ public class TieringLogSplit extends TieringSplit {
                 + splitIndex
                 + ", tieringRoundTimestamp="
                 + tieringRoundTimestamp
+                + (roundSnapshotId == null ? "" : ", roundSnapshotId=" + roundSnapshotId)
                 + '}';
     }
 
@@ -178,7 +245,8 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                roundSnapshotId);
     }
 
     @Override
@@ -190,11 +258,13 @@ public class TieringLogSplit extends TieringSplit {
             return false;
         }
         TieringLogSplit that = (TieringLogSplit) object;
-        return startingOffset == that.startingOffset && stoppingOffset == that.stoppingOffset;
+        return startingOffset == that.startingOffset
+                && stoppingOffset == that.stoppingOffset
+                && Objects.equals(roundSnapshotId, that.roundSnapshotId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), startingOffset, stoppingOffset);
+        return Objects.hash(super.hashCode(), startingOffset, stoppingOffset, roundSnapshotId);
     }
 }
