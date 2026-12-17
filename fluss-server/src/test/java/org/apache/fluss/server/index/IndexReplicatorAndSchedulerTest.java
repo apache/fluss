@@ -60,14 +60,15 @@ class IndexReplicatorAndSchedulerTest {
     private static final int INDEX_BUCKETS = 4;
     private static final int PAGE = IndexBufferBudget.PAGE_SIZE;
     private final ManualClock clock = new ManualClock();
-    private IndexReplicationScheduler scheduler = new IndexReplicationScheduler(1);
-    private final List<IndexReplicator> sources = new ArrayList<>();
-    private WorkerScheduler worker = newWorker();
+    private IndexReplicationCoordinator coordinator = new IndexReplicationCoordinator(1);
+    private final List<IndexReplicator> replicators = new ArrayList<>();
+    private IndexWorkerScheduler worker = newWorker();
     private int reads;
     private int progressUpdates;
 
-    private WorkerScheduler newWorker() {
-        return new WorkerScheduler(scheduler, clock, TimeUnit.MILLISECONDS.toNanos(50), () -> {});
+    private IndexWorkerScheduler newWorker() {
+        return new IndexWorkerScheduler(
+                coordinator, clock, TimeUnit.MILLISECONDS.toNanos(50), () -> {});
     }
 
     private IndexSendBuffer buffer = new IndexSendBuffer(4 * PAGE);
@@ -76,14 +77,14 @@ class IndexReplicatorAndSchedulerTest {
 
     @AfterEach
     void close() {
-        sources.forEach(IndexReplicator::close);
+        replicators.forEach(IndexReplicator::close);
     }
 
     @Test
     void testProtectedWaitKeepsReadAndRearmsAfterPartialRelease() throws Exception {
         AtomicInteger wakes = new AtomicInteger();
         buffer.budget().setCapacityListener(wakes::incrementAndGet);
-        IndexReplicator source =
+        IndexReplicator replicator =
                 start(Collections.singletonList(batch(0, 1, 2, 3, 4, 5, 6, 7, 8)), 0);
         try (IndexBufferBudget.Reservation first = buffer.budget().newReservation();
                 IndexBufferBudget.Reservation second = buffer.budget().newReservation()) {
@@ -102,7 +103,7 @@ class IndexReplicatorAndSchedulerTest {
             assertThat(buffer.budget().reservedBytes()).isGreaterThan(PAGE);
             ack(2L);
             worker.poll();
-            assertThat(source.getAllIndexAckedOffset()).isEqualTo(8);
+            assertThat(replicator.getAllIndexAckedOffset()).isEqualTo(8);
         }
     }
 
@@ -118,33 +119,33 @@ class IndexReplicatorAndSchedulerTest {
                     }
                     return Collections.singletonList(wal.get((int) offset));
                 };
-        IndexReplicator source = register(localLogReader(2, read), 0, 1);
+        IndexReplicator replicator = register(localLogReader(2, read), 0, 1);
         poll();
         ack(2);
         poll();
-        assertThat(source.getAllIndexAckedOffset()).isZero();
+        assertThat(replicator.getAllIndexAckedOffset()).isZero();
         ack(2);
         poll();
-        assertThat(source.getSyncIndexAckedOffset()).isEqualTo(2L);
-        assertThat(source.getAllIndexAckedOffset()).isOne();
+        assertThat(replicator.getSyncIndexAckedOffset()).isEqualTo(2L);
+        assertThat(replicator.getAllIndexAckedOffset()).isOne();
         ack(3);
         worker.poll();
-        assertThat(source.getAllIndexAckedOffset()).isEqualTo(2L);
+        assertThat(replicator.getAllIndexAckedOffset()).isEqualTo(2L);
     }
 
     @Test
     void testOptionalCapacityMissLeavesSyncPublishedAndAsyncGetsNextTurn() throws Exception {
         targetBytes = 1;
         buffer = new IndexSendBuffer(PAGE);
-        IndexReplicator source = start(Arrays.asList(batch(0, 1), batch(1, 2)), 0, 1);
+        IndexReplicator replicator = start(Arrays.asList(batch(0, 1), batch(1, 2)), 0, 1);
         poll();
         ack(2);
         poll();
-        assertThat(source.getSyncIndexAckedOffset()).isOne();
-        assertThat(source.getAllIndexAckedOffset()).isZero();
+        assertThat(replicator.getSyncIndexAckedOffset()).isOne();
+        assertThat(replicator.getAllIndexAckedOffset()).isZero();
         ack(3);
         worker.poll();
-        assertThat(source.getAllIndexAckedOffset()).isOne();
+        assertThat(replicator.getAllIndexAckedOffset()).isOne();
     }
 
     @Test
@@ -158,7 +159,7 @@ class IndexReplicatorAndSchedulerTest {
                     }
                     return Collections.singletonList(wal.get((int) offset));
                 };
-        IndexReplicator source = register(localLogReader(2, read), 0, 1);
+        IndexReplicator replicator = register(localLogReader(2, read), 0, 1);
         poll();
         ack(2);
         poll(); // ASYNC rereads offset 0 because only the SYNC window fit in the buffer.
@@ -167,18 +168,18 @@ class IndexReplicatorAndSchedulerTest {
         poll();
         ack(2);
         poll();
-        assertThat(source.getSyncIndexAckedOffset()).isEqualTo(2L);
-        assertThat(source.getAllIndexAckedOffset()).isZero();
+        assertThat(replicator.getSyncIndexAckedOffset()).isEqualTo(2L);
+        assertThat(replicator.getAllIndexAckedOffset()).isZero();
 
         ack(3);
         worker.poll();
-        assertThat(source.getAllIndexAckedOffset()).isOne();
+        assertThat(replicator.getAllIndexAckedOffset()).isOne();
     }
 
     @Test
     void testOversizedSingleBatchNeverSkipped() throws Exception {
         buffer = new IndexSendBuffer(PAGE);
-        IndexReplicator source =
+        IndexReplicator replicator =
                 start(Collections.singletonList(batch(0, 1, 2, 3, 4, 5, 6, 7, 8)), 0);
         poll();
         assertThat(worker.poll()).isFalse();
@@ -186,10 +187,10 @@ class IndexReplicatorAndSchedulerTest {
         poll();
         assertThat(reads).isEqualTo(2);
         assertThat(buffer.budget().reservedBytes()).isZero();
-        assertThat(source.getAllIndexAckedOffset()).isZero();
+        assertThat(replicator.getAllIndexAckedOffset()).isZero();
     }
 
-    private IndexReplicator idleSource(int id, LongSupplier hw) throws Exception {
+    private IndexReplicator idleReplicator(int id, LongSupplier hw) throws Exception {
         LogRecordBatch row = batch(0, (Integer) null);
         return register(
                 new IndexSourceReader(
@@ -206,12 +207,12 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
-    void testIdleSourcesStayAsleepUntilHighWatermarkAdvances() throws Exception {
+    void testIdleReplicatorsStayAsleepUntilHighWatermarkAdvances() throws Exception {
         AtomicInteger checks = new AtomicInteger();
         AtomicInteger highWatermark = new AtomicInteger();
-        IndexReplicator idle = idleSource(0, highWatermark::get);
+        IndexReplicator idle = idleReplicator(0, highWatermark::get);
         for (int id = 1; id <= 100; id++) {
-            idleSource(
+            idleReplicator(
                     id,
                     () -> {
                         checks.incrementAndGet();
@@ -238,8 +239,8 @@ class IndexReplicatorAndSchedulerTest {
         CompletableFuture<Void> entered = new CompletableFuture<>();
         CompletableFuture<Void> release = new CompletableFuture<>();
         AtomicInteger hw = new AtomicInteger(-1);
-        IndexReplicator source =
-                idleSource(
+        IndexReplicator replicator =
+                idleReplicator(
                         0,
                         () -> {
                             int value = hw.get();
@@ -255,7 +256,7 @@ class IndexReplicatorAndSchedulerTest {
         try {
             entered.get(5, TimeUnit.SECONDS);
             hw.set(1);
-            source.onHighWatermarkAdvanced();
+            replicator.onHighWatermarkAdvanced();
         } finally {
             release.complete(null);
         }
@@ -290,7 +291,7 @@ class IndexReplicatorAndSchedulerTest {
         worker = newWorker();
         AtomicInteger checks = new AtomicInteger();
         IndexReplicator retry =
-                idleSource(
+                idleReplicator(
                         0,
                         () -> {
                             checks.incrementAndGet();
@@ -362,7 +363,7 @@ class IndexReplicatorAndSchedulerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testHealthyTurnsDoNotStarveRetriesAcrossTables(boolean sameSource) throws Exception {
+    void testHealthyTurnsDoNotStarveRetriesAcrossTables(boolean sameReplicator) throws Exception {
         List<TableBucket> reads = new ArrayList<>();
         TableBucket failed = new TableBucket(8L, 0);
         TableBucket recovered = new TableBucket(1L, 1);
@@ -377,7 +378,7 @@ class IndexReplicatorAndSchedulerTest {
                         });
         register(unavailable, 0).indexes.get(0).retry.onFailure();
         IndexReplicator retrying;
-        if (sameSource) {
+        if (sameReplicator) {
             retrying = register(reader(healthy, reads, 6), 0, 1);
             retrying.indexes.get(1).retry.onFailure();
         } else {
@@ -386,7 +387,7 @@ class IndexReplicatorAndSchedulerTest {
             register(reader(healthy, reads, 6), 0);
         }
         for (int turn = 0; turn < 6; turn++) {
-            // Both retries are due even when the unavailable source keeps failing.
+            // Both retries are due even when the unavailable source bucket keeps failing.
             clock.advanceTime(10, TimeUnit.SECONDS);
             poll();
         }
@@ -411,9 +412,9 @@ class IndexReplicatorAndSchedulerTest {
 
     @Test
     void testRemoteReadsHoldNodeAdmissionAcrossWorkersUntilRetired() {
-        scheduler = new IndexReplicationScheduler(2);
+        coordinator = new IndexReplicationCoordinator(2);
         worker = newWorker();
-        WorkerScheduler other = newWorker();
+        IndexWorkerScheduler other = newWorker();
         List<Runnable> submitted = new ArrayList<>();
         for (int number = 0; number < 3; number++) {
             IndexSourceReader reader =
@@ -435,7 +436,7 @@ class IndexReplicatorAndSchedulerTest {
         assertThat(other.poll()).isTrue();
         assertThat(worker.poll()).isFalse();
         assertThat(submitted).hasSize(2);
-        sources.get(1).close();
+        replicators.get(1).close();
         poll();
         assertThat(submitted).hasSize(3);
     }
@@ -485,7 +486,7 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     private IndexReplicator register(
-            WorkerScheduler ownerWorker, IndexSourceReader reader, int... indexes) {
+            IndexWorkerScheduler ownerWorker, IndexSourceReader reader, int... indexes) {
         long tableId = reader.tableBucket().getTableId();
         TableInfo owner = table(tableId);
         List<IndexReplicationEncoder> encoders = new ArrayList<>();
@@ -510,7 +511,7 @@ class IndexReplicatorAndSchedulerTest {
                                     null)));
         }
         AtomicReference<IndexReplicator> ref = new AtomicReference<>();
-        IndexReplicator source =
+        IndexReplicator replicator =
                 new IndexReplicator(
                         reader,
                         encoders,
@@ -520,17 +521,17 @@ class IndexReplicatorAndSchedulerTest {
                         0,
                         targetBytes,
                         (sync, all) -> progressUpdates++,
-                        scheduler,
+                        coordinator,
                         () -> ownerWorker.markReady(ref.get()),
                         new ExponentialBackoff(100, 2, 10000, 0),
                         clock,
                         () -> {},
                         65536,
                         () -> ownerWorker.unregister(ref.get()));
-        ref.set(source);
-        sources.add(source);
-        ownerWorker.register(source);
-        return source;
+        ref.set(replicator);
+        replicators.add(replicator);
+        ownerWorker.register(replicator);
+        return replicator;
     }
 
     private void ack(long table) {

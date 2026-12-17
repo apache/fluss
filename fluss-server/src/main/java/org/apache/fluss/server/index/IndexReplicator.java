@@ -70,7 +70,7 @@ public final class IndexReplicator implements AutoCloseable {
     private final int sourceReadTargetBytes;
     private final long maxTransportRequestBytes;
     private final IndexProgressListener progressListener;
-    private final IndexReplicationScheduler scheduler;
+    private final IndexReplicationCoordinator coordinator;
     private final Runnable wakeup;
     private final Runnable onRetry;
     private final Runnable onClose;
@@ -82,7 +82,7 @@ public final class IndexReplicator implements AutoCloseable {
     private long sourceFailureOffset = -1L;
 
     private boolean asyncTurnOwed;
-    // A waiting source may be granted a slot before its next poll.
+    // A waiting replicator may be granted a slot before its next poll.
     private boolean readRequested;
     private volatile boolean closed;
 
@@ -97,7 +97,7 @@ public final class IndexReplicator implements AutoCloseable {
             long start,
             int readTargetBytes,
             IndexProgressListener listener,
-            IndexReplicationScheduler scheduler,
+            IndexReplicationCoordinator coordinator,
             Runnable wakeup,
             ExponentialBackoff backoff,
             Clock clock,
@@ -109,7 +109,7 @@ public final class IndexReplicator implements AutoCloseable {
         readContext = context;
         sourceReadTargetBytes = readTargetBytes;
         progressListener = listener;
-        this.scheduler = scheduler;
+        this.coordinator = coordinator;
         this.wakeup = wakeup;
         this.onRetry = onRetry;
         this.onClose = onClose;
@@ -137,7 +137,7 @@ public final class IndexReplicator implements AutoCloseable {
         }
     }
 
-    /** Reports sources with sustained lag. */
+    /** Reports indexes with sustained lag. */
     public void logIfStalled() {
         if (closed) {
             return;
@@ -179,7 +179,7 @@ public final class IndexReplicator implements AutoCloseable {
 
     private void closeResources() {
         completedWindows.clear();
-        scheduler.removeSourceWaits(this);
+        coordinator.removeWaits(this);
         releaseRead();
         List<IndexReplicationWindow> retiring = new ArrayList<>();
         for (IndexReplicationState state : indexes) {
@@ -277,7 +277,7 @@ public final class IndexReplicator implements AutoCloseable {
                 return retryDeferred ? PollResult.RETRY_DEFERRED : PollResult.IDLE;
             }
             readRequested = true;
-            if (!scheduler.tryAcquireReadSlot(this)) {
+            if (!coordinator.tryAcquireReadSlot(this)) {
                 return retryDeferred ? PollResult.RETRY_DEFERRED : PollResult.IDLE;
             }
             startRead(plan);
@@ -405,7 +405,7 @@ public final class IndexReplicator implements AutoCloseable {
     /** Selects optional ASYNC work only after the original SYNC windows have been published. */
     private List<IndexReplicationState> selectAlignedAsyncIndexes(
             ReadPlan syncPlan, ReadResult result) {
-        if (scheduler.isCapacityContended() || !isAlignedSyncRead(syncPlan)) {
+        if (coordinator.isCapacityContended() || !isAlignedSyncRead(syncPlan)) {
             return Collections.emptyList();
         }
         List<IndexReplicationState> selected = new ArrayList<>();
@@ -441,7 +441,7 @@ public final class IndexReplicator implements AutoCloseable {
         }
         try {
             ReadResult result = pending.future.join();
-            if (!scheduler.tryAcquireBuild(this)) {
+            if (!coordinator.tryAcquireBuild(this)) {
                 return false;
             }
             List<IndexReplicationState> selected = pending.plan.indexes;
@@ -527,7 +527,7 @@ public final class IndexReplicator implements AutoCloseable {
         }
         sourceFailureOffset = Math.max(plan.startOffset, sourceFailureOffset);
         sourceRetry.onFailure();
-        scheduler.removeSourceWaits(this);
+        coordinator.removeWaits(this);
         onRetry.run();
         releaseRead();
         LOG.warn(
@@ -540,7 +540,7 @@ public final class IndexReplicator implements AutoCloseable {
     private void releaseRead() {
         pendingRead = null;
         readRequested = false;
-        scheduler.releaseReadSlot(this);
+        coordinator.releaseReadSlot(this);
     }
 
     /**
@@ -582,7 +582,7 @@ public final class IndexReplicator implements AutoCloseable {
                             primaryRead.blocked = new LinkedHashMap<>();
                         }
                         primaryRead.blocked.merge(state, required, Math::max);
-                        scheduler.onCapacityBlocked(this);
+                        coordinator.onCapacityBlocked(this);
                         sendBuffer.budget().requestCapacityWakeupIfInsufficient(required);
                     }
                     continue;
@@ -590,7 +590,7 @@ public final class IndexReplicator implements AutoCloseable {
                 if (primaryRead != null
                         && primaryRead.blocked != null
                         && primaryRead.blocked.remove(state) != null) {
-                    scheduler.finishCapacityTurn(this, !primaryRead.blocked.isEmpty());
+                    coordinator.finishCapacityTurn(this, !primaryRead.blocked.isEmpty());
                 }
                 if (result.failure != null) {
                     onBuildFailure(state, input, result.failure);

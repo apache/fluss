@@ -69,10 +69,10 @@ public final class IndexReplicationManager implements AutoCloseable {
     private final Executor ioExecutor;
     private final IndexSendBuffer sendBuffer;
     private final IndexSourceReader.RemoteSessions remoteSessions;
-    private final IndexReplicationScheduler coordinator;
+    private final IndexReplicationCoordinator coordinator;
     private final ReplicatorWorker[] workers;
     // Reserve the bucket synchronously and route sender failures back to its current owner.
-    private final Map<TableBucket, IndexReplicator> activeSources = new ConcurrentHashMap<>();
+    private final Map<TableBucket, IndexReplicator> activeReplicators = new ConcurrentHashMap<>();
     private final IndexSender sender;
     private final int sourceReadTargetBytes;
     private final long maxTransportRequestBytes;
@@ -119,7 +119,7 @@ public final class IndexReplicationManager implements AutoCloseable {
         backoff = new ExponentialBackoff(100, 2, retryMs, 0.2);
         sendBuffer = new IndexSendBuffer(bufferBytes);
         remoteSessions = new IndexSourceReader.RemoteSessions(readers);
-        coordinator = new IndexReplicationScheduler(readers);
+        coordinator = new IndexReplicationCoordinator(readers);
         workers = new ReplicatorWorker[readers];
         for (int index = 0; index < readers; index++) {
             workers[index] = new ReplicatorWorker(index);
@@ -140,9 +140,9 @@ public final class IndexReplicationManager implements AutoCloseable {
                         IndexSender.gatewayProvider(cache, listener, rpcClient),
                         bucket -> {
                             onRetry();
-                            IndexReplicator source = activeSources.get(bucket);
-                            if (source != null) {
-                                source.wakeup();
+                            IndexReplicator replicator = activeReplicators.get(bucket);
+                            if (replicator != null) {
+                                replicator.wakeup();
                             }
                         },
                         fatalErrorHandler,
@@ -175,7 +175,7 @@ public final class IndexReplicationManager implements AutoCloseable {
             return null;
         }
         Map<String, IndexReplicationMetricGroup.Source> metricSources = new HashMap<>();
-        AtomicReference<IndexReplicator> source = new AtomicReference<>();
+        AtomicReference<IndexReplicator> replicatorRef = new AtomicReference<>();
         LogRecordReadContext context = null;
         try {
             List<IndexReplicationEncoder> encoders =
@@ -189,7 +189,7 @@ public final class IndexReplicationManager implements AutoCloseable {
                         tableMetrics.addIndexReplicationSource(
                                 index, clock, log::getHighWatermark, startOffset));
             }
-            WorkerScheduler owner = worker(log.getTableBucket()).scheduler;
+            IndexWorkerScheduler owner = worker(log.getTableBucket()).scheduler;
             IndexReplicator replicator =
                     new IndexReplicator(
                             new IndexSourceReader(
@@ -202,27 +202,27 @@ public final class IndexReplicationManager implements AutoCloseable {
                             sourceReadTargetBytes,
                             listener,
                             coordinator,
-                            () -> owner.markReady(source.get()),
+                            () -> owner.markReady(replicatorRef.get()),
                             backoff,
                             clock,
                             this::onRetry,
                             maxTransportRequestBytes,
                             () -> {
                                 try {
-                                    unregister(source.get());
+                                    unregister(replicatorRef.get());
                                 } finally {
                                     metricSources
                                             .values()
                                             .forEach(tableMetrics::removeIndexReplicationSource);
                                 }
                             });
-            source.set(replicator);
+            replicatorRef.set(replicator);
             register(replicator);
             return replicator;
         } catch (RuntimeException | Error failure) {
             try {
-                if (source.get() != null) {
-                    source.get().close();
+                if (replicatorRef.get() != null) {
+                    replicatorRef.get().close();
                 } else if (context != null) {
                     try {
                         context.close();
@@ -241,19 +241,19 @@ public final class IndexReplicationManager implements AutoCloseable {
         return workers[Math.floorMod(bucket.hashCode(), workers.length)];
     }
 
-    private void register(IndexReplicator source) {
-        TableBucket bucket = source.sourceBucket();
+    private void register(IndexReplicator replicator) {
+        TableBucket bucket = replicator.sourceBucket();
         checkState(
-                activeSources.putIfAbsent(bucket, source) == null,
-                "Source already registered: %s",
+                activeReplicators.putIfAbsent(bucket, replicator) == null,
+                "Replicator already registered: %s",
                 bucket);
-        worker(bucket).scheduler.register(source);
+        worker(bucket).scheduler.register(replicator);
     }
 
-    private void unregister(IndexReplicator source) {
-        TableBucket bucket = source.sourceBucket();
-        worker(bucket).scheduler.unregister(source);
-        activeSources.remove(bucket, source);
+    private void unregister(IndexReplicator replicator) {
+        TableBucket bucket = replicator.sourceBucket();
+        worker(bucket).scheduler.unregister(replicator);
+        activeReplicators.remove(bucket, replicator);
     }
 
     private void onRetry() {
@@ -294,12 +294,12 @@ public final class IndexReplicationManager implements AutoCloseable {
     }
 
     private final class ReplicatorWorker extends ShutdownableThread {
-        private final WorkerScheduler scheduler;
+        private final IndexWorkerScheduler scheduler;
 
         private ReplicatorWorker(int workerId) {
             super("index-replicator-" + workerId, false);
             scheduler =
-                    new WorkerScheduler(
+                    new IndexWorkerScheduler(
                             coordinator,
                             clock,
                             TimeUnit.MILLISECONDS.toNanos(IDLE_MS),
@@ -310,7 +310,7 @@ public final class IndexReplicationManager implements AutoCloseable {
             LockSupport.unpark(this);
         }
 
-        /** Parks only after exhausting runnable sources, retaining an early wakeup permit. */
+        /** Parks only after exhausting runnable replicators, retaining an early wakeup permit. */
         @Override
         public void doWork() {
             if (!scheduler.poll() && !scheduler.hasPendingEvents()) {

@@ -41,34 +41,35 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * Owns table and bucket rotation for one reader. Only the reader drains events and polls sources.
+ * Owns table and bucket rotation for one reader. Only the reader drains events and polls
+ * replicators.
  */
-final class WorkerScheduler {
-    private static final Logger LOG = LoggerFactory.getLogger(WorkerScheduler.class);
+final class IndexWorkerScheduler {
+    private static final Logger LOG = LoggerFactory.getLogger(IndexWorkerScheduler.class);
     private final ConcurrentLinkedQueue<PendingOp> pendingOps = new ConcurrentLinkedQueue<>();
     private final Set<IndexReplicator> pendingReady = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean rescanAllOnCapacity = new AtomicBoolean();
     private final Runnable unparkWorker;
-    private final IndexReplicationScheduler coordinator;
+    private final IndexReplicationCoordinator coordinator;
     private final Clock clock;
     private final long timerSweepIntervalNanos;
 
-    private final LinkedHashMap<Long, LinkedHashMap<TableBucket, IndexReplicator>> sources =
+    private final LinkedHashMap<Long, LinkedHashMap<TableBucket, IndexReplicator>> replicators =
             new LinkedHashMap<>();
-    private final LinkedHashMap<Long, LinkedHashMap<TableBucket, IndexReplicator>> readySources =
-            new LinkedHashMap<>();
-    private final Set<IndexReplicator> timedSources =
+    private final LinkedHashMap<Long, LinkedHashMap<TableBucket, IndexReplicator>>
+            readyReplicators = new LinkedHashMap<>();
+    private final Set<IndexReplicator> timedReplicators =
             Collections.newSetFromMap(new IdentityHashMap<>());
     private long lastTimerSweepNanos;
 
     private final Set<Long> remainingTables = new HashSet<>();
-    private final Set<IndexReplicator> deferredRetrySources = new LinkedHashSet<>();
+    private final Set<IndexReplicator> deferredRetryReplicators = new LinkedHashSet<>();
     private boolean roundOpen;
     private boolean roundHadHealthyWork;
     private boolean retryTurnOwed;
 
-    WorkerScheduler(
-            IndexReplicationScheduler coordinator,
+    IndexWorkerScheduler(
+            IndexReplicationCoordinator coordinator,
             Clock clock,
             long timerSweepIntervalNanos,
             Runnable unparkWorker) {
@@ -79,18 +80,18 @@ final class WorkerScheduler {
         this.unparkWorker = unparkWorker;
     }
 
-    void register(IndexReplicator source) {
-        pendingOps.add(new PendingOp(source, true));
+    void register(IndexReplicator replicator) {
+        pendingOps.add(new PendingOp(replicator, true));
         unparkWorker.run();
     }
 
-    void unregister(IndexReplicator source) {
-        pendingOps.add(new PendingOp(source, false));
+    void unregister(IndexReplicator replicator) {
+        pendingOps.add(new PendingOp(replicator, false));
         unparkWorker.run();
     }
 
-    void markReady(IndexReplicator source) {
-        if (pendingReady.add(source)) {
+    void markReady(IndexReplicator replicator) {
+        if (pendingReady.add(replicator)) {
             unparkWorker.run();
         }
     }
@@ -117,96 +118,96 @@ final class WorkerScheduler {
         if (pollOnce(preferred, preferRetry)) {
             return true;
         }
-        return !preferRetry && !deferredRetrySources.isEmpty() && pollOnce(preferred, true);
+        return !preferRetry && !deferredRetryReplicators.isEmpty() && pollOnce(preferred, true);
     }
 
     private void drainPendingEvents() {
         PendingOp op;
         while ((op = pendingOps.poll()) != null) {
-            IndexReplicator source = op.source;
-            TableBucket bucket = source.sourceBucket();
+            IndexReplicator replicator = op.replicator;
+            TableBucket bucket = replicator.sourceBucket();
             long tableId = bucket.getTableId();
             if (op.register) {
                 Map<TableBucket, IndexReplicator> table =
-                        sources.computeIfAbsent(tableId, ignored -> new LinkedHashMap<>());
+                        replicators.computeIfAbsent(tableId, ignored -> new LinkedHashMap<>());
                 checkState(
-                        table.putIfAbsent(bucket, source) == null,
-                        "Source already registered: %s",
+                        table.putIfAbsent(bucket, replicator) == null,
+                        "Replicator already registered: %s",
                         bucket);
-                enqueue(source);
+                enqueue(replicator);
             } else {
-                Map<TableBucket, IndexReplicator> table = sources.get(tableId);
-                if (table != null && table.remove(bucket, source)) {
+                Map<TableBucket, IndexReplicator> table = replicators.get(tableId);
+                if (table != null && table.remove(bucket, replicator)) {
                     if (table.isEmpty()) {
-                        sources.remove(tableId);
+                        replicators.remove(tableId);
                     }
-                    removeReady(source);
-                    timedSources.remove(source);
-                    deferredRetrySources.remove(source);
+                    removeReady(replicator);
+                    timedReplicators.remove(replicator);
+                    deferredRetryReplicators.remove(replicator);
                 }
             }
         }
         if (rescanAllOnCapacity.getAndSet(false)) {
-            for (Map<TableBucket, IndexReplicator> table : sources.values()) {
-                for (IndexReplicator source : table.values()) {
-                    if (!source.isClosed()) {
-                        enqueue(source);
+            for (Map<TableBucket, IndexReplicator> table : replicators.values()) {
+                for (IndexReplicator replicator : table.values()) {
+                    if (!replicator.isClosed()) {
+                        enqueue(replicator);
                     }
                 }
             }
         }
-        if (!timedSources.isEmpty()) {
+        if (!timedReplicators.isEmpty()) {
             long now = clock.nanoseconds();
             if (now - lastTimerSweepNanos >= timerSweepIntervalNanos) {
-                for (IndexReplicator source : timedSources) {
-                    if (isRegistered(source)) {
-                        enqueue(source);
+                for (IndexReplicator replicator : timedReplicators) {
+                    if (isRegistered(replicator)) {
+                        enqueue(replicator);
                     }
                 }
-                timedSources.clear();
+                timedReplicators.clear();
                 lastTimerSweepNanos = now;
             }
         }
         if (!pendingReady.isEmpty()) {
             for (Iterator<IndexReplicator> it = pendingReady.iterator(); it.hasNext(); ) {
-                IndexReplicator source = it.next();
+                IndexReplicator replicator = it.next();
                 // Remove before polling so a concurrent wakeup can queue the next turn.
                 it.remove();
-                if (isRegistered(source)) {
-                    enqueue(source);
+                if (isRegistered(replicator)) {
+                    enqueue(replicator);
                 }
             }
         }
     }
 
-    private boolean isRegistered(IndexReplicator source) {
-        TableBucket bucket = source.sourceBucket();
-        Map<TableBucket, IndexReplicator> table = sources.get(bucket.getTableId());
-        return !source.isClosed() && table != null && table.get(bucket) == source;
+    private boolean isRegistered(IndexReplicator replicator) {
+        TableBucket bucket = replicator.sourceBucket();
+        Map<TableBucket, IndexReplicator> table = replicators.get(bucket.getTableId());
+        return !replicator.isClosed() && table != null && table.get(bucket) == replicator;
     }
 
-    private void enqueue(IndexReplicator source) {
-        TableBucket bucket = source.sourceBucket();
-        readySources
+    private void enqueue(IndexReplicator replicator) {
+        TableBucket bucket = replicator.sourceBucket();
+        readyReplicators
                 .computeIfAbsent(bucket.getTableId(), ignored -> new LinkedHashMap<>())
-                .putIfAbsent(bucket, source);
+                .putIfAbsent(bucket, replicator);
     }
 
-    private void removeReady(IndexReplicator source) {
-        TableBucket bucket = source.sourceBucket();
+    private void removeReady(IndexReplicator replicator) {
+        TableBucket bucket = replicator.sourceBucket();
         long id = bucket.getTableId();
-        Map<TableBucket, IndexReplicator> table = readySources.get(id);
-        if (table != null && table.remove(bucket, source) && table.isEmpty()) {
-            readySources.remove(id);
+        Map<TableBucket, IndexReplicator> table = readyReplicators.get(id);
+        if (table != null && table.remove(bucket, replicator) && table.isEmpty()) {
+            readyReplicators.remove(id);
             remainingTables.remove(id);
         }
     }
 
     private boolean pollOnce(@Nullable IndexReplicator preferred, boolean preferRetry) {
         IndexReplicator priority = preferred;
-        if (priority == null && preferRetry && !deferredRetrySources.isEmpty()) {
-            priority = deferredRetrySources.iterator().next();
-            deferredRetrySources.remove(priority);
+        if (priority == null && preferRetry && !deferredRetryReplicators.isEmpty()) {
+            priority = deferredRetryReplicators.iterator().next();
+            deferredRetryReplicators.remove(priority);
         }
         if (priority != null) {
             enqueue(priority);
@@ -215,7 +216,7 @@ final class WorkerScheduler {
                 removeReady(priority);
                 finishRound();
             } else if (result == PollResult.RETRY_DEFERRED) {
-                deferredRetrySources.add(priority);
+                deferredRetryReplicators.add(priority);
             } else {
                 recordProgress(priority, result);
                 return true;
@@ -225,22 +226,22 @@ final class WorkerScheduler {
         IndexReplicator progressed = null;
         PollResult progressedResult = null;
         for (Iterator<Map.Entry<Long, LinkedHashMap<TableBucket, IndexReplicator>>> tableIt =
-                        readySources.entrySet().iterator();
+                        readyReplicators.entrySet().iterator();
                 tableIt.hasNext(); ) {
             Map.Entry<Long, LinkedHashMap<TableBucket, IndexReplicator>> table = tableIt.next();
             for (Iterator<IndexReplicator> bucketIt = table.getValue().values().iterator();
                     bucketIt.hasNext(); ) {
-                IndexReplicator source = bucketIt.next();
-                if (source == priority) {
+                IndexReplicator replicator = bucketIt.next();
+                if (replicator == priority) {
                     continue;
                 }
-                PollResult result = pollSafely(source, preferRetry);
+                PollResult result = pollSafely(replicator, preferRetry);
                 if (result == PollResult.IDLE) {
                     bucketIt.remove();
                 } else if (result == PollResult.RETRY_DEFERRED) {
-                    deferredRetrySources.add(source);
+                    deferredRetryReplicators.add(replicator);
                 } else {
-                    progressed = source;
+                    progressed = replicator;
                     progressedResult = result;
                     break;
                 }
@@ -261,38 +262,38 @@ final class WorkerScheduler {
         return true;
     }
 
-    private PollResult pollSafely(IndexReplicator source, boolean preferRetry) {
-        if (source.isClosed()) {
-            deferredRetrySources.remove(source);
+    private PollResult pollSafely(IndexReplicator replicator, boolean preferRetry) {
+        if (replicator.isClosed()) {
+            deferredRetryReplicators.remove(replicator);
             return PollResult.IDLE;
         }
         try {
-            PollResult result = source.poll(preferRetry);
-            if (result == PollResult.IDLE && source.hasFailure()) {
-                timedSources.add(source);
+            PollResult result = replicator.poll(preferRetry);
+            if (result == PollResult.IDLE && replicator.hasFailure()) {
+                timedReplicators.add(replicator);
             }
             return result;
         } catch (RuntimeException failure) {
-            LOG.error("Error polling index replicator for {}", source.sourceBucket(), failure);
-            timedSources.add(source);
+            LOG.error("Error polling index replicator for {}", replicator.sourceBucket(), failure);
+            timedReplicators.add(replicator);
             return PollResult.IDLE;
         }
     }
 
-    private void recordProgress(IndexReplicator source, PollResult result) {
-        TableBucket bucket = source.sourceBucket();
+    private void recordProgress(IndexReplicator replicator, PollResult result) {
+        TableBucket bucket = replicator.sourceBucket();
         Long tableId = bucket.getTableId();
-        moveToEnd(readySources.get(tableId), bucket);
-        moveToEnd(readySources, tableId);
-        moveToEnd(sources.get(tableId), bucket);
-        moveToEnd(sources, tableId);
+        moveToEnd(readyReplicators.get(tableId), bucket);
+        moveToEnd(readyReplicators, tableId);
+        moveToEnd(replicators.get(tableId), bucket);
+        moveToEnd(replicators, tableId);
         if (result == PollResult.RETRY_STARTED) {
-            deferredRetrySources.remove(source);
+            deferredRetryReplicators.remove(replicator);
             retryTurnOwed = false;
         } else if (result == PollResult.HEALTHY
                 || result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
             if (result == PollResult.HEALTHY_WITH_DEFERRED_RETRY) {
-                deferredRetrySources.add(source);
+                deferredRetryReplicators.add(replicator);
             }
             startRound();
             roundHadHealthyWork = true;
@@ -308,8 +309,8 @@ final class WorkerScheduler {
     }
 
     private void startRound() {
-        if (!roundOpen && !readySources.isEmpty()) {
-            remainingTables.addAll(readySources.keySet());
+        if (!roundOpen && !readyReplicators.isEmpty()) {
+            remainingTables.addAll(readyReplicators.keySet());
             roundHadHealthyWork = false;
             roundOpen = true;
         }
@@ -323,11 +324,11 @@ final class WorkerScheduler {
     }
 
     private static final class PendingOp {
-        private final IndexReplicator source;
+        private final IndexReplicator replicator;
         private final boolean register;
 
-        private PendingOp(IndexReplicator source, boolean register) {
-            this.source = source;
+        private PendingOp(IndexReplicator replicator, boolean register) {
+            this.replicator = replicator;
             this.register = register;
         }
     }
