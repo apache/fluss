@@ -19,6 +19,7 @@ package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
+import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedBytes;
 import org.apache.fluss.utils.FileUtils;
@@ -136,7 +137,7 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
             Entry next = reader.next();
             if (next != null && Arrays.equals(current.key, next.key)) {
                 if (!current.isDelete()) {
-                    throw new IOException(
+                    throw new DuplicatePrimaryKeyException(
                             "Duplicate live key at offsets "
                                     + current.offset
                                     + " and "

@@ -137,7 +137,8 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
                 return;
             case INSERT:
             case UPDATE_AFTER:
-                // Iceberg can roll immediately after this write. Capture both coordinates first.
+                // Like Iceberg's BaseEqualityDeltaWriter, capture the position before writing.
+                // The write may roll the file as soon as it appends this row.
                 long position = dataWriter.currentRows();
                 if (position == 0) {
                     fileNames.add(new FsPath(dataWriter.currentPath().toString()).getName());

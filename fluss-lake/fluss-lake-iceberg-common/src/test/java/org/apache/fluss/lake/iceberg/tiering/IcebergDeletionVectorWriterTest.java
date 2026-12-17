@@ -27,6 +27,7 @@ import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.iceberg.IcebergSchemaUtils;
 import org.apache.fluss.lake.iceberg.utils.IcebergPartitionSpecUtils;
+import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -37,6 +38,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.GenericRecord;
+import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.DataTypes;
@@ -50,6 +52,7 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.MetadataColumns;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
@@ -66,6 +69,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
@@ -163,6 +168,51 @@ class IcebergDeletionVectorWriterTest {
         assertRows("3:0");
     }
 
+    @Test
+    void testPositionDeletesAreScopedToPartitionAndBucket() throws Exception {
+        createTable(
+                3,
+                false,
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("region", DataTypes.STRING())
+                                        .primaryKey("id", "region")
+                                        .build())
+                        .partitionedBy("region")
+                        .distributedBy(4, "id"));
+        TableBucket target = new TableBucket(1L, 10L, 2);
+        DataFile original;
+        try (LakeWriter<IcebergWriteResult> writer = newWriter(EMPTY_LAKE, target, "east")) {
+            // Iceberg's bucket(4, id) maps id 4 to bucket 2.
+            GenericRow row = GenericRow.of(4, BinaryString.fromString("east"));
+            writer.write(new GenericRecord(nextOffset++, 0L, INSERT, row));
+            WriteResult result = writer.complete().getWriteResult();
+            original = result.dataFiles()[0];
+            commit(result);
+        }
+
+        long base = table.currentSnapshot().snapshotId();
+        String name = fileName(original);
+        try (LakeWriter<IcebergWriteResult> otherPartition =
+                        newWriter(base, new TableBucket(1L, 11L, 2), "west");
+                LakeWriter<IcebergWriteResult> otherBucket =
+                        newWriter(base, new TableBucket(1L, 10L, 0), "east")) {
+            assertInvalidPosition(otherPartition, name, 0, "missing from snapshot");
+            assertInvalidPosition(otherBucket, name, 0, "missing from snapshot");
+        }
+        try (LakeWriter<IcebergWriteResult> writer = newWriter(base, target, "east")) {
+            writer.writePositionDeletes(name, positions(0));
+            WriteResult result = roundTrip(writer.complete());
+            assertThat(result.referencedDataFiles()).containsExactly(original.location());
+            commit(result);
+        }
+        try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
+            assertThat(rows).isEmpty();
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testWritePositionIndexAcrossFiles(boolean spill) throws Exception {
@@ -171,14 +221,14 @@ class IcebergDeletionVectorWriterTest {
         if (spill) {
             memory = new WriterMemoryPool(2048);
         }
-        int rowsInFirstFile = 1000;
+        int rowCount = 1001;
         IcebergWriteResult result;
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
             writer.write(record(DELETE, 0, 0));
             writer.write(record(DELETE, -1, 0));
             writer.write(record(DELETE, -1, 0));
-            for (int i = 0; i <= rowsInFirstFile; i++) {
-                writer.write(record(INSERT, rowsInFirstFile - i, i));
+            for (int i = 0; i < rowCount; i++) {
+                writer.write(record(INSERT, rowCount - 1 - i, i));
                 assertThat(memory.used()).isLessThanOrEqualTo(memory.capacity());
             }
             assertThat(spillDirectories()).hasSize(spill ? 1 : 0);
@@ -186,18 +236,14 @@ class IcebergDeletionVectorWriterTest {
             assertThat(memory.used()).isZero();
         }
         DataFile[] files = result.getWriteResult().dataFiles();
-        assertThat(files)
-                .extracting(DataFile::recordCount)
-                .containsExactly((long) rowsInFirstFile, 1L);
+        assertThat(files).hasSizeGreaterThan(1);
         StagedBucketDelta staged = result.stagedBucket();
         assertThat(staged.getBucket()).isEqualTo(BUCKET);
         assertThat(staged.getBaseSnapshotId()).isEqualTo(EMPTY_LAKE);
         assertThat(staged.getSsts()).hasSize(1);
-        assertThat(staged.getFiles())
-                .hasSize(2)
-                .containsEntry(0L, fileName(files[0]))
-                .containsEntry(1L, fileName(files[1]));
-        assertStagedPositions(staged, rowsInFirstFile);
+        assertThat(staged.getFiles()).hasSize(files.length);
+        commit(result.getWriteResult());
+        assertStagedPositions(staged, rowCount);
     }
 
     @Test
@@ -246,8 +292,12 @@ class IcebergDeletionVectorWriterTest {
         long base = table.currentSnapshot().snapshotId();
         String later = fileName(appendAndCommit(2));
 
-        assertInvalidPosition(base, original, 1, "Invalid position 1");
-        assertInvalidPosition(base, later, 0, "missing from snapshot");
+        try (LakeWriter<IcebergWriteResult> writer = newWriter(base)) {
+            assertInvalidPosition(writer, original, 1, "Invalid position 1");
+        }
+        try (LakeWriter<IcebergWriteResult> writer = newWriter(base)) {
+            assertInvalidPosition(writer, later, 0, "missing from snapshot");
+        }
         assertRows("1:0", "2:0");
     }
 
@@ -287,29 +337,25 @@ class IcebergDeletionVectorWriterTest {
             writer.write(record(change, 2, 1));
             writer.writePositionDeletes(name, positions(0));
             assertThatThrownBy(writer::complete)
-                    .isInstanceOf(IOException.class)
-                    .hasStackTraceContaining(
-                            "Duplicate live key at offsets "
-                                    + firstOffset
-                                    + " and "
-                                    + (firstOffset + rows));
+                    .isInstanceOf(DuplicatePrimaryKeyException.class)
+                    .hasMessage(
+                            "Duplicate live key at offsets %d and %d",
+                            firstOffset, firstOffset + rows);
         }
         assertThat(dataFiles()).containsExactlyInAnyOrderElementsOf(existing);
         assertRows("1:0");
     }
 
-    private void assertInvalidPosition(long base, String file, long position, String reason)
-            throws IOException {
-        try (LakeWriter<IcebergWriteResult> writer = newWriter(base)) {
-            assertThatThrownBy(
-                            () -> {
-                                writer.writePositionDeletes(file, positions(position));
-                                writer.complete();
-                            })
-                    .isInstanceOf(TableNoLongerTierableException.class)
-                    .hasMessageContaining(file)
-                    .hasMessageContaining(reason);
-        }
+    private static void assertInvalidPosition(
+            LakeWriter<IcebergWriteResult> writer, String file, long position, String reason) {
+        assertThatThrownBy(
+                        () -> {
+                            writer.writePositionDeletes(file, positions(position));
+                            writer.complete();
+                        })
+                .isInstanceOf(TableNoLongerTierableException.class)
+                .hasMessageContaining(file)
+                .hasMessageContaining(reason);
     }
 
     private void createTable(int version) {
@@ -317,6 +363,20 @@ class IcebergDeletionVectorWriterTest {
     }
 
     private void createTable(int version, boolean legacy) {
+        createTable(
+                version,
+                legacy,
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("val", DataTypes.INT())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(1));
+    }
+
+    private void createTable(int version, boolean legacy, TableDescriptor.Builder builder) {
         Configuration conf = new Configuration();
         conf.setString("warehouse", dir.toURI().toString());
         conf.setString("type", "hadoop");
@@ -325,15 +385,7 @@ class IcebergDeletionVectorWriterTest {
         ((SupportsNamespaces) catalog).createNamespace(Namespace.of("db"));
         factory = new IcebergLakeTieringFactory(conf);
         TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .column("val", DataTypes.INT())
-                                        .primaryKey("id")
-                                        .build())
-                        .distributedBy(1)
-                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                builder.property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                         .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
                         .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
                         .build();
@@ -359,11 +411,17 @@ class IcebergDeletionVectorWriterTest {
     }
 
     private LakeWriter<IcebergWriteResult> newWriter(long baseSnapshotId) throws IOException {
+        return newWriter(baseSnapshotId, BUCKET, null);
+    }
+
+    private LakeWriter<IcebergWriteResult> newWriter(
+            long baseSnapshotId, TableBucket bucket, @Nullable String partition)
+            throws IOException {
         return factory.createLakeWriter(
                 new TieringWriterInitContext(
                         PATH,
-                        BUCKET,
-                        null,
+                        bucket,
+                        partition,
                         info,
                         UNKNOWN_SPLIT_INDEX,
                         UNKNOWN_TIERING_ROUND_TIMESTAMP,
@@ -443,8 +501,8 @@ class IcebergDeletionVectorWriterTest {
         return dir.listFiles(file -> file.getName().startsWith("fluss-iceberg-index-"));
     }
 
-    private void assertStagedPositions(StagedBucketDelta staged, int rowsInFirstFile)
-            throws RocksDBException {
+    private void assertStagedPositions(StagedBucketDelta staged, int rowCount)
+            throws RocksDBException, IOException {
         File stageDir = new File(dir, "rowPos/staging/" + staged.getStageId());
         File sst = new File(stageDir, staged.getSsts().get(0).getFileName());
         KeyEncoder encoder =
@@ -453,26 +511,44 @@ class IcebergDeletionVectorWriterTest {
                         info.getPhysicalPrimaryKeys(),
                         info.getTableConfig(),
                         info.isDefaultBucketKey());
+        // Read the actual positions so the test does not assume when Iceberg rolls a file.
+        org.apache.iceberg.Schema projection =
+                new org.apache.iceberg.Schema(
+                        table.schema().findField("id"),
+                        MetadataColumns.FILE_PATH,
+                        MetadataColumns.ROW_POSITION);
         try (Options options = new Options();
                 SstFileReader reader = new SstFileReader(options);
-                ReadOptions readOptions = new ReadOptions()) {
+                ReadOptions readOptions = new ReadOptions();
+                CloseableIterable<Record> rows =
+                        IcebergGenerics.read(table).project(projection).build()) {
             reader.open(sst.toString());
             try (SstFileReaderIterator iterator = reader.newIterator(readOptions)) {
-                for (int id = -1; id <= rowsInFirstFile; id++) {
-                    byte[] key = encoder.encodeKey(GenericRow.of(id, 0));
-                    iterator.seek(key);
-                    assertThat(iterator.isValid()).as("index entry for id %s", id).isTrue();
-                    assertThat(iterator.key()).isEqualTo(key);
-                    if (id == -1) {
-                        assertThat(iterator.value()).isEmpty();
-                    } else {
-                        FilePos expected =
-                                id == 0 ? new FilePos(1, 0) : new FilePos(0, rowsInFirstFile - id);
-                        assertThat(FilePos.decode(iterator.value())).isEqualTo(expected);
-                    }
+                assertThat(indexEntry(iterator, encoder, -1)).isEmpty();
+                int checked = 0;
+                for (Record row : rows) {
+                    int id = (int) row.getField("id");
+                    FilePos pos = FilePos.decode(indexEntry(iterator, encoder, id));
+                    String path = row.getField(MetadataColumns.FILE_PATH.name()).toString();
+                    assertThat(staged.getFiles())
+                            .as("file for id %s", id)
+                            .containsEntry(pos.getFileId(), new FsPath(path).getName());
+                    assertThat(pos.getRowPosition())
+                            .as("position for id %s", id)
+                            .isEqualTo((long) row.getField(MetadataColumns.ROW_POSITION.name()));
+                    checked++;
                 }
+                assertThat(checked).isEqualTo(rowCount);
             }
         }
+    }
+
+    private static byte[] indexEntry(SstFileReaderIterator iterator, KeyEncoder encoder, int id) {
+        byte[] key = encoder.encodeKey(GenericRow.of(id, 0));
+        iterator.seek(key);
+        assertThat(iterator.isValid()).as("index entry for id %s", id).isTrue();
+        assertThat(iterator.key()).isEqualTo(key);
+        return iterator.value();
     }
 
     private void assertRows(String... expected) throws IOException {

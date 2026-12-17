@@ -26,6 +26,7 @@ import org.apache.fluss.lake.iceberg.tiering.writer.DeletionVectorTaskWriter;
 import org.apache.fluss.lake.iceberg.tiering.writer.DeltaTaskWriter;
 import org.apache.fluss.lake.iceberg.tiering.writer.TaskWriterFactory;
 import org.apache.fluss.lake.iceberg.utils.IcebergUtils;
+import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.metadata.TablePath;
@@ -156,7 +157,7 @@ public class IcebergLakeWriter implements LakeWriter<IcebergWriteResult> {
                 return result.withRewriteDataFileResult(compactionFuture.get());
             }
             return result;
-        } catch (TableNoLongerTierableException e) {
+        } catch (TableNoLongerTierableException | DuplicatePrimaryKeyException e) {
             throw e;
         } catch (Exception e) {
             throw new IOException("Failed to complete Iceberg write.", e);

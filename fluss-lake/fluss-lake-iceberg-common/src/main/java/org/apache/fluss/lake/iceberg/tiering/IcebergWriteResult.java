@@ -19,6 +19,7 @@ package org.apache.fluss.lake.iceberg.tiering;
 
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
+import org.apache.fluss.lake.writer.StagedBucketProvider;
 
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.io.WriteResult;
@@ -29,7 +30,7 @@ import java.io.Serializable;
 import java.util.Map;
 
 /** The write result of Iceberg lake writer to pass to committer to commit. */
-public class IcebergWriteResult implements Serializable {
+public class IcebergWriteResult implements Serializable, StagedBucketProvider {
 
     private static final long serialVersionUID = 1L;
 
@@ -67,7 +68,7 @@ public class IcebergWriteResult implements Serializable {
         return new IcebergWriteResult(writeResult, specs, rewriteResult, stagedBucket);
     }
 
-    /** Returns the staged position index for this bucket, or null for ordinary writes. */
+    @Override
     @Nullable
     public StagedBucketDelta stagedBucket() {
         return stagedBucket;

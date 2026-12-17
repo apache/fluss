@@ -64,6 +64,8 @@ public interface LakeWriter<WriteResult> extends Closeable {
      * Completes the writing process and returns the write result.
      *
      * @return the write result
+     * @throws DuplicatePrimaryKeyException if a deletion vector writer receives another change for
+     *     a primary key after a live row for that key in the same tiering round
      * @throws IOException if an I/O error occurs
      */
     WriteResult complete() throws IOException;
