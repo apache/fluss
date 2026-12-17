@@ -18,7 +18,6 @@
 package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringSplit;
@@ -42,8 +41,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 
-import static org.apache.fluss.flink.tiering.source.TieringSplitReader.DEFAULT_POLL_TIMEOUT;
-
 /** A {@link SourceReader} that read records from Fluss and write to lake. */
 @Internal
 public final class TieringSourceReader<WriteResult>
@@ -57,40 +54,13 @@ public final class TieringSourceReader<WriteResult>
 
     private final Connection connection;
 
-    public TieringSourceReader(
-            FutureCompletingBlockingQueue<RecordsWithSplitIds<TableBucketWriteResult<WriteResult>>>
-                    elementsQueue,
-            SourceReaderContext context,
-            Connection connection,
-            LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
-            String[] ioTmpDirs) {
-        this(
-                elementsQueue,
-                context,
-                connection,
-                lakeTieringFactory,
-                DEFAULT_POLL_TIMEOUT,
-                ioTmpDirs);
-    }
-
-    @VisibleForTesting
     TieringSourceReader(
             FutureCompletingBlockingQueue<RecordsWithSplitIds<TableBucketWriteResult<WriteResult>>>
                     elementsQueue,
             SourceReaderContext context,
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
-            Duration pollTimeout) {
-        this(elementsQueue, context, connection, lakeTieringFactory, pollTimeout, new String[0]);
-    }
-
-    @VisibleForTesting
-    TieringSourceReader(
-            FutureCompletingBlockingQueue<RecordsWithSplitIds<TableBucketWriteResult<WriteResult>>>
-                    elementsQueue,
-            SourceReaderContext context,
-            Connection connection,
-            LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
+            TieringMetrics tieringMetrics,
             Duration pollTimeout,
             String[] ioTmpDirs) {
         super(
@@ -100,6 +70,7 @@ public final class TieringSourceReader<WriteResult>
                         context,
                         connection,
                         lakeTieringFactory,
+                        tieringMetrics,
                         pollTimeout,
                         ioTmpDirs),
                 new TableBucketWriteResultEmitter<>(),
@@ -114,9 +85,9 @@ public final class TieringSourceReader<WriteResult>
             SourceReaderContext context,
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
+            TieringMetrics tieringMetrics,
             Duration pollTimeout,
             String[] ioTmpDirs) {
-        TieringMetrics tieringMetrics = new TieringMetrics(context.metricGroup());
         ClassLoader userClassLoader = context.getUserCodeClassLoader().asClassLoader();
         return new TieringSourceFetcherManager<>(
                 elementsQueue,
