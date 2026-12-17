@@ -547,10 +547,6 @@ public final class IndexReplicator implements AutoCloseable {
                 }
                 selected = Collections.singletonList(head.getKey());
             }
-            if (!indexes.containsAll(selected)) {
-                selected = new ArrayList<>(selected);
-                selected.retainAll(indexes);
-            }
             buildIndexWindows(selected, result, pending);
             if (coversRead(pending.plan, result.nextOffset())) {
                 List<IndexReplicationState> alignedAsyncIndexes =

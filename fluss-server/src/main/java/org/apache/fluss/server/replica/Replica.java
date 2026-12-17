@@ -877,27 +877,26 @@ public final class Replica {
                             if (newTableInfo.getSchemaId() < oldTableInfo.getSchemaId()) {
                                 return null;
                             }
+                            List<Schema.Index> oldIndexes = oldTableInfo.getSchema().getIndexes();
+                            List<Schema.Index> newIndexes = newTableInfo.getSchema().getIndexes();
+                            boolean indexesChanged = !oldIndexes.equals(newIndexes);
+                            if (indexesChanged) {
+                                checkState(
+                                        oldIndexes.containsAll(newIndexes),
+                                        "Online index addition or modification is not supported for %s.",
+                                        tableBucket);
+                            }
+
                             boolean wasDataLakeEnabled = isDataLakeEnabled();
                             this.tableInfo = newTableInfo;
                             logTablet.applyTableConfig(newTableInfo.getTableConfig());
 
                             boolean wake = false;
-                            if (!oldTableInfo
-                                    .getSchema()
-                                    .getIndexes()
-                                    .equals(newTableInfo.getSchema().getIndexes())) {
-                                Set<String> oldNames =
-                                        oldTableInfo.getSchema().getIndexes().stream()
-                                                .map(index -> index.getIndexName())
-                                                .collect(Collectors.toSet());
+                            if (indexesChanged) {
                                 Set<String> newNames =
-                                        newTableInfo.getSchema().getIndexes().stream()
-                                                .map(index -> index.getIndexName())
+                                        newIndexes.stream()
+                                                .map(Schema.Index::getIndexName)
                                                 .collect(Collectors.toSet());
-                                checkState(
-                                        oldNames.containsAll(newNames),
-                                        "Online index addition is not supported for %s.",
-                                        tableBucket);
                                 IndexReplicator.IndexProgress progress = null;
                                 IndexReplicator replicator = indexReplicator.get();
                                 if (newNames.isEmpty()) {

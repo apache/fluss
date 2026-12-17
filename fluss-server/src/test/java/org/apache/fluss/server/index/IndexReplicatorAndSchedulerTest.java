@@ -266,6 +266,24 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
+    void testRetainIndexesReleasesReadBlockedByDroppedIndex() throws Exception {
+        buffer = new IndexSendBuffer(PAGE);
+        targetBytes = 1;
+        IndexReplicator replicator = start(Arrays.asList(batch(0, 1), batch(1, 2)), 0, 2);
+        poll();
+        assertThat(coordinator.isCapacityContended()).isTrue();
+
+        replicator.retainIndexes(Collections.singleton("sync"));
+        assertThat(coordinator.isCapacityContended()).isFalse();
+        ack(2);
+        poll();
+        assertThat(reads).isEqualTo(2);
+        ack(2);
+        worker.poll();
+        assertThat(replicator.getAllIndexAckedOffset()).isEqualTo(2L);
+    }
+
+    @Test
     void testRetainHealthySyncIndex() throws Exception {
         IndexReplicator replicator = start(Collections.singletonList(batch(0, 1)), 0, 2);
         poll();

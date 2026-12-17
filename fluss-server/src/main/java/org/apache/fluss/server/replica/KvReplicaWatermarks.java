@@ -50,22 +50,6 @@ final class KvReplicaWatermarks {
         ACKNOWLEDGED
     }
 
-    boolean hasSyncIndex() {
-        return hasSyncIndex;
-    }
-
-    synchronized SyncAckState checkSyncAck(long requiredOffset) {
-        if (!hasSyncIndex) {
-            return SyncAckState.NO_SYNC_INDEX;
-        }
-        if (syncIndexAckedOffset < 0) {
-            return SyncAckState.DEMOTED;
-        }
-        return Math.min(logTablet.getHighWatermark(), syncIndexAckedOffset) >= requiredOffset
-                ? SyncAckState.ACKNOWLEDGED
-                : SyncAckState.PENDING;
-    }
-
     KvReplicaWatermarks(
             LogTablet logTablet,
             Schema schema,
@@ -83,6 +67,22 @@ final class KvReplicaWatermarks {
         } else {
             allIndexAckedOffset = -1L;
         }
+    }
+
+    boolean hasSyncIndex() {
+        return hasSyncIndex;
+    }
+
+    synchronized SyncAckState checkSyncAck(long requiredOffset) {
+        if (!hasSyncIndex) {
+            return SyncAckState.NO_SYNC_INDEX;
+        }
+        if (syncIndexAckedOffset < 0) {
+            return SyncAckState.DEMOTED;
+        }
+        return Math.min(logTablet.getHighWatermark(), syncIndexAckedOffset) >= requiredOffset
+                ? SyncAckState.ACKNOWLEDGED
+                : SyncAckState.PENDING;
     }
 
     long syncIndexAckedOffset() {
