@@ -35,6 +35,7 @@ impl GetLatestKvSnapshotsRequest {
             inner_request: proto::GetLatestKvSnapshotsRequest {
                 table_path: to_table_path(table_path),
                 partition_name: partition_name.map(|s| s.to_string()),
+                read_mode: None,
             },
         }
     }

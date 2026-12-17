@@ -161,6 +161,38 @@ final class ZkIndexOperations {
         }
     }
 
+    static void dropIndexes(
+            ZooKeeperClient client,
+            ZooKeeperOp zkOp,
+            TablePath tablePath,
+            int expectedTableZkVersion,
+            int nextSchemaId,
+            Schema nextSchema,
+            Map<String, Integer> indexZkVersions,
+            int coordinatorEpochVersion)
+            throws Exception {
+        List<CuratorOp> ops = new ArrayList<>();
+        ops.add(zkOp.checkOp(TableZNode.path(tablePath), expectedTableZkVersion));
+        ops.add(
+                zkOp.createOp(
+                        SchemaZNode.path(tablePath, nextSchemaId),
+                        SchemaZNode.encode(nextSchema),
+                        CreateMode.PERSISTENT));
+        for (Map.Entry<String, Integer> entry : indexZkVersions.entrySet()) {
+            ops.add(zkOp.deleteOp(IndexZNode.path(tablePath, entry.getKey()), entry.getValue()));
+        }
+        List<CuratorOp> requests = client.wrapRequestsWithEpochCheck(ops, coordinatorEpochVersion);
+        try {
+            client.getCuratorClient().transaction().forOperations(requests);
+        } catch (KeeperException.BadVersionException | KeeperException.NoNodeException failure) {
+            if (requests.size() > ops.size() && ZooKeeperClient.failedMultiOperation(failure, 0)) {
+                throw new CoordinatorEpochFencedException(
+                        "Coordinator changed while dropping indexes on " + tablePath + ".");
+            }
+            throw failure;
+        }
+    }
+
     static Map<TablePath, Map<String, IndexRegistration>> getIndexRegistrationsForTables(
             ZooKeeperClient client, Map<TablePath, Schema> schemas) throws Exception {
         Map<TablePath, Map<String, IndexRegistration>> registrations = new HashMap<>();

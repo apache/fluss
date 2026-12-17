@@ -50,6 +50,7 @@ impl AlterTableRequest {
                     .collect(),
                 add_columns: changes.add_columns.iter().map(AddColumn::to_pb).collect(),
                 drop_columns: changes.drop_columns.iter().map(DropColumn::to_pb).collect(),
+                drop_indexes: Vec::new(),
                 rename_columns: changes
                     .rename_columns
                     .iter()

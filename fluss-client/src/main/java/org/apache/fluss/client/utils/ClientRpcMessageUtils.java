@@ -111,6 +111,7 @@ import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbDeletedGroup;
 import org.apache.fluss.rpc.messages.PbDescribeConfig;
 import org.apache.fluss.rpc.messages.PbDropColumn;
+import org.apache.fluss.rpc.messages.PbDropIndex;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
@@ -509,6 +510,7 @@ public class ClientRpcMessageUtils {
 
         List<PbAddColumn> addColumns = new ArrayList<>();
         List<PbDropColumn> dropColumns = new ArrayList<>();
+        List<PbDropIndex> dropIndexes = new ArrayList<>();
         List<PbRenameColumn> renameColumns = new ArrayList<>();
         List<PbModifyColumn> modifyColumns = new ArrayList<>();
         List<PbAlterConfig> alterConfigs = new ArrayList<>();
@@ -516,6 +518,11 @@ public class ClientRpcMessageUtils {
         for (TableChange tableChange : tableChanges) {
             if (tableChange instanceof TableChange.AddColumn) {
                 addColumns.add(toPbAddColumn((TableChange.AddColumn) tableChange));
+            } else if (tableChange instanceof TableChange.DropIndex) {
+                dropIndexes.add(
+                        new PbDropIndex()
+                                .setIndexName(
+                                        ((TableChange.DropIndex) tableChange).getIndexName()));
             } else if (tableChange instanceof TableChange.DropColumn) {
                 dropColumns.add(toPbDropColumn((TableChange.DropColumn) tableChange));
             } else if (tableChange instanceof TableChange.RenameColumn) {
@@ -543,6 +550,7 @@ public class ClientRpcMessageUtils {
         request.addAllConfigChanges(alterConfigs)
                 .addAllAddColumns(addColumns)
                 .addAllDropColumns(dropColumns)
+                .addAllDropIndexes(dropIndexes)
                 .addAllRenameColumns(renameColumns)
                 .addAllModifyColumns(modifyColumns);
         if (modifyBucketCount != null) {

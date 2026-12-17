@@ -139,6 +139,7 @@ import org.apache.fluss.rpc.messages.PbDescribeConfig;
 import org.apache.fluss.rpc.messages.PbDropAclsFilterResult;
 import org.apache.fluss.rpc.messages.PbDropAclsMatchingAcl;
 import org.apache.fluss.rpc.messages.PbDropColumn;
+import org.apache.fluss.rpc.messages.PbDropIndex;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
@@ -450,6 +451,13 @@ public class ServerRpcMessageUtils {
         }
 
         return databaseChanges;
+    }
+
+    /** Returns the requested index names in request order, including duplicates. */
+    public static List<String> toDropIndexNames(AlterTableRequest request) {
+        return request.getDropIndexesList().stream()
+                .map(PbDropIndex::getIndexName)
+                .collect(Collectors.toList());
     }
 
     public static List<TableChange> toAlterTableSchemaChanges(AlterTableRequest request) {

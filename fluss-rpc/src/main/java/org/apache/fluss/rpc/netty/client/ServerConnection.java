@@ -95,6 +95,7 @@ final class ServerConnection {
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
+    private static final short ALTER_DROP_INDEX_MIN_VERSION = 2;
     private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
 
     private final ServerNode node;
@@ -518,6 +519,18 @@ final class ServerConnection {
             }
         }
 
+        if (apiKey == ApiKeys.ALTER_TABLE
+                && version < ALTER_DROP_INDEX_MIN_VERSION
+                && ((AlterTableRequest) rawRequest).getDropIndexesCount() > 0) {
+            throw new UnsupportedVersionException(
+                    "Dropping indexes requires ALTER_TABLE version "
+                            + ALTER_DROP_INDEX_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + ".");
+        }
         if (apiKey == ApiKeys.ALTER_TABLE && version < ALTER_BUCKET_COUNT_MIN_VERSION) {
             AlterTableRequest alterTableRequest = (AlterTableRequest) rawRequest;
             if (alterTableRequest.hasModifyBucketCount()) {

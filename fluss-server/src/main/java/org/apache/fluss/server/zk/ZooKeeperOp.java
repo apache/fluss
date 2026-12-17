@@ -60,6 +60,11 @@ public class ZooKeeperOp {
         return zkClient.transactionOp().delete().forPath(path);
     }
 
+    /** Deletes a node only at the observed version. */
+    public CuratorOp deleteOp(String path, int version) throws Exception {
+        return zkClient.transactionOp().delete().withVersion(version).forPath(path);
+    }
+
     public static List<CuratorOp> multiRequest(CuratorOp op1, CuratorOp op2) {
         List<CuratorOp> ops = new ArrayList<>();
         ops.add(op1);

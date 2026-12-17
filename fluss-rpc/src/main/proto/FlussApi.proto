@@ -158,6 +158,11 @@ message AlterTableRequest {
   repeated PbRenameColumn rename_columns = 6;
   repeated PbModifyColumn modify_columns = 7;
   optional PbModifyBucketCount modify_bucket_count = 8;
+  repeated PbDropIndex drop_indexes = 9;
+}
+
+message PbDropIndex {
+  required string index_name = 1;
 }
 
 message PbModifyBucketCount {

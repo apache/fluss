@@ -31,8 +31,9 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 @ThreadSafe
 final class KvReplicaWatermarks {
     private final LogTablet logTablet;
-    private final boolean hasIndexes;
-    private final boolean hasSyncIndex;
+    private volatile boolean hasIndexes;
+    private volatile boolean hasSyncIndex;
+    private volatile long latestSnapshotLogOffset = -1L;
     private volatile long allIndexAckedOffset;
     private volatile long syncIndexAckedOffset = -1L;
 
@@ -82,6 +83,7 @@ final class KvReplicaWatermarks {
     void onLeaderActivated(long restoreStartOffset, long syncSnapshotOffset) {
         if (!hasIndexes) {
             synchronized (this) {
+                latestSnapshotLogOffset = restoreStartOffset;
                 snapshotRetainOffset = restoreStartOffset;
             }
             return;
@@ -96,6 +98,7 @@ final class KvReplicaWatermarks {
                 logTablet.getTableBucket());
         long minRetainOffset;
         synchronized (this) {
+            latestSnapshotLogOffset = restoreStartOffset;
             allIndexAckedOffset =
                     Math.max(logStartOffset, Math.min(allIndexAckedOffset, highWatermark));
             syncIndexAckedOffset =
@@ -114,14 +117,74 @@ final class KvReplicaWatermarks {
     }
 
     synchronized void onDemoted() {
+        latestSnapshotLogOffset = -1L;
         snapshotRetainOffset = -1L;
         syncIndexAckedOffset = -1L;
     }
 
-    void onSnapshotCommitted(long committedOffset) {
+    long latestSnapshotLogOffset() {
+        return latestSnapshotLogOffset;
+    }
+
+    boolean onIndexesUpdated(
+            Schema newSchema,
+            long syncAckedOffset,
+            long allAckedOffset,
+            long fallbackSnapshotOffset) {
+        boolean newHasIndexes = !newSchema.getIndexes().isEmpty();
+        boolean newHasSyncIndex =
+                newSchema.getIndexes().stream()
+                        .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
+        long minRetainOffset = -1L;
+        boolean syncBoundaryChanged;
+        synchronized (this) {
+            boolean hadSyncIndex = hasSyncIndex;
+            long previous = syncIndexAckedOffset;
+            hasIndexes = newHasIndexes;
+            hasSyncIndex = newHasSyncIndex;
+            if (!hasSyncIndex) {
+                syncIndexAckedOffset = -1L;
+            }
+            if (!hasIndexes) {
+                allIndexAckedOffset = -1L;
+            }
+            if (snapshotRetainOffset >= 0) {
+                if (!hasSyncIndex) {
+                    snapshotRetainOffset =
+                            Math.max(
+                                    snapshotRetainOffset,
+                                    Math.max(fallbackSnapshotOffset, latestSnapshotLogOffset));
+                }
+                long highWatermark = logTablet.getHighWatermark();
+                if (hasSyncIndex && syncAckedOffset >= 0) {
+                    syncIndexAckedOffset =
+                            Math.min(
+                                    highWatermark, Math.max(syncIndexAckedOffset, syncAckedOffset));
+                }
+                if (hasIndexes && allAckedOffset >= 0) {
+                    allIndexAckedOffset =
+                            Math.min(highWatermark, Math.max(allIndexAckedOffset, allAckedOffset));
+                }
+                minRetainOffset = leaderMinRetainOffset();
+            }
+            syncBoundaryChanged =
+                    (hadSyncIndex && !hasSyncIndex) || syncIndexAckedOffset > previous;
+        }
+        if (minRetainOffset >= 0) {
+            logTablet.updateMinRetainOffset(minRetainOffset);
+        }
+        return syncBoundaryChanged;
+    }
+
+    void onSnapshotCommitted(long snapshotOffset, long retainOffset) {
         long minRetainOffset;
         synchronized (this) {
-            if (snapshotRetainOffset < 0 || committedOffset <= snapshotRetainOffset) {
+            if (snapshotRetainOffset < 0) {
+                return;
+            }
+            latestSnapshotLogOffset = Math.max(latestSnapshotLogOffset, snapshotOffset);
+            long committedOffset = hasSyncIndex ? retainOffset : latestSnapshotLogOffset;
+            if (committedOffset <= snapshotRetainOffset) {
                 return;
             }
             snapshotRetainOffset = committedOffset;
@@ -137,7 +200,7 @@ final class KvReplicaWatermarks {
                 allAckedOffset);
         long minRetainOffset;
         synchronized (this) {
-            if (snapshotRetainOffset < 0) {
+            if (!hasIndexes || snapshotRetainOffset < 0) {
                 return;
             }
             long highWatermark = logTablet.getHighWatermark();

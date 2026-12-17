@@ -44,6 +44,7 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
@@ -55,6 +56,7 @@ import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.testutils.RpcMessageTestUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
@@ -274,6 +276,114 @@ class IndexReplicationITCase {
         assertThat(lag.getValue()).isEqualTo(0L);
     }
 
+    @Test
+    void testDropUnavailableSyncIndex() throws Exception {
+        config.set(
+                ConfigOptions.INDEX_REPLICATION_BUFFER_MAX_BYTES,
+                new MemorySize(3L * IndexBufferBudget.PAGE_SIZE));
+        start(false, 2, IndexVisibility.SYNC, true);
+        int offline = valueFor(1);
+        int healthy = valueFor(0);
+        cluster.stopTabletServer(2);
+        cluster.stopTabletServer(3);
+        long end = append(source, 1, offline, healthy, false, null);
+        TabletServerMetricGroup node = source.tableMetrics().getServerMetricGroup();
+        Gauge<?> usage =
+                (Gauge<?>) node.getMetrics().get(MetricNames.INDEX_REPLICATION_BUFFER_USAGE_RATIO);
+        Duration timeout = Duration.ofSeconds(30);
+        waitUntil(
+                () ->
+                        node.indexReplicationRetries().getCount() > 0
+                                && source.getLogHighWatermark() == end,
+                timeout,
+                "unavailable target blocks SYNC progress");
+        IndexReplicationMetricGroup failed =
+                source.tableMetrics().getIndexReplicationMetricGroup("by_v");
+        assertThat((Double) usage.getValue()).isPositive();
+        assertThat(source.getSyncIndexAckedOffset()).isZero();
+        CompletableFuture<FetchLogResultForBucket> gated =
+                fetch(0, ReadMode.SYNC_INDEX_WATERMARK, 30000);
+        assertThat(fetch(0, ReadMode.HIGH_WATERMARK, 0).get().recordsOrEmpty().sizeInBytes())
+                .isPositive();
+        assertThat(fetch(0, ReadMode.SYNC_INDEX_WATERMARK, 0).get().getHighWatermark()).isZero();
+        assertThat(gated).isNotDone();
+        dropIndex("by_v");
+        assertThat(gated.get(10, TimeUnit.SECONDS).recordsOrEmpty().sizeInBytes()).isPositive();
+        awaitReplication(end);
+        waitUntil(
+                () -> failed.isClosed() && usage.getValue().equals(0.0),
+                timeout,
+                "release failed index");
+        put(2, offline, healthy, false);
+        verify("by_z", 2, healthy, true);
+        verify("by_w", 2, healthy, true);
+
+        dropIndex("by_z");
+        waitUntil(() -> source.getSyncIndexAckedOffset() == -1L, timeout, "remove SYNC boundary");
+        long next = append(source, 3, healthy, offline, false, null);
+        waitUntil(() -> source.getLogHighWatermark() == next, timeout, "commit past ASYNC gap");
+        assertThat(fetch(0, ReadMode.SYNC_INDEX_WATERMARK, 0).get().getHighWatermark())
+                .isEqualTo(next);
+        cluster.triggerAndWaitSnapshot(bucket);
+        long floor = source.getAllIndexAckedOffset();
+        assertThat(floor).isNotNegative().isLessThan(next);
+        assertThat(source.getLogTablet().getMinRetainOffset()).isLessThanOrEqualTo(floor);
+
+        cluster.waitUntilReplicaExpandToIsr(bucket, 1);
+        cluster.stopTabletServer(0);
+        waitUntil(() -> cluster.waitAndGetLeader(bucket) == 1, timeout, "promote follower");
+        source = cluster.waitAndGetLeaderReplica(bucket);
+        assertThat(source.getTableInfo().getSchema().getIndexes())
+                .extracting(index -> index.getIndexName())
+                .containsExactly("by_w");
+        assertThat(source.getSyncIndexAckedOffset()).isEqualTo(-1L);
+        cluster.startTabletServer(0);
+        cluster.startTabletServer(2);
+        cluster.startTabletServer(3);
+        waitUntil(
+                () -> source.getAllIndexAckedOffset() == next, timeout, "resume ASYNC replication");
+        verify("by_w", 3, offline, true);
+        for (String name : new String[] {"by_v", "by_z"}) {
+            assertThat(cluster.getZooKeeperClient().getIndexRegistration(main.getTablePath(), name))
+                    .isEmpty();
+            long id = indexes.get(name).getTableId();
+            waitUntil(
+                    () ->
+                            !cluster.getZooKeeperClient().getTableAssignment(id).isPresent()
+                                    && cluster.getTabletServers().stream()
+                                            .allMatch(
+                                                    server ->
+                                                            server.getReplicaManager()
+                                                                                    .getReplica(
+                                                                                            new TableBucket(
+                                                                                                    id,
+                                                                                                    0))
+                                                                            instanceof
+                                                                            ReplicaManager
+                                                                                    .NoneReplica
+                                                                    && server.getReplicaManager()
+                                                                                    .getReplica(
+                                                                                            new TableBucket(
+                                                                                                    id,
+                                                                                                    1))
+                                                                            instanceof
+                                                                            ReplicaManager
+                                                                                    .NoneReplica),
+                    timeout,
+                    "remove replicas of " + name);
+        }
+    }
+
+    private void dropIndex(String name) throws Exception {
+        AlterTableRequest request = new AlterTableRequest().setIgnoreIfNotExists(false);
+        request.setTablePath()
+                .setDatabaseName(main.getTablePath().getDatabaseName())
+                .setTableName(main.getTablePath().getTableName());
+        request.addDropIndexe().setIndexName(name);
+        cluster.newCoordinatorClient().alterTable(request).get();
+        main = cluster.getMetadataManager().getTable(main.getTablePath());
+    }
+
     private PbKvSnapshot syncSnapshot() throws Exception {
         GetLatestKvSnapshotsRequest request =
                 new GetLatestKvSnapshotsRequest()
@@ -383,6 +493,12 @@ class IndexReplicationITCase {
 
     private void start(boolean partitioned, int replication, IndexVisibility visibility)
             throws Exception {
+        start(partitioned, replication, visibility, false);
+    }
+
+    private void start(
+            boolean partitioned, int replication, IndexVisibility visibility, boolean extraSync)
+            throws Exception {
         cluster =
                 FlussClusterExtension.builder()
                         .setNumOfTabletServers(2 * replication)
@@ -416,6 +532,15 @@ class IndexReplicationITCase {
                         Collections.singletonList("w"),
                         IndexVisibility.ASYNC,
                         2);
+        if (extraSync) {
+            schema.column("z", DataTypes.INT())
+                    .index(
+                            "by_z",
+                            IndexType.SECONDARY,
+                            Collections.singletonList("z"),
+                            IndexVisibility.SYNC,
+                            2);
+        }
         createTable(
                 path, descriptor.schema(schema.build()).build().withReplicationFactor(replication));
         main = manager.getTable(path);
@@ -448,8 +573,10 @@ class IndexReplicationITCase {
                 replication == 1 ? BucketAssignment.of(1) : BucketAssignment.of(2, 3);
         TableAssignment targets = TableAssignment.builder().add(0, first).add(1, second).build();
         Map<String, TableAssignment> assignments = new HashMap<>();
-        assignments.put("by_v", targets);
-        assignments.put("by_w", targets);
+        descriptor
+                .getSchema()
+                .getIndexes()
+                .forEach(index -> assignments.put(index.getIndexName(), targets));
         return cluster.getMetadataManager()
                 .createTableWithIndexes(
                         path,
@@ -469,7 +596,8 @@ class IndexReplicationITCase {
 
     private void awaitReplication(long end) throws Exception {
         long sync =
-                main.getSchema().getIndexes().get(0).getVisibility() == IndexVisibility.SYNC
+                main.getSchema().getIndexes().stream()
+                                .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC)
                         ? end
                         : -1L;
         waitUntil(
@@ -493,9 +621,11 @@ class IndexReplicationITCase {
         BinaryRow row =
                 compactedRow(
                         table.getRowType(),
-                        partition == null
-                                ? new Object[] {id, value, other}
-                                : new Object[] {id, value, other, "p"});
+                        indexes.containsKey("by_z")
+                                ? new Object[] {id, value, other, other}
+                                : partition == null
+                                        ? new Object[] {id, value, other}
+                                        : new Object[] {id, value, other, "p"});
         byte[] key =
                 KeyEncoder.ofPrimaryKeyEncoder(
                                 table.getRowType(),
