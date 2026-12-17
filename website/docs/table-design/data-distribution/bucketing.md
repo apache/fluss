@@ -10,7 +10,9 @@ and distributes the data to multiple hosts and services.
 
 When creating a Fluss table, you can specify the number of buckets by setting `'bucket.num' = '<num>'` property for the table, see more details in [DDL](engine-flink/ddl.md). For partitioned tables, `bucket.num` can be altered via `ALTER TABLE SET ('bucket.num' = '<num>')` — the new value applies to newly created partitions while existing partitions retain their original bucket count. See [Rescaling Bucket Count for Future Partitions](#rescaling-bucket-count-for-future-partitions) for the full semantics, examples, and constraints.
 Currently, Fluss supports 3 bucketing strategies: **Hash Bucketing**, **Sticky Bucketing** and **Round-Robin Bucketing**.
-Primary-Key Tables only allow to use **Hash Bucketing**. Log Tables use **Sticky Bucketing** by default but can use other two bucketing strategies.
+Primary-Key Tables and Log Tables with a bucket key use **Hash Bucketing**.
+For Log Tables without a bucket key, the writer uses **Sticky Bucketing** by default.
+You can switch to **Round-Robin Bucketing** with the `client.writer.bucket.no-key-assigner` option.
 
 ## Hash Bucketing
 **Hash Bucketing** is common in OLAP scenarios.
@@ -22,16 +24,16 @@ Primary-Key Tables use primary key (excluding partition key) as the bucket key b
 
 ## Sticky Bucketing
 
-**Sticky Bucketing** enables larger batches and reduces latency when writing records into Log Tables. After sending a batch, the sticky bucket changes. Over time, the records are spread out evenly among all the buckets.
-Sticky Bucketing is the default bucketing strategy for Log Tables. This is quite important because Log Tables uses Apache Arrow as the underling data format which is efficient for large batches.
+**Sticky Bucketing** keeps writing records to the same bucket while filling a batch. This helps build larger batches for Apache Arrow. The writer can select a different bucket when it starts a new batch.
 
-**Usage**: setting `'client.writer.bucket.no-key-assigner'='sticky'` property for the table to enable this strategy. PrimaryKey Tables do not support this strategy.
+**Usage**: Set `'client.writer.bucket.no-key-assigner' = 'sticky'` (the default).
 
 ## Round-Robin Bucketing
 
-**Round-Robin Bucketing** is a simple strategy that randomly selects a bucket for each record before writing it in. This strategy is suitable for scenarios where the data distribution is relatively uniform and the data is not skewed.
+**Round-Robin Bucketing** starts at a random position and advances through the available buckets one record at a time.
+For example, if the available buckets stay in the order `[0, 1, 2]` and the writer starts at bucket `1`, the next two records go to buckets `2` and `0`.
 
-**Usage**: setting `'client.writer.bucket.no-key-assigner'='round_robin'` property for the table to enable this strategy. PrimaryKey Tables do not support this strategy.
+**Usage**: Set `'client.writer.bucket.no-key-assigner' = 'round_robin'`.
 
 ## Rescaling Bucket Count for Future Partitions
 
