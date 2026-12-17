@@ -27,7 +27,6 @@ import org.apache.fluss.record.LogRecordBatchStatisticsCollector;
 import org.apache.fluss.record.MemoryLogRecordsArrowBuilder;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.arrow.ArrowReader;
 import org.apache.fluss.row.arrow.ArrowWriter;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 
@@ -50,11 +49,10 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @Internal
 public class ArrowLogWriteBatch extends WriteBatch {
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
-    private final ArrowWriter arrowWriter;
     private final AbstractPagedOutputView outputView;
     private final @Nullable VariantShreddingManager.TableState shreddingState;
     private @Nullable VariantShreddingManager.BatchStatistics shreddingStatistics;
-    private boolean rebuildShreddingStatistics;
+    private boolean discardShreddingStatistics;
 
     ArrowLogWriteBatch(
             long tableId,
@@ -78,7 +76,6 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 isHistoricalPartition,
                 createdMs);
         this.outputView = outputView;
-        this.arrowWriter = arrowWriter;
         this.shreddingState = shreddingState;
         this.shreddingStatistics =
                 shreddingState == null ? null : shreddingState.newBatchStatistics();
@@ -111,9 +108,9 @@ public class ArrowLogWriteBatch extends WriteBatch {
             }
             recordsBuilder.append(ChangeType.APPEND_ONLY, row);
         } catch (Exception e) {
-            // The failed row may have updated some collectors. Rebuild once at close instead
-            // of copying statistics for every append or replaying the batch on every failure.
-            rebuildShreddingStatistics = shreddingStatistics != null;
+            // A rejected row may have updated some collectors. Keep validating subsequent
+            // rows, but exclude this batch from layout inference.
+            discardShreddingStatistics = true;
             throw e;
         }
         recordCount++;
@@ -133,20 +130,12 @@ public class ArrowLogWriteBatch extends WriteBatch {
     @Override
     public void close() throws Exception {
         boolean alreadyClosed = recordsBuilder.isClosed();
-        if (!alreadyClosed && rebuildShreddingStatistics && shreddingStatistics != null) {
-            // Closing the builder recycles the Arrow vectors.
-            shreddingStatistics = shreddingState.newBatchStatistics();
-            ArrowReader reader = arrowWriter.createReader();
-            for (int i = 0; i < recordCount; i++) {
-                shreddingStatistics.observe(reader.read(i));
-            }
-        }
         recordsBuilder.close();
         reopened = false;
-        if (!alreadyClosed && shreddingStatistics != null) {
+        if (!alreadyClosed && !discardShreddingStatistics && shreddingStatistics != null) {
             shreddingState.merge(shreddingStatistics);
-            shreddingStatistics = null;
         }
+        shreddingStatistics = null;
     }
 
     @Override

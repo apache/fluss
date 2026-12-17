@@ -87,12 +87,13 @@ public final class VariantStatisticsCollector {
         for (int i = 0; i < numFields; i++) {
             int fieldId = VariantUtil.objectFieldId(value, 0, i);
             String name = VariantUtil.metadataFieldName(metadata, fieldId);
-            FieldStatistics stats = getOrCreateField(name);
-            if (stats == null) {
-                continue;
-            }
+            // Tracking limits must not determine whether a malformed child is accepted.
             int offset = VariantUtil.objectFieldValueOffset(value, 0, i);
-            stats.record(mapToDataTypeRoot(value, offset, VariantUtil.basicType(value, offset)));
+            FieldStatistics stats = getOrCreateField(name);
+            if (stats != null) {
+                stats.record(
+                        mapToDataTypeRoot(value, offset, VariantUtil.basicType(value, offset)));
+            }
         }
     }
 

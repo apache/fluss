@@ -46,13 +46,16 @@ import org.apache.fluss.utils.clock.ManualClock;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 
+import static org.apache.fluss.types.variant.VariantStatisticsCollector.DEFAULT_MAX_TRACKED_FIELDS;
 import static org.apache.fluss.utils.BytesUtils.toArray;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -70,7 +73,7 @@ class VariantShreddingAccumulatorTest {
 
     @ParameterizedTest
     @EnumSource(ArrowCompressionType.class)
-    void testFailedSamplingDoesNotAppendOrCountRow(ArrowCompressionType compression)
+    void testFailedSamplingDiscardsOnlyBatchStatistics(ArrowCompressionType compression)
             throws Exception {
         TableInfo table = tableInfo(compression);
         Cluster cluster = cluster(table);
@@ -82,19 +85,59 @@ class VariantShreddingAccumulatorTest {
             append(accumulator, cluster, table, 3, BOOLEAN);
             drainAndAssert(accumulator, cluster, table, null, TEXT, BOOLEAN);
 
-            // Only the third successful append should complete the sampling window.
+            // Neither of the accepted rows in the failed batch contributes to the next layout.
             append(accumulator, cluster, table, 4, TEXT);
             drainAndAssert(accumulator, cluster, table, null, TEXT);
+            append(accumulator, cluster, table, 5, TEXT);
+            append(accumulator, cluster, table, 6, TEXT);
+            drainAndAssert(accumulator, cluster, table, null, TEXT, TEXT);
 
             // A batch with a physical layout must also remain usable after a failed append.
-            append(accumulator, cluster, table, 5, TEXT);
-            assertThatThrownBy(() -> append(accumulator, cluster, table, 6, MISSING_DICTIONARY))
+            append(accumulator, cluster, table, 7, TEXT);
+            assertThatThrownBy(() -> append(accumulator, cluster, table, 8, MISSING_DICTIONARY))
                     .isInstanceOf(IndexOutOfBoundsException.class);
-            append(accumulator, cluster, table, 7, BOOLEAN);
+            append(accumulator, cluster, table, 9, BOOLEAN);
             drainAndAssert(accumulator, cluster, table, "x", TEXT, BOOLEAN);
         } finally {
             close(accumulator);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {DEFAULT_MAX_TRACKED_FIELDS - 1, DEFAULT_MAX_TRACKED_FIELDS})
+    void testInvalidOffsetsRejectedAtFieldLimit(int fieldCount) throws Exception {
+        TableInfo table = tableInfo(ArrowCompressionType.NONE);
+        Cluster cluster = cluster(table);
+        RecordAccumulator accumulator = accumulator(1, 64 * 1024, true);
+        Variant wide =
+                Variant.fromJson(
+                        IntStream.range(0, fieldCount)
+                                .mapToObj(i -> "\"a" + i + "\":true")
+                                .collect(Collectors.joining(",", "{", "}")));
+        try {
+            append(accumulator, cluster, table, 1, wide);
+            // Both names sort after all retained fields. A rejected row must not disable
+            // validation for subsequent appends, even if the collector is already full.
+            for (String name : Arrays.asList("y", "z")) {
+                Variant invalid = invalidChildOffset(name);
+                assertThatThrownBy(() -> append(accumulator, cluster, table, 2, invalid))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining("Invalid Variant child offset");
+            }
+            append(accumulator, cluster, table, 3, TEXT);
+            drainAndAssert(accumulator, cluster, table, null, wide, TEXT);
+            assertThat(accumulator.hasIncomplete()).isFalse();
+        } finally {
+            close(accumulator);
+        }
+    }
+
+    private static Variant invalidChildOffset(String name) {
+        Variant object = Variant.fromJson("{\"" + name + "\":true}");
+        byte[] value = object.value().clone();
+        // In this single-field object, point the child at the end of the payload.
+        value[3] = value[4];
+        return new Variant(object.metadata(), value);
     }
 
     @Test
