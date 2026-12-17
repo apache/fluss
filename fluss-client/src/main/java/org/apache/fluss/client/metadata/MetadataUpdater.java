@@ -58,12 +58,14 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.TimeoutException;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildCluster;
+import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildClusterAsync;
 import static org.apache.fluss.utils.ExceptionUtils.stripExecutionException;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -244,21 +246,36 @@ public class MetadataUpdater {
      * Returns the bucket count of the table or partition at {@code physicalTablePath} from the
      * coordinator, which reads it from ZooKeeper rather than from a tablet server's cache. Empty if
      * the path no longer resolves to {@code tableId} and {@code partitionId}, e.g. because it was
-     * dropped and re-created. The cached cluster is not updated.
+     * dropped and re-created. The cached cluster is not updated. The future may never complete, as
+     * RpcClient has no request timeout.
      */
-    public OptionalInt getBucketCountFromCoordinator(
-            PhysicalTablePath physicalTablePath, long tableId, @Nullable Long partitionId)
-            throws Exception {
+    public CompletableFuture<OptionalInt> getBucketCountFromCoordinator(
+            PhysicalTablePath physicalTablePath, long tableId, @Nullable Long partitionId) {
         TablePath tablePath = physicalTablePath.getTablePath();
         boolean partitioned = physicalTablePath.getPartitionName() != null;
-        Cluster coordinatorCluster =
-                sendMetadataRequestAndRebuildCluster(
+        return sendMetadataRequestAndRebuildClusterAsync(
                         newCoordinatorServerClient(),
                         true,
                         cluster,
                         Collections.singleton(tablePath),
                         partitioned ? Collections.singleton(physicalTablePath) : null,
-                        null);
+                        null)
+                .thenApply(
+                        coordinatorCluster ->
+                                bucketCount(
+                                        coordinatorCluster,
+                                        physicalTablePath,
+                                        tableId,
+                                        partitionId));
+    }
+
+    private static OptionalInt bucketCount(
+            Cluster coordinatorCluster,
+            PhysicalTablePath physicalTablePath,
+            long tableId,
+            @Nullable Long partitionId) {
+        TablePath tablePath = physicalTablePath.getTablePath();
+        boolean partitioned = physicalTablePath.getPartitionName() != null;
         Long currentPartitionId =
                 partitioned
                         ? coordinatorCluster.getPartitionId(physicalTablePath).orElse(null)

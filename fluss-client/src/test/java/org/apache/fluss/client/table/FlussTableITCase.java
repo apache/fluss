@@ -319,7 +319,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testLookupAfterTableDropped() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_lookup_after_table_dropped");
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_lookup_after_table_dropped");
         createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
 
         Table table = conn.getTable(tablePath);
@@ -341,7 +341,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
 
     @Test
     void testLookupAfterTableRecreated() throws Exception {
-        TablePath tablePath = TablePath.of("test_db_1", "test_lookup_after_table_recreated");
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_lookup_after_table_recreated");
         createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
 
         Table table = conn.getTable(tablePath);
@@ -366,8 +367,7 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @ValueSource(booleans = {false, true})
     void testLookupAfterPartitionedTableDropped(boolean recreate) throws Exception {
         TablePath tablePath =
-                TablePath.of(
-                        "test_db_1", "test_lookup_after_partitioned_table_dropped_" + recreate);
+                tableNames.tablePath("test_db_1", "test_lookup_after_partitioned_table_dropped");
         Schema schema =
                 Schema.newBuilder()
                         .column("dt", DataTypes.STRING())
@@ -407,7 +407,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     @Test
     void testWriteAfterTableRecreatedWithFewerBuckets() throws Exception {
         TablePath tablePath =
-                TablePath.of("test_db_1", "test_write_after_table_recreated_with_fewer_buckets");
+                tableNames.tablePath(
+                        "test_db_1", "test_write_after_table_recreated_with_fewer_buckets");
         createTable(
                 tablePath,
                 TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(4, "a").build(),

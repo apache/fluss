@@ -375,21 +375,29 @@ class MetadataUpdaterITCase {
             MetadataUpdater metadataUpdater = ((FlussConnection) connection).getMetadataUpdater();
 
             assertThat(
-                            metadataUpdater.getBucketCountFromCoordinator(
-                                    PhysicalTablePath.of(tablePath), tableId, null))
+                            metadataUpdater
+                                    .getBucketCountFromCoordinator(
+                                            PhysicalTablePath.of(tablePath), tableId, null)
+                                    .get())
                     .hasValue(3);
             assertThat(
-                            metadataUpdater.getBucketCountFromCoordinator(
-                                    partitionPath, tableId, partitionId))
+                            metadataUpdater
+                                    .getBucketCountFromCoordinator(
+                                            partitionPath, tableId, partitionId)
+                                    .get())
                     .hasValue(3);
             // A path that resolves to another table or partition, e.g. a re-created one.
             assertThat(
-                            metadataUpdater.getBucketCountFromCoordinator(
-                                    partitionPath, tableId + 1, partitionId))
+                            metadataUpdater
+                                    .getBucketCountFromCoordinator(
+                                            partitionPath, tableId + 1, partitionId)
+                                    .get())
                     .isEmpty();
             assertThat(
-                            metadataUpdater.getBucketCountFromCoordinator(
-                                    partitionPath, tableId, partitionId + 1))
+                            metadataUpdater
+                                    .getBucketCountFromCoordinator(
+                                            partitionPath, tableId, partitionId + 1)
+                                    .get())
                     .isEmpty();
         }
     }

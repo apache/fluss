@@ -41,6 +41,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 /** Testing class for metadata updater. */
@@ -57,8 +58,9 @@ public class TestingMetadataUpdater extends MetadataUpdater {
     private final TestCoordinatorGateway coordinatorGateway;
     private final Map<Integer, TestTabletServerGateway> tabletServerGatewayMap;
 
-    /** Table or partition -> its bucket count according to the coordinator. */
-    private final Map<PhysicalTablePath, Integer> coordinatorBucketCounts = new HashMap<>();
+    /** Table or partition -> the coordinator's answer for its bucket count. */
+    private final Map<PhysicalTablePath, CompletableFuture<OptionalInt>> coordinatorBucketCounts =
+            new HashMap<>();
 
     private int bucketLayoutChecks;
 
@@ -165,9 +167,9 @@ public class TestingMetadataUpdater extends MetadataUpdater {
         }
     }
 
-    /** Sets the bucket count the coordinator reports for the table or partition. */
+    /** Sets the coordinator's answer for the bucket count of the table or partition. */
     public synchronized void setCoordinatorBucketCount(
-            PhysicalTablePath physicalTablePath, int bucketCount) {
+            PhysicalTablePath physicalTablePath, CompletableFuture<OptionalInt> bucketCount) {
         coordinatorBucketCounts.put(physicalTablePath, bucketCount);
     }
 
@@ -176,11 +178,11 @@ public class TestingMetadataUpdater extends MetadataUpdater {
     }
 
     @Override
-    public synchronized OptionalInt getBucketCountFromCoordinator(
+    public synchronized CompletableFuture<OptionalInt> getBucketCountFromCoordinator(
             PhysicalTablePath physicalTablePath, long tableId, @Nullable Long partitionId) {
         bucketLayoutChecks++;
-        Integer bucketCount = coordinatorBucketCounts.get(physicalTablePath);
-        return bucketCount == null ? OptionalInt.empty() : OptionalInt.of(bucketCount);
+        return coordinatorBucketCounts.getOrDefault(
+                physicalTablePath, CompletableFuture.completedFuture(OptionalInt.empty()));
     }
 
     @Override

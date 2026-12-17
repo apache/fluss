@@ -84,6 +84,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
@@ -501,8 +502,7 @@ final class SenderTest {
                 (tableBucket, logEndOffset, error) -> future.complete(error),
                 metadataUpdater.getCluster());
 
-        // The cached layout shows a single bucket, so bucket 3 may never get a leader. The cache
-        // can be stale, so only the coordinator decides whether bucket 3 exists.
+        // The cached layout shows one bucket, but only the coordinator decides if bucket 3 exists.
         bucketCounts.put(TableOrPartition.ofPartition(staleBucket.getPartitionId()), 1);
         TableBucket currentBucket = new TableBucket(tableInfo.getTableId(), 21L, 0);
         metadataUpdater.updateCluster(
@@ -510,7 +510,11 @@ final class SenderTest {
                         tableInfo,
                         Collections.singletonMap(partitionPath, currentBucket),
                         bucketCounts));
-        metadataUpdater.setCoordinatorBucketCount(partitionPath, bucketExists ? 4 : 1);
+        CompletableFuture<OptionalInt> coordinatorBucketCount = new CompletableFuture<>();
+        metadataUpdater.setCoordinatorBucketCount(partitionPath, coordinatorBucketCount);
+        sender.runOnce();
+        assertThat(future).isNotDone();
+        coordinatorBucketCount.complete(OptionalInt.of(bucketExists ? 4 : 1));
         sender.runOnce();
         assertThat(metadataUpdater.bucketLayoutChecks()).isEqualTo(1);
         if (bucketExists) {

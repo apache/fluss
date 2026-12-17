@@ -51,6 +51,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -101,6 +102,30 @@ public class MetadataUtils {
             @Nullable Collection<PhysicalTablePath> tablePartitions,
             @Nullable Collection<Long> tablePartitionIds)
             throws ExecutionException, InterruptedException, TimeoutException {
+        // TODO currently, we don't have timeout logic in RpcClient, it will let the get() block
+        // forever. So we time out here
+        return sendMetadataRequestAndRebuildClusterAsync(
+                        gateway,
+                        partialUpdate,
+                        originCluster,
+                        tablePaths,
+                        tablePartitions,
+                        tablePartitionIds)
+                .get(30, TimeUnit.SECONDS);
+    }
+
+    /**
+     * Like {@link #sendMetadataRequestAndRebuildCluster(AdminReadOnlyGateway, boolean, Cluster,
+     * Set, Collection, Collection)}, but without waiting. The future may never complete, as
+     * RpcClient has no request timeout.
+     */
+    public static CompletableFuture<Cluster> sendMetadataRequestAndRebuildClusterAsync(
+            AdminReadOnlyGateway gateway,
+            boolean partialUpdate,
+            Cluster originCluster,
+            @Nullable Set<TablePath> tablePaths,
+            @Nullable Collection<PhysicalTablePath> tablePartitions,
+            @Nullable Collection<Long> tablePartitionIds) {
         MetadataRequest metadataRequest =
                 ClientRpcMessageUtils.makeMetadataRequest(
                         tablePaths, tablePartitions, tablePartitionIds);
@@ -174,10 +199,7 @@ public class MetadataUtils {
                                     newBucketCountEpochByTableId,
                                     newTableMetadata.indexes,
                                     newTableMetadata.indexLocations);
-                        })
-                .get(30, TimeUnit.SECONDS); // TODO currently, we don't have timeout logic in
-        // RpcClient, it will let the get() block forever. So we
-        // time out here
+                        });
     }
 
     private static NewTableMetadata getTableMetadataToUpdate(

@@ -925,20 +925,13 @@ public final class RecordAccumulator {
         if (context == null) {
             return false;
         }
-        boolean beyondBucketCount = false;
         synchronized (context) {
-            for (Map.Entry<Integer, Deque<WriteBatch>> entry : context.batches.entrySet()) {
-                if (entry.getKey() >= bucketCount) {
-                    synchronized (entry.getValue()) {
-                        beyondBucketCount |= !entry.getValue().isEmpty();
-                    }
-                }
+            if (!hasOutOfRangeBatches(context, bucketCount)) {
+                return false;
             }
         }
-        if (beyondBucketCount) {
-            abortBatchesWithStaleBucketCount(context, tableId, bucketCount);
-        }
-        return beyondBucketCount;
+        abortBatchesWithStaleBucketCount(context, tableId, bucketCount);
+        return true;
     }
 
     /**
