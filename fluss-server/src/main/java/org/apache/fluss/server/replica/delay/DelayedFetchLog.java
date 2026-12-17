@@ -21,7 +21,6 @@ package org.apache.fluss.server.replica.delay;
  * Software Foundation (ASF) under the Apache License, Version 2.0. See the NOTICE file distributed with this work for
  * additional information regarding copyright ownership. */
 
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.TableBucket;
@@ -127,18 +126,25 @@ public class DelayedFetchLog extends DelayedOperation {
             FetchBucketStatus fetchBucketStatus = entry.getValue();
             LogOffsetMetadata fetchOffset = fetchBucketStatus.startOffsetMetadata;
             try {
-                if (!fetchBucketStatus.previousFetchLogResultForBucket.fetchFromRemote()
-                        && fetchOffset != LogOffsetMetadata.UNKNOWN_OFFSET_METADATA) {
+                if (!fetchBucketStatus.previousFetchLogResultForBucket.fetchFromRemote()) {
                     Replica replica = replicaManager.getReplicaOrException(tb);
-                    LogOffsetSnapshot logOffsetSnapshot =
-                            replica.fetchOffsetSnapshot(params.fetchOnlyLeader());
-                    LogOffsetMetadata endOffset;
-                    if (params.isolation() == FetchIsolation.LOG_END) {
-                        endOffset = logOffsetSnapshot.logEndOffset;
-                    } else if (params.isolation() == FetchIsolation.HIGH_WATERMARK) {
-                        endOffset = logOffsetSnapshot.highWatermark;
-                    } else {
-                        throw new FlussRuntimeException("Unknown fetch isolation.");
+                    if (fetchOffset == LogOffsetMetadata.UNKNOWN_OFFSET_METADATA) {
+                        // A remote-only range has no local position for the byte calculation.
+                        if (params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK
+                                && replica.fetchHighWatermark(params)
+                                        > fetchBucketStatus.fetchReqInfo.getFetchOffset()) {
+                            return forceComplete();
+                        }
+                        continue;
+                    }
+                    LogOffsetSnapshot snapshot = replica.fetchOffsetSnapshot(params);
+                    LogOffsetMetadata endOffset =
+                            params.isolation() == FetchIsolation.LOG_END
+                                    ? snapshot.logEndOffset
+                                    : snapshot.highWatermark;
+                    if (params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK
+                            && endOffset.getMessageOffset() <= fetchOffset.getMessageOffset()) {
+                        continue;
                     }
 
                     // Go directly to the check for Case E if the log offsets are the same. If

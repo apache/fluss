@@ -30,6 +30,7 @@ import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
@@ -925,6 +926,57 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     @Test
+    void testDropLastSyncRestoresCommittedSnapshot(@TempDir File dir) throws Exception {
+        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
+        Replica replica = indexedLeader(context, IndexVisibility.SYNC, false, 2);
+        replica.updateAllIndexAckedOffset(1L);
+        completeIndexedSnapshot(context, replica, 2L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
+        dropOnlyIndex(replica);
+        replica.updateIndexProgress(2L, 2L);
+        assertThat(replica.hasIndexes()).isFalse();
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(2L);
+    }
+
+    @Test
+    void testDropIndexBeforePromotion(@TempDir File dir) throws Exception {
+        Replica replica =
+                indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.SYNC, false);
+        makeKvReplicaAsFollower(replica, 1);
+        assertThat(replica.hasIndexes()).isTrue();
+        dropOnlyIndex(replica);
+        replica.updateFollowerWatermarks(0L, 2L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
+        makeKvReplicaAsLeader(replica, 2);
+        assertThat(replica.isLeader()).isTrue();
+        assertThat(replica.hasIndexes()).isFalse();
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
+    }
+
+    private void dropOnlyIndex(Replica replica) {
+        TableInfo original = replica.getTableInfo();
+        Schema schema = original.getSchema();
+        Schema dropped =
+                schema.withoutIndexes(
+                        Collections.singleton(schema.getIndexes().get(0).getIndexName()));
+        replica.updateTableInfo(
+                TableInfo.of(
+                        original.getTablePath(),
+                        original.getTableId(),
+                        original.getSchemaId() + 1,
+                        TableDescriptor.builder(original.toTableDescriptor())
+                                .schema(dropped)
+                                .build(),
+                        original.getRemoteDataDir(),
+                        0,
+                        1));
+        replica.updateTableInfo(original);
+    }
+
+    @Test
     void testSyncOnlyAdvanceDoesNotReleaseWalOrSurviveDemotion(@TempDir File dir) throws Exception {
         Replica replica =
                 indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.SYNC, false);
@@ -953,10 +1005,16 @@ final class ReplicaTest extends ReplicaTestBase {
                     new TestSnapshotContext(dir.getPath()) {
                         @Override
                         public CompletedKvSnapshotCommitter getCompletedSnapshotReporter() {
-                            return (snapshot, coordinator, leader, previous) -> {
-                                testKvSnapshotStore.commitKvSnapshot(
-                                        snapshot, coordinator, leader, previous);
+                            return (snapshot, coordinator, leader, previous, syncOffset) -> {
+                                long retain =
+                                        testKvSnapshotStore.commitKvSnapshot(
+                                                snapshot,
+                                                coordinator,
+                                                leader,
+                                                previous,
+                                                syncOffset);
                                 release.await(10, TimeUnit.SECONDS);
+                                return retain;
                             };
                         }
 

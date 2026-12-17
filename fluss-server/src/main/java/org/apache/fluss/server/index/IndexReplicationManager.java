@@ -45,7 +45,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -179,7 +178,7 @@ public final class IndexReplicationManager implements AutoCloseable {
         if (closed) {
             return null;
         }
-        Map<String, IndexReplicationMetricGroup.Source> metricSources = new HashMap<>();
+        Map<String, IndexReplicationMetricGroup.Source> metricSources = new ConcurrentHashMap<>();
         AtomicReference<IndexReplicator> replicatorRef = new AtomicReference<>();
         LogRecordReadContext context = null;
         try {
@@ -212,13 +211,22 @@ public final class IndexReplicationManager implements AutoCloseable {
                             clock,
                             this::onRetry,
                             maxTransportRequestBytes,
+                            source -> {
+                                if (metricSources.values().remove(source)) {
+                                    tableMetrics.removeIndexReplicationSource(source);
+                                }
+                            },
                             () -> {
                                 try {
                                     unregister(replicatorRef.get());
                                 } finally {
-                                    metricSources
-                                            .values()
-                                            .forEach(tableMetrics::removeIndexReplicationSource);
+                                    metricSources.forEach(
+                                            (name, source) -> {
+                                                if (metricSources.remove(name, source)) {
+                                                    tableMetrics.removeIndexReplicationSource(
+                                                            source);
+                                                }
+                                            });
                                 }
                             });
             replicatorRef.set(replicator);

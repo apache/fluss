@@ -193,6 +193,13 @@ pub struct AlterTableRequest {
     pub modify_columns: ::prost::alloc::vec::Vec<PbModifyColumn>,
     #[prost(message, optional, tag = "8")]
     pub modify_bucket_count: ::core::option::Option<PbModifyBucketCount>,
+    #[prost(message, repeated, tag = "9")]
+    pub drop_indexes: ::prost::alloc::vec::Vec<PbDropIndex>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbDropIndex {
+    #[prost(string, required, tag = "1")]
+    pub index_name: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbModifyBucketCount {
@@ -363,6 +370,8 @@ pub struct FetchLogRequest {
     pub min_bytes: ::core::option::Option<i32>,
     #[prost(int32, optional, tag = "6")]
     pub read_preference: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FetchLogResponse {
@@ -731,9 +740,14 @@ pub struct CommitKvSnapshotRequest {
     /// The recovery snapshot this commit expects to replace (CAS precondition).
     #[prost(int64, optional, tag = "4")]
     pub previous_recovery_snapshot_id: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub sync_index_acked_offset: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CommitKvSnapshotResponse {}
+pub struct CommitKvSnapshotResponse {
+    #[prost(int64, optional, tag = "1")]
+    pub min_retained_snapshot_log_offset: ::core::option::Option<i64>,
+}
 /// notify the log offset about kv snapshot
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NotifyKvSnapshotOffsetRequest {
@@ -756,6 +770,8 @@ pub struct GetLatestKvSnapshotsRequest {
     pub table_path: PbTablePath,
     #[prost(string, optional, tag = "2")]
     pub partition_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int32, optional, tag = "3")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLatestKvSnapshotsResponse {

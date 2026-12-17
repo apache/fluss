@@ -24,6 +24,7 @@ import org.apache.fluss.record.FileLogProjection;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import javax.annotation.Nullable;
 
@@ -105,10 +106,33 @@ public final class FetchParams {
             long maxWaitMs,
             @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
             FetchLogReadPreference readPreference) {
+        this(
+                replicaId,
+                fetchOnlyLeader,
+                maxFetchBytes,
+                minFetchBytes,
+                maxWaitMs,
+                tableFilterInfoMap,
+                readPreference,
+                ReadMode.HIGH_WATERMARK);
+    }
+
+    FetchParams(
+            int replicaId,
+            boolean fetchOnlyLeader,
+            int maxFetchBytes,
+            int minFetchBytes,
+            long maxWaitMs,
+            @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
+            FetchLogReadPreference readPreference,
+            ReadMode readMode) {
         this.replicaId = replicaId;
         this.fetchOnlyLeader = fetchOnlyLeader;
         this.maxFetchBytes = maxFetchBytes;
-        this.fetchIsolation = FetchIsolation.of(replicaId >= 0);
+        this.fetchIsolation =
+                readMode == ReadMode.SYNC_INDEX_WATERMARK && replicaId < 0
+                        ? FetchIsolation.SYNC_INDEX_WATERMARK
+                        : FetchIsolation.of(replicaId >= 0);
         this.minOneMessage = true;
         this.fetchOffset = -1;
         this.minFetchBytes = minFetchBytes;
@@ -250,6 +274,7 @@ public final class FetchParams {
                 && maxFetchBytes == that.maxFetchBytes
                 && minFetchBytes == that.minFetchBytes
                 && maxWaitMs == that.maxWaitMs
+                && fetchIsolation == that.fetchIsolation
                 && readPreference == that.readPreference
                 && Objects.equals(tableFilterInfoMap, that.tableFilterInfoMap);
     }
@@ -257,6 +282,7 @@ public final class FetchParams {
     @Override
     public int hashCode() {
         return Objects.hash(
+                fetchIsolation,
                 replicaId,
                 maxFetchBytes,
                 minFetchBytes,

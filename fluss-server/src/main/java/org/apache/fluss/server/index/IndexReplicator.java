@@ -18,6 +18,7 @@
 package org.apache.fluss.server.index;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.RecordTooLargeException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.LogRecordBatch;
@@ -41,9 +42,12 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -76,10 +80,11 @@ public final class IndexReplicator implements AutoCloseable {
     private final Runnable wakeup;
     private final Runnable onRetry;
     private final Runnable onClose;
+    private final Consumer<IndexReplicationMetricGroup.Source> onIndexRemoved;
     private final Object lifecycleLock = new Object();
     private final ConcurrentLinkedQueue<CompletedWindow> completedWindows =
             new ConcurrentLinkedQueue<>();
-    final List<IndexReplicationState> indexes;
+    private volatile ImmutableList<IndexReplicationState> indexes;
     final IndexReplicationRetryState sourceRetry;
     private long sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
 
@@ -105,6 +110,7 @@ public final class IndexReplicator implements AutoCloseable {
             Clock clock,
             Runnable onRetry,
             long maxTransportRequestBytes,
+            Consumer<IndexReplicationMetricGroup.Source> onIndexRemoved,
             Runnable onClose) {
         sourceReader = reader;
         this.sendBuffer = sendBuffer;
@@ -115,6 +121,7 @@ public final class IndexReplicator implements AutoCloseable {
         this.wakeup = wakeup;
         this.onRetry = onRetry;
         this.onClose = onClose;
+        this.onIndexRemoved = onIndexRemoved;
         this.maxTransportRequestBytes = maxTransportRequestBytes;
         sourceRetry = new IndexReplicationRetryState(backoff, clock);
         ImmutableList.Builder<IndexReplicationState> states = ImmutableList.builder();
@@ -182,12 +189,90 @@ public final class IndexReplicator implements AutoCloseable {
         }
     }
 
+    /** Removes dropped indexes without interrupting replication of the remaining indexes. */
+    public RetirementResult retireIndexes(Set<String> droppedIndexNames) {
+        List<IndexReplicationState> removed = new ArrayList<>();
+        RetirementResult result;
+        try {
+            synchronized (lifecycleLock) {
+                if (closed) {
+                    return new RetirementResult(true, -1L, -1L);
+                }
+                List<IndexReplicationState> kept = new ArrayList<>();
+                for (IndexReplicationState state : indexes) {
+                    if (droppedIndexNames.contains(state.encoder.indexTable.getIndexName())) {
+                        state.retired = true;
+                        removed.add(state);
+                    } else {
+                        kept.add(state);
+                    }
+                }
+                if (!removed.isEmpty()) {
+                    indexes = ImmutableList.copyOf(kept);
+                    if (sourceFailureOffset != NO_SOURCE_FAILURE_OFFSET
+                            && (indexes.isEmpty()
+                                    || getAllIndexAckedOffset() > sourceFailureOffset)) {
+                        sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
+                        sourceRetry.reset();
+                    }
+                    retireWindows(removed);
+                    prunePendingRead();
+                }
+                result =
+                        new RetirementResult(
+                                indexes.isEmpty(),
+                                getSyncIndexAckedOffset(),
+                                getAllIndexAckedOffset());
+            }
+        } finally {
+            for (IndexReplicationState state : removed) {
+                onIndexRemoved.accept(state.metrics);
+            }
+        }
+        if (!removed.isEmpty() && !result.isEmpty()) {
+            wakeup();
+        }
+        return result;
+    }
+
+    private void prunePendingRead() {
+        PendingRead pending = pendingRead;
+        if (pending == null) {
+            return;
+        }
+        if (pending.blocked != null) {
+            pending.blocked.keySet().removeIf(state -> state.retired);
+        }
+        ReadPlan plan = pending.plan;
+        List<IndexReplicationState> active =
+                plan.indexes.stream().filter(state -> !state.retired).collect(Collectors.toList());
+        if (active.isEmpty()) {
+            coordinator.removeReplicatorWaits(this);
+            releaseReadSlot();
+        } else if (pending.blocked != null && pending.blocked.isEmpty()) {
+            pending.blocked = null;
+            coordinator.finishCapacityTurn(this, false);
+            releaseReadSlot();
+        } else if (active.size() != plan.indexes.size()) {
+            pending.plan = new ReadPlan(plan.startOffset, plan.endOffset, active, plan.isRetry);
+        }
+    }
+
     private void closeResources() {
         completedWindows.clear();
         coordinator.removeReplicatorWaits(this);
         releaseReadSlot();
+        retireWindows(indexes);
+        try {
+            sourceReader.close();
+        } finally {
+            readContext.close();
+        }
+    }
+
+    private void retireWindows(List<IndexReplicationState> states) {
         List<IndexReplicationWindow> retiring = new ArrayList<>();
-        for (IndexReplicationState state : indexes) {
+        for (IndexReplicationState state : states) {
             IndexReplicationWindow window = state.inFlightWindow;
             if (window != null) {
                 state.inFlightWindow = null;
@@ -199,11 +284,11 @@ public final class IndexReplicator implements AutoCloseable {
         if (!retiring.isEmpty()) {
             sendBuffer.removeWindowBatches(retiring);
         }
-        try {
-            sourceReader.close();
-        } finally {
-            readContext.close();
-        }
+    }
+
+    @VisibleForTesting
+    IndexReplicationRetryState indexRetry(int position) {
+        return indexes.get(position).retry;
     }
 
     TableBucket sourceBucket() {
@@ -526,8 +611,9 @@ public final class IndexReplicator implements AutoCloseable {
 
     private long minimumOffset(boolean syncOnly) {
         long minimum = Long.MAX_VALUE;
-        for (int i = 0; i < indexes.size(); i++) {
-            IndexReplicationState state = indexes.get(i);
+        ImmutableList<IndexReplicationState> snapshot = indexes;
+        for (int i = 0; i < snapshot.size(); i++) {
+            IndexReplicationState state = snapshot.get(i);
             if (!syncOnly || state.encoder.isSync()) {
                 minimum = Math.min(minimum, state.ackedOffset);
             }
@@ -682,7 +768,7 @@ public final class IndexReplicator implements AutoCloseable {
         CompletedWindow completed;
         while ((completed = completedWindows.poll()) != null) {
             IndexReplicationState state = completed.state;
-            if (state.inFlightWindow == completed.window) {
+            if (!state.retired && state.inFlightWindow == completed.window) {
                 applyWindowCompletion(state, completed.window, completed.bytes);
             }
         }
@@ -708,7 +794,36 @@ public final class IndexReplicator implements AutoCloseable {
         }
     }
 
-    final class IndexReplicationState {
+    /** Acknowledgement boundaries of the indexes left after retirement. */
+    public static final class RetirementResult {
+        private final boolean empty;
+        private final long syncAckedOffset;
+        private final long allAckedOffset;
+
+        private RetirementResult(boolean empty, long syncAckedOffset, long allAckedOffset) {
+            this.empty = empty;
+            this.syncAckedOffset = syncAckedOffset;
+            this.allAckedOffset = allAckedOffset;
+        }
+
+        /** Returns whether no active indexes remain. */
+        public boolean isEmpty() {
+            return empty;
+        }
+
+        /** Returns the minimum SYNC offset, or -1 if none remain. */
+        public long syncAckedOffset() {
+            return syncAckedOffset;
+        }
+
+        /** Returns the minimum active offset, or -1 if none remain. */
+        public long allAckedOffset() {
+            return allAckedOffset;
+        }
+    }
+
+    private final class IndexReplicationState {
+        boolean retired;
         final IndexReplicationEncoder encoder;
         final IndexReplicationRetryState retry;
         volatile long ackedOffset;
@@ -787,7 +902,7 @@ public final class IndexReplicator implements AutoCloseable {
     }
 
     private static final class PendingRead {
-        private final ReadPlan plan;
+        private ReadPlan plan;
         private final CompletableFuture<ReadResult> future;
         private final int readTargetBytes;
         // Retain the original WAL input and retry blocked indexes in plan order.

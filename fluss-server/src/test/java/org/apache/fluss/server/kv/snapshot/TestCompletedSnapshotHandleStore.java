@@ -53,6 +53,17 @@ public class TestCompletedSnapshotHandleStore implements CompletedSnapshotHandle
     }
 
     @Override
+    public int commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle handle,
+            Long syncId,
+            Long previousId,
+            int leaderEpoch)
+            throws Exception {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
@@ -60,7 +71,8 @@ public class TestCompletedSnapshotHandleStore implements CompletedSnapshotHandle
             int expectedLeaderEpoch) {}
 
     @Override
-    public void remove(TableBucket tableBucket, long snapshotId) throws Exception {}
+    public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+            throws Exception {}
 
     @Override
     public Optional<CompletedSnapshotHandle> get(TableBucket tableBucket, long snapshotId)

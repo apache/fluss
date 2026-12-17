@@ -85,6 +85,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -628,41 +629,152 @@ public class MetadataManager {
                 target);
     }
 
+    /** Drops the named indexes together. The ignore flag applies only to the table. */
+    public void dropIndexes(
+            TablePath tablePath,
+            List<String> indexNames,
+            boolean ignoreIfNotExists,
+            int coordinatorZkVersion) {
+        if (indexNames == null || indexNames.isEmpty()) {
+            throw new InvalidAlterTableException("At least one index name is required.");
+        }
+        Set<String> names = new HashSet<>();
+        for (String name : indexNames) {
+            if (name == null || name.trim().isEmpty()) {
+                throw new InvalidAlterTableException("Index name must not be blank.");
+            }
+            if (!names.add(name)) {
+                throw new InvalidAlterTableException("Duplicate index name: " + name);
+            }
+        }
+        inLock(
+                partitionRegistrationLock,
+                () -> dropIndexesLocked(tablePath, names, ignoreIfNotExists, coordinatorZkVersion));
+    }
+
+    private void dropIndexesLocked(
+            TablePath tablePath,
+            Set<String> indexNames,
+            boolean ignoreIfNotExists,
+            int coordinatorZkVersion) {
+        int attempt = 0;
+        while (true) {
+            try {
+                ZooKeeperClient.VersionedData<TableRegistration> table =
+                        getTableRegistrationWithVersion(tablePath);
+                SchemaInfo current = getLatestSchema(tablePath);
+                Set<String> existing = new HashSet<>();
+                current.getSchema()
+                        .getIndexes()
+                        .forEach(index -> existing.add(index.getIndexName()));
+                for (String name : indexNames) {
+                    if (!existing.contains(name)) {
+                        throw new InvalidAlterTableException(
+                                "Index '" + name + "' does not exist on table " + tablePath + ".");
+                    }
+                }
+                Map<String, Integer> versions = new HashMap<>();
+                for (String name : indexNames) {
+                    ZooKeeperClient.VersionedData<IndexRegistration> index =
+                            zookeeperClient
+                                    .getIndexRegistrationWithVersion(tablePath, name)
+                                    .orElseThrow(
+                                            () ->
+                                                    new KeeperException.NoNodeException(
+                                                            "Index " + name + " on " + tablePath));
+                    // The lock prevents local drop/recreate between reads. Reject stale
+                    // registrations from another coordinator epoch as well.
+                    if (index.data().getMainTableId() != table.data().tableId) {
+                        throw new InvalidAlterTableException(
+                                "Index '" + name + "' does not belong to table " + tablePath + ".");
+                    }
+                    versions.put(name, index.zkVersion());
+                }
+                zookeeperClient.dropIndexes(
+                        tablePath,
+                        table.zkVersion(),
+                        current.getSchemaId() + 1,
+                        current.getSchema().withoutIndexes(indexNames),
+                        versions,
+                        coordinatorZkVersion);
+                return;
+            } catch (TableNotExistException missing) {
+                if (ignoreIfNotExists) {
+                    return;
+                }
+                throw missing;
+            } catch (KeeperException.NoNodeException | SchemaNotExistException missing) {
+                if (!isTablePresent(tablePath)) {
+                    if (ignoreIfNotExists) {
+                        return;
+                    }
+                    throw new TableNotExistException(
+                            "Table " + tablePath + " does not exist.", missing);
+                }
+                retryAlterOrThrow(tablePath, ++attempt, missing);
+            } catch (KeeperException.BadVersionException
+                    | KeeperException.NodeExistsException conflict) {
+                retryAlterOrThrow(tablePath, ++attempt, conflict);
+            } catch (RuntimeException failure) {
+                throw failure;
+            } catch (Exception failure) {
+                throw new FlussRuntimeException(
+                        "Failed to drop indexes on table " + tablePath, failure);
+            }
+        }
+    }
+
     public void alterTableSchema(
             TablePath tablePath,
             List<TableChange> schemaChanges,
             boolean ignoreIfNotExists,
             FlussPrincipal flussPrincipal)
             throws TableNotExistException, TableNotPartitionedException {
+        int attempt = 0;
+        Long lakeSyncedTableId = null;
         try {
+            while (true) {
+                TableInfo table = getTable(tablePath);
+                TableDescriptor tableDescriptor = table.toTableDescriptor();
 
-            TableInfo table = getTable(tablePath);
-            TableDescriptor tableDescriptor = table.toTableDescriptor();
+                // validate the table column changes
+                if (!schemaChanges.isEmpty()) {
+                    Schema newSchema =
+                            SchemaUpdate.applySchemaChanges(table.getSchema(), schemaChanges);
+                    validateAlterTableSchema(table, newSchema);
+                    LakeCatalog.Context lakeCatalogContext =
+                            new CoordinatorService.DefaultLakeCatalogContext(
+                                    false,
+                                    table.getLakeTablePath(),
+                                    flussPrincipal,
+                                    tableDescriptor,
+                                    TableDescriptor.builder(tableDescriptor)
+                                            .schema(newSchema)
+                                            .build());
+                    // Lake First: sync to Lake before updating Fluss schema
+                    if (!Objects.equals(lakeSyncedTableId, table.getTableId())) {
+                        syncSchemaChangesToLake(
+                                tablePath, table, schemaChanges, lakeCatalogContext);
+                        lakeSyncedTableId = table.getTableId();
+                    }
 
-            // validate the table column changes
-            if (!schemaChanges.isEmpty()) {
-                Schema newSchema =
-                        SchemaUpdate.applySchemaChanges(table.getSchema(), schemaChanges);
-                validateAlterTableSchema(table, newSchema);
-                LakeCatalog.Context lakeCatalogContext =
-                        new CoordinatorService.DefaultLakeCatalogContext(
-                                false,
-                                table.getLakeTablePath(),
-                                flussPrincipal,
-                                tableDescriptor,
-                                TableDescriptor.builder(tableDescriptor).schema(newSchema).build());
-                // Lake First: sync to Lake before updating Fluss schema
-                syncSchemaChangesToLake(tablePath, table, schemaChanges, lakeCatalogContext);
-
-                // Update Fluss schema (ZK) after Lake sync succeeds
-                if (!newSchema.equals(table.getSchema())) {
-                    zookeeperClient.registerSchema(tablePath, newSchema, table.getSchemaId() + 1);
-                } else {
-                    LOG.info(
-                            "Skipping schema evolution for table {} because the column(s) to add {} already exist.",
-                            tablePath,
-                            schemaChanges);
+                    // Update Fluss schema (ZK) after Lake sync succeeds
+                    if (!newSchema.equals(table.getSchema())) {
+                        try {
+                            zookeeperClient.registerSchema(
+                                    tablePath, newSchema, table.getSchemaId() + 1);
+                        } catch (KeeperException.NodeExistsException conflict) {
+                            retryAlterOrThrow(tablePath, ++attempt, conflict);
+                            continue;
+                        }
+                    } else {
+                        LOG.info(
+                                "Skipping schema evolution for table {} because the column(s) to add {} already exist.",
+                                tablePath,
+                                schemaChanges);
+                    }
                 }
+                return;
             }
         } catch (Exception e) {
             if (e instanceof TableNotExistException) {
@@ -938,7 +1050,7 @@ public class MetadataManager {
         if (attempt >= MAX_ALTER_TABLE_RETRIES) {
             throw new FlussRuntimeException(
                     String.format(
-                            "Failed to alter table properties for %s after %d retries "
+                            "Failed to alter table %s after %d retries "
                                     + "due to concurrent metadata changes; please retry.",
                             tablePath, attempt),
                     cause);

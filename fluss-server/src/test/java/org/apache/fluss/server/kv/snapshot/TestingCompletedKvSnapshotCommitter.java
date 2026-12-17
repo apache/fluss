@@ -41,17 +41,19 @@ public class TestingCompletedKvSnapshotCommitter implements CompletedKvSnapshotC
             new HashMap<>();
 
     @Override
-    public void commitKvSnapshot(
+    public long commitKvSnapshot(
             CompletedSnapshot snapshot,
             int coordinatorEpoch,
             int bucketLeaderEpoch,
-            Long previousRecoverySnapshotId) {
+            Long previousRecoverySnapshotId,
+            long syncOffset) {
         snapshots
                 .computeIfAbsent(snapshot.getTableBucket(), k -> new LinkedBlockingDeque<>())
                 .add(snapshot);
         bucketSnapshotLeaderEpoch
                 .computeIfAbsent(snapshot.getTableBucket(), k -> new HashMap<>())
                 .put(snapshot.getSnapshotID(), bucketLeaderEpoch);
+        return syncOffset < 0 ? snapshot.getLogOffset() : 0L;
     }
 
     public CompletedSnapshot waitUntilSnapshotComplete(

@@ -42,6 +42,7 @@ import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.IndexTableInfo;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -1473,11 +1474,24 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         System.currentTimeMillis(),
                         oldTableInfo.getBucketCountEpoch()));
 
-        updateTabletServerMetadataCache(
-                new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
-                tableId,
-                null,
-                null);
+        coordinatorRequestBatch.newBatch();
+        Set<Integer> serverIds = coordinatorContext.getLiveTabletServers().keySet();
+        coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                serverIds, tableId, null, Collections.emptySet());
+        Set<String> removed = new HashSet<>();
+        oldTableInfo.getSchema().getIndexes().forEach(index -> removed.add(index.getIndexName()));
+        schemaInfo.getSchema().getIndexes().forEach(index -> removed.remove(index.getIndexName()));
+        if (!removed.isEmpty()) {
+            for (long indexId : coordinatorContext.getIndexTableIds(tableId)) {
+                TableInfo indexTable = coordinatorContext.getTableInfoById(indexId);
+                if (indexTable instanceof IndexTableInfo
+                        && removed.contains(((IndexTableInfo) indexTable).getIndexName())) {
+                    coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                            serverIds, indexId, null, Collections.emptySet());
+                }
+            }
+        }
+        coordinatorRequestBatch.sendUpdateMetadataRequest();
     }
 
     private void processTableRegistrationChange(TableRegistrationChangeEvent event) {
@@ -2972,6 +2986,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
         boolean hasIndexes = tableInfo != null && !tableInfo.getSchema().getIndexes().isEmpty();
+        boolean sync =
+                hasIndexes
+                        && tableInfo.getSchema().getIndexes().stream()
+                                .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2986,6 +3004,22 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         // this involves IO operation (ZK), so we do it in ioExecutor
                         Long previousRecoverySnapshotId =
                                 event.getAddCompletedSnapshotData().getPreviousRecoverySnapshotId();
+                        if (sync) {
+                            Long progress =
+                                    event.getAddCompletedSnapshotData().getSyncIndexAckedOffset();
+                            long retainOffset =
+                                    completedSnapshotStore.addSyncSnapshot(
+                                            completedSnapshot,
+                                            previousRecoverySnapshotId,
+                                            event.getBucketLeaderEpoch(),
+                                            progress == null
+                                                    ? zooKeeperClient.getSyncSnapshotOffset(tb)
+                                                    : progress);
+                            callback.complete(
+                                    new CommitKvSnapshotResponse()
+                                            .setMinRetainedSnapshotLogOffset(retainOffset));
+                            return;
+                        }
                         completedSnapshotStore.add(
                                 completedSnapshot,
                                 previousRecoverySnapshotId,

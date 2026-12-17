@@ -25,7 +25,6 @@ import org.apache.fluss.config.ConfigurationUtils;
 import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.exception.BulkLoadConflictException;
 import org.apache.fluss.exception.CoordinatorEpochFencedException;
-import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
@@ -61,6 +60,7 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.RebalanceTask;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
 import org.apache.fluss.server.zk.data.ResourceAcl;
 import org.apache.fluss.server.zk.data.ServerTags;
@@ -151,7 +151,6 @@ import static java.util.stream.Collectors.toMap;
 import static org.apache.fluss.metadata.ResolvedPartitionSpec.fromPartitionName;
 import static org.apache.fluss.server.zk.ZooKeeperOp.multiRequest;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * This class includes methods for write/read various metadata (leader address, tablet server
@@ -200,7 +199,6 @@ public class ZooKeeperClient implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ZooKeeperClient.class);
     public static final int UNKNOWN_VERSION = -2;
     private static final int MAX_BATCH_SIZE = 1024;
-    private static final int MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS = 3;
     private static final int DEFAULT_SCHEMA_ID = 1;
 
     private final CuratorFrameworkWithUnhandledErrorListener curatorFrameworkWrapper;
@@ -893,6 +891,32 @@ public class ZooKeeperClient implements AutoCloseable {
         return getOrEmpty(ZkData.IndexZNode.path(path, name)).map(ZkData.IndexZNode::decode);
     }
 
+    /** Reads an index registration and its version together. */
+    public Optional<VersionedData<IndexRegistration>> getIndexRegistrationWithVersion(
+            TablePath path, String name) throws Exception {
+        return getVersionedData(ZkData.IndexZNode.path(path, name), ZkData.IndexZNode::decode);
+    }
+
+    /** Publishes a schema and removes its dropped index registrations atomically. */
+    public void dropIndexes(
+            TablePath tablePath,
+            int expectedTableZkVersion,
+            int nextSchemaId,
+            Schema nextSchema,
+            Map<String, Integer> indexZkVersions,
+            int coordinatorEpochVersion)
+            throws Exception {
+        ZkIndexOperations.dropIndexes(
+                this,
+                zkOp,
+                tablePath,
+                expectedTableZkVersion,
+                nextSchemaId,
+                nextSchema,
+                indexZkVersions,
+                coordinatorEpochVersion);
+    }
+
     /** Reads existing registrations for the indexes declared in the schema. */
     public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath, Schema schema)
             throws Exception {
@@ -1384,77 +1408,19 @@ public class ZooKeeperClient implements AutoCloseable {
 
     /** Reads baselines in a single pipeline. Failed reads are omitted from the result. */
     public Map<Long, PartitionTombstone> getPartitionTombstones(Map<Long, TablePath> tables) {
-        Map<String, Long> idsByPath = new HashMap<>();
-        tables.forEach((id, path) -> idsByPath.put(PartitionTombstoneZNode.path(path, id), id));
-        Map<Long, PartitionTombstone> result = new HashMap<>();
-        try {
-            for (ZkGetDataResponse response : getDataInBackground(idsByPath.keySet())) {
-                try {
-                    response.maybeThrow();
-                    PartitionTombstone baseline =
-                            PartitionTombstoneZNode.decode(response.getData());
-                    result.put(idsByPath.get(response.getPath()), baseline);
-                } catch (KeeperException | RuntimeException e) {
-                    LOG.warn("Failed to read partition tombstone {}.", response.getPath(), e);
-                }
-            }
-        } catch (Exception e) {
-            LOG.warn("Failed to read partition tombstones.", e);
-        }
-        return result;
+        return ZkIndexOperations.getPartitionTombstones(this, tables);
     }
 
     VersionedData<PartitionTombstone> readTombstone(String path) throws Exception {
-        Stat stat = new Stat();
-        byte[] data = zkClient.getData().storingStatIn(stat).forPath(path);
-        return new VersionedData<>(PartitionTombstoneZNode.decode(data), stat.getVersion());
+        return ZkIndexOperations.readTombstone(zkClient, path);
     }
 
     /** Updates the tombstone and deletes the partition atomically. False means it was absent. */
     public boolean deletePartitionWithTombstone(
             TablePath tablePath, long tableId, String partitionName, long partitionId)
             throws Exception {
-        String tombstonePath = PartitionTombstoneZNode.path(tablePath, tableId);
-        String partitionPath = PartitionZNode.path(tablePath, partitionName);
-        for (int attempt = 1; ; attempt++) {
-            VersionedData<PartitionRegistration> partition =
-                    getPartitionWithVersion(tablePath, partitionName).orElse(null);
-            if (partition == null) {
-                return false;
-            }
-            checkState(
-                    partition.data().getTableId() == tableId
-                            && partition.data().getPartitionId() == partitionId,
-                    "Table or partition identity changed during deletion.");
-            VersionedData<PartitionTombstone> tombstone = readTombstone(tombstonePath);
-            // A completed deletion must not remove a new partition that reuses the path.
-            if (tombstone.data().isTombstoned(partitionId)) {
-                return true;
-            }
-            CuratorOp updateTombstone =
-                    zkOp.updateOp(
-                            tombstonePath,
-                            PartitionTombstoneZNode.encode(
-                                    tombstone.data().withDeletedPartition(partitionId)),
-                            tombstone.zkVersion());
-            try {
-                CuratorOp deletePartition =
-                        zkClient.transactionOp()
-                                .delete()
-                                .withVersion(partition.zkVersion())
-                                .forPath(partitionPath);
-                zkClient.transaction().forOperations(updateTombstone, deletePartition);
-                return true;
-            } catch (KeeperException e) {
-                if (e.code() == KeeperException.Code.NONODE && failedMultiOperation(e, 1)) {
-                    return false;
-                }
-                if (e.code() != KeeperException.Code.BADVERSION
-                        || attempt == MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS) {
-                    throw e;
-                }
-            }
-        }
+        return ZkIndexOperations.deletePartitionWithTombstone(
+                this, zkOp, tablePath, tableId, partitionName, partitionId);
     }
 
     /** Register partition assignment and metadata in transaction. */
@@ -1627,9 +1593,9 @@ public class ZooKeeperClient implements AutoCloseable {
         LeaderAndIsr nextRole =
                 currentRole.newLeaderAndIsr(
                         currentRole.leader(), currentRole.isr(), currentRole.standbyReplicas());
-        Optional<VersionedData<Long>> previous = getRecoverySnapshotSelection(bucket);
+        Optional<VersionedData<RecoverySnapshot>> previous = getRecoverySnapshotSelection(bucket);
         Optional<BucketSnapshot> recovery =
-                getTableBucketLatestSnapshot(bucket, previous.map(VersionedData::data));
+                getTableBucketLatestSnapshot(bucket, previous.map(v -> v.data().snapshotId()));
         if (!recovery.isPresent()) {
             // Create only the snapshot directory, never a deleted physical bucket or its parents.
             try {
@@ -1657,7 +1623,9 @@ public class ZooKeeperClient implements AutoCloseable {
                         BucketSnapshotIdZNode.encode(snapshot),
                         CreateMode.PERSISTENT));
 
-        operations.add(recoverySnapshotUpdate(bucket, snapshot.getSnapshotId(), previous));
+        operations.add(
+                recoverySnapshotUpdate(
+                        bucket, new RecoverySnapshot(snapshot.getSnapshotId(), null), previous));
         operations.add(
                 zkOp.updateOp(LeaderAndIsrZNode.path(bucket), LeaderAndIsrZNode.encode(nextRole)));
         List<CuratorOp> fencedOperations = wrapRequestsWithEpochCheck(operations, epochVersion);
@@ -1767,23 +1735,40 @@ public class ZooKeeperClient implements AutoCloseable {
 
     /** Reserves an ID from the sequence shared by ordinary and imported bucket snapshots. */
     public long allocateBucketSnapshotId(TableBucket bucket) throws Exception {
-        return new ZkSequenceIDCounter(zkClient, ZkData.BucketSnapshotSequenceIdZNode.path(bucket))
-                .getAndIncrement();
+        return ZkBucketSnapshotOperations.allocateBucketSnapshotId(zkClient, bucket);
     }
 
     /** Registers the handle of a completed bucket snapshot. */
     public void registerTableBucketSnapshot(TableBucket tableBucket, BucketSnapshot snapshot)
             throws Exception {
-        String path = BucketSnapshotIdZNode.path(tableBucket, snapshot.getSnapshotId());
-        zkClient.create()
-                .creatingParentsIfNeeded()
-                .forPath(path, BucketSnapshotIdZNode.encode(snapshot));
+        ZkBucketSnapshotOperations.registerTableBucketSnapshot(zkClient, tableBucket, snapshot);
     }
 
     public void deleteTableBucketSnapshot(TableBucket tableBucket, long snapshotId)
             throws Exception {
-        String path = BucketSnapshotIdZNode.path(tableBucket, snapshotId);
-        zkClient.delete().forPath(path);
+        ZkBucketSnapshotOperations.deleteTableBucketSnapshot(zkClient, tableBucket, snapshotId);
+    }
+
+    /** Publishes the handle and both reader selections in one leader-fenced transaction. */
+    public int commitSyncSnapshot(
+            TableBucket bucket,
+            BucketSnapshot snapshot,
+            @Nullable Long syncId,
+            @Nullable Long previousId,
+            int leaderEpoch)
+            throws Exception {
+        return ZkBucketSnapshotOperations.commitSyncSnapshot(
+                this, zkOp, bucket, snapshot, syncId, previousId, leaderEpoch);
+    }
+
+    public void deleteTableBucketSnapshot(TableBucket bucket, long snapshotId, int selectionVersion)
+            throws Exception {
+        ZkBucketSnapshotOperations.deleteTableBucketSnapshot(
+                zkClient, bucket, snapshotId, selectionVersion);
+    }
+
+    public long getSyncSnapshotOffset(TableBucket bucket) throws Exception {
+        return ZkBucketSnapshotOperations.getSyncSnapshotOffset(this, bucket);
     }
 
     /** Advances the recovery selection after its ordinary reference has been registered. */
@@ -1793,87 +1778,52 @@ public class ZooKeeperClient implements AutoCloseable {
             @Nullable Long previousSnapshotId,
             int expectedLeaderEpoch)
             throws Exception {
-        CuratorOp leaderCheck =
-                previousSnapshotId == null
-                        ? null
-                        : createSnapshotLeaderEpochCheck(bucket, expectedLeaderEpoch);
-        Optional<VersionedData<Long>> current = getRecoverySnapshotSelection(bucket);
-        String path = ZkData.RecoverySnapshotZNode.path(bucket);
-        if (current.isPresent()
-                && previousSnapshotId != null
-                && current.get().data().longValue() != previousSnapshotId) {
-            throw new KeeperException.BadVersionException(path);
-        }
-        CuratorOp update = recoverySnapshotUpdate(bucket, snapshotId, current);
-        if (leaderCheck == null) {
-            zkClient.transaction().forOperations(update);
-        } else {
-            zkClient.transaction().forOperations(update, leaderCheck);
-        }
+        ZkBucketSnapshotOperations.updateRecoverySnapshot(
+                this, zkOp, bucket, snapshotId, previousSnapshotId, expectedLeaderEpoch);
     }
 
     private CuratorOp recoverySnapshotUpdate(
-            TableBucket bucket, long snapshotId, Optional<VersionedData<Long>> current)
+            TableBucket bucket,
+            RecoverySnapshot snapshot,
+            Optional<VersionedData<RecoverySnapshot>> current)
             throws Exception {
-        String path = ZkData.RecoverySnapshotZNode.path(bucket);
-        byte[] selection = ZkData.RecoverySnapshotZNode.encode(snapshotId);
-        return current.isPresent()
-                ? zkOp.updateOp(path, selection, current.get().zkVersion())
-                : zkOp.createOp(path, selection, CreateMode.PERSISTENT);
+        return ZkBucketSnapshotOperations.recoverySnapshotUpdate(zkOp, bucket, snapshot, current);
     }
 
     private CuratorOp createSnapshotLeaderEpochCheck(TableBucket bucket, int expectedLeaderEpoch)
             throws Exception {
-        Stat stat = new Stat();
-        String path = LeaderAndIsrZNode.path(bucket);
-        byte[] data =
-                getDataWithStat(path, stat)
-                        .orElseThrow(() -> new KeeperException.NoNodeException(path));
-        if (LeaderAndIsrZNode.decode(data).leaderEpoch() != expectedLeaderEpoch) {
-            throw new FencedLeaderEpochException("The snapshot belongs to a previous KV leader.");
-        }
-        return zkClient.transactionOp().check().withVersion(stat.getVersion()).forPath(path);
+        return ZkBucketSnapshotOperations.createSnapshotLeaderEpochCheck(
+                zkClient, bucket, expectedLeaderEpoch);
     }
 
     public OptionalLong getTableBucketLatestSnapshotId(TableBucket tableBucket) throws Exception {
-        String path = BucketSnapshotsZNode.path(tableBucket);
-        return getChildren(path).stream().mapToLong(Long::parseLong).max();
+        return ZkBucketSnapshotOperations.getTableBucketLatestSnapshotId(this, tableBucket);
     }
 
     /** Reads the snapshot ID selected for recovery. */
     public Optional<Long> getSelectedRecoverySnapshotId(TableBucket bucket) throws Exception {
-        return getRecoverySnapshotSelection(bucket).map(VersionedData::data);
+        return ZkBucketSnapshotOperations.getSelectedRecoverySnapshotId(this, bucket);
     }
 
     /** Reads the recovery selection and the version used to update it. */
-    protected Optional<VersionedData<Long>> getRecoverySnapshotSelection(TableBucket bucket)
-            throws Exception {
-        return getVersionedData(
-                ZkData.RecoverySnapshotZNode.path(bucket), ZkData.RecoverySnapshotZNode::decode);
+    protected Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+            TableBucket bucket) throws Exception {
+        return ZkBucketSnapshotOperations.getRecoverySnapshotSelection(zkClient, bucket);
     }
 
     /** Resolves the selected ordinary reference, never substituting another snapshot. */
     public Optional<BucketSnapshot> getRecoveryBucketSnapshot(TableBucket bucket) throws Exception {
-        Optional<Long> recovery = getSelectedRecoverySnapshotId(bucket);
-        if (!recovery.isPresent()) {
-            return Optional.empty();
-        }
-        return Optional.of(getSelectedSnapshotReference(bucket, recovery.get()));
+        return ZkBucketSnapshotOperations.getRecoveryBucketSnapshot(this, bucket);
     }
 
     private BucketSnapshot getSelectedSnapshotReference(TableBucket bucket, long id)
             throws Exception {
-        return getTableBucketSnapshot(bucket, id)
-                .orElseThrow(
-                        () ->
-                                new IllegalStateException(
-                                        "Selected recovery snapshot reference is missing."));
+        return ZkBucketSnapshotOperations.getSelectedSnapshotReference(this, bucket, id);
     }
 
     public Optional<BucketSnapshot> getTableBucketSnapshot(TableBucket tableBucket, long snapshotId)
             throws Exception {
-        String path = BucketSnapshotIdZNode.path(tableBucket, snapshotId);
-        return getOrEmpty(path).map(BucketSnapshotIdZNode::decode);
+        return ZkBucketSnapshotOperations.getTableBucketSnapshot(this, tableBucket, snapshotId);
     }
 
     /** Get the latest snapshot of the table bucket. */
@@ -1885,29 +1835,12 @@ public class ZooKeeperClient implements AutoCloseable {
 
     private Optional<BucketSnapshot> getTableBucketLatestSnapshot(
             TableBucket tableBucket, Optional<Long> selected) throws Exception {
-        if (selected.isPresent()) {
-            return Optional.of(getSelectedSnapshotReference(tableBucket, selected.get()));
-        }
-        OptionalLong latestSnapshotId = getTableBucketLatestSnapshotId(tableBucket);
-        if (latestSnapshotId.isPresent()) {
-            return getTableBucketSnapshot(tableBucket, latestSnapshotId.getAsLong());
-        } else {
-            return Optional.empty();
-        }
+        return ZkBucketSnapshotOperations.getTableBucketLatestSnapshot(this, tableBucket, selected);
     }
 
     public List<Tuple2<BucketSnapshot, Long>> getTableBucketAllSnapshotAndIds(
             TableBucket tableBucket) throws Exception {
-        String path = BucketSnapshotsZNode.path(tableBucket);
-        List<Tuple2<BucketSnapshot, Long>> snapshotAndIds = new ArrayList<>();
-        for (String snapshotId : getChildren(path)) {
-            long snapshotIdLong = Long.parseLong(snapshotId);
-            Optional<BucketSnapshot> optionalTableBucketSnapshot =
-                    getTableBucketSnapshot(tableBucket, snapshotIdLong);
-            optionalTableBucketSnapshot.ifPresent(
-                    snapshot -> snapshotAndIds.add(Tuple2.of(snapshot, snapshotIdLong)));
-        }
-        return snapshotAndIds;
+        return ZkBucketSnapshotOperations.getTableBucketAllSnapshotAndIds(this, tableBucket);
     }
 
     /**
@@ -1917,92 +1850,34 @@ public class ZooKeeperClient implements AutoCloseable {
      */
     public Map<Integer, Optional<BucketSnapshot>> getTableLatestBucketSnapshot(long tableId)
             throws Exception {
-        Optional<TableAssignment> optTableAssignment = getTableAssignment(tableId);
-        if (!optTableAssignment.isPresent()) {
-            return Collections.emptyMap();
-        } else {
-            TableAssignment tableAssignment = optTableAssignment.get();
-            return getBucketSnapshots(tableId, null, tableAssignment);
-        }
+        return getTableLatestBucketSnapshot(tableId, false);
+    }
+
+    public Map<Integer, Optional<BucketSnapshot>> getTableLatestBucketSnapshot(
+            long tableId, boolean sync) throws Exception {
+        return ZkBucketSnapshotOperations.getTableLatestBucketSnapshot(this, tableId, sync);
     }
 
     public Map<Integer, Optional<BucketSnapshot>> getPartitionLatestBucketSnapshot(long partitionId)
             throws Exception {
-        Optional<PartitionAssignment> optPartitionAssignment = getPartitionAssignment(partitionId);
-        if (!optPartitionAssignment.isPresent()) {
-            return Collections.emptyMap();
-        } else {
-            return getBucketSnapshots(
-                    optPartitionAssignment.get().getTableId(),
-                    partitionId,
-                    optPartitionAssignment.get());
-        }
+        return getPartitionLatestBucketSnapshot(partitionId, false);
+    }
+
+    public Map<Integer, Optional<BucketSnapshot>> getPartitionLatestBucketSnapshot(
+            long partitionId, boolean sync) throws Exception {
+        return ZkBucketSnapshotOperations.getPartitionLatestBucketSnapshot(this, partitionId, sync);
     }
 
     private Map<Integer, Optional<BucketSnapshot>> getBucketSnapshots(
-            long tableId, @Nullable Long partitionId, TableAssignment tableAssignment)
+            long tableId, @Nullable Long partitionId, TableAssignment tableAssignment, boolean sync)
             throws Exception {
-        Map<Integer, Optional<BucketSnapshot>> snapshots = new HashMap<>();
-        Map<String, TableBucket> snapshotPathToTableBucket = new HashMap<>();
-        for (Integer bucketId : tableAssignment.getBuckets()) {
-            snapshots.put(bucketId, Optional.empty());
-            TableBucket bucket = new TableBucket(tableId, partitionId, bucketId);
-            snapshotPathToTableBucket.put(BucketSnapshotsZNode.path(bucket), bucket);
-        }
-
-        Map<Integer, Long> selectedIds = getRecoverySnapshotIds(snapshotPathToTableBucket.values());
-        Map<Integer, Long> snapshotIds = new HashMap<>(selectedIds);
-        Set<String> fallbackPaths = new HashSet<>();
-        for (Map.Entry<String, TableBucket> entry : snapshotPathToTableBucket.entrySet()) {
-            if (!selectedIds.containsKey(entry.getValue().getBucket())) {
-                fallbackPaths.add(entry.getKey());
-            }
-        }
-        for (ZkGetChildrenResponse response : getChildrenInBackground(fallbackPaths)) {
-            if (response.getResultCode() == KeeperException.Code.NONODE) {
-                continue;
-            }
-            response.maybeThrow();
-            OptionalLong latestId =
-                    response.getChildren().stream().mapToLong(Long::parseLong).max();
-            if (latestId.isPresent()) {
-                snapshotIds.put(
-                        checkNotNull(snapshotPathToTableBucket.get(response.getPath())).getBucket(),
-                        latestId.getAsLong());
-            }
-        }
-        Map<String, Integer> referencePaths = new HashMap<>();
-        for (Map.Entry<Integer, Long> snapshot : snapshotIds.entrySet()) {
-            referencePaths.put(
-                    BucketSnapshotIdZNode.path(
-                            new TableBucket(tableId, partitionId, snapshot.getKey()),
-                            snapshot.getValue()),
-                    snapshot.getKey());
-        }
-        for (ZkGetDataResponse response : getDataInBackground(referencePaths.keySet())) {
-            int bucketId = checkNotNull(referencePaths.get(response.getPath()));
-            if (response.getResultCode() == KeeperException.Code.NONODE) {
-                checkState(
-                        !selectedIds.containsKey(bucketId),
-                        "Selected recovery snapshot reference is missing.");
-                continue;
-            }
-            response.maybeThrow();
-            snapshots.put(bucketId, Optional.of(BucketSnapshotIdZNode.decode(response.getData())));
-        }
-        return snapshots;
+        return ZkBucketSnapshotOperations.getBucketSnapshots(
+                this, tableId, partitionId, tableAssignment, sync);
     }
 
-    private Map<Integer, Long> getRecoverySnapshotIds(Collection<TableBucket> buckets)
+    private Map<Integer, Long> getRecoverySnapshotIds(Collection<TableBucket> buckets, boolean sync)
             throws Exception {
-        Map<String, TableBucket> paths = new HashMap<>();
-        for (TableBucket bucket : buckets) {
-            paths.put(ZkData.RecoverySnapshotZNode.path(bucket), bucket);
-        }
-        return processGetDataResponsesOrThrow(
-                getDataInBackground(paths.keySet()),
-                response -> checkNotNull(paths.get(response.getPath())).getBucket(),
-                ZkData.RecoverySnapshotZNode::decode);
+        return ZkBucketSnapshotOperations.getRecoverySnapshotIds(this, buckets, sync);
     }
 
     public List<String> getKvSnapshotLeasesList() throws Exception {
@@ -2150,14 +2025,7 @@ public class ZooKeeperClient implements AutoCloseable {
      * snapshot directories must be retained. Returned ids are ordered ascending.
      */
     public List<Long> listBucketSnapshotIds(TableBucket tableBucket) throws Exception {
-        String path = BucketSnapshotsZNode.path(tableBucket);
-        List<String> snapshotIdStrs = getChildren(path);
-        List<Long> ids = new ArrayList<>(snapshotIdStrs.size());
-        for (String snapshotIdStr : snapshotIdStrs) {
-            ids.add(Long.parseLong(snapshotIdStr));
-        }
-        Collections.sort(ids);
-        return ids;
+        return ZkBucketSnapshotOperations.listBucketSnapshotIds(this, tableBucket);
     }
 
     /** Upsert the {@link LakeTable} to Zk Node. */

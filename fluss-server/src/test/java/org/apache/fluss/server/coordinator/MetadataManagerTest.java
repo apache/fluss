@@ -18,7 +18,9 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.CoordinatorEpochFencedException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -28,6 +30,7 @@ import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -59,11 +62,13 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.lang.management.ManagementFactory;
 import java.lang.management.ThreadInfo;
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.indexedPartitionedTable;
@@ -139,6 +144,97 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).contains(partition);
         assertThatThrownBy(() -> createPartition(metadataManager, tableId, "p1", false))
                 .isInstanceOf(PartitionAlreadyExistsException.class);
+    }
+
+    @Test
+    void testDropIndexes() throws Exception {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "indexed_drop");
+        metadataManager.dropIndexes(
+                path,
+                Collections.singletonList("by_a"),
+                true,
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_a", "a")
+                        .index("by_b", "b")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "id")
+                        .build()
+                        .withReplicationFactor(1);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<String, TableAssignment> assignments = new HashMap<>();
+        assignments.put("by_a", assignment);
+        assignments.put("by_b", assignment);
+        int epoch = ZkVersion.MATCH_ANY_VERSION.getVersion();
+        metadataManager.createTableWithIndexes(
+                path, remoteDataDir, descriptor, assignment, assignments, epoch, false);
+        TableInfo before = metadataManager.getTable(path);
+        long indexId = zookeeperClient.getIndexRegistration(path, "by_a").get().getIndexTableId();
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.dropIndexes(
+                                        path, Arrays.asList("by_a", "missing"), true, epoch))
+                .isInstanceOf(InvalidAlterTableException.class);
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.dropIndexes(
+                                        path, Arrays.asList("by_a", "by_a"), false, epoch))
+                .isInstanceOf(InvalidAlterTableException.class);
+        zookeeperClient.ensureEpochZnodeExists();
+        int stale = zookeeperClient.getCurrentEpoch().getCoordinatorEpochZkVersion();
+        zookeeperClient.fenceBecomeCoordinatorLeader("next");
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.dropIndexes(
+                                        path, Collections.singletonList("by_a"), false, stale))
+                .isInstanceOf(CoordinatorEpochFencedException.class);
+
+        CompletableFuture<Void> start = new CompletableFuture<>();
+        Runnable dropIndex =
+                () ->
+                        metadataManager.dropIndexes(
+                                path, Collections.singletonList("by_a"), false, epoch);
+        CompletableFuture<Void> first = start.thenRunAsync(dropIndex);
+        CompletableFuture<Void> second = start.thenRunAsync(dropIndex);
+        start.complete(null);
+        assertThatThrownBy(() -> CompletableFuture.allOf(first, second).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(InvalidAlterTableException.class);
+        assertThat(first.isCompletedExceptionally())
+                .isNotEqualTo(second.isCompletedExceptionally());
+        TableInfo after = metadataManager.getTable(path);
+        assertThat(after.getSchemaId()).isEqualTo(before.getSchemaId() + 1);
+        assertThat(after.getSchema().getColumns()).isEqualTo(before.getSchema().getColumns());
+        assertThat(after.getSchema().getIndexes()).containsExactly(schema.getIndexes().get(1));
+        assertThat(zookeeperClient.getIndexRegistration(path, "by_a")).isEmpty();
+        assertThat(zookeeperClient.getIndexRegistration(path, "by_b")).isPresent();
+        assertThat(zookeeperClient.getTableAssignment(indexId)).isPresent();
+
+        CompletableFuture<Void> drop =
+                CompletableFuture.runAsync(
+                        () ->
+                                metadataManager.dropIndexes(
+                                        path, Collections.singletonList("by_b"), false, epoch));
+        metadataManager.alterTableSchema(
+                path,
+                Collections.singletonList(
+                        TableChange.addColumn(
+                                "added", DataTypes.INT(), null, TableChange.ColumnPosition.last())),
+                false,
+                null);
+        drop.get(10, TimeUnit.SECONDS);
+        TableInfo evolved = metadataManager.getTable(path);
+        assertThat(evolved.getSchemaId()).isEqualTo(after.getSchemaId() + 2);
+        assertThat(evolved.getSchema().getColumnNames()).containsExactly("id", "a", "b", "added");
+        assertThat(evolved.getSchema().getIndexes()).isEmpty();
     }
 
     @Test
