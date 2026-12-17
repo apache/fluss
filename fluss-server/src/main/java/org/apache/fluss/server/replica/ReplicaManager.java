@@ -136,11 +136,13 @@ import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
+
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.DirectoryNotEmptyException;
@@ -1644,7 +1646,7 @@ public class ReplicaManager implements ServerReconfigurable {
      * <pre>
      *      1. Mark the replicas as followers so that no more data can be added from the producer clients.
      *      2. Stop fetchers for these replicas so that no more data can be added by the replica fetcher threads.
-     *      3. Truncate the log and checkpoint offsets for these replicas.
+     *      3. Truncate the log and checkpoint offsets for these replicas, except replicas without a leader, which have nothing to fetch from.
      *      4. Clear the delayed produce in the purgatory.
      *      5. If the server is not shutting down,add the fetcher to the new leaders.
      * </pre>
@@ -1716,7 +1718,7 @@ public class ReplicaManager implements ServerReconfigurable {
                                                         "Could not find leader for follower replica %s while make "
                                                                 + "follower for %s.",
                                                         serverId, tb)))));
-            } else if (leaderId == LeaderAndIsr.NO_LEADER) {
+            } else if (hasNoLeader(leaderId)) {
                 LOG.info("Skip adding fetcher for follower replica {} without leader.", tb);
             } else {
                 bucketAndStatus.put(
@@ -2590,11 +2592,9 @@ public class ReplicaManager implements ServerReconfigurable {
 
     private void truncateToHighWatermark(List<Replica> replicas) {
         for (Replica replica : replicas) {
-            Integer leaderId = replica.getLeaderId();
-            if (leaderId != null && leaderId == LeaderAndIsr.NO_LEADER) {
+            if (hasNoLeader(replica.getLeaderId())) {
                 // No leader to refetch from, and after a crash the local HW is only the last
                 // checkpoint. Truncated once it follows a real leader (#673).
-
                 LOG.info(
                         "Skip truncating follower replica {} of table bucket {} without leader.",
                         serverId,
@@ -2922,5 +2922,13 @@ public class ReplicaManager implements ServerReconfigurable {
         public LogOffsetMetadata getLogOffsetMetadata() {
             return logOffsetMetadata;
         }
+    }
+
+    /**
+     * Whether the replica's leader is {@link LeaderAndIsr#NO_LEADER}, so it has nothing to fetch
+     * from.
+     */
+    private static boolean hasNoLeader(@Nullable Integer leaderId) {
+        return leaderId != null && leaderId == LeaderAndIsr.NO_LEADER;
     }
 }
