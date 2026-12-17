@@ -419,8 +419,41 @@ public final class Replica {
     }
 
     void updateIndexProgress(long syncAckedOffset, long allAckedOffset) {
-        checkState(hasIndexes(), "Replica %s has no secondary indexes.", tableBucket);
-        kvWatermarks.onIndexAcked(syncAckedOffset, allAckedOffset);
+        if (kvWatermarks.onIndexAcked(syncAckedOffset, allAckedOffset)) {
+            delayedWriteManager.checkAndCompleteAsync(new DelayedTableBucketKey(tableBucket));
+        }
+    }
+
+    /** Returns whether writes must wait for synchronous index replication. */
+    public boolean hasSyncIndexes() {
+        return kvWatermarks != null && kvWatermarks.hasSyncIndex();
+    }
+
+    /** Checks the requested replica acknowledgements and the synchronous index boundary. */
+    public Tuple2<Boolean, Errors> checkWriteAcknowledged(long requiredOffset, int requiredAcks) {
+        if (!isLeader()) {
+            return Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
+        }
+        if (requiredAcks == -1) {
+            Tuple2<Boolean, Errors> replicaAck = checkEnoughReplicasReachOffset(requiredOffset);
+            if (replicaAck.f1 != Errors.NONE || !replicaAck.f0) {
+                return replicaAck;
+            }
+        }
+        if (kvWatermarks == null) {
+            return Tuple2.of(true, Errors.NONE);
+        }
+        switch (kvWatermarks.checkSyncAck(requiredOffset)) {
+            case NO_SYNC_INDEX:
+            case ACKNOWLEDGED:
+                return Tuple2.of(true, Errors.NONE);
+            case PENDING:
+                return Tuple2.of(false, Errors.NONE);
+            case DEMOTED:
+                return Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
+            default:
+                throw new IllegalStateException("Unknown synchronous index acknowledgement state");
+        }
     }
 
     /** Returns the synchronous leader boundary, or -1 when not applicable. */
@@ -832,23 +865,77 @@ public final class Replica {
 
     /** Updates the table metadata snapshot used by this replica. */
     public void updateTableInfo(TableInfo tableInfo) {
-        TableInfo oldTableInfo = this.tableInfo;
         TableInfo newTableInfo = checkNotNull(tableInfo, "tableInfo");
-        boolean wasDataLakeEnabled = isDataLakeEnabled();
-        this.tableInfo = newTableInfo;
-        logTablet.applyTableConfig(newTableInfo.getTableConfig());
-
-        boolean isDataLakeEnabled = isDataLakeEnabled();
-        if (isLeader() && wasDataLakeEnabled != isDataLakeEnabled) {
-            if (isDataLakeEnabled) {
-                registerLakeTieringMetrics();
-            } else if (lakeTieringMetricGroup != null) {
-                lakeTieringMetricGroup.close();
-                lakeTieringMetricGroup = null;
-            }
+        if (newTableInfo.getSchemaId() < this.tableInfo.getSchemaId()) {
+            return;
         }
+        Tuple2<TableInfo, Boolean> change =
+                inWriteLock(
+                        leaderIsrUpdateLock,
+                        () -> {
+                            TableInfo oldTableInfo = this.tableInfo;
+                            if (newTableInfo.getSchemaId() < oldTableInfo.getSchemaId()) {
+                                return null;
+                            }
+                            boolean wasDataLakeEnabled = isDataLakeEnabled();
+                            this.tableInfo = newTableInfo;
+                            logTablet.applyTableConfig(newTableInfo.getTableConfig());
 
-        logTableConfigChanges(oldTableInfo, newTableInfo);
+                            boolean wake = false;
+                            if (!oldTableInfo
+                                    .getSchema()
+                                    .getIndexes()
+                                    .equals(newTableInfo.getSchema().getIndexes())) {
+                                Set<String> oldNames =
+                                        oldTableInfo.getSchema().getIndexes().stream()
+                                                .map(index -> index.getIndexName())
+                                                .collect(Collectors.toSet());
+                                Set<String> newNames =
+                                        newTableInfo.getSchema().getIndexes().stream()
+                                                .map(index -> index.getIndexName())
+                                                .collect(Collectors.toSet());
+                                checkState(
+                                        oldNames.containsAll(newNames),
+                                        "Online index addition is not supported for %s.",
+                                        tableBucket);
+                                IndexReplicator.IndexProgress progress = null;
+                                IndexReplicator replicator = indexReplicator.get();
+                                if (newNames.isEmpty()) {
+                                    stopIndexReplication();
+                                } else if (replicator != null) {
+                                    progress = replicator.retainIndexes(newNames);
+                                }
+                                if (kvWatermarks != null) {
+                                    wake =
+                                            kvWatermarks.onIndexesChanged(
+                                                    newTableInfo.getSchema(),
+                                                    progress == null
+                                                            ? -1L
+                                                            : progress.syncAckedOffset(),
+                                                    progress == null
+                                                            ? -1L
+                                                            : progress.allAckedOffset());
+                                }
+                            }
+
+                            boolean isDataLakeEnabled = isDataLakeEnabled();
+                            if (isLeader() && wasDataLakeEnabled != isDataLakeEnabled) {
+                                if (isDataLakeEnabled) {
+                                    registerLakeTieringMetrics();
+                                } else if (lakeTieringMetricGroup != null) {
+                                    lakeTieringMetricGroup.close();
+                                    lakeTieringMetricGroup = null;
+                                }
+                            }
+
+                            return Tuple2.of(oldTableInfo, wake);
+                        });
+        if (change != null) {
+            if (change.f1) {
+                tryCompleteDelayedOperations();
+            }
+            logTableConfigChanges(change.f0, newTableInfo);
+        }
     }
 
     private void logTableConfigChanges(TableInfo oldTableInfo, TableInfo newTableInfo) {

@@ -201,6 +201,7 @@ public final class IndexReplicationManager implements AutoCloseable {
                                     log, remoteLogManager, ioExecutor, remoteSessions),
                             encoders,
                             metricSources,
+                            tableMetrics::removeIndexReplicationSource,
                             sendBuffer,
                             context,
                             startOffset,
@@ -216,9 +217,14 @@ public final class IndexReplicationManager implements AutoCloseable {
                                 try {
                                     unregister(replicatorRef.get());
                                 } finally {
-                                    metricSources
-                                            .values()
-                                            .forEach(tableMetrics::removeIndexReplicationSource);
+                                    replicatorRef
+                                            .get()
+                                            .indexes
+                                            .forEach(
+                                                    state ->
+                                                            tableMetrics
+                                                                    .removeIndexReplicationSource(
+                                                                            state.metrics));
                                 }
                             });
             replicatorRef.set(replicator);

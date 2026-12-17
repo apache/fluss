@@ -41,9 +41,11 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
@@ -79,7 +81,8 @@ public final class IndexReplicator implements AutoCloseable {
     private final Object lifecycleLock = new Object();
     private final ConcurrentLinkedQueue<CompletedWindow> completedWindows =
             new ConcurrentLinkedQueue<>();
-    final List<IndexReplicationState> indexes;
+    private final Consumer<IndexReplicationMetricGroup.Source> onMetricRemoved;
+    volatile List<IndexReplicationState> indexes;
     final IndexReplicationRetryState sourceRetry;
     private long sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
 
@@ -94,6 +97,7 @@ public final class IndexReplicator implements AutoCloseable {
             IndexSourceReader reader,
             List<IndexReplicationEncoder> encoders,
             Map<String, IndexReplicationMetricGroup.Source> metrics,
+            Consumer<IndexReplicationMetricGroup.Source> onMetricRemoved,
             IndexSendBuffer sendBuffer,
             LogRecordReadContext readContext,
             long startOffset,
@@ -113,6 +117,7 @@ public final class IndexReplicator implements AutoCloseable {
         progressListener = listener;
         this.coordinator = coordinator;
         this.wakeup = wakeup;
+        this.onMetricRemoved = onMetricRemoved;
         this.onRetry = onRetry;
         this.onClose = onClose;
         this.maxTransportRequestBytes = maxTransportRequestBytes;
@@ -182,12 +187,80 @@ public final class IndexReplicator implements AutoCloseable {
         }
     }
 
-    private void closeResources() {
-        completedWindows.clear();
-        coordinator.removeReplicatorWaits(this);
-        releaseReadSlot();
+    /** Acknowledged WAL boundaries for the surviving indexes. */
+    public static final class IndexProgress {
+        private final long sync;
+        private final long all;
+
+        private IndexProgress(long sync, long all) {
+            this.sync = sync;
+            this.all = all;
+        }
+
+        /** Returns the minimum SYNC offset, or -1 if none remain. */
+        public long syncAckedOffset() {
+            return sync;
+        }
+
+        /** Returns the minimum offset across all remaining indexes. */
+        public long allAckedOffset() {
+            return all;
+        }
+    }
+
+    /** Retires removed indexes and returns the new progress, or null if unchanged or closed. */
+    @Nullable
+    public IndexProgress retainIndexes(Set<String> activeIndexNames) {
+        List<IndexReplicationState> kept = new ArrayList<>();
+        IndexProgress progress;
+        synchronized (lifecycleLock) {
+            if (closed) {
+                return null;
+            }
+            List<IndexReplicationState> removed = new ArrayList<>();
+            for (IndexReplicationState state : indexes) {
+                if (activeIndexNames.contains(state.encoder.indexTable.getIndexName())) {
+                    kept.add(state);
+                } else {
+                    removed.add(state);
+                }
+            }
+            if (removed.isEmpty()) {
+                return null;
+            }
+            retireWindows(removed);
+            if (pendingRead != null) {
+                ReadPlan plan = pendingRead.plan;
+                List<IndexReplicationState> remaining = new ArrayList<>(plan.indexes);
+                remaining.retainAll(kept);
+                if (pendingRead.blocked != null) {
+                    pendingRead.blocked.keySet().removeAll(removed);
+                }
+                if (remaining.isEmpty()
+                        || (pendingRead.blocked != null && pendingRead.blocked.isEmpty())) {
+                    coordinator.removeReplicatorWaits(this);
+                    releaseReadSlot();
+                } else {
+                    pendingRead.plan =
+                            new ReadPlan(plan.startOffset, plan.endOffset, remaining, plan.isRetry);
+                }
+            }
+            indexes = ImmutableList.copyOf(kept);
+            if (kept.stream().noneMatch(state -> state.encoder.isSync())) {
+                asyncTurnOwed = false;
+            }
+            removed.forEach(state -> onMetricRemoved.accept(state.metrics));
+            progress = new IndexProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
+        }
+        if (!kept.isEmpty()) {
+            wakeup();
+        }
+        return progress;
+    }
+
+    private void retireWindows(List<IndexReplicationState> states) {
         List<IndexReplicationWindow> retiring = new ArrayList<>();
-        for (IndexReplicationState state : indexes) {
+        for (IndexReplicationState state : states) {
             IndexReplicationWindow window = state.inFlightWindow;
             if (window != null) {
                 state.inFlightWindow = null;
@@ -199,6 +272,13 @@ public final class IndexReplicator implements AutoCloseable {
         if (!retiring.isEmpty()) {
             sendBuffer.removeWindowBatches(retiring);
         }
+    }
+
+    private void closeResources() {
+        completedWindows.clear();
+        coordinator.removeReplicatorWaits(this);
+        releaseReadSlot();
+        retireWindows(indexes);
         try {
             sourceReader.close();
         } finally {
@@ -466,6 +546,10 @@ public final class IndexReplicator implements AutoCloseable {
                     return false;
                 }
                 selected = Collections.singletonList(head.getKey());
+            }
+            if (!indexes.containsAll(selected)) {
+                selected = new ArrayList<>(selected);
+                selected.retainAll(indexes);
             }
             buildIndexWindows(selected, result, pending);
             if (coversRead(pending.plan, result.nextOffset())) {
@@ -787,7 +871,7 @@ public final class IndexReplicator implements AutoCloseable {
     }
 
     private static final class PendingRead {
-        private final ReadPlan plan;
+        private ReadPlan plan;
         private final CompletableFuture<ReadResult> future;
         private final int readTargetBytes;
         // Retain the original WAL input and retry blocked indexes in plan order.

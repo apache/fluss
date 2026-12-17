@@ -17,32 +17,88 @@
 
 package org.apache.fluss.server.replica.delay;
 
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
+import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.replica.delay.DelayedWrite.DelayedBucketStatus;
 import org.apache.fluss.server.replica.delay.DelayedWrite.DelayedWriteMetadata;
+import org.apache.fluss.server.zk.data.LeaderAndIsr;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
+import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link DelayedWrite}. */
 final class DelayedWriteTest extends ReplicaTestBase {
+
+    @ParameterizedTest
+    @CsvSource({"SYNC,1,false", "SYNC,0,true", "ASYNC,-1,false"})
+    void testIndexAcknowledgement(IndexVisibility visibility, int acks, boolean demote)
+            throws Exception {
+        registerIndexedTable(visibility);
+        makeKvTableAsLeader(INDEXED_ID, INDEXED_PATH, 0);
+        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
+        Replica replica = replicaManager.getReplicaOrException(bucket);
+        CompletableFuture<List<PutKvResultForBucket>> result = new CompletableFuture<>();
+        replicaManager.putRecordsToKv(
+                10000,
+                acks,
+                Collections.singletonMap(bucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
+                null,
+                MergeMode.DEFAULT,
+                (short) 1,
+                result::complete);
+        waitUntil(
+                () -> replica.getLogHighWatermark() > 0,
+                Duration.ofSeconds(10),
+                "leader HW advances after KV flush");
+        if (visibility == IndexVisibility.SYNC) {
+            assertThat(result).isNotDone();
+            if (demote) {
+                List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, 2);
+                makeLeaderAndFollower(
+                        Collections.singletonList(
+                                new NotifyLeaderAndIsrData(
+                                        replica.getPhysicalTablePath(),
+                                        bucket,
+                                        replicas,
+                                        new LeaderAndIsr(
+                                                2, 1, replicas, Collections.emptyList(), 1, 1),
+                                        3,
+                                        0L)));
+            } else {
+                replica.updateAllIndexAckedOffset(replica.getLogHighWatermark());
+            }
+        }
+        assertThat(result.get(5, TimeUnit.SECONDS).get(0).getErrorCode())
+                .isEqualTo((demote ? Errors.NOT_LEADER_OR_FOLLOWER : Errors.NONE).code());
+    }
 
     @Test
     void testCompleteDelayWrite() throws Exception {

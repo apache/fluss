@@ -30,6 +30,7 @@ import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
@@ -1073,12 +1074,51 @@ final class ReplicaTest extends ReplicaTestBase {
                 Duration.ofSeconds(10));
     }
 
+    @Test
+    void testDropLastSyncIndex(@TempDir File dir) throws Exception {
+        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
+        Schema async = indexedSchema(IndexVisibility.ASYNC);
+        Replica replica =
+                indexedReplica(
+                        context,
+                        Schema.newBuilder().fromSchema(async).index("sync", "b", "a").build(),
+                        false);
+        makeKvReplicaAsLeader(replica, 0);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k", new Object[] {1, "v"})));
+        completeIndexedSnapshot(context, replica, 1L);
+        putRecordsToLeader(replica, genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "v"})));
+        assertThat(replica.checkWriteAcknowledged(2, 1).f0).isFalse();
+        replica.updateIndexProgress(2L, 0L);
+        assertThat(replica.checkWriteAcknowledged(2, 1).f0).isTrue();
+        replica.updateIndexProgress(2L, 2L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
+        TableInfo old = replica.getTableInfo();
+        replica.updateTableInfo(
+                TableInfo.of(
+                        old.getTablePath(),
+                        old.getTableId(),
+                        old.getSchemaId() + 1,
+                        TableDescriptor.builder(old.toTableDescriptor()).schema(async).build(),
+                        old.getRemoteDataDir(),
+                        0,
+                        0));
+        replica.updateTableInfo(old);
+        assertThat(replica.hasSyncIndexes()).isFalse();
+        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
+        assertThat(replica.getLogTablet().getMinRetainOffset()).isOne();
+    }
+
     private Replica indexedReplica(
             TestSnapshotContext context, IndexVisibility visibility, boolean lake)
             throws Exception {
+        return indexedReplica(context, indexedSchema(visibility), lake);
+    }
+
+    private Replica indexedReplica(TestSnapshotContext context, Schema schema, boolean lake)
+            throws Exception {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
-                        .schema(indexedSchema(visibility))
+                        .schema(schema)
                         .distributedBy(3, "a")
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, lake)
                         .build();
