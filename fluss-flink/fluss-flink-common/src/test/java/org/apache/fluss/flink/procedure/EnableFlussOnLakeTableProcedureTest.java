@@ -17,6 +17,10 @@
 
 package org.apache.fluss.flink.procedure;
 
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TablePath;
 
 import org.junit.jupiter.api.Test;
@@ -24,7 +28,10 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Collections;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -32,6 +39,40 @@ import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for {@link EnableFlussOnLakeTableProcedure}. */
 class EnableFlussOnLakeTableProcedureTest {
+
+    @Test
+    void testDropIndexProcedure() throws Exception {
+        DropIndexProcedure procedure = new DropIndexProcedure();
+        CompletableFuture<Void> called = new CompletableFuture<>();
+        TestAdminAdapter admin =
+                new TestAdminAdapter() {
+                    @Override
+                    public CompletableFuture<Void> alterTable(
+                            TablePath path, List<TableChange> changes, boolean ignoreIfNotExists) {
+                        assertThat(path).isEqualTo(TablePath.of("default_db", "orders"));
+                        assertThat(changes).containsExactly(TableChange.dropIndex("idx_user"));
+                        assertThat(ignoreIfNotExists).isFalse();
+                        assertThat(called.complete(null)).isTrue();
+                        return called;
+                    }
+                };
+        procedure.withContext(
+                new FlussProcedureContext(
+                        admin,
+                        "default_db",
+                        new Configuration(),
+                        Collections.emptyMap(),
+                        getClass().getClassLoader()));
+        for (String name : new String[] {" ", null}) {
+            assertThatThrownBy(() -> procedure.call(null, "orders", name))
+                    .isInstanceOf(IllegalArgumentException.class);
+        }
+        assertThatThrownBy(() -> procedure.call(null, "orders$index$idx_user", "idx_user"))
+                .isInstanceOf(InvalidTableException.class);
+        assertThat(called).isNotDone();
+        assertThat(procedure.call(null, "orders", "idx_user")).containsExactly("success");
+        assertThat(called).isDone();
+    }
 
     @Test
     void testParseArguments() {

@@ -218,28 +218,6 @@ public class EnableFlussOnLakeTableProcedure extends ProcedureBase {
         return lakeStoragePlugin.createLakeStorage(lakeConfiguration);
     }
 
-    static TablePath parseTablePath(String table, String defaultDatabase) {
-        if (table == null) {
-            throw new IllegalArgumentException("Table identifier must not be null.");
-        }
-        String[] identifiers = table.trim().split("\\.", -1);
-        TablePath tablePath;
-        if (identifiers.length == 1 && !identifiers[0].trim().isEmpty()) {
-            tablePath = TablePath.of(defaultDatabase, identifiers[0].trim());
-        } else if (identifiers.length == 2
-                && !identifiers[0].trim().isEmpty()
-                && !identifiers[1].trim().isEmpty()) {
-            tablePath = TablePath.of(identifiers[0].trim(), identifiers[1].trim());
-        } else {
-            throw new IllegalArgumentException(
-                    "Table identifier must be in the form 'table' or 'database.table', but was '"
-                            + table
-                            + "'.");
-        }
-        tablePath.validate();
-        return tablePath;
-    }
-
     static Map<String, String> parseOptions(String options) {
         if (options == null) {
             throw new IllegalArgumentException("Options must not be null.");
