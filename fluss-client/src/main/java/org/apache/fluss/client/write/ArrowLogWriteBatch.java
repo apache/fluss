@@ -52,6 +52,7 @@ public class ArrowLogWriteBatch extends WriteBatch {
     private final AbstractPagedOutputView outputView;
     private final @Nullable VariantShreddingManager.TableState shreddingState;
     private @Nullable VariantShreddingManager.BatchStatistics shreddingStatistics;
+    private boolean discardShreddingStatistics;
 
     ArrowLogWriteBatch(
             long tableId,
@@ -95,19 +96,26 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 writeRecord.getTargetColumns() == null,
                 "target columns must be null for log record");
         checkArgument(writeRecord.getKey() == null, "key must be null for log record");
-        checkNotNull(row != null, "row must not be null for log record");
+        checkNotNull(row, "row must not be null for log record");
         checkNotNull(callback, "write callback must be not null");
         if (recordsBuilder.isClosed() || recordsBuilder.isFull()) {
             return false;
-        } else {
-            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+        }
+        try {
+            // Sampling may reject malformed Variant data. Arrow cannot roll back an appended row.
             if (shreddingStatistics != null) {
                 shreddingStatistics.observe(row);
             }
-            recordCount++;
-            callbacks.add(callback);
-            return true;
+            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+        } catch (Exception e) {
+            // A rejected row may have updated some collectors. Keep validating subsequent
+            // rows, but exclude this batch from layout inference.
+            discardShreddingStatistics = true;
+            throw e;
         }
+        recordCount++;
+        callbacks.add(callback);
+        return true;
     }
 
     @Override
@@ -124,10 +132,10 @@ public class ArrowLogWriteBatch extends WriteBatch {
         boolean alreadyClosed = recordsBuilder.isClosed();
         recordsBuilder.close();
         reopened = false;
-        if (!alreadyClosed && shreddingStatistics != null) {
+        if (!alreadyClosed && !discardShreddingStatistics && shreddingStatistics != null) {
             shreddingState.merge(shreddingStatistics);
-            shreddingStatistics = null;
         }
+        shreddingStatistics = null;
     }
 
     @Override
