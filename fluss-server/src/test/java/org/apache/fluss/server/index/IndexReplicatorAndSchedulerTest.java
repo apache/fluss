@@ -50,6 +50,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.LongSupplier;
 
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.createLogRecords;
+import static org.apache.fluss.server.index.IndexReplicationTestUtils.localLogReader;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.table;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -63,6 +64,7 @@ class IndexReplicatorAndSchedulerTest {
     private final List<IndexReplicator> sources = new ArrayList<>();
     private WorkerScheduler worker = newWorker();
     private int reads;
+    private int progressUpdates;
 
     private WorkerScheduler newWorker() {
         return new WorkerScheduler(scheduler, clock, TimeUnit.MILLISECONDS.toNanos(50), () -> {});
@@ -99,45 +101,34 @@ class IndexReplicatorAndSchedulerTest {
             assertThat(reads).isEqualTo(1);
             assertThat(buffer.budget().reservedBytes()).isGreaterThan(PAGE);
             ack(2L);
+            worker.poll();
             assertThat(source.getAllIndexAckedOffset()).isEqualTo(8);
         }
     }
 
     @Test
-    void testSyncBuildDoesNotWaitForAsyncAckCallback() throws Exception {
+    void testAsyncAckReturnsDuringSyncReadAndProgressWaitsForPoll() throws Exception {
         List<LogRecordBatch> wal = Arrays.asList(batch(0, 1), batch(1, 2));
-        CompletableFuture<IndexReplicationWindow> asyncAck = new CompletableFuture<>();
-        CompletableFuture<Void> callback =
-                asyncAck.thenAcceptAsync(IndexReplicationWindow::onBatchAcked);
-        IndexReplicator source =
-                register(
-                        IndexReplicationTestUtils.localLogReader(
-                                2,
-                                (offset, limit) -> {
-                                    if (offset == 1 && !asyncAck.isDone()) {
-                                        IndexBatch async = claim(3);
-                                        assertThat(buffer.removeClaimedBatch(async)).isTrue();
-                                        // The read holds the source lock, so the ACK cannot publish
-                                        // progress yet.
-                                        asyncAck.complete(async.window);
-                                        waitUntil(
-                                                () -> !async.window.isActive(),
-                                                Duration.ofSeconds(5),
-                                                "Missing ASYNC ACK");
-                                    }
-                                    return Collections.singletonList(wal.get((int) offset));
-                                }),
-                        0,
-                        1);
+        IndexSourceReader.LocalLogSource read =
+                (offset, limit) -> {
+                    if (offset == 1 && ++reads == 1) {
+                        CompletableFuture<Void> callback = CompletableFuture.runAsync(() -> ack(3));
+                        waitUntil(callback::isDone, Duration.ofSeconds(5), "ACK timed out");
+                        callback.join();
+                    }
+                    return Collections.singletonList(wal.get((int) offset));
+                };
+        IndexReplicator source = register(localLogReader(2, read), 0, 1);
         poll();
         ack(2);
         poll();
-        callback.get(5, TimeUnit.SECONDS);
+        assertThat(source.getAllIndexAckedOffset()).isZero();
         ack(2);
+        poll();
         assertThat(source.getSyncIndexAckedOffset()).isEqualTo(2L);
         assertThat(source.getAllIndexAckedOffset()).isOne();
-        poll();
         ack(3);
+        worker.poll();
         assertThat(source.getAllIndexAckedOffset()).isEqualTo(2L);
     }
 
@@ -148,10 +139,11 @@ class IndexReplicatorAndSchedulerTest {
         IndexReplicator source = start(Arrays.asList(batch(0, 1), batch(1, 2)), 0, 1);
         poll();
         ack(2);
+        poll();
         assertThat(source.getSyncIndexAckedOffset()).isOne();
         assertThat(source.getAllIndexAckedOffset()).isZero();
-        poll();
         ack(3);
+        worker.poll();
         assertThat(source.getAllIndexAckedOffset()).isOne();
     }
 
@@ -159,19 +151,14 @@ class IndexReplicatorAndSchedulerTest {
     void testFailedAsyncReadYieldsToSyncAfterBackoff() throws Exception {
         buffer = new IndexSendBuffer(PAGE);
         List<LogRecordBatch> wal = Arrays.asList(batch(0, 1), batch(1, 2));
-        IndexReplicator source =
-                register(
-                        IndexReplicationTestUtils.localLogReader(
-                                2,
-                                (offset, limit) -> {
-                                    if (offset == 0 && ++reads == 2) {
-                                        throw new IOException("Failed to reread offset 0");
-                                    }
-                                    return Collections.singletonList(wal.get((int) offset));
-                                }),
-                        0,
-                        1);
-
+        IndexSourceReader.LocalLogSource read =
+                (offset, limit) -> {
+                    if (offset == 0 && ++reads == 2) {
+                        throw new IOException("Failed to reread offset 0");
+                    }
+                    return Collections.singletonList(wal.get((int) offset));
+                };
+        IndexReplicator source = register(localLogReader(2, read), 0, 1);
         poll();
         ack(2);
         poll(); // ASYNC rereads offset 0 because only the SYNC window fit in the buffer.
@@ -179,11 +166,12 @@ class IndexReplicatorAndSchedulerTest {
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
         poll();
         ack(2);
+        poll();
         assertThat(source.getSyncIndexAckedOffset()).isEqualTo(2L);
         assertThat(source.getAllIndexAckedOffset()).isZero();
 
-        poll();
         ack(3);
+        worker.poll();
         assertThat(source.getAllIndexAckedOffset()).isOne();
     }
 
@@ -277,14 +265,22 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
-    void testReplacementIgnoresStaleEvents() throws Exception {
-        IndexReplicator old = idleSource(0, () -> 0);
-        assertThat(worker.poll()).isFalse();
+    void testCloseFencesQueuedAndLateAcksAcrossReplacement() throws Exception {
+        List<LogRecordBatch> wal = Collections.singletonList(batch(0, 1));
+        IndexReplicator old = start(wal, 0, 1);
+        poll();
+        ack(2);
+        IndexBatch late = claim(3);
         old.close();
-        IndexReplicator replacement = idleSource(0, () -> 1);
-        worker.unregister(old);
+        buffer.removeClaimedBatch(late);
+        late.window.onBatchAcked();
+        IndexReplicator replacement = start(wal, 0);
         worker.markReady(old);
         poll();
+        assertThat(progressUpdates).isZero();
+        ack(2);
+        worker.poll();
+        assertThat(progressUpdates).isOne();
         assertThat(replacement.getAllIndexAckedOffset()).isOne();
     }
 
@@ -326,7 +322,7 @@ class IndexReplicatorAndSchedulerTest {
         stalled.wakeup();
         IndexReplicator healthy =
                 register(
-                        IndexReplicationTestUtils.localLogReader(
+                        localLogReader(
                                 new TableBucket(10L, 0),
                                 1,
                                 (offset, limit) -> Collections.singletonList(row)),
@@ -337,11 +333,13 @@ class IndexReplicatorAndSchedulerTest {
         assertThat(worker.hasPendingEvents()).isTrue();
         poll();
         ack(11);
+        worker.poll();
         assertThat(healthy.getAllIndexAckedOffset()).isOne();
         assertThat(stalled.getAllIndexAckedOffset()).isZero();
         clock.advanceTime(101, TimeUnit.MILLISECONDS);
         poll();
         ack(2);
+        worker.poll();
         assertThat(stalled.getAllIndexAckedOffset()).isOne();
         assertThat(reads).isEqualTo(2);
         assertThat(buffer.budget().reservedBytes()).isZero();
@@ -370,7 +368,7 @@ class IndexReplicatorAndSchedulerTest {
         TableBucket recovered = new TableBucket(1L, 1);
         TableBucket healthy = new TableBucket(1L, 0);
         IndexSourceReader unavailable =
-                IndexReplicationTestUtils.localLogReader(
+                localLogReader(
                         failed,
                         1,
                         (offset, bytes) -> {
@@ -402,7 +400,7 @@ class IndexReplicatorAndSchedulerTest {
         for (int i = 0; i < batches; i++) {
             wal.add(batch(i, (Integer) null));
         }
-        return IndexReplicationTestUtils.localLogReader(
+        return localLogReader(
                 bucket,
                 wal.size(),
                 (offset, bytes) -> {
@@ -473,7 +471,7 @@ class IndexReplicatorAndSchedulerTest {
     private IndexReplicator start(List<LogRecordBatch> batches, int... indexes) {
         long end = batches.get(batches.size() - 1).nextLogOffset();
         return register(
-                IndexReplicationTestUtils.localLogReader(
+                localLogReader(
                         end,
                         (offset, limit) -> {
                             reads++;
@@ -521,7 +519,7 @@ class IndexReplicatorAndSchedulerTest {
                         LogRecordReadContext.createIndexedReadContext(main.getRowType(), 1, null),
                         0,
                         targetBytes,
-                        (sync, all) -> {},
+                        (sync, all) -> progressUpdates++,
                         scheduler,
                         () -> ownerWorker.markReady(ref.get()),
                         new ExponentialBackoff(100, 2, 10000, 0),

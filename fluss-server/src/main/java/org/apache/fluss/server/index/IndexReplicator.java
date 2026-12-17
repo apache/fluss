@@ -42,6 +42,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -74,6 +75,8 @@ public final class IndexReplicator implements AutoCloseable {
     private final Runnable onRetry;
     private final Runnable onClose;
     private final Object lifecycleLock = new Object();
+    private final ConcurrentLinkedQueue<CompletedWindow> completedWindows =
+            new ConcurrentLinkedQueue<>();
     final List<IndexReplicationState> indexes;
     final IndexReplicationRetryState sourceRetry;
     private long sourceFailureOffset = -1L;
@@ -175,6 +178,7 @@ public final class IndexReplicator implements AutoCloseable {
     }
 
     private void closeResources() {
+        completedWindows.clear();
         scheduler.removeSourceWaits(this);
         releaseRead();
         List<IndexReplicationWindow> retiring = new ArrayList<>();
@@ -236,6 +240,7 @@ public final class IndexReplicator implements AutoCloseable {
             if (closed) {
                 return PollResult.IDLE;
             }
+            drainCompletedWindows();
             boolean released = releaseStalledWindows();
             PendingRead pending = pendingRead;
             if (pending != null && pending.future.isCompletedExceptionally()) {
@@ -618,10 +623,10 @@ public final class IndexReplicator implements AutoCloseable {
     private void publish(IndexReplicationState state, IndexWindowBuilder result) {
         if (!result.batches.isEmpty()) {
             sendBuffer.publishWindow(result.batches, result.reservation);
-        }
-        state.inFlightWindow = result.window;
-        if (result.batches.isEmpty()) {
-            onWindowComplete(state, result.window, 0L);
+            state.inFlightWindow = result.window;
+        } else {
+            // Empty windows already complete on the reader.
+            applyWindowCompletion(state, result.window, 0L);
         }
     }
 
@@ -652,15 +657,40 @@ public final class IndexReplicator implements AutoCloseable {
 
     private void onWindowComplete(
             IndexReplicationState state, IndexReplicationWindow window, long bytes) {
-        synchronized (lifecycleLock) {
-            if (closed || state.inFlightWindow != window) {
-                return;
+        if (closed) {
+            return;
+        }
+        completedWindows.add(new CompletedWindow(state, window, bytes));
+        wakeup();
+    }
+
+    private void drainCompletedWindows() {
+        CompletedWindow completed;
+        while ((completed = completedWindows.poll()) != null) {
+            IndexReplicationState state = completed.state;
+            if (state.inFlightWindow == completed.window) {
+                applyWindowCompletion(state, completed.window, completed.bytes);
             }
-            state.onWindowComplete(window.windowEndOffset);
-            asyncTurnOwed = state.encoder.isSync();
-            state.metrics.onProgress(state.ackedOffset, bytes);
-            progressListener.onProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
-            wakeup();
+        }
+    }
+
+    private void applyWindowCompletion(
+            IndexReplicationState state, IndexReplicationWindow window, long bytes) {
+        state.onWindowComplete(window.windowEndOffset);
+        asyncTurnOwed = state.encoder.isSync();
+        state.metrics.onProgress(state.ackedOffset, bytes);
+        progressListener.onProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
+    }
+
+    private static final class CompletedWindow {
+        final IndexReplicationState state;
+        final IndexReplicationWindow window;
+        final long bytes;
+
+        CompletedWindow(IndexReplicationState state, IndexReplicationWindow window, long bytes) {
+            this.state = state;
+            this.window = window;
+            this.bytes = bytes;
         }
     }
 
