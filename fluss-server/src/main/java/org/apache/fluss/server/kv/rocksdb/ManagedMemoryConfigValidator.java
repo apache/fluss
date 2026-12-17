@@ -45,7 +45,7 @@ public final class ManagedMemoryConfigValidator {
         try {
             if (key.equals(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key())
                     || key.equals(
-                            ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key())) {
+                            ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key())) {
                 if (value == null || MemorySize.parse(value).getBytes() <= 0) {
                     throw new ConfigException(key + " must be positive when set dynamically.");
                 }

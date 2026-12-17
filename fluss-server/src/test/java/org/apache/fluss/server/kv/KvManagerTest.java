@@ -765,7 +765,7 @@ final class KvManagerTest {
                         managed
                                 ? Collections.singletonMap(
                                         ConfigOptions
-                                                .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET
+                                                .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
                                                 .key(),
                                         "20mb")
                                 : Collections.emptyMap(),
@@ -857,7 +857,7 @@ final class KvManagerTest {
     private void enableManagedMemory() {
         conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE, MemorySize.ofMebiBytes(64));
         conf.set(
-                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET,
+                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA,
                 MemorySize.ofMebiBytes(16));
         conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO, 0.5);
     }

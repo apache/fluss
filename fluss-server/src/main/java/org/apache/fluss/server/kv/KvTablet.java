@@ -608,7 +608,7 @@ public final class KvTablet {
                         managedMemory == null
                                 ? 0L
                                 : tableConfig
-                                        .getRocksDBManagedMemoryMaxBudgetPerTablet()
+                                        .getRocksDBManagedMemoryMaxBudgetPerReplica()
                                         .map(MemorySize::getBytes)
                                         .orElse(0L),
                         compactionFilterFactorySupplier,

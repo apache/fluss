@@ -315,7 +315,7 @@ When using SET to modify [Storage Options](./options.md#storage-options), the Fl
 - All [Read Options](./options.md#read-options), [Write Options](./options.md#write-options), [Lookup Options](./options.md#lookup-options) and [Other Options](./options.md#other-options) except `bootstrap.servers`.
 - `bucket.num`: Set the target number of buckets. For partitioned tables, the new value applies to newly created partitions; existing partitions retain their original bucket count. Not supported on non-partitioned tables, tables using the aggregation merge engine, or tables with the historical partition enabled, and among lake-enabled tables only Paimon is supported. See [Rescaling Bucket Count for Future Partitions](../table-design/data-distribution/bucketing.md#rescaling-bucket-count-for-future-partitions) for the full semantics, examples, and operational guidance.
 - The following [Storage Options](./options.md#storage-options):
-  - `table.kv.rocksdb.managed-memory.max-budget-per-tablet`: Set a positive managed RocksDB memory budget per KV tablet for a primary-key table (rejected on log tables). See [Capacity and table overrides](../maintenance/configuration.md#capacity-and-table-overrides).
+  - `table.kv.rocksdb.managed-memory.max-budget-per-replica`: Set a positive managed RocksDB memory budget per KV replica for a primary-key table (rejected on log tables). See [Capacity and table overrides](../maintenance/configuration.md#capacity-and-table-overrides).
   - `table.datalake.enabled`: Enable or disable lakehouse storage for the table.
   - `table.datalake.historical-partition.enabled`: Enable or disable
     [historical partition access](../table-design/data-distribution/partitioning.md#historical-partition-access).
@@ -342,11 +342,11 @@ ALTER TABLE my_table SET ('table.datalake.historical-partition.lookup-mode' = 'S
 ALTER TABLE my_table SET ('table.log.tiered.local-segments' = '5');
 ```
 
-To override the managed memory contribution per KV tablet for a primary-key table,
+To override the managed memory contribution per KV replica for a primary-key table,
 set its table budget.
 
 ```sql title="Flink SQL"
-ALTER TABLE my_pk_table SET ('table.kv.rocksdb.managed-memory.max-budget-per-tablet' = '256mb');
+ALTER TABLE my_pk_table SET ('table.kv.rocksdb.managed-memory.max-budget-per-replica' = '256mb');
 ```
 
 **Limits**
@@ -362,10 +362,10 @@ The following example resets `table.datalake.enabled` to its default value (`fal
 ALTER TABLE my_table RESET ('table.datalake.enabled');
 ```
 
-Resetting `table.kv.rocksdb.managed-memory.max-budget-per-tablet` removes the table override so its KV tablets inherit each TabletServer's effective `kv.rocksdb.managed-memory.max-budget-per-tablet` setting:
+Resetting `table.kv.rocksdb.managed-memory.max-budget-per-replica` removes the table override so its KV replicas inherit each TabletServer's effective `kv.rocksdb.managed-memory.max-budget-per-replica` setting:
 
 ```sql title="Flink SQL"
-ALTER TABLE my_pk_table RESET ('table.kv.rocksdb.managed-memory.max-budget-per-tablet');
+ALTER TABLE my_pk_table RESET ('table.kv.rocksdb.managed-memory.max-budget-per-replica');
 ```
 
 ## Add Partition

@@ -133,12 +133,12 @@ public final class RocksDBMemoryManager {
         long maxSize = Math.min(startupMaxSize, requestedMaxSize);
         long target = 0;
         for (TableMemory table : tables.values()) {
-            long perTablet = table.budgetOverride == 0 ? defaultBudget : table.budgetOverride;
-            if (perTablet > (maxSize - target) / table.count) {
+            long perReplica = table.budgetOverride == 0 ? defaultBudget : table.budgetOverride;
+            if (perReplica > (maxSize - target) / table.count) {
                 target = maxSize;
                 break;
             }
-            target += perTablet * table.count;
+            target += perReplica * table.count;
         }
         if (target == 0) {
             if (writeBufferManager != null) {

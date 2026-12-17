@@ -58,7 +58,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class RocksDBManagedMemoryITCase {
 
     private static final String CONTRIBUTION =
-            "table.kv.rocksdb.managed-memory.max-budget-per-tablet";
+            "table.kv.rocksdb.managed-memory.max-budget-per-replica";
     private static final long MIB = 1024L * 1024;
     private static final int KEYS_PER_READ = 320;
 
@@ -145,7 +145,7 @@ class RocksDBManagedMemoryITCase {
 
         ConfigOption<MemorySize> maxSize = ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE;
         ConfigOption<MemorySize> defaultBudget =
-                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET;
+                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA;
         ConfigOption<Double> ratio =
                 ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO;
         long flushedBefore = stats.getTickerCount(TickerType.FLUSH_WRITE_BYTES);
@@ -256,7 +256,7 @@ class RocksDBManagedMemoryITCase {
     private static Configuration clusterConfig() {
         Configuration config = new Configuration();
         config.setString("kv.rocksdb.managed-memory.max-size", "64mb");
-        config.setString("kv.rocksdb.managed-memory.max-budget-per-tablet", "9mb");
+        config.setString("kv.rocksdb.managed-memory.max-budget-per-replica", "9mb");
         config.setString("kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio", "0.5");
         return config.set(ConfigOptions.KV_WRITE_BUFFER_SIZE, MemorySize.ofMebiBytes(64))
                 .set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.parse("256b"))

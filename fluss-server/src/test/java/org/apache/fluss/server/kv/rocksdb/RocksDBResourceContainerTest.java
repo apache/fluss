@@ -72,14 +72,14 @@ class RocksDBResourceContainerTest {
     @Test
     void testManagedMemoryConfigurationMatrix() throws Exception {
         Configuration conf = new Configuration();
-        ConfigOption<MemorySize> budgetPerTablet =
-                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET;
+        ConfigOption<MemorySize> budgetPerReplica =
+                ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA;
         ConfigOption<Double> flushThresholdRatio =
                 ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO;
-        conf.set(budgetPerTablet, MemorySize.ZERO);
+        conf.set(budgetPerReplica, MemorySize.ZERO);
         conf.set(flushThresholdRatio, Double.NaN);
         RocksDBResourceContainer.validateConfiguration(conf);
-        conf.removeConfig(budgetPerTablet);
+        conf.removeConfig(budgetPerReplica);
 
         conf.set(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE, MemorySize.ofMebiBytes(64));
         for (double ratio : new double[] {Double.NaN, 0, 1.1}) {
@@ -88,10 +88,10 @@ class RocksDBResourceContainerTest {
                     .hasMessageContaining(flushThresholdRatio.key());
         }
         conf.removeConfig(flushThresholdRatio);
-        conf.set(budgetPerTablet, MemorySize.ZERO);
+        conf.set(budgetPerReplica, MemorySize.ZERO);
         assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
-                .hasMessageContaining(budgetPerTablet.key());
-        conf.removeConfig(budgetPerTablet);
+                .hasMessageContaining(budgetPerReplica.key());
+        conf.removeConfig(budgetPerReplica);
         conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.ZERO);
         assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
                 .hasMessageContaining(ConfigOptions.KV_METADATA_BLOCK_SIZE.key());

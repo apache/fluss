@@ -1248,27 +1248,27 @@ These metrics provide a server-wide view of RocksDB resource usage. In [managed 
     </tr>
     <tr>
       <td>rocksdbSharedBlockCacheUsage</td>
-      <td>Memory usage of the shared RocksDB block cache (in bytes). In managed mode, this includes cached blocks as well as write buffer, table reader, file metadata, and supported filter construction reservations. Reports 0 when the shared cache is disabled or managed mode has no opening or open KV tablets.</td>
+      <td>Memory usage of the shared RocksDB block cache (in bytes). In managed mode, this includes cached blocks as well as write buffer, table reader, file metadata, and supported filter construction reservations. Reports 0 when the shared cache is disabled or managed mode has no KV replicas opening or holding a local RocksDB instance.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedBlockCacheCapacity</td>
-      <td>Soft capacity of the shared RocksDB block cache (in bytes). In managed mode, this is the current capacity target granted by opening and open KV tablets (capped at the effective server maximum). Reports 0 when the shared cache is disabled or managed mode has no opening or open KV tablets.</td>
+      <td>Soft capacity of the shared RocksDB block cache (in bytes). In managed mode, this is the current capacity target contributed by KV replicas opening or holding a local RocksDB instance (capped at the effective server maximum). Reports 0 when the shared cache is disabled or managed mode has no KV replicas opening or holding a local RocksDB instance.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedBlockCachePinnedUsage</td>
-      <td>Pinned charge in the shared block cache (in bytes). In managed mode, this can include pinned top-level index and filter blocks, pinned metadata partitions of eligible L0 SSTs, and held reservation entries. Reports 0 when the shared cache is disabled or managed mode has no opening or open KV tablets.</td>
+      <td>Pinned charge in the shared block cache (in bytes). In managed mode, this can include pinned top-level index and filter blocks, pinned metadata partitions of eligible L0 SSTs, and held reservation entries. Reports 0 when the shared cache is disabled or managed mode has no KV replicas opening or holding a local RocksDB instance.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedWriteBufferUsage</td>
-      <td>Approximate memory charged to the shared RocksDB write buffer manager (in bytes). This is a logical accounting value, not process RSS or a hard memory bound. In managed mode, this is the write buffer reservation charged inside <code>rocksdbSharedBlockCacheUsage</code>. Reports 0 when the shared write buffer manager is disabled or managed mode has no opening or open KV tablets. <code>rocksdbMemoryUsageTotal</code> already includes per-DB memtable estimates in both modes, so adding this metric to that total would count memtable memory twice.</td>
+      <td>Approximate memory charged to the shared RocksDB write buffer manager (in bytes). This is a logical accounting value, not process RSS or a hard memory bound. In managed mode, this is the write buffer reservation charged inside <code>rocksdbSharedBlockCacheUsage</code>. Reports 0 when the shared write buffer manager is disabled or managed mode has no KV replicas opening or holding a local RocksDB instance. <code>rocksdbMemoryUsageTotal</code> already includes per-DB memtable estimates in both modes, so adding this metric to that total would count memtable memory twice.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td>rocksdbSharedWriteBufferCapacity</td>
-      <td>Flush threshold of the shared RocksDB write buffer manager (in bytes). In managed mode, it is derived from <code>rocksdbSharedBlockCacheCapacity</code> and <code>kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio</code>. Reports 0 when the manager is disabled or managed mode has no opening or open KV tablets.</td>
+      <td>Flush threshold of the shared RocksDB write buffer manager (in bytes). In managed mode, it is derived from <code>rocksdbSharedBlockCacheCapacity</code> and <code>kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio</code>. Reports 0 when the manager is disabled or managed mode has no KV replicas opening or holding a local RocksDB instance.</td>
       <td>Gauge</td>
     </tr>
   </tbody>

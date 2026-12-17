@@ -215,7 +215,7 @@ See [Managed RocksDB Memory](#managed-rocksdb-memory) for the shared pool and it
 | kv.rocksdb.block.cache-size                       | MemorySize | 8mb                           | Capacity of each private RocksDB block cache. A shared cache takes precedence when enabled through legacy or managed memory settings.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | kv.rocksdb.block.partitioned-index-filters | Boolean | false (legacy), true (managed) | Enables partitioned indexes and partitions enabled whole-key and prefix Bloom filters in new SSTs. Requires a positive `kv.rocksdb.block.metadata-blocksize`. Managed memory always enables partitioning. |
 | kv.rocksdb.managed-memory.max-size                | MemorySize | 0b                            | Maximum capacity target of the TabletServer's managed RocksDB memory pool. A positive value in `conf/server.yaml` enables managed mode at startup; `0b` uses legacy memory settings. Can be updated dynamically to a positive value bounded by each TabletServer's startup maximum. See [Managed RocksDB Memory](#managed-rocksdb-memory). |
-| kv.rocksdb.managed-memory.max-budget-per-tablet   | MemorySize | 192mb                         | Positive budget each opening or open KV tablet can contribute to the managed RocksDB memory pool's capacity target, subject to the TabletServer maximum. Ignored in legacy mode. Can be updated dynamically and overridden per primary-key table via `table.kv.rocksdb.managed-memory.max-budget-per-tablet`. See [Managed RocksDB Memory](#managed-rocksdb-memory). |
+| kv.rocksdb.managed-memory.max-budget-per-replica   | MemorySize | 192mb                         | Positive budget each KV replica opening or holding a local RocksDB instance can contribute to the managed RocksDB memory pool's capacity target, subject to the TabletServer maximum. Ignored in legacy mode. Can be updated dynamically and overridden per primary-key table via `table.kv.rocksdb.managed-memory.max-budget-per-replica`. See [Managed RocksDB Memory](#managed-rocksdb-memory). |
 | kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio | Double | 0.4                     | Shared write buffer manager flush threshold as a finite fraction in `(0, 1]` of the current managed cache capacity. Ignored in legacy mode. Can be updated dynamically without restarting servers. See [Managed RocksDB Memory](#managed-rocksdb-memory). |
 | kv.rocksdb.shared-block-cache.size                | MemorySize | 0b                            | Legacy soft capacity of the shared RocksDB block cache in a TabletServer. Zero disables the legacy shared cache. Managed RocksDB memory ignores this setting.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | kv.rocksdb.shared-write-buffer.size               | MemorySize | 0b                            | Legacy shared memtable flush threshold across KV tablets. Zero disables the legacy shared write buffer manager. Managed RocksDB memory ignores this setting. Changes require a TabletServer restart.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
@@ -262,7 +262,7 @@ See [KV configuration](#kv) for the other managed memory options and their defau
 Before restarting a TabletServer in managed mode, verify these startup prerequisites (an
 incompatible value causes TabletServer startup to fail):
 
-- `kv.rocksdb.managed-memory.max-budget-per-tablet` must be positive (`> 0`).
+- `kv.rocksdb.managed-memory.max-budget-per-replica` must be positive (`> 0`).
 - `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio` must be finite and in `(0, 1]`.
 - `kv.rocksdb.block.metadata-blocksize` must be positive because managed mode
   enables partitioned indexes.
@@ -275,7 +275,7 @@ switching modes:
 
 | Existing option | Behavior in managed mode |
 | --- | --- |
-| `kv.rocksdb.shared-block-cache.size` | Ignored. The managed maximum and local KV tablet budgets determine the shared cache capacity target. |
+| `kv.rocksdb.shared-block-cache.size` | Ignored. The managed maximum and local KV replica budgets determine the shared cache capacity target. |
 | `kv.rocksdb.shared-write-buffer.size` | Ignored. The current shared cache capacity and `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio` determine the shared WBM flush threshold. |
 | `kv.rocksdb.block.cache-size` | Ignored. The TabletServer uses the managed shared cache in place of per-DB block caches. |
 
@@ -285,15 +285,15 @@ continue to apply alongside the shared WBM threshold.
 
 ### Capacity and table overrides
 
-The shared cache capacity target is the smaller of the TabletServer's effective maximum and
-the sum of effective budgets across all local KV tablets that are opening or still hold a
-RocksDB instance. Each primary-key bucket (or partition bucket) with a local RocksDB instance
-counts as one KV tablet; typically these are leader replicas, as follower replicas do not open
-RocksDB.
+Each KV replica contributes its budget while opening or holding a local RocksDB instance,
+even when idle. Followers without a local RocksDB instance contribute nothing. The shared
+cache capacity target is the sum of these budgets, capped at the TabletServer's effective
+maximum.
 
-All local KV tablets share one pool. A tablet's budget determines its contribution to the
-capacity target, and any tablet can use the available cache space. A single tablet reaches the
-server maximum when its budget equals or exceeds that maximum.
+Raising this target does not preallocate the additional capacity. All replicas share the
+pool without individual quotas, so a hot replica can use space left idle by others. Caching
+more frequently accessed blocks can reduce disk reads, particularly on cloud disks. To grow
+the pool more slowly, lower the server's per-replica budget or override it for specific tables.
 
 The shared WBM uses a soft flush threshold equal to the current cache capacity multiplied by
 `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio`, rounded down to the byte with
@@ -301,20 +301,28 @@ a minimum of 1 byte while the pool is in use. Memtables reserve space in the sam
 writes allocate memory. Subsequent writes evaluate the current threshold, so an idle DB may
 retain its memtables after a threshold decrease.
 
-With a 512 MiB maximum, the default 192 MiB budget per tablet, and a ratio of `0.4` (assuming
+The default budget of 192 MiB lets a single replica use the default 64 MiB memtable when
+the server maximum allows it and no other memtables compete for space. RocksDB can trigger
+a flush when mutable memtable usage exceeds 7/8 of the WBM threshold. At the default ratio
+of 0.4, the budget needed to reach 64 MiB before this trigger is
+`64 MiB / (0.4 × 7/8) ≈ 183 MiB`. The smallest multiple of 64 MiB above that value is
+192 MiB, leaving room for the block cache. A 64 MiB budget would lower this trigger to
+22.4 MiB and could cause earlier flushes.
+
+With a 512 MiB maximum, the default 192 MiB budget per replica, and a ratio of `0.4` (assuming
 no table or dynamic overrides), the targets are:
 
-| Local KV tablets opening or holding a RocksDB instance | Cache capacity target | WBM flush threshold |
+| Local KV replicas opening or holding a RocksDB instance | Cache capacity target | WBM flush threshold |
 | --- | ---: | ---: |
 | 0 | 0 MiB | 0 MiB |
 | 1 | 192 MiB | about 76.8 MiB |
 | 2 | 384 MiB | about 153.6 MiB |
 | 3 or more | 512 MiB | about 204.8 MiB |
 
-A primary-key table can specify a positive `table.kv.rocksdb.managed-memory.max-budget-per-tablet`
+A primary-key table can specify a positive `table.kv.rocksdb.managed-memory.max-budget-per-replica`
 when created or update it with `ALTER TABLE ... SET`. (Log tables reject this property.)
-`ALTER TABLE ... RESET` removes the override so the table's KV tablets inherit each
-TabletServer's effective `kv.rocksdb.managed-memory.max-budget-per-tablet` setting. A
+`ALTER TABLE ... RESET` removes the override so the table's KV replicas inherit each
+TabletServer's effective `kv.rocksdb.managed-memory.max-budget-per-replica` setting. A
 TabletServer updates the capacity and threshold of its existing shared pool when it receives
 the table metadata update, keeping affected DBs open throughout the change. See
 [Flink SQL SET and RESET examples](../engine-flink/ddl.md#set-properties).
@@ -328,17 +336,17 @@ the update within its startup mode and startup maximum:
 | Setting | Effect on a TabletServer with managed memory enabled |
 | --- | --- |
 | `kv.rocksdb.managed-memory.max-size` | Sets a positive capacity ceiling. Each TabletServer uses the smaller of this value and its startup maximum. |
-| `kv.rocksdb.managed-memory.max-budget-per-tablet` | Updates the budget of opening and open KV tablets that inherit the server budget. Explicit table overrides take precedence. |
+| `kv.rocksdb.managed-memory.max-budget-per-replica` | Updates the contribution of each KV replica that inherits the server budget. Explicit table overrides take precedence. |
 | `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio` | Updates the shared WBM flush threshold, including when the cache capacity stays the same. |
 
 Dynamic `SET` updates require positive values for `kv.rocksdb.managed-memory.max-size` and
-`kv.rocksdb.managed-memory.max-budget-per-tablet` (setting `0b` is rejected), and a finite
+`kv.rocksdb.managed-memory.max-budget-per-replica` (setting `0b` is rejected), and a finite
 value in `(0, 1]` for `kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio`.
 
 You can change all three settings together while keeping existing DBs open. When
 managed memory was disabled at startup (`0b`), the TabletServer ignores dynamic managed memory
-settings. Enabling or disabling managed memory, or raising a node's startup maximum, requires
-updating `conf/server.yaml` and restarting the TabletServer.
+settings and logs a warning when they change. Enabling or disabling managed memory, or
+raising a node's startup maximum, requires updating `conf/server.yaml` and restarting the TabletServer.
 
 ### Index and filter policy
 
@@ -387,7 +395,7 @@ statistics, Fluss pre-write buffers, and JVM/direct buffers—also contribute to
 Each TabletServer applies cluster and table updates asynchronously. Combine the TabletServer's
 startup configuration with any active cluster and table overrides to calculate its expected
 targets, then check `rocksdbSharedBlockCacheCapacity` and `rocksdbSharedWriteBufferCapacity`
-on that node. An idle managed TabletServer with no opening or open KV tablets reports `0` for
+on that node. An idle managed TabletServer with no KV replicas opening or holding a local RocksDB instance reports `0` for
 both. A budget change can leave the targets unchanged if the pool is already capped at its
 effective maximum.
 

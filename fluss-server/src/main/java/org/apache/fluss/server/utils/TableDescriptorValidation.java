@@ -352,12 +352,12 @@ public class TableDescriptorValidation {
         }
 
         if (tableKeysToChange.contains(
-                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key())
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key())
                 && !currentTable.hasPrimaryKey()) {
             throw new InvalidAlterTableException(
                     String.format(
                             "'%s' can only be altered on primary key tables.",
-                            ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET
+                            ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
                                     .key()));
         }
 
@@ -405,7 +405,7 @@ public class TableDescriptorValidation {
 
     private static void checkRocksDBMemory(Configuration tableConf, boolean hasPrimaryKey) {
         tableConf
-                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET)
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
                 .ifPresent(
                         value -> {
                             if (!hasPrimaryKey || value.getBytes() <= 0) {
@@ -413,7 +413,7 @@ public class TableDescriptorValidation {
                                         String.format(
                                                 "'%s' must be positive and is only supported for primary key tables.",
                                                 ConfigOptions
-                                                        .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET
+                                                        .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
                                                         .key()));
                             }
                         });

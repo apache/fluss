@@ -169,24 +169,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
      * all tables.
      */
     private void registerServerRocksDBMetrics() {
-        // Total memory usage across all RocksDB instances in this server.
-        // When shared block cache is enabled, per-tablet stats exclude block cache,
-        // so we add the shared block cache usage once separately.
-        // Managed table readers are already charged to that cache.
-        gauge(
-                MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL,
-                () ->
-                        Stream.concat(
-                                                metricGroupByTable.values().stream(),
-                                                metricGroupByIndexTable.values().stream())
-                                        .flatMap(TableMetricGroup::allRocksDBStatistics)
-                                        .mapToLong(
-                                                stats ->
-                                                        managedRocksDBMemory
-                                                                ? stats.getMemTableMemoryUsage()
-                                                                : stats.getTotalMemoryUsage())
-                                        .sum()
-                                + sharedCacheMemoryUsageSupplier.getAsLong());
+        gauge(MetricNames.ROCKSDB_MEMORY_USAGE_TOTAL, this::getRocksDBMemoryUsageTotal);
         gauge(
                 MetricNames.ROCKSDB_SHARED_BLOCK_CACHE_USAGE,
                 () -> sharedBlockCacheUsageSupplier.getAsLong());
@@ -202,6 +185,22 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         gauge(
                 MetricNames.ROCKSDB_SHARED_WRITE_BUFFER_CAPACITY,
                 () -> sharedWriteBufferCapacity.getAsLong());
+    }
+
+    private long getRocksDBMemoryUsageTotal() {
+        boolean managed = managedRocksDBMemory;
+        // Count the shared cache once. In managed mode it already includes table readers.
+        return Stream.concat(
+                                metricGroupByTable.values().stream(),
+                                metricGroupByIndexTable.values().stream())
+                        .flatMap(TableMetricGroup::allRocksDBStatistics)
+                        .mapToLong(
+                                stats ->
+                                        managed
+                                                ? stats.getMemTableMemoryUsage()
+                                                : stats.getTotalMemoryUsage())
+                        .sum()
+                + sharedCacheMemoryUsageSupplier.getAsLong();
     }
 
     /**

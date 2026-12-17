@@ -239,11 +239,11 @@ public class RocksDBResourceContainer implements AutoCloseable {
                     configuration
                                     .get(
                                             ConfigOptions
-                                                    .KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET)
+                                                    .KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
                                     .getBytes()
                             > 0,
                     "%s must be positive.",
-                    ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key());
+                    ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key());
             double ratio =
                     configuration.get(
                             ConfigOptions

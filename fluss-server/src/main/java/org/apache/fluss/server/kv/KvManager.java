@@ -208,7 +208,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                         .getBytes(),
                                 conf.get(
                                                 ConfigOptions
-                                                        .KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET)
+                                                        .KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
                                         .getBytes(),
                                 conf.get(
                                         ConfigOptions
@@ -814,7 +814,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             managedMemory.updateTable(
                     tableId,
                     tableConfig
-                            .getRocksDBManagedMemoryMaxBudgetPerTablet()
+                            .getRocksDBManagedMemoryMaxBudgetPerReplica()
                             .map(MemorySize::getBytes)
                             .orElse(0L));
         }
@@ -857,7 +857,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                     newConfig.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes();
             long defaultBudget =
                     newConfig
-                            .get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET)
+                            .get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
                             .getBytes();
             double writeBufferRatio =
                     newConfig.get(

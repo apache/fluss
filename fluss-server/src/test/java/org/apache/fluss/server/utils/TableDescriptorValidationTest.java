@@ -101,7 +101,7 @@ class TableDescriptorValidationTest {
 
     @Test
     void testManagedMemoryContributionRequiresPositivePrimaryKeyTableValue() {
-        String key = ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET.key();
+        String key = ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key();
         assertThatThrownBy(() -> validate(pkTableWithProperty(key, "0b"), null))
                 .isInstanceOf(InvalidConfigException.class)
                 .hasMessageContaining(key);

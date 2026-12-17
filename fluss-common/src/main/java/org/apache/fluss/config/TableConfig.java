@@ -63,9 +63,9 @@ public class TableConfig {
     }
 
     /** Gets the managed RocksDB budget override, or empty to inherit the server default. */
-    public Optional<MemorySize> getRocksDBManagedMemoryMaxBudgetPerTablet() {
+    public Optional<MemorySize> getRocksDBManagedMemoryMaxBudgetPerReplica() {
         return config.getOptional(
-                ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET);
+                ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA);
     }
 
     /** Gets the minimum ISR override, or empty to inherit the current server configuration. */

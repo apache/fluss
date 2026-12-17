@@ -2334,6 +2334,14 @@ public class ConfigOptions {
                                     + "The coordinator sets this option during table creation. "
                                     + "Tables created before this option was introduced use the plain layout.");
 
+    public static final ConfigOption<MemorySize>
+            TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA =
+                    key("table.kv.rocksdb.managed-memory.max-budget-per-replica")
+                            .memoryType()
+                            .noDefaultValue()
+                            .withDescription(
+                                    "Overrides the server budget for each primary-key replica opening or holding a local RocksDB instance. Reset restores the server budget.");
+
     public static final ConfigOption<Boolean> TABLE_KV_STANDBY_REPLICA_ENABLED =
             key("table.kv.standby-replica.enabled")
                     .booleanType()
@@ -2929,12 +2937,12 @@ public class ConfigOptions {
                     .withDescription(
                             "Maximum capacity target of the TabletServer's managed RocksDB memory pool. Zero uses legacy memory settings.");
 
-    public static final ConfigOption<MemorySize> KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET =
-            key("kv.rocksdb.managed-memory.max-budget-per-tablet")
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA =
+            key("kv.rocksdb.managed-memory.max-budget-per-replica")
                     .memoryType()
                     .defaultValue(MemorySize.ofMebiBytes(192))
                     .withDescription(
-                            "Maximum amount an opening or open KV tablet can add to the managed memory pool's capacity target.");
+                            "Maximum contribution to the shared memory pool's capacity target per KV replica opening or holding a local RocksDB instance.");
 
     public static final ConfigOption<Double>
             KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO =
@@ -2943,14 +2951,6 @@ public class ConfigOptions {
                             .defaultValue(0.4)
                             .withDescription(
                                     "Shared write buffer flush threshold as a finite fraction in (0, 1] of the current managed pool capacity.");
-
-    public static final ConfigOption<MemorySize>
-            TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_TABLET =
-                    key("table.kv.rocksdb.managed-memory.max-budget-per-tablet")
-                            .memoryType()
-                            .noDefaultValue()
-                            .withDescription(
-                                    "Overrides the managed memory budget per KV tablet for primary key tables. Reset inherits the server value.");
 
     public static final ConfigOption<MemorySize> KV_SHARED_BLOCK_CACHE_SIZE =
             key("kv.rocksdb.shared-block-cache.size")
