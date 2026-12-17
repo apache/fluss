@@ -74,7 +74,7 @@ public class TaskWriterFactory {
         } else {
             FileAppenderFactory<Record> appenderFactory =
                     new GenericAppenderFactory(
-                            schema, table.spec(), equalityFieldIds, schema, null);
+                            table, schema, table.spec(), null, equalityFieldIds, schema, null);
             List<String> columns = new ArrayList<>();
             for (Integer fieldId : schema.identifierFieldIds()) {
                 columns.add(schema.findField(fieldId).name());
