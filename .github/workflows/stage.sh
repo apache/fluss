@@ -89,7 +89,8 @@ function get_test_modules_for_stage() {
             echo "-pl fluss-test-coverage,$modules_flink1"
         ;;
         (${STAGE_FLINK2})
-            echo "-pl fluss-test-coverage,$modules_flink2"
+            # Also run the Iceberg 1.12 plugin on Flink 2.x; the lake stage runs it on Flink 1.20.
+            echo "-Pflink-2.3 -pl fluss-test-coverage,$modules_flink2,fluss-lake/fluss-lake-iceberg-1.12"
         ;;
         (${STAGE_SPARK})
             echo "-Pspark3.4,spark3.5 -DtagsToExclude=$SPARK_LAKE_TEST_TAG -pl fluss-test-coverage,$modules_spark3"

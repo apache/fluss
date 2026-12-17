@@ -27,7 +27,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
-import org.apache.iceberg.Table;
 
 import java.util.List;
 
@@ -36,9 +35,8 @@ final class IcebergPartitionSpecValidator {
 
     private IcebergPartitionSpecValidator() {}
 
-    static void validate(Table icebergTable, TableInfo tableInfo) {
+    static void validate(Schema icebergSchema, PartitionSpec icebergSpec, TableInfo tableInfo) {
         TableDescriptor tableDescriptor = tableInfo.toTableDescriptor();
-        Schema icebergSchema = icebergTable.schema();
         // FIP-27: use a legacy expected schema when the physical table is legacy (has system cols)
         Schema expectedSchema =
                 IcebergUtils.isLegacyTable(icebergSchema)
@@ -54,7 +52,6 @@ final class IcebergPartitionSpecValidator {
                             tableInfo.getTablePath(), expectedSchema, icebergSchema));
         }
 
-        PartitionSpec icebergSpec = icebergTable.spec();
         PartitionSpec expectedSpec =
                 IcebergPartitionSpecUtils.createPartitionSpec(tableDescriptor, icebergSchema);
 

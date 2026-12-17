@@ -74,7 +74,8 @@ public class IcebergLakeWriter implements LakeWriter<IcebergWriteResult> {
         this.icebergCatalog = icebergCatalogProvider.get();
         try {
             this.icebergTable = getTable(writerInitContext.tableInfo().getLakeTablePath());
-            IcebergPartitionSpecValidator.validate(icebergTable, writerInitContext.tableInfo());
+            IcebergPartitionSpecValidator.validate(
+                    icebergTable.schema(), icebergTable.spec(), writerInitContext.tableInfo());
             this.recordWriter = createRecordWriter(writerInitContext);
         } catch (IOException | RuntimeException e) {
             if (icebergCatalog instanceof AutoCloseable) {

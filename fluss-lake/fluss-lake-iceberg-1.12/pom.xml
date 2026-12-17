@@ -499,6 +499,23 @@
                 </plugins>
             </build>
         </profile>
+
+        <!-- Run the Flink tests against Flink 2.2 or 2.3 instead of the default Flink version. -->
+        <profile>
+            <id>flink-2.2</id>
+            <properties>
+                <flink.major.version>2.2</flink.major.version>
+                <flink.version>2.2.0</flink.version>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>flink-2.3</id>
+            <properties>
+                <flink.major.version>2.3</flink.major.version>
+                <flink.version>2.3.0</flink.version>
+            </properties>
+        </profile>
     </profiles>
 
 </project>
