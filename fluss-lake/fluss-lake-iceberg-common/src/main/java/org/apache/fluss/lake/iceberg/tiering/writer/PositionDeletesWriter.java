@@ -41,6 +41,7 @@ import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
+import org.apache.iceberg.encryption.EncryptingFileIO;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DeleteWriteResult;
@@ -71,7 +72,9 @@ final class PositionDeletesWriter {
     PositionDeletesWriter(Table table, WriterInitContext context) {
         this.table = table;
         this.context = context;
-        this.loader = new BaseDeleteLoader(file -> table.io().newInputFile(file.location()));
+        this.loader =
+                new BaseDeleteLoader(
+                        EncryptingFileIO.combine(table.io(), table.encryption())::newInputFile);
     }
 
     void add(String name, PrimitiveIterator.OfLong rows) throws IOException {
