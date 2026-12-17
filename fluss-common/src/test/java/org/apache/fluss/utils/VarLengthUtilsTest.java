@@ -26,10 +26,13 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 
+import static org.apache.fluss.utils.VarLengthUtils.readUnsignedVarLong;
 import static org.apache.fluss.utils.VarLengthUtils.readVarInt;
 import static org.apache.fluss.utils.VarLengthUtils.readVarLong;
+import static org.apache.fluss.utils.VarLengthUtils.sizeOfUnsignedVarLong;
 import static org.apache.fluss.utils.VarLengthUtils.sizeOfVarInt;
 import static org.apache.fluss.utils.VarLengthUtils.sizeOfVarLong;
+import static org.apache.fluss.utils.VarLengthUtils.writeUnsignedVarLong;
 import static org.apache.fluss.utils.VarLengthUtils.writeVarInt;
 import static org.apache.fluss.utils.VarLengthUtils.writeVarLong;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -151,5 +154,17 @@ public class VarLengthUtilsTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(
                         "VarLong is too long, most significant bit in the 10th byte is set");
+    }
+
+    @Test
+    void testReadUnsignedVarLongFromBuffer() throws IOException {
+        writeUnsignedVarLong(Long.MAX_VALUE, out);
+        writeUnsignedVarLong(128L, out);
+        int len = sizeOfUnsignedVarLong(Long.MAX_VALUE);
+        assertThat(out.getPosition()).isEqualTo(len + sizeOfUnsignedVarLong(128L));
+
+        byte[] buffer = out.getCopyOfBuffer();
+        assertThat(readUnsignedVarLong(buffer, 0)).isEqualTo(Long.MAX_VALUE);
+        assertThat(readUnsignedVarLong(buffer, len)).isEqualTo(128L);
     }
 }

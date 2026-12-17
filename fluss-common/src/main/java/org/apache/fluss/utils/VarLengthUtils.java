@@ -222,7 +222,16 @@ public class VarLengthUtils {
         return (raw >>> 1) ^ -(raw & 1);
     }
 
-    private static long readUnsignedVarLong(byte[] buffer, int index) {
+    /**
+     * Read a long stored in variable-length format using unsigned decoding.
+     *
+     * @param buffer The buffer to read from
+     * @param index The start index in buffer
+     * @return The long value read
+     * @throws IllegalArgumentException if variable-length value does not terminate after 10 bytes
+     *     have been read
+     */
+    public static long readUnsignedVarLong(byte[] buffer, int index) {
         long value = 0L;
         int i = 0;
         long b;
@@ -286,12 +295,21 @@ public class VarLengthUtils {
      * @param value The value to write
      */
     public static void writeVarLong(OutputView out, long value) throws IOException {
-        long v = (value << 1) ^ (value >> 63);
-        while ((v & 0xffffffffffffff80L) != 0L) {
-            out.writeByte(((int) v & 0x7f) | 0x80);
-            v >>>= 7;
+        writeUnsignedVarLong((value << 1) ^ (value >> 63), out);
+    }
+
+    /**
+     * Write the given long following the variable-length unsigned encoding.
+     *
+     * @param value The value to write
+     * @param out The output to write to
+     */
+    public static void writeUnsignedVarLong(long value, OutputView out) throws IOException {
+        while ((value & 0xffffffffffffff80L) != 0L) {
+            out.writeByte(((int) value & 0x7f) | 0x80);
+            value >>>= 7;
         }
-        out.writeByte((byte) v);
+        out.writeByte((byte) value);
     }
 
     /**
