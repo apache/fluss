@@ -20,6 +20,7 @@ package org.apache.fluss.server.index;
 import org.apache.fluss.bucketing.FlussBucketingFunction;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.IndexType;
@@ -85,6 +86,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 class IndexReplicationITCase {
     private final TestTableNames names = new TestTableNames();
     private final Map<String, IndexTableInfo> indexes = new HashMap<>();
+    private final Configuration config = new Configuration();
     private FlussClusterExtension cluster;
     private TableInfo main;
     private TableBucket bucket;
@@ -122,7 +124,7 @@ class IndexReplicationITCase {
         verify("by_w", 1, first, true);
         // Supply the full primary key and v. Both FULL changelog images must retain w.
         int[] targetColumns = partitioned ? new int[] {0, 1, 3} : new int[] {0, 1};
-        awaitReplication(append(1, second, null, false, targetColumns));
+        awaitReplication(append(source, 1, second, null, false, targetColumns));
         verify("by_v", 1, first, false);
         verify("by_v", 1, second, true);
         verify("by_w", 1, first, true);
@@ -200,12 +202,18 @@ class IndexReplicationITCase {
     }
 
     @Test
-    void testSyncTargetRecovery() throws Exception {
+    void testSyncTargetRecoveryUnderSharedBudget() throws Exception {
+        config.set(
+                ConfigOptions.INDEX_REPLICATION_BUFFER_MAX_BYTES,
+                new MemorySize(IndexBufferBudget.PAGE_SIZE));
         start(false, 1, IndexVisibility.SYNC);
+        long healthyId =
+                createTable(names.tablePath("test_db", "healthy"), main.toTableDescriptor());
+        Replica other = cluster.waitAndGetLeaderReplica(new TableBucket(healthyId, 0));
         int v = valueFor(1);
         int w = valueFor(0);
         cluster.stopTabletServer(1);
-        long end = append(1, v, w, false, null);
+        long end = append(source, 1, v, w, false, null);
         TabletServerMetricGroup node = source.tableMetrics().getServerMetricGroup();
         waitUntil(
                 () -> node.indexReplicationRetries().getCount() > 0,
@@ -217,8 +225,22 @@ class IndexReplicationITCase {
         assertThat(source.getLogHighWatermark()).isEqualTo(end);
         assertThat(source.getSyncIndexAckedOffset()).isZero();
         assertThat(lag.getValue()).isEqualTo(end);
+
+        // The failed SYNC window owns the only page. Both healthy indexes must progress
+        // before the unavailable target returns.
+        Gauge<?> usage =
+                (Gauge<?>) node.getMetrics().get(MetricNames.INDEX_REPLICATION_BUFFER_USAGE_RATIO);
+        assertThat(usage.getValue()).isEqualTo(1.0);
+        long healthyEnd = append(other, 1, w, w, false, null);
+        waitUntil(
+                () -> other.getAllIndexAckedOffset() == healthyEnd,
+                Duration.ofSeconds(30),
+                "healthy table catches up while the failed target is offline");
+        assertThat(source.getSyncIndexAckedOffset()).isZero();
+
         cluster.startTabletServer(1);
         awaitReplication(end);
+        assertThat(usage.getValue()).isEqualTo(0.0);
         verify("by_v", 1, v, true);
         verify("by_w", 1, w, true);
         assertThat(lag.getValue()).isEqualTo(0L);
@@ -245,7 +267,7 @@ class IndexReplicationITCase {
         }
         cluster.stopTabletServer(2);
         cluster.stopTabletServer(3);
-        long end = append(2, v, w, false, null);
+        long end = append(source, 2, v, w, false, null);
         waitUntil(
                 () -> source.getLogHighWatermark() == end, Duration.ofSeconds(30), "committed gap");
         if (remote) {
@@ -299,8 +321,7 @@ class IndexReplicationITCase {
                 FlussClusterExtension.builder()
                         .setNumOfTabletServers(2 * replication)
                         .setClusterConf(
-                                new Configuration()
-                                        .set(ConfigOptions.DEFAULT_REPLICATION_FACTOR, replication)
+                                config.set(ConfigOptions.DEFAULT_REPLICATION_FACTOR, replication)
                                         .set(
                                                 ConfigOptions.REMOTE_LOG_TASK_INTERVAL_DURATION,
                                                 Duration.ofSeconds(1))
@@ -329,26 +350,12 @@ class IndexReplicationITCase {
                         Collections.singletonList("w"),
                         IndexVisibility.ASYNC,
                         2);
-        BucketAssignment first =
-                replication == 1 ? BucketAssignment.of(0) : BucketAssignment.of(0, 1);
-        BucketAssignment second =
-                replication == 1 ? BucketAssignment.of(1) : BucketAssignment.of(2, 3);
-        TableAssignment targets = TableAssignment.builder().add(0, first).add(1, second).build();
-        Map<String, TableAssignment> assignments = new HashMap<>();
-        assignments.put("by_v", targets);
-        assignments.put("by_w", targets);
-        manager.createTableWithIndexes(
-                path,
-                cluster.getRemoteDataDir(),
-                descriptor.schema(schema.build()).build().withReplicationFactor(replication),
-                partitioned ? null : TableAssignment.builder().add(0, first).build(),
-                assignments,
-                ZkVersion.MATCH_ANY_VERSION.getVersion(),
-                false);
+        createTable(
+                path, descriptor.schema(schema.build()).build().withReplicationFactor(replication));
         main = manager.getTable(path);
         Map<String, IndexRegistration> registrations =
                 cluster.getZooKeeperClient().getIndexRegistrations(path, main.getSchema());
-        for (String name : assignments.keySet()) {
+        for (String name : registrations.keySet()) {
             IndexTableInfo index = registrations.get(name).toIndexTableInfo(main, name).get();
             indexes.put(name, index);
             for (int target = 0; target < 2; target++) {
@@ -367,8 +374,31 @@ class IndexReplicationITCase {
         source = cluster.waitAndGetLeaderReplica(bucket);
     }
 
+    private long createTable(TablePath path, TableDescriptor descriptor) throws Exception {
+        int replication = descriptor.getReplicationFactor();
+        BucketAssignment first =
+                replication == 1 ? BucketAssignment.of(0) : BucketAssignment.of(0, 1);
+        BucketAssignment second =
+                replication == 1 ? BucketAssignment.of(1) : BucketAssignment.of(2, 3);
+        TableAssignment targets = TableAssignment.builder().add(0, first).add(1, second).build();
+        Map<String, TableAssignment> assignments = new HashMap<>();
+        assignments.put("by_v", targets);
+        assignments.put("by_w", targets);
+        return cluster.getMetadataManager()
+                .createTableWithIndexes(
+                        path,
+                        cluster.getRemoteDataDir(),
+                        descriptor,
+                        descriptor.isPartitioned()
+                                ? null
+                                : TableAssignment.builder().add(0, first).build(),
+                        assignments,
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
+    }
+
     private void put(int id, @Nullable Integer value, int other, boolean delete) throws Exception {
-        awaitReplication(append(id, value, other, delete, null));
+        awaitReplication(append(source, id, value, other, delete, null));
     }
 
     private void awaitReplication(long end) throws Exception {
@@ -386,32 +416,34 @@ class IndexReplicationITCase {
     }
 
     private long append(
+            Replica leader,
             int id,
             @Nullable Integer value,
             @Nullable Integer other,
             boolean delete,
             @Nullable int[] targetColumns)
             throws Exception {
+        TableInfo table = leader.getTableInfo();
         BinaryRow row =
                 compactedRow(
-                        main.getRowType(),
+                        table.getRowType(),
                         partition == null
                                 ? new Object[] {id, value, other}
                                 : new Object[] {id, value, other, "p"});
         byte[] key =
                 KeyEncoder.ofPrimaryKeyEncoder(
-                                main.getRowType(),
-                                main.getPhysicalPrimaryKeys(),
-                                main.getTableConfig(),
-                                main.isDefaultBucketKey())
+                                table.getRowType(),
+                                table.getPhysicalPrimaryKeys(),
+                                table.getTableConfig(),
+                                table.isDefaultBucketKey())
                         .encodeKey(row);
-        long before = source.getLogHighWatermark();
-        source.putRecordsToLeader(
+        long before = leader.getLogHighWatermark();
+        leader.putRecordsToLeader(
                 DefaultKvRecordBatch.pointToBytes(indexBatch(key, delete ? null : row)),
                 targetColumns,
                 MergeMode.DEFAULT,
                 -1);
-        long end = source.getLocalLogEndOffset();
+        long end = leader.getLocalLogEndOffset();
         assertThat(end).isGreaterThan(before);
         return end;
     }
