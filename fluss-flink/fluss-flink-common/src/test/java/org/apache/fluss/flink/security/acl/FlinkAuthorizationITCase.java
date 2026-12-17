@@ -22,6 +22,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.flink.catalog.FlinkCatalogOptions;
+import org.apache.fluss.flink.procedure.FlinkProcedureITCase;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.security.acl.AccessControlEntry;
@@ -32,6 +33,7 @@ import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.auth.sasl.jaas.LoginManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.utils.ParentResourceBlockingClassLoader;
 import org.apache.fluss.utils.TemporaryClassLoaderContext;
@@ -131,6 +133,22 @@ abstract class FlinkAuthorizationITCase extends AbstractTestBase {
     @AfterEach
     void after() throws ExecutionException, InterruptedException {
         dropAcl(Resource.any(), OperationType.ANY);
+    }
+
+    @Test
+    @MultiVersionTest
+    void testDropIndexAuthorization() throws Exception {
+        TablePath path = new TestTableNames().tablePath(DEFAULT_DB, "drop_index_auth");
+        FlinkProcedureITCase.createIndexedTable(FLUSS_CLUSTER_EXTENSION, path, "v");
+        Resource table = Resource.table(path);
+        for (OperationType operation : Arrays.asList(DESCRIBE, READ, WRITE, DROP)) {
+            addAcl(table, operation);
+        }
+        String call = "CALL testcatalog.sys.drop_index('" + path + "', 'idx_v')";
+        assertThatThrownBy(() -> tEnv.executeSql(call))
+                .hasRootCauseInstanceOf(AuthorizationException.class);
+        addAcl(table, OperationType.ALTER);
+        assertThat(tEnv.executeSql(call).collect()).toIterable().containsExactly(Row.of("success"));
     }
 
     @Test
