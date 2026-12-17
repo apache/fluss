@@ -27,6 +27,9 @@ import java.io.Serializable;
  * Registers additional Flink metrics once per tiering source reader, before the reader creates any
  * lake writers.
  *
+ * <p>All registrars share the reader's metric group. Use a distinct subgroup to avoid conflicts
+ * with built-in metrics and other registrars.
+ *
  * <p>Flink serializes the registrar with the source. Look up storage clients on the TaskManager to
  * avoid capturing live clients when building the job.
  *

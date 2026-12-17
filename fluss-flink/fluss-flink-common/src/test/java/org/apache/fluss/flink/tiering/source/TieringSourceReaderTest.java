@@ -41,8 +41,10 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -60,8 +62,26 @@ class TieringSourceReaderTest extends FlinkTestBase {
                 new TieringSource.Builder<>(
                         new Configuration(), new Configuration(), new TestingLakeTieringFactory());
 
-        assertThatThrownBy(() -> builder.withReaderMetricsRegistrar(null))
+        assertThatThrownBy(() -> builder.addReaderMetricsRegistrar(null))
                 .isInstanceOf(NullPointerException.class);
+    }
+
+    @Test
+    void testReaderUsesRegistrarsPresentAtBuildTime() throws Exception {
+        List<String> registrations = new ArrayList<>();
+        TieringSource.Builder<TestingWriteResult> builder =
+                new TieringSource.Builder<>(
+                        FLUSS_CLUSTER_EXTENSION.getClientConfig(),
+                        new Configuration(),
+                        new TestingLakeTieringFactory());
+        builder.addReaderMetricsRegistrar(group -> registrations.add("first"));
+        builder.addReaderMetricsRegistrar(group -> registrations.add("second"));
+        TieringSource<TestingWriteResult> source = builder.build();
+        builder.addReaderMetricsRegistrar(group -> registrations.add("late"));
+
+        source.createReader(new TestingReaderContext()).close();
+
+        assertThat(registrations).containsExactlyInAnyOrder("first", "second");
     }
 
     @Test
@@ -72,7 +92,7 @@ class TieringSourceReaderTest extends FlinkTestBase {
                                 FLUSS_CLUSTER_EXTENSION.getClientConfig(),
                                 new Configuration(),
                                 new TestingLakeTieringFactory())
-                        .withReaderMetricsRegistrar(
+                        .addReaderMetricsRegistrar(
                                 group -> {
                                     throw failure;
                                 })

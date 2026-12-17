@@ -35,7 +35,8 @@ import org.apache.flink.streaming.api.datastream.DataStreamSource;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.streaming.api.functions.sink.v2.DiscardingSink;
 
-import javax.annotation.Nullable;
+import java.util.ArrayList;
+import java.util.List;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_SCANNER_LOG_READ_PREFERENCE;
 import static org.apache.fluss.flink.tiering.source.TieringSource.TIERING_SOURCE_TRANSFORMATION_UID;
@@ -54,7 +55,7 @@ public class LakeTieringJobBuilder {
     private final Configuration lakeTieringConfig;
     private final String dataLakeFormat;
 
-    @Nullable private TieringReaderMetricsRegistrar readerMetricsRegistrar;
+    private final List<TieringReaderMetricsRegistrar> readerMetricsRegistrars = new ArrayList<>();
 
     private LakeTieringJobBuilder(
             StreamExecutionEnvironment env,
@@ -80,15 +81,16 @@ public class LakeTieringJobBuilder {
     }
 
     /**
-     * Sets the callback for registering additional metrics under each reader's {@code
-     * fluss.tieringService} metric group. If registration throws, reader initialization fails.
+     * Adds a callback to register metrics under each reader's {@code fluss.tieringService} metric
+     * group. Each callback runs once per reader. If registration throws, reader initialization
+     * fails.
      *
      * @since 1.1
      */
     @PublicEvolving
-    public LakeTieringJobBuilder withReaderMetricsRegistrar(
-            TieringReaderMetricsRegistrar readerMetricsRegistrar) {
-        this.readerMetricsRegistrar = checkNotNull(readerMetricsRegistrar);
+    public LakeTieringJobBuilder addReaderMetricsRegistrar(
+            TieringReaderMetricsRegistrar registrar) {
+        readerMetricsRegistrars.add(checkNotNull(registrar));
         return this;
     }
 
@@ -111,9 +113,7 @@ public class LakeTieringJobBuilder {
         // build tiering source
         TieringSource.Builder<?> tieringSourceBuilder =
                 new TieringSource.Builder<>(flussConfig, lakeTieringConfig, lakeTieringFactory);
-        if (readerMetricsRegistrar != null) {
-            tieringSourceBuilder.withReaderMetricsRegistrar(readerMetricsRegistrar);
-        }
+        readerMetricsRegistrars.forEach(tieringSourceBuilder::addReaderMetricsRegistrar);
         if (flussConfig.get(POLL_TIERING_TABLE_INTERVAL) != null) {
             tieringSourceBuilder.withPollTieringTableIntervalMs(
                     flussConfig.get(POLL_TIERING_TABLE_INTERVAL).toMillis());

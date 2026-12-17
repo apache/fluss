@@ -89,8 +89,6 @@ abstract class TieringITCase extends FlinkTieringTestBase {
         org.apache.flink.configuration.Configuration flinkConfig =
                 reporter.addToConfiguration(new org.apache.flink.configuration.Configuration());
         execEnv = StreamExecutionEnvironment.createLocalEnvironment(2, flinkConfig);
-        // Each reader deserializes its own copy of the registrar and its counter.
-        AtomicInteger registrations = new AtomicInteger();
         JobClient job =
                 LakeTieringJobBuilder.newBuilder(
                                 execEnv,
@@ -98,22 +96,18 @@ abstract class TieringITCase extends FlinkTieringTestBase {
                                 new Configuration(),
                                 new Configuration(),
                                 DataLakeFormat.LANCE.toString())
-                        .withReaderMetricsRegistrar(
-                                group -> {
-                                    registrations.incrementAndGet();
-                                    group.addGroup("storage")
-                                            .gauge("registrations", registrations::get);
-                                })
+                        .addReaderMetricsRegistrar(registrationCounter("storage"))
+                        .addReaderMetricsRegistrar(registrationCounter("client"))
                         .build();
 
-        String metricPattern = "fluss\\.tieringService\\.storage\\.registrations$";
+        String metricPattern = "fluss\\.tieringService\\.(storage|client)\\.registrations$";
         String readBytesPattern = "fluss\\.tieringService\\.readBytes$";
         try {
             retry(
                     Duration.ofMinutes(1),
                     () -> {
                         assertThat(reporter.findMetrics(job.getJobID(), metricPattern))
-                                .hasSize(2)
+                                .hasSize(4)
                                 .allSatisfy(
                                         (name, metric) ->
                                                 assertThat(((Gauge<?>) metric).getValue())
@@ -216,6 +210,15 @@ abstract class TieringITCase extends FlinkTieringTestBase {
                             - localBytesOutBefore;
             assertThat(localBytesOut).isEqualTo(localTailBytes);
         }
+    }
+
+    private static TieringReaderMetricsRegistrar registrationCounter(String subgroup) {
+        // Each reader deserializes its own copy of the registrar and its counter.
+        AtomicInteger registrations = new AtomicInteger();
+        return group -> {
+            registrations.incrementAndGet();
+            group.addGroup(subgroup).gauge("registrations", registrations::get);
+        };
     }
 
     private List<InternalRow> createRows(int start, int count) {
