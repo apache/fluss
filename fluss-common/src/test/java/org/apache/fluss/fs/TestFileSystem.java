@@ -22,6 +22,8 @@ import org.apache.fluss.fs.local.LocalDataOutputStream;
 import org.apache.fluss.fs.local.LocalFileStatus;
 import org.apache.fluss.fs.local.LocalFileSystem;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.net.URI;
 import java.util.ArrayList;
@@ -55,6 +57,13 @@ public class TestFileSystem extends LocalFileSystem {
     private static volatile boolean recordingWrites = false;
     // whether listings are recorded with the writes: see recordLists
     private static volatile boolean recordingLists = false;
+
+    // runs at the start of every create while set: see beforeCreate
+    @Nullable private static volatile CreateHook createHook = null;
+
+    // the name of files whose writes crash, and after how many bytes; see crashWrites
+    @Nullable private static volatile String crashingFileName = null;
+    private static volatile long crashAfterBytes = 0;
 
     private final Configuration configuration;
 
@@ -124,6 +133,30 @@ public class TestFileSystem extends LocalFileSystem {
         }
     }
 
+    /**
+     * Makes writes to every file named {@code fileName} throw after {@code bytes} bytes, leaving
+     * those bytes in the file, as a crashed writer would on a file system without atomic writes. A
+     * null {@code fileName} turns it off.
+     */
+    public static void crashWrites(@Nullable String fileName, long bytes) {
+        crashAfterBytes = bytes;
+        crashingFileName = fileName;
+    }
+
+    /** Code that runs before a create. */
+    @FunctionalInterface
+    public interface CreateHook {
+        void beforeCreate(FsPath path) throws IOException;
+    }
+
+    /**
+     * Runs {@code hook} at the start of every create until it is reset to null. The hook can run
+     * another writer between two creates of one writer, or throw to fail the create.
+     */
+    public static void beforeCreate(@Nullable CreateHook hook) {
+        createHook = hook;
+    }
+
     @Override
     public boolean delete(final FsPath f, final boolean recursive) throws IOException {
         boolean deleted = super.delete(f, recursive);
@@ -134,6 +167,10 @@ public class TestFileSystem extends LocalFileSystem {
     @Override
     public FSDataOutputStream create(final FsPath filePath, final WriteMode overwrite)
             throws IOException {
+        CreateHook hook = createHook;
+        if (hook != null) {
+            hook.beforeCreate(filePath);
+        }
         if (createFailuresRemaining.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
             throw new IOException("Injected create failure for " + filePath);
         }
@@ -186,11 +223,19 @@ public class TestFileSystem extends LocalFileSystem {
 
         @Override
         public void write(int b) throws IOException {
-            stream.write(b);
+            write(new byte[] {(byte) b}, 0, 1);
         }
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
+            if (path.getName().equals(crashingFileName)) {
+                long left = Math.max(0, crashAfterBytes - stream.getPos());
+                if (left < len) {
+                    stream.write(b, off, (int) left);
+                    stream.flush();
+                    throw new IOException("Injected crash writing " + path);
+                }
+            }
             stream.write(b, off, len);
         }
 

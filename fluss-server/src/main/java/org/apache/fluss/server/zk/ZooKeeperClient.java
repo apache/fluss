@@ -2229,6 +2229,12 @@ public class ZooKeeperClient implements AutoCloseable {
         }
     }
 
+    /** Reads the {@link LakeTable} of a table and its ZooKeeper version in one operation. */
+    public Optional<VersionedData<LakeTable>> getLakeTableWithVersion(long tableId)
+            throws Exception {
+        return getVersionedData(LakeTableZNode.path(tableId), LakeTableZNode::decode);
+    }
+
     /**
      * Register or update the acl registration to zookeeper.
      *

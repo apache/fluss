@@ -42,9 +42,10 @@ class FileSystemUtilsTest {
     @TempDir Path tempDir;
 
     @Test
-    void testMissingFile() {
+    void testMissingFile() throws Exception {
         FsPath gone = path("gone");
 
+        assertThat(FileSystemUtils.readBytesIfExists(gone)).isNull();
         assertThatThrownBy(() -> FileSystemUtils.readBytes(gone))
                 .isInstanceOf(FileNotFoundException.class);
         assertThatThrownBy(
@@ -64,6 +65,7 @@ class FileSystemUtilsTest {
                 .isInstanceOf(IOException.class);
         FileSystemUtils.writeBytes(file, bytes("3"), FileSystem.WriteMode.OVERWRITE);
         assertThat(FileSystemUtils.readBytes(file)).isEqualTo(bytes("3"));
+        assertThat(FileSystemUtils.readBytesIfExists(file)).isEqualTo(bytes("3"));
     }
 
     @Test

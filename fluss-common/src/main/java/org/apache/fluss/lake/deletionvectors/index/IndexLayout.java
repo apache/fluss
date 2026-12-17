@@ -32,6 +32,10 @@ import javax.annotation.Nullable;
  * rowPos/deltas/{deltaId}/[{partitionId}/]{bucket}/sst_N.sst  key -> varint(fileId) varint(pos)
  * rowPos/deltas/{deltaId}/[{partitionId}/]rowpos.manifest     manifest per partition
  * rowPos/deltas/{deltaId}/rowpos-delta.manifest               written last
+ * rowPos/checkpoints/[{partitionId}/]{bucket}/{deltaId}/      the bucket's index at the
+ *                                                             registration of the delta:
+ *                                                             {attempt}.sst per writer attempt,
+ *                                                             and _DONE, written last
  * </pre>
  *
  * <p>Stage and delta ids are random, so a retry never writes to the directory of an earlier
@@ -40,6 +44,7 @@ import javax.annotation.Nullable;
 final class IndexLayout {
 
     private static final String ROW_POS_DIR = "rowPos";
+    private static final String CHECKPOINTS_DIR = "checkpoints";
 
     /** The format version of staged SSTs, which the staged part records. */
     static final int STAGED_FORMAT_VERSION = 1;
@@ -56,6 +61,24 @@ final class IndexLayout {
 
     FsPath deltaDir(long deltaId) {
         return new FsPath(rowPosDir, "deltas/" + deltaId);
+    }
+
+    FsPath checkpointsDir() {
+        return new FsPath(rowPosDir, CHECKPOINTS_DIR);
+    }
+
+    FsPath checkpointsDir(TableBucket bucket) {
+        Long partitionId = bucket.getPartitionId();
+        FsPath parent =
+                partitionId == null
+                        ? checkpointsDir()
+                        : new FsPath(checkpointsDir(), String.valueOf(partitionId));
+        return new FsPath(parent, String.valueOf(bucket.getBucket()));
+    }
+
+    /** The directory of a bucket's checkpoint at the registration of delta {@code deltaId}. */
+    FsPath checkpointDir(TableBucket bucket, long deltaId) {
+        return new FsPath(checkpointsDir(bucket), String.valueOf(deltaId));
     }
 
     FsPath deltaManifestPath(long deltaId) {
