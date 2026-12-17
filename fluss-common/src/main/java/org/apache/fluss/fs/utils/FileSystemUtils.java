@@ -24,8 +24,6 @@ import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.utils.IOUtils;
 
-import javax.annotation.Nullable;
-
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -50,20 +48,6 @@ public final class FileSystemUtils {
             IOUtils.copyBytes(in, bytes, false);
         }
         return bytes.toByteArray();
-    }
-
-    /**
-     * Reads a whole file, or returns null if it does not exist. The file is opened directly instead
-     * of checking that it exists first, because on an object store checking a missing path lists
-     * its prefix.
-     */
-    @Nullable
-    public static byte[] readBytesIfExists(FsPath path) throws IOException {
-        try {
-            return readBytes(path);
-        } catch (FileNotFoundException e) {
-            return null;
-        }
     }
 
     /** Writes {@code content} to a file. */

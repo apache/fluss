@@ -53,15 +53,6 @@ class FileSystemUtilsTest {
     }
 
     @Test
-    void testReadBytesIfExists() throws Exception {
-        FsPath file = path("dir/file");
-
-        assertThat(FileSystemUtils.readBytesIfExists(file)).isNull();
-        FileSystemUtils.writeBytes(file, bytes("content"), FileSystem.WriteMode.NO_OVERWRITE);
-        assertThat(FileSystemUtils.readBytesIfExists(file)).isEqualTo(bytes("content"));
-    }
-
-    @Test
     void testNoOverwriteRefusesASecondWrite() throws Exception {
         FsPath file = path("dir/file");
         FileSystemUtils.writeBytes(file, bytes("1"), FileSystem.WriteMode.NO_OVERWRITE);
