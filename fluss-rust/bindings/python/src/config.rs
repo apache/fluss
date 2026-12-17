@@ -285,6 +285,9 @@ impl Config {
                     "security.sasl.password" => {
                         config.security_sasl_password = value;
                     }
+                    "security.sasl.authorization-id" => {
+                        config.security_sasl_authorization_id = Some(value);
+                    }
                     _ => {
                         return Err(FlussError::new_err(format!("Unknown property: {key}")));
                     }
@@ -638,6 +641,18 @@ impl Config {
     #[setter]
     fn set_security_sasl_password(&mut self, password: String) {
         self.inner.security_sasl_password = password;
+    }
+
+    /// SASL/PLAIN user to act as, which needs a server-side proxy grant.
+    /// None or an empty string uses the authenticated user.
+    #[getter]
+    fn security_sasl_authorization_id(&self) -> Option<String> {
+        self.inner.security_sasl_authorization_id.clone()
+    }
+
+    #[setter]
+    fn set_security_sasl_authorization_id(&mut self, authorization_id: Option<String>) {
+        self.inner.security_sasl_authorization_id = authorization_id;
     }
 
     /// Get the maximum bytes per fetch response for LogScanner
