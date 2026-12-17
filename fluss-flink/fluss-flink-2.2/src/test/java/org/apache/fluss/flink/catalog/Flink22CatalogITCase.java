@@ -27,11 +27,18 @@ import org.apache.fluss.types.RowType;
 
 import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.Schema;
+import org.apache.flink.table.api.internal.TableEnvironmentInternal;
 import org.apache.flink.table.catalog.CatalogTable;
+import org.apache.flink.table.catalog.Index;
 import org.apache.flink.table.catalog.ObjectPath;
+import org.apache.flink.table.catalog.SchemaResolver;
 import org.apache.flink.types.Row;
 import org.apache.flink.util.CollectionUtil;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -39,6 +46,18 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class Flink22CatalogITCase extends FlinkCatalogITCase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @ParameterizedTest
+    @MethodSource("org.apache.fluss.flink.catalog.FlinkCatalogTest#secondaryIndexCases")
+    @MultiVersionTest
+    void testResolveSecondaryIndexes(TableInfo info, List<List<String>> expected) throws Exception {
+        SchemaResolver resolver =
+                ((TableEnvironmentInternal) tEnv).getCatalogManager().getSchemaResolver();
+        CatalogTable table = FlinkCatalogTest.getIndexedTable(info);
+        assertThat(resolver.resolve(table.getUnresolvedSchema()).getIndexes())
+                .extracting(Index::getColumns)
+                .containsExactlyElementsOf(expected);
+    }
 
     @Test
     @MultiVersionTest

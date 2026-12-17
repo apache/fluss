@@ -46,6 +46,8 @@ import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.TableChange;
@@ -101,11 +103,13 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -1184,7 +1188,8 @@ public class FlinkCatalog extends AbstractCatalog {
             return table;
         }
 
-        List<List<String>> indexes = new ArrayList<>();
+        // Flink rejects duplicate index column lists, even for differently named Fluss indexes.
+        Set<List<String>> indexes = new LinkedHashSet<>();
         // Pk is always an index.
         indexes.add(pkOp.get().getColumnNames());
 
@@ -1204,8 +1209,17 @@ public class FlinkCatalog extends AbstractCatalog {
         if (!indexKeys.isEmpty()) {
             indexes.add(indexKeys);
         }
+        // Flink planner indexes (used by Delta Join) require SYNC visibility regardless of
+        // lookup.allow-async-index. Global secondary indexes span partitions, so their keys do
+        // not append partition columns.
+        for (org.apache.fluss.metadata.Schema.Index index : tableInfo.getSchema().getIndexes()) {
+            if (index.getIndexType() == IndexType.SECONDARY
+                    && index.getVisibility() == IndexVisibility.SYNC) {
+                indexes.add(index.getColumnNames());
+            }
+        }
         return CatalogTableAdapter.toCatalogTable(
-                withIndex(table.getUnresolvedSchema(), indexes),
+                withIndex(table.getUnresolvedSchema(), new ArrayList<>(indexes)),
                 table.getComment(),
                 table.getPartitionKeys(),
                 table.getOptions());

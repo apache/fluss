@@ -28,12 +28,21 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.flink.source.lookup.FlussLookupInputPartitioner;
 import org.apache.fluss.flink.source.lookup.LookupNormalizer;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
+import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
 import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.server.log.LogOffsetMetadata;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.testutils.TestTableNames;
@@ -93,9 +102,11 @@ import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.as
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectBatchRows;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsWithTimeout;
+import static org.apache.fluss.flink.utils.FlinkTestBase.createTableWithIndexes;
 import static org.apache.fluss.flink.utils.FlinkTestBase.waitUntilPartitions;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRows;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRowsToPartition;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -1079,6 +1090,99 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                 Arguments.of(Caching.DISABLE_CACHE, false),
                 Arguments.of(Caching.ENABLE_CACHE, true),
                 Arguments.of(Caching.DISABLE_CACHE, true));
+    }
+
+    private static Stream<Arguments> secondaryIndexLookupArgs() {
+        return Stream.of(
+                Arguments.of(Caching.DISABLE_CACHE, false, IndexVisibility.SYNC),
+                Arguments.of(Caching.DISABLE_CACHE, true, IndexVisibility.SYNC),
+                Arguments.of(Caching.ENABLE_CACHE, false, IndexVisibility.SYNC),
+                Arguments.of(Caching.ENABLE_CACHE, true, IndexVisibility.SYNC),
+                Arguments.of(Caching.DISABLE_CACHE, false, IndexVisibility.ASYNC));
+    }
+
+    @ParameterizedTest
+    @MultiVersionTest
+    @MethodSource("secondaryIndexLookupArgs")
+    void testSecondaryIndexJoin(Caching caching, boolean async, IndexVisibility visibility)
+            throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "indexed_orders");
+        org.apache.fluss.metadata.Schema schema =
+                org.apache.fluss.metadata.Schema.newBuilder()
+                        .column("id", org.apache.fluss.types.DataTypes.INT())
+                        .column("region", org.apache.fluss.types.DataTypes.INT())
+                        .column("user_id", org.apache.fluss.types.DataTypes.INT())
+                        .column("status_id", org.apache.fluss.types.DataTypes.INT())
+                        .primaryKey("id")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Arrays.asList("user_id", "region"),
+                                visibility,
+                                null)
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "id")
+                        .customProperty("lookup.async", Boolean.toString(async));
+        if (visibility == IndexVisibility.ASYNC) {
+            builder.customProperty("lookup.allow-async-index", "true");
+        }
+        if (caching == Caching.ENABLE_CACHE) {
+            builder.customProperty("lookup.cache", "PARTIAL")
+                    .customProperty("lookup.partial-cache.max-rows", "1000")
+                    .customProperty("lookup.partial-cache.expire-after-write", "10min");
+        }
+        // TODO: Replace manual index registration and seeding with SQL DDL and ordinary writes
+        // once the server supports indexed DDL and automatic index maintenance.
+        createTableWithIndexes(FLUSS_CLUSTER_EXTENSION, path, builder.build());
+        long indexId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getIndexRegistrations(path, schema)
+                        .get("by_user")
+                        .getIndexTableId();
+        Replica replica =
+                FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(indexId, 0));
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            for (int id = 1; id <= 3; id++) {
+                writer.upsert(row(id, 7, 8, id == 3 ? 0 : 1)).get();
+                seedIndexEntry(replica, 8, 7, id);
+            }
+        }
+
+        tEnv.executeSql(
+                "CREATE TEMPORARY VIEW probes AS SELECT *, PROCTIME() AS proc "
+                        + "FROM (VALUES (7, 8, 1), (7, 9, 1)) AS t(r, u, s)");
+        String query =
+                "SELECT p.u, d.id FROM probes p LEFT JOIN `"
+                        + path.getTableName()
+                        + "` FOR SYSTEM_TIME AS OF p.proc AS d "
+                        + "ON d.region = p.r AND d.user_id = p.u AND d.status_id = p.s";
+        try (CloseableIterator<Row> rows = tEnv.executeSql(query).collect()) {
+            assertThat(rows)
+                    .toIterable()
+                    .containsExactlyInAnyOrder(Row.of(8, 1), Row.of(8, 2), Row.of(9, null));
+        }
+    }
+
+    private static void seedIndexEntry(Replica replica, Object... fields) throws Exception {
+        TableInfo info = replica.getTableInfo();
+        byte[] key =
+                KeyEncoder.ofIndexKeyEncoder(info.getRowType(), info.getPhysicalPrimaryKeys())
+                        .encodeKey(row(fields));
+        replica.getKvTablet()
+                .putAsLeader(
+                        KvRecordBatchFactory.of((short) info.getSchemaId())
+                                .ofRecords(
+                                        KvRecordFactory.of(info.getRowType())
+                                                .ofRecord(key, fields)),
+                        null);
+        long end = replica.getLogTablet().localLogEndOffset();
+        replica.getLogTablet().maybeIncrementHighWatermark(new LogOffsetMetadata(end));
+        flushAndWait(replica.getKvTablet(), end);
     }
 
     /** lookup table with one pk, one join condition. */

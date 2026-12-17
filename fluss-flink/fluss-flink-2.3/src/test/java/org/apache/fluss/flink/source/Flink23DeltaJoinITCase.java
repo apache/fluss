@@ -19,10 +19,13 @@ package org.apache.fluss.flink.source;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.testutils.common.MultiVersionTest;
+import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -161,6 +164,11 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                                 + " 'connector' = 'fluss'"
                                 + ")",
                         tableName, columns, primaryKey));
+    }
+
+    @Test
+    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoinPlan(tEnv, tableNames);
     }
 
     @Test
@@ -1066,6 +1074,66 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
         assertThatThrownBy(() -> tEnv.explainSql(sql))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("doesn't support to do delta join optimization");
+    }
+
+    @Test
+    void testCascadedDeltaJoinPlanWithSecondaryIndex() throws Exception {
+        // Cascaded Delta Join in Flink 2.3 propagates DuplicateChanges.ALLOW only for
+        // ONLY_UPDATE_AFTER joins (table.delete.behavior=IGNORE). Using non-prefix PK columns
+        // (orders.user_id, users.region_id) ensures reverse lookups must use SYNC secondary
+        // indexes.
+        Schema orderSchema =
+                Schema.newBuilder()
+                        .column("order_id", DataTypes.INT())
+                        .column("user_id", DataTypes.INT())
+                        .column("amount", DataTypes.INT())
+                        .primaryKey("order_id", "user_id")
+                        .index("by_user", "user_id")
+                        .build();
+        String orders = tableNames.tableName("orders");
+        createTableWithIndexes(
+                TablePath.of(DEFAULT_DB, orders),
+                TableDescriptor.builder()
+                        .schema(orderSchema)
+                        .distributedBy(1, "order_id")
+                        .property("table.delete.behavior", "IGNORE")
+                        .build());
+        Schema userSchema =
+                Schema.newBuilder()
+                        .column("user_id", DataTypes.INT())
+                        .column("region_id", DataTypes.INT())
+                        .column("tier", DataTypes.INT())
+                        .primaryKey("user_id", "region_id")
+                        .index("by_region", "region_id")
+                        .build();
+        String users = tableNames.tableName("users");
+        createTableWithIndexes(
+                TablePath.of(DEFAULT_DB, users),
+                TableDescriptor.builder()
+                        .schema(userSchema)
+                        .distributedBy(1, "user_id")
+                        .property("table.delete.behavior", "IGNORE")
+                        .build());
+        String regions = tableNames.tableName("regions");
+        createSource(
+                regions,
+                "region_id int, region_code int",
+                "region_id",
+                "region_id",
+                null,
+                ImmutableMap.of("table.delete.behavior", "IGNORE"));
+        String sink = tableNames.tableName("sink");
+        createSink(
+                sink,
+                "order_id int, o_user_id int, u_user_id int, u_region_id int, r_region_id int, amount int, tier int, region_code int",
+                "order_id, o_user_id, u_user_id, u_region_id, r_region_id");
+        String sql =
+                String.format(
+                        "INSERT INTO %s SELECT o.order_id, o.user_id, u.user_id, u.region_id, r.region_id, o.amount, u.tier, r.region_code "
+                                + "FROM %s o INNER JOIN %s u ON o.user_id = u.user_id "
+                                + "INNER JOIN %s r ON u.region_id = r.region_id",
+                        sink, orders, users, regions);
+        assertThat(tEnv.explainSql(sql)).contains("DeltaJoin", "round=[1]", "round=[2]");
     }
 
     @Test

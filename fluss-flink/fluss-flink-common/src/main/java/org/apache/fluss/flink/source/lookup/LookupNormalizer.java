@@ -17,7 +17,13 @@
 
 package org.apache.fluss.flink.source.lookup;
 
+import org.apache.fluss.client.lookup.Lookup;
 import org.apache.fluss.client.lookup.LookupType;
+import org.apache.fluss.client.lookup.Lookuper;
+import org.apache.fluss.client.table.Table;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.utils.ArrayUtils;
 
 import org.apache.flink.table.api.TableException;
@@ -32,13 +38,15 @@ import javax.annotation.Nullable;
 import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashSet;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Collectors;
 
-import static org.apache.flink.util.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -67,18 +75,22 @@ public class LookupNormalizer implements Serializable {
     /**
      * The lookup request type (primary key lookup or prefix lookup) requested from Flink to Fluss.
      */
-    private final LookupType lookupType;
+    @Nullable private final LookupType lookupType;
+
+    @Nullable private final Schema.Index index;
 
     /** The indexes of the lookup keys in the lookup key row. */
     private final int[] lookupKeyIndexes;
 
     private LookupNormalizer(
-            LookupType lookupType,
+            @Nullable LookupType lookupType,
+            @Nullable Schema.Index index,
             int[] lookupKeyIndexes,
             @Nullable FieldGetter[] normalizedKeyGetters,
             @Nullable FieldGetter[] conditionFieldGetters,
             @Nullable FieldGetter[] resultFieldGetters) {
         this.lookupType = lookupType;
+        this.index = index;
         this.lookupKeyIndexes = lookupKeyIndexes;
         this.normalizedKeyGetters = normalizedKeyGetters;
         this.conditionFieldGetters = conditionFieldGetters;
@@ -91,10 +103,8 @@ public class LookupNormalizer implements Serializable {
         }
     }
 
-    /**
-     * Returns the lookup type (primary key lookup, or prefix key lookup) requested from Flink to
-     * Fluss.
-     */
+    /** Returns the main-table lookup type, or null for an index lookup. */
+    @Nullable
     public LookupType getLookupType() {
         return lookupType;
     }
@@ -168,12 +178,58 @@ public class LookupNormalizer implements Serializable {
 
     // --------------------------------------------------------------------------------------------
 
+    /** Returns whether this lookup uses a secondary index. */
+    public boolean isIndexLookup() {
+        return index != null;
+    }
+
+    /** Returns the selected index, or null for primary key and prefix lookups. */
+    @Nullable
+    Schema.Index getIndex() {
+        return index;
+    }
+
+    Lookuper createLookuper(
+            Table table,
+            RowType schema,
+            boolean insertIfNotExists,
+            boolean historicalPartitionFallbackEnabled) {
+        Lookup lookup = table.newLookup();
+        if (!historicalPartitionFallbackEnabled) {
+            lookup = lookup.disableHistoricalPartitionFallback();
+        }
+        if (index != null) {
+            // Reject drops or downgrades before lookupBy resolves by column set, preferring SYNC.
+            if (table.getTableInfo().getSchema().getIndexes().stream()
+                    .noneMatch(live -> matchesPlannedIndex(live, index))) {
+                throw new TableException(
+                        "Index '"
+                                + index.getIndexName()
+                                + "' is no longer available. Replan the lookup.");
+            }
+            lookup = lookup.lookupBy(index.getColumnNames());
+        } else if (lookupType == LookupType.PREFIX_LOOKUP) {
+            lookup = lookup.lookupBy(fieldNames(lookupKeyIndexes, schema));
+        } else if (insertIfNotExists) {
+            lookup = lookup.enableInsertIfNotExists();
+        }
+        return lookup.createLookuper();
+    }
+
+    private static boolean matchesPlannedIndex(Schema.Index live, Schema.Index planned) {
+        // A declared bucket count may be absent until the server resolves it.
+        return live.getIndexName().equals(planned.getIndexName())
+                && live.getIndexType() == planned.getIndexType()
+                && live.getColumnNames().equals(planned.getColumnNames())
+                && live.getVisibility() == planned.getVisibility();
+    }
+
     /** Create a {@link LookupNormalizer} for primary key lookup. */
     public static LookupNormalizer createPrimaryKeyLookupNormalizer(
             int[] primaryKeys, RowType schema) {
         List<String> primaryKeyNames = fieldNames(primaryKeys, schema);
         return createLookupNormalizer(
-                primaryKeyNames, primaryKeyNames, primaryKeys, schema, LookupType.LOOKUP);
+                primaryKeyNames, primaryKeyNames, primaryKeys, schema, LookupType.LOOKUP, null);
     }
 
     /**
@@ -193,85 +249,144 @@ public class LookupNormalizer implements Serializable {
             int[] partitionKeys,
             RowType schema,
             @Nullable int[] projectedFields) {
+        return validateAndCreateLookupNormalizer(
+                lookupKeyIndexes,
+                primaryKeys,
+                bucketKeys,
+                partitionKeys,
+                schema,
+                projectedFields,
+                Collections.emptyList(),
+                false);
+    }
+
+    /** Plans a primary key, routable prefix or secondary index lookup, in that order. */
+    public static LookupNormalizer validateAndCreateLookupNormalizer(
+            int[][] lookupKeyIndexes,
+            int[] primaryKeys,
+            int[] bucketKeys,
+            int[] partitionKeys,
+            RowType schema,
+            @Nullable int[] projectedFields,
+            List<Schema.Index> indexes,
+            boolean allowAsyncIndex) {
         if (primaryKeys.length == 0) {
             throw new UnsupportedOperationException(
                     "Fluss lookup function only support lookup table with primary key.");
         }
-        // bucket keys must not be empty
-        if (bucketKeys.length == 0 || !ArrayUtils.isSubset(primaryKeys, bucketKeys)) {
-            throw new IllegalArgumentException(
-                    "Illegal bucket keys: "
-                            + Arrays.toString(bucketKeys)
-                            + ", must be a part of primary keys: "
-                            + Arrays.toString(primaryKeys));
-        }
-        // partition keys can be empty
-        if (partitionKeys.length != 0 && !ArrayUtils.isSubset(primaryKeys, partitionKeys)) {
-            throw new IllegalArgumentException(
-                    "Illegal partition keys: "
-                            + Arrays.toString(partitionKeys)
-                            + ", must be a part of primary keys: "
-                            + Arrays.toString(primaryKeys));
-        }
+        checkArgument(
+                bucketKeys.length != 0 && ArrayUtils.isSubset(primaryKeys, bucketKeys),
+                "Illegal bucket keys: %s, must be a part of primary keys: %s",
+                Arrays.toString(bucketKeys),
+                Arrays.toString(primaryKeys));
+        checkArgument(
+                partitionKeys.length == 0 || ArrayUtils.isSubset(primaryKeys, partitionKeys),
+                "Illegal partition keys: %s, must be a part of primary keys: %s",
+                Arrays.toString(partitionKeys),
+                Arrays.toString(primaryKeys));
 
         int[] lookupKeysBeforeProjection = new int[lookupKeyIndexes.length];
         int[] lookupKeys = new int[lookupKeyIndexes.length];
-        for (int i = 0; i < lookupKeysBeforeProjection.length; i++) {
-            int[] innerKeyArr = lookupKeyIndexes[i];
-            checkArgument(innerKeyArr.length == 1, "Do not support nested lookup keys");
-            // lookupKeyIndexes passed by Flink is key indexed after projection pushdown,
-            // we restore the lookup key indexes before pushdown to easier compare with primary
-            // keys.
-            if (projectedFields != null) {
-                lookupKeysBeforeProjection[i] = projectedFields[innerKeyArr[0]];
-            } else {
-                lookupKeysBeforeProjection[i] = innerKeyArr[0];
-            }
-            lookupKeys[i] = innerKeyArr[0];
+        for (int i = 0; i < lookupKeys.length; i++) {
+            checkArgument(lookupKeyIndexes[i].length == 1, "Do not support nested lookup keys");
+            lookupKeys[i] = lookupKeyIndexes[i][0];
+            lookupKeysBeforeProjection[i] =
+                    projectedFields == null ? lookupKeys[i] : projectedFields[lookupKeys[i]];
         }
         List<String> lookupKeyNames = fieldNames(lookupKeysBeforeProjection, schema);
         List<String> primaryKeyNames = fieldNames(primaryKeys, schema);
-
-        if (new HashSet<>(lookupKeyNames).containsAll(primaryKeyNames)) {
-            // primary key lookup.
+        Set<String> keySet = new LinkedHashSet<>(lookupKeyNames);
+        if (keySet.containsAll(primaryKeyNames)) {
             return createLookupNormalizer(
-                    lookupKeyNames, primaryKeyNames, lookupKeys, schema, LookupType.LOOKUP);
-        } else {
-            // the encoding primary key is the primary key without partition keys.
-            int[] encodedPrimaryKeys = ArrayUtils.removeSet(primaryKeys, partitionKeys);
-            // the table support prefix lookup iff the bucket key is a prefix of the encoding pk
-            boolean supportPrefixLookup = ArrayUtils.isPrefix(encodedPrimaryKeys, bucketKeys);
-            if (supportPrefixLookup) {
-                // extend the bucket keys with the next primary keys present in the lookup keys, so
-                // Fluss filters them; stop before the last one, which would be a primary key lookup
-                Set<Integer> lookupKeySet = new HashSet<>();
-                for (int lookupKey : lookupKeysBeforeProjection) {
-                    lookupKeySet.add(lookupKey);
-                }
-                int prefixLength = bucketKeys.length;
-                while (prefixLength < encodedPrimaryKeys.length - 1
-                        && lookupKeySet.contains(encodedPrimaryKeys[prefixLength])) {
-                    prefixLength++;
-                }
-                int[] prefixKeys = Arrays.copyOf(encodedPrimaryKeys, prefixLength);
-                int[] expectedLookupKeys =
-                        ArrayUtils.intersection(
-                                primaryKeys, ArrayUtils.concat(prefixKeys, partitionKeys));
-                return createLookupNormalizer(
-                        lookupKeyNames,
-                        fieldNames(expectedLookupKeys, schema),
-                        lookupKeys,
-                        schema,
-                        LookupType.PREFIX_LOOKUP);
-            } else {
-                // throw exception for tables that doesn't support prefix lookup
-                throw new TableException(
-                        "The Fluss lookup function supports lookup tables where the lookup keys include all primary keys, the primary keys are "
-                                + primaryKeyNames
-                                + ", but the lookup keys are "
-                                + lookupKeyNames);
+                    lookupKeyNames, primaryKeyNames, lookupKeys, schema, LookupType.LOOKUP, null);
+        }
+
+        int[] encodedPrimaryKeys = ArrayUtils.removeSet(primaryKeys, partitionKeys);
+        boolean supportsPrefix = ArrayUtils.isPrefix(encodedPrimaryKeys, bucketKeys);
+        boolean canRoutePrefix =
+                ArrayUtils.isSubset(lookupKeysBeforeProjection, bucketKeys)
+                        && ArrayUtils.isSubset(lookupKeysBeforeProjection, partitionKeys);
+        // Without indexes, let the normalizer report the exact missing prefix key.
+        if (supportsPrefix && (canRoutePrefix || indexes.isEmpty())) {
+            // Extend the prefix so Fluss can filter consecutive primary key columns.
+            int prefixLength = bucketKeys.length;
+            while (prefixLength < encodedPrimaryKeys.length - 1
+                    && keySet.contains(
+                            schema.getFields().get(encodedPrimaryKeys[prefixLength]).getName())) {
+                prefixLength++;
+            }
+            int[] prefixKeys = Arrays.copyOf(encodedPrimaryKeys, prefixLength);
+            int[] expectedLookupKeys =
+                    ArrayUtils.intersection(
+                            primaryKeys, ArrayUtils.concat(prefixKeys, partitionKeys));
+            return createLookupNormalizer(
+                    lookupKeyNames,
+                    fieldNames(expectedLookupKeys, schema),
+                    lookupKeys,
+                    schema,
+                    LookupType.PREFIX_LOOKUP,
+                    null);
+        }
+        if (indexes.isEmpty()) {
+            throw new TableException(
+                    "The Fluss lookup function supports lookup tables where the lookup keys include all primary keys, the primary keys are "
+                            + primaryKeyNames
+                            + ", but the lookup keys are "
+                            + lookupKeyNames);
+        }
+        Schema.Index selected = selectIndex(indexes, keySet, schema, allowAsyncIndex);
+        return createLookupNormalizer(
+                lookupKeyNames, selected.getColumnNames(), lookupKeys, schema, null, selected);
+    }
+
+    private static Schema.Index selectIndex(
+            List<Schema.Index> indexes,
+            Set<String> keySet,
+            RowType schema,
+            boolean allowAsyncIndex) {
+        Comparator<Schema.Index> order =
+                Comparator.comparingInt((Schema.Index index) -> index.getColumnNames().size())
+                        .reversed()
+                        .thenComparing(index -> index.getVisibility() != IndexVisibility.SYNC)
+                        .thenComparing((left, right) -> compareColumns(left, right, schema))
+                        .thenComparing(Schema.Index::getIndexName);
+        Schema.Index best = null;
+        boolean asyncDisabled = false;
+        for (Schema.Index candidate : indexes) {
+            if (candidate.getIndexType() != IndexType.SECONDARY
+                    || !keySet.containsAll(candidate.getColumnNames())) {
+                continue;
+            }
+            if (!allowAsyncIndex && candidate.getVisibility() == IndexVisibility.ASYNC) {
+                asyncDisabled = true;
+                continue;
+            }
+            if (best == null || order.compare(candidate, best) < 0) {
+                best = candidate;
             }
         }
+        if (best == null) {
+            throw new TableException(
+                    "No eligible primary key, prefix or index for lookup keys "
+                            + keySet
+                            + (asyncDisabled
+                                    ? ". ASYNC indexes require lookup.allow-async-index=true."
+                                    : "."));
+        }
+        return best;
+    }
+
+    private static int compareColumns(Schema.Index left, Schema.Index right, RowType schema) {
+        for (int i = 0; i < left.getColumnNames().size(); i++) {
+            int diff =
+                    Integer.compare(
+                            schema.getFieldIndex(left.getColumnNames().get(i)),
+                            schema.getFieldIndex(right.getColumnNames().get(i)));
+            if (diff != 0) {
+                return diff;
+            }
+        }
+        return 0;
     }
 
     /**
@@ -289,10 +404,11 @@ public class LookupNormalizer implements Serializable {
             List<String> expectedLookupKeys,
             int[] lookupKeyIndexes,
             RowType schema,
-            LookupType lookupType) {
+            @Nullable LookupType lookupType,
+            @Nullable Schema.Index index) {
         if (originalLookupKeys.equals(expectedLookupKeys)) {
             int[] normalizedLookupKeys = fieldIndexes(expectedLookupKeys, schema);
-            return new LookupNormalizer(lookupType, normalizedLookupKeys, null, null, null);
+            return new LookupNormalizer(lookupType, index, normalizedLookupKeys, null, null, null);
         }
 
         FieldGetter[] normalizedKeyGetters = new FieldGetter[expectedLookupKeys.size()];
@@ -318,6 +434,7 @@ public class LookupNormalizer implements Serializable {
 
         return new LookupNormalizer(
                 lookupType,
+                index,
                 fieldIndexes(expectedLookupKeys, schema),
                 normalizedKeyGetters,
                 conditionFieldGetters.toArray(new FieldGetter[0]),

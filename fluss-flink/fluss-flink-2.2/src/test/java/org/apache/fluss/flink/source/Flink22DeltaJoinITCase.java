@@ -154,6 +154,11 @@ public class Flink22DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
+    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoinPlan(tEnv, tableNames);
+    }
+
+    @Test
     void testDeltaJoin() throws Exception {
         // disable cache to get stable results with updating
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);

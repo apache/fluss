@@ -91,6 +91,7 @@ import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_RE
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_HANDLER_DESCRIPTION;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.MATERIALIZED_TABLE_REFRESH_STATUS;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SECONDARY_INDEX_PREFIX;
 import static org.apache.fluss.flink.adapter.CatalogTableAdapter.toCatalogTable;
 import static org.apache.fluss.utils.PropertiesUtils.excludeByPrefix;
 
@@ -192,6 +193,30 @@ public class FlinkConversions {
                 tableInfo.getComment().orElse(null),
                 tableInfo.getPartitionKeys(),
                 CatalogPropertiesUtils.deserializeOptions(newOptions));
+    }
+
+    /**
+     * Reads index declarations from the catalog options, including for Flink versions without index
+     * metadata.
+     */
+    public static List<Schema.Index> getIndexes(
+            Map<String, String> options,
+            org.apache.flink.table.types.logical.RowType rowType,
+            int[] primaryKeys) {
+        if (primaryKeys.length == 0
+                || options.keySet().stream()
+                        .noneMatch(key -> key.startsWith(SECONDARY_INDEX_PREFIX))) {
+            return Collections.emptyList();
+        }
+        Schema.Builder builder =
+                Schema.newBuilder()
+                        .fromRowType(toFlussRowType(rowType))
+                        .primaryKey(
+                                Arrays.stream(primaryKeys)
+                                        .mapToObj(rowType.getFieldNames()::get)
+                                        .collect(Collectors.toList()));
+        SecondaryIndexOptions.read(options, builder);
+        return builder.build().getIndexes();
     }
 
     /** Convert Flink's table to Fluss's table. */

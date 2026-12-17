@@ -108,6 +108,14 @@ public class FlinkConnectorOptions {
                     .defaultValue(true)
                     .withDescription("Whether to set async lookup. Default is true.");
 
+    public static final ConfigOption<Boolean> LOOKUP_ALLOW_ASYNC_INDEX =
+            ConfigOptions.key("lookup.allow-async-index")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Allow lookups to use asynchronously maintained secondary indexes. "
+                                    + "Results may omit recent changes.");
+
     public static final ConfigOption<Boolean> LOOKUP_INSERT_IF_NOT_EXISTS =
             ConfigOptions.key("lookup.insert-if-not-exists")
                     .booleanType()

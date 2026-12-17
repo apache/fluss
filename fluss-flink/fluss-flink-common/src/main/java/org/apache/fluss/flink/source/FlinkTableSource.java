@@ -48,6 +48,7 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PartitionPredicateVisitor;
 import org.apache.fluss.predicate.Predicate;
@@ -575,10 +576,15 @@ public class FlinkTableSource
             throw new UnsupportedOperationException(
                     "Variant expression pushdown only supports log scans, not lookups.");
         }
+        List<Schema.Index> indexes =
+                FlinkConversions.getIndexes(tableOptions, tableOutputType, primaryKeyIndexes);
         if (lookupCacheType == LookupOptions.LookupCacheType.FULL) {
             this.lookupInputPartitioner = null;
             validateFullCacheLookup(context);
         }
+        org.apache.flink.configuration.Configuration options =
+                org.apache.flink.configuration.Configuration.fromMap(tableOptions);
+        boolean allowAsyncIndex = options.get(FlinkConnectorOptions.LOOKUP_ALLOW_ASYNC_INDEX);
         LookupNormalizer lookupNormalizer =
                 LookupNormalizer.validateAndCreateLookupNormalizer(
                         context.getKeys(),
@@ -586,7 +592,18 @@ public class FlinkTableSource
                         bucketKeyIndexes,
                         partitionKeyIndexes,
                         tableOutputType,
-                        projectedFields);
+                        projectedFields,
+                        indexes,
+                        allowAsyncIndex);
+        if (lookupNormalizer.isIndexLookup()
+                && lookupCacheType == LookupOptions.LookupCacheType.FULL) {
+            throw new UnsupportedOperationException(
+                    "Index lookup does not support lookup.cache=FULL.");
+        }
+        if (lookupNormalizer.isIndexLookup() && insertIfNotExists) {
+            throw new UnsupportedOperationException(
+                    "Index lookup does not support lookup.insert-if-not-exists.");
+        }
         if (lookupCacheType == LookupOptions.LookupCacheType.FULL) {
             int numBuckets = getResolvedNumBuckets();
             FlussLookupInputPartitioner bucketPartitioner =
@@ -601,7 +618,7 @@ public class FlinkTableSource
                             lookupNormalizer,
                             projectedFields,
                             numBuckets,
-                            org.apache.flink.configuration.Configuration.fromMap(tableOptions)));
+                            options));
         }
         this.lookupInputPartitioner = createLookupInputPartitioner(lookupNormalizer);
         if (lookupAsync) {
@@ -670,7 +687,8 @@ public class FlinkTableSource
     @Nullable
     private FlussLookupInputPartitioner createLookupInputPartitioner(
             LookupNormalizer lookupNormalizer) {
-        if (bucketKeyIndexes.length == 0) {
+        // Global secondary indexes have their own buckets and may omit the main bucket keys.
+        if (bucketKeyIndexes.length == 0 || lookupNormalizer.isIndexLookup()) {
             return null;
         }
 
