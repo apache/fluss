@@ -543,6 +543,8 @@
                                         <exclude>org.apache.fluss.lake.lakestorage.LakeCatalog.Context</exclude>
                                         <exclude>org.apache.fluss.lake.lakestorage.LakeStorage</exclude>
                                         <exclude>org.apache.fluss.lake.writer.LakeWriter</exclude>
+                                        <exclude>org.apache.fluss.lake.writer.DuplicatePrimaryKeyException</exclude>
+                                        <exclude>org.apache.fluss.lake.deletionvectors.index.StagedBucketDeltaJsonSerde</exclude>
                                         <exclude>
                                             org.apache.fluss.lake.lakestorage.LakeTableLookuper
                                         </exclude>
