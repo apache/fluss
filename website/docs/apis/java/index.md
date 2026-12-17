@@ -552,6 +552,11 @@ LookupResult prefixLookup = table.newLookup()
         .get();
 ```
 
+#### Secondary Index Lookup
+
+Pass all indexed columns to `table.newLookup().lookupBy(...)` and supply their values in the same
+order. See [Secondary Indexes](../../table-design/secondary-indexes.md#java-api) for a complete example.
+
 ### Multi-Table Scanner and Writer
 `MultiTable`, obtained from `connection.getMultiTable()`, lets a single scanner or writer work across many tables without creating a `Table` instance for each one.
 Like `Table`, a `MultiTable` instance is lightweight but not thread-safe.

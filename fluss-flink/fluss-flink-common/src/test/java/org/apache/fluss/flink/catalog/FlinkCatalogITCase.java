@@ -189,6 +189,25 @@ abstract class FlinkCatalogITCase {
     }
 
     @Test
+    void testCreateTableWithSecondaryIndex() throws Exception {
+        String name = tableNames.tableName("indexed_orders");
+        String ddl =
+                "CREATE TABLE %s (id INT PRIMARY KEY NOT ENFORCED, customer_id INT) "
+                        + "WITH ('secondary-index.idx.columns' = 'customer_id'%s)";
+        tEnv.executeSql(String.format(ddl, name, ""));
+        assertThat(catalog.getTable(new ObjectPath(DEFAULT_DB, name)).getOptions())
+                .containsEntry("secondary-index.idx.columns", "customer_id");
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        String.format(
+                                                ddl,
+                                                name + "_wal",
+                                                ", 'table.changelog.image' = 'WAL'")))
+                .hasRootCauseInstanceOf(InvalidTableException.class);
+    }
+
+    @Test
     @MultiVersionTest
     void testCreateTable() throws Exception {
         // create a table will all supported data types

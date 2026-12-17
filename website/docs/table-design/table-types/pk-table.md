@@ -324,6 +324,11 @@ The result may look like this:
 By combining auto-increment columns with the `lookup.insert-if-not-exists` option in Flink Lookup Join, you can automatically build dictionary tables during stream processing — when a lookup key is not found, Fluss inserts a new row and assigns an auto-incremented ID automatically. This is especially useful for mapping high-cardinality string identifiers to compact integer IDs for efficient aggregation. For details and examples, see [Lookup Join - Insert If Not Exists](engine-flink/lookups.md#insert-if-not-exists).
 
 
+## Secondary Indexes
+
+Declare a [secondary index](../secondary-indexes.md) when creating a primary key table to look up
+rows by other columns across buckets and partitions.
+
 ## Data Queries
 
 For primary key tables, Fluss supports various kinds of querying abilities.

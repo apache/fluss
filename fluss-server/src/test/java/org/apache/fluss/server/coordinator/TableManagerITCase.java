@@ -28,12 +28,14 @@ import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.InsufficientKvLeaderReplicaCapacityException;
+import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
@@ -62,6 +64,8 @@ import org.apache.fluss.rpc.messages.PbServerNode;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
+import org.apache.fluss.rpc.netty.server.Session;
+import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.metadata.ServerInfo;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -86,6 +90,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.net.InetAddress;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -1101,6 +1106,58 @@ class TableManagerITCase {
     // Test methods for table creation restrictions
 
     @Test
+    void testIndexedTableVersionAndHistoricalPartition() throws Exception {
+        AdminGateway adminGateway = getAdminGateway();
+        TablePath path = tableNames.tablePath("fluss", "indexed_orders");
+        CoordinatorService service =
+                FLUSS_CLUSTER_EXTENSION.getCoordinatorServer().getCoordinatorService();
+        TableDescriptor indexed = indexedTable(1);
+        CreateTableRequest request = newCreateTableRequest(path, indexed, false);
+        service.setCurrentSession(
+                new Session(
+                        (short) 0,
+                        "CLIENT",
+                        false,
+                        InetAddress.getLoopbackAddress(),
+                        FlussPrincipal.ANONYMOUS));
+        try {
+            assertThatThrownBy(() -> service.createTable(request))
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("CREATE_TABLE version 1 or newer");
+        } finally {
+            service.setCurrentSession(null);
+        }
+        TableDescriptor withHistoricalPartition =
+                TableDescriptor.builder(indexed)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                adminGateway
+                                        .createTable(
+                                                newCreateTableRequest(
+                                                        path, withHistoricalPartition, false))
+                                        .get())
+                .cause()
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("secondary indexes");
+        adminGateway.createTable(request).get();
+    }
+
+    private static TableDescriptor indexedTable(int buckets) {
+        return TableDescriptor.builder()
+                .schema(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("v", DataTypes.INT())
+                                .primaryKey("id")
+                                .index("idx", "v")
+                                .build())
+                .distributedBy(buckets)
+                .build();
+    }
+
+    @Test
     void testKvLeaderReplicaCapacityRestriction() throws Exception {
         Configuration conf = initConf();
         conf.set(ConfigOptions.KV_LEADER_REPLICA_MEMORY_RESERVED, new MemorySize(1));
@@ -1117,6 +1174,17 @@ class TableManagerITCase {
             AdminGateway gateway = limitedCluster.newCoordinatorClient();
             TablePath firstTablePath = TablePath.of("fluss", "kv_capacity_first");
             TablePath secondTablePath = TablePath.of("fluss", "kv_capacity_second");
+            assertThatThrownBy(
+                            () ->
+                                    gateway.createTable(
+                                                    newCreateTableRequest(
+                                                            firstTablePath, indexedTable(2), false))
+                                            .get())
+                    .cause()
+                    .isInstanceOf(InsufficientKvLeaderReplicaCapacityException.class)
+                    .hasMessageContaining("requestedKvLeaderReplicaCount=4");
+            assertThat(gateway.tableExists(newTableExistsRequest(firstTablePath)).get().isExists())
+                    .isFalse();
             gateway.createTable(newCreateTableRequest(firstTablePath, newPkTable(), false)).get();
             waitForKvLeaderReplicaCount(limitedCluster, 3);
 
@@ -1136,9 +1204,10 @@ class TableManagerITCase {
 
             gateway.dropTable(newDropTableRequest("fluss", "kv_capacity_first", false)).get();
             waitForKvLeaderReplicaCount(limitedCluster, 0);
-            gateway.createTable(
-                            newCreateTableRequest(
-                                    secondTablePath, newPkTable().withBucketCount(1), false))
+            gateway.createTable(newCreateTableRequest(secondTablePath, indexedTable(1), false))
+                    .get();
+            waitForKvLeaderReplicaCount(limitedCluster, 2);
+            gateway.createTable(newCreateTableRequest(secondTablePath, indexedTable(1), true))
                     .get();
 
             assertThat(gateway.tableExists(newTableExistsRequest(secondTablePath)).get().isExists())

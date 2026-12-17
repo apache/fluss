@@ -28,6 +28,8 @@ import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Metric;
 import org.apache.fluss.metrics.MetricType;
@@ -44,6 +46,7 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
@@ -79,6 +82,7 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.DelegatingSslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContextBuilder;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.NetUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -457,6 +461,51 @@ public class ServerConnectionTest {
                 .cause()
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("cannot create engine");
+    }
+
+    @Test
+    void testCreateTableVersionCompatibility() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            CreateTableRequest request = new CreateTableRequest();
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+            request.setTableJson(new byte[0]);
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+            request.setTableJson(new byte[] {'{'});
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+            Schema.Builder schema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("v", DataTypes.INT())
+                            .primaryKey("id");
+            request.setTableJson(
+                    TableDescriptor.builder().schema(schema.build()).build().toJsonBytes());
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+            request.setTableJson(
+                    TableDescriptor.builder()
+                            .schema(schema.index("idx", "v").build())
+                            .build()
+                            .toJsonBytes());
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.CREATE_TABLE, (short) 0, request))
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("requires CREATE_TABLE version 1 or newer")
+                    .hasMessageContaining("negotiated version 0");
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 1, request);
+        } finally {
+            connection.close().get();
+        }
     }
 
     @Test

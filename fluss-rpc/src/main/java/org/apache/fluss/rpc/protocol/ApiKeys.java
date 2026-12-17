@@ -33,7 +33,8 @@ public enum ApiKeys {
     DROP_DATABASE(1002, 0, 0, PUBLIC),
     LIST_DATABASES(1003, 0, 0, PUBLIC),
     DATABASE_EXISTS(1004, 0, 0, PUBLIC),
-    CREATE_TABLE(1005, 0, 0, PUBLIC),
+    // Version 1: supports secondary index declarations.
+    CREATE_TABLE(1005, 0, 1, PUBLIC),
     DROP_TABLE(1006, 0, 0, PUBLIC),
     GET_TABLE_INFO(1007, 0, 0, PUBLIC),
     LIST_TABLES(1008, 0, 0, PUBLIC),
@@ -148,6 +149,8 @@ public enum ApiKeys {
 
     /** First PUT_KV version supporting batches with per-record mutation types. */
     public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;
+
+    public static final short CREATE_TABLE_INDEXES_MIN_VERSION = 1;
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

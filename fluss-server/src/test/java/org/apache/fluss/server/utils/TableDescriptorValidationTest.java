@@ -23,10 +23,13 @@ import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.TooManyBucketsException;
 import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctionType;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -83,20 +86,102 @@ class TableDescriptorValidationTest {
     }
 
     @Test
-    void testRejectIndexDeclarations() {
+    void testSecondaryIndexes() {
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
                                 Schema.newBuilder()
                                         .column("id", DataTypes.INT())
                                         .column("value", DataTypes.STRING())
-                                        .primaryKey("id")
+                                        .column("dt", DataTypes.STRING())
+                                        .primaryKey("id", "dt")
                                         .index("idx_value", "value")
+                                        .index(
+                                                "idx_composite",
+                                                IndexType.SECONDARY,
+                                                Arrays.asList("value", "id"),
+                                                IndexVisibility.ASYNC,
+                                                3)
                                         .build())
+                        .partitionedBy("dt")
+                        .distributedBy(2, "id")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
                         .build();
-        assertThatThrownBy(() -> validate(descriptor, null))
+        validate(descriptor, null);
+        validate(
+                TableDescriptor.builder(descriptor)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .build(),
+                null);
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateTableDescriptor(
+                                        descriptor, 2, null))
+                .isInstanceOf(TooManyBucketsException.class)
+                .hasMessageContaining("idx_composite");
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        TableDescriptor.builder(descriptor)
+                                                .property("table.changelog.image", "WAL")
+                                                .build(),
+                                        null))
                 .isInstanceOf(InvalidTableException.class)
-                .hasMessage("Creating tables with indexes is not supported yet.");
+                .hasMessageContaining("table.changelog.image");
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        TableDescriptor.builder(descriptor)
+                                                .property("table.kv.ttl", "1 d")
+                                                .build(),
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("secondary indexes");
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        TableDescriptor.builder(descriptor)
+                                                .property(
+                                                        ConfigOptions
+                                                                .TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED,
+                                                        true)
+                                                .build(),
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("secondary indexes");
+    }
+
+    @Test
+    void testSecondaryIndexColumnRestrictions() {
+        Schema unsupported =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("items", DataTypes.ARRAY(DataTypes.INT()))
+                        .primaryKey("id")
+                        .index("idx", "items")
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1);
+        assertThatThrownBy(() -> validate(builder.schema(unsupported).build(), null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("ARRAY");
+        Schema reserved =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("__partition_id", DataTypes.BIGINT())
+                        .primaryKey("id")
+                        .build();
+        assertThatThrownBy(() -> validate(builder.schema(reserved).build(), null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("__partition_id");
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptorValidation.validateAlterTableSchema(
+                                        plainTableInfo(), reserved))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("__partition_id");
     }
 
     @Test
