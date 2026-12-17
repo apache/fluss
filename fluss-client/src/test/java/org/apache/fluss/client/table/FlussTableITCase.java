@@ -36,6 +36,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.metadata.AggFunctions;
@@ -60,6 +61,8 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.BigIntType;
 import org.apache.fluss.types.DataTypes;
@@ -84,6 +87,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.client.table.scanner.batch.BatchScanUtils.collectRows;
@@ -98,6 +102,7 @@ import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.keyRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -310,6 +315,150 @@ class FlussTableITCase extends ClientToServerITCaseBase {
         assertThatRow(lookupRow(newSchemaTable.newLookup().createLookuper(), row(1)))
                 .withSchema(newSchemaTable.getTableInfo().getSchema().getRowType())
                 .isEqualTo(row(1, "a", null));
+    }
+
+    @Test
+    void testLookupAfterTableDropped() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db_1", "test_lookup_after_table_dropped");
+        createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
+
+        Table table = conn.getTable(tablePath);
+        verifyPutAndLookup(table, new Object[] {1, "a"});
+        Lookuper lookuper = table.newLookup().createLookuper();
+
+        admin.dropTable(tablePath, false).get();
+
+        // The tablet servers delete the replicas asynchronously, so a lookup can still succeed
+        // right after the drop.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(lookuper.lookup(row(1)))
+                                .failsWithin(Duration.ofMinutes(1))
+                                .withThrowableOfType(ExecutionException.class)
+                                .withCauseInstanceOf(TableNotExistException.class));
+    }
+
+    @Test
+    void testLookupAfterTableRecreated() throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_lookup_after_table_recreated");
+        createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false);
+
+        Table table = conn.getTable(tablePath);
+        verifyPutAndLookup(table, new Object[] {1, "a"});
+        Lookuper lookuper = table.newLookup().createLookuper();
+
+        admin.dropTable(tablePath, false).get();
+        admin.createTable(tablePath, DATA1_TABLE_DESCRIPTOR_PK, false).get();
+
+        // The tablet servers delete the replicas asynchronously, so a lookup can still succeed
+        // right after the drop.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(lookuper.lookup(row(1)))
+                                .failsWithin(Duration.ofMinutes(1))
+                                .withThrowableOfType(ExecutionException.class)
+                                .withCauseInstanceOf(TableNotExistException.class));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testLookupAfterPartitionedTableDropped(boolean recreate) throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath("test_db_1", "test_lookup_after_partitioned_table_dropped");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("dt", DataTypes.STRING())
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.STRING())
+                        .primaryKey("dt", "a")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .partitionedBy("dt")
+                        .distributedBy(2, "a")
+                        .build();
+        createTable(tablePath, descriptor, false);
+
+        Table table = conn.getTable(tablePath);
+        verifyPutAndLookup(table, new Object[] {"2026-01-06", 1, "a"});
+        // The lookuper caches the id of the partition.
+        Lookuper lookuper = table.newLookup().createLookuper();
+        assertThat(lookuper.lookup(row("2026-01-06", 1)).get().getRowList()).hasSize(1);
+
+        admin.dropTable(tablePath, false).get();
+        if (recreate) {
+            admin.createTable(tablePath, descriptor, false).get();
+        }
+
+        // A lookup must not report a missing key for a table that no longer exists.
+        retry(
+                Duration.ofMinutes(1),
+                () ->
+                        assertThat(lookuper.lookup(row("2026-01-06", 1)))
+                                .failsWithin(Duration.ofMinutes(1))
+                                .withThrowableOfType(ExecutionException.class)
+                                .withCauseInstanceOf(TableNotExistException.class));
+    }
+
+    @Test
+    void testWriteAfterTableRecreatedWithFewerBuckets() throws Exception {
+        TablePath tablePath =
+                tableNames.tablePath(
+                        "test_db_1", "test_write_after_table_recreated_with_fewer_buckets");
+        createTable(
+                tablePath,
+                TableDescriptor.builder().schema(DATA1_SCHEMA_PK).distributedBy(4, "a").build(),
+                false);
+        long oldTableId = admin.getTableInfo(tablePath).get().getTableId();
+
+        // The writer and the connection cache the layout of the table with 4 buckets.
+        UpsertWriter writer = conn.getTable(tablePath).newUpsert().createWriter();
+        writer.upsert(row(0, "a")).get();
+
+        admin.dropTable(tablePath, false).get();
+        admin.createTable(
+                        tablePath,
+                        TableDescriptor.builder()
+                                .schema(DATA1_SCHEMA_PK)
+                                .distributedBy(1, "a")
+                                .build(),
+                        false)
+                .get();
+        // Writes must not reach the replicas of the dropped table, which the tablet servers
+        // delete asynchronously.
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    for (TabletServer server : FLUSS_CLUSTER_EXTENSION.getTabletServers()) {
+                        for (int bucket = 0; bucket < 4; bucket++) {
+                            assertThat(
+                                            server.getReplicaManager()
+                                                    .getReplica(
+                                                            new TableBucket(oldTableId, bucket)))
+                                    .isInstanceOf(ReplicaManager.NoneReplica.class);
+                        }
+                    }
+                });
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tablePath);
+
+        // The records are routed with the old table id over 4 buckets, of which only bucket 0
+        // exists in the re-created table.
+        List<CompletableFuture<UpsertResult>> futures = new ArrayList<>();
+        for (int key = 0; key < 20; key++) {
+            futures.add(writer.upsert(row(key, "b")));
+        }
+        assertThat(CompletableFuture.runAsync(writer::flush)).succeedsWithin(Duration.ofMinutes(1));
+        for (CompletableFuture<UpsertResult> future : futures) {
+            assertThat(future)
+                    .failsWithin(Duration.ZERO)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(TableNotExistException.class)
+                    .withMessageContaining("recreate the writer");
+        }
     }
 
     @Test

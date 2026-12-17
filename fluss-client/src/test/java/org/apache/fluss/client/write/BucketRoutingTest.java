@@ -30,6 +30,8 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -412,6 +414,75 @@ class BucketRoutingTest {
                     .isInstanceOf(BucketRescaleException.class);
             assertThat(other).isNotDone();
             assertThat(accumulator.hasIncomplete()).isTrue();
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAbortsBatchesRoutedToBucketsMissingFromLatestMetadata(boolean tableRecreated)
+            throws Exception {
+        // Metadata briefly reports 10 buckets, e.g. the layout of a dropped table re-created
+        // under the same path, before refreshed metadata shows the actual single bucket.
+        TableInfo table = tableInfo(1, false, false);
+        // The coordinator reports a new table id if the table was dropped and re-created.
+        long currentTableId = tableRecreated ? table.getTableId() + 1 : table.getTableId();
+        // Round-robin spreads the records over all 10 buckets.
+        RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.ROUND_ROBIN);
+        try {
+            List<CompletableFuture<Exception>> futures = new ArrayList<>();
+            for (int key = 0; key < 10; key++) {
+                CompletableFuture<Exception> future = new CompletableFuture<>();
+                futures.add(future);
+                accumulator.append(
+                        record(table, WriteFormat.INDEXED_LOG, key, 1),
+                        (bucket, offset, error) -> future.complete(error),
+                        cluster(10, true));
+            }
+            for (int bucket = 0; bucket < 10; bucket++) {
+                assertThat(accumulator.getReadyDeque(PATH, bucket)).hasSize(1);
+            }
+
+            // The cached layout alone does not fail the batches, as it can be stale.
+            RecordAccumulator.ReadyCheckResult result = accumulator.ready(cluster(1, true));
+            assertThat(result.unknownLeaderTables).isEmpty();
+            assertThat(result.bucketLayoutCheckTables).containsExactly(PATH);
+            assertThat(futures).noneMatch(CompletableFuture::isDone);
+            // A count that covers the queued buckets keeps them waiting for their leaders.
+            assertThat(accumulator.abortBatchesBeyondBucketCount(PATH, currentTableId, 10))
+                    .isFalse();
+            assertThat(futures).noneMatch(CompletableFuture::isDone);
+
+            // Once the coordinator confirms a single bucket, every batch routed with the old
+            // count fails instead of waiting for a leader that will never be found.
+            assertThat(accumulator.abortBatchesBeyondBucketCount(PATH, currentTableId, 1)).isTrue();
+            for (CompletableFuture<Exception> future : futures) {
+                if (tableRecreated) {
+                    // The same failure as for the table's batches that reach the drain path, as
+                    // retrying with the same writer would still target the old table id.
+                    assertThat(future.getNow(null))
+                            .isInstanceOf(TableNotExistException.class)
+                            .hasMessageContaining("dropped and re-created")
+                            .hasMessageContaining("recreate the writer");
+                } else {
+                    assertThat(future.getNow(null))
+                            .isInstanceOf(InvalidBucketRoutingException.class)
+                            .hasMessageContaining("from 10 to 1");
+                }
+            }
+            assertThat(accumulator.hasIncomplete()).isFalse();
+
+            // The same accumulator routes new records with the current count.
+            accumulator.append(
+                    record(table, WriteFormat.INDEXED_LOG, 0, 1),
+                    (bucket, offset, error) -> {},
+                    cluster(1, true));
+            assertThat(accumulator.getReadyDeque(PATH, 0)).hasSize(1);
+            assertThat(accumulator.getReadyDeque(PATH, 0).peekFirst().getBucketCount())
+                    .isEqualTo(1);
         } finally {
             accumulator.close();
             accumulator.abortAllBatches(new RuntimeException("test cleanup"));

@@ -32,12 +32,16 @@ import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 
+import javax.annotation.Nullable;
+
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 /** Testing class for metadata updater. */
@@ -53,6 +57,12 @@ public class TestingMetadataUpdater extends MetadataUpdater {
 
     private final TestCoordinatorGateway coordinatorGateway;
     private final Map<Integer, TestTabletServerGateway> tabletServerGatewayMap;
+
+    /** Table or partition -> the coordinator's answer for its bucket count. */
+    private final Map<PhysicalTablePath, CompletableFuture<OptionalInt>> coordinatorBucketCounts =
+            new HashMap<>();
+
+    private int bucketLayoutChecks;
 
     public TestingMetadataUpdater(Map<TablePath, TableInfo> tableInfos) {
         this(
@@ -155,6 +165,24 @@ public class TestingMetadataUpdater extends MetadataUpdater {
                                     + "you need add it while construct updater",
                             needUpdateTablePaths));
         }
+    }
+
+    /** Sets the coordinator's answer for the bucket count of the table or partition. */
+    public synchronized void setCoordinatorBucketCount(
+            PhysicalTablePath physicalTablePath, CompletableFuture<OptionalInt> bucketCount) {
+        coordinatorBucketCounts.put(physicalTablePath, bucketCount);
+    }
+
+    public synchronized int bucketLayoutChecks() {
+        return bucketLayoutChecks;
+    }
+
+    @Override
+    public synchronized CompletableFuture<OptionalInt> getBucketCountFromCoordinator(
+            PhysicalTablePath physicalTablePath, long tableId, @Nullable Long partitionId) {
+        bucketLayoutChecks++;
+        return coordinatorBucketCounts.getOrDefault(
+                physicalTablePath, CompletableFuture.completedFuture(OptionalInt.empty()));
     }
 
     @Override

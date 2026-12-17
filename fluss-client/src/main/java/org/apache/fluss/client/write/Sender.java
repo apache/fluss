@@ -43,6 +43,7 @@ import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -57,7 +58,9 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeProduceLogRequest;
@@ -77,6 +80,12 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  */
 public class Sender implements Runnable {
     private static final Logger LOG = LoggerFactory.getLogger(Sender.class);
+
+    /** Minimum time between two coordinator checks of the bucket layout of one table. */
+    private static final long BUCKET_LAYOUT_CHECK_INTERVAL_MS = 1000L;
+
+    /** Time after which an unanswered bucket layout check is replaced, as RPCs have no timeout. */
+    private static final long BUCKET_LAYOUT_CHECK_TIMEOUT_MS = 30_000L;
 
     /** the record accumulator that batches records. */
     private final RecordAccumulator accumulator;
@@ -115,6 +124,9 @@ public class Sender implements Runnable {
 
     // TODO if we introduce client metadata cache, these parameters need to remove.
     private final MetadataUpdater metadataUpdater;
+
+    /** Table or partition -> its last bucket layout check. Sender thread only. */
+    private final Map<PhysicalTablePath, BucketLayoutCheck> bucketLayoutChecks = new HashMap<>();
 
     /** all the state related to writer, in particular the writer id and batch sequence numbers. */
     private final IdempotenceManager idempotenceManager;
@@ -279,6 +291,7 @@ public class Sender implements Runnable {
                     "Client update metadata due to unknown leader tables from the batched records: {}",
                     readyCheckResult.unknownLeaderTables);
         }
+        checkBucketLayouts(clusterSnapshot, readyCheckResult.bucketLayoutCheckTables);
 
         Set<Integer> readyNodes = readyCheckResult.readyNodes;
         if (readyNodes.isEmpty()) {
@@ -864,6 +877,70 @@ public class Sender implements Runnable {
     }
 
     /**
+     * Checks with the coordinator the bucket layout of the tables or partitions whose queued
+     * batches target buckets missing from the cached layout. Fails the batches routed with an
+     * outdated bucket count only if the coordinator confirms that the buckets do not exist, and
+     * keeps waiting for their leaders otherwise. The sender does not wait for the coordinator, so
+     * other tables keep being sent to while a check is pending.
+     */
+    private void checkBucketLayouts(Cluster cluster, Set<PhysicalTablePath> targetPaths) {
+        bucketLayoutChecks.keySet().retainAll(targetPaths);
+        long now = System.currentTimeMillis();
+        for (PhysicalTablePath targetPath : targetPaths) {
+            BucketLayoutCheck check = bucketLayoutChecks.get(targetPath);
+            if (check == null || check.canBeReplaced(now)) {
+                Long tableId = cluster.getTableId(targetPath.getTablePath()).orElse(null);
+                Long partitionId =
+                        targetPath.getPartitionName() == null
+                                ? null
+                                : cluster.getPartitionId(targetPath).orElse(null);
+                if (tableId == null
+                        || (targetPath.getPartitionName() != null && partitionId == null)) {
+                    continue;
+                }
+                CompletableFuture<OptionalInt> bucketCount;
+                try {
+                    bucketCount =
+                            metadataUpdater.getBucketCountFromCoordinator(
+                                    targetPath, tableId, partitionId);
+                } catch (Exception e) {
+                    bucketCount = FutureUtils.completedExceptionally(e);
+                }
+                check = new BucketLayoutCheck(tableId, now, bucketCount);
+                bucketLayoutChecks.put(targetPath, check);
+            }
+            if (!check.handled && check.bucketCount.isDone()) {
+                check.handled = true;
+                handleBucketLayoutCheck(targetPath, check);
+            }
+        }
+    }
+
+    private void handleBucketLayoutCheck(PhysicalTablePath targetPath, BucketLayoutCheck check) {
+        try {
+            OptionalInt bucketCount = check.bucketCount.join();
+            if (bucketCount.isPresent()
+                    && accumulator.abortBatchesBeyondBucketCount(
+                            targetPath, check.tableId, bucketCount.getAsInt())) {
+                return;
+            }
+            // The buckets exist, or the cached table or partition is outdated: refresh the
+            // cached layout so that the leaders can be found.
+            metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(targetPath));
+        } catch (Exception e) {
+            Throwable cause = ExceptionUtils.stripCompletionException(e);
+            // This repeats every check interval while the coordinator is unavailable, so the
+            // stack trace is only logged at debug level.
+            LOG.warn(
+                    "Failed to check the bucket layout of {} with the coordinator, "
+                            + "checking again later: {}",
+                    targetPath,
+                    cause.toString());
+            LOG.debug("Failed to check the bucket layout of {}.", targetPath, cause);
+        }
+    }
+
+    /**
      * Rechecks unknown-leader partitions after a bulk metadata update reports {@link
      * PartitionNotExistException}, and handles missing partitions for tables with historical
      * partition support.
@@ -1100,6 +1177,30 @@ public class Sender implements Runnable {
         @Override
         public int hashCode() {
             return Objects.hash(tableBucket, originalPartitionName);
+        }
+    }
+
+    /** A coordinator check of the bucket layout of one table or partition. */
+    private static final class BucketLayoutCheck {
+        private final long tableId;
+        private final long startMs;
+        private final CompletableFuture<OptionalInt> bucketCount;
+        private boolean handled;
+
+        private BucketLayoutCheck(
+                long tableId, long startMs, CompletableFuture<OptionalInt> bucketCount) {
+            this.tableId = tableId;
+            this.startMs = startMs;
+            this.bucketCount = bucketCount;
+        }
+
+        /** A new check may start an interval after this handled one started, or once it is lost. */
+        private boolean canBeReplaced(long now) {
+            long elapsedMs = now - startMs;
+            if (handled) {
+                return elapsedMs >= BUCKET_LAYOUT_CHECK_INTERVAL_MS;
+            }
+            return !bucketCount.isDone() && elapsedMs >= BUCKET_LAYOUT_CHECK_TIMEOUT_MS;
         }
     }
 }
