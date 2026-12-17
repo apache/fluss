@@ -170,6 +170,17 @@ public class FlinkConnectorOptions {
     // Scan specific options
     // --------------------------------------------------------------------------------------------
 
+    /** Visibility boundary for Fluss scans. */
+    public static final ConfigOption<ScanReadMode> SCAN_READ_MODE =
+            ConfigOptions.key("scan.read-mode")
+                    .enumType(ScanReadMode.class)
+                    .defaultValue(ScanReadMode.AUTO)
+                    .withDescription(
+                            "'auto' waits for SYNC secondary indexes on streaming primary-key scans in all startup modes except lake union reads. "
+                                    + "Other scans, including $changelog and $binlog, use 'high-watermark'. "
+                                    + "Explicit 'sync-index-watermark' also waits on $changelog and $binlog, "
+                                    + "but is unsupported for batch scans, log tables, $lake, and lake union reads.");
+
     public static final ConfigOption<ScanStartupMode> SCAN_STARTUP_MODE =
             ConfigOptions.key("scan.startup.mode")
                     .enumType(ScanStartupMode.class)
@@ -440,6 +451,34 @@ public class FlinkConnectorOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Internal option: indicates whether the base table is partitioned for $binlog virtual tables. Not part of public API.");
+
+    /** Read mode for {@link #SCAN_READ_MODE}. */
+    public enum ScanReadMode implements DescribedEnum {
+        AUTO("auto", text("Choose the visibility boundary from the scan and table indexes.")),
+        HIGH_WATERMARK(
+                "high-watermark", text("Read committed records without waiting for indexes.")),
+        SYNC_INDEX_WATERMARK(
+                "sync-index-watermark",
+                text("Wait for SYNC secondary indexes to cover the records being read."));
+
+        private final String value;
+        private final InlineElement description;
+
+        ScanReadMode(String value, InlineElement description) {
+            this.value = value;
+            this.description = description;
+        }
+
+        @Override
+        public String toString() {
+            return value;
+        }
+
+        @Override
+        public InlineElement getDescription() {
+            return description;
+        }
+    }
 
     /** Startup mode for the fluss scanner, see {@link #SCAN_STARTUP_MODE}. */
     public enum ScanStartupMode implements DescribedEnum {

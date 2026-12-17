@@ -27,6 +27,7 @@ import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.connector.source.Boundedness;
@@ -69,6 +70,7 @@ public class FlussSource<OUT> extends FlinkSource<OUT> {
     FlussSource(
             Configuration flussConf,
             TablePath tablePath,
+            ReadMode readMode,
             boolean hasPrimaryKey,
             boolean isPartitioned,
             RowType sourceOutputType,
@@ -87,6 +89,7 @@ public class FlussSource<OUT> extends FlinkSource<OUT> {
         super(
                 flussConf,
                 tablePath,
+                readMode,
                 hasPrimaryKey,
                 isPartitioned,
                 sourceOutputType,

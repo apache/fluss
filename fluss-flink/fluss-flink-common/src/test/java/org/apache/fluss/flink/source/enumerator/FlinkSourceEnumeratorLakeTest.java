@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.PartitionUtils;
@@ -165,6 +166,7 @@ class FlinkSourceEnumeratorLakeTest extends TieringTestBase {
                 new FlinkSource<>(
                         clientConf,
                         defaultTablePath,
+                        ReadMode.HIGH_WATERMARK,
                         primaryKey,
                         true,
                         tableInfo.getRowType(),
