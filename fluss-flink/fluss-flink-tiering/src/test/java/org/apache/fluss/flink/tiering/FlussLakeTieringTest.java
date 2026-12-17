@@ -17,12 +17,43 @@
 
 package org.apache.fluss.flink.tiering;
 
-import org.junit.jupiter.api.Test;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.tiering.source.TieringSource;
 
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import static org.apache.fluss.config.ConfigOptions.LAKE_TIERING_SEGMENTS_PER_SPLIT;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlussLakeTiering}. */
 class FlussLakeTieringTest {
+
+    @Test
+    void testSegmentsPerSplitJobArgument() {
+        String[] args = {
+            "--fluss.bootstrap.servers", "localhost:9123",
+            "--datalake.format", "paimon",
+            "--lake.tiering.segments-per-split", "2"
+        };
+        FlussLakeTiering tiering = new FlussLakeTiering(args);
+        assertThat(tiering.lakeTieringConfig.get(LAKE_TIERING_SEGMENTS_PER_SPLIT)).isEqualTo(2);
+        assertThat(tiering.flussConfig.get(LAKE_TIERING_SEGMENTS_PER_SPLIT)).isNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -1})
+    void testInvalidSegmentsPerSplit(int value) {
+        Configuration config = new Configuration().set(LAKE_TIERING_SEGMENTS_PER_SPLIT, value);
+        TieringSource.Builder<?> builder =
+                new TieringSource.Builder<>(
+                        new Configuration(), config, new TestingLakeTieringFactory());
+        assertThatThrownBy(builder::build)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(LAKE_TIERING_SEGMENTS_PER_SPLIT.key());
+    }
 
     @Test
     void testMultipleDecoratorsApplied() {

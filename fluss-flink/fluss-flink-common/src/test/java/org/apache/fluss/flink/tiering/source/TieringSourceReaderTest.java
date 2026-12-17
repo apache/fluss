@@ -118,7 +118,7 @@ class TieringSourceReaderTest extends FlinkTestBase {
                     new TieringSourceReader<>(
                             elementsQueue,
                             readerContext,
-                            connection,
+                            new TieringTableCache(connection),
                             new TestingLakeTieringFactory(),
                             new TieringMetrics(readerContext.metricGroup()),
                             Duration.ofMillis(500),

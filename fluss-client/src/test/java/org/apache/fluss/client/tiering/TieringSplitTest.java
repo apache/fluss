@@ -19,15 +19,83 @@ package org.apache.fluss.client.tiering;
 
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
 import org.apache.fluss.utils.InstantiationUtils;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.stream.Collectors;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests Java serialization and copying of engine-agnostic tiering splits. */
+/** Tests planning, committing and restoring tiering splits. */
 class TieringSplitTest {
+
+    @Test
+    void testPlanWithLegacyListOffsetsResponse() {
+        PbListOffsetsRespForBucket offset = new PbListOffsetsRespForBucket();
+        offset.parseFrom(new byte[] {8, 0, 32, 42}); // bucket_id = 0, offset = 42
+        TablePath path = TablePath.of("db", "log");
+        TableBucket bucket = new TableBucket(7, offset.getBucketId());
+        List<TieringSplit> splits = new ArrayList<>();
+        TieringSplitGenerator.addLogSplits(
+                splits, path, null, bucket, 10, offset.getOffset(), offset.getSplitOffsets(), 1);
+        assertThat(splits).containsExactly(new TieringLogSplit(path, bucket, null, 10, 42));
+    }
+
+    @Test
+    void testGroupConsecutiveSegments() {
+        assertThat(splitEnds(1)).containsExactly(10L, 20L, 30L, 40L, 50L, 60L, 65L);
+        assertThat(splitEnds(2)).containsExactly(20L, 40L, 60L, 65L);
+        assertThat(splitEnds(3)).containsExactly(30L, 60L, 65L);
+        assertThat(splitEnds(4)).containsExactly(40L, 65L);
+        assertThat(splitEnds(7)).containsExactly(65L);
+        assertThat(splitEnds(Integer.MAX_VALUE)).containsExactly(65L);
+    }
+
+    private static List<Long> splitEnds(int segmentsPerSplit) {
+        List<TieringSplit> splits = new ArrayList<>();
+        TieringSplitGenerator.addLogSplits(
+                splits,
+                TablePath.of("db", "log"),
+                null,
+                new TableBucket(7, 0),
+                5,
+                65,
+                new long[] {10, 20, 30, 40, 50, 60},
+                segmentsPerSplit);
+        return splits.stream()
+                .map(split -> split.asTieringLogSplit().getStoppingOffset())
+                .collect(Collectors.toList());
+    }
+
+    @Test
+    void testEmptyRangeCanAdvanceButSkippedRangeBlocksCommit() {
+        TablePath path = TablePath.of("db", "log");
+        TableBucket bucket = new TableBucket(7, 0);
+        TieringLogSplit first = TieringLogSplit.range(path, bucket, null, 100, 200, 100);
+        TieringLogSplit second = TieringLogSplit.range(path, bucket, null, 200, 300, 100);
+        TableBucketWriteResult<String> complete = new TableBucketWriteResult<>(second, "b", 300, 2);
+        List<String> aborted = new ArrayList<>();
+        TableBucketWriteResult<String> emptyWal =
+                new TableBucketWriteResult<>(first, null, 200, -1);
+        assertThat(
+                        TieringCommitter.selectContiguousRanges(
+                                Arrays.asList(complete, emptyWal), aborted))
+                .containsExactly(emptyWal, complete);
+        assertThat(aborted).isEmpty();
+        TableBucketWriteResult<String> skipped = new TableBucketWriteResult<>(first, null, -1, -1);
+        assertThat(
+                        TieringCommitter.selectContiguousRanges(
+                                Arrays.asList(skipped, complete), aborted))
+                .isEmpty();
+        assertThat(aborted).containsExactly("b");
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})

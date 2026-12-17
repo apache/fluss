@@ -18,7 +18,6 @@
 package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.flink.adapter.SingleThreadMultiplexSourceReaderBaseAdapter;
@@ -27,6 +26,7 @@ import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.tiering.source.state.TieringSplitState;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
+import org.apache.fluss.utils.IOUtils;
 
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SourceReader;
@@ -52,13 +52,13 @@ public final class TieringSourceReader<WriteResult>
 
     private static final Logger LOG = LoggerFactory.getLogger(TieringSourceReader.class);
 
-    private final Connection connection;
+    private final TieringTableCache tableCache;
 
     TieringSourceReader(
             FutureCompletingBlockingQueue<RecordsWithSplitIds<TableBucketWriteResult<WriteResult>>>
                     elementsQueue,
             SourceReaderContext context,
-            Connection connection,
+            TieringTableCache tableCache,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
@@ -68,7 +68,7 @@ public final class TieringSourceReader<WriteResult>
                 createFetcherManager(
                         elementsQueue,
                         context,
-                        connection,
+                        tableCache,
                         lakeTieringFactory,
                         tieringMetrics,
                         pollTimeout,
@@ -76,14 +76,14 @@ public final class TieringSourceReader<WriteResult>
                 new TableBucketWriteResultEmitter<>(),
                 context.getConfiguration(),
                 context);
-        this.connection = connection;
+        this.tableCache = tableCache;
     }
 
     private static <WriteResult> TieringSourceFetcherManager<WriteResult> createFetcherManager(
             FutureCompletingBlockingQueue<RecordsWithSplitIds<TableBucketWriteResult<WriteResult>>>
                     elementsQueue,
             SourceReaderContext context,
-            Connection connection,
+            TieringTableCache tableCache,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
@@ -93,7 +93,7 @@ public final class TieringSourceReader<WriteResult>
                 elementsQueue,
                 () ->
                         new TieringSplitReader<>(
-                                connection,
+                                tableCache,
                                 lakeTieringFactory,
                                 userClassLoader,
                                 pollTimeout,
@@ -151,7 +151,6 @@ public final class TieringSourceReader<WriteResult>
 
     @Override
     public void close() throws Exception {
-        super.close();
-        connection.close();
+        IOUtils.closeAll(super::close, tableCache);
     }
 }

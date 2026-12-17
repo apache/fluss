@@ -50,10 +50,12 @@ import java.util.ArrayList;
 import java.util.List;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
+import static org.apache.fluss.config.ConfigOptions.LAKE_TIERING_SEGMENTS_PER_SPLIT;
 import static org.apache.fluss.flink.tiering.source.TieringSourceOptions.POLL_TIERING_TABLE_INTERVAL;
 import static org.apache.fluss.flink.tiering.source.TieringSplitReader.DEFAULT_POLL_TIMEOUT;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getClientScannerIoTmpDir;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getLakeTieringIoTmpDirs;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -143,7 +145,7 @@ public class TieringSource<WriteResult>
         return new TieringSourceReader<>(
                 elementsQueue,
                 sourceReaderContext,
-                connection,
+                new TieringTableCache(connection),
                 lakeTieringFactory,
                 tieringMetrics,
                 DEFAULT_POLL_TIMEOUT,
@@ -192,6 +194,11 @@ public class TieringSource<WriteResult>
 
         /** Builds the tiering source. */
         public TieringSource<WriteResult> build() {
+            Integer segmentsPerSplit = lakeTieringConfig.get(LAKE_TIERING_SEGMENTS_PER_SPLIT);
+            checkArgument(
+                    segmentsPerSplit == null || segmentsPerSplit >= 1,
+                    "%s must be at least 1.",
+                    LAKE_TIERING_SEGMENTS_PER_SPLIT.key());
             return new TieringSource<>(this);
         }
     }

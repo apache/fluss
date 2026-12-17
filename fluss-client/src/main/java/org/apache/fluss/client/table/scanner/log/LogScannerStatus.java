@@ -81,6 +81,14 @@ public class LogScannerStatus {
         }
     }
 
+    synchronized long getStoppingOffset(TableBucket tableBucket, long requestVersion) {
+        BucketScanStatus status = bucketStatus(tableBucket);
+        // A new assignment may have replaced this one while the response was being decoded.
+        return status == null || status.assignmentVersion() > requestVersion
+                ? 0L
+                : status.stoppingOffset();
+    }
+
     synchronized void updateHighWatermark(TableBucket tableBucket, long highWatermark) {
         bucketStatus(tableBucket).setHighWatermark(highWatermark);
     }
@@ -202,13 +210,16 @@ public class LogScannerStatus {
 
     synchronized void assignScanBuckets(Map<TableBucket, Long> scanBucketAndOffsets) {
         scanBucketAndOffsets.forEach(
-                (bucket, offset) -> {
-                    bucketStatusMap.update(
-                            bucket, new BucketScanStatus(++assignmentVersion, offset));
-                    if (offset == LogScanner.LATEST_OFFSET) {
-                        nextResetTimeMs = 0L;
-                    }
-                });
+                (bucket, offset) ->
+                        assignScanBucket(bucket, offset, LogScanner.NO_STOPPING_OFFSET));
+    }
+
+    synchronized void assignScanBucket(TableBucket bucket, long offset, long stoppingOffset) {
+        bucketStatusMap.update(
+                bucket, new BucketScanStatus(++assignmentVersion, offset, stoppingOffset));
+        if (offset == LogScanner.LATEST_OFFSET) {
+            nextResetTimeMs = 0L;
+        }
     }
 
     synchronized void unassignScanBuckets(List<TableBucket> buckets) {
@@ -221,7 +232,7 @@ public class LogScannerStatus {
         List<TableBucket> result = new ArrayList<>();
         bucketStatusMap.forEach(
                 ((tableBucket, bucketScanStatus) -> {
-                    if (bucketScanStatus.state() == FETCHING && isAvailable.test(tableBucket)) {
+                    if (bucketScanStatus.canFetch() && isAvailable.test(tableBucket)) {
                         result.add(tableBucket);
                     }
                 }));
