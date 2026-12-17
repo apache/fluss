@@ -225,7 +225,7 @@ public class StatisticsOrRecordChannelComputer<InputT, K>
 
     @Override
     public String toString() {
-        return keyExtractor.isRange() ? "RANGE_DYNAMIC" : "PARTITION_DYNAMIC";
+        return keyExtractor.isRange() ? "ADAPTIVE_RANGE" : "PARTITION_DYNAMIC";
     }
 
     @VisibleForTesting

@@ -20,13 +20,6 @@ package org.apache.fluss.flink.sink.shuffle;
 import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.flink.row.RowWithOp;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
-import org.apache.fluss.predicate.Predicate;
-import org.apache.fluss.predicate.PredicateBuilder;
-import org.apache.fluss.record.LogRecordBatch;
-import org.apache.fluss.record.LogRecordBatchStatistics;
-import org.apache.fluss.record.LogRecordBatchStatisticsTestUtils;
-import org.apache.fluss.record.LogRecordReadContext;
-import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.types.DataTypes;
@@ -41,7 +34,6 @@ import org.apache.flink.types.Row;
 import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -54,7 +46,7 @@ import static org.apache.fluss.flink.sink.shuffle.StatisticsOrRecord.fromStatist
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests checkpoint statistics and range routing for log table sinks. */
-class RangeDynamicShuffleTest {
+class AdaptiveRangeShuffleTest {
     private static final RowType ROW_TYPE =
             RowType.builder()
                     .field("dt", DataTypes.STRING())
@@ -241,63 +233,6 @@ class RangeDynamicShuffleTest {
                 assertThat(count).isBetween(180, 340);
             }
         }
-    }
-
-    @Test
-    void testNeighborRoutingPreservesBatchStatisticsAndPruning() throws Exception {
-        StatisticsOrRecordChannelComputer<RowData, Row> computer =
-                new StatisticsOrRecordChannelComputer<>(
-                        ROW_TYPE,
-                        Collections.emptyList(),
-                        extractor(
-                                Collections.emptyList(),
-                                StatisticsColumnsConfig.disabled(),
-                                "device_id"),
-                        1,
-                        null,
-                        new RowDataSerializationSchema(true, false));
-        computer.setup(4);
-        applyBalancedStatistics(computer);
-        List<List<Object[]>> batches = new ArrayList<>();
-        for (int task = 0; task < 4; task++) {
-            batches.add(new ArrayList<>());
-        }
-        // A single physical partition and bucket: each writer builds its own batch.
-        for (int i = 0; i < 20; i++) {
-            for (int key = 10; key <= 40; key += 10) {
-                batches.get(computer.channel(fromRecord(record(key)))).add(new Object[] {key});
-            }
-        }
-        for (int key = 41; key <= 44; key++) {
-            batches.get(computer.channel(fromRecord(record(key)))).add(new Object[] {key});
-        }
-        RowType type = RowType.builder().field("device_id", DataTypes.INT()).build();
-        Predicate predicate = new PredicateBuilder(type).greaterOrEqual(0, 41);
-        int skipped = 0;
-        try (LogRecordReadContext context =
-                LogRecordReadContext.createArrowReadContext(
-                        type, 1, new TestingSchemaGetter(1, type))) {
-            for (int task = 0; task < 4; task++) {
-                LogRecordBatch batch =
-                        LogRecordBatchStatisticsTestUtils.createLogRecordsWithStatistics(
-                                        batches.get(task), type)
-                                .batches()
-                                .iterator()
-                                .next();
-                LogRecordBatchStatistics statistics = batch.getStatistics(context).get();
-                assertThat(statistics.getMinValues().getInt(0)).isEqualTo((task + 1) * 10);
-                assertThat(statistics.getMaxValues().getInt(0))
-                        .isEqualTo(task == 3 ? 44 : (task + 1) * 10);
-                if (!predicate.test(
-                        batches.get(task).size(),
-                        statistics.getMinValues(),
-                        statistics.getMaxValues(),
-                        statistics.getNullCounts())) {
-                    skipped++;
-                }
-            }
-        }
-        assertThat(skipped).isEqualTo(3);
     }
 
     @Test

@@ -331,7 +331,7 @@ public class FlinkConnectorOptions {
                                     + "It is only supported for partitioned Log Tables, not for Primary Key tables now. "
                                     + "Use this mode when data is highly skewed across partitions or when there are many partitions. "
                                     + "Note: This mode has overhead costs including data statistics collection and additional shuffle operations.\n"
-                                    + "- RANGE_DYNAMIC: Clusters Log Table records by key range and splits hot keys across writers. "
+                                    + "- ADAPTIVE_RANGE: Clusters Log Table records by key range and splits hot keys across writers. "
                                     + "Enable checkpointing to adapt ranges to observed traffic. Without checkpoints writers receive records in round-robin order. "
                                     + "Memory and network costs grow with the number of distinct keys.");
 
@@ -340,7 +340,7 @@ public class FlinkConnectorOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "Comma-separated columns in key order for RANGE_DYNAMIC. "
+                            "Comma-separated columns in key order for ADAPTIVE_RANGE. "
                                     + "Partition columns always come first and are included once. "
                                     + "Defaults to the named columns in table.statistics.columns. "
                                     + "Specify this list when table.statistics.columns is '*' or when "

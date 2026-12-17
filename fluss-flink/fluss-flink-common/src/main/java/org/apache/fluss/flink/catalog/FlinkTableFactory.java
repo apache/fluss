@@ -259,7 +259,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                         tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
                         getBucketKeys(tableOptions),
                         distributionMode,
-                        distributionMode == DistributionMode.RANGE_DYNAMIC
+                        distributionMode == DistributionMode.ADAPTIVE_RANGE
                                 ? toFlussTableConfig(tableOptions).getStatisticsColumns()
                                 : StatisticsColumnsConfig.disabled(),
                         tableOptions.get(FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS),

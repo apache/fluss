@@ -85,7 +85,7 @@ class RangeShuffleKeyExtractorTest {
                                         Collections.emptyList(),
                                         StatisticsColumnsConfig.disabled(),
                                         null))
-                .hasMessageContaining("RANGE_DYNAMIC requires");
+                .hasMessageContaining("ADAPTIVE_RANGE requires");
         assertThatThrownBy(
                         () ->
                                 extractor(
@@ -120,7 +120,7 @@ class RangeShuffleKeyExtractorTest {
                                         Collections.emptyList(),
                                         StatisticsColumnsConfig.disabled(),
                                         "items"))
-                .hasMessageContaining("Unsupported RANGE_DYNAMIC column type");
+                .hasMessageContaining("Unsupported ADAPTIVE_RANGE column type");
     }
 
     @Test

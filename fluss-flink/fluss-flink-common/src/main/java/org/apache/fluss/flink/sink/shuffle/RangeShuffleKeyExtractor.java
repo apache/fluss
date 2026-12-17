@@ -114,7 +114,7 @@ public final class RangeShuffleKeyExtractor implements ShuffleKeyExtractor<Row>,
         } else {
             checkArgument(
                     statisticsColumns.getMode() != StatisticsColumnsConfig.Mode.ALL,
-                    "RANGE_DYNAMIC requires explicit sink.range-distribution.columns "
+                    "ADAPTIVE_RANGE requires explicit sink.range-distribution.columns "
                             + "when table.statistics.columns is '*' (ALL mode).");
             if (statisticsColumns.getMode() == StatisticsColumnsConfig.Mode.SPECIFIED) {
                 keys.addAll(statisticsColumns.getColumns());
@@ -122,7 +122,7 @@ public final class RangeShuffleKeyExtractor implements ShuffleKeyExtractor<Row>,
         }
         checkArgument(
                 !keys.isEmpty(),
-                "RANGE_DYNAMIC requires partition columns, table.statistics.columns, "
+                "ADAPTIVE_RANGE requires partition columns, table.statistics.columns, "
                         + "or explicit sink.range-distribution.columns.");
         return new ArrayList<>(keys);
     }
@@ -247,7 +247,7 @@ public final class RangeShuffleKeyExtractor implements ShuffleKeyExtractor<Row>,
                 return InstantSerializer.INSTANCE;
             default:
                 throw new IllegalArgumentException(
-                        "Unsupported RANGE_DYNAMIC column type: "
+                        "Unsupported ADAPTIVE_RANGE column type: "
                                 + type.asSummaryString()
                                 + ". Use scalar columns with a defined ordering.");
         }

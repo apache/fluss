@@ -38,20 +38,15 @@ import org.apache.fluss.flink.sink.writer.UpsertSinkWriter;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TablePath;
 
-import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.api.common.functions.FlatMapFunction;
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.api.connector.sink2.SinkWriter;
-import org.apache.flink.api.connector.source.Boundedness;
-import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.metrics.groups.SinkWriterMetricGroup;
 import org.apache.flink.streaming.api.connector.sink2.SupportsPreWriteTopology;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.datastream.DataStreamSink;
 import org.apache.flink.streaming.api.datastream.SingleOutputStreamOperator;
-import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.transformations.WithBoundedness;
 import org.apache.flink.table.connector.sink.DataStreamSinkProvider;
 import org.apache.flink.table.connector.sink.SinkV2Provider;
 import org.apache.flink.table.types.logical.RowType;
@@ -159,7 +154,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             this.lakeFormat = lakeFormat;
             this.distributionMode = distributionMode;
             this.rangeKeyExtractor =
-                    distributionMode == DistributionMode.RANGE_DYNAMIC
+                    distributionMode == DistributionMode.ADAPTIVE_RANGE
                             ? RangeShuffleKeyExtractor.create(
                                     toFlussRowType(tableRowType),
                                     partitionKeys,
@@ -210,7 +205,7 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                             input,
                             new PartitionShuffleKeyExtractor(
                                     toFlussRowType(tableRowType), partitionKeys));
-                case RANGE_DYNAMIC:
+                case ADAPTIVE_RANGE:
                     return dynamicShuffle(input, rangeKeyExtractor);
 
                 default:
@@ -224,22 +219,16 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
             TypeInformation<StatisticsOrRecord<InputT, K>> outputType =
                     new StatisticsOrRecordTypeInformation<>(
                             input.getType(), keyExtractor.createSerializer());
-            SingleOutputStreamOperator<StatisticsOrRecord<InputT, K>> shuffleStream;
-            if (keyExtractor.isRange() && !canCollectRangeStatistics(input)) {
-                // Without checkpoints the statistics would never be exchanged or cleared.
-                shuffleStream = input.map(StatisticsOrRecord::fromRecord, outputType);
-            } else {
-                shuffleStream =
-                        input.transform(
-                                "Collect Statistics",
-                                outputType,
-                                new DataStatisticsOperatorFactory<>(
-                                        toFlussRowType(tableRowType),
-                                        keyExtractor,
-                                        flussSerializationSchema));
-            }
-            // Match the input parallelism so the statistics operator can be chained.
-            shuffleStream.setParallelism(input.getParallelism());
+            SingleOutputStreamOperator<StatisticsOrRecord<InputT, K>> shuffleStream =
+                    input.transform(
+                                    "Collect Statistics",
+                                    outputType,
+                                    new DataStatisticsOperatorFactory<>(
+                                            toFlussRowType(tableRowType),
+                                            keyExtractor,
+                                            flussSerializationSchema))
+                            // Match input parallelism to allow operator chaining.
+                            .setParallelism(input.getParallelism());
 
             return partition(
                             shuffleStream,
@@ -261,22 +250,6 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                     .name("Strip Statistics")
                     .setParallelism(input.getParallelism())
                     .returns(input.getType());
-        }
-
-        private static boolean canCollectRangeStatistics(DataStream<?> input) {
-            StreamExecutionEnvironment env = input.getExecutionEnvironment();
-            if (!env.getCheckpointConfig().isCheckpointingEnabled()) {
-                return false;
-            }
-            // Flink disables checkpoints for batch execution even if an interval is configured.
-            RuntimeExecutionMode mode = env.getConfiguration().get(ExecutionOptions.RUNTIME_MODE);
-            if (mode == RuntimeExecutionMode.AUTOMATIC) {
-                return input.getTransformation().getTransitivePredecessors().stream()
-                        .filter(WithBoundedness.class::isInstance)
-                        .map(WithBoundedness.class::cast)
-                        .anyMatch(source -> source.getBoundedness() != Boundedness.BOUNDED);
-            }
-            return mode == RuntimeExecutionMode.STREAMING;
         }
 
         private DataStream<InputT> bucketShuffle(DataStream<InputT> input) {
@@ -426,9 +399,9 @@ class FlinkSink<InputT> extends SinkAdapter<InputT> {
                                             flussSerializationSchema),
                                     input.getParallelism());
                     break;
-                case RANGE_DYNAMIC:
+                case ADAPTIVE_RANGE:
                     throw new UnsupportedOperationException(
-                            "RANGE_DYNAMIC is only supported for log tables.");
+                            "ADAPTIVE_RANGE is only supported for log tables.");
                 default:
                     throw new UnsupportedOperationException(
                             String.format(

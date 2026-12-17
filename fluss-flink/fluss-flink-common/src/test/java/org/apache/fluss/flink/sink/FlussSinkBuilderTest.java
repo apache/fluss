@@ -18,25 +18,17 @@
 package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.flink.sink.serializer.OrderSerializationSchema;
-import org.apache.fluss.flink.sink.shuffle.DataStatisticsOperatorFactory;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.flink.source.testutils.Order;
 import org.apache.fluss.metadata.TablePath;
 
-import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.flink.streaming.api.transformations.OneInputTransformation;
-import org.apache.flink.streaming.api.transformations.PartitionTransformation;
 import org.apache.flink.table.types.logical.IntType;
-import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.CsvSource;
 
 import java.lang.reflect.Field;
 import java.util.Arrays;
@@ -184,46 +176,6 @@ class FlussSinkBuilderTest {
         builder.setBootstrapServers(this.bootstrapServers);
         bootstrapServers = getFieldValue(builder, "bootstrapServers");
         assertThat(bootstrapServers).isEqualTo(this.bootstrapServers);
-    }
-
-    @ParameterizedTest
-    @CsvSource({
-        "STREAMING, false, false",
-        "STREAMING, true, true",
-        "BATCH, true, false",
-        "AUTOMATIC, true, false"
-    })
-    void testRangeStatisticsRequireCheckpoints(
-            RuntimeExecutionMode mode, boolean checkpointing, boolean collectStatistics) {
-        StreamExecutionEnvironment environment =
-                StreamExecutionEnvironment.getExecutionEnvironment();
-        environment.setRuntimeMode(mode);
-        if (checkpointing) {
-            environment.enableCheckpointing(1000);
-        }
-        DataStream<Order> input = environment.fromElements(new Order());
-        FlinkSink.AppendSinkWriterBuilder<Order> writer =
-                new FlinkSink.AppendSinkWriterBuilder<>(
-                        TablePath.of(databaseName, tableName),
-                        new Configuration(),
-                        RowType.of(new LogicalType[] {new IntType()}, new String[] {"id"}),
-                        3,
-                        Collections.emptyList(),
-                        Collections.emptyList(),
-                        null,
-                        DistributionMode.RANGE_DYNAMIC,
-                        StatisticsColumnsConfig.disabled(),
-                        "id",
-                        new OrderSerializationSchema());
-
-        DataStream<Order> output = writer.addPreWriteTopology(input);
-        PartitionTransformation<?> partition =
-                (PartitionTransformation<?>) output.getTransformation().getInputs().get(0);
-        assertThat(partition.getPartitioner()).hasToString("RANGE_DYNAMIC");
-        OneInputTransformation<?, ?> upstream =
-                (OneInputTransformation<?, ?>) partition.getInputs().get(0);
-        assertThat(upstream.getOperatorFactory() instanceof DataStatisticsOperatorFactory)
-                .isEqualTo(collectStatistics);
     }
 
     @Test

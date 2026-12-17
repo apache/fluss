@@ -62,7 +62,7 @@ public class RowWithOp {
      * @param row the internal row data (must not be null)
      * @param opType the operation type (must not be null)
      * @param estimatedSizeInBytes the row weight used by {@link DistributionMode#PARTITION_DYNAMIC}
-     *     and {@link DistributionMode#RANGE_DYNAMIC}, or null to count records instead
+     *     and {@link DistributionMode#ADAPTIVE_RANGE}, or null to count records instead
      * @throws NullPointerException if {@code row} or {@code opType} is null
      */
     public RowWithOp(InternalRow row, OperationType opType, @Nullable Long estimatedSizeInBytes) {
