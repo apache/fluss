@@ -26,6 +26,8 @@ STAGE_SPARK_SCALA213="spark3-scala213"
 STAGE_SPARK4="spark4"
 STAGE_SPARK4_LAKE="spark4-lake"
 STAGE_LAKE="lake"
+STAGE_LAKE_FLINK22="lake-flink2.2"
+STAGE_LAKE_FLINK23="lake-flink2.3"
 
 SPARK_LAKE_TEST_TAG="org.apache.fluss.spark.lake.SparkLakeTest"
 
@@ -108,6 +110,13 @@ function get_test_modules_for_stage() {
         ;;
         (${STAGE_LAKE})
             echo "-pl fluss-test-coverage,$modules_lake"
+        ;;
+        # Iceberg has Flink 2.x connectors from 1.12 on; the lake stage gates coverage.
+        (${STAGE_LAKE_FLINK22})
+            echo "-Pflink-2.2 -pl fluss-lake/fluss-lake-iceberg-1.12"
+        ;;
+        (${STAGE_LAKE_FLINK23})
+            echo "-Pflink-2.3 -pl fluss-lake/fluss-lake-iceberg-1.12"
         ;;
     esac
 }

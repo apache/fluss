@@ -24,6 +24,8 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.utils.PropertiesUtils;
 
 import org.apache.flink.table.catalog.Catalog;
+import org.apache.flink.table.factories.CatalogFactory;
+import org.apache.flink.table.factories.FactoryUtil;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.flink.FlinkCatalogFactory;
@@ -186,11 +188,26 @@ public class LakeFlinkCatalog implements AutoCloseable {
                 Object factoryInstance =
                         flinkCatalogFactoryClass.getDeclaredConstructor().newInstance();
 
-                Method createCatalogMethod =
-                        flinkCatalogFactoryClass.getMethod(
-                                "createCatalog", String.class, Map.class);
-                return (Catalog)
-                        createCatalogMethod.invoke(factoryInstance, catalogName, catalogProperties);
+                try {
+                    Method createCatalogMethod =
+                            flinkCatalogFactoryClass.getMethod(
+                                    "createCatalog", String.class, Map.class);
+                    return (Catalog)
+                            createCatalogMethod.invoke(
+                                    factoryInstance, catalogName, catalogProperties);
+                } catch (NoSuchMethodException e) {
+                    // Iceberg's Flink 2.x connectors only implement createCatalog(Context).
+                    Method createCatalogMethod =
+                            flinkCatalogFactoryClass.getMethod(
+                                    "createCatalog", CatalogFactory.Context.class);
+                    CatalogFactory.Context context =
+                            new FactoryUtil.DefaultCatalogContext(
+                                    catalogName,
+                                    catalogProperties,
+                                    new org.apache.flink.configuration.Configuration(),
+                                    flinkCatalogFactoryClass.getClassLoader());
+                    return (Catalog) createCatalogMethod.invoke(factoryInstance, context);
+                }
             } catch (Exception e) {
                 throw new RuntimeException(
                         "Failed to create Iceberg catalog using reflection. Please make sure iceberg-flink-runtime is on the classpath.",

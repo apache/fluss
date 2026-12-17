@@ -54,6 +54,20 @@
                 <artifactId>jackson-annotations</artifactId>
                 <version>${iceberg.jackson-annotations.version}</version>
             </dependency>
+            <!-- Flink 2.x test jars enable Mockito's inline mock maker, which needs a byte-buddy
+                 that reads the Java 17 class files of Iceberg 1.12. -->
+            <dependency>
+                <groupId>net.bytebuddy</groupId>
+                <artifactId>byte-buddy</artifactId>
+                <version>1.18.3</version>
+                <scope>test</scope>
+            </dependency>
+            <dependency>
+                <groupId>net.bytebuddy</groupId>
+                <artifactId>byte-buddy-agent</artifactId>
+                <version>1.18.3</version>
+                <scope>test</scope>
+            </dependency>
         </dependencies>
     </dependencyManagement>
 
@@ -498,6 +512,23 @@
                     </plugin>
                 </plugins>
             </build>
+        </profile>
+
+        <!-- Run the Flink tests against Flink 2.2 or 2.3 instead of the default Flink version. -->
+        <profile>
+            <id>flink-2.2</id>
+            <properties>
+                <flink.major.version>2.2</flink.major.version>
+                <flink.version>2.2.0</flink.version>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>flink-2.3</id>
+            <properties>
+                <flink.major.version>2.3</flink.major.version>
+                <flink.version>2.3.0</flink.version>
+            </properties>
         </profile>
     </profiles>
 
