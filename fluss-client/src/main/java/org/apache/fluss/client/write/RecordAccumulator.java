@@ -921,16 +921,26 @@ public final class RecordAccumulator {
      */
     boolean abortBatchesBeyondBucketCount(
             PhysicalTablePath targetPath, long tableId, int bucketCount) {
-        BucketAndWriteBatches context = writeBatches.get(targetPath);
-        if (context == null) {
-            return false;
-        }
-        synchronized (context) {
-            if (!hasOutOfRangeBatches(context, bucketCount)) {
-                return false;
+        // Historical queues are keyed by their original partition path while sharing the
+        // historical targetPath, so scan all contexts targeting targetPath.
+        List<BucketAndWriteBatches> matchingContexts = new ArrayList<>();
+        boolean hasOutOfRange = false;
+        for (BucketAndWriteBatches context : writeBatches.values()) {
+            if (context.targetPath.equals(targetPath)) {
+                matchingContexts.add(context);
+                if (!hasOutOfRange) {
+                    synchronized (context) {
+                        hasOutOfRange = hasOutOfRangeBatches(context, bucketCount);
+                    }
+                }
             }
         }
-        abortBatchesWithStaleBucketCount(context, tableId, bucketCount);
+        if (!hasOutOfRange) {
+            return false;
+        }
+        for (BucketAndWriteBatches context : matchingContexts) {
+            abortBatchesWithStaleBucketCount(context, tableId, bucketCount);
+        }
         return true;
     }
 
