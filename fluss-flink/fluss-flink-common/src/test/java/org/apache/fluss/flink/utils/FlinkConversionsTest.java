@@ -357,6 +357,8 @@ public class FlinkConversionsTest {
         Map<String, String> options = new HashMap<>();
         // forward table option & enum type
         options.put(ConfigOptions.TABLE_LOG_FORMAT.key(), "indexed");
+        options.put(
+                ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(), "16mb");
         // forward client memory option
         options.put(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE.key(), "64mb");
         // forward client duration option
@@ -381,7 +383,10 @@ public class FlinkConversionsTest {
                 FlinkConversions.toFlussTable(new ResolvedCatalogTable(flinkTable, schema));
 
         assertThat(flussTable.getProperties())
-                .containsEntry(ConfigOptions.TABLE_LOG_FORMAT.key(), "indexed");
+                .containsEntry(ConfigOptions.TABLE_LOG_FORMAT.key(), "indexed")
+                .containsEntry(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(),
+                        "16mb");
         assertThat(flussTable.getCustomProperties())
                 .containsEntry(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE.key(), "64mb")
                 .containsEntry(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT.key(), "32s");
@@ -493,6 +498,13 @@ public class FlinkConversionsTest {
                                 .stringType()
                                 .noDefaultValue()
                                 .withDescription(ConfigOptions.TABLE_LOG_LOCAL_TTL.description()));
+
+        assertThat(
+                        FlinkConversions.toFlinkOption(
+                                        ConfigOptions
+                                                .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
+                                .hasDefaultValue())
+                .isFalse();
 
         flinkOption =
                 FlinkConversions.toFlinkOption(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE);

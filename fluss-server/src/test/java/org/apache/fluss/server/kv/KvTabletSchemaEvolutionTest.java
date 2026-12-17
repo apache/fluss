@@ -175,6 +175,7 @@ class KvTabletSchemaEvolutionTest {
                         null,
                         null,
                         new RocksDBStatisticsRegistry(),
+                        null,
                         flushScheduler,
                         null,
                         autoIncrementManager,

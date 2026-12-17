@@ -367,6 +367,7 @@ class KvTabletKeyExcludedTest {
                 null,
                 null,
                 null,
+                null,
                 scheduler,
                 null,
                 new AutoIncrementManager(
