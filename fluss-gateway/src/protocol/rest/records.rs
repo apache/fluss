@@ -20,13 +20,12 @@
 
 use crate::backend::context::RequestContext;
 use crate::backend::types::ClusterId;
-use crate::backend::unknown_cluster;
 use crate::backend::{FlussBackend, WriteRequest, WriteResult};
 use crate::error::{ErrorEnvelope, ErrorKind, GatewayError, GatewayResult};
 use crate::observability;
 use crate::protocol::rest::codec::{RowDecodeError, RowShape, SchemaDecoder};
 use crate::protocol::rest::{
-    RestState, error_response, json_response, request_context, request_id,
+    RestState, error_response, json_response, request_id, resolve_cluster,
     validate_json_content_type,
 };
 use axum::body::Bytes;
@@ -517,11 +516,7 @@ async fn run_write(
     validate_json_content_type(request.headers())?;
     ensure_json_acceptable(request.headers())?;
 
-    let cluster_id = ClusterId::try_from(cluster).map_err(|_| unknown_cluster(cluster))?;
-    if !state.backend.has_cluster(cluster_id.as_str()) {
-        return Err(unknown_cluster(cluster));
-    }
-    let ctx = request_context(cluster_id, &request);
+    let (backend, ctx) = resolve_cluster(state, &request, cluster)?;
 
     let body = collect_body(request).await?;
     state.write_rate.admit(body.len())?;
@@ -544,7 +539,7 @@ async fn run_write(
     let path = TablePath::new(database, table);
     let write_request = decode_batch(
         &ctx,
-        state.backend.as_ref(),
+        backend.as_ref(),
         state.schemas.as_ref(),
         &path,
         &entries,
@@ -552,7 +547,7 @@ async fn run_write(
     )
     .await?;
 
-    let result = state.backend.write(&ctx, write_request).await?;
+    let result = backend.write(&ctx, write_request).await?;
 
     observability::write_bytes(ctx.cluster_id().as_str(), body.len() as u64);
     if !result.failures.is_empty() {

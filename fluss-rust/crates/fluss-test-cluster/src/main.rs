@@ -16,7 +16,6 @@
 // under the License.
 
 use clap::{Parser, Subcommand};
-use fluss::ServerType;
 use fluss::config::Config;
 use fluss_test_cluster::FlussTestingClusterBuilder;
 use std::collections::HashMap;
@@ -37,6 +36,9 @@ enum Command {
         name: String,
         #[arg(long)]
         sasl: bool,
+        /// Additional Fluss server properties as a JSON object.
+        #[arg(long, default_value = "{}", value_parser = |value: &str| serde_json::from_str::<HashMap<String, String>>(value))]
+        cluster_config: HashMap<String, String>,
         #[arg(long, default_value_t = 9123)]
         port: u16,
     },
@@ -52,18 +54,21 @@ async fn main() {
     let cli = Cli::parse();
 
     match cli.command {
-        Command::Start { name, sasl, port } => {
+        Command::Start {
+            name,
+            sasl,
+            port,
+            mut cluster_config,
+        } => {
             eprintln!("Starting Fluss test cluster '{}'...", name);
 
             // The shared SDK test cluster has only one TabletServer.
-            let mut builder = FlussTestingClusterBuilder::new_with_cluster_conf(
-                &name,
-                &HashMap::from([(
-                    "server.consumer-offsets.table.replication-factor".into(),
-                    "1".into(),
-                )]),
-            )
-            .with_port(port);
+            cluster_config
+                .entry("server.consumer-offsets.table.replication-factor".into())
+                .or_insert_with(|| "1".into());
+            let mut builder =
+                FlussTestingClusterBuilder::new_with_cluster_conf(&name, &cluster_config)
+                    .with_port(port);
 
             if sasl {
                 builder = builder.with_sasl(vec![
@@ -75,7 +80,7 @@ async fn main() {
             let info = builder.build_detached().await;
             let start = std::time::Instant::now();
 
-            // Check plaintext endpoint only — can't verify SASL without credentials.
+            // The coordinator can advertise a tablet before its listener accepts requests.
             eprintln!("Waiting for cluster to be ready...");
             loop {
                 let config = Config {
@@ -84,13 +89,8 @@ async fn main() {
                 };
                 if let Ok(conn) = fluss::client::FlussConnection::new(config).await {
                     if let Ok(admin) = conn.get_admin() {
-                        if let Ok(nodes) = admin.get_server_nodes().await {
-                            if nodes
-                                .iter()
-                                .any(|n| *n.server_type() == ServerType::TabletServer)
-                            {
-                                break;
-                            }
+                        if admin.list_databases().await.is_ok() {
+                            break;
                         }
                     }
                 }

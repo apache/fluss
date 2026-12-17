@@ -93,9 +93,13 @@ The most relevant deployment options:
 | `gateway.rest.write.max-concurrent-requests` | `64` | Write admission limit per instance |
 | `gateway.rest.metadata.max-concurrent-requests` | `16` | Metadata admission limit per instance |
 | `gateway.rest.write.rate-limit.*` | disabled | Optional per-instance write rate limiting |
+| `gateway.security.authentication` | `trust` | `trust`, `password`, or a registered HTTP authenticator |
+| `gateway.security.users` | — | Comma-separated credentials for the built-in `password` mode |
 | `gateway.clusters` | `default` | Comma-separated logical cluster IDs |
 | `gateway.cluster.<id>.bootstrap.servers` | `127.0.0.1:9123` | Fluss client bootstrap servers |
 | `gateway.cluster.<id>.connect-timeout` | `10s` | Timeout for establishing the native Fluss client connection |
+| `gateway.cluster.<id>.connection.identity-mode` | `service` | `service` shares a connection across callers. `user` requires verified HTTP callers and SASL/PLAIN impersonation |
+| `gateway.cluster.<id>.connection.max` | `512` | Maximum open and pending connections per cluster per instance |
 | `gateway.cluster.<id>.connection.idle-timeout` | `10m` | How long an unused shared connection remains cached |
 | `gateway.cluster.<id>.connection.security.protocol` | `plaintext` | `plaintext` or `sasl` |
 | `gateway.cluster.<id>.connection.service.account` / `...service.secret` | — | SASL/PLAIN service credentials |
@@ -108,7 +112,7 @@ for all settings and defaults.
 
 :::note Secrets
 
-Do not bake service credentials into an image or commit them to a packaged
+Do not bake HTTP or service credentials into an image or commit them to a packaged
 `gateway.yaml`. Mount a separate file or inject the corresponding
 `FLUSS_GATEWAY__*` variables from the runtime's secret store.
 
@@ -221,7 +225,7 @@ On `SIGTERM` (or Ctrl-C), the Gateway:
    requests;
 2. stops accepting new requests and drains in-flight requests within
    `gateway.shutdown.drain-timeout` (default `30s`);
-3. closes the shared Fluss service connections and exits with status `0`.
+3. closes the pooled Fluss connections and exits with status `0`.
 
 Container and process stop timeouts must be **greater** than the drain budget,
 or the supervisor sends `SIGKILL` mid-drain. The Docker examples use `35s`
@@ -231,9 +235,8 @@ instance; no socket handoff or hot-restart mechanism is provided.
 
 ## Scaling and load balancing
 
-The Gateway holds no session, cursor, or replay state; the only per-instance
-state is one lazily opened shared service connection per configured Fluss
-cluster. Therefore:
+Each instance manages its own Fluss connection pool. Requests carry their
+own credentials and require no session state.
 
 - Any L4 or L7 load balancer works; no session affinity is required.
 - Scale by adding instances; admission limits such as
@@ -264,14 +267,11 @@ suitable for production.
 
 ## Security checklist
 
-The 1.0 preview implements only `trust` mode (see
-[Security](../gateway/index.md#security)). Before exposing a Gateway beyond a trusted
-network boundary:
-
-- Terminate TLS at an authenticated ingress or load balancer.
+- Configure [HTTP authentication](../gateway/index.md#security) and terminate TLS
+  at the ingress or load balancer. Protect the internal HTTP hop.
 - Restrict access to the REST port (8080) and the Prometheus port (9095) with
   network policies or firewall rules.
-- With SASL/PLAIN cluster connections, grant the shared service account only
-  the required permissions.
+- Grant only the required Fluss permissions. In `user` mode, restrict the
+  service account's proxy grants to the intended users.
 - Run containers with the hardened flags shown above (`--read-only`,
   `--cap-drop ALL`, `no-new-privileges`).

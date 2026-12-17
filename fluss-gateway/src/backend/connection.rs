@@ -18,7 +18,7 @@
 //! The connection cache for one configured Fluss cluster.
 //!
 //! Connections are indexed by effective Fluss user and multiplexed by `fluss-rs`. Service identity
-//! mode is the one-entry case: `ConnectionCache::key` always returns the configured service user.
+//! mode shares one entry without an authorization ID.
 //! Concurrent cold requests for the same user serialize behind one dial. A cancelled request cancels
 //! its dial, releases the dial lock, and lets the next waiter retry; dial failures are not cached.
 //!
@@ -27,6 +27,7 @@
 //! once it becomes eligible. Shutdown similarly relies on the process lifecycle draining request and
 //! cleaner tasks before calling `ConnectionCache::close`.
 
+use crate::auth::Principal;
 use crate::backend::context::RequestContext;
 use crate::backend::errors::map_fluss_error;
 use crate::backend::types::ClusterId;
@@ -49,18 +50,10 @@ pub(crate) const CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
 /// Per-connection budget for an idle close. Idle cleanup is best effort and must not stall later scans.
 const CLEANER_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Private cache key for a service connection without Fluss authentication.
-///
-/// A configured SASL service account and every future request-derived principal are non-blank, so this
-/// sentinel cannot collide with an authenticated effective user.
+/// Private cache key for service connections without SASL.
 const PLAINTEXT_SERVICE_USER: &str = "";
 
-/// The two Fluss-side users of one authenticated native connection.
-///
-/// `gateway_user` authenticates the connection. `fluss_user` is the effective user Fluss authorizes.
-/// They are the same configured service account today. Future user identity mode keeps the Gateway
-/// account in the first field and maps the request [`crate::backend::context::Principal`] into the
-/// second immediately before selecting a connection.
+/// The authenticating Gateway account and effective Fluss user of a connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FlussConnectionIdentity {
     gateway_user: Arc<str>,
@@ -132,18 +125,16 @@ impl Connector for NativeConnector {
         &self,
         identity: Option<&FlussConnectionIdentity>,
     ) -> Result<FlussConnection, FlussClientError> {
+        let mut config = self.config.clone();
         if let Some(identity) = identity {
+            debug_assert_eq!(config.security_sasl_username, identity.gateway_user());
             if identity.gateway_user() != identity.fluss_user() {
-                return Err(FlussClientError::UnsupportedOperation {
-                    message: "user identity mode requires SASL authorization ID support"
-                        .to_string(),
-                });
+                config.security_sasl_authorization_id = Some(identity.fluss_user().to_owned());
             }
-            debug_assert_eq!(self.config.security_sasl_username, identity.gateway_user());
         } else {
-            debug_assert!(!self.config.is_sasl_enabled());
+            debug_assert!(!config.is_sasl_enabled());
         }
-        FlussConnection::new(self.config.clone()).await
+        FlussConnection::new(config).await
     }
 
     async fn close(
@@ -186,12 +177,23 @@ struct CacheState<C> {
     entries: HashMap<Arc<str>, Arc<CachedConnection<C>>>,
 }
 
+impl<C> CacheState<C> {
+    fn get(&self, key: &str) -> GatewayResult<Option<&Arc<CachedConnection<C>>>> {
+        if self.closed {
+            return Err(GatewayError::unavailable(
+                "the Fluss connection cache is closed",
+            ));
+        }
+        Ok(self.entries.get(key))
+    }
+}
+
 /// The connections of one configured Fluss cluster, indexed by effective Fluss user.
 pub(crate) struct ConnectionCache<K: Connector> {
     cluster: ClusterId,
-    /// Service-mode cache key: the service account under SASL, or a private sentinel for plaintext.
-    gateway_user: Arc<str>,
     identity: Option<FlussConnectionIdentity>,
+    identity_mode: IdentityMode,
+    max_entries: usize,
     connector: K,
     idle_timeout: Duration,
     origin: Instant,
@@ -200,20 +202,11 @@ pub(crate) struct ConnectionCache<K: Connector> {
 
 impl<K: Connector> ConnectionCache<K> {
     pub(crate) fn new(cluster: ClusterId, config: &ClusterConfig, connector: K) -> Self {
-        assert_eq!(
-            config.identity_mode,
-            IdentityMode::Service,
-            "validated configuration must reject user identity mode"
-        );
-        let identity = FlussConnectionIdentity::service(config);
-        let gateway_user = identity
-            .as_ref()
-            .map(|identity| identity.fluss_user.clone())
-            .unwrap_or_else(|| Arc::from(PLAINTEXT_SERVICE_USER));
         Self {
             cluster,
-            gateway_user,
-            identity,
+            identity: FlussConnectionIdentity::service(config),
+            identity_mode: config.identity_mode,
+            max_entries: config.connection_max as usize,
             connector,
             idle_timeout: config.connection_idle_timeout.get(),
             origin: Instant::now(),
@@ -229,11 +222,24 @@ impl<K: Connector> ConnectionCache<K> {
     /// The dial belongs to the calling request. Cancelling the request drops the dial future and its
     /// mutex guard; the next waiter then retries. A native dial failure is likewise not cached.
     pub(crate) async fn connection(&self, ctx: &RequestContext) -> GatewayResult<Arc<K::Conn>> {
-        let key = self.key(ctx);
-        if let Some(connection) = self.hit(&key)? {
-            return Ok(connection);
-        }
-        self.dial_for(&key).await
+        let identity = self.identity_for(ctx)?;
+        let key = identity
+            .as_ref()
+            .map_or(PLAINTEXT_SERVICE_USER, FlussConnectionIdentity::fluss_user);
+        let entry = {
+            let state = self.read_state();
+            if let Some(entry) = state.get(key)? {
+                if let Some(connection) = entry.connection.get() {
+                    entry.touch(self.elapsed_ms());
+                    return Ok(connection.clone());
+                }
+                entry.clone()
+            } else {
+                drop(state);
+                self.admit(key)?
+            }
+        };
+        self.dial_for(entry, identity.as_ref(), ctx).await
     }
 
     /// Removes and closes connections whose last acquisition is beyond the configured idle timeout.
@@ -308,8 +314,12 @@ impl<K: Connector> ConnectionCache<K> {
         first_failure.map_or(Ok(()), Err)
     }
 
-    async fn dial_for(&self, key: &Arc<str>) -> GatewayResult<Arc<K::Conn>> {
-        let entry = self.admit(key)?;
+    async fn dial_for(
+        &self,
+        entry: Arc<CachedConnection<K::Conn>>,
+        identity: Option<&FlussConnectionIdentity>,
+        ctx: &RequestContext,
+    ) -> GatewayResult<Arc<K::Conn>> {
         // TODO: Share one failed dial with its current waiters without caching it for later requests;
         // see #4101.
         let _dialing = entry.dialing.lock().await;
@@ -323,9 +333,9 @@ impl<K: Connector> ConnectionCache<K> {
 
         let connection = self
             .connector
-            .dial(self.identity.as_ref())
+            .dial(identity)
             .await
-            .map_err(|native| map_fluss_error("connect to Fluss", native, None))?;
+            .map_err(|native| map_fluss_error("connect to Fluss", native, Some(ctx)))?;
         Ok(self.install(&entry, connection))
     }
 
@@ -339,73 +349,50 @@ impl<K: Connector> ConnectionCache<K> {
         entry.touch(self.elapsed_ms());
         observability::connection_created(self.cluster.as_str());
         observability::connections_active(self.cluster.as_str(), self.live_count());
-        if let Some(identity) = &self.identity {
-            log::info!(
-                "connected to Fluss cluster `{}` as Fluss user `{}` through Gateway user `{}`",
-                self.cluster,
-                identity.fluss_user(),
-                identity.gateway_user()
-            );
-        } else {
-            log::info!(
-                "connected to Fluss cluster `{}` without Fluss authentication",
-                self.cluster
-            );
-        }
+        log::info!("connected to Fluss cluster `{}`", self.cluster);
         connection
     }
 
-    fn hit(&self, key: &str) -> GatewayResult<Option<Arc<K::Conn>>> {
-        let state = self.read_state();
-        if state.closed {
-            return Err(GatewayError::unavailable(
-                "the Fluss connection cache is closed",
-            ));
-        }
-        let Some(entry) = state.entries.get(key) else {
-            return Ok(None);
-        };
-        let Some(connection) = entry.connection.get() else {
-            return Ok(None);
-        };
-        entry.touch(self.elapsed_ms());
-        Ok(Some(connection.clone()))
-    }
-
-    fn admit(&self, key: &Arc<str>) -> GatewayResult<Arc<CachedConnection<K::Conn>>> {
-        {
-            let state = self.read_state();
-            if state.closed {
-                return Err(GatewayError::unavailable(
-                    "the Fluss connection cache is closed",
-                ));
-            }
-            if let Some(entry) = state.entries.get(key) {
-                // Refresh under the state lock so the cleaner cannot remove an entry being redialed.
-                entry.touch(self.elapsed_ms());
-                return Ok(entry.clone());
-            }
-        }
-
+    fn admit(&self, key: &str) -> GatewayResult<Arc<CachedConnection<K::Conn>>> {
         let mut state = self.write_state();
-        if state.closed {
-            return Err(GatewayError::unavailable(
-                "the Fluss connection cache is closed",
-            ));
-        }
-        if let Some(entry) = state.entries.get(key) {
-            entry.touch(self.elapsed_ms());
+        if let Some(entry) = state.get(key)? {
             return Ok(entry.clone());
         }
+        if state.entries.len() >= self.max_entries {
+            // Failed and cancelled dials leave empty entries. A waiter still owns an Arc.
+            state.entries.retain(|_, entry| {
+                entry.connection.get().is_some() || Arc::strong_count(entry) > 1
+            });
+            if state.entries.len() >= self.max_entries {
+                return Err(GatewayError::resource_exhausted(
+                    "cluster connection limit reached",
+                ));
+            }
+        }
         let entry = Arc::new(CachedConnection::new(self.elapsed_ms()));
-        state.entries.insert(key.clone(), entry.clone());
+        state.entries.insert(Arc::from(key), entry.clone());
         Ok(entry)
     }
 
-    /// The only identity-mode branch point. Service mode always has exactly one key; future user mode
-    /// maps the request principal into an effective Fluss user here.
-    fn key(&self, _ctx: &RequestContext) -> Arc<str> {
-        self.gateway_user.clone()
+    fn identity_for(&self, ctx: &RequestContext) -> GatewayResult<Option<FlussConnectionIdentity>> {
+        if self.identity_mode == IdentityMode::Service {
+            return Ok(self.identity.clone());
+        }
+        let service = self.identity.as_ref().expect("user mode requires SASL");
+        let user = ctx
+            .principal()
+            .and_then(Principal::verified_name)
+            .ok_or_else(|| GatewayError::unauthenticated("user mode requires a verified caller"))?;
+        // SASL treats a target equal to the authenticating account as a direct login.
+        if user.as_ref() == service.gateway_user() {
+            return Err(GatewayError::unauthorized(
+                "cannot act as the Gateway service account",
+            ));
+        }
+        Ok(Some(FlussConnectionIdentity {
+            gateway_user: service.gateway_user.clone(),
+            fluss_user: user.clone(),
+        }))
     }
 
     fn take_expired(&self, state: &mut CacheState<K::Conn>) -> Vec<Arc<K::Conn>> {
@@ -413,7 +400,10 @@ impl<K: Connector> ConnectionCache<K> {
         let threshold_ms = u64::try_from(self.idle_timeout.as_millis()).unwrap_or(u64::MAX);
         let mut expired = Vec::new();
         state.entries.retain(|_, entry| {
-            if now_ms.saturating_sub(entry.last_access_ms.load(Ordering::Relaxed)) < threshold_ms {
+            if Arc::strong_count(entry) > 1
+                || now_ms.saturating_sub(entry.last_access_ms.load(Ordering::Relaxed))
+                    < threshold_ms
+            {
                 return true;
             }
             if let Some(connection) = entry.connection.get() {
@@ -577,26 +567,46 @@ mod tests {
         RequestContext::for_test("default", Duration::from_secs(5))
     }
 
-    #[tokio::test]
-    async fn concurrent_first_requests_share_a_single_dial() {
-        let dialer = Dialer::new(Outcome::Connect, Duration::from_millis(50));
-        let cache = Arc::new(service_cache(&dialer));
+    fn user_config() -> ClusterConfig {
+        ClusterConfig {
+            identity_mode: IdentityMode::User,
+            ..service_config()
+        }
+    }
 
-        let connections = join_all((0..32).map(|_| {
-            let cache = cache.clone();
-            async move { cache.connection(&context()).await.unwrap() }
-        }))
-        .await;
-
-        assert_eq!(dialer.dialed().len(), 1);
-        assert_eq!(dialer.max_active_dials(), 1);
-        assert!(
-            connections
-                .windows(2)
-                .all(|pair| Arc::ptr_eq(&pair[0], &pair[1])),
-            "every caller must share the connection"
-        );
-        assert_eq!(cache.live_count(), 1);
+    #[tokio::test(start_paused = true)]
+    async fn concurrent_requests_share_one_dial_per_effective_user() {
+        let callers = [caller("alice"), caller("bob")];
+        for (config, expected) in [
+            (ClusterConfig::default(), &[PLAINTEXT_SERVICE_USER][..]),
+            (service_config(), &["gateway_svc"]),
+            (user_config(), &["alice", "bob"]),
+        ] {
+            let dialer = Dialer::new(Outcome::Connect, Duration::from_millis(50));
+            let cache = cache(&dialer, config);
+            let requests = (0..32).map(|i| cache.connection(&callers[i % 2]));
+            let connections = futures_util::future::try_join_all(requests).await.unwrap();
+            let dialed = dialer.dialed();
+            assert_eq!(dialed.len(), expected.len());
+            for &user in expected {
+                assert!(cache.read_state().entries.contains_key(user));
+                let identity = (user != PLAINTEXT_SERVICE_USER).then(|| FlussConnectionIdentity {
+                    gateway_user: "gateway_svc".into(),
+                    fluss_user: user.into(),
+                });
+                assert!(dialed.contains(&identity));
+            }
+            assert_eq!(dialer.max_active_dials(), expected.len());
+            assert_eq!(
+                Arc::ptr_eq(&connections[0], &connections[1]),
+                expected.len() == 1
+            );
+            for (i, connection) in connections.iter().enumerate() {
+                assert!(Arc::ptr_eq(connection, &connections[i % 2]));
+            }
+            cache.close(Duration::from_secs(1)).await.unwrap();
+            assert_eq!(dialer.closes(), expected.len());
+        }
     }
 
     #[tokio::test]
@@ -623,88 +633,92 @@ mod tests {
         assert_eq!(cache.live_count(), 0);
     }
 
-    #[tokio::test]
-    async fn a_cancelled_caller_releases_the_dial_for_the_next_request() {
+    #[tokio::test(start_paused = true)]
+    async fn user_limit_counts_pending_and_open_connections_until_released() {
         let dialer = Dialer::new(Outcome::Hang, Duration::ZERO);
-        let cache = service_cache(&dialer);
+        let cache = cache(
+            &dialer,
+            ClusterConfig {
+                connection_max: 1,
+                connection_idle_timeout: ConfigDuration::from_secs(2),
+                ..user_config()
+            },
+        );
+        let (alice, bob) = (caller("alice"), caller("bob"));
+        let mut pending = Box::pin(cache.connection(&alice));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(
+            cache.connection(&bob).await.unwrap_err().kind(),
+            ErrorKind::ResourceExhausted
+        );
+        drop(pending);
 
-        let cancelled =
-            tokio::time::timeout(Duration::from_millis(20), cache.connection(&context())).await;
-        assert!(cancelled.is_err());
-
+        dialer.set(Outcome::Fail(FlussError::NetworkException));
+        assert_eq!(
+            cache.connection(&bob).await.unwrap_err().kind(),
+            ErrorKind::Unavailable
+        );
         dialer.set(Outcome::Connect);
-        assert!(cache.connection(&context()).await.is_ok());
-        assert_eq!(dialer.dialed().len(), 2);
+        cache.connection(&alice).await.unwrap();
+        cache.connection(&alice).await.unwrap();
+        assert_eq!(
+            cache.connection(&bob).await.unwrap_err().kind(),
+            ErrorKind::ResourceExhausted
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        cache.clean_expired().await;
+        cache.connection(&bob).await.unwrap();
+        assert_eq!(dialer.closes(), 1);
+        assert_eq!(dialer.dialed().len(), 4);
         assert_eq!(dialer.max_active_dials(), 1);
     }
 
     #[tokio::test(start_paused = true)]
     async fn an_expired_failed_entry_is_not_removed_while_redialing() {
         let dialer = Dialer::new(Outcome::Fail(FlussError::NetworkException), Duration::ZERO);
-        let cache = Arc::new(cache(
+        let cache = cache(
             &dialer,
             ClusterConfig {
                 connection_idle_timeout: ConfigDuration::from_secs(2),
                 ..service_config()
             },
-        ));
-
-        assert!(cache.connection(&context()).await.is_err());
+        );
+        let ctx = context();
+        assert!(cache.connection(&ctx).await.is_err());
         tokio::time::advance(Duration::from_secs(2)).await;
 
         dialer.set(Outcome::Hang);
-        let retry_cache = cache.clone();
-        let retry = tokio::spawn(async move { retry_cache.connection(&context()).await });
-        while dialer.dialed().len() < 2 {
-            tokio::task::yield_now().await;
-        }
-
+        let mut retry = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut retry).is_pending());
         cache.clean_expired().await;
-        assert_eq!(cache.read_state().entries.len(), 1);
-
-        let follower_cache = cache.clone();
-        let follower = tokio::spawn(async move { follower_cache.connection(&context()).await });
-        tokio::task::yield_now().await;
+        let mut follower = Box::pin(cache.connection(&ctx));
+        assert!(futures_util::poll!(&mut follower).is_pending());
         assert_eq!(dialer.dialed().len(), 2);
-        assert_eq!(dialer.max_active_dials(), 1);
 
-        retry.abort();
-        follower.abort();
-        assert!(retry.await.unwrap_err().is_cancelled());
-        assert!(follower.await.unwrap_err().is_cancelled());
+        drop(retry);
         dialer.set(Outcome::Connect);
-        assert!(cache.connection(&context()).await.is_ok());
+        follower.await.unwrap();
         assert_eq!(dialer.max_active_dials(), 1);
         assert_eq!(cache.live_count(), 1);
     }
 
-    #[tokio::test]
-    async fn service_mode_uses_the_gateway_user_as_its_single_key() {
-        let dialer = Dialer::connecting();
-        let cache = service_cache(&dialer);
-        let first = context();
-        let second = RequestContext::for_test("default", Duration::from_secs(1));
-
-        assert_eq!(&*cache.key(&first), "gateway_svc");
-        assert_eq!(cache.key(&first), cache.key(&second));
-        drop(cache.connection(&first).await.unwrap());
-        assert_eq!(
-            dialer.dialed(),
-            [Some(FlussConnectionIdentity {
-                gateway_user: Arc::from("gateway_svc"),
-                fluss_user: Arc::from("gateway_svc"),
-            })]
-        );
+    fn caller(name: &str) -> RequestContext {
+        context().with_principal(Principal::new(name).unwrap())
     }
 
     #[tokio::test]
-    async fn plaintext_service_mode_uses_the_unauthenticated_key() {
+    async fn user_mode_never_falls_back_to_the_service_account() {
         let dialer = Dialer::connecting();
-        let cache = cache(&dialer, ClusterConfig::default());
-
-        assert_eq!(&*cache.key(&context()), PLAINTEXT_SERVICE_USER);
-        drop(cache.connection(&context()).await.unwrap());
-        assert_eq!(dialer.dialed(), [None]);
+        let cache = cache(&dialer, user_config());
+        let unverified = context().with_principal(Principal::unverified("alice".into()));
+        for (ctx, kind) in [
+            (context(), ErrorKind::Unauthenticated),
+            (unverified, ErrorKind::Unauthenticated),
+            (caller("gateway_svc"), ErrorKind::Unauthorized),
+        ] {
+            assert_eq!(cache.connection(&ctx).await.unwrap_err().kind(), kind);
+        }
+        assert!(dialer.dialed().is_empty());
     }
 
     #[test]

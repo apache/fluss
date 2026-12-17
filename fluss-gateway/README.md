@@ -24,9 +24,9 @@ Fluss tables and performing DDL operations, while keeping no session, cursor,
 or replay state: any instance can serve any request behind a plain load
 balancer.
 
-The gateway is an executable, not a library on crates.io, and it is its own
-Cargo workspace so its dependencies never touch the `fluss-rust` workspace's
-lock file or its generated dependency inventories.
+The gateway ships as an executable. Its library target supports custom distributions.
+It has its own Cargo workspace so its dependencies stay out of the `fluss-rust`
+lock file and dependency inventories.
 
 For the 1.0 preview scope and known limitations, see the
 [Fluss Gateway documentation](../website/docs/gateway/index.md).
@@ -46,20 +46,36 @@ currently supports:
   `POST /v1/clusters/{cluster}/databases/{database}/tables/{table}/records`,
   with per-entry outcomes.
 
-The backend runtime owns one shared service connection per configured cluster. A
-connection is opened lazily on the first request that needs it, shared by every
-request to that cluster, released after the configured
-`connection.idle-timeout`, and drained during shutdown. Concurrent cold requests
-serialize behind one connection attempt. Cancelling that request cancels its
-attempt and lets the next waiter retry; bootstrap timeout and retry behavior
-remain owned by `fluss-rust`.
-Connections use Fluss's default plaintext protocol unless
-`connection.security.protocol: sasl` selects the configured service account. A
-broken transport is left to the native client, which reconnects the affected
-server on its own.
-`connection.identity-mode: user` is refused at startup until Fluss supports
-act-as. Lookup and prefix-lookup APIs, HTTP caller authentication, and user
-identity propagation remain follow-up work.
+The Gateway supports HTTP Basic authentication and SASL/PLAIN impersonation.
+It opens connections lazily and shares them per cluster in `service` mode or
+per cluster and verified user in `user` mode. See the
+[security guide](../website/docs/gateway/index.md#security) for configuration.
+
+## Custom HTTP authenticators
+
+Depend on `fluss-gateway` by path and implement `fluss_gateway::auth::Authenticator`
+with `#[async_trait::async_trait]`. In `authenticate`, use `request.basic_credentials()?`
+for a username and redacted `Secret`, or inspect `method()`, `uri()` and `headers()`.
+The request body stays with the handler. After verification, return
+`Principal::new(name)` directly. This name identifies the caller in Gateway
+access logs and serves as the Fluss authorization ID in `user` mode.
+Use `Unauthenticated` for invalid credentials and `Unavailable` for provider outages.
+
+Return one static HTTP challenge from `challenge()`, such as `Basic realm="directory"`.
+The Gateway uses it for `WWW-Authenticate` on 401 and its scheme for OpenAPI.
+
+Register the factory in your binary and set `gateway.security.authentication`
+to its name, for example `directory`.
+
+```rust
+let gateway = GatewayBuilder::new()
+    .register_authenticator("directory", Directory::from_env)?;
+Ok(gateway.run_cli().await)
+```
+
+Only the selected factory runs, once before the listeners bind. Load provider
+settings there using your own environment prefix. The shared instance must
+support concurrent requests and cancellation. See [the integration test](tests/http_api.rs).
 
 ## Distribution and container
 
@@ -102,12 +118,11 @@ just image        # build the Gateway container image
 just image-smoke  # run container health and shutdown smoke tests
 ```
 
-The E2E test requires Docker. It builds and invokes the `fluss-test-cluster`
-helper from the `fluss-rust` workspace, creates catalog objects in a real Fluss
-cluster, then verifies the cluster, database, and table REST APIs through both
-its plaintext and SASL endpoints. Set `FLUSS_IMAGE` and `FLUSS_VERSION` to
-select the Fluss image; CI builds and uses `fluss:dev` from the same source
-revision.
+The E2E test requires Docker and a Fluss image with SASL/PLAIN impersonation.
+It builds the `fluss-test-cluster` helper from `fluss-rust` and checks plaintext
+and SASL connections, including writes by users with different ACLs. Set
+`FLUSS_IMAGE` and `FLUSS_VERSION` to select the image. CI builds and uses
+`fluss:dev` from the same source revision.
 
 Plaintext is the default and must not carry service credentials. To use
 SASL/PLAIN, configure all three options explicitly:

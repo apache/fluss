@@ -25,6 +25,7 @@
 //! per-request deadline (504) — and assigns the request identity, deadline, and cancellation signal that
 //! [`RequestContext`] carries into the backend.
 
+mod auth;
 pub mod clusters;
 pub(crate) mod codec;
 pub mod datatype;
@@ -35,6 +36,7 @@ pub mod openapi;
 pub mod pagination;
 pub mod records;
 
+use crate::auth::{Authentication, Principal};
 use crate::backend::context::RequestContext;
 use crate::backend::types::ClusterId;
 use crate::backend::{FlussBackend, unknown_cluster};
@@ -75,6 +77,7 @@ pub struct RestState {
     /// The gateway's single backend dependency: it answers cluster discovery, validates the cluster a
     /// request names, and serves every cluster-scoped operation.
     pub backend: Arc<dyn FlussBackend>,
+    pub(crate) authentication: Authentication,
     pub readiness: Arc<Readiness>,
     pub bind_address: SocketAddr,
     pub started_at: Instant,
@@ -259,33 +262,22 @@ fn resolve_cluster(
     if !state.backend.has_cluster(cluster) {
         return Err(unknown_cluster(cluster));
     }
-    let cluster = ClusterId::try_from(cluster).expect("the backend serves this cluster ID");
-    Ok((state.backend.clone(), request_context(cluster, request)))
-}
-
-/// Builds the backend context of one cluster-scoped request from the middleware-assigned metadata.
-///
-/// The caller is anonymous until the authenticator lands; the deadline and the cancellation signal are
-/// the ones the middleware also enforces, so a backend call cannot outlive its request.
-fn request_context(cluster_id: ClusterId, request: &Request) -> RequestContext {
-    let deadline = request
-        .extensions()
-        .get::<RequestDeadline>()
-        .copied()
-        .unwrap_or_else(|| deadline_from_now(MAX_REQUEST_DEADLINE));
-    let cancellation = request
-        .extensions()
+    let cluster_id = ClusterId::try_from(cluster).expect("the backend serves this cluster ID");
+    let extensions = request.extensions();
+    let missing = || GatewayError::internal("missing request context");
+    let principal = extensions.get::<Principal>().ok_or_else(missing)?;
+    let deadline = extensions.get::<RequestDeadline>().ok_or_else(missing)?;
+    let cancellation = extensions
         .get::<RequestCancellation>()
-        .map_or_else(CancellationToken::new, |cancellation| {
-            cancellation.0.clone()
-        });
-    RequestContext::new(
-        Arc::from(request_id(request).as_str()),
+        .ok_or_else(missing)?;
+    let ctx = RequestContext::new(
+        request_id(request).0,
         cluster_id,
         deadline.instant(),
-        cancellation,
-        None,
-    )
+        cancellation.0.clone(),
+        Some(principal.clone()),
+    );
+    Ok((state.backend.clone(), ctx))
 }
 
 /// Assembles the REST frontend from the REST configuration and the shared process services.
@@ -294,9 +286,10 @@ fn request_context(cluster_id: ClusterId, request: &Request) -> RequestContext {
 /// the router is wired, so the lifecycle stays protocol-agnostic and only supervises the listener
 /// this router is served on. `local_addr` is the resolved bound address, which differs from the
 /// configured one when the port is 0.
-pub fn build(
+pub(crate) fn build(
     rest_config: &RestServerConfig,
     request_limits: &RequestLimitsConfig,
+    authentication: Authentication,
     backend: Arc<dyn FlussBackend>,
     readiness: &Arc<Readiness>,
     local_addr: SocketAddr,
@@ -304,6 +297,7 @@ pub fn build(
     let options = RestOptions::from_config(rest_config, request_limits);
     let state = RestState {
         backend,
+        authentication,
         readiness: readiness.clone(),
         bind_address: local_addr,
         started_at: Instant::now(),
@@ -342,8 +336,11 @@ pub fn build_router(state: RestState, options: &RestOptions) -> Router {
 
     guarded_api.merge(metadata_api);
     guarded_api.merge(records_api);
-    guarded_api.merge(open_api);
-    let _ = state.openapi.set(openapi::finalize(guarded_api));
+    let _ = state.openapi.set(openapi::finalize(
+        guarded_api,
+        open_api,
+        &state.authentication,
+    ));
 
     let backend = state.backend.clone();
     let metadata_router = apply_concurrency_limit(
@@ -360,7 +357,11 @@ pub fn build_router(state: RestState, options: &RestOptions) -> Router {
     let guarded_router = queryless_guarded
         .route_layer(middleware::from_fn(reject_query_parameters))
         .merge(metadata_router)
-        .merge(records_router);
+        .merge(records_router)
+        .route_layer(middleware::from_fn_with_state(
+            state.authentication.clone(),
+            auth::authenticate,
+        ));
     // `apply_data_limits` also stamps the request deadline, so the guarded side needs no separate
     // `assign_request_deadline` layer.
     let guarded = apply_data_limits(guarded_router.with_state(state.clone()), options);
@@ -545,6 +546,9 @@ async fn catch_panic(request: Request, next: Next) -> Response {
     }
 }
 
+// The access log runs outside the timeout and panic handlers, which may replace the response.
+type LoggedCaller = Arc<OnceLock<Principal>>;
+
 /// Logs and counts one completed request.
 ///
 /// Metrics use the bounded matched `route`; only the access log includes the concrete `path`.
@@ -555,7 +559,7 @@ async fn catch_panic(request: Request, next: Next) -> Response {
 fn request_log(
     backend: Option<Arc<dyn FlussBackend>>,
 ) -> impl Fn(Request, Next) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Clone {
-    move |request: Request, next: Next| {
+    move |mut request: Request, next: Next| {
         let backend = backend.clone();
         Box::pin(async move {
             let started = Instant::now();
@@ -569,6 +573,11 @@ fn request_log(
                 .to_string();
             let cluster = cluster_label(backend.as_deref(), &route, &path).to_string();
             let request_id = request_id(&request);
+            let caller = log::log_enabled!(log::Level::Debug).then(|| {
+                let caller = LoggedCaller::default();
+                request.extensions_mut().insert(caller.clone());
+                caller
+            });
             let response = next.run(request).await;
             let elapsed = started.elapsed();
             let status = response.status();
@@ -588,6 +597,7 @@ fn request_log(
                     &request_id,
                     status,
                     elapsed.as_millis(),
+                    caller.as_ref().and_then(|caller| caller.get()),
                 )
             );
             response
@@ -617,12 +627,18 @@ fn format_request_log(
     request_id: &RequestId,
     status: StatusCode,
     elapsed_ms: u128,
+    caller: Option<&Principal>,
 ) -> String {
-    format!(
+    let mut message = format!(
         "method={method} route={route} path={path} request_id={} status={} elapsed_ms={elapsed_ms}",
         request_id.as_str(),
         status.as_u16()
-    )
+    );
+    if let Some(name) = caller.and_then(Principal::verified_name) {
+        use std::fmt::Write;
+        write!(message, " caller={name:?}").unwrap();
+    }
+    message
 }
 
 async fn request_context_id(mut request: Request, next: Next) -> Response {
@@ -733,6 +749,7 @@ pub mod test_support {
     ) -> RestState {
         RestState {
             backend,
+            authentication: Authentication::new(None).unwrap(),
             readiness: Arc::new(Readiness::new()),
             bind_address: "127.0.0.1:0".parse().expect("valid"),
             started_at: Instant::now(),
@@ -1154,6 +1171,7 @@ mod tests {
             &RequestId(Arc::from("request-7")),
             StatusCode::CREATED,
             23,
+            Some(&Principal::unverified("alice".into())),
         );
         assert_eq!(
             message,

@@ -23,9 +23,10 @@
 
 mod support;
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::Read;
 use std::time::Duration;
-use support::{ChildGuard, await_http_ok, binary, free_port, write_config};
+use support::{Api, ChildGuard, await_http_ok, binary, free_port, write_config};
 
 #[tokio::test]
 async fn an_invalid_configuration_fails_before_binding_with_exit_code_2() {
@@ -80,8 +81,8 @@ async fn a_native_client_override_fails_before_binding_without_leaking_credentia
         "gateway.cluster.default.connection.security.protocol: sasl\n\
          gateway.cluster.default.connection.service.account: gateway-user\n\
          gateway.cluster.default.connection.service.secret: canonical-secret\n\
-         gateway.security.authentication: token\n\
-         gateway.security.tokens: token-secret:alice\n\
+         gateway.security.authentication: password\n\
+         gateway.security.users: alice:password-secret\n\
          gateway.cluster.default.client.writer.batch-size: client-secret-value\n",
     )
     .expect("write");
@@ -94,7 +95,7 @@ async fn a_native_client_override_fails_before_binding_without_leaking_credentia
         "{stderr}"
     );
     assert!(stderr.contains("not supported yet"), "{stderr}");
-    for credential in ["canonical-secret", "token-secret", "client-secret-value"] {
+    for credential in ["canonical-secret", "password-secret", "client-secret-value"] {
         assert!(
             !stderr.contains(credential),
             "stderr leaked {credential}: {stderr}"
@@ -103,23 +104,18 @@ async fn a_native_client_override_fails_before_binding_without_leaking_credentia
 }
 
 #[tokio::test]
-async fn canonical_credentials_are_redacted_from_startup_diagnostics() {
+async fn credentials_are_redacted_from_startup_and_request_logs() {
     let dir = tempfile::tempdir().expect("tempdir");
     let port = free_port();
-    let path = dir.path().join("gateway.yaml");
-    std::fs::write(
-        &path,
-        format!(
-            "gateway.rest.listen: 127.0.0.1:{port}\n\
-             gateway.metrics.enabled: false\n\
-             gateway.cluster.default.connection.security.protocol: sasl\n\
-             gateway.cluster.default.connection.service.account: canonical-user\n\
-             gateway.cluster.default.connection.service.secret: canonical-secret\n\
-             gateway.security.authentication: token\n\
-             gateway.security.tokens: token-secret:alice\n"
-        ),
-    )
-    .expect("write");
+    let path = write_config(
+        &dir,
+        port,
+        "gateway.cluster.default.connection.security.protocol: sasl\n\
+         gateway.cluster.default.connection.service.account: canonical-user\n\
+         gateway.cluster.default.connection.service.secret: canonical-secret\n\
+         gateway.security.authentication: password\n\
+         gateway.security.users: alice:password-secret,bob:bob-secret",
+    );
 
     let child = binary()
         .arg("--config")
@@ -129,14 +125,19 @@ async fn canonical_credentials_are_redacted_from_startup_diagnostics() {
         .spawn()
         .expect("spawn");
     let mut guard = ChildGuard(child);
-    assert!(
-        await_http_ok(
-            &format!("http://127.0.0.1:{port}/health"),
-            Duration::from_secs(15)
-        )
-        .await,
-        "health"
-    );
+    let api = Api::new(format!("http://127.0.0.1:{port}"));
+    assert!(await_http_ok(&api.url("/health"), Duration::from_secs(15)).await);
+    let mut requests = Vec::new();
+    for (user, password, status) in [
+        ("alice", "wrong-password", 401),
+        ("alice", "password-secret", 200),
+        ("bob", "bob-secret", 200),
+    ] {
+        let response = api.basic_auth(user, password).get("/v1/clusters").await;
+        assert_eq!(response.status(), status);
+        let id = response.headers()["x-request-id"].to_str().unwrap();
+        requests.push((id.to_owned(), user, password, status));
+    }
     guard.send_sigterm();
     let status = guard.wait_for_exit(Duration::from_secs(35)).await;
     assert_eq!(status.code(), Some(0));
@@ -152,10 +153,21 @@ async fn canonical_credentials_are_redacted_from_startup_diagnostics() {
     assert!(stderr.contains("effective configuration"), "{stderr}");
     assert!(stderr.contains("method=GET route=/health"), "{stderr}");
     assert!(stderr.contains("canonical-user"), "{stderr}");
-    for credential in ["canonical-secret", "token-secret"] {
+    assert!(!stderr.contains("canonical-secret"), "{stderr}");
+    for (id, user, password, status) in requests {
+        let line = stderr
+            .lines()
+            .find(|line| line.contains("method=GET route=/v1/clusters") && line.contains(&id))
+            .expect("access log entry for this request");
+        if status == 200 {
+            assert!(line.contains(&format!("caller={user:?}")), "{line}");
+        } else {
+            assert!(!line.contains("caller=") && !line.contains(user), "{line}");
+        }
+        let encoded = STANDARD.encode(format!("{user}:{password}"));
         assert!(
-            !stderr.contains(credential),
-            "stderr leaked {credential}: {stderr}"
+            !stderr.contains(password) && !stderr.contains(&encoded),
+            "{stderr}"
         );
     }
 }
@@ -164,7 +176,7 @@ async fn canonical_credentials_are_redacted_from_startup_diagnostics() {
 async fn the_binary_starts_serves_health_and_drains_on_sigterm_with_exit_code_0() {
     let dir = tempfile::tempdir().expect("tempdir");
     let port = free_port();
-    let config = write_config(&dir, port);
+    let config = write_config(&dir, port, "");
     // The gateway inherits the test's stdout/stderr: piping without draining could fill the pipe
     // buffer and stall the child, and its few startup/drain log lines are useful on failure.
     let child = binary()
@@ -188,7 +200,7 @@ async fn a_bind_conflict_fails_serving_with_exit_code_1() {
     let holder = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let port = holder.local_addr().expect("addr").port();
     let dir = tempfile::tempdir().expect("tempdir");
-    let config = write_config(&dir, port);
+    let config = write_config(&dir, port, "");
     let output = binary().arg("--config").arg(&config).output().expect("run");
     assert_eq!(output.status.code(), Some(1));
 }
