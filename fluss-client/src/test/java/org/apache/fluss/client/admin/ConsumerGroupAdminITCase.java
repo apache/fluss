@@ -17,20 +17,31 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
+import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.config.AutoPartitionTimeUnit;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
+import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -38,7 +49,10 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -127,6 +141,63 @@ class ConsumerGroupAdminITCase extends ClientToServerITCaseBase {
                 admin.listConsumerGroupOffsets(groupId, Collections.singleton(BUCKET_0)).get();
         assertThat(selected).containsOnlyKeys(BUCKET_0);
         assertThat(selected.get(BUCKET_0).getMetadata()).isEqualTo("checkpoint");
+    }
+
+    @Test
+    void testCommittedOffsetsForHistoricalPartition() throws Exception {
+        String groupId = uniqueGroupId("historical");
+        TablePath path = new TestTableNames().tablePath("test_db", "historical_offsets");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("pt", DataTypes.STRING())
+                                        .primaryKey("id", "pt")
+                                        .build())
+                        .distributedBy(2, "id")
+                        .partitionedBy("pt")
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "pt")
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, PAIMON)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
+                        .build();
+        long tableId = createTable(path, descriptor, true);
+        Map<String, Long> partitions = FLUSS_CLUSTER_EXTENSION.waitUntilPartitionAllReady(path, 2);
+        assertThat(partitions).containsKey(HISTORICAL_PARTITION_VALUE);
+        PartitionInfo regular = admin.listPartitionInfos(path).get().get(0);
+        BucketOffsetsRetrieverImpl retriever = new BucketOffsetsRetrieverImpl(admin, path);
+        OffsetsInitializer initializer = OffsetsInitializer.committed(groupId);
+
+        assertThat(
+                        initializer.getBucketOffsets(
+                                HISTORICAL_PARTITION_VALUE, Arrays.asList(0, 1), retriever))
+                .containsEntry(0, EARLIEST_OFFSET)
+                .containsEntry(1, EARLIEST_OFFSET);
+
+        // Bucket 0 has a different committed offset in each partition. Bucket 1 is uncommitted.
+        Map<TableBucket, OffsetMetadata> offsets = new HashMap<>();
+        offsets.put(
+                new TableBucket(tableId, partitions.get(HISTORICAL_PARTITION_VALUE), 0),
+                new OffsetMetadata(42L));
+        offsets.put(new TableBucket(tableId, regular.getPartitionId(), 0), new OffsetMetadata(7L));
+        admin.alterConsumerGroupOffsets(groupId, offsets).all().get();
+
+        assertThat(
+                        initializer.getBucketOffsets(
+                                HISTORICAL_PARTITION_VALUE, Arrays.asList(0, 1), retriever))
+                .containsEntry(0, 42L)
+                .containsEntry(1, EARLIEST_OFFSET);
+        assertThat(
+                        initializer.getBucketOffsets(
+                                regular.getPartitionName(), Arrays.asList(0, 1), retriever))
+                .containsEntry(0, 7L)
+                .containsEntry(1, EARLIEST_OFFSET);
     }
 
     @Test
