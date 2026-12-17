@@ -20,6 +20,7 @@ package org.apache.fluss.kafka;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.table.BucketCalculator;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
@@ -37,6 +38,8 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
@@ -355,7 +358,163 @@ class KafkaPartitionedProduceITCase {
         }
     }
 
+    @Test
+    void testBucketKeyRoutesRecordsByBucketKeyInsteadOfIngressPartition() throws Exception {
+        TablePath path = tableNames.tablePath(DATABASE, "bucket_key");
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            createTable(admin, path, 3, "seq");
+            TableInfo tableInfo = admin.getTableInfo(path).get();
+            PartitionInfo partition = createPartition(admin, path, "A");
+            int[] seqForBucket = findSeqForBuckets(tableInfo, 3);
+            ServerNode entry = CLUSTER.getTabletServerNodes("KAFKA").get(0);
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(
+                                            CLUSTER.getTabletServerById(entry.id())
+                                                    .getMetadataCache()
+                                                    .getKafkaPartitionedTableInfo(path))
+                                    .isPresent());
+            try (Socket socket = connect(entry, 15000)) {
+                // Send records for all 3 bucket-key targets through a single ingress partition 0,
+                // plus another record through ingress partition 2 targeting bucket 0.
+                assertProduceResult(
+                        socket,
+                        path,
+                        0,
+                        Errors.NONE,
+                        json(seqForBucket[0], "A"),
+                        json(seqForBucket[1], "A"),
+                        json(seqForBucket[2], "A"),
+                        json(seqForBucket[1], "A"));
+                assertProduceResult(socket, path, 2, Errors.NONE, json(seqForBucket[0], "A"));
+
+                // A null bucket key rejects the whole batch without appending valid sibling rows.
+                assertProduceResult(
+                        socket,
+                        path,
+                        0,
+                        Errors.INVALID_RECORD,
+                        json(seqForBucket[2], "A"),
+                        "{\"seq\":null,\"dt\":\"A\"}");
+            }
+            assertThat(read(connection, path, partition, 0, 2, row -> row.getInt(0)))
+                    .containsExactly(seqForBucket[0], seqForBucket[0]);
+            assertThat(read(connection, path, partition, 1, 2, row -> row.getInt(0)))
+                    .containsExactly(seqForBucket[1], seqForBucket[1]);
+            assertThat(read(connection, path, partition, 2, 1, row -> row.getInt(0)))
+                    .containsExactly(seqForBucket[2]);
+            TableBucket bucket2 =
+                    new TableBucket(tableInfo.getTableId(), partition.getPartitionId(), 2);
+            assertThat(CLUSTER.waitAndGetLeaderReplica(bucket2).getLocalLogEndOffset())
+                    .isEqualTo(1L);
+        }
+    }
+
+    @Test
+    void testBucketKeyRoutesAcrossRescaledPartitions() throws Exception {
+        TablePath path = tableNames.tablePath(DATABASE, "bucket_key_rescaled");
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            createTable(admin, path, 1, "seq");
+            PartitionInfo a = createPartition(admin, path, "A");
+            admin.alterTable(
+                            path,
+                            Collections.singletonList(TableChange.modifyBucketCount(3)),
+                            false)
+                    .get();
+            TableInfo tableInfo = admin.getTableInfo(path).get();
+            PartitionInfo b = createPartition(admin, path, "B");
+            int[] seqForBucket = findSeqForBuckets(tableInfo, 3);
+            ServerNode entry = CLUSTER.getTabletServerNodes("KAFKA").get(0);
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(
+                                            CLUSTER.getTabletServerById(entry.id())
+                                                    .getMetadataCache()
+                                                    .getKafkaPartitionedTableInfo(path))
+                                    .map(TableInfo::getNumBuckets)
+                                    .contains(3));
+            try (Socket socket = connect(entry, 15000)) {
+                assertProduceResult(
+                        socket,
+                        path,
+                        0,
+                        Errors.NONE,
+                        json(seqForBucket[2], "A"),
+                        json(seqForBucket[1], "B"),
+                        json(seqForBucket[2], "B"));
+            }
+            assertThat(read(connection, path, a, 0, 1, row -> row.getInt(0)))
+                    .containsExactly(seqForBucket[2]);
+            assertThat(read(connection, path, b, 1, 1, row -> row.getInt(0)))
+                    .containsExactly(seqForBucket[1]);
+            assertThat(read(connection, path, b, 2, 1, row -> row.getInt(0)))
+                    .containsExactly(seqForBucket[2]);
+        }
+    }
+
+    @Test
+    void testCompositeBucketKeyRouting() throws Exception {
+        TablePath path = tableNames.tablePath(DATABASE, "composite_bucket_key");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("tenant", DataTypes.STRING())
+                                        .column("seq", DataTypes.INT())
+                                        .column("dt", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("dt")
+                        .distributedBy(3, "tenant", "seq")
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build();
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin();
+                KafkaProducer<byte[], byte[]> producer = producer()) {
+            admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
+            admin.createTable(path, descriptor, false).get();
+            CLUSTER.waitUntilAllGatewayHasSameMetadata();
+            TableInfo tableInfo = admin.getTableInfo(path).get();
+            PartitionInfo partition = createPartition(admin, path, "A");
+            BucketCalculator calculator = BucketCalculator.forAppendRow(tableInfo);
+            int expectedBucket =
+                    calculator.getBucketId(
+                            calculator.encodeKey(
+                                    GenericRow.of(
+                                            BinaryString.fromString("t1"),
+                                            42,
+                                            BinaryString.fromString("A"))),
+                            3);
+            int ingressPartition = (expectedBucket + 1) % 3;
+            byte[] payload =
+                    "{\"tenant\":\"t1\",\"seq\":42,\"dt\":\"A\"}".getBytes(StandardCharsets.UTF_8);
+            RecordMetadata metadata =
+                    producer.send(
+                                    new ProducerRecord<>(
+                                            path.toString(), ingressPartition, null, payload))
+                            .get(30, TimeUnit.SECONDS);
+            assertThat(metadata.hasOffset()).isFalse();
+            assertThat(
+                            read(
+                                    connection,
+                                    path,
+                                    partition,
+                                    expectedBucket,
+                                    1,
+                                    row -> row.getString(0).toString() + ":" + row.getInt(1)))
+                    .containsExactly("t1:42");
+        }
+    }
+
     private static void createTable(Admin admin, TablePath path, int buckets) throws Exception {
+        createTable(admin, path, buckets, new String[0]);
+    }
+
+    private static void createTable(Admin admin, TablePath path, int buckets, String... bucketKeys)
+            throws Exception {
         admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
         admin.createTable(
                         path,
@@ -366,12 +525,31 @@ class KafkaPartitionedProduceITCase {
                                                 .column("dt", DataTypes.STRING())
                                                 .build())
                                 .partitionedBy("dt")
-                                .distributedBy(buckets, "seq")
+                                .distributedBy(buckets, bucketKeys)
                                 .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
                                 .build(),
                         false)
                 .get();
         CLUSTER.waitUntilAllGatewayHasSameMetadata();
+    }
+
+    private static int[] findSeqForBuckets(TableInfo tableInfo, int bucketCount) {
+        BucketCalculator calculator = BucketCalculator.forAppendRow(tableInfo);
+        int[] seqs = new int[bucketCount];
+        Arrays.fill(seqs, -1);
+        int found = 0;
+        for (int candidate = 0; found < bucketCount; candidate++) {
+            int bucket =
+                    calculator.getBucketId(
+                            calculator.encodeKey(
+                                    GenericRow.of(candidate, BinaryString.fromString("A"))),
+                            bucketCount);
+            if (seqs[bucket] == -1) {
+                seqs[bucket] = candidate;
+                found++;
+            }
+        }
+        return seqs;
     }
 
     private static PartitionInfo createPartition(Admin admin, TablePath path, String value)

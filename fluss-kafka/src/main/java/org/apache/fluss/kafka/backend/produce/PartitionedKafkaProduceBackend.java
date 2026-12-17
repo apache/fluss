@@ -185,6 +185,7 @@ final class PartitionedKafkaProduceBackend implements KafkaProduceBackend {
                             table,
                             flussPartitionRows,
                             flussPartitions,
+                            maxTargets,
                             maxOutputBytes);
             List<PreparedRequest> requests =
                     prepareRequests(table, acks, timeoutMs, targets, flussPartitions);

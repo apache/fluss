@@ -17,10 +17,12 @@
 
 package org.apache.fluss.kafka.backend.produce;
 
+import org.apache.fluss.client.table.BucketCalculator;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -32,6 +34,7 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult
 import org.apache.fluss.kafka.transcode.KafkaPartitionedRecordConverter;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -39,6 +42,8 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.PbProduceLogReqForBucket;
@@ -453,6 +458,226 @@ class PartitionedKafkaProduceBackendTest {
         }
     }
 
+    @Test
+    void testBucketKeyRoutesSingleIngressPartitionAcrossMultipleBucketsAndLeaders()
+            throws Exception {
+        TableInfo bucketed = bucketedTable(42, 3, null, "k");
+        int[] keysForBucket = findKeysForBuckets(bucketed, 3);
+        try (WriteFixture fixture = new WriteFixture(new Configuration(), bucketed)) {
+            // Partition 101 has 3 buckets: bucket 0 -> leader 1, bucket 1 -> leader 2,
+            // bucket 2 -> leader 1.
+            fixture.setPartitionBuckets("101", 1, 2, 1);
+            CompletableFuture<PartitionResult> result =
+                    fixture.writePartition(
+                            2,
+                            jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[0] + "}"),
+                            jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[1] + "}"),
+                            jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[2] + "}"),
+                            jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[0] + "}"));
+            assertThat(fixture.requests).hasSize(2);
+            NativeWrite leader1 = fixture.forLeader(1);
+            assertThat(leader1.request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            PbProduceLogReqForBucket::getRoutingBucketCount,
+                            bucket ->
+                                    MemoryLogRecords.pointToBytes(bucket.getRecords())
+                                            .batchIterator()
+                                            .next()
+                                            .getRecordCount())
+                    .containsExactlyInAnyOrder(tuple(101L, 0, 3, 2), tuple(101L, 2, 3, 1));
+            NativeWrite leader2 = fixture.forLeader(2);
+            assertThat(leader2.request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            PbProduceLogReqForBucket::getRoutingBucketCount,
+                            bucket ->
+                                    MemoryLogRecords.pointToBytes(bucket.getRecords())
+                                            .batchIterator()
+                                            .next()
+                                            .getRecordCount())
+                    .containsExactly(tuple(101L, 1, 3, 1));
+            leader1.reply(NONE);
+            leader2.reply(NONE);
+            assertThat(result.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+        }
+    }
+
+    @Test
+    void testBucketKeyRespectsPerPartitionBucketCountAfterRescaling() throws Exception {
+        TableInfo bucketed = bucketedTable(42, 3, null, "k");
+        int[] keysForBucket = findKeysForBuckets(bucketed, 3);
+        try (WriteFixture fixture = new WriteFixture(new Configuration(), bucketed)) {
+            // Partition 101 was created with 1 bucket; partition 102 was created with 3 buckets.
+            fixture.setPartitionBuckets("101", 1);
+            fixture.setPartitionBuckets("102", 2, 2, 2);
+            CompletableFuture<PartitionResult> result =
+                    fixture.writePartition(
+                            0,
+                            jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[2] + "}"),
+                            jsonRecord("{\"p\":\"102\",\"k\":" + keysForBucket[2] + "}"),
+                            jsonRecord("{\"p\":\"102\",\"k\":" + keysForBucket[1] + "}"));
+            assertThat(fixture.requests).hasSize(2);
+            assertThat(fixture.forLeader(1).request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            PbProduceLogReqForBucket::getRoutingBucketCount)
+                    .containsExactly(tuple(101L, 0, 1));
+            assertThat(fixture.forLeader(2).request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            PbProduceLogReqForBucket::getRoutingBucketCount)
+                    .containsExactlyInAnyOrder(tuple(102L, 2, 3), tuple(102L, 1, 3));
+            fixture.requests.forEach(write -> write.reply(NONE));
+            assertThat(result.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+        }
+    }
+
+    @Test
+    void testBucketKeyTargetLimitRejectsFanoutAcrossBucketsBeforeDispatch() throws Exception {
+        TableInfo bucketed = bucketedTable(42, 3, null, "k");
+        int[] keysForBucket = findKeysForBuckets(bucketed, 3);
+        Configuration conf = new Configuration().set(KAFKA_PARTITIONED_WRITE_MAX_TARGETS, 2);
+        try (WriteFixture fixture = new WriteFixture(conf, bucketed)) {
+            fixture.setPartitionBuckets("101", 1, 2, 1);
+            PartitionResult result =
+                    fixture.writePartition(
+                                    0,
+                                    jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[0] + "}"),
+                                    jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[1] + "}"),
+                                    jsonRecord("{\"p\":\"101\",\"k\":" + keysForBucket[2] + "}"))
+                            .get(10, TimeUnit.SECONDS);
+            assertThat(result.error()).isEqualTo(Errors.MESSAGE_TOO_LARGE);
+            assertThat(result.errorMessage()).contains("physical write targets");
+            assertThat(fixture.requests).isEmpty();
+            assertThat(fixture.pool.usedPages()).isZero();
+        }
+    }
+
+    @Test
+    void testNullBucketKeyRejectsBatchBeforePartitionLookupForDefaultFormat() throws Exception {
+        TableInfo bucketed = bucketedTable(42, 3, null, "k");
+        try (WriteFixture fixture = new WriteFixture(new Configuration(), bucketed)) {
+            PartitionResult result =
+                    fixture.writePartition(
+                                    0,
+                                    jsonRecord("{\"p\":\"999\",\"k\":1}"),
+                                    jsonRecord("{\"p\":\"101\",\"k\":null}"))
+                            .get(10, TimeUnit.SECONDS);
+            assertThat(result.error()).isEqualTo(Errors.INVALID_RECORD);
+            assertThat(result.errorMessage()).contains("Invalid bucket key fields");
+            assertThat(fixture.requests).isEmpty();
+            assertThat(fixture.refreshes).isEmpty();
+        }
+    }
+
+    @ParameterizedTest
+    @MethodSource("lakeFormatsForBucketKey")
+    void testBucketKeyMatchesBucketCalculatorAcrossLakeFormats(
+            @Nullable DataLakeFormat lakeFormat, boolean allowsNullBucketKey) throws Exception {
+        TableInfo bucketed = bucketedTable(42, 4, lakeFormat, "k");
+        BucketCalculator calculator = BucketCalculator.forAppendRow(bucketed);
+        int expectedFor42 =
+                calculator.getBucketId(
+                        calculator.encodeKey(GenericRow.of(BinaryString.fromString("101"), 42)), 4);
+        try (WriteFixture fixture = new WriteFixture(new Configuration(), bucketed)) {
+            fixture.setPartitionBuckets("101", 1, 1, 1, 1);
+            CompletableFuture<PartitionResult> nonNull =
+                    fixture.writePartition(0, jsonRecord("{\"p\":\"101\",\"k\":42}"));
+            assertThat(fixture.requests).hasSize(1);
+            assertThat(fixture.requests.get(0).request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            PbProduceLogReqForBucket::getRoutingBucketCount)
+                    .containsExactly(tuple(101L, expectedFor42, 4));
+            fixture.requests.get(0).reply(NONE);
+            assertThat(nonNull.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+
+            CompletableFuture<PartitionResult> nullResult =
+                    fixture.writePartition(0, jsonRecord("{\"p\":\"101\",\"k\":null}"));
+            if (allowsNullBucketKey) {
+                int expectedForNull =
+                        calculator.getBucketId(
+                                calculator.encodeKey(
+                                        GenericRow.of(BinaryString.fromString("101"), null)),
+                                4);
+                assertThat(fixture.requests).hasSize(2);
+                assertThat(fixture.requests.get(1).request.getBucketsReqsList())
+                        .extracting(PbProduceLogReqForBucket::getBucketId)
+                        .containsExactly(expectedForNull);
+                fixture.requests.get(1).reply(NONE);
+                assertThat(nullResult.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+            } else {
+                assertThat(nullResult.get(10, TimeUnit.SECONDS).error())
+                        .isEqualTo(Errors.INVALID_RECORD);
+                assertThat(fixture.requests).hasSize(1);
+            }
+        }
+    }
+
+    private static Stream<Arguments> lakeFormatsForBucketKey() {
+        return Stream.of(
+                Arguments.of(null, false),
+                Arguments.of(DataLakeFormat.PAIMON, true),
+                Arguments.of(DataLakeFormat.ICEBERG, false),
+                Arguments.of(DataLakeFormat.HUDI, true));
+    }
+
+    @Test
+    void testCompositeAndKafkaKeyBucketRoutingMatchesBucketCalculator() throws Exception {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("_kafka_key", DataTypes.BYTES())
+                                        .column("_kafka_value", DataTypes.STRING())
+                                        .column("p", DataTypes.STRING().copy(false))
+                                        .build())
+                        .partitionedBy("p")
+                        .distributedBy(4, "_kafka_key")
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE,
+                                KafkaValueConversionType.STRING)
+                        .property("table.kafka.partition.p.value", "_kafka_value")
+                        .build();
+        TableInfo tableInfo = TableInfo.of(PATH, 42L, 1, descriptor, null, 1L, 1L);
+        BucketCalculator calculator = BucketCalculator.forAppendRow(tableInfo);
+        byte[] keyBytes = "order-99".getBytes(StandardCharsets.UTF_8);
+        int expectedBucket =
+                calculator.getBucketId(
+                        calculator.encodeKey(
+                                GenericRow.of(
+                                        keyBytes,
+                                        BinaryString.fromString("101"),
+                                        BinaryString.fromString("101"))),
+                        4);
+        try (WriteFixture fixture = new WriteFixture(new Configuration(), tableInfo)) {
+            fixture.setPartitionBuckets("101", 1, 1, 1, 1);
+            Record record =
+                    new Record(
+                            0L,
+                            ByteBuffer.wrap(keyBytes),
+                            ByteBuffer.wrap("101".getBytes(StandardCharsets.UTF_8)),
+                            Collections.emptyList());
+            CompletableFuture<PartitionResult> result = fixture.writePartition(0, record);
+            assertThat(fixture.requests).hasSize(1);
+            assertThat(fixture.requests.get(0).request.getBucketsReqsList())
+                    .extracting(
+                            PbProduceLogReqForBucket::getPartitionId,
+                            PbProduceLogReqForBucket::getBucketId,
+                            PbProduceLogReqForBucket::getRoutingBucketCount)
+                    .containsExactly(tuple(101L, expectedBucket, 4));
+            fixture.requests.get(0).reply(NONE);
+            assertThat(result.get(10, TimeUnit.SECONDS).error()).isEqualTo(Errors.NONE);
+        }
+    }
+
     @Nested
     class TabletRoutingTest extends KafkaServerTestBase {
         @Test
@@ -507,6 +732,54 @@ class PartitionedKafkaProduceBackendTest {
                         .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
                         .build();
         return TableInfo.of(PATH, tableId, 1, descriptor, null, 1L, 1L);
+    }
+
+    private static TableInfo bucketedTable(
+            long tableId,
+            int numBuckets,
+            @Nullable DataLakeFormat lakeFormat,
+            String... bucketKeys) {
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("p", DataTypes.STRING())
+                                        .column("k", DataTypes.INT())
+                                        .build())
+                        .partitionedBy("p")
+                        .distributedBy(numBuckets, bucketKeys)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true);
+        if (lakeFormat != null) {
+            builder.property(ConfigOptions.TABLE_DATALAKE_FORMAT, lakeFormat);
+        }
+        return TableInfo.of(PATH, tableId, 1, builder.build(), null, 1L, 1L);
+    }
+
+    private static int[] findKeysForBuckets(TableInfo tableInfo, int bucketCount) {
+        BucketCalculator calculator = BucketCalculator.forAppendRow(tableInfo);
+        int[] keys = new int[bucketCount];
+        Arrays.fill(keys, -1);
+        int found = 0;
+        for (int candidate = 0; found < bucketCount; candidate++) {
+            int bucket =
+                    calculator.getBucketId(
+                            calculator.encodeKey(
+                                    GenericRow.of(BinaryString.fromString("101"), candidate)),
+                            bucketCount);
+            if (keys[bucket] == -1) {
+                keys[bucket] = candidate;
+                found++;
+            }
+        }
+        return keys;
+    }
+
+    private static Record jsonRecord(String json) {
+        return new Record(
+                0L,
+                null,
+                ByteBuffer.wrap(json.getBytes(StandardCharsets.UTF_8)),
+                Collections.emptyList());
     }
 
     private static KafkaProduceCommand command(
@@ -579,6 +852,11 @@ class PartitionedKafkaProduceBackendTest {
         private boolean failSend;
 
         private WriteFixture(Configuration conf) {
+            this(conf, table(42));
+        }
+
+        private WriteFixture(Configuration conf, TableInfo initialTable) {
+            this.table = initialTable;
             setPartition("101", 1, 1);
             setPartition("102", 2, 1);
             setPartition("103", 1, 1);
@@ -607,8 +885,33 @@ class PartitionedKafkaProduceBackendTest {
                             bucketCount));
         }
 
+        private void setPartitionBuckets(String name, int... leaders) {
+            List<BucketMetadata> bucketMetadata = new ArrayList<>(leaders.length);
+            for (int bucketId = 0; bucketId < leaders.length; bucketId++) {
+                bucketMetadata.add(
+                        new BucketMetadata(bucketId, leaders[bucketId], 0, Arrays.asList(1, 2)));
+            }
+            partitions.put(
+                    name,
+                    new PartitionMetadata(
+                            table.getTableId(),
+                            name,
+                            Long.parseLong(name),
+                            bucketMetadata,
+                            leaders.length));
+        }
+
         private CompletableFuture<PartitionResult> write(String... partitions) {
             return backend.write(command(metadata, partition(0, partitions)))
+                    .thenApply(result -> result.topics().get(0).partitions().get(0));
+        }
+
+        private CompletableFuture<PartitionResult> writePartition(
+                int kafkaPartitionId, Record... records) {
+            return backend.write(
+                            command(
+                                    metadata,
+                                    new PartitionWrite(kafkaPartitionId, Arrays.asList(records))))
                     .thenApply(result -> result.topics().get(0).partitions().get(0));
         }
 

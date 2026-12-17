@@ -87,8 +87,15 @@ For a partitioned table, the table bucket count determines the number of Kafka p
 Metadata advertises IDs from zero through the bucket count minus one, even before the
 first Fluss partition exists. Rescaling the table changes this range. Rendezvous hashing assigns
 each Kafka partition to an ingress leader among the live brokers.
-Within each target Fluss partition, Kafka writes use bucket
-`kafkaPartitionId % partitionBucketCount`, including on tables with a bucket key.
+
+Within each target Fluss partition, the broker uses that partition's bucket count, which
+can differ across partitions after rescaling.
+
+- With a bucket key, the broker uses the same key encoding and bucket calculation as the
+  native Fluss writer. A single Kafka partition batch can write to several buckets in the
+  same Fluss partition. If a key cannot be encoded, the batch fails with `INVALID_RECORD`
+  before the broker forwards any rows.
+- Without a bucket key, the broker selects bucket `kafkaPartitionId % partitionBucketCount`.
 
 ## Create or enable a table
 
