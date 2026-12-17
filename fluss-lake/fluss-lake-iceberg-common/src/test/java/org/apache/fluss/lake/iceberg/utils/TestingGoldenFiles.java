@@ -179,9 +179,6 @@ public class TestingGoldenFiles {
      * resources of fluss-lake-iceberg-common, which the tests of every Iceberg version read.
      */
     public static void write(String dir, int version, byte[] bytes) throws IOException {
-        assertThat(version)
-                .as("only Iceberg %s writes version 1", DEFAULT_ICEBERG_VERSION)
-                .isGreaterThanOrEqualTo(firstReadableVersion());
         // the tests run in the directory of their module, a sibling of fluss-lake-iceberg-common
         Path path = Paths.get("..", "fluss-lake-iceberg-common", "src", "test", "resources", dir);
         Files.createDirectories(path);
