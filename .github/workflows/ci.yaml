@@ -66,4 +66,4 @@ jobs:
     uses: ./.github/workflows/ci-template.yaml
     with:
       java-version: "11"
-      modules: '["core","flink1","flink2","lake","lake-flink2.2","lake-flink2.3"]'
+      modules: '["core","flink1","flink2","lake"]'
