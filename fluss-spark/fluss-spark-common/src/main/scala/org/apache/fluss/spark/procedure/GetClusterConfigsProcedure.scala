@@ -17,8 +17,9 @@
 
 package org.apache.fluss.spark.procedure
 
-import org.apache.fluss.config.{ConfigOption, ConfigOptions, MemorySize}
+import org.apache.fluss.config.{ConfigOption, ConfigOptions, Configuration, MemorySize}
 import org.apache.fluss.config.cluster.ConfigEntry
+import org.apache.fluss.utils.TimeUtils
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.TableCatalog
@@ -38,8 +39,8 @@ import scala.collection.mutable
  *   - All configurations (when no keys are provided)
  *
  * Besides the resolved value and its source, each row also exposes the option's declared default
- * value, whether the current value equals that default, and the option description (when the key is
- * a well-known [[ConfigOptions]] entry).
+ * value, whether the current value equals that default, and the option description when the key is
+ * a known [[ConfigOptions]] entry. {@code is_default} is null when that default is unknown.
  *
  * Usage examples:
  * {{{
@@ -97,7 +98,7 @@ class GetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedu
       if (resolvedValue != null) UTF8String.fromString(resolvedValue) else null,
       UTF8String.fromString(formatConfigSource(entry.source())),
       if (defaultValue != null) UTF8String.fromString(defaultValue) else null,
-      Boolean.box(isDefault),
+      isDefault,
       if (description != null) UTF8String.fromString(description) else null
     )
   }
@@ -110,27 +111,29 @@ class GetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedu
    * @param resolvedValue
    *   the resolved value from the cluster, used to determine whether the option is at its default
    * @return
-   *   a triple of (default value as string or null, whether the option is at its default, the
-   *   option description or null). When the key is not a well-known option, the default value and
-   *   description are null and the option is reported as being at its default.
+   *   a triple of (default value as string or null, whether the option is at its default or null
+   *   when no default is known, the option description or null)
    */
-  private def resolveConfigMeta(key: String, resolvedValue: String): (String, Boolean, String) = {
+  private def resolveConfigMeta(
+      key: String,
+      resolvedValue: String): (String, java.lang.Boolean, String) = {
     val option = GetClusterConfigsProcedure.CONFIG_OPTIONS_MAP.get(key)
     option match {
       case Some(configOption) =>
         val defaultValue = GetClusterConfigsProcedure.formatDefaultValue(configOption)
         val description = configOption.description()
-        val isDefault =
-          if (defaultValue == null) {
-            true
+        val isDefault: java.lang.Boolean =
+          if (!configOption.hasDefaultValue()) {
+            null
           } else {
-            defaultValue == resolvedValue
+            java.lang.Boolean.valueOf(
+              GetClusterConfigsProcedure.matchesDeclaredDefault(configOption, resolvedValue))
           }
         val resolvedDescription =
           if (description == null || description.isEmpty) null else description
         (defaultValue, isDefault, resolvedDescription)
       case None =>
-        (null, true, null)
+        (null, null, null)
     }
   }
 
@@ -164,7 +167,7 @@ object GetClusterConfigsProcedure {
       new StructField("config_value", DataTypes.StringType, nullable = true, Metadata.empty),
       new StructField("config_source", DataTypes.StringType, nullable = false, Metadata.empty),
       new StructField("default_value", DataTypes.StringType, nullable = true, Metadata.empty),
-      new StructField("is_default", BooleanType, nullable = false, Metadata.empty),
+      new StructField("is_default", BooleanType, nullable = true, Metadata.empty),
       new StructField("description", DataTypes.StringType, nullable = true, Metadata.empty)
     )
   )
@@ -197,22 +200,30 @@ object GetClusterConfigsProcedure {
       return null
     }
     value match {
-      case duration: Duration => formatDuration(duration)
+      case duration: Duration => TimeUtils.formatWithHighestUnit(duration)
       case memorySize: MemorySize => memorySize.toString
       case other => other.toString
     }
   }
 
-  private def formatDuration(duration: Duration): String = {
-    val seconds = duration.getSeconds
-    if (seconds == 0) {
-      "0 s"
-    } else if (seconds >= 3600 && seconds % 3600 == 0) {
-      (seconds / 3600) + " hours"
-    } else if (seconds >= 60 && seconds % 60 == 0) {
-      (seconds / 60) + " min"
+  /**
+   * Returns whether {@code resolvedValue} is the option's declared default.
+   *
+   * The value is parsed with the option type, so equivalent units match (for example {@code 600 s}
+   * and a {@code 10 min} default). A value that cannot be parsed is not the default.
+   */
+  private def matchesDeclaredDefault(option: ConfigOption[_], resolvedValue: String): Boolean = {
+    if (resolvedValue == null) {
+      false
     } else {
-      seconds + " s"
+      val configuration = new Configuration()
+      configuration.setString(option.key(), resolvedValue)
+      try {
+        val typed = option.asInstanceOf[ConfigOption[Any]]
+        configuration.get(typed) == typed.defaultValue()
+      } catch {
+        case _: IllegalArgumentException => false
+      }
     }
   }
 

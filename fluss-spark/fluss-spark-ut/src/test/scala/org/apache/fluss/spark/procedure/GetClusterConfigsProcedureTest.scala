@@ -44,9 +44,13 @@ class GetClusterConfigsProcedureTest extends FlussSparkTestBase {
     result.foreach {
       row =>
         assert(row.getString(0) != null)
-        // config_value may be null for unset options, but source/default flag must be present
         assert(row.getString(2) != null)
-        assert(!row.isNullAt(4))
+        // No known default (unknown key, or an option with no declared default) leaves both empty.
+        if (row.isNullAt(3)) {
+          assert(row.isNullAt(4))
+        } else {
+          assert(!row.isNullAt(4))
+        }
     }
 
     val result2 =
@@ -90,9 +94,9 @@ class GetClusterConfigsProcedureTest extends FlussSparkTestBase {
     assert(kvRow.getString(5) != null)
 
     val bindRow = rowMap(key2)
-    // bind.listeners has no declared default value in ConfigOptions.
+    // bind.listeners is set in the cluster but has no declared default.
     assert(bindRow.isNullAt(3))
-    assert(bindRow.getBoolean(4))
+    assert(bindRow.isNullAt(4))
     assert(bindRow.getString(5) != null)
   }
 
@@ -152,7 +156,7 @@ class GetClusterConfigsProcedureTest extends FlussSparkTestBase {
     assert(row.getString(5) != null)
   }
 
-  test("get_cluster_configs: key with no default reports null default and is_default=true") {
+  test("get_cluster_configs: key with no default reports null default and null is_default") {
     val testKey = ConfigOptions.BIND_LISTENERS.key()
 
     val result = sql(
@@ -161,7 +165,36 @@ class GetClusterConfigsProcedureTest extends FlussSparkTestBase {
     assert(result.length == 1)
     val row = result.head
     assert(row.isNullAt(3))
-    assert(row.getBoolean(4))
+    assert(row.isNullAt(4))
     assert(row.getString(5) != null)
+  }
+
+  test("get_cluster_configs: equivalent duration units match the declared default") {
+    val testKey = ConfigOptions.KV_SNAPSHOT_INTERVAL.key()
+    try {
+      sql(
+        s"CALL $DEFAULT_CATALOG.sys.set_cluster_configs(config_pairs => array('$testKey', '600 s'))")
+        .collect()
+
+      val result =
+        sql(s"CALL $DEFAULT_CATALOG.sys.get_cluster_configs(config_keys => array('$testKey'))")
+          .collect()
+
+      assert(result.length == 1)
+      val row = result.head
+      // 600 s is the same duration as the declared 10 min default.
+      assert(row.getString(1) == "600 s")
+      assert(row.getString(3) == "10 min")
+      assert(row.getBoolean(4))
+    } finally {
+      sql(s"CALL $DEFAULT_CATALOG.sys.reset_cluster_configs(config_keys => array('$testKey'))")
+        .collect()
+    }
+  }
+
+  test("get_cluster_configs: subsecond duration default keeps millisecond precision") {
+    val formatted =
+      GetClusterConfigsProcedure.formatDefaultValue(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME)
+    assert(formatted == "500 ms")
   }
 }
