@@ -386,29 +386,32 @@ final class IndexSender implements AutoCloseable {
             return;
         }
         long startNanos = System.nanoTime();
-        CompletableFuture<Object> completion;
+        CompletableFuture<PutIndexResponse> future;
         try {
-            CompletableFuture<PutIndexResponse> future = gateway.putIndex(request);
-            CompletableFuture<PutIndexResponse> timedFuture =
-                    FutureUtils.orTimeout(
-                            future,
-                            requestTimeoutMs,
-                            TimeUnit.MILLISECONDS,
-                            "PutIndex timed out for table " + indexTableId);
-            completion = CompletableFuture.anyOf(timedFuture, closeSignal);
+            future = gateway.putIndex(request);
+            FutureUtils.orTimeout(
+                    future,
+                    requestTimeoutMs,
+                    TimeUnit.MILLISECONDS,
+                    "PutIndex timed out for table " + indexTableId);
         } catch (Throwable error) {
             onRequestComplete(serverId, indexTableId, batches, startNanos, null, error);
             return;
         }
-        completion.whenComplete(
-                (response, error) ->
-                        onRequestComplete(
-                                serverId,
-                                indexTableId,
-                                batches,
-                                startNanos,
-                                (PutIndexResponse) response,
-                                error));
+        CompletableFuture.anyOf(future, closeSignal)
+                .whenComplete(
+                        (response, error) -> {
+                            if (closed) {
+                                future.cancel(false);
+                            }
+                            onRequestComplete(
+                                    serverId,
+                                    indexTableId,
+                                    batches,
+                                    startNanos,
+                                    (PutIndexResponse) response,
+                                    error);
+                        });
     }
 
     private void onRequestComplete(

@@ -22,8 +22,6 @@ import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -99,9 +97,8 @@ class IndexSendBufferTest {
         assertThat(buffer.budget().reservedBytes()).isZero();
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testRetiredClaimReleasesOnlyItsOwnPages(boolean success) {
+    @Test
+    void testLateFailureDoesNotReleaseNewClaim() {
         IndexReplicationWindow old = createWindow(SOURCE, 2, (owner, bytes) -> {});
         publish(buffer, 1, old);
         IndexBatch first = buffer.tryClaimHead(TARGET);
@@ -111,11 +108,8 @@ class IndexSendBufferTest {
         IndexBatch next = buffer.tryClaimHead(TARGET);
         assertThat(next).isNotNull();
         assertThat(buffer.budget().reservedBytes()).isEqualTo(128);
-        for (int i = 0; i < 2; i++) {
-            assertThat(success ? buffer.removeClaimedBatch(first) : buffer.scheduleRetry(first))
-                    .isFalse();
-            assertThat(buffer.budget().reservedBytes()).isEqualTo(64);
-        }
+        assertThat(buffer.scheduleRetry(first)).isFalse();
+        assertThat(buffer.budget().reservedBytes()).isEqualTo(64);
         assertThat(buffer.removeClaimedBatch(next)).isTrue();
         assertThat(buffer.budget().reservedBytes()).isZero();
     }

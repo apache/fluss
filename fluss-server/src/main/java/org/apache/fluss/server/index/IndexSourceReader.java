@@ -94,7 +94,7 @@ final class IndexSourceReader implements AutoCloseable {
         this.sessions = sessions;
     }
 
-    static RemoteLogFetcher openRemote(
+    private static RemoteLogFetcher openRemote(
             @Nullable RemoteLogManager manager, TableBucket bucket, File logDir) {
         checkState(manager != null, "Remote log manager is unavailable for %s", bucket);
         return new RemoteLogFetcher(manager, bucket, logDir, 1, 1);

@@ -67,34 +67,6 @@ public class TableMetricGroup extends AbstractMetricGroup {
     @GuardedBy("this")
     private final Map<String, IndexReplicationMetricGroup> indexMetrics = new HashMap<>();
 
-    /** Returns the active group without creating a source. */
-    @VisibleForTesting
-    @Nullable
-    public synchronized IndexReplicationMetricGroup getIndexReplicationMetricGroup(String name) {
-        return indexMetrics.get(name);
-    }
-
-    /** Attaches a leader to the table's logical index metrics. */
-    public synchronized IndexReplicationMetricGroup.Source addIndexReplicationSource(
-            Schema.Index index, Clock clock, LongSupplier hw, long start) {
-        return indexMetrics
-                .computeIfAbsent(
-                        index.getIndexName(),
-                        name ->
-                                new IndexReplicationMetricGroup(
-                                        registry, this, name, index.getVisibility()))
-                .addSource(clock, hw, start);
-    }
-
-    /** Unregisters the group when its last local source leaves. */
-    public synchronized void removeIndexReplicationSource(
-            IndexReplicationMetricGroup.Source source) {
-        IndexReplicationMetricGroup group = source.group();
-        if (group.removeLastSource(source) && indexMetrics.remove(group.indexName, group)) {
-            group.close();
-        }
-    }
-
     private final TablePath tablePath;
 
     // server-level metrics
@@ -139,6 +111,34 @@ public class TableMetricGroup extends AbstractMetricGroup {
             kvMetrics = null;
             logMetrics = new LogMetricGroup(this, TabletType.LOG);
             kvBackpressureRejectedRequests = null;
+        }
+    }
+
+    /** Returns the active group without creating a source. */
+    @VisibleForTesting
+    @Nullable
+    public synchronized IndexReplicationMetricGroup getIndexReplicationMetricGroup(String name) {
+        return indexMetrics.get(name);
+    }
+
+    /** Attaches a leader to the table's logical index metrics. */
+    public synchronized IndexReplicationMetricGroup.Source addIndexReplicationSource(
+            Schema.Index index, Clock clock, LongSupplier hw, long start) {
+        return indexMetrics
+                .computeIfAbsent(
+                        index.getIndexName(),
+                        name ->
+                                new IndexReplicationMetricGroup(
+                                        registry, this, name, index.getVisibility()))
+                .addSource(clock, hw, start);
+    }
+
+    /** Unregisters the group when its last local source leaves. */
+    public synchronized void removeIndexReplicationSource(
+            IndexReplicationMetricGroup.Source source) {
+        IndexReplicationMetricGroup group = source.group();
+        if (group.removeLastSource(source) && indexMetrics.remove(group.indexName, group)) {
+            group.close();
         }
     }
 

@@ -98,24 +98,6 @@ public abstract class ShutdownableThread extends Thread {
         return completed;
     }
 
-    /** Waits for all threads to shut down before restoring the caller's interrupt status. */
-    public static void awaitShutdown(ShutdownableThread[] threads) {
-        boolean interrupted = false;
-        for (ShutdownableThread thread : threads) {
-            while (true) {
-                try {
-                    thread.awaitShutdown();
-                    break;
-                } catch (InterruptedException ignored) {
-                    interrupted = true;
-                }
-            }
-        }
-        if (interrupted) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
     /** Returns the threads still running at the shared {@link System#nanoTime()} deadline. */
     public static List<String> awaitShutdown(ShutdownableThread[] threads, long deadlineNanos) {
         List<String> stillRunning = new ArrayList<>();

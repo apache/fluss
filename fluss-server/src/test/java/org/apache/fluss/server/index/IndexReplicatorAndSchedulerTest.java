@@ -316,22 +316,35 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
-    void testBusyWorkerRevisitsBackoffAndCapacityWaits() throws Exception {
+    void testStalledWindowYieldsBudgetAndReplaysFromLastAck() throws Exception {
+        buffer = new IndexSendBuffer(PAGE);
         buffer.budget().setCapacityListener(worker::onCapacityAvailable);
-        IndexReplicator retry = idleSource(0, () -> 1);
-        retry.indexes.get(0).retry.onFailure();
-        register(reader(new TableBucket(1L, 0), new ArrayList<>(), 6), 0);
-        try (IndexBufferBudget.Reservation reservation = buffer.budget().newReservation()) {
-            reservation.allocatePage(4 * PAGE);
-            assertThat(worker.poll()).isFalse();
-        }
+        LogRecordBatch row = batch(0, 1);
+        IndexReplicator stalled = start(Collections.singletonList(row), 0);
+        poll();
+        assertThat(buffer.scheduleRetry(claim(2))).isTrue();
+        stalled.wakeup();
+        IndexReplicator healthy =
+                register(
+                        IndexReplicationTestUtils.localLogReader(
+                                new TableBucket(10L, 0),
+                                1,
+                                (offset, limit) -> Collections.singletonList(row)),
+                        0);
+        assertThat(worker.poll()).isFalse();
+        clock.advanceTime(10001, TimeUnit.MILLISECONDS);
+        assertThat(worker.poll()).isFalse();
         assertThat(worker.hasPendingEvents()).isTrue();
         poll();
-        assertThat(retry.getAllIndexAckedOffset()).isZero();
-        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        ack(11);
+        assertThat(healthy.getAllIndexAckedOffset()).isOne();
+        assertThat(stalled.getAllIndexAckedOffset()).isZero();
+        clock.advanceTime(101, TimeUnit.MILLISECONDS);
         poll();
-        poll();
-        assertThat(retry.getAllIndexAckedOffset()).isOne();
+        ack(2);
+        assertThat(stalled.getAllIndexAckedOffset()).isOne();
+        assertThat(reads).isEqualTo(2);
+        assertThat(buffer.budget().reservedBytes()).isZero();
     }
 
     @Test

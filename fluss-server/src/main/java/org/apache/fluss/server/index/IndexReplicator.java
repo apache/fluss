@@ -264,7 +264,7 @@ public final class IndexReplicator implements AutoCloseable {
                     !preferRetry
                             && (plan == null || plan.indexes.size() < indexes.size())
                             && hasFailure()
-                            && planRead(highWatermark, true) != null;
+                            && hasEligibleRetry(highWatermark);
             if (plan == null) {
                 if (readRequested && !retryDeferred) {
                     releaseRead();
@@ -337,10 +337,26 @@ public final class IndexReplicator implements AutoCloseable {
         return end > start ? new ReadPlan(start, end, selectedIndexes, isRetry) : null;
     }
 
+    private boolean hasEligibleRetry(long highWatermark) {
+        long syncLimit = syncStartLimit();
+        long asyncLimit = asyncEndLimit(highWatermark);
+        for (int i = 0; i < indexes.size(); i++) {
+            IndexReplicationState index = indexes.get(i);
+            if (eligible(index, highWatermark, true)
+                    && (index.encoder.isSync()
+                            ? index.ackedOffset <= syncLimit
+                            : index.ackedOffset < asyncLimit)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private long syncStartLimit() {
         long minimum = getSyncIndexAckedOffset();
         long covered = Long.MAX_VALUE;
-        for (IndexReplicationState index : indexes) {
+        for (int i = 0; i < indexes.size(); i++) {
+            IndexReplicationState index = indexes.get(i);
             if (index.encoder.isSync() && index.ackedOffset == minimum) {
                 long windowEnd = index.healthyWindowEnd();
                 if (windowEnd < 0) {
@@ -354,7 +370,8 @@ public final class IndexReplicator implements AutoCloseable {
 
     private long asyncEndLimit(long highWatermark) {
         long limit = highWatermark;
-        for (IndexReplicationState index : indexes) {
+        for (int i = 0; i < indexes.size(); i++) {
+            IndexReplicationState index = indexes.get(i);
             if (index.encoder.isSync()) {
                 long windowEnd = index.healthyWindowEnd();
                 limit = Math.min(limit, windowEnd >= 0 ? windowEnd : index.ackedOffset);
@@ -490,7 +507,8 @@ public final class IndexReplicator implements AutoCloseable {
 
     private long minimumOffset(boolean syncOnly) {
         long minimum = Long.MAX_VALUE;
-        for (IndexReplicationState state : indexes) {
+        for (int i = 0; i < indexes.size(); i++) {
+            IndexReplicationState state = indexes.get(i);
             if (!syncOnly || state.encoder.isSync()) {
                 minimum = Math.min(minimum, state.ackedOffset);
             }
@@ -628,8 +646,7 @@ public final class IndexReplicator implements AutoCloseable {
                     state.ackedOffset,
                     failure);
         }
-        state.retryWindowEndOffset = input.nextOffset();
-        state.retry.onFailure();
+        state.onBuildFailure(input.nextOffset());
         onRetry.run();
     }
 
@@ -639,12 +656,7 @@ public final class IndexReplicator implements AutoCloseable {
             if (closed || state.inFlightWindow != window) {
                 return;
             }
-            state.ackedOffset = window.windowEndOffset;
-            state.inFlightWindow = null;
-            if (state.ackedOffset >= state.retryWindowEndOffset) {
-                state.retryWindowEndOffset = Long.MAX_VALUE;
-            }
-            state.retry.reset();
+            state.onWindowComplete(window.windowEndOffset);
             asyncTurnOwed = state.encoder.isSync();
             state.metrics.onProgress(state.ackedOffset, bytes);
             progressListener.onProgress(getSyncIndexAckedOffset(), getAllIndexAckedOffset());
@@ -670,6 +682,20 @@ public final class IndexReplicator implements AutoCloseable {
             ackedOffset = start;
             this.retry = retry;
             this.metrics = metrics;
+        }
+
+        void onWindowComplete(long endOffset) {
+            ackedOffset = endOffset;
+            inFlightWindow = null;
+            if (ackedOffset >= retryWindowEndOffset) {
+                retryWindowEndOffset = Long.MAX_VALUE;
+            }
+            retry.reset();
+        }
+
+        void onBuildFailure(long endOffset) {
+            retryWindowEndOffset = endOffset;
+            retry.onFailure();
         }
 
         boolean canReuse(ReadResult input) {

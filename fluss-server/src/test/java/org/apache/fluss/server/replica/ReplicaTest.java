@@ -880,7 +880,6 @@ final class ReplicaTest extends ReplicaTestBase {
                 },
                 Duration.ofSeconds(5),
                 "The high watermark did not start the index stall timer");
-        replica.logIfIndexReplicationStalled();
 
         makeKvReplicaAsFollower(replica, INITIAL_LEADER_EPOCH + 1);
         assertThat(replica.tableMetrics().getIndexReplicationMetricGroup("by_b")).isNull();

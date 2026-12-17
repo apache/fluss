@@ -17,14 +17,29 @@
 
 package org.apache.fluss.server.index;
 
+import org.apache.fluss.cluster.Endpoint;
+import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.MetricGroup;
+import org.apache.fluss.metrics.util.NOPMetricsGroup;
 import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.rpc.GatewayClientProxy;
+import org.apache.fluss.rpc.TestingTabletGatewayService;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.ApiVersionsRequest;
+import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.PbPutIndexReqForBucket;
 import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.rpc.messages.PutIndexResponse;
+import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
+import org.apache.fluss.rpc.netty.client.NettyClient;
+import org.apache.fluss.rpc.netty.server.NettyServer;
+import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
@@ -35,6 +50,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.lang.ref.WeakReference;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -50,6 +67,7 @@ import static org.apache.fluss.rpc.protocol.MessageCodec.REQUEST_HEADER_LENGTH;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.addSource;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.createTableMetrics;
 import static org.apache.fluss.server.index.IndexReplicationTestUtils.createWindow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Asynchronous delivery and claim fencing. */
@@ -57,7 +75,7 @@ class IndexSenderTest {
     private static final TableBucket SOURCE = new TableBucket(1L, 0);
     private static final TableBucket TARGET = new TableBucket(2L, 0);
     private static final int REQUEST_TIMEOUT_MS = 30000;
-    private final IndexSendBuffer buffer = new IndexSendBuffer(320);
+    private final IndexSendBuffer buffer = new IndexSendBuffer(4096);
     private final CompletableFuture<Long> completed = new CompletableFuture<>();
 
     private final Gateway gateway = new Gateway();
@@ -122,22 +140,111 @@ class IndexSenderTest {
             }
             worker.join(5000);
             assertThat(worker.isAlive()).isFalse();
+            if (blockRpc) {
+                assertThat(gateway.next().response).isCancelled();
+            }
             assertThat(buffer.budget().reservedBytes()).isZero();
         }
     }
 
     @Test
-    void testCloseReleasesRetiredInflightBatch() throws Exception {
-        try (IndexSender sender = sender(1024, 1024)) {
-            sender.start();
-            IndexReplicationWindow window = publish(1);
-            gateway.next();
-            assertThat(window.tryRetire()).isTrue();
-            buffer.removeWindowBatches(Collections.singleton(window));
-            assertThat(buffer.budget().reservedBytes()).isEqualTo(64);
+    void testTimeoutBeforeHandshakeReleasesPageAndSkipsExpiredRequest() throws Exception {
+        CompletableFuture<Void> checking = new CompletableFuture<>();
+        CompletableFuture<Void> ready = new CompletableFuture<>();
+        CompletableFuture<PutIndexResponse> reply = new CompletableFuture<>();
+        BlockingQueue<Integer> received = new LinkedBlockingQueue<>();
+        TestingTabletGatewayService service =
+                new TestingTabletGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        checking.complete(null);
+                        return ready.thenCompose(v -> super.apiVersions(request));
+                    }
+
+                    @Override
+                    public CompletableFuture<PutIndexResponse> putIndex(PutIndexRequest request) {
+                        received.add(request.getBucketsReqAt(0).getSourceBucketId());
+                        return reply;
+                    }
+                };
+        Configuration conf = new Configuration();
+        MetricGroup metrics = NOPMetricsGroup.newInstance();
+        try (NettyServer server =
+                        new NettyServer(
+                                conf,
+                                Collections.singleton(new Endpoint("localhost", 0, "INTERNAL")),
+                                service,
+                                metrics,
+                                RequestsMetrics.createTabletServerRequestMetrics(metrics));
+                NettyClient client =
+                        new NettyClient(conf, TestingClientMetricGroup.newInstance())) {
+            server.start();
+            int port = server.getBindEndpoints().get(0).getPort();
+            ServerNode node = new ServerNode(1, "localhost", port, ServerType.TABLET_SERVER);
+            TabletServerGateway remote =
+                    GatewayClientProxy.createGatewayProxy(
+                            () -> node, client, TabletServerGateway.class);
+            BlockingQueue<WeakReference<PutIndexRequest>> sent = new LinkedBlockingQueue<>();
+            TabletServerGateway forwarding =
+                    new TestTabletServerGateway(false, Collections.emptySet()) {
+                        @Override
+                        public CompletableFuture<PutIndexResponse> putIndex(
+                                PutIndexRequest request) {
+                            CompletableFuture<PutIndexResponse> response = remote.putIndex(request);
+                            sent.add(new WeakReference<>(request));
+                            return response;
+                        }
+                    };
+            try (IndexSender sender = sender(forwarding, 65536, 65536, 2000)) {
+                sender.start();
+                IndexReplicationWindow old = publishPage(SOURCE);
+                WeakReference<PutIndexRequest> queued = sent.poll(5, TimeUnit.SECONDS);
+                checking.get(5, TimeUnit.SECONDS);
+                assertThat(old.tryRetire()).isTrue();
+                buffer.removeWindowBatches(Collections.singleton(old));
+                assertThat(buffer.budget().reservedBytes()).isEqualTo(4096);
+                waitUntil(
+                        () -> buffer.budget().reservedBytes() == 0,
+                        Duration.ofSeconds(5),
+                        "Page still reserved");
+                awaitRelease(queued);
+                publishPage(new TableBucket(1L, 1));
+                WeakReference<PutIndexRequest> encoded = sent.poll(5, TimeUnit.SECONDS);
+                ready.complete(null);
+                assertThat(received.poll(5, TimeUnit.SECONDS)).isEqualTo(1);
+                awaitRelease(encoded);
+                PutIndexResponse response = new PutIndexResponse();
+                response.addBucketsResp().setIndexBucketId(0);
+                reply.complete(response);
+                assertThat(completed.get(5, TimeUnit.SECONDS)).isEqualTo(4096L);
+                assertThat(received).isEmpty();
+                assertThat(retries).hasValue(0);
+            }
         }
-        assertThat(buffer.budget().reservedBytes()).isZero();
-        assertThat(completed).isNotDone();
+    }
+
+    private IndexReplicationWindow publishPage(TableBucket bucket) {
+        IndexReplicationWindow window =
+                createWindow(bucket, 1, (owner, bytes) -> completed.complete(bytes));
+        try (IndexBufferBudget.Reservation reservation = buffer.budget().newReservation()) {
+            MemorySegmentBytesView page =
+                    new MemorySegmentBytesView(reservation.allocatePage(4096), 0, 4096);
+            buffer.publishWindow(
+                    Collections.singletonList(new IndexBatch(TARGET, page, 4096, window)),
+                    reservation);
+        }
+        return window;
+    }
+
+    private static void awaitRelease(WeakReference<PutIndexRequest> request) throws Exception {
+        waitUntil(
+                () -> {
+                    System.gc();
+                    return request.get() == null;
+                },
+                Duration.ofSeconds(5),
+                "RPC retained the original request");
     }
 
     @Test
@@ -278,16 +385,20 @@ class IndexSenderTest {
     }
 
     private IndexSender sender(long soft, long hard) {
+        return sender(gateway, soft, hard, REQUEST_TIMEOUT_MS);
+    }
+
+    private IndexSender sender(TabletServerGateway target, long soft, long hard, int timeoutMs) {
         return new IndexSender(
                 buffer,
                 (table, bucket) -> OptionalInt.of(1),
-                server -> gateway,
+                server -> target,
                 ignored -> retries.incrementAndGet(),
                 fatal::complete,
                 1,
                 soft,
                 hard,
-                REQUEST_TIMEOUT_MS);
+                timeoutMs);
     }
 
     private IndexReplicationWindow publish(int count) {

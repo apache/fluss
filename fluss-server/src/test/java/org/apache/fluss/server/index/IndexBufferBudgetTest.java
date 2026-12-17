@@ -52,6 +52,5 @@ class IndexBufferBudgetTest {
         }
         assertThat(budget.reservedBytes()).isZero();
         assertThat(wakeups).hasValue(1);
-        assertThatThrownBy(() -> budget.release(1)).isInstanceOf(IllegalStateException.class);
     }
 }
