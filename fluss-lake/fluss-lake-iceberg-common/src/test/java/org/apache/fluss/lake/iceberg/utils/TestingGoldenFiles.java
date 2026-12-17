@@ -52,6 +52,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -64,16 +65,24 @@ import static org.assertj.core.api.Assertions.assertThat;
  * Golden files of the Iceberg serializers. A golden file is the output of a serializer version for
  * a fixed input. It must not change once released, since it guards the state of existing jobs.
  *
+ * <p>Each Iceberg version of the Iceberg lake plugins writes its own golden files of the JSON
+ * versions, since Iceberg versions write the Iceberg objects in the JSON differently. Version 1 is
+ * Java serialization, which only the default Iceberg version writes and reads.
+ *
  * <p>To regenerate the golden files of a serializer test, run it with {@code
- * -Dfluss.iceberg.regenerate-golden-files=true}. Only regenerate a version when its format changes
- * on purpose.
+ * -Dfluss.iceberg.regenerate-golden-files=true} in the module of the Iceberg version that writes
+ * them. Only regenerate a version when its format changes on purpose.
  */
 public class TestingGoldenFiles {
 
     private static final String REGENERATE_PROPERTY = "fluss.iceberg.regenerate-golden-files";
 
-    /** The Iceberg version that wrote the golden files. */
-    private static final String GOLDEN_ICEBERG_VERSION = "1.10.";
+    /** The Iceberg version of the default Iceberg lake plugin. */
+    private static final String DEFAULT_ICEBERG_VERSION = "1.10";
+
+    /** The Iceberg versions that wrote golden files. */
+    private static final List<String> GOLDEN_ICEBERG_VERSIONS =
+            Arrays.asList(DEFAULT_ICEBERG_VERSION, "1.12");
 
     /** The schema of the golden table: a primary key {@code id} and a partition column. */
     private static final Schema SCHEMA =
@@ -104,30 +113,54 @@ public class TestingGoldenFiles {
     private TestingGoldenFiles() {}
 
     /**
-     * Returns whether the golden files should be regenerated. They are only regenerated with the
-     * Iceberg version that wrote them.
+     * Returns whether the golden files should be regenerated. They are only regenerated with an
+     * Iceberg version that writes golden files.
      */
     public static boolean shouldRegenerate() {
         return Boolean.parseBoolean(System.getProperty(REGENERATE_PROPERTY))
                 && isGoldenIcebergVersion();
     }
 
-    /** Returns whether the tests run with the Iceberg version that wrote the golden files. */
+    /** Returns whether the tests run with an Iceberg version that wrote golden files. */
     public static boolean isGoldenIcebergVersion() {
-        return IcebergBuild.version().startsWith(GOLDEN_ICEBERG_VERSION);
+        return GOLDEN_ICEBERG_VERSIONS.contains(runningIcebergVersion());
     }
 
     /**
-     * Returns the first golden file version that the running Iceberg version can read. Version 1 is
-     * Java serialization of the Iceberg classes that wrote it.
+     * Returns the first golden file version that the running Iceberg version can read and write.
+     * Version 1 is Java serialization of the Iceberg classes of the default Iceberg version.
      */
     public static int firstReadableVersion() {
-        return isGoldenIcebergVersion() ? 1 : 2;
+        return runningIcebergVersion().equals(DEFAULT_ICEBERG_VERSION) ? 1 : 2;
     }
 
-    /** Reads the golden file of the given version from the test resources. */
+    /** Reads the golden file of the given version written by the running Iceberg version. */
     public static byte[] read(String dir, int version) throws IOException {
-        String resource = dir + "/" + fileName(version);
+        return read(dir, version, runningIcebergVersion());
+    }
+
+    /**
+     * Reads the golden files of the given version that the running Iceberg version can read, keyed
+     * by the Iceberg version that wrote them. Upgrading the Iceberg plugin is one-way: an Iceberg
+     * version reads the JSON of its own and earlier Iceberg versions, but not of later ones.
+     */
+    public static Map<String, byte[]> readAll(String dir, int version) throws IOException {
+        int running = GOLDEN_ICEBERG_VERSIONS.indexOf(runningIcebergVersion());
+        List<String> readable =
+                running < 0
+                        ? GOLDEN_ICEBERG_VERSIONS
+                        : GOLDEN_ICEBERG_VERSIONS.subList(0, running + 1);
+        Map<String, byte[]> goldenFiles = new LinkedHashMap<>();
+        for (String icebergVersion : readable) {
+            if (version > 1 || icebergVersion.equals(DEFAULT_ICEBERG_VERSION)) {
+                goldenFiles.put(icebergVersion, read(dir, version, icebergVersion));
+            }
+        }
+        return goldenFiles;
+    }
+
+    private static byte[] read(String dir, int version, String icebergVersion) throws IOException {
+        String resource = dir + "/" + fileName(version, icebergVersion);
         try (InputStream in =
                 TestingGoldenFiles.class.getClassLoader().getResourceAsStream(resource)) {
             assertThat(in).as("golden file %s", resource).isNotNull();
@@ -141,11 +174,25 @@ public class TestingGoldenFiles {
         }
     }
 
-    /** Writes the golden file of the given version to the test resources of this module. */
+    /**
+     * Writes the golden file of the given version for the running Iceberg version to the test
+     * resources of fluss-lake-iceberg-common, which the tests of every Iceberg version read.
+     */
     public static void write(String dir, int version, byte[] bytes) throws IOException {
-        Path path = Paths.get("src", "test", "resources", dir);
+        assertThat(version)
+                .as("only Iceberg %s writes version 1", DEFAULT_ICEBERG_VERSION)
+                .isGreaterThanOrEqualTo(firstReadableVersion());
+        // the tests run in the directory of their module, a sibling of fluss-lake-iceberg-common
+        Path path = Paths.get("..", "fluss-lake-iceberg-common", "src", "test", "resources", dir);
         Files.createDirectories(path);
-        Files.write(path.resolve(fileName(version)), bytes);
+        Files.write(path.resolve(fileName(version, runningIcebergVersion())), bytes);
+    }
+
+    /** Returns the major and minor version of the running Iceberg version, like "1.10". */
+    private static String runningIcebergVersion() {
+        String version = IcebergBuild.version();
+        int minorEnd = version.indexOf('.', version.indexOf('.') + 1);
+        return minorEnd < 0 ? version : version.substring(0, minorEnd);
     }
 
     /**
@@ -329,9 +376,17 @@ public class TestingGoldenFiles {
         return Arrays.stream(values).map(CharSequence::toString).collect(Collectors.toList());
     }
 
-    /** Version 1 is Java serialization, later versions are JSON documents. */
-    private static String fileName(int version) {
-        return version == 1 ? "v1.bin" : "v" + version + ".json";
+    /**
+     * Version 1 is Java serialization, later versions are JSON documents. Files of other than the
+     * default Iceberg version are suffixed with their Iceberg version.
+     */
+    private static String fileName(int version, String icebergVersion) {
+        if (version == 1) {
+            return "v1.bin";
+        }
+        String suffix =
+                icebergVersion.equals(DEFAULT_ICEBERG_VERSION) ? "" : "-iceberg-" + icebergVersion;
+        return "v" + version + suffix + ".json";
     }
 
     private static String location(String name) {

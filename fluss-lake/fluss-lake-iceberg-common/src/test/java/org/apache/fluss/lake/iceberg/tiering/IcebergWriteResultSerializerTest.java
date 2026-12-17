@@ -127,25 +127,24 @@ class IcebergWriteResultSerializerTest {
         for (int version = TestingGoldenFiles.firstReadableVersion();
                 version <= serializer.getVersion();
                 version++) {
-            IcebergWriteResult actual =
-                    serializer.deserialize(
-                            version, TestingGoldenFiles.read(WRITE_RESULT_DIR, version));
-            assertWriteResultEquals(actual, expected);
-            if (version < 3) {
-                assertThat(actual.stagedBucket()).isNull();
-            } else {
-                assertThat(actual.stagedBucket())
-                        .usingRecursiveComparison()
-                        .isEqualTo(goldenV3().stagedBucket());
+            for (byte[] golden : TestingGoldenFiles.readAll(WRITE_RESULT_DIR, version).values()) {
+                IcebergWriteResult actual = serializer.deserialize(version, golden);
+                assertWriteResultEquals(actual, expected);
+                if (version < 3) {
+                    assertThat(actual.stagedBucket()).isNull();
+                } else {
+                    assertThat(actual.stagedBucket())
+                            .usingRecursiveComparison()
+                            .isEqualTo(goldenV3().stagedBucket());
+                }
             }
         }
     }
 
     @Test
     void testCurrentVersionMatchesGoldenFile() throws Exception {
-        // other Iceberg versions write the Iceberg objects in the JSON differently
         assumeThat(TestingGoldenFiles.isGoldenIcebergVersion())
-                .as("the golden files were written with another Iceberg version")
+                .as("no golden files were written with this Iceberg version")
                 .isTrue();
         // the current format must not change without bumping the version
         assertThat(serializer.serialize(goldenV3()))

@@ -18,30 +18,27 @@
 
 package org.apache.fluss.lake.iceberg;
 
-import org.apache.fluss.config.Configuration;
-import org.apache.fluss.lake.lakestorage.LakeStorage;
-import org.apache.fluss.lake.lakestorage.LakeStoragePlugin;
+import org.apache.fluss.annotation.Internal;
 
 import org.apache.iceberg.formats.FormatModelRegistry;
 
 /**
- * Iceberg 1.12 implementation of {@link LakeStoragePlugin}. It replaces the class of the same name
- * in fluss-lake-iceberg-common.
+ * The {@link IcebergVersionAdapter} of Iceberg 1.12.
+ *
+ * <p>Iceberg 1.12 is compiled for Java 17, so {@link #initialize()} first checks the Java version.
  */
-public class IcebergLakeStoragePlugin implements LakeStoragePlugin {
-
-    private static final String IDENTIFIER = "iceberg";
+@Internal
+public class Iceberg112Adapter implements IcebergVersionAdapter {
 
     @Override
-    public String identifier() {
-        return IDENTIFIER;
+    public void initialize() {
+        Iceberg112RuntimeCheck.checkJavaVersion();
+        initFormatModelRegistry();
     }
 
     @Override
-    public LakeStorage createLakeStorage(Configuration configuration) {
-        Iceberg112RuntimeCheck.checkJavaVersion();
-        initFormatModelRegistry();
-        return new IcebergLakeStorage(configuration);
+    public boolean canReadJavaSerializedState() {
+        return false;
     }
 
     /**
@@ -52,7 +49,7 @@ public class IcebergLakeStoragePlugin implements LakeStoragePlugin {
     private static void initFormatModelRegistry() {
         Thread thread = Thread.currentThread();
         ClassLoader previous = thread.getContextClassLoader();
-        ClassLoader pluginClassLoader = IcebergLakeStoragePlugin.class.getClassLoader();
+        ClassLoader pluginClassLoader = Iceberg112Adapter.class.getClassLoader();
         thread.setContextClassLoader(pluginClassLoader);
         try {
             Class.forName(FormatModelRegistry.class.getName(), true, pluginClassLoader);

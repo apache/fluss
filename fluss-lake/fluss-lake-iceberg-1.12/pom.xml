@@ -455,8 +455,6 @@
                                     <!-- Replaced by the Iceberg 1.12 classes of this module. -->
                                     <artifact>org.apache.fluss:fluss-lake-iceberg-common</artifact>
                                     <excludes>
-                                        <exclude>org/apache/fluss/lake/iceberg/IcebergLakeStoragePlugin.class</exclude>
-                                        <exclude>org/apache/fluss/lake/iceberg/source/IcebergSplitSerializer.class</exclude>
                                         <exclude>org/apache/fluss/lake/iceberg/tiering/writer/BaseTaskWriterAdapter.class</exclude>
                                     </excludes>
                                 </filter>
