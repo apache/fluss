@@ -117,6 +117,7 @@ import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
 import static org.apache.flink.util.Preconditions.checkArgument;
 import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ALTER_DISALLOW_OPTIONS;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SECONDARY_INDEX_PREFIX;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.supportIndex;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.withIndex;
 import static org.apache.fluss.flink.utils.CatalogExceptionUtils.isPartitionAlreadyExists;
@@ -748,7 +749,8 @@ public class FlinkCatalog extends AbstractCatalog {
             }
             if (key != null
                     && (ALTER_DISALLOW_OPTIONS.contains(key)
-                            || FlinkAggFunctionParser.isIgnoreRetractOption(key))) {
+                            || FlinkAggFunctionParser.isIgnoreRetractOption(key)
+                            || key.startsWith(SECONDARY_INDEX_PREFIX))) {
                 throw new CatalogException(
                         "The option '" + key + "' is not supported to alter yet.");
             }

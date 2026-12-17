@@ -137,6 +137,7 @@ public class FlinkConversions {
         }
 
         Schema schema = tableInfo.getSchema();
+        SecondaryIndexOptions.write(schema, newOptions);
 
         // convert aggregation functions to flink options
         for (Schema.Column column : schema.getColumns()) {
@@ -195,7 +196,10 @@ public class FlinkConversions {
 
     /** Convert Flink's table to Fluss's table. */
     public static TableDescriptor toFlussTable(ResolvedCatalogBaseTable<?> catalogBaseTable) {
-        Configuration flinkTableConf = Configuration.fromMap(catalogBaseTable.getOptions());
+        Map<String, String> options = new HashMap<>(catalogBaseTable.getOptions());
+        Schema.Builder schemBuilder = Schema.newBuilder();
+        SecondaryIndexOptions.extractAndRemove(options, schemBuilder);
+        Configuration flinkTableConf = Configuration.fromMap(options);
         String connector = flinkTableConf.get(CONNECTOR);
         if (!StringUtils.isNullOrWhitespaceOnly(connector)
                 && !FlinkCatalogFactory.IDENTIFIER.equals(connector)) {
@@ -209,8 +213,6 @@ public class FlinkConversions {
 
         ResolvedSchema resolvedSchema = catalogBaseTable.getResolvedSchema();
 
-        // now, build Fluss's table
-        Schema.Builder schemBuilder = Schema.newBuilder();
         if (resolvedSchema.getPrimaryKey().isPresent()) {
             schemBuilder.primaryKey(resolvedSchema.getPrimaryKey().get().getColumns());
         }
