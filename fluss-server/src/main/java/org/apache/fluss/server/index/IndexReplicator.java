@@ -195,21 +195,28 @@ public final class IndexReplicator implements AutoCloseable {
         RetirementResult result;
         try {
             synchronized (lifecycleLock) {
-                if (!closed) {
-                    List<IndexReplicationState> kept = new ArrayList<>();
-                    for (IndexReplicationState state : indexes) {
-                        if (droppedIndexNames.contains(state.encoder.indexTable.getIndexName())) {
-                            state.retired = true;
-                            removed.add(state);
-                        } else {
-                            kept.add(state);
-                        }
+                if (closed) {
+                    return new RetirementResult(true, -1L, -1L);
+                }
+                List<IndexReplicationState> kept = new ArrayList<>();
+                for (IndexReplicationState state : indexes) {
+                    if (droppedIndexNames.contains(state.encoder.indexTable.getIndexName())) {
+                        state.retired = true;
+                        removed.add(state);
+                    } else {
+                        kept.add(state);
                     }
-                    if (!removed.isEmpty()) {
-                        indexes = ImmutableList.copyOf(kept);
-                        retireWindows(removed);
-                        prunePendingRead();
+                }
+                if (!removed.isEmpty()) {
+                    indexes = ImmutableList.copyOf(kept);
+                    if (sourceFailureOffset != NO_SOURCE_FAILURE_OFFSET
+                            && (indexes.isEmpty()
+                                    || getAllIndexAckedOffset() > sourceFailureOffset)) {
+                        sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
+                        sourceRetry.reset();
                     }
+                    retireWindows(removed);
+                    prunePendingRead();
                 }
                 result =
                         new RetirementResult(

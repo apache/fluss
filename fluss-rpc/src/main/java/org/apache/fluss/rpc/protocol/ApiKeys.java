@@ -102,6 +102,7 @@ public enum ApiKeys {
     LAKE_TIERING_HEARTBEAT(1042, 0, 0, PRIVATE),
     CONTROLLED_SHUTDOWN(1043, 0, 0, PRIVATE),
     // Version 1: supports modifying the table distribution's bucket count.
+    // Version 2: supports dropping secondary indexes.
     ALTER_TABLE(1044, 0, 2, PUBLIC),
     DESCRIBE_CLUSTER_CONFIGS(1045, 0, 0, PUBLIC),
     ALTER_CLUSTER_CONFIGS(1046, 0, 0, PUBLIC),

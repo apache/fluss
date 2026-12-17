@@ -947,6 +947,8 @@ final class ReplicaTest extends ReplicaTestBase {
         makeKvReplicaAsFollower(replica, 1);
         assertThat(replica.hasIndexes()).isTrue();
         dropOnlyIndex(replica);
+        replica.updateFollowerWatermarks(0L, 2L);
+        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
         makeKvReplicaAsLeader(replica, 2);
         assertThat(replica.isLeader()).isTrue();
         assertThat(replica.hasIndexes()).isFalse();

@@ -925,7 +925,7 @@ public final class Replica {
 
     private boolean retireIndexes(Schema schema, Set<String> dropped) {
         if (!isLeader()) {
-            return kvWatermarks.onIndexesUpdated(schema, -1L, -1L, -1L);
+            return kvWatermarks.onIndexesUpdated(schema, -1L, -1L);
         }
         long sync = -1L;
         long all = -1L;
@@ -940,8 +940,7 @@ public final class Replica {
             sync = result.syncAckedOffset();
             all = result.allAckedOffset();
         }
-        return kvWatermarks.onIndexesUpdated(
-                schema, sync, all, kvWatermarks.latestSnapshotLogOffset());
+        return kvWatermarks.onIndexesUpdated(schema, sync, all);
     }
 
     private void logTableConfigChanges(TableInfo oldTableInfo, TableInfo newTableInfo) {
