@@ -59,7 +59,8 @@ public class IcebergLakeTieringFactory
         Catalog icebergCatalog = icebergCatalogProvider.get();
         try {
             Table icebergTable = icebergCatalog.loadTable(toIceberg(tableInfo.getLakeTablePath()));
-            IcebergPartitionSpecValidator.validate(icebergTable, tableInfo);
+            IcebergPartitionSpecValidator.validate(
+                    icebergTable.schema(), icebergTable.spec(), tableInfo);
         } finally {
             if (icebergCatalog instanceof AutoCloseable) {
                 IOUtils.closeQuietly(

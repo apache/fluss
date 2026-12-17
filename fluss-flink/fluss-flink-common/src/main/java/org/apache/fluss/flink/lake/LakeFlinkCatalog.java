@@ -197,16 +197,13 @@ public class LakeFlinkCatalog implements AutoCloseable {
                                     factoryInstance, catalogName, catalogProperties);
                 } catch (NoSuchMethodException e) {
                     // Iceberg's Flink 2.x connectors only implement createCatalog(Context).
-                    Method createCatalogMethod =
-                            flinkCatalogFactoryClass.getMethod(
-                                    "createCatalog", CatalogFactory.Context.class);
                     CatalogFactory.Context context =
                             new FactoryUtil.DefaultCatalogContext(
                                     catalogName,
                                     catalogProperties,
                                     new org.apache.flink.configuration.Configuration(),
                                     flinkCatalogFactoryClass.getClassLoader());
-                    return (Catalog) createCatalogMethod.invoke(factoryInstance, context);
+                    return ((CatalogFactory) factoryInstance).createCatalog(context);
                 }
             } catch (Exception e) {
                 throw new RuntimeException(
