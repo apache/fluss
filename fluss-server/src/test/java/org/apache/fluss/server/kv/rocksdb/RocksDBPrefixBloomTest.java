@@ -526,6 +526,8 @@ class RocksDBPrefixBloomTest {
         CompactedKeyEncoder prefixEncoder =
                 new CompactedKeyEncoder(rowType, IntStream.range(0, bucketKeys.size()).toArray());
         Configuration config = new Configuration();
+        // Keep compacted SSTs above the last level for the seek-filter counter.
+        config.set(ConfigOptions.KV_USE_DYNAMIC_LEVEL_SIZE, false);
         config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
         config.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
         byte[] oldKey = encoder.encodeKey(compositeRow("old", 1));
