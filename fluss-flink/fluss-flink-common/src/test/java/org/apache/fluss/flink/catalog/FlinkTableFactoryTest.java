@@ -597,6 +597,40 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
+    @MultiVersionTest
+    void testSecondaryIndexLookupOptions() {
+        Map<String, String> options = getBasicOptionsWithBucketKey();
+        options.put("secondary-index.by_second.columns", "second");
+        options.put("secondary-index.by_second.visibility", "async");
+        int[][] keys = {{1}};
+        FlinkTableSource source =
+                (FlinkTableSource) createTableSource(createBasicSchema(), options);
+        assertThatThrownBy(() -> source.getLookupRuntimeProvider(createLookupContext(keys)))
+                .isInstanceOf(TableException.class)
+                .hasMessageContaining("lookup.allow-async-index");
+
+        options.put("lookup.allow-async-index", "true");
+        FlinkTableSource copy =
+                (FlinkTableSource) createTableSource(createBasicSchema(), options).copy();
+        assertThat(copy.getLookupRuntimeProvider(createLookupContext(keys)))
+                .isInstanceOf(AsyncLookupFunctionProvider.class);
+        assertThat(copy.getPartitionerAdapter()).isEmpty();
+
+        if (supportsLookupCustomShuffle()) {
+            options.put("lookup.cache", "FULL");
+            assertFullCacheRejected(createBasicSchema(), options, keys, "lookup.cache=FULL");
+        }
+        options.remove("lookup.cache");
+        options.put("lookup.insert-if-not-exists", "true");
+        FlinkTableSource inserting =
+                (FlinkTableSource) createTableSource(createBasicSchema(), options);
+        assertThatThrownBy(() -> inserting.getLookupRuntimeProvider(createLookupContext(keys)))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("lookup.insert-if-not-exists")
+                .hasMessageNotContaining("lookup.cache=FULL");
+    }
+
+    @Test
     void testLookupCustomShuffleEligibilityUsesBucketKeys() {
         ResolvedSchema schema = createBasicSchema();
         FlinkTableSource hashDistributedSource =

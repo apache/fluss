@@ -19,8 +19,6 @@ package org.apache.fluss.flink.source.lookup;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
-import org.apache.fluss.client.lookup.Lookup;
-import org.apache.fluss.client.lookup.LookupType;
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.config.Configuration;
@@ -34,6 +32,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.IOUtils;
 
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.functions.AsyncLookupFunction;
@@ -92,8 +91,6 @@ public class FlinkAsyncLookupFunction extends AsyncLookupFunction {
     @Override
     public void open(FunctionContext context) {
         LOG.info("start open ...");
-        connection = ConnectionFactory.createConnection(flussConfig);
-        table = connection.getTable(tablePath);
         lookupRow = new FlinkAsFlussRow();
 
         final RowType outputRowType;
@@ -111,18 +108,23 @@ public class FlinkAsyncLookupFunction extends AsyncLookupFunction {
         flussRowToFlinkRowConverter =
                 new FlussRowToFlinkRowConverter(FlinkConversions.toFlussRowType(outputRowType));
 
-        Lookup lookup = table.newLookup();
-        if (!historicalPartitionFallbackEnabled) {
-            lookup = lookup.disableHistoricalPartitionFallback();
+        try {
+            connection = ConnectionFactory.createConnection(flussConfig);
+            table = connection.getTable(tablePath);
+            lookuper =
+                    lookupNormalizer.createLookuper(
+                            table,
+                            flinkRowType,
+                            insertIfNotExists,
+                            historicalPartitionFallbackEnabled);
+        } catch (Throwable t) {
+            try {
+                close();
+            } catch (Throwable closeFailure) {
+                t.addSuppressed(closeFailure);
+            }
+            throw t;
         }
-        if (lookupNormalizer.getLookupType() == LookupType.PREFIX_LOOKUP) {
-            int[] lookupKeyIndexes = lookupNormalizer.getLookupKeyIndexes();
-            RowType lookupKeyRowType = FlinkUtils.projectRowType(flinkRowType, lookupKeyIndexes);
-            lookup = lookup.lookupBy(lookupKeyRowType.getFieldNames());
-        } else if (insertIfNotExists) {
-            lookup = lookup.enableInsertIfNotExists();
-        }
-        lookuper = lookup.createLookuper();
 
         LOG.info("end open.");
     }
@@ -200,11 +202,11 @@ public class FlinkAsyncLookupFunction extends AsyncLookupFunction {
     @Override
     public void close() throws Exception {
         LOG.info("start close ...");
-        if (table != null) {
-            table.close();
-        }
-        if (connection != null) {
-            connection.close();
+        try {
+            IOUtils.closeAll(table, connection);
+        } finally {
+            table = null;
+            connection = null;
         }
         LOG.info("end close.");
     }

@@ -41,7 +41,15 @@ final class SecondaryIndexOptions {
 
     private SecondaryIndexOptions() {}
 
+    static void read(Map<String, String> options, Schema.Builder builder) {
+        parse(options, builder, false);
+    }
+
     static void extractAndRemove(Map<String, String> options, Schema.Builder builder) {
+        parse(options, builder, true);
+    }
+
+    private static void parse(Map<String, String> options, Schema.Builder builder, boolean remove) {
         // Flink options are unordered. Sort indexes by name and preserve each index's column order.
         Map<String, Map<String, String>> indexes = new TreeMap<>();
         Iterator<Map.Entry<String, String>> entries = options.entrySet().iterator();
@@ -64,7 +72,9 @@ final class SecondaryIndexOptions {
                                 + "'. Expected columns, visibility or bucket.num.");
             }
             indexes.computeIfAbsent(name, ignored -> new HashMap<>()).put(field, entry.getValue());
-            entries.remove();
+            if (remove) {
+                entries.remove();
+            }
         }
         indexes.forEach((name, fields) -> addIndex(builder, name, fields));
     }

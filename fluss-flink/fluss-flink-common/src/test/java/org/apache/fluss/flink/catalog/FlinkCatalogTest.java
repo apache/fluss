@@ -23,8 +23,13 @@ import org.apache.fluss.exception.IllegalConfigurationException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.flink.adapter.CatalogMaterializedTableAdapter;
+import org.apache.fluss.flink.adapter.SchemaAdapter;
 import org.apache.fluss.flink.lake.LakeFlinkCatalog;
+import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
+import org.apache.fluss.flink.utils.FlinkConversions;
 import org.apache.fluss.flink.utils.FlinkConversionsTest;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
@@ -69,6 +74,9 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -77,7 +85,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.stream.Stream;
 
+import static java.util.Arrays.asList;
+import static java.util.Collections.singletonList;
 import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_DATABASE_NAME;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_ENABLED;
@@ -91,6 +103,10 @@ import static org.apache.fluss.flink.utils.CatalogTableTestUtils.addOptions;
 import static org.apache.fluss.flink.utils.CatalogTableTestUtils.checkEqualsIgnoreSchema;
 import static org.apache.fluss.flink.utils.CatalogTableTestUtils.checkEqualsRespectSchema;
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
+import static org.apache.fluss.metadata.IndexType.SECONDARY;
+import static org.apache.fluss.metadata.IndexVisibility.ASYNC;
+import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
+import static org.apache.fluss.types.DataTypes.INT;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -240,6 +256,112 @@ class FlinkCatalogTest {
         if (catalog != null) {
             catalog.close();
         }
+    }
+
+    static Stream<Arguments> secondaryIndexCases() {
+        org.apache.fluss.metadata.Schema overlapping =
+                intSchema("a", "b", "c")
+                        .primaryKey("a", "b")
+                        .index("by_pk", "a", "b")
+                        .index("by_prefix", "a")
+                        .index("by_c", "c")
+                        .index("by_ba", "b", "a")
+                        .build();
+        org.apache.fluss.metadata.Schema partitioned =
+                intSchema("a", "b", "c", "dt")
+                        .primaryKey("a", "b", "dt")
+                        .index("by_c", "c")
+                        .index("by_prefix_dup", "a", "dt")
+                        .build();
+        List<List<String>> visibleIndexes = asList(asList("id"), asList("user_id", "region"));
+        TableDescriptor.Builder composite =
+                TableDescriptor.builder().schema(overlapping).distributedBy(1, "a");
+        TableDescriptor.Builder byDate =
+                TableDescriptor.builder().schema(partitioned).distributedBy(1, "a");
+        return Stream.of(
+                Arguments.of(secondaryIndexTable(false), visibleIndexes),
+                Arguments.of(secondaryIndexTable(true), visibleIndexes),
+                Arguments.of(
+                        indexedTableInfo(composite),
+                        asList(asList("a", "b"), asList("a"), asList("c"), asList("b", "a"))),
+                Arguments.of(
+                        indexedTableInfo(byDate.partitionedBy("dt")),
+                        asList(asList("a", "b", "dt"), asList("a", "dt"), asList("c"))));
+    }
+
+    @ParameterizedTest
+    @MethodSource("secondaryIndexCases")
+    @MultiVersionTest
+    void testSecondaryIndexVisibility(TableInfo info, List<List<String>> indexes) throws Exception {
+        CatalogTable table = getIndexedTable(info);
+        Schema expected = FlinkConversions.toFlinkTable(info).getUnresolvedSchema();
+        if (SchemaAdapter.supportIndex()) {
+            expected = SchemaAdapter.withIndex(expected, indexes);
+        }
+        assertThat(table.getUnresolvedSchema()).isEqualTo(expected);
+    }
+
+    @Test
+    @MultiVersionTest
+    void testSecondaryIndexOptions() throws Exception {
+        CatalogTable table = getIndexedTable(secondaryIndexTable(true));
+        assertThat(table.getOptions())
+                .containsEntry("lookup.allow-async-index", "true")
+                .containsEntry("secondary-index.by_user.columns", "user_id,region")
+                .containsEntry("secondary-index.by_user.visibility", "sync")
+                .containsEntry("secondary-index.by_user_copy.columns", "user_id,region")
+                .containsEntry("secondary-index.by_user_copy.visibility", "sync")
+                .containsEntry("secondary-index.by_region.columns", "region")
+                .containsEntry("secondary-index.by_region.visibility", "async");
+    }
+
+    private static TableInfo secondaryIndexTable(boolean allowAsyncIndex) {
+        org.apache.fluss.metadata.Schema schema =
+                intSchema("id", "user_id", "region")
+                        .primaryKey("id")
+                        .index("by_user", "user_id", "region")
+                        .index("by_user_copy", "user_id", "region")
+                        .index("by_region", SECONDARY, singletonList("region"), ASYNC, null)
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder().schema(schema).distributedBy(1, "id");
+        if (allowAsyncIndex) {
+            builder.customProperty("lookup.allow-async-index", "true");
+        }
+        return indexedTableInfo(builder);
+    }
+
+    private static org.apache.fluss.metadata.Schema.Builder intSchema(String... cols) {
+        org.apache.fluss.metadata.Schema.Builder schema =
+                org.apache.fluss.metadata.Schema.newBuilder();
+        for (String col : cols) {
+            schema.column(col, INT());
+        }
+        return schema;
+    }
+
+    private static TableInfo indexedTableInfo(TableDescriptor.Builder builder) {
+        TablePath path = TablePath.of(DEFAULT_DB, "orders");
+        return TableInfo.of(path, 1L, 1, builder.build(), DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+    }
+
+    static CatalogTable getIndexedTable(TableInfo info) throws TableNotExistException {
+        FlinkCatalog flinkCatalog =
+                new FlinkCatalog(
+                        CATALOG_NAME,
+                        DEFAULT_DB,
+                        "localhost:9123",
+                        Thread.currentThread().getContextClassLoader(),
+                        Collections.emptyMap(),
+                        Collections::emptyMap);
+        flinkCatalog.admin =
+                new TestAdminAdapter() {
+                    @Override
+                    public CompletableFuture<TableInfo> getTableInfo(TablePath tablePath) {
+                        return CompletableFuture.completedFuture(info);
+                    }
+                };
+        return (CatalogTable) flinkCatalog.getTable(new ObjectPath(DEFAULT_DB, "orders"));
     }
 
     @Test
