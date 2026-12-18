@@ -81,6 +81,29 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             @Nullable int[] projectedFields,
             SchemaGetter schemaGetter,
             @Nullable Predicate recordBatchFilter,
+            @Nullable VariantFieldProjection variantProjection) {
+        this(
+                conf,
+                tableInfo,
+                metadataUpdater,
+                clientMetricGroup,
+                remoteFileDownloader,
+                projectedFields,
+                schemaGetter,
+                recordBatchFilter,
+                variantProjection,
+                ReadMode.HIGH_WATERMARK);
+    }
+
+    public LogScannerImpl(
+            Configuration conf,
+            TableInfo tableInfo,
+            MetadataUpdater metadataUpdater,
+            ClientMetricGroup clientMetricGroup,
+            RemoteFileDownloader remoteFileDownloader,
+            @Nullable int[] projectedFields,
+            SchemaGetter schemaGetter,
+            @Nullable Predicate recordBatchFilter,
             @Nullable VariantFieldProjection variantProjection,
             ReadMode readMode) {
         this(

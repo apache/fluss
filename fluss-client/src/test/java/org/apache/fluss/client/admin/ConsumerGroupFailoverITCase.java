@@ -51,7 +51,6 @@ import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
-import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema;
@@ -433,8 +432,7 @@ public class ConsumerGroupFailoverITCase extends ClientToServerITCaseBase {
                                             table.getTableInfo().getSchemaInfo(),
                                             connection.getAdmin()),
                                     null,
-                                    null,
-                                    ReadMode.HIGH_WATERMARK)) {
+                                    null)) {
                         scanner.subscribeFromBeginning(0);
                         scanner.commitSync(initialOffset);
                         CompletableFuture<Exception> callbackError = new CompletableFuture<>();

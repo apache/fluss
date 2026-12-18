@@ -42,7 +42,6 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
-import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.tablet.TabletServer;
@@ -241,8 +240,7 @@ class MetadataUpdaterITCase {
                                         tableInfo.getSchemaInfo(),
                                         connection.getAdmin()),
                                 null,
-                                null,
-                                ReadMode.HIGH_WATERMARK)) {
+                                null)) {
             int bucketCount =
                     cluster.getBucketCountOrElseThrow(
                             TableOrPartition.ofTable(tableInfo.getTableId()));

@@ -32,7 +32,6 @@ import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
-import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.utils.crc.Crc32C;
@@ -116,8 +115,7 @@ class LogScannerImplTest {
                                         metadataUpdater,
                                         conf),
                                 null,
-                                null,
-                                ReadMode.HIGH_WATERMARK)) {
+                                null)) {
             scanner.subscribe(tb.getBucket(), 0L);
             if (pollMode == PollMode.FILTERED_ROWS) {
                 ScanRecords progress =
