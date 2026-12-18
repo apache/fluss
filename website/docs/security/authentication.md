@@ -72,12 +72,12 @@ Unlike `security.sasl.plain.jaas.config`, this option is a [dynamic cluster conf
 ```sql title="Flink SQL"
 -- Add user "bob"
 CALL sys.append_cluster_configs(
-  config_pairs => 'security.sasl.plain.credentials', 'bob:bob-secret'
+  'security.sasl.plain.credentials', 'bob:bob-secret'
 );
 
 -- Remove user "bob" (the supplied secret is ignored, removal matches on the username)
 CALL sys.subtract_cluster_configs(
-  config_pairs => 'security.sasl.plain.credentials', 'bob:any-secret'
+  'security.sasl.plain.credentials', 'bob:any-secret'
 );
 ```
 
