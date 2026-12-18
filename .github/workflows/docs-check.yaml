@@ -45,7 +45,7 @@ jobs:
         run: ./build_versioned_docs.sh
       - name: Setup blog content
         run: ./setup_blog.sh
-      - uses: actions/setup-node@v6
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
       - name: Install dependencies
