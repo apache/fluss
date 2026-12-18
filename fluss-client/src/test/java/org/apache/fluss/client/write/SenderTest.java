@@ -172,12 +172,12 @@ final class SenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReroutesWriteAfterExplicitMissingPartitionResponse(boolean historicalCountKnown)
-            throws Exception {
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void testReroutesWriteAfterExplicitMissingPartitionResponse(
+            boolean historicalCountKnown, boolean partitionRecreated) throws Exception {
         sender.destroyResources();
         TableInfo tableInfo = createHistoricalTableInfo();
-        PhysicalTablePath originalPath = PhysicalTablePath.of(tableInfo.getTablePath(), "20990101");
+        PhysicalTablePath originalPath = PhysicalTablePath.of(tableInfo.getTablePath(), "20000101");
         PhysicalTablePath historicalPath =
                 PhysicalTablePath.of(tableInfo.getTablePath(), HISTORICAL_PARTITION_VALUE);
         TableBucket originalBucket = new TableBucket(tableInfo.getTableId(), 21L, 0);
@@ -207,6 +207,12 @@ final class SenderTest {
                 appendKvRecord(tableInfo, originalPath, 1, metadataUpdater.getCluster());
         // Send the first attempt to the original partition.
         sender.runOnce();
+        assertThat(idempotenceManager.inflightBatchSize(originalBucket)).isOne();
+
+        if (partitionRecreated) {
+            // A later append sees a re-created partition while the first request is in flight.
+            accumulator.routeWritesTo(tableInfo, originalPath, originalPath, 23L);
+        }
 
         TestTabletServerGateway gateway = node1Gateway();
         // The explicit rejection re-enqueues the batch and invalidates the original metadata.

@@ -609,7 +609,6 @@ public final class RecordAccumulator {
                         writeBatches.get(originalPath),
                         "Write target for %s must exist.",
                         originalPath);
-        long originalPartitionId;
         synchronized (writeTarget) {
             if (writeTarget.isHistoricalWriteTarget()) {
                 writeTarget.partitionId = historicalPartitionId;
@@ -617,14 +616,12 @@ public final class RecordAccumulator {
             }
             // New appends observe the historical route and are marked as historical. Existing
             // queued batches are converted below before the Sender can drain again.
-            originalPartitionId =
-                    writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
+            writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
         }
         // The caller has confirmed that no request to the original target remains in flight.
         // Convert every queued bucket under its deque lock so append and drain cannot observe a
         // batch between detaching its original idempotence state and marking it as historical.
-        for (Map.Entry<Integer, Deque<WriteBatch>> entry : writeTarget.batches.entrySet()) {
-            Deque<WriteBatch> deque = entry.getValue();
+        for (Deque<WriteBatch> deque : writeTarget.batches.values()) {
             synchronized (deque) {
                 for (WriteBatch batch : deque) {
                     if (idempotenceManager.idempotenceEnabled() && batch.hasBatchSequence()) {
@@ -632,12 +629,7 @@ public final class RecordAccumulator {
                             idempotenceManager.preventWriterIdRecovery();
                         }
                         idempotenceManager.removeInFlightBatch(
-                                new ReadyWriteBatch(
-                                        new TableBucket(
-                                                batch.tableId(),
-                                                originalPartitionId,
-                                                entry.getKey()),
-                                        batch));
+                                new ReadyWriteBatch(batch.sequencedBucket(), batch));
                         batch.resetWriterState(NO_WRITER_ID, NO_BATCH_SEQUENCE);
                     }
                     batch.rerouteToHistoricalPartition();
@@ -1936,18 +1928,12 @@ public final class RecordAccumulator {
          * Atomically switches the target path and partition ID to the historical partition.
          *
          * <p>This method must be called while the current target is still the original partition.
-         * The returned original partition ID is used to detach queued batches from their original
-         * idempotence state before rerouting them.
          */
-        private synchronized long switchToHistoricalTarget(
+        private synchronized void switchToHistoricalTarget(
                 PhysicalTablePath historicalPath, long historicalPartitionId) {
-            long originalPartitionId =
-                    checkNotNull(
-                            partitionId,
-                            "Original partition ID must be resolved before rerouting.");
+            checkNotNull(partitionId, "Original partition ID must be resolved before rerouting.");
             targetPath = historicalPath;
             partitionId = historicalPartitionId;
-            return originalPartitionId;
         }
     }
 }
