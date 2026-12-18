@@ -92,7 +92,7 @@ import static org.apache.fluss.utils.ExceptionUtils.findThrowable;
 public class PushdownUtils {
     private static final Logger LOG = LoggerFactory.getLogger(PushdownUtils.class);
 
-    private static final int MAX_LIMIT_PUSHDOWN = 2048;
+    public static final int MAX_LIMIT_PUSHDOWN = 2048;
 
     /** Extract field equality information from expressions. */
     public static List<FieldEqual> extractFieldEquals(

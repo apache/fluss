@@ -19,6 +19,7 @@ package org.apache.fluss.flink.source;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.utils.FlinkConversions;
+import org.apache.fluss.flink.utils.PushdownUtils;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -37,46 +38,118 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 
 import static org.apache.flink.table.api.DataTypes.BOOLEAN;
+import static org.apache.flink.table.api.DataTypes.DECIMAL;
 import static org.apache.flink.table.api.DataTypes.INT;
 import static org.apache.flink.table.api.DataTypes.STRING;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class IndexFlinkTableSourceTest {
-    private final Schema schema =
-            Schema.newBuilder()
-                    .column("id", DataTypes.INT())
-                    .column("pt", DataTypes.STRING())
-                    .column("v", DataTypes.STRING())
-                    .primaryKey("id", "pt")
-                    .index("idx", "v")
-                    .build();
-    private final TableInfo owner =
-            TableInfo.of(
-                    TablePath.of("db", "orders"),
-                    1,
-                    1,
-                    TableDescriptor.builder()
-                            .schema(schema)
-                            .distributedBy(2)
-                            .partitionedBy("pt")
-                            .build()
-                            .withReplicationFactor(1),
-                    "/data",
-                    1,
-                    2);
+    private static TableInfo createOwner(org.apache.fluss.types.DataType valueType) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.STRING())
+                        .column("v", valueType)
+                        .primaryKey("id", "pt")
+                        .index("idx", "v")
+                        .build();
+        return TableInfo.of(
+                TablePath.of("db", "orders"),
+                1,
+                1,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(2)
+                        .partitionedBy("pt")
+                        .build()
+                        .withReplicationFactor(1),
+                "/data",
+                1,
+                2);
+    }
+
+    private final TableInfo owner = createOwner(DataTypes.STRING());
     private final IndexTableInfo index =
             IndexTableInfo.derive(
-                    owner, schema.getIndexes().get(0), 2, 2, Collections.emptyMap(), null);
+                    owner,
+                    owner.getSchema().getIndexes().get(0),
+                    2,
+                    2,
+                    Collections.emptyMap(),
+                    null);
     private final RowType output =
             FlinkConversions.toFlinkRowType(index.getRowType().project(new int[] {0, 2, 3}));
     private final IndexFlinkTableSource source =
             new IndexFlinkTableSource(new Configuration(), owner, index, output);
+
+    @Test
+    void testDecimalLookup() {
+        TableInfo decimalOwner = createOwner(DataTypes.DECIMAL(10, 2));
+        IndexTableInfo decimalIndex =
+                IndexTableInfo.derive(
+                        decimalOwner,
+                        decimalOwner.getSchema().getIndexes().get(0),
+                        2,
+                        2,
+                        Collections.emptyMap(),
+                        null);
+        IndexFlinkTableSource decimalSource =
+                new IndexFlinkTableSource(
+                        new Configuration(),
+                        decimalOwner,
+                        decimalIndex,
+                        FlinkConversions.toFlinkRowType(
+                                decimalIndex.getRowType().project(new int[] {0, 2, 3})));
+        ResolvedExpression exact = decimalEquality("1.5");
+        assertThat(
+                        decimalSource
+                                .applyFilters(Collections.singletonList(exact))
+                                .getAcceptedFilters())
+                .containsExactly(exact);
+        assertThat(
+                        decimalSource
+                                .createSource()
+                                .decodeLookupRow(decimalIndex)
+                                .getDecimal(0, 10, 2)
+                                .toBigDecimal())
+                .isEqualTo(new BigDecimal("1.50"));
+        for (String value : Arrays.asList("1.555", "100000000.00")) {
+            ResolvedExpression residual = decimalEquality(value);
+            assertThat(
+                            decimalSource
+                                    .applyFilters(Collections.singletonList(residual))
+                                    .getRemainingFilters())
+                    .containsExactly(residual);
+            assertThat(decimalSource.createSource().splits(2))
+                    .hasOnlyElementsOfType(IndexSource.IndexBucketSplit.class);
+        }
+    }
+
+    private static ResolvedExpression decimalEquality(String value) {
+        return CallExpression.permanent(
+                BuiltInFunctionDefinitions.EQUALS,
+                Arrays.asList(
+                        new FieldReferenceExpression("v", DECIMAL(10, 2), 0, 0),
+                        new ValueLiteralExpression(new BigDecimal(value))),
+                BOOLEAN());
+    }
+
+    @Test
+    void testBucketScanLimitPushdown() {
+        source.applyLimit(0);
+        assertThat(source.createSource().splits(2)).isEmpty();
+        source.applyLimit(PushdownUtils.MAX_LIMIT_PUSHDOWN);
+        assertThat(source.createSource().getLimit()).isEqualTo(PushdownUtils.MAX_LIMIT_PUSHDOWN);
+        source.applyLimit(PushdownUtils.MAX_LIMIT_PUSHDOWN + 1L);
+        assertThat(source.createSource().getLimit()).isEqualTo(-1L);
+    }
 
     @Test
     void testProjectionAndLookup() {
@@ -123,7 +196,7 @@ class IndexFlinkTableSourceTest {
                 InstantiationUtil.deserializeObject(
                         InstantiationUtil.serializeObject(source.createSource()),
                         getClass().getClassLoader());
-        assertThat(restored.decodePrefix(index).getString(0).toString()).isEqualTo("blue");
+        assertThat(restored.decodeLookupRow(index).getString(0).toString()).isEqualTo("blue");
         assertThat(restored.splits(2))
                 .hasSize(1)
                 .hasOnlyElementsOfType(IndexSource.IndexLookupSplit.class);

@@ -26,6 +26,7 @@ import org.apache.fluss.flink.source.BinlogFlinkTableSource;
 import org.apache.fluss.flink.source.BucketsFlinkTableSource;
 import org.apache.fluss.flink.source.ChangelogFlinkTableSource;
 import org.apache.fluss.flink.source.FlinkTableSource;
+import org.apache.fluss.flink.source.IndexesFlinkTableSource;
 import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkFullCacheLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkLookupFunction;
@@ -733,6 +734,20 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
+    void testStreamingIndexesSource() {
+        Configuration config = new Configuration();
+        config.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
+        assertThat(
+                        createTableSource(
+                                ObjectIdentifier.of("default", "default", "tbl$indexes"),
+                                createBasicSchema(),
+                                getBasicOptions(),
+                                Collections.emptyMap(),
+                                config))
+                .isInstanceOf(IndexesFlinkTableSource.class);
+    }
+
+    @Test
     void testIndexVirtualTableRestrictions() {
         for (String name : new String[] {"tbl$indexes", "tbl$index$indexes"}) {
             ObjectIdentifier identifier = ObjectIdentifier.of("default", "default", name);
@@ -741,17 +756,6 @@ abstract class FlinkTableFactoryTest {
                     .isInstanceOf(UnsupportedOperationException.class);
             Configuration config = new Configuration();
             config.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
-            assertThatThrownBy(
-                            () ->
-                                    createTableSource(
-                                            identifier,
-                                            createBasicSchema(),
-                                            options,
-                                            Collections.emptyMap(),
-                                            config))
-                    .isInstanceOf(ValidationException.class)
-                    .hasStackTraceContaining("batch execution");
-            config.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
             options.put("scan.startup.mode", "latest");
             assertThatThrownBy(
                             () ->

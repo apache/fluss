@@ -28,6 +28,7 @@ import org.apache.fluss.flink.utils.PushdownUtils;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
@@ -43,11 +44,13 @@ import org.apache.flink.table.expressions.ResolvedExpression;
 import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.DataType;
+import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -68,7 +71,7 @@ public final class IndexFlinkTableSource
     private final RowType output;
     private final int[] dataProjection;
     private int[] projection;
-    @Nullable private byte[] encodedPrefixRow;
+    @Nullable private byte[] encodedLookupRow;
     private boolean hasRemainingFilters;
     private long limit = -1;
 
@@ -132,7 +135,7 @@ public final class IndexFlinkTableSource
 
     @Override
     public Result applyFilters(List<ResolvedExpression> filters) {
-        encodedPrefixRow = null;
+        encodedLookupRow = null;
         hasRemainingFilters = !filters.isEmpty();
         Map<Integer, LogicalType> types = new HashMap<>();
         Map<Integer, Integer> keyPositions = new HashMap<>();
@@ -161,9 +164,21 @@ public final class IndexFlinkTableSource
                 if (values[keyPos] != null) {
                     return Result.of(Collections.emptyList(), filters);
                 }
-                values[keyPos] = match.equalValue;
+                Object value = match.equalValue;
+                if (value instanceof Decimal) {
+                    DecimalType targetType = (DecimalType) types.get(match.fieldIndex);
+                    BigDecimal bd = ((Decimal) value).toBigDecimal();
+                    Decimal converted =
+                            Decimal.fromBigDecimal(
+                                    bd, targetType.getPrecision(), targetType.getScale());
+                    if (converted == null || converted.toBigDecimal().compareTo(bd) != 0) {
+                        return Result.of(Collections.emptyList(), filters);
+                    }
+                    value = converted;
+                }
+                values[keyPos] = value;
             }
-            encodedPrefixRow = encodePrefix(GenericRow.of(values));
+            encodedLookupRow = encodeLookupRow(GenericRow.of(values));
             hasRemainingFilters = !remaining.isEmpty();
             return Result.of(accepted, remaining);
         }
@@ -178,12 +193,12 @@ public final class IndexFlinkTableSource
                 .anyMatch(IndexFlinkTableSource::containsNullLiteral);
     }
 
-    private byte[] encodePrefix(GenericRow prefix) {
+    private byte[] encodeLookupRow(GenericRow lookupRow) {
         try (CompactedRowEncoder encoder =
-                new CompactedRowEncoder(IndexSource.prefixTypes(index))) {
+                new CompactedRowEncoder(IndexSource.lookupKeyTypes(index))) {
             encoder.startNewRow();
-            for (int pos = 0; pos < prefix.getFieldCount(); pos++) {
-                encoder.encodeField(pos, prefix.getField(pos));
+            for (int pos = 0; pos < lookupRow.getFieldCount(); pos++) {
+                encoder.encodeField(pos, lookupRow.getField(pos));
             }
             CompactedRow row = encoder.finishRow();
             byte[] bytes = new byte[row.getSizeInBytes()];
@@ -219,8 +234,14 @@ public final class IndexFlinkTableSource
                 config,
                 index,
                 projection,
-                encodedPrefixRow,
-                limit == 0 || (encodedPrefixRow == null && !hasRemainingFilters) ? limit : -1,
+                encodedLookupRow,
+                limit == 0
+                                || (limit > 0
+                                        && limit <= PushdownUtils.MAX_LIMIT_PUSHDOWN
+                                        && encodedLookupRow == null
+                                        && !hasRemainingFilters)
+                        ? limit
+                        : -1,
                 context == null ? InternalTypeInfo.of(type) : context.createTypeInformation(type));
     }
 
@@ -228,7 +249,7 @@ public final class IndexFlinkTableSource
     public IndexFlinkTableSource copy() {
         IndexFlinkTableSource copy = new IndexFlinkTableSource(config, owner, index, output);
         copy.projection = projection;
-        copy.encodedPrefixRow = encodedPrefixRow;
+        copy.encodedLookupRow = encodedLookupRow;
         copy.hasRemainingFilters = hasRemainingFilters;
         copy.limit = limit;
         return copy;

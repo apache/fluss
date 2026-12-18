@@ -436,6 +436,8 @@ public final class Cluster {
     public Optional<Integer> getBucketCount(TableOrPartition tableOrPartition) {
         Integer count = bucketCountByTableOrPartition.get(tableOrPartition);
         if (count == null && tableOrPartition.getPartitionId() == null) {
+            // A physical index table ID has its bucket count in IndexMetadata, not in
+            // bucketCountByTableOrPartition.
             return getIndexMetadata(tableOrPartition.getTableId())
                     .map(IndexMetadata::getBucketCount);
         }

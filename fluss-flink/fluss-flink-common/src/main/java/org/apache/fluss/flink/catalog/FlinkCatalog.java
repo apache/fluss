@@ -25,6 +25,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.adapter.CatalogTableAdapter;
+import org.apache.fluss.flink.catalog.ParsedTableName.TableType;
 import org.apache.fluss.flink.functions.bitmap.RbAndAggFunction;
 import org.apache.fluss.flink.functions.bitmap.RbAndFunction;
 import org.apache.fluss.flink.functions.bitmap.RbAndNotFunction;
@@ -497,40 +498,28 @@ public class FlinkCatalog extends AbstractCatalog {
     @Override
     public CatalogBaseTable getTable(ObjectPath objectPath)
             throws TableNotExistException, CatalogException {
-        // may be should be as a datalake table
         String tableName = objectPath.getObjectName();
-
-        // Check if this is a Fluss virtual table. Lake table routing takes precedence so that,
-        // for example, "orders$lake$buckets" is delegated to the lake catalog.
-        String suffix = indexSuffix(tableName);
-        if (suffix != null) {
-            return getVirtualIndexTable(objectPath, suffix);
+        ParsedTableName parsed = ParsedTableName.parse(tableName);
+        if (parsed.isIndexVirtualTable()) {
+            return getVirtualIndexTable(objectPath, parsed);
         }
-        if (tableName.endsWith(CHANGELOG_TABLE_SUFFIX) && !isLakeTableName(tableName)) {
-            return getVirtualChangelogTable(objectPath);
-        } else if (tableName.endsWith(BINLOG_TABLE_SUFFIX) && !isLakeTableName(tableName)) {
-            return getVirtualBinlogTable(objectPath);
-        } else if (tableName.endsWith(BUCKETS_TABLE_SUFFIX) && !isLakeTableName(tableName)) {
-            return getVirtualBucketsTable(objectPath);
+        if (parsed.getTableType() == TableType.CHANGELOG) {
+            return getVirtualChangelogTable(objectPath, parsed.getBaseTableName());
+        } else if (parsed.getTableType() == TableType.BINLOG) {
+            return getVirtualBinlogTable(objectPath, parsed.getBaseTableName());
+        } else if (parsed.getTableType() == TableType.BUCKETS) {
+            return getVirtualBucketsTable(objectPath, parsed.getBaseTableName());
         }
 
-        TablePath tablePath = toPhysicalTablePath(objectPath);
+        TablePath tablePath = TablePath.of(objectPath.getDatabaseName(), parsed.getBaseTableName());
         try {
             TableInfo tableInfo;
-            if (isLakeTableName(tableName)) {
-                TablePath flussTablePath =
-                        TablePath.of(
-                                objectPath.getDatabaseName(),
-                                tableName.split("\\" + LAKE_TABLE_SPLITTER)[0]);
-                tableInfo = admin.getTableInfo(flussTablePath).get();
+            if (parsed.getTableType() == TableType.LAKE) {
+                tableInfo = admin.getTableInfo(tablePath).get();
                 // we need to make sure the table enable datalake
                 if (!tableInfo.getTableConfig().isDataLakeEnabled()) {
                     throw new UnsupportedOperationException(
-                            String.format(
-                                    "Table %s is not datalake enabled.",
-                                    TablePath.of(
-                                            objectPath.getDatabaseName(),
-                                            tableName.split("\\" + LAKE_TABLE_SPLITTER)[0])));
+                            String.format("Table %s is not datalake enabled.", tablePath));
                 }
                 TablePath lakeTablePath = tableInfo.getLakeTablePath();
                 String lakeObjectName =
@@ -548,7 +537,7 @@ public class FlinkCatalog extends AbstractCatalog {
                                 getLakeCatalogProperties());
                 return withResolvedLakeTablePath(
                         lakeTable,
-                        flussTablePath,
+                        tablePath,
                         lakeTablePath,
                         tableInfo.getTableConfig().getDataLakeBranch().orElse(null));
             } else {
@@ -661,17 +650,16 @@ public class FlinkCatalog extends AbstractCatalog {
     @Override
     public boolean tableExists(ObjectPath objectPath) throws CatalogException {
         // For Fluss virtual tables, check if the base physical table exists.
-        TablePath tablePath = toPhysicalTablePath(objectPath);
+        ParsedTableName parsed = ParsedTableName.parse(objectPath.getObjectName());
+        TablePath tablePath = toPhysicalTablePath(objectPath, parsed);
         try {
-            String suffix = indexSuffix(objectPath.getObjectName());
-            if (suffix != null && !suffix.equals(INDEXES_TABLE_SUFFIX)) {
-                String name = suffix.substring(INDEX_TABLE_SPLITTER.length());
+            if (parsed.getTableType() == TableType.INDEX) {
                 return admin.getTableInfo(tablePath).get().getSchema().getIndexes().stream()
-                        .anyMatch(index -> index.getIndexName().equals(name));
+                        .anyMatch(index -> index.getIndexName().equals(parsed.getIndexName()));
             }
             return admin.tableExists(tablePath).get();
         } catch (Exception e) {
-            if (indexSuffix(objectPath.getObjectName()) != null
+            if (parsed.getTableType() == TableType.INDEX
                     && isTableNotExist(ExceptionUtils.stripExecutionException(e))) {
                 return false;
             }
@@ -818,17 +806,21 @@ public class FlinkCatalog extends AbstractCatalog {
             throws TableNotExistException, TableNotPartitionedException,
                     PartitionSpecInvalidException, CatalogException {
 
-        if (indexSuffix(objectPath.getObjectName()) != null) {
+        ParsedTableName parsed = ParsedTableName.parse(objectPath.getObjectName());
+        if (parsed.isIndexVirtualTable()) {
+            if (!tableExists(objectPath)) {
+                throw new TableNotExistException(getName(), objectPath);
+            }
             throw new TableNotPartitionedException(getName(), objectPath);
         }
         // TODO lake table should support.
-        if (isLakeTableName(objectPath.getObjectName())) {
+        if (parsed.getTableType() == TableType.LAKE) {
             return Collections.emptyList();
         }
 
         try {
             // For virtual tables, list partitions of the base physical table.
-            TablePath tablePath = toPhysicalTablePath(objectPath);
+            TablePath tablePath = toPhysicalTablePath(objectPath, parsed);
             List<PartitionInfo> partitionInfos;
             if (catalogPartitionSpec != null) {
                 Map<String, String> partitionSpec = catalogPartitionSpec.getPartitionSpec();
@@ -1099,23 +1091,12 @@ public class FlinkCatalog extends AbstractCatalog {
      * Resolves the physical {@link TablePath} for a virtual table or a {@code $stream} read of the
      * base table.
      */
-    private TablePath toPhysicalTablePath(ObjectPath objectPath) {
-        String tableName = objectPath.getObjectName();
-        if (isLakeTableName(tableName)) {
-            return TablePath.of(objectPath.getDatabaseName(), tableName);
-        } else if (indexSuffix(tableName) != null) {
-            tableName = tableName.substring(0, tableName.indexOf('$'));
-        } else if (tableName.endsWith(CHANGELOG_TABLE_SUFFIX)) {
-            tableName =
-                    tableName.substring(0, tableName.length() - CHANGELOG_TABLE_SUFFIX.length());
-        } else if (tableName.endsWith(BINLOG_TABLE_SUFFIX)) {
-            tableName = tableName.substring(0, tableName.length() - BINLOG_TABLE_SUFFIX.length());
-        } else if (tableName.endsWith(BUCKETS_TABLE_SUFFIX)) {
-            tableName = tableName.substring(0, tableName.length() - BUCKETS_TABLE_SUFFIX.length());
-        } else if (tableName.endsWith(STREAM_TABLE_SUFFIX)) {
-            tableName = tableName.substring(0, tableName.length() - STREAM_TABLE_SUFFIX.length());
-        }
-        return TablePath.of(objectPath.getDatabaseName(), tableName);
+    private TablePath toPhysicalTablePath(ObjectPath objectPath, ParsedTableName parsed) {
+        return TablePath.of(
+                objectPath.getDatabaseName(),
+                parsed.getTableType() == TableType.LAKE
+                        ? objectPath.getObjectName()
+                        : parsed.getBaseTableName());
     }
 
     /** Returns whether the given path refers to a read-only Fluss virtual table. */
@@ -1125,35 +1106,11 @@ public class FlinkCatalog extends AbstractCatalog {
 
     /** Returns whether the name explicitly selects the Fluss side of a table. */
     static boolean isStreamTableName(String tableName) {
-        return !isLakeTableName(tableName) && tableName.endsWith(STREAM_TABLE_SUFFIX);
-    }
-
-    static boolean isLakeTableName(String tableName) {
-        int sep = tableName.indexOf('$');
-        return sep > 0 && tableName.startsWith(LAKE_TABLE_SPLITTER, sep);
-    }
-
-    @Nullable
-    static String indexSuffix(String tableName) {
-        int separator = tableName.indexOf('$');
-        if (separator <= 0 || isLakeTableName(tableName)) {
-            return null;
-        }
-        String suffix = tableName.substring(separator);
-        return suffix.equals(INDEXES_TABLE_SUFFIX)
-                        || (suffix.startsWith(INDEX_TABLE_SPLITTER)
-                                && suffix.length() > INDEX_TABLE_SPLITTER.length()
-                                && suffix.indexOf('$', INDEX_TABLE_SPLITTER.length()) < 0)
-                ? suffix
-                : null;
+        return ParsedTableName.parse(tableName).getTableType() == TableType.STREAM;
     }
 
     static boolean isVirtualTableName(String tableName) {
-        return !isLakeTableName(tableName)
-                && (indexSuffix(tableName) != null
-                        || tableName.endsWith(CHANGELOG_TABLE_SUFFIX)
-                        || tableName.endsWith(BINLOG_TABLE_SUFFIX)
-                        || tableName.endsWith(BUCKETS_TABLE_SUFFIX));
+        return ParsedTableName.parse(tableName).isVirtualTable();
     }
 
     private void rejectVirtualTableMutation(ObjectPath objectPath, String operation) {
@@ -1281,13 +1238,8 @@ public class FlinkCatalog extends AbstractCatalog {
     /**
      * Creates a virtual $changelog table by modifying the base table's to include metadata columns.
      */
-    private CatalogBaseTable getVirtualChangelogTable(ObjectPath objectPath)
+    private CatalogBaseTable getVirtualChangelogTable(ObjectPath objectPath, String baseTableName)
             throws TableNotExistException, CatalogException {
-        // Extract the base table name (remove $changelog suffix)
-        String virtualTableName = objectPath.getObjectName();
-        String baseTableName =
-                virtualTableName.substring(
-                        0, virtualTableName.length() - CHANGELOG_TABLE_SUFFIX.length());
 
         // Get the base table
         ObjectPath baseObjectPath = new ObjectPath(objectPath.getDatabaseName(), baseTableName);
@@ -1361,13 +1313,8 @@ public class FlinkCatalog extends AbstractCatalog {
      * Creates a virtual $binlog table by modifying the base table's schema to include metadata
      * columns and nested before/after ROW fields.
      */
-    private CatalogBaseTable getVirtualBinlogTable(ObjectPath objectPath)
+    private CatalogBaseTable getVirtualBinlogTable(ObjectPath objectPath, String baseTableName)
             throws TableNotExistException, CatalogException {
-        // Extract the base table name (remove $binlog suffix)
-        String virtualTableName = objectPath.getObjectName();
-        String baseTableName =
-                virtualTableName.substring(
-                        0, virtualTableName.length() - BINLOG_TABLE_SUFFIX.length());
 
         // Get the base table
         ObjectPath baseObjectPath = new ObjectPath(objectPath.getDatabaseName(), baseTableName);
@@ -1462,12 +1409,12 @@ public class FlinkCatalog extends AbstractCatalog {
         return builder.build();
     }
 
-    private CatalogBaseTable getVirtualIndexTable(ObjectPath path, String suffix)
+    private CatalogBaseTable getVirtualIndexTable(ObjectPath path, ParsedTableName parsed)
             throws TableNotExistException {
         try {
-            TableInfo owner = admin.getTableInfo(toPhysicalTablePath(path)).get();
+            TableInfo owner = admin.getTableInfo(toPhysicalTablePath(path, parsed)).get();
             Schema.Builder schema = Schema.newBuilder();
-            if (suffix.equals(INDEXES_TABLE_SUFFIX)) {
+            if (parsed.getTableType() == TableType.INDEXES) {
                 schema.column("index_name", STRING().notNull())
                         .column("index_type", STRING().notNull())
                         .column("columns", DataTypes.ARRAY(STRING().notNull()).notNull())
@@ -1475,7 +1422,7 @@ public class FlinkCatalog extends AbstractCatalog {
                         .column("bucket_count", INT().notNull())
                         .column("index_table_id", BIGINT().notNull());
             } else {
-                String indexName = suffix.substring(INDEX_TABLE_SPLITTER.length());
+                String indexName = parsed.getIndexName();
                 org.apache.fluss.metadata.Schema.Index declaration =
                         owner.getSchema().getIndexes().stream()
                                 .filter(candidate -> indexName.equals(candidate.getIndexName()))
@@ -1511,12 +1458,8 @@ public class FlinkCatalog extends AbstractCatalog {
     }
 
     /** Creates a read-only virtual table exposing the current bucket metadata snapshot. */
-    private CatalogBaseTable getVirtualBucketsTable(ObjectPath objectPath)
+    private CatalogBaseTable getVirtualBucketsTable(ObjectPath objectPath, String baseTableName)
             throws TableNotExistException, CatalogException {
-        String virtualTableName = objectPath.getObjectName();
-        String baseTableName =
-                virtualTableName.substring(
-                        0, virtualTableName.length() - BUCKETS_TABLE_SUFFIX.length());
         ObjectPath baseObjectPath = new ObjectPath(objectPath.getDatabaseName(), baseTableName);
 
         try {

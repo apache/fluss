@@ -148,8 +148,8 @@ public abstract class SecondaryIndexVirtualTableITCase extends FlinkTestBase {
         assertThatThrownBy(() -> env.executeSql("SHOW PARTITIONS " + data))
                 .hasStackTraceContaining("partitioned");
         TableEnvironment streaming = environment(EnvironmentSettings.inStreamingMode());
-        assertThatThrownBy(() -> streaming.executeSql("SELECT * FROM " + data))
-                .hasStackTraceContaining("batch execution");
+        assertThat(query(streaming, "SELECT index_name, bucket_count FROM `" + name + "$indexes`"))
+                .containsExactly(Row.of("indexes", 2));
         try (Table table = conn.getTable(path)) {
             UpsertWriter writer = table.newUpsert().createWriter();
             writer.upsert(row(1, 3)).get();
@@ -164,6 +164,8 @@ public abstract class SecondaryIndexVirtualTableITCase extends FlinkTestBase {
                 () ->
                         assertThat(query(env, "SELECT * FROM " + data))
                                 .containsExactlyInAnyOrder(Row.of(7, 1), Row.of(7, 2)));
+        assertThat(query(streaming, "SELECT * FROM " + data))
+                .containsExactlyInAnyOrder(Row.of(7, 1), Row.of(7, 2));
         assertThat(query(env, "SELECT id FROM " + data + " WHERE v=7"))
                 .containsExactlyInAnyOrder(Row.of(1), Row.of(2));
         assertThat(query(env, "SELECT id FROM " + data + " LIMIT 1")).hasSize(1);

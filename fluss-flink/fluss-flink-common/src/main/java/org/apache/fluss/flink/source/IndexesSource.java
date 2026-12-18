@@ -20,6 +20,7 @@ package org.apache.fluss.flink.source;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -63,6 +64,8 @@ final class IndexesSource
                 ResultTypeQueryable<RowData> {
 
     private static final long serialVersionUID = 1L;
+    private static final CompletableFuture<Void> AVAILABLE =
+            CompletableFuture.completedFuture(null);
 
     private final TablePath path;
     private final Configuration config;
@@ -112,8 +115,9 @@ final class IndexesSource
     }
 
     private List<RowData> load() {
-        try (Connection connection = ConnectionFactory.createConnection(config)) {
-            TableInfo owner = connection.getAdmin().getTableInfo(path).get();
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Admin admin = connection.getAdmin()) {
+            TableInfo owner = admin.getTableInfo(path).get();
             List<RowData> rows = new ArrayList<>();
             for (Schema.Index index : owner.getSchema().getIndexes()) {
                 IndexMetadata metadata =
@@ -237,26 +241,22 @@ final class IndexesSource
 
         @Override
         public InputStatus pollNext(ReaderOutput<RowData> output) {
-            if (currentSplit == null) {
-                return noMoreSplits ? InputStatus.END_OF_INPUT : InputStatus.NOTHING_AVAILABLE;
-            }
-
-            if (rows == null) {
-                rows = load();
-            }
-
-            if (currentSplit.nextRow >= rows.size()) {
+            if (currentSplit != null) {
+                if (rows == null) {
+                    rows = load();
+                }
+                if (currentSplit.nextRow < rows.size()) {
+                    output.collect(rows.get(currentSplit.nextRow));
+                    currentSplit.advance();
+                    return InputStatus.MORE_AVAILABLE;
+                }
                 currentSplit = null;
                 rows = null;
                 if (!noMoreSplits) {
                     availability = new CompletableFuture<>();
                 }
-                return noMoreSplits ? InputStatus.END_OF_INPUT : InputStatus.NOTHING_AVAILABLE;
             }
-
-            output.collect(rows.get(currentSplit.nextRow));
-            currentSplit.advance();
-            return InputStatus.MORE_AVAILABLE;
+            return noMoreSplits ? InputStatus.END_OF_INPUT : InputStatus.NOTHING_AVAILABLE;
         }
 
         @Override
@@ -268,7 +268,7 @@ final class IndexesSource
 
         @Override
         public CompletableFuture<Void> isAvailable() {
-            return availability;
+            return currentSplit != null || noMoreSplits ? AVAILABLE : availability;
         }
 
         @Override

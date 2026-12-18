@@ -26,6 +26,7 @@ import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
+import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.DefaultValueRecordBatch;
 import org.apache.fluss.record.ValueRecord;
@@ -80,7 +81,6 @@ public final class KvBatchScanner implements BatchScanner {
 
     private final TablePath tablePath;
     private final TableBucket bucket;
-    private final boolean indexTable;
     private final SchemaGetter schemaGetter;
     private final MetadataUpdater metadataUpdater;
     private final int targetSchemaId;
@@ -107,7 +107,6 @@ public final class KvBatchScanner implements BatchScanner {
             int batchSizeBytes,
             @Nullable int[] projectedColumns) {
         this.tablePath = tableInfo.getTablePath();
-        this.indexTable = tableInfo.isIndexTable();
         this.bucket = tableBucket;
         this.schemaGetter = schemaGetter;
         this.metadataUpdater = metadataUpdater;
@@ -277,14 +276,17 @@ public final class KvBatchScanner implements BatchScanner {
         // restarting here would silently swap the RocksDB snapshot, breaking snapshot isolation.
         if (error == Errors.NOT_LEADER_OR_FOLLOWER) {
             try {
-                if (indexTable) {
-                    metadataUpdater.invalidPhysicalTableBucketMeta(
-                            metadataUpdater.getPhysicalTablePathByIds(
-                                    Collections.singleton(bucket.getTableId()), null));
-                    metadataUpdater.updateTableOrPartitionMetadata(tablePath, null);
-                } else {
-                    metadataUpdater.checkAndUpdateMetadata(tablePath, bucket);
-                }
+                Long partitionId = bucket.getPartitionId();
+                metadataUpdater.invalidPhysicalTableBucketMeta(
+                        partitionId == null
+                                ? metadataUpdater.getPhysicalTablePathByIds(
+                                        Collections.singleton(bucket.getTableId()), null)
+                                : metadataUpdater.getPhysicalTablePathByIds(
+                                        null,
+                                        Collections.singleton(
+                                                new TablePartition(
+                                                        bucket.getTableId(), partitionId))));
+                metadataUpdater.updateTableOrPartitionMetadata(tablePath, partitionId);
             } catch (Exception refreshFailure) {
                 LOG.debug(
                         "Metadata refresh after NotLeaderOrFollower failed for bucket {}.",

@@ -112,15 +112,6 @@ public class LimitBatchScanner implements BatchScanner {
                         .setLimit(limit);
 
         metadataUpdater.checkAndUpdateMetadata(tableInfo.getTablePath(), tableBucket);
-        Cluster cluster = metadataUpdater.getCluster();
-        if (tableBucket.getPartitionId() != null) {
-            limitScanRequest.setPartitionId(tableBucket.getPartitionId());
-        }
-        cluster.getBucketCount(
-                        TableOrPartition.of(tableBucket.getTableId(), tableBucket.getPartitionId()))
-                .ifPresent(limitScanRequest::setRoutingBucketCount);
-
-        // because that rocksdb is not suitable to projection, thus do it in client.
         int leader = metadataUpdater.leaderFor(tableInfo.getTablePath(), tableBucket);
         TabletServerGateway gateway = metadataUpdater.newTabletServerClientForNode(leader);
         if (gateway == null) {
@@ -128,6 +119,13 @@ public class LimitBatchScanner implements BatchScanner {
             throw new LeaderNotAvailableException(
                     "Server " + leader + " is not found in metadata cache.");
         }
+        Cluster cluster = metadataUpdater.getCluster();
+        if (tableBucket.getPartitionId() != null) {
+            limitScanRequest.setPartitionId(tableBucket.getPartitionId());
+        }
+        cluster.getBucketCount(
+                        TableOrPartition.of(tableBucket.getTableId(), tableBucket.getPartitionId()))
+                .ifPresent(limitScanRequest::setRoutingBucketCount);
         this.scanFuture = gateway.limitScan(limitScanRequest);
 
         this.kvFormat = tableInfo.getTableConfig().getKvFormat();

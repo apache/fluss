@@ -20,6 +20,7 @@ package org.apache.fluss.flink.source;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.lookup.Lookup;
 import org.apache.fluss.client.table.FlussTable;
 import org.apache.fluss.client.table.scanner.Scan;
@@ -69,13 +70,15 @@ final class IndexSource
         implements Source<RowData, IndexSource.Split, List<IndexSource.Split>>,
                 ResultTypeQueryable<RowData> {
     private static final long serialVersionUID = 1L;
+    private static final CompletableFuture<Void> AVAILABLE =
+            CompletableFuture.completedFuture(null);
     private final Configuration config;
     private final TablePath path;
     private final String name;
     private final long ownerId;
     private final long indexId;
     private final int[] projection;
-    @Nullable private final byte[] encodedPrefixRow;
+    @Nullable private final byte[] encodedLookupRow;
     private final long limit;
     private final TypeInformation<RowData> type;
 
@@ -83,7 +86,7 @@ final class IndexSource
             Configuration config,
             IndexTableInfo info,
             int[] projection,
-            @Nullable byte[] encodedPrefixRow,
+            @Nullable byte[] encodedLookupRow,
             long limit,
             TypeInformation<RowData> type) {
         this.config = config;
@@ -92,7 +95,7 @@ final class IndexSource
         this.ownerId = info.getMainTableId();
         this.indexId = info.getTableId();
         this.projection = projection;
-        this.encodedPrefixRow = encodedPrefixRow;
+        this.encodedLookupRow = encodedLookupRow;
         this.limit = limit;
         this.type = type;
     }
@@ -107,20 +110,20 @@ final class IndexSource
         return Boundedness.BOUNDED;
     }
 
-    static DataType[] prefixTypes(TableInfo index) {
+    static DataType[] lookupKeyTypes(TableInfo index) {
         return index.getRowType()
                 .project(index.getBucketKeys())
                 .getFieldTypes()
                 .toArray(new DataType[0]);
     }
 
-    InternalRow decodePrefix(TableInfo index) {
-        return new CompactedRowDecoder(prefixTypes(index)).decode(encodedPrefixRow);
+    InternalRow decodeLookupRow(TableInfo index) {
+        return new CompactedRowDecoder(lookupKeyTypes(index)).decode(encodedLookupRow);
     }
 
-    private IndexTableInfo validate(Connection connection) {
+    private IndexTableInfo validate(Connection connection, Admin admin) {
         try {
-            TableInfo owner = connection.getAdmin().getTableInfo(path).get();
+            TableInfo owner = admin.getTableInfo(path).get();
             if (owner.getTableId() == ownerId) {
                 IndexTableInfo index = IndexFlinkTableSource.resolve(connection, owner, name);
                 if (index.getTableId() == indexId) {
@@ -138,15 +141,20 @@ final class IndexSource
     @Override
     public SplitEnumerator<Split, List<Split>> createEnumerator(
             SplitEnumeratorContext<Split> context) throws Exception {
-        try (Connection connection = ConnectionFactory.createConnection(config)) {
-            return new Enumerator(context, splits(validate(connection).getNumBuckets()));
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Admin admin = connection.getAdmin()) {
+            return new Enumerator(context, splits(validate(connection, admin).getNumBuckets()));
         }
+    }
+
+    long getLimit() {
+        return limit;
     }
 
     List<Split> splits(int buckets) {
         List<Split> splits = new ArrayList<>();
         if (limit != 0) {
-            if (encodedPrefixRow != null) {
+            if (encodedLookupRow != null) {
                 splits.add(new IndexLookupSplit());
             } else {
                 for (int bucket = 0; bucket < buckets; bucket++) {
@@ -160,8 +168,9 @@ final class IndexSource
     @Override
     public SplitEnumerator<Split, List<Split>> restoreEnumerator(
             SplitEnumeratorContext<Split> context, List<Split> checkpoint) throws Exception {
-        try (Connection connection = ConnectionFactory.createConnection(config)) {
-            validate(connection);
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Admin admin = connection.getAdmin()) {
+            validate(connection, admin);
             return new Enumerator(context, checkpoint);
         }
     }
@@ -171,35 +180,43 @@ final class IndexSource
         return new Reader(context);
     }
 
-    static class Split implements SourceSplit {
-        final int bucket;
+    abstract static class Split implements SourceSplit {
         long position;
 
-        private Split(int bucket) {
-            this.bucket = bucket;
+        abstract Split copy();
+    }
+
+    static final class IndexLookupSplit extends Split {
+        @Override
+        public String splitId() {
+            return "lookup";
         }
 
         @Override
-        public String splitId() {
-            return bucket < 0 ? "lookup" : "bucket-" + bucket;
-        }
-
-        private Split copy() {
-            Split copy = bucket < 0 ? new IndexLookupSplit() : new IndexBucketSplit(bucket);
+        Split copy() {
+            Split copy = new IndexLookupSplit();
             copy.position = position;
             return copy;
         }
     }
 
-    static final class IndexLookupSplit extends Split {
-        IndexLookupSplit() {
-            super(-1);
-        }
-    }
-
     static final class IndexBucketSplit extends Split {
+        final int bucket;
+
         IndexBucketSplit(int bucket) {
-            super(bucket);
+            this.bucket = bucket;
+        }
+
+        @Override
+        public String splitId() {
+            return "bucket-" + bucket;
+        }
+
+        @Override
+        Split copy() {
+            Split copy = new IndexBucketSplit(bucket);
+            copy.position = position;
+            return copy;
         }
     }
 
@@ -241,16 +258,81 @@ final class IndexSource
         public void close() {}
     }
 
+    private interface IndexSplitReader extends AutoCloseable {
+        /** Returns the next batch, or null when this split is exhausted. */
+        @Nullable
+        CloseableIterator<InternalRow> readBatch() throws Exception;
+    }
+
+    private final class LookupSplitReader implements IndexSplitReader {
+        private final FlussTable table;
+        private boolean consumed;
+
+        private LookupSplitReader(FlussTable table) {
+            this.table = table;
+        }
+
+        @Override
+        @Nullable
+        public CloseableIterator<InternalRow> readBatch() throws Exception {
+            if (consumed) {
+                return null;
+            }
+            TableInfo info = table.getTableInfo();
+            Lookup lookup = table.newLookup();
+            if (!info.getBucketKeys().equals(info.getPhysicalPrimaryKeys())) {
+                lookup = lookup.lookupBy(info.getBucketKeys());
+            }
+            consumed = true;
+            ProjectedRow projected = ProjectedRow.from(projection);
+            return CloseableIterator.wrap(
+                    lookup
+                            .createLookuper()
+                            .lookup(decodeLookupRow(info))
+                            .get()
+                            .getRowList()
+                            .stream()
+                            .<InternalRow>map(projected::replaceRow)
+                            .iterator());
+        }
+
+        @Override
+        public void close() {}
+    }
+
+    private final class BucketSplitReader implements IndexSplitReader {
+        private final BatchScanner scanner;
+
+        private BucketSplitReader(FlussTable table, int bucket) throws Exception {
+            Scan scan = table.newScan().project(projection);
+            if (limit > 0) {
+                scan = scan.limit((int) Math.min(Integer.MAX_VALUE, limit));
+            }
+            scanner = scan.createBatchScanner(new TableBucket(indexId, bucket));
+        }
+
+        @Override
+        @Nullable
+        public CloseableIterator<InternalRow> readBatch() throws Exception {
+            return scanner.pollBatch(Duration.ofMillis(100));
+        }
+
+        @Override
+        public void close() throws Exception {
+            scanner.close();
+        }
+    }
+
     private final class Reader implements SourceReader<RowData, Split> {
         private final SourceReaderContext context;
         private final Deque<Split> pending = new ArrayDeque<>();
-        private final ProjectedRow projected = ProjectedRow.from(projection);
         private CompletableFuture<Void> available = new CompletableFuture<>();
         private boolean finished;
         private FlussConnection connection;
+        private Admin admin;
         private FlussTable table;
         private FlussRowToFlinkRowConverter converter;
-        private BatchScanner scanner;
+        private IndexSplitReader splitReader;
         private CloseableIterator<InternalRow> rows;
         private long skip;
 
@@ -260,15 +342,18 @@ final class IndexSource
 
         @Override
         public void start() {
-            connection = (FlussConnection) ConnectionFactory.createConnection(config);
             try {
-                IndexTableInfo info = validate(connection);
+                connection = (FlussConnection) ConnectionFactory.createConnection(config);
+                admin = connection.getAdmin();
+                IndexTableInfo info = validate(connection, admin);
                 table = new FlussTable(connection, path, info);
                 converter = new FlussRowToFlinkRowConverter(info.getRowType().project(projection));
                 requestSplitIfNeeded();
             } catch (RuntimeException | Error e) {
                 IOUtils.closeQuietly(table);
+                IOUtils.closeQuietly(admin);
                 IOUtils.closeQuietly(connection);
+                clearResources();
                 throw e;
             }
         }
@@ -280,48 +365,28 @@ final class IndexSource
             }
         }
 
-        private void open(Split split) throws Exception {
-            skip = split.position;
-            if (split instanceof IndexLookupSplit) {
-                TableInfo info = table.getTableInfo();
-                Lookup lookup = table.newLookup();
-                if (!info.getBucketKeys().equals(info.getPhysicalPrimaryKeys())) {
-                    lookup = lookup.lookupBy(info.getBucketKeys());
-                }
-                rows =
-                        CloseableIterator.wrap(
-                                lookup.createLookuper()
-                                        .lookup(decodePrefix(info))
-                                        .get()
-                                        .getRowList()
-                                        .iterator());
-            } else {
-                Scan scan = table.newScan().project(projection);
-                if (limit > 0) {
-                    scan = scan.limit((int) Math.min(Integer.MAX_VALUE, limit));
-                }
-                scanner = scan.createBatchScanner(new TableBucket(indexId, split.bucket));
-                rows = CloseableIterator.emptyIterator();
-            }
-        }
-
         @Override
         public InputStatus pollNext(ReaderOutput<RowData> output) throws Exception {
             Split split = pending.peek();
             if (split == null) {
                 return finished ? InputStatus.END_OF_INPUT : InputStatus.NOTHING_AVAILABLE;
             }
-            if (rows == null) {
-                open(split);
+            if (splitReader == null) {
+                skip = split.position;
+                splitReader =
+                        split instanceof IndexLookupSplit
+                                ? new LookupSplitReader(table)
+                                : new BucketSplitReader(table, ((IndexBucketSplit) split).bucket);
             }
-            if (!rows.hasNext()) {
-                rows.close();
-                rows = scanner == null ? null : scanner.pollBatch(Duration.ofMillis(100));
+            if (rows == null || !rows.hasNext()) {
+                if (rows != null) {
+                    rows.close();
+                    rows = null;
+                }
+                rows = splitReader.readBatch();
                 if (rows == null) {
-                    if (scanner != null) {
-                        scanner.close();
-                        scanner = null;
-                    }
+                    splitReader.close();
+                    splitReader = null;
                     pending.remove();
                     requestSplitIfNeeded();
                 }
@@ -331,9 +396,7 @@ final class IndexSource
             if (skip > 0) {
                 skip--;
             } else {
-                output.collect(
-                        converter.toFlinkRowData(
-                                scanner == null ? projected.replaceRow(row) : row));
+                output.collect(converter.toFlinkRowData(row));
                 split.position++;
             }
             return InputStatus.MORE_AVAILABLE;
@@ -348,7 +411,7 @@ final class IndexSource
 
         @Override
         public CompletableFuture<Void> isAvailable() {
-            return available;
+            return !pending.isEmpty() || finished ? AVAILABLE : available;
         }
 
         @Override
@@ -365,7 +428,19 @@ final class IndexSource
 
         @Override
         public void close() throws Exception {
-            IOUtils.closeAll(rows, scanner, table, connection);
+            try {
+                IOUtils.closeAll(rows, splitReader, table, admin, connection);
+            } finally {
+                clearResources();
+            }
+        }
+
+        private void clearResources() {
+            rows = null;
+            splitReader = null;
+            table = null;
+            admin = null;
+            connection = null;
         }
     }
 
@@ -380,6 +455,7 @@ final class IndexSource
     }
 
     private static final class SplitSerializer implements SimpleVersionedSerializer<Split> {
+        private static final int LOOKUP_SPLIT_MARKER = -1;
         private static final int SIZE = Integer.BYTES + Long.BYTES;
 
         @Override
@@ -389,7 +465,11 @@ final class IndexSource
 
         @Override
         public byte[] serialize(Split split) {
-            return ByteBuffer.allocate(SIZE).putInt(split.bucket).putLong(split.position).array();
+            int bucket =
+                    split instanceof IndexLookupSplit
+                            ? LOOKUP_SPLIT_MARKER
+                            : ((IndexBucketSplit) split).bucket;
+            return ByteBuffer.allocate(SIZE).putInt(bucket).putLong(split.position).array();
         }
 
         @Override
@@ -399,7 +479,10 @@ final class IndexSource
             }
             ByteBuffer input = ByteBuffer.wrap(bytes);
             int bucket = input.getInt();
-            Split split = bucket < 0 ? new IndexLookupSplit() : new IndexBucketSplit(bucket);
+            Split split =
+                    bucket == LOOKUP_SPLIT_MARKER
+                            ? new IndexLookupSplit()
+                            : new IndexBucketSplit(bucket);
             split.position = input.getLong();
             return split;
         }
