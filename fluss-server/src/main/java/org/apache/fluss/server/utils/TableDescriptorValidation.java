@@ -621,7 +621,7 @@ public class TableDescriptorValidation {
     }
 
     private static void checkKvValueLayout(Configuration tableConf, boolean hasKvState) {
-        boolean rowTtlEnabled = new TableConfig(tableConf).getKvTTL().isPresent();
+        boolean rowTtlEnabled = new TableConfig(tableConf).getKvStateTTL().isPresent();
         boolean deletionVectors =
                 tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
         String ttlOption =

@@ -107,7 +107,8 @@ class DedupLogTableITCase extends ClientToServerITCaseBase {
                                 .build(),
                         false);
         try (Table table = conn.getTable(path)) {
-            assertThat(table.getTableInfo().isStatisticsEnabled()).isTrue();
+            assertThat(table.getTableInfo().isStatisticsEnabled()).isFalse();
+            assertThat(table.getTableInfo().getStatsIndexMapping()).isEmpty();
             flushRows(table.newAppend().createWriter(), row(1));
         }
 

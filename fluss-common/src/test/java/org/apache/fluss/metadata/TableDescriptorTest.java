@@ -434,7 +434,12 @@ class TableDescriptorTest {
 
     @Test
     void testDescriptorRoundTripPreservesDedupKeysWithoutPrimaryKey() throws Exception {
-        TableDescriptor descriptor = dedupTable("tenant, id").build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schemaBuilder().build())
+                        .deduplicateBy("tenant", "id")
+                        .build();
+        assertThat(descriptor).isEqualTo(dedupTable("tenant,id").build());
         TableDescriptor restored = TableDescriptor.fromJsonBytes(descriptor.toJsonBytes());
 
         assertThat(restored).isEqualTo(descriptor);
@@ -452,7 +457,25 @@ class TableDescriptorTest {
     }
 
     @Test
+    void testBuilderReusePreservesDedupDistribution() {
+        TableDescriptor.Builder builder = dedupTable("dt, id").partitionedBy("dt");
+        TableDescriptor first = builder.build();
+        builder.partitionedBy().property(ConfigOptions.TABLE_DEDUP_KEYS, "tenant").build();
+
+        assertThat(first.getDedupKeys()).containsExactly("dt", "id");
+        assertThat(first.getPartitionKeys()).containsExactly("dt");
+        assertThat(first.getBucketKeys()).containsExactly("id");
+        assertThat(TableDescriptor.fromJsonBytes(first.toJsonBytes())).isEqualTo(first);
+    }
+
+    @Test
     void testRejectsInvalidDedupKeys() {
+        assertThatThrownBy(
+                        () ->
+                                TableDescriptor.builder()
+                                        .deduplicateBy(Collections.singletonList("tenant,id")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("tenant,id");
         assertThatThrownBy(() -> dedupTable("payload").build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Deduplication key column 'payload' must be NOT NULL.");
