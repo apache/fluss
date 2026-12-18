@@ -18,6 +18,7 @@
 package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
@@ -80,6 +81,42 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     private volatile long logOffsetOfLatestSnapshot;
 
     private volatile long snapshotSize;
+
+    @VisibleForTesting
+    KvTabletSnapshotTarget(
+            TableBucket tableBucket,
+            CompletedKvSnapshotCommitter completedKvSnapshotCommitter,
+            ZooKeeperClient zooKeeperClient,
+            RocksIncrementalSnapshot rocksIncrementalSnapshot,
+            FsPath remoteKvTabletDir,
+            Executor ioExecutor,
+            CloseableRegistry cancelStreamRegistry,
+            SequenceIDCounter snapshotIdCounter,
+            Supplier<TabletState> tabletStateSupplier,
+            Consumer<Long> updateMinRetainOffset,
+            int bucketLeaderEpoch,
+            Supplier<Integer> coordinatorEpochSupplier,
+            long logOffsetOfLatestSnapshot,
+            long snapshotSize)
+            throws IOException {
+        this(
+                tableBucket,
+                completedKvSnapshotCommitter,
+                zooKeeperClient,
+                rocksIncrementalSnapshot,
+                remoteKvTabletDir,
+                (int) ConfigOptions.REMOTE_FS_WRITE_BUFFER_SIZE.defaultValue().getBytes(),
+                ioExecutor,
+                cancelStreamRegistry,
+                snapshotIdCounter,
+                tabletStateSupplier,
+                updateMinRetainOffset,
+                () -> -1L,
+                bucketLeaderEpoch,
+                coordinatorEpochSupplier,
+                logOffsetOfLatestSnapshot,
+                snapshotSize);
+    }
 
     public KvTabletSnapshotTarget(
             TableBucket tableBucket,
