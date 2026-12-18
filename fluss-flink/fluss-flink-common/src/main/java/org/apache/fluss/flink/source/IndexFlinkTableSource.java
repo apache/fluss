@@ -40,6 +40,7 @@ import org.apache.flink.table.connector.source.abilities.SupportsFilterPushDown;
 import org.apache.flink.table.connector.source.abilities.SupportsLimitPushDown;
 import org.apache.flink.table.connector.source.abilities.SupportsProjectionPushDown;
 import org.apache.flink.table.expressions.ResolvedExpression;
+import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.DataType;
 import org.apache.flink.table.types.logical.LogicalType;
@@ -142,9 +143,13 @@ public final class IndexFlinkTableSource
         }
         List<ResolvedExpression> accepted = new ArrayList<>();
         List<ResolvedExpression> remaining = new ArrayList<>();
+        List<ResolvedExpression> candidates = new ArrayList<>();
+        for (ResolvedExpression filter : filters) {
+            (containsNullLiteral(filter) ? remaining : candidates).add(filter);
+        }
         List<PushdownUtils.FieldEqual> matches =
                 PushdownUtils.extractFieldEquals(
-                        filters,
+                        candidates,
                         types,
                         accepted,
                         remaining,
@@ -163,6 +168,14 @@ public final class IndexFlinkTableSource
             return Result.of(accepted, remaining);
         }
         return Result.of(Collections.emptyList(), filters);
+    }
+
+    private static boolean containsNullLiteral(ResolvedExpression expression) {
+        if (expression instanceof ValueLiteralExpression) {
+            return ((ValueLiteralExpression) expression).isNull();
+        }
+        return expression.getResolvedChildren().stream()
+                .anyMatch(IndexFlinkTableSource::containsNullLiteral);
     }
 
     private byte[] encodePrefix(GenericRow prefix) {

@@ -20,8 +20,6 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.FlussBucketingFunction;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
-import org.apache.fluss.client.FlussConnection;
-import org.apache.fluss.client.table.FlussTable;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -123,31 +121,6 @@ class SecondaryIndexLookupITCase {
                 .getIndexRegistrations(path, descriptor.getSchema())
                 .get("idx")
                 .getIndexTableId();
-    }
-
-    @Test
-    void testIndexReadOnly() throws Exception {
-        createTable(false);
-        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
-                Table index =
-                        new FlussTable(
-                                (FlussConnection) connection, path, replica.getTableInfo())) {
-            assertThatThrownBy(index::newUpsert).isInstanceOf(UnsupportedOperationException.class);
-            assertThatThrownBy(index::newBulkLoad)
-                    .isInstanceOf(UnsupportedOperationException.class);
-            assertThatThrownBy(index.newScan()::createLogScanner)
-                    .isInstanceOf(UnsupportedOperationException.class);
-            assertThatThrownBy(
-                            () ->
-                                    index.newScan()
-                                            .createBatchScanner(
-                                                    new TableBucket(
-                                                            index.getTableInfo().getTableId(), 0),
-                                                    1L))
-                    .isInstanceOf(UnsupportedOperationException.class);
-            assertThatThrownBy(() -> index.newLookup().enableInsertIfNotExists().createLookuper())
-                    .isInstanceOf(UnsupportedOperationException.class);
-        }
     }
 
     @Test

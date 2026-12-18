@@ -158,7 +158,7 @@ public class PushdownUtils {
             Map<Integer, LogicalType> fieldIndexToType,
             ValueConversion valueConversion) {
         int columnIndex = fieldsRef.getFieldIndex();
-        if (fieldIndexToType.containsKey(columnIndex) && !valueLiteral.isNull()) {
+        if (fieldIndexToType.containsKey(columnIndex)) {
             LogicalType expectedType = fieldIndexToType.get(columnIndex);
             if (expectedType.getTypeRoot()
                     != valueLiteral.getOutputDataType().getLogicalType().getTypeRoot()) {

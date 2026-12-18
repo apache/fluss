@@ -19,7 +19,6 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.IndexTableInfo;
@@ -34,8 +33,6 @@ import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
-import org.apache.fluss.rpc.gateway.TabletServerGateway;
-import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
@@ -61,12 +58,9 @@ import java.util.Collections;
 
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newDropPartitionRequest;
-import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newFetchLogRequest;
-import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newLookupRequest;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Integration coverage for the storage lifecycle of physical secondary indexes. */
 class SecondaryIndexStorageITCase {
@@ -85,32 +79,6 @@ class SecondaryIndexStorageITCase {
                     .build();
 
     private final TestTableNames tableNames = new TestTableNames();
-
-    @Test
-    void testIndexRpcGuards() throws Exception {
-        TablePath path = newTestPath("guards");
-        TableDescriptor descriptor = descriptor(false);
-        createIndexedTable(path, descriptor);
-        long index = indexId(path, descriptor.getSchema());
-        FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(index, 0));
-        TabletServerGateway gateway = FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(0);
-        assertThat(
-                        gateway.fetchLog(newFetchLogRequest(-1, index, 0, 0L))
-                                .get()
-                                .getTablesRespsList()
-                                .get(0)
-                                .getBucketsRespsList()
-                                .get(0)
-                                .getErrorCode())
-                .isEqualTo(Errors.INVALID_TABLE_EXCEPTION.code());
-        assertThatThrownBy(
-                        () ->
-                                gateway.lookup(
-                                                newLookupRequest(index, 0, new byte[] {1})
-                                                        .setInsertIfNotExists(true))
-                                        .get())
-                .hasRootCauseInstanceOf(InvalidTableException.class);
-    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})

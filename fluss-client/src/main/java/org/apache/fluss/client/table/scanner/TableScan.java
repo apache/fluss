@@ -173,9 +173,6 @@ public class TableScan implements Scan {
 
     @Override
     public LogScanner createLogScanner() {
-        if (tableInfo.isIndexTable()) {
-            throw new UnsupportedOperationException("Index tables do not support log scans.");
-        }
         if (limit != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -261,9 +258,6 @@ public class TableScan implements Scan {
 
     @Override
     public BatchScanner createBatchScanner(TableBucket tableBucket, long snapshotId) {
-        if (tableInfo.isIndexTable()) {
-            throw new UnsupportedOperationException("Index tables do not support snapshot scans.");
-        }
         checkNoVariantProjection();
         if (recordBatchFilter != null) {
             throw new UnsupportedOperationException(

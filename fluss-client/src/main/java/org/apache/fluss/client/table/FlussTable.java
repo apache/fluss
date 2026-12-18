@@ -30,12 +30,17 @@ import org.apache.fluss.client.table.writer.TableAppend;
 import org.apache.fluss.client.table.writer.TableBulkLoad;
 import org.apache.fluss.client.table.writer.TableUpsert;
 import org.apache.fluss.client.table.writer.Upsert;
-import org.apache.fluss.metadata.FixedSchemaGetter;
+import org.apache.fluss.exception.SchemaNotExistException;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 
+import java.util.concurrent.CompletableFuture;
+
 import static org.apache.fluss.utils.Preconditions.checkState;
+import static org.apache.fluss.utils.concurrent.FutureUtils.completedExceptionally;
 
 /**
  * The base impl of {@link Table}.
@@ -58,7 +63,7 @@ public class FlussTable implements Table {
         this.hasPrimaryKey = tableInfo.hasPrimaryKey();
         this.schemaGetter =
                 tableInfo.isIndexTable()
-                        ? new FixedSchemaGetter(tableInfo.getSchemaId(), tableInfo.getSchema())
+                        ? new IndexSchemaGetter(tableInfo.getSchemaInfo())
                         : new ClientSchemaGetter(
                                 tablePath, tableInfo.getSchemaInfo(), conn.getAdmin());
     }
@@ -89,7 +94,6 @@ public class FlussTable implements Table {
 
     @Override
     public Upsert newUpsert() {
-        checkWritable();
         checkState(
                 hasPrimaryKey,
                 "Table %s is not a Primary Key Table and doesn't support UpsertWriter.",
@@ -99,7 +103,6 @@ public class FlussTable implements Table {
 
     @Override
     public BulkLoad newBulkLoad() {
-        checkWritable();
         return new TableBulkLoad(
                 tablePath,
                 tableInfo.getTableId(),
@@ -113,9 +116,41 @@ public class FlussTable implements Table {
         schemaGetter.release();
     }
 
-    private void checkWritable() {
-        if (tableInfo.isIndexTable()) {
-            throw new UnsupportedOperationException("Index tables are read-only.");
+    /** Index schemas are derived locally; the catalog path resolves to the owner. */
+    private static final class IndexSchemaGetter implements SchemaGetter {
+        private final SchemaInfo info;
+
+        private IndexSchemaGetter(SchemaInfo info) {
+            this.info = info;
         }
+
+        @Override
+        public Schema getSchema(int schemaId) {
+            if (schemaId != info.getSchemaId()) {
+                throw new SchemaNotExistException("Unknown schema ID: " + schemaId);
+            }
+            return info.getSchema();
+        }
+
+        @Override
+        public CompletableFuture<SchemaInfo> getSchemaInfoAsync(int schemaId) {
+            return schemaId == info.getSchemaId()
+                    ? CompletableFuture.completedFuture(info)
+                    : completedExceptionally(
+                            new SchemaNotExistException("Unknown schema ID: " + schemaId));
+        }
+
+        @Override
+        public SchemaInfo getLatestSchemaInfo() {
+            return info;
+        }
+
+        @Override
+        public SchemaInfo refreshLatestSchemaInfo() {
+            return info;
+        }
+
+        @Override
+        public void release() {}
     }
 }

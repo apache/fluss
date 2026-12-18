@@ -97,26 +97,19 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
         // the row type of the input lookup row
         RowType lookupRowType = tableInfo.getRowType().project(tableInfo.getPrimaryKeys());
         DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
-        if (tableInfo.isIndexTable()) {
-            this.primaryKeyEncoder =
-                    KeyEncoder.ofIndexKeyEncoder(lookupRowType, tableInfo.getPhysicalPrimaryKeys());
-            this.bucketKeyEncoder =
-                    KeyEncoder.ofIndexKeyEncoder(lookupRowType, tableInfo.getBucketKeys());
-        } else {
-            this.primaryKeyEncoder =
-                    KeyEncoder.ofPrimaryKeyEncoder(
-                            lookupRowType,
-                            tableInfo.getPhysicalPrimaryKeys(),
-                            tableInfo.getTableConfig(),
-                            tableInfo.isDefaultBucketKey());
-            this.bucketKeyEncoder =
-                    KeyEncoder.ofBucketKeyEncoder(
-                            lookupRowType,
-                            tableInfo.getBucketKeys(),
-                            tableInfo.getTableConfig(),
-                            tableInfo.isDefaultBucketKey(),
-                            primaryKeyEncoder);
-        }
+        this.primaryKeyEncoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        lookupRowType,
+                        tableInfo.getPhysicalPrimaryKeys(),
+                        tableInfo.getTableConfig(),
+                        tableInfo.isDefaultBucketKey());
+        this.bucketKeyEncoder =
+                KeyEncoder.ofBucketKeyEncoder(
+                        lookupRowType,
+                        tableInfo.getBucketKeys(),
+                        tableInfo.getTableConfig(),
+                        tableInfo.isDefaultBucketKey(),
+                        primaryKeyEncoder);
 
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
 

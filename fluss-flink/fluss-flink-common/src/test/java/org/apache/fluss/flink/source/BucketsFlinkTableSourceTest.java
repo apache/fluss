@@ -17,7 +17,6 @@
 
 package org.apache.fluss.flink.source;
 
-import org.apache.fluss.flink.source.SingleSplitMetadataSource.MetadataSplit;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.TablePath;
 
@@ -99,10 +98,10 @@ class BucketsFlinkTableSourceTest {
                             return Arrays.asList(GenericRowData.of(1), GenericRowData.of(2));
                         },
                         TypeInformation.of(RowData.class));
-        List<MetadataSplit> checkpoint;
+        List<BucketsSource.BucketsSplit> checkpoint;
 
-        try (SourceReader<RowData, MetadataSplit> reader = source.createReader(null)) {
-            reader.addSplits(Collections.singletonList(new MetadataSplit("buckets", 0)));
+        try (SourceReader<RowData, BucketsSource.BucketsSplit> reader = source.createReader(null)) {
+            reader.addSplits(Collections.singletonList(new BucketsSource.BucketsSplit(0)));
             reader.notifyNoMoreSplits();
             TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
 
@@ -111,7 +110,8 @@ class BucketsFlinkTableSourceTest {
             checkpoint = reader.snapshotState(1L);
         }
 
-        try (SourceReader<RowData, MetadataSplit> restoredReader = source.createReader(null)) {
+        try (SourceReader<RowData, BucketsSource.BucketsSplit> restoredReader =
+                source.createReader(null)) {
             restoredReader.addSplits(checkpoint);
             restoredReader.notifyNoMoreSplits();
             TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
@@ -125,9 +125,9 @@ class BucketsFlinkTableSourceTest {
     }
 
     private int readSingleValue(BucketsSource source) throws Exception {
-        try (SourceReader<RowData, MetadataSplit> reader = source.createReader(null)) {
+        try (SourceReader<RowData, BucketsSource.BucketsSplit> reader = source.createReader(null)) {
             assertThat(source.getBoundedness()).isEqualTo(Boundedness.BOUNDED);
-            reader.addSplits(Collections.singletonList(new MetadataSplit("buckets", 0)));
+            reader.addSplits(Collections.singletonList(new BucketsSource.BucketsSplit(0)));
             reader.notifyNoMoreSplits();
             TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
 
