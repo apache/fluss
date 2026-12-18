@@ -32,6 +32,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.IOUtils;
 
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.functions.AsyncLookupFunction;
@@ -90,8 +91,6 @@ public class FlinkAsyncLookupFunction extends AsyncLookupFunction {
     @Override
     public void open(FunctionContext context) {
         LOG.info("start open ...");
-        connection = ConnectionFactory.createConnection(flussConfig);
-        table = connection.getTable(tablePath);
         lookupRow = new FlinkAsFlussRow();
 
         final RowType outputRowType;
@@ -109,9 +108,23 @@ public class FlinkAsyncLookupFunction extends AsyncLookupFunction {
         flussRowToFlinkRowConverter =
                 new FlussRowToFlinkRowConverter(FlinkConversions.toFlussRowType(outputRowType));
 
-        lookuper =
-                lookupNormalizer.createLookuper(
-                        table, flinkRowType, insertIfNotExists, historicalPartitionFallbackEnabled);
+        try {
+            connection = ConnectionFactory.createConnection(flussConfig);
+            table = connection.getTable(tablePath);
+            lookuper =
+                    lookupNormalizer.createLookuper(
+                            table,
+                            flinkRowType,
+                            insertIfNotExists,
+                            historicalPartitionFallbackEnabled);
+        } catch (Throwable t) {
+            try {
+                close();
+            } catch (Throwable closeFailure) {
+                t.addSuppressed(closeFailure);
+            }
+            throw t;
+        }
 
         LOG.info("end open.");
     }
@@ -189,11 +202,11 @@ public class FlinkAsyncLookupFunction extends AsyncLookupFunction {
     @Override
     public void close() throws Exception {
         LOG.info("start close ...");
-        if (table != null) {
-            table.close();
-        }
-        if (connection != null) {
-            connection.close();
+        try {
+            IOUtils.closeAll(table, connection);
+        } finally {
+            table = null;
+            connection = null;
         }
         LOG.info("end close.");
     }

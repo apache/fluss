@@ -194,19 +194,20 @@ public class LookupNormalizer implements Serializable {
             RowType schema,
             boolean insertIfNotExists,
             boolean historicalPartitionFallbackEnabled) {
+        // Reject drops or downgrades before newLookup starts the lookup sender.
+        if (index != null
+                && table.getTableInfo().getSchema().getIndexes().stream()
+                        .noneMatch(live -> matchesPlannedIndex(live, index))) {
+            throw new TableException(
+                    "Index '"
+                            + index.getIndexName()
+                            + "' is no longer available. Replan the lookup.");
+        }
         Lookup lookup = table.newLookup();
         if (!historicalPartitionFallbackEnabled) {
             lookup = lookup.disableHistoricalPartitionFallback();
         }
         if (index != null) {
-            // Reject drops or downgrades before lookupBy resolves by column set, preferring SYNC.
-            if (table.getTableInfo().getSchema().getIndexes().stream()
-                    .noneMatch(live -> matchesPlannedIndex(live, index))) {
-                throw new TableException(
-                        "Index '"
-                                + index.getIndexName()
-                                + "' is no longer available. Replan the lookup.");
-            }
             lookup = lookup.lookupBy(index.getColumnNames());
         } else if (lookupType == LookupType.PREFIX_LOOKUP) {
             lookup = lookup.lookupBy(fieldNames(lookupKeyIndexes, schema));

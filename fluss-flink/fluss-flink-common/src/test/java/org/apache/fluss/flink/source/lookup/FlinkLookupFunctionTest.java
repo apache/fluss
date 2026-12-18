@@ -27,8 +27,10 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.DataTypes;
 
+import org.apache.flink.table.api.TableException;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.functions.AsyncLookupFunction;
+import org.apache.flink.table.functions.UserDefinedFunction;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.Collector;
 import org.junit.jupiter.api.Test;
@@ -48,9 +50,51 @@ import java.util.stream.Stream;
 import static org.apache.fluss.flink.source.lookup.LookupNormalizer.createPrimaryKeyLookupNormalizer;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkLookupFunction} and {@link FlinkAsyncLookupFunction}. */
 class FlinkLookupFunctionTest extends FlinkTestBase {
+
+    @Test
+    void testOpenFailureClosesResources() throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "missing-index");
+        createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        Schema planned =
+                Schema.newBuilder()
+                        .fromSchema(DEFAULT_PK_TABLE_SCHEMA)
+                        .index("by_name", "name")
+                        .build();
+        RowType rowType = FlinkConversions.toFlinkRowType(planned.getRowType());
+        LookupNormalizer normalizer =
+                LookupNormalizer.validateAndCreateLookupNormalizer(
+                        new int[][] {{1}},
+                        new int[] {0},
+                        new int[] {0},
+                        new int[0],
+                        rowType,
+                        null,
+                        planned.getIndexes(),
+                        false);
+
+        for (UserDefinedFunction function :
+                new UserDefinedFunction[] {
+                    new FlinkLookupFunction(
+                            clientConf, tablePath, rowType, normalizer, null, false, false),
+                    new FlinkAsyncLookupFunction(
+                            clientConf, tablePath, rowType, normalizer, null, false, false)
+                }) {
+            try {
+                assertThatThrownBy(() -> function.open(null))
+                        .isInstanceOf(TableException.class)
+                        .hasMessageContaining("Index 'by_name' is no longer available");
+                assertThat(function)
+                        .hasFieldOrPropertyWithValue("table", null)
+                        .hasFieldOrPropertyWithValue("connection", null);
+            } finally {
+                function.close();
+            }
+        }
+    }
 
     @ParameterizedTest
     @MethodSource("lookupOptions")

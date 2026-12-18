@@ -154,6 +154,7 @@ See more details about [ALTER TABLE ... SET](engine-flink/ddl.md#set-properties)
 | client.lookup.max-retries                | Integer    | Integer.MAX_VALUE | Setting a value greater than zero will cause the client to resend any lookup request that fails with a potentially transient error.                                                      |
 | client.lookup.retry-backoff              | Duration   | 100ms             | The initial delay before retrying a lookup that failed with a retriable error, such as NOT_LEADER_OR_FOLLOWER, or whose bucket has no known leader. The delay doubles with each attempt and uses 20% jitter, up to client.lookup.retry-backoff-max. Attempts made while a bucket has no known leader don't count toward client.lookup.max-retries. Set to 0 to disable this backoff. |
 | client.lookup.retry-backoff-max          | Duration   | 1s                | The maximum delay before retrying a lookup. Must be between the initial backoff and 2147483647ms.                                                                                       |
+| client.lookup.secondary-index.max-candidates | Integer | 1024 | Maximum first-hop candidates per secondary index lookup before deduplication and main-table validation. Exceeding this limit fails the lookup with LookupLimitExceededException without partial results. Must be positive. |
 
 
 ## Write Options
