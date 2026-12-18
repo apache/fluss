@@ -40,6 +40,7 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.TruncateReason;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
@@ -120,6 +121,7 @@ final class KvDedupWriteProcessor implements AutoCloseable {
             int bucketCount,
             @Nullable String partitionName,
             KvStateAccessor stateAccessor,
+            TableMetricGroup tableMetrics,
             Runnable flushBudgetCheck)
             throws Exception {
         if (readContext == null || schemaId != tableInfo.getSchemaId()) {
@@ -199,6 +201,8 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                     logTablet.appendDedupAsLeader(records, batch, changeTypes, retained);
             if (appendInfo.duplicated()) {
                 stateAccessor.truncateTo(startOffset, TruncateReason.DUPLICATED);
+            } else {
+                tableMetrics.recordDedupBatch(recordCount, recordCount - retained);
             }
             return appendInfo;
         } catch (Throwable t) {
