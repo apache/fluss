@@ -318,7 +318,7 @@ public final class TableInfo {
      * @return true if statistics collection is enabled, false otherwise
      */
     public boolean isStatisticsEnabled() {
-        return tableConfig.isStatisticsEnabled();
+        return tableConfig.getEffectiveStatisticsColumns().isEnabled();
     }
 
     /**
@@ -350,7 +350,7 @@ public final class TableInfo {
             return cachedStatsIndexMapping;
         }
 
-        StatisticsColumnsConfig statsConfig = tableConfig.getStatisticsColumns();
+        StatisticsColumnsConfig statsConfig = tableConfig.getEffectiveStatisticsColumns();
         List<String> statsColumns;
 
         switch (statsConfig.getMode()) {

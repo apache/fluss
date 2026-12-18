@@ -541,7 +541,7 @@ public final class KvTablet {
                 tableConfig.getKvValueEncoding() != KvValueEncoding.KEY_EXCLUDED
                         || (projectedValueCodec != null && !historicalPartition),
                 "KEY_EXCLUDED requires table metadata and a normal KV partition.");
-        Optional<Duration> rowTtl = tableConfig.getKvTTL();
+        Optional<Duration> rowTtl = tableConfig.getKvStateTTL();
         if (tableConfig.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
             checkArgument(
                     kvFormat == KvFormat.COMPACTED, "Namespaced KV requires COMPACTED format");

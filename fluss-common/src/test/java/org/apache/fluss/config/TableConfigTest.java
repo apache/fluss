@@ -118,7 +118,7 @@ class TableConfigTest {
     }
 
     @Test
-    void testDedupTtlUsesKvStateRetention() {
+    void testDedupAndKvTtlAreSeparateOptions() {
         Configuration conf = new Configuration();
         TableConfig tableConfig = new TableConfig(conf);
         assertThat(tableConfig.getDedupTTL()).isEmpty();
@@ -126,7 +126,7 @@ class TableConfigTest {
 
         conf.set(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofDays(1));
         assertThat(tableConfig.getDedupTTL()).hasValue(Duration.ofDays(1));
-        assertThat(tableConfig.getKvTTL()).hasValue(Duration.ofDays(1));
+        assertThat(tableConfig.getKvTTL()).isEmpty();
 
         conf.removeConfig(ConfigOptions.TABLE_DEDUP_TTL);
         conf.set(ConfigOptions.TABLE_KV_TTL, Duration.ofHours(1));

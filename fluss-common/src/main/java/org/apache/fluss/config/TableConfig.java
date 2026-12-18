@@ -131,10 +131,15 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_LOG_TTL).toMillis();
     }
 
-    /** Gets the TTL of KV state, including deduplication key state. */
+    /** Gets the configured row TTL of a primary-key table. */
     public Optional<Duration> getKvTTL() {
-        Optional<Duration> dedupTTL = getDedupTTL();
-        return dedupTTL.isPresent() ? dedupTTL : config.getOptional(ConfigOptions.TABLE_KV_TTL);
+        return config.getOptional(ConfigOptions.TABLE_KV_TTL);
+    }
+
+    /** Gets the retention used by the KV store for rows or deduplication markers. */
+    @Internal
+    public Optional<Duration> getKvStateTTL() {
+        return hasDedupKeys() ? getDedupTTL() : getKvTTL();
     }
 
     /** Gets the deduplication key columns in declared order, including partition columns. */
@@ -162,7 +167,7 @@ public class TableConfig {
 
     /** Returns whether deduplication keys are configured. */
     public boolean hasDedupKeys() {
-        return !getDedupKeys().isEmpty();
+        return config.contains(ConfigOptions.TABLE_DEDUP_KEYS);
     }
 
     /** Gets the retention of deduplication keys in a log table. */
@@ -278,7 +283,14 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_AUTO_INCREMENT_CACHE_SIZE);
     }
 
-    /** Gets whether statistics collection is enabled for the table. */
+    /** Returns the statistics available to writers and query planners. */
+    @Internal
+    public StatisticsColumnsConfig getEffectiveStatisticsColumns() {
+        // Statistics computed before deduplication would include skipped records.
+        return hasDedupKeys() ? StatisticsColumnsConfig.disabled() : getStatisticsColumns();
+    }
+
+    /** Gets whether statistics collection is configured for the table. */
     public boolean isStatisticsEnabled() {
         return getStatisticsColumns().isEnabled();
     }

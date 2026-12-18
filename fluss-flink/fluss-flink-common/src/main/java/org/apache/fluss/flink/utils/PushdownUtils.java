@@ -477,7 +477,7 @@ public class PushdownUtils {
      */
     public static Set<String> computeAvailableStatsColumns(
             org.apache.fluss.types.RowType flussRowType, TableConfig tableConfig) {
-        StatisticsColumnsConfig statsConfig = tableConfig.getStatisticsColumns();
+        StatisticsColumnsConfig statsConfig = tableConfig.getEffectiveStatisticsColumns();
         if (!statsConfig.isEnabled()) {
             LOG.debug("Statistics collection is disabled for the table");
             return Collections.emptySet();

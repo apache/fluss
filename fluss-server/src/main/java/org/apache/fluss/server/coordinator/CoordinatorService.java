@@ -1346,7 +1346,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             }
 
             int layoutVersion =
-                    new TableConfig(newTableConf).getKvTTL().isPresent()
+                    new TableConfig(newTableConf).getKvStateTTL().isPresent()
                             ? KvValueLayout.TAGGED.version()
                             : KvValueLayout.PLAIN.version();
             newProperties.put(

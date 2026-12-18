@@ -530,7 +530,7 @@ public class TableDescriptorValidation {
     }
 
     private static void checkKvValueLayout(Configuration tableConf, boolean hasKvState) {
-        boolean rowTtlEnabled = new TableConfig(tableConf).getKvTTL().isPresent();
+        boolean rowTtlEnabled = new TableConfig(tableConf).getKvStateTTL().isPresent();
         String ttlOption =
                 tableConf.contains(ConfigOptions.TABLE_DEDUP_TTL)
                         ? ConfigOptions.TABLE_DEDUP_TTL.key()

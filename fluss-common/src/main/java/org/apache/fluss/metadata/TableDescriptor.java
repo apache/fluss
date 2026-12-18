@@ -33,7 +33,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -87,11 +86,18 @@ public final class TableDescriptor implements Serializable {
             Map<String, String> customProperties) {
         this.schema = checkNotNull(schema, "schema must not be null.");
         this.comment = comment;
-        this.partitionKeys = checkNotNull(partitionKeys, "partition keys must not be null.");
-        this.properties = unmodifiableMap(checkNotNull(properties, "options must not be null."));
+        this.partitionKeys =
+                Collections.unmodifiableList(
+                        new ArrayList<>(
+                                checkNotNull(partitionKeys, "partition keys must not be null.")));
+        this.properties =
+                unmodifiableMap(
+                        new HashMap<>(checkNotNull(properties, "options must not be null.")));
         this.customProperties =
                 unmodifiableMap(
-                        checkNotNull(customProperties, "customProperties must not be null."));
+                        new HashMap<>(
+                                checkNotNull(
+                                        customProperties, "customProperties must not be null.")));
 
         checkArgument(
                 properties.entrySet().stream()
@@ -214,7 +220,7 @@ public final class TableDescriptor implements Serializable {
     /** Returns whether this log table filters records with an existing deduplication key. */
     @PublicEvolving
     public boolean hasDedupKeys() {
-        return !getDedupKeys().isEmpty();
+        return properties.containsKey(ConfigOptions.TABLE_DEDUP_KEYS.key());
     }
 
     /** Returns the deduplication key columns, including partition columns. */
@@ -417,82 +423,59 @@ public final class TableDescriptor implements Serializable {
             List<String> partitionKeys,
             List<String> dedupKeys,
             @Nullable TableDistribution originDistribution) {
-        if (!dedupKeys.isEmpty()) {
-            return normalizeDedupDistribution(dedupKeys, partitionKeys, originDistribution);
-        }
-        if (schema.getPrimaryKey().isPresent()
-                && (originDistribution == null || originDistribution.getBucketKeys().isEmpty())) {
-            List<String> primaryKeys = schema.getPrimaryKey().get().getColumnNames();
-            List<String> bucketKeys = physicalKeyColumns(primaryKeys, partitionKeys);
+        List<String> bucketKeys =
+                originDistribution == null
+                        ? Collections.emptyList()
+                        : originDistribution.getBucketKeys();
+        if (dedupKeys.isEmpty()) {
             checkArgument(
-                    !bucketKeys.isEmpty(),
-                    "Primary Key constraint %s should not be same with partition fields %s.",
-                    primaryKeys,
+                    Collections.disjoint(bucketKeys, partitionKeys),
+                    "Bucket key %s shouldn't include any column in partition keys %s.",
+                    bucketKeys,
+                    partitionKeys);
+            if (!schema.getPrimaryKey().isPresent()) {
+                return originDistribution;
+            }
+        } else {
+            checkArgument(
+                    dedupKeys.containsAll(partitionKeys),
+                    "Partition columns %s must be included in deduplication key %s.",
+                    partitionKeys,
+                    dedupKeys);
+        }
+
+        List<String> keys = dedupKeys.isEmpty() ? schema.getPrimaryKeyColumnNames() : dedupKeys;
+        List<String> physicalKeys = physicalKeyColumns(keys, partitionKeys);
+        if (bucketKeys.isEmpty()) {
+            checkArgument(
+                    !physicalKeys.isEmpty(),
+                    dedupKeys.isEmpty()
+                            ? "Primary Key constraint %s should not be same with partition fields %s."
+                            : "Deduplication key %s must contain at least one non-partition column. Partition columns are %s.",
+                    keys,
                     partitionKeys);
             return new TableDistribution(
                     originDistribution == null
                             ? null
                             : originDistribution.getBucketCount().orElse(null),
-                    bucketKeys);
+                    physicalKeys);
         }
-        if (originDistribution != null) {
-            // we may need to check and normalize bucket key
-            List<String> bucketKeys = originDistribution.getBucketKeys();
-            // bucket key shouldn't include partition key
-            if (bucketKeys.stream().anyMatch(partitionKeys::contains)) {
+
+        if (!physicalKeys.containsAll(bucketKeys)) {
+            if (!dedupKeys.isEmpty()) {
                 throw new IllegalArgumentException(
                         String.format(
-                                "Bucket key %s shouldn't include any column in partition keys %s.",
-                                bucketKeys, partitionKeys));
+                                "Bucket keys %s must be a subset of non-partition deduplication key columns %s.",
+                                bucketKeys, physicalKeys));
             }
-
-            // if primary key set
-            if (schema.getPrimaryKey().isPresent()) {
-                // check the provided bucket key
-                List<String> pkColumns = schema.getPrimaryKey().get().getColumnNames();
-                if (!new HashSet<>(pkColumns).containsAll(bucketKeys)) {
-                    throw new IllegalArgumentException(
-                            String.format(
-                                    "Bucket keys must be a subset of primary keys excluding partition "
-                                            + "keys for primary-key tables. The primary keys are %s, the "
-                                            + "partition keys are %s, but "
-                                            + "the user-defined bucket keys are %s.",
-                                    pkColumns, partitionKeys, bucketKeys));
-                }
-                return new TableDistribution(
-                        originDistribution.getBucketCount().orElse(null), bucketKeys);
-            } else {
-                return originDistribution;
-            }
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Bucket keys must be a subset of primary keys excluding partition "
+                                    + "keys for primary-key tables. The primary keys are %s, the "
+                                    + "partition keys are %s, but the user-defined bucket keys are %s.",
+                            keys, partitionKeys, bucketKeys));
         }
-        return null;
-    }
-
-    private static TableDistribution normalizeDedupDistribution(
-            List<String> dedupKeys,
-            List<String> partitionKeys,
-            @Nullable TableDistribution distribution) {
-        checkArgument(
-                dedupKeys.containsAll(partitionKeys),
-                "Partition columns %s must be included in deduplication key %s.",
-                partitionKeys,
-                dedupKeys);
-        List<String> physicalKeys = physicalKeyColumns(dedupKeys, partitionKeys);
-        checkArgument(
-                !physicalKeys.isEmpty(),
-                "Deduplication key must contain at least one non-partition column.");
-        List<String> bucketKeys =
-                distribution == null || distribution.getBucketKeys().isEmpty()
-                        ? physicalKeys
-                        : distribution.getBucketKeys();
-        checkArgument(
-                physicalKeys.containsAll(bucketKeys),
-                "Bucket keys %s must be a subset of non-partition deduplication key columns %s.",
-                bucketKeys,
-                physicalKeys);
-        return new TableDistribution(
-                distribution == null ? null : distribution.getBucketCount().orElse(null),
-                bucketKeys);
+        return originDistribution;
     }
 
     private static List<String> physicalKeyColumns(List<String> keys, List<String> partitionKeys) {
@@ -518,7 +501,7 @@ public final class TableDescriptor implements Serializable {
 
         public TableDistribution(@Nullable Integer bucketCount, List<String> bucketKeys) {
             this.bucketCount = bucketCount;
-            this.bucketKeys = bucketKeys;
+            this.bucketKeys = Collections.unmodifiableList(new ArrayList<>(bucketKeys));
         }
 
         public List<String> getBucketKeys() {
@@ -662,6 +645,26 @@ public final class TableDescriptor implements Serializable {
             return this;
         }
 
+        /** Keeps the first record for each deduplication key in a log table. */
+        public Builder deduplicateBy(String... columns) {
+            return deduplicateBy(Arrays.asList(columns));
+        }
+
+        /**
+         * Defines the ordered deduplication key of a log table. Columns must be non-nullable and
+         * include all partition columns. Equivalent to setting {@link
+         * ConfigOptions#TABLE_DEDUP_KEYS}.
+         */
+        public Builder deduplicateBy(List<String> columns) {
+            for (String column : columns) {
+                checkArgument(
+                        column != null && !column.contains(",") && column.equals(column.trim()),
+                        "Invalid deduplication key column '%s'.",
+                        column);
+            }
+            return property(ConfigOptions.TABLE_DEDUP_KEYS, String.join(",", columns));
+        }
+
         /** Define which columns this table is partitioned by. */
         public Builder partitionedBy(String... partitionKeys) {
             return partitionedBy(Arrays.asList(partitionKeys));
@@ -678,7 +681,8 @@ public final class TableDescriptor implements Serializable {
          * Define the distribution of the table. If the bucket keys are defined, it implies a hash
          * distribution on the bucket keys. Otherwise, it is a random distribution.
          *
-         * <p>By default, a table with primary key is hash distributed by the primary key.
+         * <p>By default, tables with a primary or deduplication key are hash distributed by its
+         * non-partition columns.
          */
         public Builder distributedBy(int bucketCount, String... bucketKeys) {
             return distributedBy(bucketCount, Arrays.asList(bucketKeys));
@@ -689,7 +693,8 @@ public final class TableDescriptor implements Serializable {
          * count should be determined by the Fluss cluster. If the bucket keys are defined, it
          * implies a hash distribution on the bucket keys. Otherwise, it is a random distribution.
          *
-         * <p>By default, a table with primary key is hash distributed by the primary key.
+         * <p>By default, tables with a primary or deduplication key are hash distributed by its
+         * non-partition columns.
          */
         public Builder distributedBy(@Nullable Integer bucketCount, List<String> bucketKeys) {
             this.tableDistribution = new TableDistribution(bucketCount, bucketKeys);

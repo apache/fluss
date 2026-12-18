@@ -66,13 +66,15 @@ by `table.log.ttl`. If the option is omitted, keys remain until their table or
 partition is dropped. The TTL must be at least one millisecond and cannot be
 changed after table creation.
 
-Java applications set the key on `TableDescriptor` and write through the normal
-append API. To set a retention period, use `ConfigOptions.TABLE_DEDUP_TTL`:
+Java applications can call `TableDescriptor.Builder.deduplicateBy(...)` or set
+`ConfigOptions.TABLE_DEDUP_KEYS` to the same comma-separated column names.
+Use the normal append API to write records. The following example retains keys
+for 24 hours.
 
 ```java
 TableDescriptor descriptor = TableDescriptor.builder()
         .schema(schema)
-        .property(ConfigOptions.TABLE_DEDUP_KEYS, "event_id")
+        .deduplicateBy("event_id")
         .property(ConfigOptions.TABLE_DEDUP_TTL, Duration.ofHours(24))
         .build();
 ```
@@ -84,6 +86,7 @@ TableDescriptor descriptor = TableDescriptor.builder()
 - The deduplication key cannot change after creation. Local log cleanup retains the WAL needed to recover from the latest completed KV snapshot.
 - Remote log tiering is supported. Lake tiering, `$lake` reads, and union reads are supported for Paimon, Iceberg, and Lance. Iceberg requires a single bucket key column whose type is supported by the Iceberg bucket transform. Hudi and historical partitions are not supported for deduplicating log tables.
 - Updates, deletes, keyed lookups, full-row KV snapshots, and `pollRecordBatch` are unsupported.
+- Deduplicating log tables skip column statistics collection even when `table.statistics.columns` is configured.
 - Use `LogScanner` instead of Java limit batch scans. Flink applies `LIMIT` and counts retained rows using regular log scans; exact row-count metadata is unavailable.
 
 ## Bucket Assigning
