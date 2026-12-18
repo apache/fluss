@@ -80,3 +80,10 @@ SELECT * FROM T;
 | 3  | 3.0 | t3 |
 +----+-----+----+
 ```
+
+## Sequence Groups
+
+For both full-row and partial-column writes, the default merge engine compares each sequence group independently.
+A group with an older incoming sequence keeps its stored values while other groups can still advance. See
+[Sequence Groups](../table-types/pk-table.md#sequence-groups)
+for the declaration syntax, NULL behavior, and validation rules.

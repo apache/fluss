@@ -28,6 +28,8 @@ import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Metric;
 import org.apache.fluss.metrics.MetricType;
@@ -44,6 +46,7 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
@@ -79,6 +82,7 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.DelegatingSslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContextBuilder;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.NetUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -457,6 +461,73 @@ public class ServerConnectionTest {
                 .cause()
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("cannot create engine");
+    }
+
+    @Test
+    void testCreateTableWithSequenceGroupsRequiresVersionOne() throws Exception {
+        nettyServer.close();
+        buildNettyServer(
+                new TestingGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        return super.apiVersions(request)
+                                .thenApply(
+                                        response -> {
+                                            for (PbApiVersion api : response.getApiVersionsList()) {
+                                                if (api.getApiKey() == ApiKeys.CREATE_TABLE.id) {
+                                                    api.setMaxVersion((short) 0);
+                                                }
+                                            }
+                                            return response;
+                                        });
+                    }
+                });
+        ServerNode coordinator =
+                new ServerNode(
+                        serverNode.id(),
+                        serverNode.host(),
+                        serverNode.port(),
+                        ServerType.COORDINATOR);
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        coordinator,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            Schema.Builder schema =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("ts", DataTypes.INT())
+                            .column("v", DataTypes.INT())
+                            .primaryKey("id");
+            CreateTableRequest request = new CreateTableRequest().setIgnoreIfExists(false);
+            request.setTablePath().setDatabaseName("db").setTableName("orders");
+            request.setTableJson(
+                    TableDescriptor.builder().schema(schema.build()).build().toJsonBytes());
+            assertThat(ApiKeys.CREATE_TABLE.lowestSupportedVersion).isZero();
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+            request.setTableJson(
+                    TableDescriptor.builder()
+                            .schema(schema.sequenceGroup("ts", "v").build())
+                            .build()
+                            .toJsonBytes());
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.CREATE_TABLE, request)
+                                            .get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(UnsupportedVersionException.class)
+                    .cause()
+                    .hasMessageContaining("Sequence groups");
+        } finally {
+            connection.close().get();
+        }
     }
 
     @Test

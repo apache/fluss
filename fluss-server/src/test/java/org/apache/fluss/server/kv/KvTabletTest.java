@@ -360,6 +360,35 @@ class KvTabletTest {
     }
 
     @Test
+    void testSequenceGroupNoOpPreservesRowTtl() throws Exception {
+        ManualClock clock = new ManualClock(1000L);
+        Schema schema =
+                Schema.newBuilder()
+                        .fromSchema(eventTimeSchema())
+                        .sequenceGroup("event_time", "name")
+                        .build();
+        initLogTabletAndKvTablet(schema, kvTtlProcessTimeConfig(), clock);
+        KvRecordTestUtils.KvRecordFactory records =
+                KvRecordTestUtils.KvRecordFactory.of(schema.getRowType());
+        byte[] key = "k1".getBytes();
+        KvRecord current = records.ofRecord(key, new Object[] {1, 10L, "current"});
+        KvRecord stale = records.ofRecord(key, new Object[] {1, 9L, "stale"});
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(current), null);
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        assertThat(readTaggedValueTag(readRawValue("k1"))).isEqualTo(1000L);
+
+        clock.advanceTime(Duration.ofSeconds(1));
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(stale), null);
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        assertThat(readTaggedValueTag(readRawValue("k1"))).isEqualTo(1000L);
+
+        clock.advanceTime(Duration.ofSeconds(1));
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(current), null);
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        assertThat(readTaggedValueTag(readRawValue("k1"))).isEqualTo(3000L);
+    }
+
+    @Test
     void testRowTtlProcessTimeValueTimestampUsesClock() throws Exception {
         long writeTimestampMs = 123456789L;
         long walTimestampFloorMs = writeTimestampMs + 1000L;

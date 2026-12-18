@@ -23,6 +23,7 @@ import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.MutationType;
@@ -35,6 +36,7 @@ import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.SchemaUtil;
 
 import javax.annotation.Nullable;
 
@@ -71,11 +73,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             MergeMode mergeMode) {
         super(tablePath, tableInfo, writerClient);
         RowType rowType = tableInfo.getRowType();
-        sanityCheck(
-                rowType,
-                tableInfo.getPrimaryKeys(),
-                tableInfo.getSchema().getAutoIncrementColumnNames(),
-                partialUpdateColumns);
+        sanityCheck(tableInfo.getSchema(), partialUpdateColumns);
 
         this.targetColumns = partialUpdateColumns;
         // encode primary key using physical primary key
@@ -102,11 +100,10 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         .isPresent();
     }
 
-    private static void sanityCheck(
-            RowType rowType,
-            List<String> primaryKeys,
-            List<String> autoIncrementColumnNames,
-            @Nullable int[] targetColumns) {
+    private static void sanityCheck(Schema schema, @Nullable int[] targetColumns) {
+        RowType rowType = schema.getRowType();
+        List<String> primaryKeys = schema.getPrimaryKeyColumnNames();
+        List<String> autoIncrementColumnNames = schema.getAutoIncrementColumnNames();
         // skip check when target columns is null
         if (targetColumns == null) {
             if (!autoIncrementColumnNames.isEmpty()) {
@@ -135,6 +132,15 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 rowType.project(targetColumns).getFieldNames(), primaryKeys));
             }
             pkColumnSet.set(pkIndex);
+        }
+
+        Schema.SequenceGroup incomplete =
+                SchemaUtil.findIncompleteSequenceGroup(schema, targetColumnsSet);
+        if (incomplete != null) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "The target write columns must cover the sequence group ordered by %s entirely or not at all.",
+                            incomplete.getSequenceColumnNames()));
         }
 
         BitSet autoIncrementColumnSet = new BitSet();

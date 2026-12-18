@@ -39,6 +39,9 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
     private static final String COLUMNS_NAME = "columns";
     private static final String PRIMARY_KEY_NAME = "primary_key";
     private static final String AUTO_INCREMENT_COLUMN_NAME = "auto_increment_column";
+    private static final String SEQUENCE_GROUPS_NAME = "sequence_groups";
+    private static final String SEQUENCE_COLUMN_NAMES = "sequence_column_names";
+    private static final String PROTECTED_COLUMN_NAMES = "protected_column_names";
     private static final String VERSION_KEY = "version";
     private static final String HIGHEST_FIELD_ID = "highest_field_id";
     private static final String INDEXES = "indexes";
@@ -100,6 +103,26 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
             generator.writeEndArray();
         }
 
+        List<Schema.SequenceGroup> sequenceGroups = schema.getSequenceGroups();
+        if (!sequenceGroups.isEmpty()) {
+            generator.writeArrayFieldStart(SEQUENCE_GROUPS_NAME);
+            for (Schema.SequenceGroup group : sequenceGroups) {
+                generator.writeStartObject();
+                generator.writeArrayFieldStart(SEQUENCE_COLUMN_NAMES);
+                for (String column : group.getSequenceColumnNames()) {
+                    generator.writeString(column);
+                }
+                generator.writeEndArray();
+                generator.writeArrayFieldStart(PROTECTED_COLUMN_NAMES);
+                for (String column : group.getProtectedColumnNames()) {
+                    generator.writeString(column);
+                }
+                generator.writeEndArray();
+                generator.writeEndObject();
+            }
+            generator.writeEndArray();
+        }
+
         generator.writeNumberField(HIGHEST_FIELD_ID, schema.getHighestFieldId());
 
         generator.writeEndObject();
@@ -128,6 +151,20 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
                     node.get(AUTO_INCREMENT_COLUMN_NAME).elements();
             while (autoIncrementColumnJsons.hasNext()) {
                 builder.enableAutoIncrement(autoIncrementColumnJsons.next().asText());
+            }
+        }
+
+        if (node.has(SEQUENCE_GROUPS_NAME)) {
+            for (JsonNode group : node.get(SEQUENCE_GROUPS_NAME)) {
+                List<String> sequenceColumns = new ArrayList<>();
+                for (JsonNode column : group.get(SEQUENCE_COLUMN_NAMES)) {
+                    sequenceColumns.add(column.asText());
+                }
+                List<String> protectedColumns = new ArrayList<>();
+                for (JsonNode column : group.get(PROTECTED_COLUMN_NAMES)) {
+                    protectedColumns.add(column.asText());
+                }
+                builder.sequenceGroup(sequenceColumns, protectedColumns);
             }
         }
 

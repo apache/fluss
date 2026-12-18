@@ -23,6 +23,7 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
@@ -47,6 +48,8 @@ import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransaction;
+import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.types.DataTypes;
 
 import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
@@ -129,6 +132,39 @@ class BulkLoadAuthorizationITCase {
                                                         .setHandle(unknownTableHandle))
                                         .get())
                 .hasRootCauseInstanceOf(UnknownTableOrBucketException.class);
+    }
+
+    @Test
+    void testBeginBulkLoadRejectsSequenceGroups() throws Exception {
+        TablePath path =
+                TablePath.of(DEFAULT_DATABASE, new TestTableNames().tableName("bulkload_groups"));
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup("ts", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "id")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .build();
+        int serverId = CLUSTER.getTabletServerNodes().get(0).id();
+        long tableId =
+                registerInternalTable(
+                        CLUSTER,
+                        path,
+                        descriptor,
+                        TableAssignment.builder().add(0, BucketAssignment.of(serverId)).build());
+        CLUSTER.waitAndGetLeaderReplica(new TableBucket(tableId, 0));
+        CoordinatorGateway coordinator = CLUSTER.newCoordinatorClient();
+        assertThatThrownBy(() -> coordinator.beginBulkLoad(begin(path, "sequence-groups")).get())
+                .rootCause()
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("sequence group");
     }
 
     @Test

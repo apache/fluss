@@ -20,15 +20,66 @@ package org.apache.fluss.utils;
 import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.metadata.Schema;
 
+import javax.annotation.Nullable;
+
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.ToIntFunction;
 
 import static org.apache.fluss.row.ProjectedRow.UNEXIST_MAPPING;
 
 /** Schema util. */
 public class SchemaUtil {
+
+    /**
+     * Returns the first group split by the target columns, or null if each group is whole or
+     * omitted.
+     */
+    @Nullable
+    public static Schema.SequenceGroup findIncompleteSequenceGroup(Schema schema, BitSet targets) {
+        return findIncompleteSequenceGroup(
+                schema.getSequenceGroups(), schema.getRowType()::getFieldIndex, targets);
+    }
+
+    /**
+     * Returns the first sequence group split by the target columns, or null if each group is whole
+     * or omitted.
+     */
+    @Nullable
+    public static Schema.SequenceGroup findIncompleteSequenceGroup(
+            List<Schema.SequenceGroup> sequenceGroups,
+            ToIntFunction<String> fieldIndexLookup,
+            BitSet targets) {
+        for (Schema.SequenceGroup group : sequenceGroups) {
+            boolean targeted =
+                    targets.get(
+                            resolveFieldIndex(
+                                    fieldIndexLookup, group.getSequenceColumnNames().get(0)));
+            for (String name : group.getSequenceColumnNames()) {
+                if (targets.get(resolveFieldIndex(fieldIndexLookup, name)) != targeted) {
+                    return group;
+                }
+            }
+            for (String name : group.getProtectedColumnNames()) {
+                if (targets.get(resolveFieldIndex(fieldIndexLookup, name)) != targeted) {
+                    return group;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static int resolveFieldIndex(ToIntFunction<String> fieldIndexLookup, String name) {
+        int index = fieldIndexLookup.applyAsInt(name);
+        if (index < 0) {
+            throw new IllegalArgumentException(
+                    "Sequence group column '" + name + "' does not exist in schema.");
+        }
+        return index;
+    }
 
     /**
      * Get the index mapping from origin schema to expected schema. This mapping can be used to

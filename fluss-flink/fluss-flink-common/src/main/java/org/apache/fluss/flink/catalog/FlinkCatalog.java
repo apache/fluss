@@ -22,6 +22,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.adapter.CatalogTableAdapter;
@@ -750,7 +751,8 @@ public class FlinkCatalog extends AbstractCatalog {
             if (key != null
                     && (ALTER_DISALLOW_OPTIONS.contains(key)
                             || FlinkAggFunctionParser.isIgnoreRetractOption(key)
-                            || key.startsWith(SECONDARY_INDEX_PREFIX))) {
+                            || key.startsWith(SECONDARY_INDEX_PREFIX)
+                            || FlussConfigUtils.isSequenceGroupOption(key))) {
                 throw new CatalogException(
                         "The option '" + key + "' is not supported to alter yet.");
             }

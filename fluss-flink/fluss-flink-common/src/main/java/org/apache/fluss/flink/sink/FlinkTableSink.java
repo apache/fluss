@@ -29,8 +29,10 @@ import org.apache.fluss.flink.utils.PushdownUtils.ValueConversion;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.utils.SchemaUtil;
 
 import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.streaming.api.datastream.DataStream;
@@ -56,6 +58,8 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -90,6 +94,7 @@ public class FlinkTableSink
     @Nullable private final String producerId;
 
     private final boolean enableRetract;
+    private final List<Schema.SequenceGroup> sequenceGroups;
 
     private boolean appliedUpdates = false;
     @Nullable private GenericRow deleteRow;
@@ -111,7 +116,8 @@ public class FlinkTableSink
             List<String> bucketKeys,
             DistributionMode distributionMode,
             @Nullable String producerId,
-            boolean enableRetract) {
+            boolean enableRetract,
+            List<Schema.SequenceGroup> sequenceGroups) {
         this.tablePath = tablePath;
         this.flussConfig = flussConfig;
         this.tableRowType = tableRowType;
@@ -127,6 +133,10 @@ public class FlinkTableSink
         this.lakeFormat = lakeFormat;
         this.producerId = producerId;
         this.enableRetract = enableRetract;
+        this.sequenceGroups =
+                sequenceGroups == null || sequenceGroups.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(sequenceGroups));
         if (enableRetract) {
             if (mergeEngineType != MergeEngineType.AGGREGATION) {
                 throw new ValidationException("sink.enable-retract requires an aggregation table.");
@@ -211,6 +221,28 @@ public class FlinkTableSink
                                         columns(targetColumnIndexes), columns(primaryKeyIndexes)));
                     }
                 }
+                if (!sequenceGroups.isEmpty()) {
+                    BitSet targetColumnSet = new BitSet(tableRowType.getFieldCount());
+                    for (int index : targetColumnIndexes) {
+                        targetColumnSet.set(index);
+                    }
+                    Schema.SequenceGroup incomplete;
+                    try {
+                        incomplete =
+                                SchemaUtil.findIncompleteSequenceGroup(
+                                        sequenceGroups,
+                                        tableRowType::getFieldIndex,
+                                        targetColumnSet);
+                    } catch (IllegalArgumentException e) {
+                        throw new ValidationException(e.getMessage(), e);
+                    }
+                    if (incomplete != null) {
+                        throw new ValidationException(
+                                String.format(
+                                        "The target write columns must cover the sequence group ordered by %s entirely or not at all.",
+                                        incomplete.getSequenceColumnNames()));
+                    }
+                }
             }
             // else, it's full update, ignore the given target columns as we don't care the order
         }
@@ -289,7 +321,8 @@ public class FlinkTableSink
                         bucketKeys,
                         distributionMode,
                         producerId,
-                        enableRetract);
+                        enableRetract,
+                        sequenceGroups);
         sink.appliedUpdates = appliedUpdates;
         sink.deleteRow = deleteRow;
         return sink;

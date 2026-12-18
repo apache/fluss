@@ -28,6 +28,7 @@ import org.apache.fluss.types.MapType;
 import org.apache.fluss.types.ReassignFieldId;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.EncodingUtils;
+import org.apache.fluss.utils.InternalRowUtils;
 import org.apache.fluss.utils.StringUtils;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.SchemaJsonSerde;
@@ -38,8 +39,10 @@ import java.io.Serializable;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -67,6 +70,7 @@ public final class Schema implements Serializable {
     private final List<Column> columns;
     private final @Nullable PrimaryKey primaryKey;
     private final List<String> autoIncrementColumnNames;
+    private final List<SequenceGroup> sequenceGroups;
     private final RowType rowType;
     private final List<Index> indexes;
 
@@ -82,7 +86,8 @@ public final class Schema implements Serializable {
             int highestFieldId,
             List<String> autoIncrementColumnNames,
             List<Index> indexes,
-            boolean preservePrimaryKeyNullability) {
+            boolean preservePrimaryKeyNullability,
+            List<SequenceGroup> sequenceGroups) {
         this.columns =
                 normalizeColumns(
                         columns,
@@ -97,6 +102,10 @@ public final class Schema implements Serializable {
                         ? Collections.emptyList()
                         : Collections.unmodifiableList(new ArrayList<>(indexes));
         this.autoIncrementColumnNames = autoIncrementColumnNames;
+        this.sequenceGroups =
+                sequenceGroups.isEmpty()
+                        ? Collections.emptyList()
+                        : Collections.unmodifiableList(new ArrayList<>(sequenceGroups));
         // pre-create the row type as it is the most frequently used part of the schema
         this.rowType =
                 new RowType(
@@ -109,6 +118,8 @@ public final class Schema implements Serializable {
                                                         column.columnId))
                                 .collect(Collectors.toList()));
         this.highestFieldId = highestFieldId;
+
+        validateSequenceGroups();
     }
 
     public List<Column> getColumns() {
@@ -160,6 +171,18 @@ public final class Schema implements Serializable {
                 .filter(col -> col.getName().equals(columnName))
                 .findFirst()
                 .flatMap(Column::getAggFunction);
+    }
+
+    /**
+     * Gets the sequence groups declared on this schema, empty when it declares none. Each group
+     * relates an ordered list of sequence columns to the columns they protect.
+     *
+     * @return the declared sequence groups in declaration order, or an empty list
+     * @since 1.1
+     */
+    @PublicEvolving
+    public List<SequenceGroup> getSequenceGroups() {
+        return sequenceGroups;
     }
 
     /** Returns the primary key indexes, if any, otherwise returns an empty array. */
@@ -254,6 +277,7 @@ public final class Schema implements Serializable {
                 + ", autoIncrementColumnNames="
                 + autoIncrementColumnNames
                 + (indexes.isEmpty() ? "" : ", indexes=" + indexes)
+                + (sequenceGroups.isEmpty() ? "" : ", sequenceGroups=" + sequenceGroups)
                 + ", highestFieldId="
                 + highestFieldId
                 + '}';
@@ -272,12 +296,19 @@ public final class Schema implements Serializable {
                 && Objects.equals(autoIncrementColumnNames, schema.autoIncrementColumnNames)
                 && Objects.equals(primaryKey, schema.primaryKey)
                 && Objects.equals(indexes, schema.indexes)
+                && Objects.equals(sequenceGroups, schema.sequenceGroups)
                 && highestFieldId == schema.highestFieldId;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(columns, primaryKey, autoIncrementColumnNames, highestFieldId, indexes);
+        return Objects.hash(
+                columns,
+                primaryKey,
+                autoIncrementColumnNames,
+                highestFieldId,
+                indexes,
+                sequenceGroups);
     }
 
     // --------------------------------------------------------------------------------------------
@@ -301,12 +332,14 @@ public final class Schema implements Serializable {
 
         private final List<String> autoIncrementColumnNames;
         private final List<Index> indexes;
+        private final List<SequenceGroup> sequenceGroups;
         private AtomicInteger highestFieldId;
 
         private Builder() {
             columns = new ArrayList<>();
             indexes = new ArrayList<>();
             autoIncrementColumnNames = new ArrayList<>();
+            sequenceGroups = new ArrayList<>();
             highestFieldId = new AtomicInteger(-1);
         }
 
@@ -317,7 +350,8 @@ public final class Schema implements Serializable {
                     columns.isEmpty()
                             && autoIncrementColumnNames.isEmpty()
                             && primaryKey == null
-                            && indexes.isEmpty(),
+                            && indexes.isEmpty()
+                            && sequenceGroups.isEmpty(),
                     "Schema.Builder#fromSchema should be the first API to be called on the builder.");
 
             // Adopt columns while preserving their original IDs
@@ -329,6 +363,7 @@ public final class Schema implements Serializable {
             // Copy the metadata members
             this.autoIncrementColumnNames.addAll(schema.getAutoIncrementColumnNames());
             this.indexes.addAll(schema.getIndexes());
+            this.sequenceGroups.addAll(schema.getSequenceGroups());
             schema.getPrimaryKey().ifPresent(pk -> this.primaryKey = pk);
             // Derived index schemas exist only in memory. SchemaJsonSerde uses primaryKey(),
             // which would discard the nullability of indexed columns.
@@ -523,6 +558,41 @@ public final class Schema implements Serializable {
         }
 
         /**
+         * Declares a group ordered by one sequence column.
+         *
+         * @param sequenceColumn the column ordering the group
+         * @param protectedColumns the columns held under that order
+         * @return this builder
+         * @since 1.1
+         */
+        @PublicEvolving
+        public Builder sequenceGroup(String sequenceColumn, String... protectedColumns) {
+            checkNotNull(sequenceColumn, "Sequence column must not be null.");
+            checkNotNull(protectedColumns, "Protected columns must not be null.");
+            return sequenceGroup(
+                    Collections.singletonList(sequenceColumn), Arrays.asList(protectedColumns));
+        }
+
+        /**
+         * Declares a sequence group, relating an ordered list of sequence columns to the columns
+         * they protect. A protected column then only takes an incoming value when the sequence
+         * columns are not older than the stored ones, and every group is arbitrated on its own.
+         *
+         * <p>Passing more than one sequence column declares a composite sequence key, where the
+         * columns are compared in the given order and the first unequal one decides.
+         *
+         * @param sequenceColumns the columns ordering the group, in comparison order
+         * @param protectedColumns the columns held under that order
+         * @return this builder
+         * @since 1.1
+         */
+        @PublicEvolving
+        public Builder sequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
+            sequenceGroups.add(new SequenceGroup(sequenceColumns, protectedColumns));
+            return this;
+        }
+
+        /**
          * Declares a primary key constraint for a set of given columns. Primary key uniquely
          * identify a row in a table. Neither of columns in a primary can be nullable. Adding a
          * primary key will force the column(s) to be marked {@code NOT NULL}. A table can have at
@@ -683,13 +753,89 @@ public final class Schema implements Serializable {
                     highestFieldId.get(),
                     autoIncrementColumnNames,
                     indexes,
-                    preservePrimaryKeyNullability);
+                    preservePrimaryKeyNullability,
+                    sequenceGroups);
         }
     }
 
     // --------------------------------------------------------------------------------------------
     // Helper classes for representing the schema
     // --------------------------------------------------------------------------------------------
+
+    /**
+     * A sequence group, relating an ordered list of sequence columns to the columns they protect.
+     *
+     * <p>{@code sequenceColumnNames} defines the composite comparison key in declaration order.
+     * Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration order,
+     * which matters for equality and hashing.
+     *
+     * @since 1.1
+     */
+    @PublicEvolving
+    public static final class SequenceGroup implements Serializable {
+        private static final long serialVersionUID = 1L;
+        private final List<String> sequenceColumnNames;
+        private final List<String> protectedColumnNames;
+
+        /** Creates a group ordered by the given sequence columns. */
+        public SequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
+            checkNotNull(sequenceColumns, "Sequence columns must not be null.");
+            checkNotNull(protectedColumns, "Protected columns must not be null.");
+            checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
+            checkArgument(!protectedColumns.isEmpty(), "Protected columns must not be empty.");
+            Set<String> assignedColumns = new HashSet<>();
+            for (String name : sequenceColumns) {
+                checkNotNull(name, "A sequence column name must not be null.");
+                checkUniqueAssignment(assignedColumns, name);
+            }
+            for (String name : protectedColumns) {
+                checkNotNull(name, "A protected column name must not be null.");
+                checkUniqueAssignment(assignedColumns, name);
+            }
+            this.sequenceColumnNames =
+                    Collections.unmodifiableList(new ArrayList<>(sequenceColumns));
+            this.protectedColumnNames =
+                    Collections.unmodifiableList(new ArrayList<>(protectedColumns));
+        }
+
+        /** The columns defining the comparison key, in comparison order. */
+        public List<String> getSequenceColumnNames() {
+            return sequenceColumnNames;
+        }
+
+        /** The columns held under this order. */
+        public List<String> getProtectedColumnNames() {
+            return protectedColumnNames;
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            if (this == o) {
+                return true;
+            }
+            if (o == null || getClass() != o.getClass()) {
+                return false;
+            }
+            SequenceGroup that = (SequenceGroup) o;
+            return Objects.equals(sequenceColumnNames, that.sequenceColumnNames)
+                    && Objects.equals(protectedColumnNames, that.protectedColumnNames);
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(sequenceColumnNames, protectedColumnNames);
+        }
+
+        @Override
+        public String toString() {
+            return "SequenceGroup{"
+                    + "sequenceColumnNames="
+                    + sequenceColumnNames
+                    + ", protectedColumnNames="
+                    + protectedColumnNames
+                    + '}';
+        }
+    }
 
     /**
      * column in a schema.
@@ -1087,6 +1233,74 @@ public final class Schema implements Serializable {
         return names.stream()
                 .filter(name -> Collections.frequency(names, name) > 1)
                 .collect(Collectors.toSet());
+    }
+
+    /**
+     * Rejects a sequence group configuration that would leave the schema in an inconsistent state.
+     * Only merge-engine compatibility is left to {@code TableDescriptorValidation} at table
+     * creation.
+     */
+    private void validateSequenceGroups() {
+        if (sequenceGroups.isEmpty()) {
+            return;
+        }
+        checkState(
+                primaryKey != null, "Sequence groups can only be declared on a primary-key table.");
+
+        Map<String, Column> columnsByName = new HashMap<>();
+        for (Column column : columns) {
+            columnsByName.put(column.getName(), column);
+        }
+        Set<String> primaryKeySet = new HashSet<>(primaryKey.getColumnNames());
+
+        Set<String> assignedColumns = new HashSet<>();
+        for (SequenceGroup group : sequenceGroups) {
+            boolean canSkipOnFirstWrite = true;
+            for (String sequenceColumn : group.getSequenceColumnNames()) {
+                Column column =
+                        validateSequenceGroupColumn(sequenceColumn, columnsByName, primaryKeySet);
+                DataType columnType = column.getDataType();
+                checkArgument(
+                        InternalRowUtils.isComparable(columnType.getTypeRoot()),
+                        "The sequence column '%s' must be a comparable type, but got %s.",
+                        sequenceColumn,
+                        columnType);
+                checkUniqueAssignment(assignedColumns, sequenceColumn);
+                canSkipOnFirstWrite &= columnType.isNullable();
+            }
+            for (String protectedColumn : group.getProtectedColumnNames()) {
+                Column column =
+                        validateSequenceGroupColumn(protectedColumn, columnsByName, primaryKeySet);
+                checkUniqueAssignment(assignedColumns, protectedColumn);
+                checkArgument(
+                        !canSkipOnFirstWrite || column.getDataType().isNullable(),
+                        "Protected column '%s' must be nullable because all sequence columns of group %s are nullable.",
+                        protectedColumn,
+                        group.getSequenceColumnNames());
+            }
+        }
+    }
+
+    private Column validateSequenceGroupColumn(
+            String name, Map<String, Column> columnsByName, Set<String> primaryKeySet) {
+        Column column = columnsByName.get(name);
+        checkArgument(column != null, "Sequence group column '%s' doesn't exist in schema.", name);
+        checkArgument(
+                !primaryKeySet.contains(name),
+                "The primary key column '%s' must not be put in a sequence group.",
+                name);
+        checkArgument(
+                !autoIncrementColumnNames.contains(name),
+                "The auto increment column '%s' must not be put in a sequence group.",
+                name);
+        return column;
+    }
+
+    private static void checkUniqueAssignment(Set<String> assignedColumns, String name) {
+        checkArgument(
+                assignedColumns.add(name),
+                "Column '%s' is assigned more than once in sequence groups.",
+                name);
     }
 
     public static RowType getKeyRowType(Schema schema, int[] keyIndexes) {

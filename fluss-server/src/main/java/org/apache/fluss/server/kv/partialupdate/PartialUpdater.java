@@ -21,67 +21,95 @@ import org.apache.fluss.exception.InvalidTargetColumnException;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.types.DataType;
+import org.apache.fluss.utils.InternalRowUtils;
+import org.apache.fluss.utils.SchemaUtil;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import java.util.ArrayList;
 import java.util.BitSet;
+import java.util.List;
 
-/** A updater to partial update/delete a row. */
+/** Merges partial rows and arbitrates sequence groups on partial or full writes. */
 @NotThreadSafe
 public class PartialUpdater {
+
+    private static final ResolvedSequenceGroup[] EMPTY_SEQUENCE_GROUPS =
+            new ResolvedSequenceGroup[0];
 
     private final short targetSchemaId;
     private final InternalRow.FieldGetter[] flussFieldGetters;
 
     private final RowEncoder rowEncoder;
 
-    private final BitSet partialUpdateCols = new BitSet();
+    private final BitSet requestedColumns = new BitSet();
+    private final boolean fullRow;
     private final BitSet primaryKeyCols = new BitSet();
     private final boolean updatePrimaryKeyOnly;
     private final DataType[] fieldDataTypes;
+    private final ResolvedSequenceGroup[] sequenceGroups;
+    private final BitSet filteredTargets;
 
-    public PartialUpdater(KvFormat kvFormat, short schemaId, Schema schema, int[] targetColumns) {
+    /** Creates an updater for the target columns, or the full row for null targets. */
+    public PartialUpdater(
+            KvFormat kvFormat,
+            short schemaId,
+            Schema schema,
+            @Nullable int[] targetColumns,
+            boolean enforceSequenceGroups) {
         this.targetSchemaId = schemaId;
-        for (int targetColumn : targetColumns) {
-            partialUpdateCols.set(targetColumn);
-        }
+        this.fieldDataTypes = schema.getRowType().getChildren().toArray(new DataType[0]);
         for (int pkIndex : schema.getPrimaryKeyIndexes()) {
             primaryKeyCols.set(pkIndex);
         }
-        this.fieldDataTypes = schema.getRowType().getChildren().toArray(new DataType[0]);
-        sanityCheck(schema, targetColumns);
-
-        // getter for the fields in row
-        flussFieldGetters = new InternalRow.FieldGetter[fieldDataTypes.length];
-        for (int i = 0; i < fieldDataTypes.length; i++) {
-            flussFieldGetters[i] = InternalRow.createFieldGetter(fieldDataTypes[i], i);
+        fullRow = targetColumns == null;
+        if (targetColumns == null) {
+            requestedColumns.set(0, fieldDataTypes.length);
+        } else {
+            for (int targetColumn : targetColumns) {
+                requestedColumns.set(targetColumn);
+            }
+            sanityCheck(schema, targetColumns, enforceSequenceGroups);
         }
+        updatePrimaryKeyOnly = requestedColumns.equals(primaryKeyCols);
+        sequenceGroups =
+                enforceSequenceGroups ? resolveSequenceGroups(schema) : EMPTY_SEQUENCE_GROUPS;
+        filteredTargets = sequenceGroups.length == 0 ? null : new BitSet(fieldDataTypes.length);
+        flussFieldGetters = InternalRow.createFieldGetters(schema.getRowType());
         this.rowEncoder = RowEncoder.create(kvFormat, fieldDataTypes);
-        this.updatePrimaryKeyOnly = partialUpdateCols.equals(primaryKeyCols);
     }
 
-    private void sanityCheck(Schema schema, int[] targetColumns) {
-        BitSet pkColumnSet = new BitSet();
+    private void sanityCheck(Schema schema, int[] targetColumns, boolean enforceSequenceGroups) {
         // check the target columns contains the primary key
         for (int pkIndex : schema.getPrimaryKeyIndexes()) {
-            if (!partialUpdateCols.get(pkIndex)) {
+            if (!requestedColumns.get(pkIndex)) {
                 throw new InvalidTargetColumnException(
                         String.format(
                                 "The target write columns %s must contain the primary key columns %s.",
                                 schema.getColumnNames(targetColumns),
                                 schema.getColumnNames(schema.getPrimaryKeyIndexes())));
             }
-            pkColumnSet.set(pkIndex);
         }
 
-        // check the columns not in targetColumns should be nullable
+        if (enforceSequenceGroups) {
+            Schema.SequenceGroup incomplete =
+                    SchemaUtil.findIncompleteSequenceGroup(schema, requestedColumns);
+            if (incomplete != null) {
+                throw new InvalidTargetColumnException(
+                        String.format(
+                                "The target write columns must cover the sequence group ordered by %s entirely or not at all.",
+                                incomplete.getSequenceColumnNames()));
+            }
+        }
+
         for (int i = 0; i < fieldDataTypes.length; i++) {
             // the columns not in primary key should be nullable
-            if (!pkColumnSet.get(i)) {
+            if (!primaryKeyCols.get(i)) {
                 if (!fieldDataTypes[i].isNullable()) {
                     throw new InvalidTargetColumnException(
                             String.format(
@@ -92,51 +120,75 @@ public class PartialUpdater {
         }
     }
 
+    private ResolvedSequenceGroup[] resolveSequenceGroups(Schema schema) {
+        List<ResolvedSequenceGroup> groups = new ArrayList<>();
+        for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
+            int[] sequenceFields = schema.getColumnIndexes(group.getSequenceColumnNames());
+            if (requestedColumns.get(sequenceFields[0])) {
+                groups.add(
+                        new ResolvedSequenceGroup(
+                                sequenceFields,
+                                schema.getColumnIndexes(group.getProtectedColumnNames())));
+            }
+        }
+        return groups.toArray(new ResolvedSequenceGroup[0]);
+    }
+
     /**
-     * Partial update the {@code oldValue} with the given new row {@code partialValue}. The {@code
-     * oldValue} may be null, in this case, the field don't exist in the {@code partialRow} will be
-     * set to null.
-     *
-     * @param oldValue the old value to be updated
-     * @param partialValue the new value to be updated.
-     * @return the updated value (schema id + row bytes)
+     * Merges the incoming value into the targeted columns. Returns the original value for a no-op,
+     * including null when filtering leaves only the primary key on a first write.
      */
-    public BinaryValue updateRow(@Nullable BinaryValue oldValue, BinaryValue partialValue) {
+    @Nullable
+    public BinaryValue updateRow(@Nullable BinaryValue oldValue, BinaryValue incomingValue) {
         if (updatePrimaryKeyOnly && oldValue != null) {
-            // only primary key columns are updated, return the old value directly
+            return oldValue;
+        }
+
+        BinaryRow oldRow = oldValue == null ? null : oldValue.row;
+        BitSet targets = filterRejectedGroups(oldRow, incomingValue.row);
+        if (targets == null) {
+            if (fullRow) {
+                return incomingValue;
+            }
+            targets = requestedColumns;
+        } else if (targets.equals(primaryKeyCols)) {
+            // An explicit PK-only write can still insert a row. Only filtering can cancel it.
             return oldValue;
         }
 
         rowEncoder.startNewRow();
-        // write each field
         for (int i = 0; i < fieldDataTypes.length; i++) {
-            // use the partial row value
-            if (partialUpdateCols.get(i)) {
-                rowEncoder.encodeField(i, flussFieldGetters[i].getFieldOrNull(partialValue.row));
+            InternalRow source = targets.get(i) ? incomingValue.row : oldRow;
+            if (source == null || i >= source.getFieldCount()) {
+                rowEncoder.encodeField(i, null);
             } else {
-                // use the old row value, the old row may be old schema with fewer fields,
-                // in this case, the missing fields will be set to null
-                if (oldValue == null || oldValue.row.getFieldCount() < i + 1) {
-                    rowEncoder.encodeField(i, null);
-                } else {
-                    rowEncoder.encodeField(i, flussFieldGetters[i].getFieldOrNull(oldValue.row));
-                }
+                rowEncoder.encodeField(i, flussFieldGetters[i].getFieldOrNull(source));
             }
         }
         return new BinaryValue(targetSchemaId, rowEncoder.finishRow());
     }
 
-    /**
-     * Partial delete the given {@code value}. If all the fields except for {@link
-     * #partialUpdateCols} in {@code value.row} are null, return null. Otherwise, update all the
-     * {@link #partialUpdateCols} in the {@code value.row} except for the primary key columns to
-     * null values, return the updated value.
-     *
-     * @param value the value to be deleted
-     * @return the value after partial deleted
-     */
+    /** Returns the remaining targets, or null if no group rejected the update. */
+    @Nullable
+    private BitSet filterRejectedGroups(@Nullable InternalRow oldRow, InternalRow incomingRow) {
+        BitSet targets = null;
+        for (ResolvedSequenceGroup group : sequenceGroups) {
+            if (group.acceptsIncoming(oldRow, incomingRow)) {
+                continue;
+            }
+            if (targets == null) {
+                filteredTargets.clear();
+                filteredTargets.or(requestedColumns);
+                targets = filteredTargets;
+            }
+            targets.andNot(group.members);
+        }
+        return targets;
+    }
+
+    /** Deletes the requested columns regardless of which groups accepted the last update. */
     public @Nullable BinaryValue deleteRow(BinaryValue value) {
-        if (isFieldsNull(value.row, partialUpdateCols)) {
+        if (fullRow || isFieldsNull(value.row, requestedColumns)) {
             return null;
         } else {
             rowEncoder.startNewRow();
@@ -144,7 +196,7 @@ public class PartialUpdater {
             for (int i = 0; i < fieldDataTypes.length; i++) {
                 // neither in target columns not primary key columns,
                 // write null value,
-                if (!primaryKeyCols.get(i) && partialUpdateCols.get(i)) {
+                if (!primaryKeyCols.get(i) && requestedColumns.get(i)) {
                     rowEncoder.encodeField(i, null);
                 } else {
                     // use the old row value, the old row may be old schema with fewer fields,
@@ -168,5 +220,54 @@ public class PartialUpdater {
             }
         }
         return true;
+    }
+
+    private final class ResolvedSequenceGroup {
+        private final int[] sequenceFields;
+        private final BitSet members = new BitSet();
+
+        private ResolvedSequenceGroup(int[] sequenceFields, int[] protectedFields) {
+            this.sequenceFields = sequenceFields;
+            for (int field : sequenceFields) {
+                members.set(field);
+            }
+            for (int field : protectedFields) {
+                members.set(field);
+            }
+        }
+
+        private boolean acceptsIncoming(@Nullable InternalRow oldRow, InternalRow incomingRow) {
+            boolean hasNonNullSequence = false;
+            for (int field : sequenceFields) {
+                Object incoming = readSequenceField(incomingRow, field);
+                Object stored = readSequenceField(oldRow, field);
+                if (incoming == null) {
+                    if (stored != null) {
+                        return false;
+                    }
+                    continue;
+                }
+                hasNonNullSequence = true;
+                if (stored == null) {
+                    return true;
+                }
+                int comparison =
+                        InternalRowUtils.compare(
+                                incoming, stored, fieldDataTypes[field].getTypeRoot());
+                if (comparison != 0) {
+                    return comparison > 0;
+                }
+            }
+            // Equal sequences advance unless every component is null.
+            return hasNonNullSequence;
+        }
+
+        @Nullable
+        private Object readSequenceField(@Nullable InternalRow row, int field) {
+            if (row == null || field >= row.getFieldCount() || row.isNullAt(field)) {
+                return null;
+            }
+            return flussFieldGetters[field].getFieldOrNull(row);
+        }
     }
 }

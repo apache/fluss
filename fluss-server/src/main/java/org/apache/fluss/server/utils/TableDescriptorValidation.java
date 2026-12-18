@@ -57,6 +57,7 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -718,6 +719,7 @@ public class TableDescriptorValidation {
         if (mergeEngine != MergeEngineType.AGGREGATION) {
             validateNoAggregationFunctions(schema);
         }
+        validateSequenceGroups(mergeEngine, schema);
         if (mergeEngine != null) {
             if (!hasPrimaryKey) {
                 throw new InvalidConfigException(
@@ -798,6 +800,17 @@ public class TableDescriptorValidation {
                     String.format(
                             "'%s' cannot be combined with '%s'.",
                             option, ConfigOptions.TABLE_KV_TTL.key()));
+        }
+    }
+
+    /** Validates that sequence groups use the default merge engine. */
+    private static void validateSequenceGroups(
+            @Nullable MergeEngineType mergeEngine, Schema schema) {
+        if (mergeEngine != null && !schema.getSequenceGroups().isEmpty()) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "Sequence group is not supported for '%s' merge engine.",
+                            mergeEngine.name().toLowerCase(Locale.ROOT)));
         }
     }
 

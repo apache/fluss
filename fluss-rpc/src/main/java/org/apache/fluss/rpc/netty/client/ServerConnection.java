@@ -27,12 +27,14 @@ import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -93,6 +95,7 @@ final class ServerConnection {
     private static final Logger LOG = LoggerFactory.getLogger(ServerConnection.class);
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
+    private static final short SEQUENCE_GROUP_MIN_VERSION = 1;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
     private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
 
@@ -500,6 +503,22 @@ final class ServerConnection {
                 throw new UnsupportedVersionException(
                         "Historical partition writes require PUT_KV version "
                                 + HISTORICAL_PUT_KV_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
+        }
+
+        if (apiKey == ApiKeys.CREATE_TABLE && version < SEQUENCE_GROUP_MIN_VERSION) {
+            // Older coordinators silently discard unknown fields in the schema JSON.
+            CreateTableRequest request = (CreateTableRequest) rawRequest;
+            TableDescriptor table = TableDescriptor.fromJsonBytes(request.getTableJson());
+            if (!table.getSchema().getSequenceGroups().isEmpty()) {
+                throw new UnsupportedVersionException(
+                        "Sequence groups require CREATE_TABLE version "
+                                + SEQUENCE_GROUP_MIN_VERSION
                                 + " or newer, but server "
                                 + node
                                 + " negotiated version "

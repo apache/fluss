@@ -33,7 +33,8 @@ public enum ApiKeys {
     DROP_DATABASE(1002, 0, 0, PUBLIC),
     LIST_DATABASES(1003, 0, 0, PUBLIC),
     DATABASE_EXISTS(1004, 0, 0, PUBLIC),
-    CREATE_TABLE(1005, 0, 0, PUBLIC),
+    // Version 1: the coordinator preserves sequence groups in the table schema.
+    CREATE_TABLE(1005, 0, 1, PUBLIC),
     DROP_TABLE(1006, 0, 0, PUBLIC),
     GET_TABLE_INFO(1007, 0, 0, PUBLIC),
     LIST_TABLES(1008, 0, 0, PUBLIC),

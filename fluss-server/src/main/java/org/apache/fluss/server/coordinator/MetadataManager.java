@@ -92,6 +92,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 
+import static org.apache.fluss.config.FlussConfigUtils.isSequenceGroupOption;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableSchema;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -984,6 +985,12 @@ public class MetadataManager {
         TableInfo tableInfo = tableReg.toTableInfo(tablePath, schemaInfo);
 
         // validate the changes
+        for (String key : tablePropertyChanges.customKeysToChange()) {
+            if (isSequenceGroupOption(key)) {
+                throw new InvalidAlterTableException(
+                        "The option '" + key + "' is not supported to alter yet.");
+            }
+        }
         validateAlterTableProperties(tableInfo, tablePropertyChanges.tableKeysToChange());
 
         TableDescriptor tableDescriptor = tableInfo.toTableDescriptor();
