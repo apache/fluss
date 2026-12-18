@@ -472,10 +472,10 @@ final class ServerConnection {
         }
 
         if ((apiKey == ApiKeys.FETCH_LOG
-                        && version < 2
+                        && version < ApiKeys.FETCH_LOG_READ_MODE_VERSION
                         && ((FetchLogRequest) rawRequest).hasReadMode())
                 || (apiKey == ApiKeys.GET_LATEST_KV_SNAPSHOTS
-                        && version < 1
+                        && version < ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION
                         && ((GetLatestKvSnapshotsRequest) rawRequest).hasReadMode())) {
             throw new UnsupportedVersionException(
                     apiKey + " version " + version + " does not support read mode on " + node);

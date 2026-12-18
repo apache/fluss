@@ -102,6 +102,7 @@ import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -358,9 +359,11 @@ public final class TabletService extends RpcServiceBase
     @Override
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
         if (request.hasReadMode()) {
-            if (currentApiVersion() < 2) {
+            if (currentApiVersion() < ApiKeys.FETCH_LOG_READ_MODE_VERSION) {
                 throw new UnsupportedVersionException(
-                        "Read mode requires FETCH_LOG version 2 or newer.");
+                        "Read mode requires FETCH_LOG version "
+                                + ApiKeys.FETCH_LOG_READ_MODE_VERSION
+                                + " or newer.");
             }
             if (!isFromClient(request.getFollowerServerId())) {
                 throw new InvalidRequestException("Only consumer fetches support read mode.");

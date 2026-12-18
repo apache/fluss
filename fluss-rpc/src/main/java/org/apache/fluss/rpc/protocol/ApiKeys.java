@@ -155,6 +155,12 @@ public enum ApiKeys {
     /** First CREATE_TABLE version supporting secondary indexes. */
     public static final short CREATE_TABLE_INDEXES_MIN_VERSION = 1;
 
+    /** First FETCH_LOG version supporting explicit read_mode. */
+    public static final short FETCH_LOG_READ_MODE_VERSION = 2;
+
+    /** First GET_LATEST_KV_SNAPSHOTS version supporting explicit read_mode. */
+    public static final short GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION = 1;
+
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())
                     .collect(Collectors.toMap(key -> (int) key.id, Function.identity()));
