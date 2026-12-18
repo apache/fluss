@@ -70,6 +70,7 @@ import org.apache.fluss.server.kv.snapshot.RocksIncrementalSnapshot;
 import org.apache.fluss.server.kv.snapshot.TabletState;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.utils.ResourceGuard;
@@ -989,7 +990,11 @@ public final class KvTablet {
 
     /** Appends a log batch through the same KV admission and commit path as PutKv. */
     public LogAppendInfo appendDedupLog(
-            MemoryLogRecords records, TableInfo tableInfo, int bucketCount) throws Exception {
+            MemoryLogRecords records,
+            TableInfo tableInfo,
+            int bucketCount,
+            TableMetricGroup tableMetrics)
+            throws Exception {
         if (dedupWriteProcessor == null) {
             throw new InvalidTableException("Expected a deduplicating log tablet.");
         }
@@ -1006,6 +1011,7 @@ public final class KvTablet {
                                     bucketCount,
                                     physicalPath.getPartitionName(),
                                     kvStateAccessor,
+                                    tableMetrics,
                                     () -> checkFlushBudget(0L));
                     if (!appendInfo.duplicated()) {
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);

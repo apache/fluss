@@ -310,6 +310,10 @@ public final class Replica {
     }
 
     private void registerMetrics() {
+        if (tableInfo.hasDedupKeys()) {
+            tableMetrics().registerDedupMetrics();
+        }
+
         // get root metric in the reference: bucket -> table -> tabletServer
         TabletServerMetricGroup serverMetrics =
                 bucketMetricGroup.getTableMetricGroup().getServerMetricGroup();
@@ -1306,7 +1310,8 @@ public final class Replica {
                                             tableInfo,
                                             bucketCount == null
                                                     ? tableInfo.getNumBuckets()
-                                                    : bucketCount);
+                                                    : bucketCount,
+                                            tableMetrics());
                         } else {
                             appendInfo = logTablet.appendAsLeader(memoryLogRecords);
                         }

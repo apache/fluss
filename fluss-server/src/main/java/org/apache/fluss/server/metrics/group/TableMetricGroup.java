@@ -24,6 +24,7 @@ import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.DescriptiveStatisticsHistogram;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Histogram;
+import org.apache.fluss.metrics.Meter;
 import org.apache.fluss.metrics.MeterView;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.NoOpCounter;
@@ -65,6 +66,9 @@ public class TableMetricGroup extends AbstractMetricGroup {
 
     // table-level metrics for log, when the table is for kv, it's for cdc log
     private final LogMetricGroup logMetrics;
+
+    @Nullable private Meter dedupInputRecords;
+    @Nullable private Meter dedupSkippedRecords;
 
     // table-level  metrics for kv, will be null if the table isn't a kv table
     private final @Nullable KvMetricGroup kvMetrics;
@@ -125,6 +129,26 @@ public class TableMetricGroup extends AbstractMetricGroup {
         }
         logMetrics.close();
         super.close();
+    }
+
+    /** Registers the shared meters once for all replicas of a deduplicating log table. */
+    public synchronized void registerDedupMetrics() {
+        if (dedupInputRecords == null) {
+            dedupInputRecords =
+                    meter(
+                            MetricNames.DEDUP_INPUT_RECORDS_RATE,
+                            new MeterView(new ThreadSafeSimpleCounter()));
+            dedupSkippedRecords =
+                    meter(
+                            MetricNames.DEDUP_SKIPPED_RECORDS_RATE,
+                            new MeterView(new ThreadSafeSimpleCounter()));
+        }
+    }
+
+    /** Records the original batch counts before skipped rows are hidden from readers. */
+    public void recordDedupBatch(int input, int skipped) {
+        dedupInputRecords.markEvent(input);
+        dedupSkippedRecords.markEvent(skipped);
     }
 
     public void incLogMessageIn(long n) {

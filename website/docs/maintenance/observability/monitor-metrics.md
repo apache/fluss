@@ -872,10 +872,20 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
   </thead>
   <tbody>
     <tr>
-      <th rowspan="41"><strong>tabletserver</strong></th>
-      <td rowspan="22">table</td>
+      <th rowspan="43"><strong>tabletserver</strong></th>
+      <td rowspan="24">table</td>
       <td>messagesInPerSecond</td>
       <td>The number of messages written per second to this table.</td>
+      <td>Meter</td>
+    </tr>
+    <tr>
+      <td>dedupInputRecordsPerSecond</td>
+      <td>Input records per second in batches newly appended by leaders of this deduplicating log table, including skipped records. Idempotent retries are counted only once.</td>
+      <td>Meter</td>
+    </tr>
+    <tr>
+      <td>dedupSkippedRecordsPerSecond</td>
+      <td>Records per second skipped because their deduplication keys were already present. To calculate the duplicate fraction, divide the sum of this rate across tablet servers by the corresponding sum of dedupInputRecordsPerSecond when it is positive.</td>
       <td>Meter</td>
     </tr>
      <tr>

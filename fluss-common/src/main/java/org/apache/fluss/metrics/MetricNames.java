@@ -127,6 +127,8 @@ public class MetricNames {
     // metrics for table
     // --------------------------------------------------------------------------------------------
     public static final String MESSAGES_IN_RATE = "messagesInPerSecond";
+    public static final String DEDUP_INPUT_RECORDS_RATE = "dedupInputRecordsPerSecond";
+    public static final String DEDUP_SKIPPED_RECORDS_RATE = "dedupSkippedRecordsPerSecond";
     public static final String BYTES_IN_RATE = "bytesInPerSecond";
     public static final String BYTES_OUT_RATE = "bytesOutPerSecond";
 

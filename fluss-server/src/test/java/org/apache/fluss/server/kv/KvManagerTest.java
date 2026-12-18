@@ -38,6 +38,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
+import org.apache.fluss.metrics.Meter;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.record.ChangeType;
@@ -58,6 +59,7 @@ import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.storage.LocalDiskManager;
@@ -111,6 +113,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
 import static org.apache.fluss.record.LogRecordBatchFormat.crcOffset;
 import static org.apache.fluss.record.LogRecordBatchFormat.lastOffsetDeltaOffset;
@@ -118,6 +121,7 @@ import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
 import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
@@ -359,6 +363,13 @@ final class KvManagerTest {
                         table,
                         new TestingSchemaGetter(schemaId, schema),
                         null);
+        TableMetricGroup metrics =
+                new TableMetricGroup(
+                        NOPMetricRegistry.INSTANCE,
+                        path,
+                        true,
+                        TestingMetricGroups.TABLET_SERVER_METRICS);
+        metrics.registerDedupMetrics();
         MemoryLogRecords records =
                 createRecordsWithoutBaseLogOffset(
                         schema.getRowType(),
@@ -375,7 +386,9 @@ final class KvManagerTest {
         MemorySegment segment = MemorySegment.wrap(bytes);
         segment.putInt(crcOffset(magic), ~segment.getInt(crcOffset(magic)));
         assertThatThrownBy(
-                        () -> tablet.appendDedupLog(MemoryLogRecords.pointToBytes(bytes), table, 1))
+                        () ->
+                                tablet.appendDedupLog(
+                                        MemoryLogRecords.pointToBytes(bytes), table, 1, metrics))
                 .isInstanceOf(CorruptMessageException.class);
         assertThat(log.localLogEndOffset()).isZero();
 
@@ -386,16 +399,42 @@ final class KvManagerTest {
         MemoryLogRecords malformed = MemoryLogRecords.pointToBytes(bytes);
         malformed.batchIterator().next().ensureValid();
 
-        assertThatThrownBy(() -> tablet.appendDedupLog(malformed, table, 1))
+        assertThatThrownBy(() -> tablet.appendDedupLog(malformed, table, 1, metrics))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessage("ProduceLog batch lastOffsetDelta must match record count.");
         assertThat(log.localLogEndOffset()).isZero();
 
-        tablet.appendDedupLog(records, table, 1);
+        tablet.appendDedupLog(records, table, 1, metrics);
+        MemoryLogRecords mixed =
+                createBasicMemoryLogRecords(
+                        schema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        42L,
+                        0,
+                        Collections.nCopies(2, ChangeType.APPEND_ONLY),
+                        Arrays.asList(new Object[] {2}, new Object[] {3}),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
+        tablet.appendDedupLog(mixed, table, 1, metrics);
+        assertThat(tablet.appendDedupLog(mixed, table, 1, metrics).duplicated()).isTrue();
+        // A fully skipped batch still contributes its original input count.
+        tablet.appendDedupLog(records, table, 1, metrics);
+        assertThat(
+                        ((Meter) metrics.getMetrics().get(MetricNames.DEDUP_INPUT_RECORDS_RATE))
+                                .getCount())
+                .isEqualTo(6);
+        assertThat(
+                        ((Meter) metrics.getMetrics().get(MetricNames.DEDUP_SKIPPED_RECORDS_RATE))
+                                .getCount())
+                .isEqualTo(3);
         long logEndOffset = log.localLogEndOffset();
         tablet.close();
 
-        assertThatThrownBy(() -> tablet.appendDedupLog(records, table, 1))
+        assertThatThrownBy(() -> tablet.appendDedupLog(records, table, 1, metrics))
                 .isInstanceOf(KvStorageException.class)
                 .hasMessage("KV tablet " + log.getTableBucket() + " is already closed.");
         assertThat(log.localLogEndOffset()).isEqualTo(logEndOffset);
