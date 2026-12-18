@@ -28,22 +28,24 @@ import java.nio.charset.StandardCharsets;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests the persistent recovery snapshot ID format. */
-class RecoverySnapshotJsonSerdeTest extends JsonSerdeTestBase<Long> {
+class RecoverySnapshotJsonSerdeTest extends JsonSerdeTestBase<RecoverySnapshot> {
 
     RecoverySnapshotJsonSerdeTest() {
         super(RecoverySnapshotJsonSerde.INSTANCE);
     }
 
     @Override
-    protected Long[] createObjects() {
-        return new Long[] {0L, Long.MAX_VALUE};
+    protected RecoverySnapshot[] createObjects() {
+        return new RecoverySnapshot[] {
+            new RecoverySnapshot(0L, null), new RecoverySnapshot(Long.MAX_VALUE, 1L)
+        };
     }
 
     @Override
     protected String[] expectedJsons() {
         return new String[] {
             "{\"version\":1,\"snapshot_id\":0}",
-            "{\"version\":1,\"snapshot_id\":9223372036854775807}"
+            "{\"version\":1,\"snapshot_id\":9223372036854775807,\"sync_index_snapshot_id\":1}"
         };
     }
 
@@ -54,6 +56,6 @@ class RecoverySnapshotJsonSerdeTest extends JsonSerdeTestBase<Long> {
                         JsonSerdeUtils.readValue(
                                 json.getBytes(StandardCharsets.UTF_8),
                                 RecoverySnapshotJsonSerde.INSTANCE))
-                .isEqualTo(1L);
+                .isEqualTo(new RecoverySnapshot(1L, null));
     }
 }

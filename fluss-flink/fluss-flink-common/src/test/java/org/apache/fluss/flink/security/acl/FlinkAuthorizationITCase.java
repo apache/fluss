@@ -32,6 +32,7 @@ import org.apache.fluss.security.acl.PermissionType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.auth.sasl.jaas.LoginManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.utils.ParentResourceBlockingClassLoader;
 import org.apache.fluss.utils.TemporaryClassLoaderContext;
@@ -41,6 +42,7 @@ import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.test.util.AbstractTestBase;
 import org.apache.flink.types.Row;
+import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.CollectionUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -57,6 +59,7 @@ import java.util.Collections;
 import java.util.concurrent.ExecutionException;
 
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertQueryResultExactOrder;
+import static org.apache.fluss.flink.utils.FlinkTestBase.createIndexedTable;
 import static org.apache.fluss.flink.utils.FlinkTestBase.waitUntilPartitions;
 import static org.apache.fluss.security.acl.OperationType.CREATE;
 import static org.apache.fluss.security.acl.OperationType.DESCRIBE;
@@ -131,6 +134,24 @@ abstract class FlinkAuthorizationITCase extends AbstractTestBase {
     @AfterEach
     void after() throws ExecutionException, InterruptedException {
         dropAcl(Resource.any(), OperationType.ANY);
+    }
+
+    @Test
+    @MultiVersionTest
+    void testDropIndexAuthorization() throws Exception {
+        TablePath path = new TestTableNames().tablePath(DEFAULT_DB, "drop_index_auth");
+        createIndexedTable(FLUSS_CLUSTER_EXTENSION, path, "v");
+        Resource table = Resource.table(path);
+        for (OperationType operation : Arrays.asList(DESCRIBE, READ, WRITE, DROP)) {
+            addAcl(table, operation);
+        }
+        String call = "CALL " + CATALOG_NAME + ".sys.drop_index('" + path + "', 'idx_v')";
+        assertThatThrownBy(() -> tEnv.executeSql(call))
+                .hasRootCauseInstanceOf(AuthorizationException.class);
+        addAcl(table, OperationType.ALTER);
+        try (CloseableIterator<Row> rows = tEnv.executeSql(call).collect()) {
+            assertThat(CollectionUtil.iteratorToList(rows)).containsExactly(Row.of("success"));
+        }
     }
 
     @Test

@@ -54,8 +54,8 @@ class ApiKeysTest {
     }
 
     @Test
-    void testAlterTableSupportsBucketCountChange() {
-        assertThat(ApiKeys.ALTER_TABLE.highestSupportedVersion).isEqualTo((short) 1);
+    void testAlterTableSupportsDropIndex() {
+        assertThat(ApiKeys.ALTER_TABLE.highestSupportedVersion).isEqualTo((short) 2);
     }
 
     @Test

@@ -34,6 +34,7 @@ import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -94,6 +95,7 @@ final class ServerConnection {
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
+    private static final short ALTER_DROP_INDEX_MIN_VERSION = 2;
     private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
 
     private final ServerNode node;
@@ -455,6 +457,15 @@ final class ServerConnection {
 
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
+        if ((apiKey == ApiKeys.FETCH_LOG
+                        && version < 2
+                        && ((FetchLogRequest) rawRequest).hasReadMode())
+                || (apiKey == ApiKeys.GET_LATEST_KV_SNAPSHOTS
+                        && version < 1
+                        && ((GetLatestKvSnapshotsRequest) rawRequest).hasReadMode())) {
+            throw new UnsupportedVersionException(
+                    apiKey + " version " + version + " does not support read mode on " + node);
+        }
         if (apiKey == ApiKeys.PREFIX_LOOKUP
                 && version < BOUNDED_PREFIX_LOOKUP_MIN_VERSION
                 && ((PrefixLookupRequest) rawRequest).hasMaxCandidates()) {
@@ -508,6 +519,18 @@ final class ServerConnection {
             }
         }
 
+        if (apiKey == ApiKeys.ALTER_TABLE
+                && version < ALTER_DROP_INDEX_MIN_VERSION
+                && ((AlterTableRequest) rawRequest).getDropIndexesCount() > 0) {
+            throw new UnsupportedVersionException(
+                    "Dropping indexes requires ALTER_TABLE version "
+                            + ALTER_DROP_INDEX_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + ".");
+        }
         if (apiKey == ApiKeys.ALTER_TABLE && version < ALTER_BUCKET_COUNT_MIN_VERSION) {
             AlterTableRequest alterTableRequest = (AlterTableRequest) rawRequest;
             if (alterTableRequest.hasModifyBucketCount()) {

@@ -47,6 +47,15 @@ public interface CompletedSnapshotHandleStore {
             CompletedSnapshotHandle completedSnapshotHandle)
             throws Exception;
 
+    /** Publishes a SYNC table snapshot and returns the version fencing subsequent cleanup. */
+    int commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle handle,
+            @Nullable Long syncId,
+            @Nullable Long previousId,
+            int leaderEpoch)
+            throws Exception;
+
     /** Advances recovery selection independently of ordinary reference registration. */
     void updateRecoverySnapshot(
             TableBucket bucket,
@@ -60,9 +69,10 @@ public interface CompletedSnapshotHandleStore {
      *
      * @param tableBucket the table bucket the snapshot belongs to
      * @param snapshotId the snapshot id
+     * @param selectionVersion version of the SYNC selection, or -1 for ordinary retention
      * @throws Exception if removing the handle failed
      */
-    void remove(TableBucket tableBucket, long snapshotId) throws Exception;
+    void remove(TableBucket tableBucket, long snapshotId, int selectionVersion) throws Exception;
 
     /**
      * Get the snapshot handle for the given snapshot id of the given table bucket.

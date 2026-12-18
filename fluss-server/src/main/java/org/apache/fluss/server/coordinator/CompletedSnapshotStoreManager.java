@@ -209,7 +209,7 @@ public class CompletedSnapshotStoreManager {
                             e);
                     try {
                         completedSnapshotHandleStore.remove(
-                                tableBucket, snapshotStateHandle.getSnapshotId());
+                                tableBucket, snapshotStateHandle.getSnapshotId(), -1);
                     } catch (Exception t) {
                         LOG.error(
                                 "Failed to remove snapshotStateHandle {}.", snapshotStateHandle, t);

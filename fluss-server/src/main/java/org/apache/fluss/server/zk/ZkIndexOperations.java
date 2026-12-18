@@ -24,13 +24,17 @@ import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.metadata.PartitionTombstone;
+import org.apache.fluss.server.zk.ZkAsyncResponse.ZkGetDataResponse;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.IndexRegistration;
+import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkData.DatabaseZNode;
 import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.IndexesZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
+import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
 import org.apache.fluss.server.zk.data.ZkData.SchemaZNode;
 import org.apache.fluss.server.zk.data.ZkData.SchemasZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdZNode;
@@ -41,7 +45,11 @@ import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFram
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.api.transaction.CuratorOp;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.CreateMode;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.data.Stat;
 import org.apache.fluss.utils.types.Tuple2;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
@@ -50,9 +58,96 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-/** Stateless ZooKeeper helpers for physical index registration transactions and batch reads. */
+import static org.apache.fluss.utils.Preconditions.checkState;
+
+/** Stateless ZooKeeper helpers for physical indexes and partition tombstones. */
 final class ZkIndexOperations {
+    private static final Logger LOG = LoggerFactory.getLogger(ZooKeeperClient.class);
+    private static final int MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS = 3;
+
     private ZkIndexOperations() {}
+
+    static Map<Long, PartitionTombstone> getPartitionTombstones(
+            ZooKeeperClient client, Map<Long, TablePath> tables) {
+        Map<String, Long> idsByPath = new HashMap<>();
+        tables.forEach((id, path) -> idsByPath.put(PartitionTombstoneZNode.path(path, id), id));
+        Map<Long, PartitionTombstone> result = new HashMap<>();
+        try {
+            for (ZkGetDataResponse response : client.getDataInBackground(idsByPath.keySet())) {
+                try {
+                    response.maybeThrow();
+                    PartitionTombstone baseline =
+                            PartitionTombstoneZNode.decode(response.getData());
+                    result.put(idsByPath.get(response.getPath()), baseline);
+                } catch (KeeperException | RuntimeException e) {
+                    LOG.warn("Failed to read partition tombstone {}.", response.getPath(), e);
+                }
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to read partition tombstones.", e);
+        }
+        return result;
+    }
+
+    static VersionedData<PartitionTombstone> readTombstone(CuratorFramework zkClient, String path)
+            throws Exception {
+        Stat stat = new Stat();
+        byte[] data = zkClient.getData().storingStatIn(stat).forPath(path);
+        return new VersionedData<>(PartitionTombstoneZNode.decode(data), stat.getVersion());
+    }
+
+    static boolean deletePartitionWithTombstone(
+            ZooKeeperClient client,
+            ZooKeeperOp zkOp,
+            TablePath tablePath,
+            long tableId,
+            String partitionName,
+            long partitionId)
+            throws Exception {
+        CuratorFramework zkClient = client.getCuratorClient();
+        String tombstonePath = PartitionTombstoneZNode.path(tablePath, tableId);
+        String partitionPath = PartitionZNode.path(tablePath, partitionName);
+        for (int attempt = 1; ; attempt++) {
+            VersionedData<PartitionRegistration> partition =
+                    client.getPartitionWithVersion(tablePath, partitionName).orElse(null);
+            if (partition == null) {
+                return false;
+            }
+            checkState(
+                    partition.data().getTableId() == tableId
+                            && partition.data().getPartitionId() == partitionId,
+                    "Table or partition identity changed during deletion.");
+            VersionedData<PartitionTombstone> tombstone = client.readTombstone(tombstonePath);
+            // A completed deletion must not remove a new partition that reuses the path.
+            if (tombstone.data().isTombstoned(partitionId)) {
+                return true;
+            }
+            CuratorOp updateTombstone =
+                    zkOp.updateOp(
+                            tombstonePath,
+                            PartitionTombstoneZNode.encode(
+                                    tombstone.data().withDeletedPartition(partitionId)),
+                            tombstone.zkVersion());
+            try {
+                CuratorOp deletePartition =
+                        zkClient.transactionOp()
+                                .delete()
+                                .withVersion(partition.zkVersion())
+                                .forPath(partitionPath);
+                zkClient.transaction().forOperations(updateTombstone, deletePartition);
+                return true;
+            } catch (KeeperException e) {
+                if (e.code() == KeeperException.Code.NONODE
+                        && ZooKeeperClient.failedMultiOperation(e, 1)) {
+                    return false;
+                }
+                if (e.code() != KeeperException.Code.BADVERSION
+                        || attempt == MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS) {
+                    throw e;
+                }
+            }
+        }
+    }
 
     static void registerTableWithIndexes(
             ZooKeeperClient client,
@@ -156,6 +251,38 @@ final class ZkIndexOperations {
                     && client.tableExist(tablePath)) {
                 throw new TableAlreadyExistException(
                         "Table " + tablePath + " already exists.", failure);
+            }
+            throw failure;
+        }
+    }
+
+    static void dropIndexes(
+            ZooKeeperClient client,
+            ZooKeeperOp zkOp,
+            TablePath tablePath,
+            int expectedTableZkVersion,
+            int nextSchemaId,
+            Schema nextSchema,
+            Map<String, Integer> indexZkVersions,
+            int coordinatorEpochVersion)
+            throws Exception {
+        List<CuratorOp> ops = new ArrayList<>();
+        ops.add(zkOp.checkOp(TableZNode.path(tablePath), expectedTableZkVersion));
+        ops.add(
+                zkOp.createOp(
+                        SchemaZNode.path(tablePath, nextSchemaId),
+                        SchemaZNode.encode(nextSchema),
+                        CreateMode.PERSISTENT));
+        for (Map.Entry<String, Integer> entry : indexZkVersions.entrySet()) {
+            ops.add(zkOp.deleteOp(IndexZNode.path(tablePath, entry.getKey()), entry.getValue()));
+        }
+        List<CuratorOp> requests = client.wrapRequestsWithEpochCheck(ops, coordinatorEpochVersion);
+        try {
+            client.getCuratorClient().transaction().forOperations(requests);
+        } catch (KeeperException.BadVersionException | KeeperException.NoNodeException failure) {
+            if (requests.size() > ops.size() && ZooKeeperClient.failedMultiOperation(failure, 0)) {
+                throw new CoordinatorEpochFencedException(
+                        "Coordinator changed while dropping indexes on " + tablePath + ".");
             }
             throw failure;
         }

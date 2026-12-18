@@ -32,6 +32,7 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,6 +43,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.locks.ReentrantLock;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
@@ -74,6 +76,8 @@ public class CompletedSnapshotStore {
     private final ReentrantLock lock = new ReentrantLock();
 
     @Nullable private Long recoverySnapshotId;
+    @Nullable private Long syncIndexSnapshotId;
+    private int selectionVersion = -1;
 
     /**
      * Local copy of the completed snapshots in snapshot store. This is restored from snapshot
@@ -82,14 +86,12 @@ public class CompletedSnapshotStore {
     private final ArrayDeque<CompletedSnapshot> completedSnapshots;
 
     /**
-     * Snapshots that are still in use by a lease but have been moved out of the standard retention
-     * window. These snapshots are protected from deletion (both metadata and SST files) until their
-     * lease expires.
+     * Snapshots retained by a lease or the SYNC selection outside the standard retention window.
+     * These snapshots are protected from deletion (both metadata and SST files) until their last
+     * reference is released.
      *
-     * <p>When a snapshot should be subsumed (beyond the retention window) but cannot be (because
-     * it's leased), it is moved here instead of staying in {@link #completedSnapshots}. This
-     * ensures the effective {@code lowestSnapshotID} is computed from retained snapshots only,
-     * allowing SST files from non-leased subsumed snapshots to be cleaned up properly.
+     * <p>Keeping them outside {@link #completedSnapshots} allows cleanup to advance for unrelated
+     * SST files.
      */
     @VisibleForTesting final Map<Long, CompletedSnapshot> stillInUseSnapshots = new HashMap<>();
 
@@ -128,6 +130,44 @@ public class CompletedSnapshotStore {
         inLock(
                 lock,
                 () -> registerSnapshot(snapshot, previousRecoverySnapshotId, expectedLeaderEpoch));
+    }
+
+    /** Selects a retained startup snapshot and returns the earliest WAL offset still needed. */
+    public long addSyncSnapshot(
+            CompletedSnapshot snapshot, @Nullable Long previousId, int leaderEpoch, long syncOffset)
+            throws Exception {
+        return inLock(
+                lock,
+                () -> {
+                    CompletedSnapshot selected =
+                            Stream.concat(
+                                            Stream.of(snapshot),
+                                            Stream.concat(
+                                                    completedSnapshots.stream(),
+                                                    stillInUseSnapshots.values().stream()))
+                                    .filter(candidate -> candidate.getLogOffset() <= syncOffset)
+                                    .max(
+                                            Comparator.comparingLong(
+                                                            CompletedSnapshot::getLogOffset)
+                                                    .thenComparingLong(
+                                                            CompletedSnapshot::getSnapshotID))
+                                    .orElse(null);
+                    Long syncId = selected == null ? null : selected.getSnapshotID();
+                    selectionVersion =
+                            completedSnapshotHandleStore.commitSyncSnapshot(
+                                    snapshot.getTableBucket(),
+                                    store(snapshot),
+                                    syncId,
+                                    previousId,
+                                    leaderEpoch);
+                    recoverySnapshotId = snapshot.getSnapshotID();
+                    syncIndexSnapshotId = syncId;
+                    trackSnapshot(snapshot);
+                    retainSnapshots(snapshot.getSnapshotID() + 1, null);
+                    return selected == null
+                            ? 0L
+                            : Math.min(snapshot.getLogOffset(), selected.getLogOffset());
+                });
     }
 
     /** Adopts the durable import without replacing a recovery point selected since publication. */
@@ -272,8 +312,8 @@ public class CompletedSnapshotStore {
                     : candidate == latest) {
                 continue;
             }
-            if (snapshotLeaseChecker.isInUse(candidate)) {
-                LOG.debug("Snapshot {} is leased, defer deletion", candidate.getSnapshotID());
+            if (isInUse(candidate)) {
+                LOG.debug("Snapshot {} is still in use, defer deletion", candidate.getSnapshotID());
                 stillInUseSnapshots.put(candidate.getSnapshotID(), candidate);
             } else {
                 remove(candidate.getTableBucket(), candidate.getSnapshotID());
@@ -282,8 +322,6 @@ public class CompletedSnapshotStore {
             iterator.remove();
         }
 
-        // Check if any previously still-in-use snapshots can now be released
-        // (lease expired).
         removeUnusedSnapshots();
 
         // SST file cleanup: compute effective lowest from retained (non-leased)
@@ -299,19 +337,23 @@ public class CompletedSnapshotStore {
                 cleanupBeforeSnapshotId, stillInUseIds, () -> {}, ioExecutor);
     }
 
+    private boolean isInUse(CompletedSnapshot snapshot) {
+        return (syncIndexSnapshotId != null && snapshot.getSnapshotID() == syncIndexSnapshotId)
+                || snapshotLeaseChecker.isInUse(snapshot);
+    }
+
     private void removeUnusedSnapshots() throws Exception {
         Iterator<Map.Entry<Long, CompletedSnapshot>> stillInUseIter =
                 stillInUseSnapshots.entrySet().iterator();
         while (stillInUseIter.hasNext()) {
             Map.Entry<Long, CompletedSnapshot> entry = stillInUseIter.next();
             CompletedSnapshot snapshot = entry.getValue();
-            if (!snapshotLeaseChecker.isInUse(snapshot)) {
+            if (!isInUse(snapshot)) {
                 remove(snapshot.getTableBucket(), snapshot.getSnapshotID());
                 stillInUseIter.remove();
                 snapshotsCleaner.addSubsumedSnapshot(snapshot);
                 LOG.debug(
-                        "Released snapshot {} from stillInUseSnapshots (lease expired)",
-                        snapshot.getSnapshotID());
+                        "Released snapshot {} from stillInUseSnapshots", snapshot.getSnapshotID());
             }
         }
     }
@@ -338,7 +380,7 @@ public class CompletedSnapshotStore {
      * @param snapshotId identifying the snapshot to remove
      */
     private void remove(TableBucket tableBucket, long snapshotId) throws Exception {
-        completedSnapshotHandleStore.remove(tableBucket, snapshotId);
+        completedSnapshotHandleStore.remove(tableBucket, snapshotId, selectionVersion);
     }
 
     protected static Optional<Long> findLowest(Deque<CompletedSnapshot> unSubsumedSnapshots) {

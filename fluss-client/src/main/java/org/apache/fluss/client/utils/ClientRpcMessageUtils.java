@@ -111,6 +111,7 @@ import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbDeletedGroup;
 import org.apache.fluss.rpc.messages.PbDescribeConfig;
 import org.apache.fluss.rpc.messages.PbDropColumn;
+import org.apache.fluss.rpc.messages.PbDropIndex;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
@@ -359,11 +360,12 @@ public class ClientRpcMessageUtils {
             snapshotIds.put(bucketId, snapshotId);
             Long logOffset = pbKvSnapshot.hasLogOffset() ? pbKvSnapshot.getLogOffset() : null;
             logOffsets.put(bucketId, logOffset);
-            boolean bothNull = snapshotId == null && logOffset == null;
-            boolean bothNotNull = snapshotId != null && logOffset != null;
             checkState(
-                    bothNull || bothNotNull,
-                    "snapshotId and logOffset should be both null or not null");
+                    snapshotId == null ? logOffset == null || logOffset == 0L : logOffset != null,
+                    "Invalid snapshot ID %s and log offset %s for bucket %s",
+                    snapshotId,
+                    logOffset,
+                    bucketId);
         }
         return new KvSnapshots(tableId, partitionId, snapshotIds, logOffsets);
     }
@@ -508,6 +510,7 @@ public class ClientRpcMessageUtils {
 
         List<PbAddColumn> addColumns = new ArrayList<>();
         List<PbDropColumn> dropColumns = new ArrayList<>();
+        List<PbDropIndex> dropIndexes = new ArrayList<>();
         List<PbRenameColumn> renameColumns = new ArrayList<>();
         List<PbModifyColumn> modifyColumns = new ArrayList<>();
         List<PbAlterConfig> alterConfigs = new ArrayList<>();
@@ -515,6 +518,11 @@ public class ClientRpcMessageUtils {
         for (TableChange tableChange : tableChanges) {
             if (tableChange instanceof TableChange.AddColumn) {
                 addColumns.add(toPbAddColumn((TableChange.AddColumn) tableChange));
+            } else if (tableChange instanceof TableChange.DropIndex) {
+                dropIndexes.add(
+                        new PbDropIndex()
+                                .setIndexName(
+                                        ((TableChange.DropIndex) tableChange).getIndexName()));
             } else if (tableChange instanceof TableChange.DropColumn) {
                 dropColumns.add(toPbDropColumn((TableChange.DropColumn) tableChange));
             } else if (tableChange instanceof TableChange.RenameColumn) {
@@ -542,6 +550,7 @@ public class ClientRpcMessageUtils {
         request.addAllConfigChanges(alterConfigs)
                 .addAllAddColumns(addColumns)
                 .addAllDropColumns(dropColumns)
+                .addAllDropIndexes(dropIndexes)
                 .addAllRenameColumns(renameColumns)
                 .addAllModifyColumns(modifyColumns);
         if (modifyBucketCount != null) {

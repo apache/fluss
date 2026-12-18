@@ -18,6 +18,7 @@
 package org.apache.fluss.client.utils;
 
 import org.apache.fluss.client.admin.OffsetMetadata;
+import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.write.KvWriteBatch;
 import org.apache.fluss.client.write.ReadyWriteBatch;
 import org.apache.fluss.exception.ConsumerGroupIdNotFoundException;
@@ -39,6 +40,7 @@ import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.PbBucketInfo;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsRequestBucket;
@@ -84,6 +86,18 @@ class ClientRpcMessageUtilsTest {
     private static final long TABLE_ID = DATA1_TABLE_ID_PK;
     private static final int ACKS = 1;
     private static final int TIMEOUT_MS = 30000;
+
+    @Test
+    void testSnapshotDiscoveryPreservesExplicitWalStart() {
+        GetLatestKvSnapshotsResponse response =
+                new GetLatestKvSnapshotsResponse().setTableId(TABLE_ID);
+        response.addLatestSnapshot().setBucketId(0);
+        response.addLatestSnapshot().setBucketId(1).setLogOffset(0L);
+        KvSnapshots snapshots = ClientRpcMessageUtils.toKvSnapshots(response);
+        assertThat(snapshots.getLogOffset(0)).isEmpty();
+        assertThat(snapshots.getSnapshotId(1)).isEmpty();
+        assertThat(snapshots.getLogOffset(1)).hasValue(0L);
+    }
 
     @Test
     void testMakeGetConsumerOffsetsRequestWithNullAndEmptyBuckets() {

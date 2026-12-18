@@ -38,8 +38,10 @@ import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
@@ -187,6 +189,38 @@ public class FlinkTestBase extends AbstractTestBase {
             throws Exception {
         admin.createTable(tablePath, tableDescriptor, true).get();
         return admin.getTableInfo(tablePath).get().getTableId();
+    }
+
+    /** Registers a single-bucket table with one secondary index per supplied column. */
+    public static Schema createIndexedTable(
+            FlussClusterExtension cluster, TablePath path, String... columns) throws Exception {
+        Schema.Builder builder = Schema.newBuilder().column("id", DataTypes.INT()).primaryKey("id");
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        Map<String, TableAssignment> indexes = new HashMap<>();
+        for (String column : columns) {
+            String name = "idx_" + column;
+            builder.column(column, DataTypes.INT()).index(name, column);
+            indexes.put(name, assignment);
+        }
+        Schema schema = builder.build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        cluster.getMetadataManager()
+                .createTableWithIndexes(
+                        path,
+                        cluster.getRemoteDataDir(),
+                        descriptor,
+                        assignment,
+                        indexes,
+                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                        false);
+        cluster.waitUntilTableReady(path);
+        return schema;
     }
 
     /**

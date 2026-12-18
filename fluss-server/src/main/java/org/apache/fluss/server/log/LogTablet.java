@@ -584,12 +584,29 @@ public final class LogTablet {
             @Nullable FileLogProjection projection,
             @Nullable FilterContext filterContext)
             throws IOException {
-        LogOffsetMetadata maxOffsetMetadata = null;
-        if (fetchIsolation == FetchIsolation.LOG_END) {
-            maxOffsetMetadata = localLog.getLocalLogEndOffsetMetadata();
-        } else if (fetchIsolation == FetchIsolation.HIGH_WATERMARK) {
-            maxOffsetMetadata = fetchHighWatermarkMetadata();
-        }
+        return read(
+                readOffset,
+                maxLength,
+                fetchIsolation,
+                minOneMessage,
+                projection,
+                filterContext,
+                Long.MAX_VALUE);
+    }
+
+    public FetchDataInfo read(
+            long readOffset,
+            int maxLength,
+            FetchIsolation fetchIsolation,
+            boolean minOneMessage,
+            @Nullable FileLogProjection projection,
+            @Nullable FilterContext filterContext,
+            long endOffset)
+            throws IOException {
+        LogOffsetMetadata maxOffsetMetadata =
+                fetchIsolation == FetchIsolation.LOG_END
+                        ? localLog.getLocalLogEndOffsetMetadata()
+                        : fetchEndMetadata(endOffset);
 
         return localLog.read(
                 readOffset, maxLength, minOneMessage, maxOffsetMetadata, projection, filterContext);
@@ -883,13 +900,21 @@ public final class LogTablet {
         cleanupSegments(cleanupToOffset, this::cleanupExpiredSegments);
     }
 
+    private LogOffsetMetadata fetchEndMetadata(long endOffset) throws IOException {
+        LogOffsetMetadata hw = fetchHighWatermarkMetadata();
+        if (endOffset >= hw.getMessageOffset()) {
+            return hw;
+        }
+        return convertToOffsetMetadataOrThrow(Math.max(localLogStartOffset(), endOffset));
+    }
+
     /**
      * Fully materialize and return an offset snapshot including segment position info. This method
      * will update the LogOffsetMetadata for the high watermark if they are message-only. Throws an
      * offset out of range error if the segment info cannot be loaded.
      */
-    public LogOffsetSnapshot fetchOffsetSnapshot() throws IOException {
-        LogOffsetMetadata highWatermark = fetchHighWatermarkMetadata();
+    public LogOffsetSnapshot fetchOffsetSnapshot(long endOffset) throws IOException {
+        LogOffsetMetadata highWatermark = fetchEndMetadata(endOffset);
         return new LogOffsetSnapshot(
                 logStartOffset(),
                 localLogStartOffset(),

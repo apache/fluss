@@ -266,6 +266,26 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
+    void testRetireSyncKeepsAsyncAndFencesLateAck() throws Exception {
+        IndexReplicator replicator = start(Collections.singletonList(batch(0, 1)), 0, 1);
+        poll();
+        IndexBatch late = claim(2);
+        ack(3);
+        worker.poll();
+        assertThat(replicator.getAllIndexAckedOffset()).isZero();
+        IndexReplicator.RetirementResult result =
+                replicator.retireIndexes(Collections.singleton("sync"));
+        assertThat(result.isEmpty()).isFalse();
+        assertThat(result.syncAckedOffset()).isEqualTo(-1L);
+        assertThat(result.allAckedOffset()).isOne();
+        buffer.completeClaimedBatch(late);
+        late.window.onBatchAcked();
+        worker.poll();
+        assertThat(progressUpdates).isOne();
+        assertThat(buffer.budget().reservedBytes()).isZero();
+    }
+
+    @Test
     void testCloseFencesQueuedAndLateAcksAcrossReplacement() throws Exception {
         List<LogRecordBatch> wal = Collections.singletonList(batch(0, 1));
         IndexReplicator old = start(wal, 0, 1);
@@ -297,7 +317,7 @@ class IndexReplicatorAndSchedulerTest {
                             checks.incrementAndGet();
                             return 1;
                         });
-        retry.indexes.get(0).retry.onFailure();
+        retry.indexRetry(0).onFailure();
         assertThat(worker.poll()).isFalse();
         checks.set(0);
         clock.advanceTime(49, TimeUnit.MILLISECONDS);
@@ -376,14 +396,14 @@ class IndexReplicatorAndSchedulerTest {
                             reads.add(failed);
                             throw new IOException("unavailable");
                         });
-        register(unavailable, 0).indexes.get(0).retry.onFailure();
+        register(unavailable, 0).indexRetry(0).onFailure();
         IndexReplicator retrying;
         if (sameReplicator) {
             retrying = register(reader(healthy, reads, 6), 0, 1);
-            retrying.indexes.get(1).retry.onFailure();
+            retrying.indexRetry(1).onFailure();
         } else {
             retrying = register(reader(recovered, reads, 1), 0);
-            retrying.indexes.get(0).retry.onFailure();
+            retrying.indexRetry(0).onFailure();
             register(reader(healthy, reads, 6), 0);
         }
         for (int turn = 0; turn < 6; turn++) {
@@ -527,6 +547,7 @@ class IndexReplicatorAndSchedulerTest {
                         clock,
                         () -> {},
                         65536,
+                        table::removeIndexReplicationSource,
                         () -> ownerWorker.unregister(ref.get()));
         ref.set(replicator);
         replicators.add(replicator);

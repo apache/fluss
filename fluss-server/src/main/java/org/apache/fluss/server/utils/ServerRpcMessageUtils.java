@@ -139,6 +139,7 @@ import org.apache.fluss.rpc.messages.PbDescribeConfig;
 import org.apache.fluss.rpc.messages.PbDropAclsFilterResult;
 import org.apache.fluss.rpc.messages.PbDropAclsMatchingAcl;
 import org.apache.fluss.rpc.messages.PbDropColumn;
+import org.apache.fluss.rpc.messages.PbDropIndex;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForBucket;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
@@ -450,6 +451,13 @@ public class ServerRpcMessageUtils {
         }
 
         return databaseChanges;
+    }
+
+    /** Returns the requested index names in request order, including duplicates. */
+    public static List<String> toDropIndexNames(AlterTableRequest request) {
+        return request.getDropIndexesList().stream()
+                .map(PbDropIndex::getIndexName)
+                .collect(Collectors.toList());
     }
 
     public static List<TableChange> toAlterTableSchemaChanges(AlterTableRequest request) {
@@ -2144,8 +2152,9 @@ public class ServerRpcMessageUtils {
             long tableId,
             @Nullable Long partitionId,
             Map<Integer, Optional<BucketSnapshot>> latestSnapshots,
-            int numBuckets) {
-        List<PbKvSnapshot> pbSnapshots = makePbKvSnapshots(latestSnapshots, numBuckets);
+            int numBuckets,
+            boolean sync) {
+        List<PbKvSnapshot> pbSnapshots = makePbKvSnapshots(latestSnapshots, numBuckets, sync);
         GetLatestKvSnapshotsResponse response =
                 new GetLatestKvSnapshotsResponse()
                         .setTableId(tableId)
@@ -2157,7 +2166,7 @@ public class ServerRpcMessageUtils {
     }
 
     private static List<PbKvSnapshot> makePbKvSnapshots(
-            Map<Integer, Optional<BucketSnapshot>> snapshots, int numBuckets) {
+            Map<Integer, Optional<BucketSnapshot>> snapshots, int numBuckets, boolean sync) {
         List<PbKvSnapshot> result = new ArrayList<>();
         for (int bucket = 0; bucket < numBuckets; bucket++) {
             Optional<BucketSnapshot> snapshot = snapshots.get(bucket);
@@ -2166,6 +2175,8 @@ public class ServerRpcMessageUtils {
                 pbKvSnapshot
                         .setSnapshotId(snapshot.get().getSnapshotId())
                         .setLogOffset(snapshot.get().getLogOffset());
+            } else if (sync) {
+                pbKvSnapshot.setLogOffset(0L);
             }
             result.add(pbKvSnapshot);
         }

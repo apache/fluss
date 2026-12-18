@@ -158,6 +158,11 @@ message AlterTableRequest {
   repeated PbRenameColumn rename_columns = 6;
   repeated PbModifyColumn modify_columns = 7;
   optional PbModifyBucketCount modify_bucket_count = 8;
+  repeated PbDropIndex drop_indexes = 9;
+}
+
+message PbDropIndex {
+  required string index_name = 1;
 }
 
 message PbModifyBucketCount {
@@ -287,6 +292,7 @@ message FetchLogRequest {
   optional int32 max_wait_ms = 4;
   optional int32 min_bytes = 5;
   optional int32 read_preference = 6;
+  optional int32 read_mode = 7;
 }
 
 message FetchLogResponse {
@@ -567,9 +573,11 @@ message CommitKvSnapshotRequest {
   required int32 bucket_leader_epoch = 3;
   // The recovery snapshot this commit expects to replace (CAS precondition).
   optional int64 previous_recovery_snapshot_id = 4;
+  optional int64 sync_index_acked_offset = 5;
 }
 
 message CommitKvSnapshotResponse {
+  optional int64 min_retained_snapshot_log_offset = 1;
 }
 
 // notify the log offset about kv snapshot
@@ -587,6 +595,7 @@ message NotifyKvSnapshotOffsetResponse {
 message GetLatestKvSnapshotsRequest {
   required PbTablePath table_path = 1;
   optional string partition_name = 2;
+  optional int32 read_mode = 3;
 }
 
 message GetLatestKvSnapshotsResponse {

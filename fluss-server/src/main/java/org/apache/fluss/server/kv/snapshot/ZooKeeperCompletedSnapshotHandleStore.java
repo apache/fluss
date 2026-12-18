@@ -76,6 +76,22 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
     }
 
     @Override
+    public int commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle handle,
+            Long syncId,
+            Long previousId,
+            int leaderEpoch)
+            throws Exception {
+        BucketSnapshot reference =
+                new BucketSnapshot(
+                        handle.getSnapshotId(),
+                        handle.getLogOffset(),
+                        handle.getMetadataFilePath().toString());
+        return client.commitSyncSnapshot(bucket, reference, syncId, previousId, leaderEpoch);
+    }
+
+    @Override
     public void updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
@@ -93,9 +109,14 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
     }
 
     @Override
-    public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
+    public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+            throws Exception {
         checkNotNull(tableBucket, "Table bucket");
-        client.deleteTableBucketSnapshot(tableBucket, snapshotId);
+        if (selectionVersion < 0) {
+            client.deleteTableBucketSnapshot(tableBucket, snapshotId);
+        } else {
+            client.deleteTableBucketSnapshot(tableBucket, snapshotId, selectionVersion);
+        }
     }
 
     @Override

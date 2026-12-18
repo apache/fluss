@@ -46,7 +46,7 @@ public enum ApiKeys {
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
     PRODUCE_LOG(1014, 0, 1, PUBLIC),
     // Version 1: Supports Variant field projection hints in fetch requests.
-    FETCH_LOG(1015, 0, 1, PUBLIC),
+    FETCH_LOG(1015, 0, 2, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -70,7 +70,7 @@ public enum ApiKeys {
     LIST_OFFSETS(1021, 0, 0, PUBLIC),
     // Version 1: Carries the recovery identity of the KV context producing the snapshot.
     COMMIT_KV_SNAPSHOT(1022, 0, 1, PRIVATE),
-    GET_LATEST_KV_SNAPSHOTS(1023, 0, 0, PUBLIC),
+    GET_LATEST_KV_SNAPSHOTS(1023, 0, 1, PUBLIC),
     GET_KV_SNAPSHOT_METADATA(1024, 0, 1, PUBLIC),
     GET_FILESYSTEM_SECURITY_TOKEN(1025, 0, 0, PUBLIC),
     INIT_WRITER(1026, 0, 0, PUBLIC),
@@ -102,7 +102,7 @@ public enum ApiKeys {
     LAKE_TIERING_HEARTBEAT(1042, 0, 0, PRIVATE),
     CONTROLLED_SHUTDOWN(1043, 0, 0, PRIVATE),
     // Version 1: supports modifying the table distribution's bucket count.
-    ALTER_TABLE(1044, 0, 1, PUBLIC),
+    ALTER_TABLE(1044, 0, 2, PUBLIC),
     DESCRIBE_CLUSTER_CONFIGS(1045, 0, 0, PUBLIC),
     ALTER_CLUSTER_CONFIGS(1046, 0, 0, PUBLIC),
     ADD_SERVER_TAG(1047, 0, 0, PUBLIC),

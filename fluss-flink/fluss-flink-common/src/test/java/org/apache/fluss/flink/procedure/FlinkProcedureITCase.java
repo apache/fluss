@@ -27,11 +27,14 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.NoRebalanceInProgressException;
 import org.apache.fluss.exception.SecurityDisabledException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.security.acl.AccessControlEntryFilter;
@@ -72,6 +75,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.fluss.cluster.rebalance.ServerTag.PERMANENT_OFFLINE;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
+import static org.apache.fluss.flink.utils.FlinkTestBase.createIndexedTable;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRows;
 import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -169,6 +173,35 @@ public abstract class FlinkProcedureITCase {
 
     @Test
     @MultiVersionTest
+    void testDropIndexProcedure() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "drop_index_table");
+        Schema original = createIndexedTable(FLUSS_CLUSTER_EXTENSION, path, "a", "b");
+        String call = "CALL " + CATALOG_NAME + ".sys.drop_index(";
+        String positional = call + "'" + path + "', 'idx_a')";
+        try (CloseableIterator<Row> rows = tEnv.executeSql(positional).collect()) {
+            assertCallResult(rows, new String[] {"+I[success]"});
+        }
+        Schema remaining = admin.getTableInfo(path).get().getSchema();
+        assertThat(remaining.getIndexes())
+                .extracting(Schema.Index::getIndexName)
+                .containsExactly("idx_b");
+        assertThat(remaining.getColumns()).isEqualTo(original.getColumns());
+        if (!EnvironmentInformation.getVersion().startsWith("1.18")) {
+            String named = call + "`table` => '" + path + "', index_name => 'idx_b')";
+            try (CloseableIterator<Row> rows = tEnv.executeSql(named).collect()) {
+                assertCallResult(rows, new String[] {"+I[success]"});
+            }
+            assertThat(admin.getTableInfo(path).get().getSchema().getIndexes()).isEmpty();
+        }
+        assertThatThrownBy(() -> tEnv.executeSql(positional))
+                .hasRootCauseInstanceOf(InvalidAlterTableException.class);
+        String missing = call + "'" + path + "_missing', 'idx_a')";
+        assertThatThrownBy(() -> tEnv.executeSql(missing))
+                .hasRootCauseInstanceOf(TableNotExistException.class);
+    }
+
+    @Test
+    @MultiVersionTest
     void testShowProcedures() throws Exception {
         try (CloseableIterator<Row> showProceduresIterator =
                 tEnv.executeSql("show procedures").collect()) {
@@ -176,6 +209,7 @@ public abstract class FlinkProcedureITCase {
                     Arrays.asList(
                             "+I[sys.add_acl]",
                             "+I[sys.drop_acl]",
+                            "+I[sys.drop_index]",
                             "+I[sys.get_cluster_configs]",
                             "+I[sys.list_acl]",
                             "+I[sys.set_cluster_configs]",

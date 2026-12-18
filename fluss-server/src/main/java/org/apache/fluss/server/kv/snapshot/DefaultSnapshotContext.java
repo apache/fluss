@@ -178,7 +178,8 @@ public class DefaultSnapshotContext implements SnapshotContext, ServerReconfigur
 
     @Override
     public void handleSnapshotBroken(CompletedSnapshot snapshot) throws Exception {
-        completedSnapshotHandleStore.remove(snapshot.getTableBucket(), snapshot.getSnapshotID());
+        completedSnapshotHandleStore.remove(
+                snapshot.getTableBucket(), snapshot.getSnapshotID(), -1);
         snapshot.discardAsync(asyncOperationsThreadPool);
     }
 
