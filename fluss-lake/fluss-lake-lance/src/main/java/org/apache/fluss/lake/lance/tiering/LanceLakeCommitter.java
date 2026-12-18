@@ -25,14 +25,14 @@ import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.lance.LanceConfig;
 import org.apache.fluss.lake.lance.utils.LanceDatasetAdapter;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.utils.types.Tuple2;
 
-import com.lancedb.lance.Dataset;
-import com.lancedb.lance.FragmentMetadata;
-import com.lancedb.lance.ReadOptions;
-import com.lancedb.lance.Transaction;
-import com.lancedb.lance.Version;
 import org.apache.arrow.memory.RootAllocator;
+import org.lance.Dataset;
+import org.lance.DatasetNotFoundException;
+import org.lance.FragmentMetadata;
+import org.lance.ReadOptions;
+import org.lance.Transaction;
+import org.lance.Version;
 
 import javax.annotation.Nullable;
 
@@ -96,53 +96,44 @@ public class LanceLakeCommitter implements LakeCommitter<LanceWriteResult, Lance
         // https://github.com/lancedb/lance/issues/4508
     }
 
-    @SuppressWarnings("checkstyle:LocalVariableName")
     @Nullable
     @Override
     public CommittedLakeSnapshot getMissingLakeSnapshot(@Nullable Long latestLakeSnapshotIdOfFluss)
             throws IOException {
-        Tuple2<Version, Transaction> latestLakeSnapshotIdOfLake =
-                getCommittedLatestSnapshotOfLake(FLUSS_LAKE_TIERING_COMMIT_USER);
-
-        if (latestLakeSnapshotIdOfLake == null) {
+        ReadOptions options =
+                new ReadOptions.Builder()
+                        .setStorageOptions(LanceConfig.genStorageOptions(config))
+                        .build();
+        Dataset latest;
+        try {
+            latest =
+                    Dataset.open()
+                            .allocator(allocator)
+                            .uri(config.getDatasetUri())
+                            .readOptions(options)
+                            .build();
+        } catch (DatasetNotFoundException e) {
             return null;
         }
 
-        // we get the latest snapshot committed by fluss,
-        // but the latest snapshot is not greater than latestLakeSnapshotIdOfFluss, no any missing
-        // snapshot, return directly
-        if (latestLakeSnapshotIdOfFluss != null
-                && latestLakeSnapshotIdOfLake.f0.getId() <= latestLakeSnapshotIdOfFluss) {
-            return null;
-        }
-
-        return new CommittedLakeSnapshot(
-                latestLakeSnapshotIdOfLake.f0.getId(),
-                latestLakeSnapshotIdOfLake.f1.transactionProperties());
-    }
-
-    @Nullable
-    private Tuple2<Version, Transaction> getCommittedLatestSnapshotOfLake(String commitUser) {
-        ReadOptions.Builder builder = new ReadOptions.Builder();
-        builder.setStorageOptions(LanceConfig.genStorageOptions(config));
-        try (Dataset dataset = Dataset.open(allocator, config.getDatasetUri(), builder.build())) {
+        try (Dataset dataset = latest) {
             List<Version> versions = dataset.listVersions();
             for (int i = versions.size() - 1; i >= 0; i--) {
-                Version version = versions.get(i);
-                builder.setVersion((int) version.getId());
-                try (Dataset datasetRead =
-                        Dataset.open(allocator, config.getDatasetUri(), builder.build())) {
-                    Transaction transaction = datasetRead.readTransaction().orElse(null);
-                    if (transaction != null
-                            && commitUser.equals(
-                                    transaction.transactionProperties().get(committerName))) {
-                        return Tuple2.of(version, transaction);
+                long version = versions.get(i).getId();
+                if (latestLakeSnapshotIdOfFluss != null && version <= latestLakeSnapshotIdOfFluss) {
+                    break;
+                }
+                try (Dataset snapshot = dataset.checkoutVersion(version);
+                        Transaction transaction = snapshot.readTransaction().orElse(null)) {
+                    if (transaction != null) {
+                        Map<String, String> properties =
+                                transaction.transactionProperties().orElse(Collections.emptyMap());
+                        if (FLUSS_LAKE_TIERING_COMMIT_USER.equals(properties.get(committerName))) {
+                            return new CommittedLakeSnapshot(version, properties);
+                        }
                     }
                 }
             }
-        } catch (IllegalArgumentException e) {
-            // Dataset.open raises IllegalArgumentException when the dataset does not exist yet.
-            return null;
         }
         return null;
     }

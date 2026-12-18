@@ -19,20 +19,18 @@ package org.apache.fluss.lake.lance.utils;
 
 import org.apache.fluss.lake.lance.LanceConfig;
 
-import com.lancedb.lance.Dataset;
-import com.lancedb.lance.FragmentMetadata;
-import com.lancedb.lance.ReadOptions;
-import com.lancedb.lance.Transaction;
-import com.lancedb.lance.WriteParams;
-import com.lancedb.lance.operation.Append;
-import com.lancedb.lance.operation.UpdateConfig;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.lance.Dataset;
+import org.lance.FragmentMetadata;
+import org.lance.SourcedTransaction;
+import org.lance.WriteParams;
+import org.lance.operation.Append;
+import org.lance.operation.UpdateConfig;
 
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 
 /** Lance dataset API adapter. */
 public class LanceDatasetAdapter {
@@ -42,36 +40,29 @@ public class LanceDatasetAdapter {
         Dataset.create(allocator, datasetUri, schema, params).close();
     }
 
-    public static Optional<Schema> getSchema(LanceConfig config) {
-        String uri = config.getDatasetUri();
-        ReadOptions options = LanceConfig.genReadOptionFromConfig(config);
-        try (Dataset dataset = Dataset.open(allocator, uri, options)) {
-            return Optional.of(dataset.getSchema());
-        } catch (IllegalArgumentException e) {
-            // dataset not found
-            return Optional.empty();
-        }
+    /** Opens the configured dataset. The caller owns the returned handle. */
+    public static Dataset openDataset(LanceConfig config) {
+        return Dataset.open()
+                .allocator(allocator)
+                .uri(config.getDatasetUri())
+                .readOptions(LanceConfig.genReadOptionFromConfig(config))
+                .build();
     }
 
     public static long commitAppend(
             LanceConfig config, List<FragmentMetadata> fragments, Map<String, String> properties) {
-        String uri = config.getDatasetUri();
-        ReadOptions options = LanceConfig.genReadOptionFromConfig(config);
-        try (Dataset dataset = Dataset.open(allocator, uri, options)) {
-            // Lance rejects Append with no fragments, use a no-op UpdateConfig operation to
-            // create a new version carrying the transaction properties (tiering progress)
-            Transaction transaction =
-                    dataset.newTransactionBuilder()
-                            .operation(
-                                    fragments.isEmpty()
-                                            ? UpdateConfig.builder().build()
-                                            : Append.builder().fragments(fragments).build())
-                            .transactionProperties(properties)
-                            .build();
-            try (Dataset committedDataset = transaction.commit()) {
-                // note: lance dataset version starts from 1
-                return committedDataset.version();
-            }
+        // Lance rejects an empty Append; a no-op UpdateConfig still commits the tiering progress.
+        try (Dataset dataset = openDataset(config);
+                SourcedTransaction transaction =
+                        dataset.newTransactionBuilder()
+                                .operation(
+                                        fragments.isEmpty()
+                                                ? UpdateConfig.builder().build()
+                                                : Append.builder().fragments(fragments).build())
+                                .transactionProperties(properties)
+                                .build();
+                Dataset committedDataset = transaction.commit()) {
+            return committedDataset.version();
         }
     }
 }

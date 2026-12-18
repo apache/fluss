@@ -230,12 +230,12 @@ just build lance
 just up lance
 just run-sql examples/lake/lance/create-table.sql
 just run-sql examples/lake/lance/write-data.sql
-python -m pip install 'pylance==0.33.0'
+python -m pip install 'pylance==15.0.0'
 python examples/lake/lance/read-data.py
 ```
 
-The Python example waits for asynchronous Tiering, opens the resulting dataset with the Lance
-client, prints the three embedding events, and verifies their IDs and embedding type. Run the two
+The Python example waits for asynchronous tiering, reads the three events with the Lance client,
+and checks each event's IDs and three float embedding values before printing the table. Run the two
 Python commands in a virtual environment if you do not want to install `pylance` globally. The
 RustFS console is only a troubleshooting aid.
 

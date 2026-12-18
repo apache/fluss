@@ -28,9 +28,6 @@ import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
 
-import com.lancedb.lance.Dataset;
-import com.lancedb.lance.ReadOptions;
-import com.lancedb.lance.Transaction;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -38,6 +35,9 @@ import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.lance.Dataset;
+import org.lance.ReadOptions;
+import org.lance.Transaction;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -312,11 +312,14 @@ class LanceTieringITCase extends FlinkLanceTieringTestBase {
             LanceConfig config, Map<TableBucket, Long> expectedOffsets) throws Exception {
         ReadOptions.Builder builder = new ReadOptions.Builder();
         builder.setStorageOptions(LanceConfig.genStorageOptions(config));
-        try (Dataset dataset = Dataset.open(allocator, config.getDatasetUri(), builder.build())) {
-            Transaction transaction = dataset.readTransaction().orElse(null);
-            assertThat(transaction).isNotNull();
+        try (Dataset dataset = Dataset.open(allocator, config.getDatasetUri(), builder.build());
+                Transaction transaction =
+                        dataset.readTransaction().orElseThrow(AssertionError::new)) {
             String offsetFile =
-                    transaction.transactionProperties().get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY);
+                    transaction
+                            .transactionProperties()
+                            .orElseThrow(AssertionError::new)
+                            .get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY);
             Map<TableBucket, Long> recordedOffsets =
                     new LakeTable(
                                     new LakeTable.LakeSnapshotMetadata(

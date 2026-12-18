@@ -186,7 +186,7 @@ class LanceLakeSmoke(ProfileSmoke):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        run(sys.executable, "-m", "pip", "install", "--quiet", "pylance==0.33.0")
+        run(sys.executable, "-m", "pip", "install", "--quiet", "pylance==15.0.0")
 
     def test_lance_read(self):
         self.sql("examples/lake/lance/create-table.sql")
