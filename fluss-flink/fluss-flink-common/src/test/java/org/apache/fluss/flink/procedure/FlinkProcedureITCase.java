@@ -35,7 +35,6 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.Schema;
-import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.security.acl.AccessControlEntryFilter;
@@ -45,13 +44,9 @@ import org.apache.fluss.security.acl.ResourceFilter;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
-import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.ServerTags;
-import org.apache.fluss.server.zk.data.TableAssignment;
-import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
-import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.runtime.util.EnvironmentInformation;
 import org.apache.flink.table.api.EnvironmentSettings;
@@ -80,6 +75,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.fluss.cluster.rebalance.ServerTag.PERMANENT_OFFLINE;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
+import static org.apache.fluss.flink.utils.FlinkTestBase.createIndexedTable;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRows;
 import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.apache.fluss.testutils.DataTestUtils.row;
@@ -175,48 +171,16 @@ public abstract class FlinkProcedureITCase {
                 .hasStackTraceContaining("EnableFlussOnLakeTableProcedure.call");
     }
 
-    /** Registers a single-bucket table with one secondary index per supplied column. */
-    public static Schema createIndexedTable(
-            FlussClusterExtension cluster, TablePath path, String... columns) throws Exception {
-        Schema.Builder builder = Schema.newBuilder().column("id", DataTypes.INT()).primaryKey("id");
-        TableAssignment assignment =
-                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
-        Map<String, TableAssignment> indexes = new HashMap<>();
-        for (String column : columns) {
-            String name = "idx_" + column;
-            builder.column(column, DataTypes.INT()).index(name, column);
-            indexes.put(name, assignment);
-        }
-        Schema schema = builder.build();
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .distributedBy(1)
-                        .build()
-                        .withReplicationFactor(1);
-        cluster.getMetadataManager()
-                .createTableWithIndexes(
-                        path,
-                        cluster.getRemoteDataDir(),
-                        descriptor,
-                        assignment,
-                        indexes,
-                        ZkVersion.MATCH_ANY_VERSION.getVersion(),
-                        false);
-        cluster.waitUntilTableReady(path);
-        return schema;
-    }
-
     @Test
     @MultiVersionTest
     void testDropIndexProcedure() throws Exception {
         TablePath path = tableNames.tablePath(DEFAULT_DB, "drop_index_table");
         Schema original = createIndexedTable(FLUSS_CLUSTER_EXTENSION, path, "a", "b");
-        String call = "CALL testcatalog.sys.drop_index(";
+        String call = "CALL " + CATALOG_NAME + ".sys.drop_index(";
         String positional = call + "'" + path + "', 'idx_a')";
-        assertThat(tEnv.executeSql(positional).collect())
-                .toIterable()
-                .containsExactly(Row.of("success"));
+        try (CloseableIterator<Row> rows = tEnv.executeSql(positional).collect()) {
+            assertCallResult(rows, new String[] {"+I[success]"});
+        }
         Schema remaining = admin.getTableInfo(path).get().getSchema();
         assertThat(remaining.getIndexes())
                 .extracting(Schema.Index::getIndexName)
@@ -224,9 +188,9 @@ public abstract class FlinkProcedureITCase {
         assertThat(remaining.getColumns()).isEqualTo(original.getColumns());
         if (!EnvironmentInformation.getVersion().startsWith("1.18")) {
             String named = call + "`table` => '" + path + "', index_name => 'idx_b')";
-            assertThat(tEnv.executeSql(named).collect())
-                    .toIterable()
-                    .containsExactly(Row.of("success"));
+            try (CloseableIterator<Row> rows = tEnv.executeSql(named).collect()) {
+                assertCallResult(rows, new String[] {"+I[success]"});
+            }
             assertThat(admin.getTableInfo(path).get().getSchema().getIndexes()).isEmpty();
         }
         assertThatThrownBy(() -> tEnv.executeSql(positional))
