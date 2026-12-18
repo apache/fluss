@@ -55,9 +55,6 @@ and for the host names the servers advertise. Set
 A rejected certificate fails `FlussConnection::new` with `AuthenticateException`, which is not
 retried. A client with TLS enabled fails the same way against a listener without TLS.
 
-The client reads the CA, certificate and key files once, when `FlussConnection::new` runs, and
-does not reload them. To use renewed certificates, create a new `FlussConnection`.
-
 ## mTLS Authentication
 
 To authenticate with a client certificate on a listener that the server maps to `mTLS` in
@@ -80,3 +77,23 @@ The key file must hold one unencrypted PKCS#8 key (`BEGIN PRIVATE KEY`), as on t
 convert other key formats and for a cert-manager example.
 
 SASL over TLS uses `security_protocol = "sasl"` together with `security_ssl_enabled = true`.
+
+## Certificate Renewal
+
+Every `security_ssl_reload_interval_ms`, 300000 (5 minutes) by default, the client reads the CA,
+certificate and key files again. When their contents changed, new connections use the new files.
+Open connections keep the certificates of their TLS handshake until they close, for example after
+`connection_max_idle_time_ms` without reads or writes.
+
+A failed TLS handshake also triggers this check, at most once every 10 seconds, because the server
+may already use a certificate that only the new files trust, or reject the old client certificate.
+The connection attempt with the failed handshake still returns `AuthenticateException`.
+
+On Kubernetes, mount the Secret as a volume without `subPath`. Kubernetes does not update a file
+mounted with `subPath`, so the client never sees the renewed certificate.
+
+When a file is missing or invalid, the client keeps the certificates it loaded before and logs a
+warning. It reads the files again at the next check.
+
+Set `security_ssl_reload_interval_ms` to `0` to disable the periodic check. A failed TLS handshake
+still triggers a check. The client checks only the configured files.

@@ -50,6 +50,7 @@ Complete API reference for the Fluss Rust client.
 | `security_ssl_key_path`                | `Option<String>` | `None`            | PEM file with one unencrypted PKCS#8 client private key (`BEGIN PRIVATE KEY`), for mTLS |
 | `security_ssl_enabled_protocols`       | `String`         | `"TLSv1.2,TLSv1.3"` | Comma-separated TLS versions the client accepts: `TLSv1.2`, `TLSv1.3` or both     |
 | `security_ssl_endpoint_identification_algorithm` | `String` | `"https"`       | `https` checks that the server certificate is valid for the host name or IP address the client connects to. Empty skips that check; the certificate chain is still verified |
+| `security_ssl_reload_interval_ms`      | `u64`            | `300000` (5 min)  | Milliseconds between two checks of the CA, certificate and key files. A failed TLS handshake also triggers a check, at most once every 10 seconds. New connections use changed files; open connections keep theirs. When a file fails to load, the client keeps the certificates loaded before and logs a warning. `0` disables only the periodic check |
 
 ## `FlussConnection`
 

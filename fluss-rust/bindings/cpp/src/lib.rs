@@ -1442,6 +1442,7 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         security_ssl_enabled_protocols: defaults.security_ssl_enabled_protocols,
         security_ssl_endpoint_identification_algorithm: defaults
             .security_ssl_endpoint_identification_algorithm,
+        security_ssl_reload_interval_ms: defaults.security_ssl_reload_interval_ms,
         security_sasl_mechanism: config.security_sasl_mechanism.to_string(),
         security_sasl_username: config.security_sasl_username.to_string(),
         security_sasl_password: config.security_sasl_password.to_string(),
