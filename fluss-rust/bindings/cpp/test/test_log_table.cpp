@@ -627,10 +627,16 @@ TEST_F(LogTableTest, LimitScanProjection) {
 
     fluss::TableBucket bucket{table.GetTableInfo().table_id, 0};
 
-    // Projecting [c1, c3] skips the middle c2 string column.
+    fluss::RecordBatchLogScanner log_scanner;
+    EXPECT_FALSE(table.NewScan().ProjectByIndex({}).CreateRecordBatchLogScanner(log_scanner).Ok());
+
+    auto scan = table.NewScan();
+    scan.Limit(10);
     fluss::BatchScanner scanner;
-    ASSERT_OK(
-        table.NewScan().ProjectByIndex({0, 2}).Limit(10).CreateBucketBatchScanner(bucket, scanner));
+    EXPECT_FALSE(scan.ProjectByName({}).CreateBucketBatchScanner(bucket, scanner).Ok());
+
+    // Projecting [c1, c3] skips the middle c2 string column.
+    ASSERT_OK(scan.ProjectByIndex({0, 2}).CreateBucketBatchScanner(bucket, scanner));
     fluss::ArrowRecordBatches all;
     ASSERT_OK(scanner.CollectAllBatches(all));
     ASSERT_EQ(all.Size(), 1u);

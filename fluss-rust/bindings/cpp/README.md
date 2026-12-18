@@ -4,10 +4,10 @@ C++ bindings for Fluss, built on top of the [fluss-rust](../../crates/fluss) cli
 
 ## Requirements
 
-- Rust (see [rust-toolchain.toml](../../rust-toolchain.toml) at repo root)
+- Rust 1.95+
 - C++17-capable compiler
-- CMake 3.18+ and/or Bazel
-- Apache Arrow (for Arrow-based APIs)
+- CMake 3.22+ and/or Bazel
+- Apache Arrow C++; UnionRead also requires libclang and, on Linux, the OpenSSL development package
 
 ## Build
 
@@ -229,6 +229,56 @@ completion before reporting a timeout. This means an already-complete reader ret
 with a non-positive timeout. The reader remains valid after timeout if a caller has an explicit
 resume policy, but unconditional retry is not the intended usage. `NextBatch()` remains the
 per-poll API for engines that need to check cancellation between batches.
+
+### Bounded and streaming UnionRead
+
+UnionRead is enabled by default. To build without its Paimon and RocksDB dependencies,
+use `-DFLUSS_ENABLE_UNION_READ=OFF` with CMake or `--define fluss_union_read=false` with Bazel.
+
+Capture and save the boundary once. For a bounded read, call `CreateBoundedUnionReader`
+and read Arrow batches until `Finished`. To follow changes after the snapshot, use
+`CreateStreamingUnionReader`. PK streaming requires `table.changelog.image=FULL`;
+include the key columns explicitly for a keyed sink.
+
+The application supplies the error handling, staging and commit functions below.
+
+```cpp
+std::vector<uint8_t> context;
+Check(table.CaptureUnionReadContext(context));
+auto scan = table.NewScan();
+scan.ProjectByName({"id", "price"}).Filter(fluss::Col("price").GreaterThan(100));
+fluss::UnionReadReader reader;
+Check(scan.CreateStreamingUnionReader(context, reader));
+fluss::UnionReadEvent event;
+for (;;) {
+    Check(reader.Next(1000, event));
+    switch (event.kind) {
+        case fluss::UnionReadKind::Snapshot: Stage(event.task_token, event.snapshot); break;
+        case fluss::UnionReadKind::SnapshotTaskFinished:
+            CommitStagedTask(event.task_token); break;
+        case fluss::UnionReadKind::SnapshotFinished:
+            CommitBootstrap(context, *event.checkpoint); break;
+        case fluss::UnionReadKind::Changes:
+            ApplyAndCheckpoint(event.changes, event.next_offsets); break;
+        case fluss::UnionReadKind::BucketSnapshot: StageBucket(*event.bucket, event.snapshot); break;
+        case fluss::UnionReadKind::BucketReady: CommitBucket(event.next_offsets.front()); break;
+        case fluss::UnionReadKind::SchemaChanged: ObserveSchema(event.observed_schema_id); break;
+        case fluss::UnionReadKind::PartitionsDropped:
+            RemoveBucketsFromCheckpoint(event.next_offsets); break;
+        case fluss::UnionReadKind::TimedOut: continue;
+        case fluss::UnionReadKind::Finished: return;
+    }
+}
+```
+
+If bootstrap fails, discard incomplete tasks and pass only tokens saved with their
+staged rows to `ResumeUnionReadBootstrap`. At `SnapshotFinished`, publish the
+snapshot and checkpoint together. For each `Changes` event, commit the rows and
+merge the supplied offsets into the checkpoint, even if no rows matched.
+Use `ResumeStreamingUnionReader` with the saved boundary and checkpoint to resume.
+
+See the [UnionRead API reference](../../website/docs/user-guide/cpp/api-reference.md#bounded-and-streaming-unionread)
+for partition discovery, memory limits and reader options.
 
 ## TODO
 
