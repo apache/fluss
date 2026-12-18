@@ -133,8 +133,7 @@ public class TableDescriptorValidation {
         // check distribution
         checkDistribution(tableDescriptor, maxBucketNum);
         checkPrimaryKey(tableDescriptor);
-        checkSecondaryIndexes(tableDescriptor, maxBucketNum);
-        checkSecondaryIndexChangelogImage(schema, tableConf);
+        checkSecondaryIndexes(tableDescriptor, tableConf, maxBucketNum);
         // check individual options
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
@@ -580,7 +579,8 @@ public class TableDescriptorValidation {
         }
     }
 
-    private static void checkSecondaryIndexes(TableDescriptor tableDescriptor, int maxBucketNum) {
+    private static void checkSecondaryIndexes(
+            TableDescriptor tableDescriptor, Configuration tableConf, int maxBucketNum) {
         Schema schema = tableDescriptor.getSchema();
         if (schema.getIndexes().isEmpty()) {
             return;
@@ -599,11 +599,10 @@ public class TableDescriptorValidation {
                 DataType type = rowType.getTypeAt(position);
                 if (KEY_UNSUPPORTED_TYPES.contains(type.getTypeRoot())) {
                     throw new InvalidTableException(
-                            "Secondary index column '"
-                                    + column
-                                    + "' has unsupported type "
-                                    + type
-                                    + ".");
+                            String.format(
+                                    "Secondary index column '%s' has unsupported data type %s. "
+                                            + "Currently, secondary index column does not support types: %s.",
+                                    column, type, KEY_UNSUPPORTED_TYPES));
                 }
             }
             int indexBucketCount = IndexRegistration.resolveBucketCount(tableDescriptor, index);
@@ -614,12 +613,8 @@ public class TableDescriptorValidation {
                                 indexBucketCount, index.getIndexName(), maxBucketNum));
             }
         }
-    }
-
-    private static void checkSecondaryIndexChangelogImage(Schema schema, Configuration tableConf) {
-        if (!schema.getIndexes().isEmpty()
-                && tableConf.get(ConfigOptions.TABLE_CHANGELOG_IMAGE) != ChangelogImage.FULL) {
-            throw new InvalidTableException(
+        if (tableConf.get(ConfigOptions.TABLE_CHANGELOG_IMAGE) != ChangelogImage.FULL) {
+            throw new InvalidConfigException(
                     "Tables with secondary indexes require '"
                             + ConfigOptions.TABLE_CHANGELOG_IMAGE.key()
                             + "' to be FULL.");

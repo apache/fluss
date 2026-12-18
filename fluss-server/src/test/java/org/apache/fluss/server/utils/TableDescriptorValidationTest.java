@@ -126,7 +126,7 @@ class TableDescriptorValidationTest {
                                                 .property("table.changelog.image", "WAL")
                                                 .build(),
                                         null))
-                .isInstanceOf(InvalidTableException.class)
+                .isInstanceOf(InvalidConfigException.class)
                 .hasMessageContaining("table.changelog.image");
         assertThatThrownBy(
                         () ->

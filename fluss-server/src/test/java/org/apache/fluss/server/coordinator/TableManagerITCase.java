@@ -37,6 +37,8 @@ import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -1174,6 +1176,38 @@ class TableManagerITCase {
             AdminGateway gateway = limitedCluster.newCoordinatorClient();
             TablePath firstTablePath = TablePath.of("fluss", "kv_capacity_first");
             TablePath secondTablePath = TablePath.of("fluss", "kv_capacity_second");
+            TableDescriptor partitioned =
+                    TableDescriptor.builder()
+                            .schema(
+                                    Schema.newBuilder()
+                                            .column("id", DataTypes.INT())
+                                            .column("dt", DataTypes.STRING())
+                                            .column("v", DataTypes.INT())
+                                            .primaryKey("id", "dt")
+                                            .index(
+                                                    "idx",
+                                                    IndexType.SECONDARY,
+                                                    Collections.singletonList("v"),
+                                                    IndexVisibility.SYNC,
+                                                    4)
+                                            .build())
+                            .partitionedBy("dt")
+                            .distributedBy(2)
+                            .build();
+            assertThatThrownBy(
+                            () ->
+                                    gateway.createTable(
+                                                    newCreateTableRequest(
+                                                            TablePath.of(
+                                                                    "fluss",
+                                                                    "kv_capacity_partitioned_index"),
+                                                            partitioned,
+                                                            false))
+                                            .get())
+                    .cause()
+                    .isInstanceOf(InsufficientKvLeaderReplicaCapacityException.class)
+                    .hasMessageContaining("requestedKvLeaderReplicaCount=4");
+
             assertThatThrownBy(
                             () ->
                                     gateway.createTable(

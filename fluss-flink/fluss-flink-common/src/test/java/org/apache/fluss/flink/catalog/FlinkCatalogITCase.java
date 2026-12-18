@@ -204,7 +204,7 @@ abstract class FlinkCatalogITCase {
                                                 ddl,
                                                 name + "_wal",
                                                 ", 'table.changelog.image' = 'WAL'")))
-                .hasRootCauseInstanceOf(InvalidTableException.class);
+                .hasRootCauseInstanceOf(InvalidConfigException.class);
     }
 
     @Test

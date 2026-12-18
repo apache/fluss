@@ -1,6 +1,6 @@
 ---
 title: Secondary Indexes
-sidebar_position: 6
+sidebar_position: 8
 ---
 
 A global secondary index lets you look up rows in a [primary key table](./table-types/pk-table.md)

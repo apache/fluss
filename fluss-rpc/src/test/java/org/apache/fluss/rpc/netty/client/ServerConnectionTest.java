@@ -47,6 +47,7 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
+import org.apache.fluss.rpc.messages.CreateTableResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
@@ -71,10 +72,12 @@ import org.apache.fluss.rpc.netty.client.ServerConnection.ConnectionState;
 import org.apache.fluss.rpc.netty.server.NettyServer;
 import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.rpc.protocol.ApiKeys;
+import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.security.auth.AuthenticationFactory;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.EventLoopGroup;
@@ -94,6 +97,11 @@ import org.junit.jupiter.params.provider.ValueSource;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.SSLException;
 
+import java.io.DataInputStream;
+import java.io.IOException;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.Arrays;
@@ -119,6 +127,7 @@ import static org.apache.fluss.metrics.MetricNames.CLIENT_RESPONSES_RATE_TOTAL;
 import static org.apache.fluss.rpc.netty.NettyUtils.getClientSocketChannelClass;
 import static org.apache.fluss.rpc.netty.NettyUtils.newEventLoopGroup;
 import static org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat.DELETED_TABLE_ID;
+import static org.apache.fluss.testutils.ByteBufChannel.toByteArray;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.utils.NetUtils.getAvailablePort;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -482,27 +491,8 @@ public class ServerConnectionTest {
             connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
             request.setTableJson(new byte[] {'{'});
             connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
-            Schema.Builder schema =
-                    Schema.newBuilder()
-                            .column("id", DataTypes.INT())
-                            .column("v", DataTypes.INT())
-                            .primaryKey("id");
-            request.setTableJson(
-                    TableDescriptor.builder().schema(schema.build()).build().toJsonBytes());
-            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
-            request.setTableJson(
-                    TableDescriptor.builder()
-                            .schema(schema.index("idx", "v").build())
-                            .build()
-                            .toJsonBytes());
-            assertThatThrownBy(
-                            () ->
-                                    connection.validateVersionCompatibility(
-                                            ApiKeys.CREATE_TABLE, (short) 0, request))
-                    .isInstanceOf(UnsupportedVersionException.class)
-                    .hasMessageContaining("requires CREATE_TABLE version 1 or newer")
-                    .hasMessageContaining("negotiated version 0");
-            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 1, request);
+            connection.validateVersionCompatibility(
+                    ApiKeys.CREATE_TABLE, (short) 1, createTableRequest(true));
         } finally {
             connection.close().get();
         }
@@ -536,6 +526,27 @@ public class ServerConnectionTest {
         } finally {
             connection.close().get();
         }
+    }
+
+    private static CreateTableRequest createTableRequest(boolean indexed) {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id");
+        if (indexed) {
+            schema.index("idx", "v");
+        }
+        CreateTableRequest request =
+                new CreateTableRequest()
+                        .setIgnoreIfExists(false)
+                        .setTableJson(
+                                TableDescriptor.builder()
+                                        .schema(schema.build())
+                                        .build()
+                                        .toJsonBytes());
+        request.setTablePath().setDatabaseName("db").setTableName(indexed ? "indexed" : "ordinary");
+        return request;
     }
 
     @ParameterizedTest
@@ -596,6 +607,63 @@ public class ServerConnectionTest {
             assertThat(oldServer.prefixLookups).hasValue(1);
         } finally {
             connection.close().get();
+        }
+
+        try (ServerSocket coordinator = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+            coordinator.setSoTimeout(10000);
+            ServerNode node =
+                    new ServerNode(
+                            0,
+                            coordinator.getInetAddress().getHostAddress(),
+                            coordinator.getLocalPort(),
+                            ServerType.COORDINATOR);
+            ServerConnection admin =
+                    new ServerConnection(
+                            bootstrap,
+                            node,
+                            TestingClientMetricGroup.newInstance(),
+                            clientAuthenticator,
+                            null,
+                            null,
+                            null,
+                            (con, ignored) -> {});
+            try {
+                CreateTableRequest ordinary = createTableRequest(false);
+                CompletableFuture<ApiMessage> result = admin.send(ApiKeys.CREATE_TABLE, ordinary);
+                try (Socket socket = coordinator.accept()) {
+                    socket.setSoTimeout(10000);
+                    ApiVersionsResponse versions =
+                            new ApiVersionsResponse()
+                                    .setServerType(ServerType.COORDINATOR.toTypeId());
+                    versions.addApiVersion()
+                            .setApiKey(ApiKeys.CREATE_TABLE.id)
+                            .setMinVersion(0)
+                            .setMaxVersion(0);
+                    oldServer.respondV0(socket, ApiKeys.API_VERSIONS, versions);
+                    assertThat(
+                                    oldServer.respondV0(
+                                            socket,
+                                            ApiKeys.CREATE_TABLE,
+                                            new CreateTableResponse()))
+                            .isEqualTo(ordinary.toByteArray());
+                    assertThat(result.get(10, TimeUnit.SECONDS))
+                            .isInstanceOf(CreateTableResponse.class);
+                    assertThatThrownBy(
+                                    () ->
+                                            admin.send(
+                                                            ApiKeys.CREATE_TABLE,
+                                                            createTableRequest(true))
+                                                    .get(10, TimeUnit.SECONDS))
+                            .rootCause()
+                            .isInstanceOf(UnsupportedVersionException.class)
+                            .hasMessageContaining("requires CREATE_TABLE version 1 or newer")
+                            .hasMessageContaining("negotiated version 0");
+                    admin.close().get();
+                    assertThat(socket.getInputStream().read()).isEqualTo(-1);
+                }
+            } finally {
+                admin.close().get();
+            }
         }
     }
 
@@ -863,6 +931,22 @@ public class ServerConnectionTest {
 
         private OldVersionGatewayService(short prefixLookupVersion) {
             this.prefixLookupVersion = prefixLookupVersion;
+        }
+
+        private byte[] respondV0(Socket socket, ApiKeys api, ApiMessage response)
+                throws IOException {
+            DataInputStream input = new DataInputStream(socket.getInputStream());
+            byte[] payload = new byte[input.readInt() - MessageCodec.REQUEST_HEADER_LENGTH];
+            assertThat(input.readShort()).isEqualTo(api.id);
+            assertThat(input.readShort()).isZero();
+            int requestId = input.readInt();
+            input.readFully(payload);
+            socket.getOutputStream()
+                    .write(
+                            toByteArray(
+                                    MessageCodec.encodeSuccessResponse(
+                                            ByteBufAllocator.DEFAULT, requestId, response)));
+            return payload;
         }
 
         @Override

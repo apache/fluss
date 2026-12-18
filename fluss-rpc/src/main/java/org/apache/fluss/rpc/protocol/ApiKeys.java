@@ -150,6 +150,7 @@ public enum ApiKeys {
     /** First PUT_KV version supporting batches with per-record mutation types. */
     public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;
 
+    /** First CREATE_TABLE version supporting secondary indexes. */
     public static final short CREATE_TABLE_INDEXES_MIN_VERSION = 1;
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
