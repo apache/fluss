@@ -55,8 +55,8 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
 
     public RemoteDirDynamicLoader(Configuration configuration) {
         this.defaultRemoteDataDir = getDefaultRemoteDataDir(configuration);
-        this.currentConfiguration = new Configuration(configuration);
-        this.remoteDirSelector = createRemoteDirSelector(currentConfiguration);
+        this.currentConfiguration = configuration;
+        this.remoteDirSelector = createRemoteDirSelector(configuration);
     }
 
     public RemoteDirSelector getRemoteDirSelector() {
@@ -106,8 +106,8 @@ public class RemoteDirDynamicLoader implements ServerReconfigurable, AutoCloseab
                 || remoteDataDirsChanged(newConfig)
                 || weightsChanged(newConfig)) {
             this.remoteDirSelector = createRemoteDirSelector(newConfig);
+            this.currentConfiguration = newConfig;
         }
-        this.currentConfiguration = new Configuration(newConfig);
     }
 
     private RemoteDirSelector createRemoteDirSelector(Configuration conf) {
