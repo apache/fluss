@@ -19,6 +19,7 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.rebalance.ServerTag;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -98,7 +99,11 @@ public class CoordinatorContext {
     private final Map<Long, TablePath> tablePathById = new HashMap<>();
     private final Map<TablePath, Long> tableIdByPath = new HashMap<>();
     private final Map<Long, TableInfo> tableInfoById = new HashMap<>();
+    private final Map<Long, Set<Long>> indexTableIdsByMainTableId = new HashMap<>();
 
+    // A lost multi reply also loses its zxid. Even a role read on reconnect can precede the
+    // publication until the server-side version check confirms its outcome.
+    private final Set<TableBucket> unverifiedBulkLoadBuckets = new HashSet<>();
     private final Map<TableBucket, LeaderAndIsr> bucketLeaderAndIsr = new HashMap<>();
     private final Set<TableBucket> kvBuckets = new HashSet<>();
     private final Set<Long> tablesToBeDeleted = new HashSet<>();
@@ -420,13 +425,30 @@ public class CoordinatorContext {
         return replicasInServer;
     }
 
-    public void putTablePath(long tableId, TablePath tablePath) {
-        this.tablePathById.put(tableId, tablePath);
-        this.tableIdByPath.put(tablePath, tableId);
+    /** Registers a physical table. Only the owner is addressable by name. */
+    public void registerTable(TableInfo tableInfo) {
+        long tableId = tableInfo.getTableId();
+        updateTableInfo(tableInfo);
+        tablePathById.put(tableId, tableInfo.getTablePath());
+        if (tableInfo instanceof IndexTableInfo) {
+            long mainTableId = ((IndexTableInfo) tableInfo).getMainTableId();
+            indexTableIdsByMainTableId
+                    .computeIfAbsent(mainTableId, ignored -> new HashSet<>())
+                    .add(tableId);
+        } else {
+            tableIdByPath.put(tableInfo.getTablePath(), tableId);
+        }
     }
 
-    public void putTableInfo(TableInfo tableInfo) {
-        this.tableInfoById.put(tableInfo.getTableId(), tableInfo);
+    /** Updates schema or properties without changing path ownership. */
+    public void updateTableInfo(TableInfo tableInfo) {
+        tableInfoById.put(tableInfo.getTableId(), tableInfo);
+    }
+
+    /** Returns the physical index table IDs for the given main table ID. */
+    public Set<Long> getIndexTableIds(long mainTableId) {
+        return Collections.unmodifiableSet(
+                indexTableIdsByMainTableId.getOrDefault(mainTableId, Collections.emptySet()));
     }
 
     public void putPartition(
@@ -737,6 +759,25 @@ public class CoordinatorContext {
         return bucketLeaderAndIsr;
     }
 
+    /** Whether role changes must wait for an uncertain publication on this bucket. */
+    public boolean isBulkLoadPublicationPending(TableBucket bucket) {
+        return unverifiedBulkLoadBuckets.contains(bucket);
+    }
+
+    /** Returns whether publication verification still needs bucket records for this table. */
+    public boolean hasPendingBulkLoadPublication(long tableId) {
+        return unverifiedBulkLoadBuckets.stream()
+                .anyMatch(bucket -> bucket.getTableId() == tableId);
+    }
+
+    void setBulkLoadPublicationPending(TableBucket bucket, boolean pending) {
+        if (pending) {
+            unverifiedBulkLoadBuckets.add(bucket);
+        } else {
+            unverifiedBulkLoadBuckets.remove(bucket);
+        }
+    }
+
     public void putBucketLeaderAndIsr(TableBucket tableBucket, LeaderAndIsr leaderAndIsr) {
         bucketLeaderAndIsr.put(tableBucket, leaderAndIsr);
     }
@@ -816,9 +857,20 @@ public class CoordinatorContext {
 
         TablePath tablePath = tablePathById.remove(tableId);
         if (tablePath != null) {
-            tableIdByPath.remove(tablePath);
+            tableIdByPath.remove(tablePath, tableId);
         }
-        tableInfoById.remove(tableId);
+        TableInfo removed = tableInfoById.remove(tableId);
+        if (removed instanceof IndexTableInfo) {
+            long mainTableId = ((IndexTableInfo) removed).getMainTableId();
+            indexTableIdsByMainTableId.computeIfPresent(
+                    mainTableId,
+                    (id, ids) -> {
+                        ids.remove(tableId);
+                        return ids.isEmpty() ? null : ids;
+                    });
+        } else {
+            indexTableIdsByMainTableId.remove(tableId);
+        }
     }
 
     public void removePartition(TablePartition tablePartition) {
@@ -845,7 +897,7 @@ public class CoordinatorContext {
         PhysicalTablePath physicalTablePath =
                 pathByPartitionId.remove(tablePartition.getPartitionId());
         if (physicalTablePath != null) {
-            partitionIdByPath.remove(physicalTablePath);
+            partitionIdByPath.remove(physicalTablePath, tablePartition.getPartitionId());
         }
 
         partitionInfoById.remove(tablePartition.getPartitionId());
@@ -876,6 +928,7 @@ public class CoordinatorContext {
         partitionAssignments.clear();
         partitionBucketCounts.clear();
         bucketLeaderAndIsr.clear();
+        unverifiedBulkLoadBuckets.clear();
         replicasOnOffline.clear();
         pendingLeaderActivationBuckets.clear();
         bucketStates.clear();
@@ -883,6 +936,7 @@ public class CoordinatorContext {
         tablePathById.clear();
         tableIdByPath.clear();
         tableInfoById.clear();
+        indexTableIdsByMainTableId.clear();
         pathByPartitionId.clear();
         partitionIdByPath.clear();
         kvBuckets.clear();

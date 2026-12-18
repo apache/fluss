@@ -31,6 +31,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.tablet.TabletServer;
 
+import org.roaringbitmap.longlong.Roaring64Bitmap;
+
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
@@ -58,6 +60,9 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class TabletServerMetadataCache implements ServerMetadataCache {
 
     private final Lock metadataLock = new ReentrantLock();
+
+    @GuardedBy("metadataLock")
+    private final Roaring64Bitmap retiredTableIds = new Roaring64Bitmap();
 
     /**
      * Immutable routing snapshot, replaced under metadataLock. Routing-only readers capture this
@@ -108,6 +113,11 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
             }
         }
         return false;
+    }
+
+    @Override
+    public Optional<PartitionTombstone> getPartitionTombstone(long tableId) {
+        return Optional.ofNullable(serverMetadataSnapshot.getPartitionTombstones().get(tableId));
     }
 
     @Override
@@ -167,7 +177,45 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
             if (bucketMetadataList == null) {
                 return Optional.empty();
             }
-            return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+            if (tableInfo.getSchema().getIndexes().isEmpty()) {
+                return Optional.of(new TableMetadata(tableInfo, bucketMetadataList));
+            }
+            Map<String, Long> indexIdsByName = new HashMap<>();
+            for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> entry :
+                    snapshot.getIndexes(tableId).entrySet()) {
+                ServerMetadataSnapshot.IndexMetadataEntry index = entry.getValue();
+                if (index.getIndexName() != null) {
+                    if (indexIdsByName.put(index.getIndexName(), entry.getKey()) != null) {
+                        return Optional.empty();
+                    }
+                }
+            }
+            List<TableMetadata.IndexMetadata> indexes = new ArrayList<>();
+            for (Schema.Index index : tableInfo.getSchema().getIndexes()) {
+                Long indexTableId = indexIdsByName.get(index.getIndexName());
+                if (indexTableId == null) {
+                    return Optional.empty();
+                }
+                Integer bucketCount = snapshot.getIndexes().get(indexTableId).getBucketCount();
+                if (bucketCount == null || bucketCount <= 0) {
+                    return Optional.empty();
+                }
+                List<BucketMetadata> indexBuckets =
+                        getCompleteBucketMetadata(
+                                snapshot.getBucketMetadataForTable(indexTableId), bucketCount);
+                if (indexBuckets == null) {
+                    return Optional.empty();
+                }
+                indexes.add(
+                        new TableMetadata.IndexMetadata(
+                                indexTableId,
+                                index.getIndexName(),
+                                bucketCount,
+                                indexBuckets,
+                                false));
+            }
+            return Optional.of(
+                    new TableMetadata(tableInfo, bucketMetadataList, false, null, indexes));
         } catch (Exception e) {
             // If table doesn't exist in ZK but exists in cache, return empty
             // This maintains backward compatibility while fixing the semantic issue
@@ -292,7 +340,12 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                     ServerTablePropertyCache.Builder tableProperties =
                             tablePropertyCache.toBuilder();
+                    Map<Long, PartitionTombstone> partitionTombstones =
+                            new HashMap<>(currentSnapshot.getPartitionTombstones());
                     Set<TablePath> removedTablePaths = new HashSet<>();
+                    Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes =
+                            new HashMap<>(currentSnapshot.getIndexes());
+                    Set<Long> rejectedTableIds = new HashSet<>();
                     for (TableMetadata tableMetadata : clusterMetadata.getTableMetadataList()) {
                         TableInfo tableInfo = tableMetadata.getTableInfo();
                         TablePath tablePath = tableInfo.getTablePath();
@@ -300,14 +353,26 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                         if (tableId == DELETED_TABLE_ID) {
                             Long removedTableId = tableIdByPath.remove(tablePath);
+                            retireTableId(removedTableId);
                             removedTablePaths.add(tablePath);
                             if (removedTableId != null) {
+                                retireIndexes(removedTableId, indexes, bucketMetadataMapForTables);
                                 bucketMetadataMapForTables.remove(removedTableId);
                                 deletedTableIds.add(removedTableId);
                                 bucketCountEpochByTableId.remove(removedTableId);
                                 tableProperties.remove(removedTableId);
+                                partitionTombstones.remove(removedTableId);
                             }
                         } else if (tableMetadata.isDeleted()) {
+                            retireIndexes(tableId, indexes, bucketMetadataMapForTables);
+                            for (TableMetadata.IndexMetadata index :
+                                    tableMetadata.getIndexMetadataList()) {
+                                retireIndex(
+                                        index.getIndexTableId(),
+                                        indexes,
+                                        bucketMetadataMapForTables);
+                            }
+                            retireTableId(tableId);
                             TablePath deletedPath =
                                     DELETED_TABLE_PATH.equals(tablePath)
                                             ? currentSnapshot.getTablePath(tableId).orElse(null)
@@ -319,29 +384,40 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             deletedTableIds.add(tableId);
                             bucketCountEpochByTableId.remove(tableId);
                             tableProperties.remove(tableId);
+                            partitionTombstones.remove(tableId);
                         } else {
-                            // Ignore an older UpdateMetadata to prevent an older bucket
-                            // layout (ALTER bucket.num) from replacing a newer one.
+                            if (isStaleTable(tableId, tablePath, tableIdByPath)) {
+                                rejectedTableIds.add(tableId);
+                                continue;
+                            }
+                            if (tableMetadata.getPartitionTombstone() != null) {
+                                partitionTombstones.merge(
+                                        tableId,
+                                        tableMetadata.getPartitionTombstone(),
+                                        PartitionTombstone::union);
+                            }
+                            applyIndexMetadataUpdates(
+                                    tableMetadata, indexes, bucketMetadataMapForTables);
                             long newEpoch = tableInfo.getBucketCountEpoch();
                             long currentEpoch = bucketCountEpochByTableId.getOrDefault(tableId, 0L);
                             if (newEpoch < currentEpoch) {
                                 continue;
                             }
-                            bucketCountEpochByTableId.put(tableId, newEpoch);
-
-                            // Update schema metadata.
-                            // todo: apply schema id and schema info if needs
-                            int schemaId = tableInfo.getSchemaId();
-                            Schema schema = tableInfo.getSchema();
-                            serverSchemaCache.updateLatestSchema(tableId, (short) schemaId, schema);
-
                             Long previousId = tableIdByPath.put(tablePath, tableId);
                             if (previousId != null && previousId != tableId) {
+                                retireIndexes(previousId, indexes, bucketMetadataMapForTables);
+                                retireTableId(previousId);
                                 tableProperties.remove(previousId);
+                                partitionTombstones.remove(previousId);
                                 bucketMetadataMapForTables.remove(previousId);
                                 bucketCountEpochByTableId.remove(previousId);
                                 removedTablePaths.add(tablePath);
                             }
+                            bucketCountEpochByTableId.put(tableId, newEpoch);
+                            serverSchemaCache.updateLatestSchema(
+                                    tableId,
+                                    (short) tableInfo.getSchemaId(),
+                                    tableInfo.getSchema());
                             tableProperties.update(tableId, tableInfo.getProperties());
                             // Copy only the changed bucket map. Older snapshots retain their map.
                             Map<Integer, BucketMetadata> tableBuckets =
@@ -397,7 +473,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             partitionBucketCounts
                                     .keySet()
                                     .removeIf(k -> k.getPartitionId() == partitionId);
-                        } else {
+                        } else if (!rejectedTableIds.contains(tableId)
+                                && !retiredTableIds.contains(tableId)) {
                             // Partition IDs increase on recreation. Uncached parents share a
                             // null path, so only compare IDs when the parent is known.
                             Long previousId =
@@ -438,7 +515,9 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     bucketMetadataMapForTables,
                                     bucketMetadataMapForPartitions,
                                     partitionBucketCounts,
-                                    bucketCountEpochByTableId);
+                                    bucketCountEpochByTableId,
+                                    partitionTombstones,
+                                    indexes);
                     tablePropertyCache = tableProperties.build();
                     serverMetadataSnapshot = newSnapshot;
                     return deletedTableIds;
@@ -464,7 +543,10 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     Collections.emptyMap(),
                                     Collections.emptyMap(),
                                     Collections.emptyMap(),
+                                    Collections.emptyMap(),
+                                    Collections.emptyMap(),
                                     Collections.emptyMap());
+                    retiredTableIds.clear();
                     tablePropertyCache = ServerTablePropertyCache.empty();
                     serverMetadataSnapshot = newSnapshot;
                 });
@@ -501,7 +583,9 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
 
                     // Get current snapshot
                     ServerMetadataSnapshot currentSnapshot = serverMetadataSnapshot;
-
+                    if (isStaleTable(tableId, tablePath, currentSnapshot.getTableIdByPath())) {
+                        return;
+                    }
                     // Ignore an older UpdateMetadata for this table to prevent it from
                     // overwriting newer state when messages arrive out of order.
                     long newEpoch = tableInfo.getBucketCountEpoch();
@@ -524,8 +608,23 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                             tablePropertyCache.toBuilder();
                     Long previousId = tableIdByPath.put(tablePath, tableId);
                     boolean tableIdChanged = previousId != null && previousId != tableId;
+                    Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes =
+                            currentSnapshot.getIndexes();
+                    Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> cachedIndexes =
+                            currentSnapshot.getIndexes(tableId);
+                    if (tableIdChanged
+                            || !cachedIndexes.isEmpty()
+                            || !tableMetadata.getIndexMetadataList().isEmpty()) {
+                        indexes = new HashMap<>(indexes);
+                    }
+                    Map<Long, PartitionTombstone> partitionTombstones =
+                            currentSnapshot.getPartitionTombstones();
                     if (tableIdChanged) {
+                        retireIndexes(previousId, indexes, bucketMetadataMapForTables);
+                        retireTableId(previousId);
                         tableProperties.remove(previousId);
+                        partitionTombstones = new HashMap<>(partitionTombstones);
+                        partitionTombstones.remove(previousId);
                         bucketMetadataMapForTables.remove(previousId);
                     }
                     tableProperties.update(tableId, tableInfo.getProperties());
@@ -538,6 +637,29 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                     }
                     bucketMetadataMapForTables.put(
                             tableId, Collections.unmodifiableMap(tableBucketMetadata));
+                    if (!cachedIndexes.isEmpty()) {
+                        Set<Long> receivedIds = new HashSet<>();
+                        Map<String, Long> oldestByName = new HashMap<>();
+                        for (TableMetadata.IndexMetadata index :
+                                tableMetadata.getIndexMetadataList()) {
+                            receivedIds.add(index.getIndexTableId());
+                            oldestByName.merge(
+                                    index.getIndexName(), index.getIndexTableId(), Math::min);
+                        }
+                        for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> cached :
+                                cachedIndexes.entrySet()) {
+                            long id = cached.getKey();
+                            String name = cached.getValue().getIndexName();
+                            // A stale refill must not retire a newer generation with the same name.
+                            if (!receivedIds.contains(id)
+                                    && (name == null
+                                            || oldestByName.getOrDefault(name, Long.MAX_VALUE)
+                                                    >= id)) {
+                                retireIndex(id, indexes, bucketMetadataMapForTables);
+                            }
+                        }
+                    }
+                    applyIndexMetadataUpdates(tableMetadata, indexes, bucketMetadataMapForTables);
 
                     // Copy other existing data
                     Map<PhysicalTablePath, Long> partitionIdByPath =
@@ -576,7 +698,9 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     bucketMetadataMapForTables,
                                     bucketMetadataMapForPartitions,
                                     partitionBucketCounts,
-                                    bucketCountEpochByTableId);
+                                    bucketCountEpochByTableId,
+                                    partitionTombstones,
+                                    indexes);
                     tablePropertyCache = tableProperties.build();
                     serverMetadataSnapshot = newSnapshot;
                 });
@@ -676,9 +800,100 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     bucketMetadataMapForTables,
                                     bucketMetadataMapForPartitions,
                                     partitionBucketCounts,
-                                    currentSnapshot.getBucketCountEpochByTableId());
+                                    currentSnapshot.getBucketCountEpochByTableId(),
+                                    currentSnapshot.getPartitionTombstones(),
+                                    currentSnapshot.getIndexes());
                     serverMetadataSnapshot = newSnapshot;
                 });
+    }
+
+    private boolean isStaleTable(long tableId, TablePath path, Map<TablePath, Long> tableIds) {
+        return retiredTableIds.contains(tableId) || tableId < tableIds.getOrDefault(path, tableId);
+    }
+
+    private void applyIndexMetadataUpdates(
+            TableMetadata tableMetadata,
+            Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes,
+            Map<Long, Map<Integer, BucketMetadata>> buckets) {
+        TableInfo tableInfo = tableMetadata.getTableInfo();
+        for (TableMetadata.IndexMetadata indexMetadata : tableMetadata.getIndexMetadataList()) {
+            long indexId = indexMetadata.getIndexTableId();
+            if (indexMetadata.isDeleted()) {
+                retireIndex(indexId, indexes, buckets);
+                continue;
+            }
+            if (retiredTableIds.contains(indexId)) {
+                continue;
+            }
+            ServerMetadataSnapshot.IndexMetadataEntry previous = indexes.get(indexId);
+            String name = indexMetadata.getIndexName();
+            if (name != null && (previous == null || !name.equals(previous.getIndexName()))) {
+                Long existingId = null;
+                for (Map.Entry<Long, ServerMetadataSnapshot.IndexMetadataEntry> entry :
+                        indexes.entrySet()) {
+                    if (entry.getValue().getMainTableId() == tableInfo.getTableId()
+                            && name.equals(entry.getValue().getIndexName())) {
+                        existingId = entry.getKey();
+                        break;
+                    }
+                }
+                if (existingId != null && existingId != indexId) {
+                    retireIndex(Math.min(existingId, indexId), indexes, buckets);
+                    if (existingId > indexId) {
+                        continue;
+                    }
+                }
+            }
+            Integer count = indexMetadata.getBucketCount();
+            indexes.put(
+                    indexId,
+                    new ServerMetadataSnapshot.IndexMetadataEntry(
+                            tableInfo.getTablePath(),
+                            tableInfo.getTableId(),
+                            name == null && previous != null ? previous.getIndexName() : name,
+                            count == null && previous != null ? previous.getBucketCount() : count));
+            Map<Integer, BucketMetadata> indexBuckets =
+                    new HashMap<>(buckets.getOrDefault(indexId, Collections.emptyMap()));
+            for (BucketMetadata bucket : indexMetadata.getBucketMetadataList()) {
+                BucketMetadata current = indexBuckets.get(bucket.getBucketId());
+                Integer epoch = current == null ? null : current.getBucketEpoch();
+                if (epoch == null
+                        || (bucket.getBucketEpoch() != null && bucket.getBucketEpoch() >= epoch)) {
+                    indexBuckets.put(bucket.getBucketId(), bucket);
+                }
+            }
+            buckets.put(indexId, Collections.unmodifiableMap(indexBuckets));
+        }
+    }
+
+    private void retireIndexes(
+            long owner,
+            Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes,
+            Map<Long, Map<Integer, BucketMetadata>> buckets) {
+        indexes.entrySet()
+                .removeIf(
+                        entry -> {
+                            if (entry.getValue().getMainTableId() != owner) {
+                                return false;
+                            }
+                            long indexTableId = entry.getKey();
+                            retireTableId(indexTableId);
+                            buckets.remove(indexTableId);
+                            return true;
+                        });
+    }
+
+    private void retireIndex(
+            long indexId,
+            Map<Long, ServerMetadataSnapshot.IndexMetadataEntry> indexes,
+            Map<Long, Map<Integer, BucketMetadata>> buckets) {
+        retireTableId(indexId);
+        indexes.remove(indexId);
+        buckets.remove(indexId);
+    }
+
+    private void retireTableId(@Nullable Long tableId) {
+        Optional.ofNullable(tableId).filter(id -> id >= 0).ifPresent(retiredTableIds::addLong);
     }
 
     /**

@@ -17,6 +17,8 @@
 
 package org.apache.fluss.utils.json;
 
+import org.apache.fluss.metadata.AggFunctionType;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.IntType;
@@ -27,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -38,7 +41,7 @@ public class ColumnJsonSerdeTest extends JsonSerdeTestBase<Schema.Column> {
 
     @Override
     protected Schema.Column[] createObjects() {
-        Schema.Column[] columns = new Schema.Column[5];
+        Schema.Column[] columns = new Schema.Column[6];
         columns[0] = new Schema.Column("a", DataTypes.STRING());
         columns[1] = new Schema.Column("b", DataTypes.INT(), "hello b");
         columns[2] = new Schema.Column("c", new IntType(false), "hello c");
@@ -53,6 +56,13 @@ public class ColumnJsonSerdeTest extends JsonSerdeTestBase<Schema.Column> {
                                         DataTypes.FIELD("g", DataTypes.STRING(), 1))),
                         "hello c",
                         (short) 2);
+        columns[5] =
+                new Schema.Column(
+                        "maximum",
+                        DataTypes.INT(),
+                        null,
+                        3,
+                        AggFunctions.MAX().withIgnoreRetract(true));
         return columns;
     }
 
@@ -63,8 +73,28 @@ public class ColumnJsonSerdeTest extends JsonSerdeTestBase<Schema.Column> {
             "{\"name\":\"b\",\"data_type\":{\"type\":\"INTEGER\"},\"comment\":\"hello b\",\"id\":-1}",
             "{\"name\":\"c\",\"data_type\":{\"type\":\"INTEGER\",\"nullable\":false},\"comment\":\"hello c\",\"id\":-1}",
             "{\"name\":\"d\",\"data_type\":{\"type\":\"INTEGER\",\"nullable\":false},\"comment\":\"hello c\",\"id\":2}",
-            "{\"name\":\"e\",\"data_type\":{\"type\":\"ROW\",\"fields\":[{\"name\":\"f\",\"field_type\":{\"type\":\"STRING\"},\"field_id\":-1},{\"name\":\"g\",\"field_type\":{\"type\":\"STRING\"},\"field_id\":1}]},\"comment\":\"hello c\",\"id\":2}"
+            "{\"name\":\"e\",\"data_type\":{\"type\":\"ROW\",\"fields\":[{\"name\":\"f\",\"field_type\":{\"type\":\"STRING\"},\"field_id\":-1},{\"name\":\"g\",\"field_type\":{\"type\":\"STRING\"},\"field_id\":1}]},\"comment\":\"hello c\",\"id\":2}",
+            "{\"name\":\"maximum\",\"data_type\":{\"type\":\"INTEGER\"},\"agg_function\":{\"type\":\"max\",\"parameters\":{\"ignore-retract\":\"true\"}},\"id\":3}"
         };
+    }
+
+    @Test
+    void testExplicitFalseRetractRuleUsesDefaultEncoding() throws IOException {
+        Schema.Column defaultColumn =
+                new Schema.Column("amount", DataTypes.BIGINT(), null, 1, AggFunctions.SUM());
+        Schema.Column explicitFalse =
+                new Schema.Column(
+                        "amount",
+                        DataTypes.BIGINT(),
+                        null,
+                        1,
+                        AggFunctions.of(
+                                AggFunctionType.SUM,
+                                Collections.singletonMap(
+                                        AggFunctions.PARAM_IGNORE_RETRACT, "false")));
+        assertThat(JsonSerdeUtils.writeValueAsBytes(explicitFalse, ColumnJsonSerde.INSTANCE))
+                .isEqualTo(
+                        JsonSerdeUtils.writeValueAsBytes(defaultColumn, ColumnJsonSerde.INSTANCE));
     }
 
     @Test

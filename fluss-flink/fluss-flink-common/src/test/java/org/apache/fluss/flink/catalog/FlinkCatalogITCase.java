@@ -61,6 +61,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.time.Duration;
@@ -166,6 +168,24 @@ abstract class FlinkCatalogITCase {
     void after() {
         tEnv.executeSql("use catalog " + TableConfigOptions.TABLE_CATALOG_NAME.defaultValue());
         tEnv.executeSql("DROP CATALOG IF EXISTS " + CATALOG_NAME);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"$stream", "$lake", "$changelog", "$binlog", "$buckets"})
+    @MultiVersionTest
+    void testCreateTableWithReadSuffixIsRejected(String suffix) throws Exception {
+        String tableName = "test_create_table" + suffix;
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        String.format("CREATE TABLE `%s` (id INT)", tableName)))
+                .rootCause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage(
+                        "Table name %s is invalid: '%s' contains one or more characters other than "
+                                + "ASCII alphanumerics, '_' and '-'",
+                        tableName, tableName);
+        assertThat(catalog.listTables(DEFAULT_DB)).doesNotContain(tableName);
     }
 
     @Test
@@ -319,6 +339,32 @@ abstract class FlinkCatalogITCase {
                 .rootCause()
                 .isInstanceOf(CatalogException.class)
                 .hasMessage("The option 'auto-increment.fields' is not supported to alter yet.");
+
+        String unSupportedDml6 =
+                "alter table test_alter_table_append_only set ('fields.b.ignore-retract' = 'true')";
+        assertThatThrownBy(() -> tEnv.executeSql(unSupportedDml6))
+                .rootCause()
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        String unSupportedDml7 =
+                "alter table test_alter_table_append_only reset ('fields.b.ignore-retract')";
+        assertThatThrownBy(() -> tEnv.executeSql(unSupportedDml7))
+                .rootCause()
+                .isInstanceOf(CatalogException.class)
+                .hasMessage("The option 'fields.b.ignore-retract' is not supported to alter yet.");
+
+        for (String change :
+                Arrays.asList(
+                        "set ('secondary-index.idx.columns' = 'a')",
+                        "reset ('secondary-index.idx.columns')",
+                        "set ('secondary-index.idx.visibility' = 'async')")) {
+            String sql = "alter table test_alter_table_append_only " + change;
+            assertThatThrownBy(() -> tEnv.executeSql(sql))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("secondary-index.idx.");
+        }
     }
 
     @Test

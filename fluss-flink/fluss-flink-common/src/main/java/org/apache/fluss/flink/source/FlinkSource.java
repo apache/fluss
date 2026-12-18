@@ -18,10 +18,9 @@
 package org.apache.fluss.flink.source;
 
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.source.deserializer.DeserializerInitContextImpl;
 import org.apache.fluss.flink.source.deserializer.FlussDeserializationSchema;
 import org.apache.fluss.flink.source.emitter.FlinkRecordEmitter;
@@ -60,7 +59,7 @@ import javax.annotation.Nullable;
 import java.util.Collections;
 import java.util.List;
 
-import static org.apache.fluss.config.ConfigOptions.CLIENT_SCANNER_IO_TMP_DIR;
+import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getClientScannerIoTmpDir;
 
 /** Flink source for Fluss. */
@@ -76,6 +75,7 @@ public class FlinkSource<OUT>
     @Nullable private final RowType producedRowType;
     @Nullable private final FlinkRecordEmitter.OutputProjection<OUT> outputProjection;
     @Nullable private final int[] projectedFields;
+    @Nullable private final ScanProjection[] variantProjections;
     protected final OffsetsInitializer offsetsInitializer;
     protected final OffsetsInitializer stoppingOffsetsInitializer;
     protected final long scanPartitionDiscoveryIntervalMs;
@@ -86,9 +86,11 @@ public class FlinkSource<OUT>
     @Nullable private final Predicate partitionFilters;
     @Nullable private final LakeSource<LakeSplit> lakeSource;
     private final LeaseContext leaseContext;
+    private final boolean commitOffsetOnCheckpoint;
 
     @Nullable private final Predicate logRecordBatchFilter;
 
+    /** Creates a source with the resolved scan and checkpoint settings. */
     public FlinkSource(
             Configuration flussConf,
             TablePath tablePath,
@@ -96,222 +98,7 @@ public class FlinkSource<OUT>
             boolean isPartitioned,
             RowType scanRowType,
             @Nullable int[] projectedFields,
-            @Nullable Predicate logRecordBatchFilter,
-            OffsetsInitializer offsetsInitializer,
-            long scanPartitionDiscoveryIntervalMs,
-            FlussDeserializationSchema<OUT> deserializationSchema,
-            boolean streaming,
-            @Nullable Predicate partitionFilters,
-            LeaseContext leaseContext) {
-        this(
-                flussConf,
-                tablePath,
-                hasPrimaryKey,
-                isPartitioned,
-                scanRowType,
-                projectedFields,
-                logRecordBatchFilter,
-                offsetsInitializer,
-                scanPartitionDiscoveryIntervalMs,
-                FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
-                deserializationSchema,
-                streaming,
-                partitionFilters,
-                null,
-                leaseContext);
-    }
-
-    /**
-     * Creates a source with the legacy boundedness derived from the streaming flag.
-     *
-     * @deprecated Use the constructor that explicitly accepts stopping offsets and boundedness.
-     */
-    @Deprecated
-    public FlinkSource(
-            Configuration flussConf,
-            TablePath tablePath,
-            boolean hasPrimaryKey,
-            boolean isPartitioned,
-            RowType scanRowType,
-            @Nullable int[] projectedFields,
-            @Nullable Predicate logRecordBatchFilter,
-            OffsetsInitializer offsetsInitializer,
-            long scanPartitionDiscoveryIntervalMs,
-            int splitPerAssignmentBatchSize,
-            FlussDeserializationSchema<OUT> deserializationSchema,
-            @Nullable RowType producedRowType,
-            boolean streaming,
-            @Nullable Predicate partitionFilters,
-            @Nullable LakeSource<LakeSplit> lakeSource,
-            LeaseContext leaseContext) {
-        this(
-                flussConf,
-                tablePath,
-                hasPrimaryKey,
-                isPartitioned,
-                scanRowType,
-                projectedFields,
-                logRecordBatchFilter,
-                offsetsInitializer,
-                streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
-                streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
-                scanPartitionDiscoveryIntervalMs,
-                splitPerAssignmentBatchSize,
-                deserializationSchema,
-                producedRowType,
-                streaming,
-                partitionFilters,
-                lakeSource,
-                leaseContext);
-    }
-
-    public FlinkSource(
-            Configuration flussConf,
-            TablePath tablePath,
-            boolean hasPrimaryKey,
-            boolean isPartitioned,
-            RowType scanRowType,
-            @Nullable int[] projectedFields,
-            @Nullable Predicate logRecordBatchFilter,
-            OffsetsInitializer offsetsInitializer,
-            long scanPartitionDiscoveryIntervalMs,
-            FlussDeserializationSchema<OUT> deserializationSchema,
-            boolean streaming,
-            @Nullable Predicate partitionFilters,
-            @Nullable LakeSource<LakeSplit> lakeSource,
-            LeaseContext leaseContext) {
-        this(
-                flussConf,
-                tablePath,
-                hasPrimaryKey,
-                isPartitioned,
-                scanRowType,
-                projectedFields,
-                logRecordBatchFilter,
-                offsetsInitializer,
-                scanPartitionDiscoveryIntervalMs,
-                FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
-                deserializationSchema,
-                streaming,
-                partitionFilters,
-                lakeSource,
-                leaseContext);
-    }
-
-    public FlinkSource(
-            Configuration flussConf,
-            TablePath tablePath,
-            boolean hasPrimaryKey,
-            boolean isPartitioned,
-            RowType scanRowType,
-            @Nullable int[] projectedFields,
-            @Nullable Predicate logRecordBatchFilter,
-            OffsetsInitializer offsetsInitializer,
-            long scanPartitionDiscoveryIntervalMs,
-            int splitPerAssignmentBatchSize,
-            FlussDeserializationSchema<OUT> deserializationSchema,
-            boolean streaming,
-            @Nullable Predicate partitionFilters,
-            LeaseContext leaseContext) {
-        this(
-                flussConf,
-                tablePath,
-                hasPrimaryKey,
-                isPartitioned,
-                scanRowType,
-                projectedFields,
-                logRecordBatchFilter,
-                offsetsInitializer,
-                scanPartitionDiscoveryIntervalMs,
-                splitPerAssignmentBatchSize,
-                deserializationSchema,
-                streaming,
-                partitionFilters,
-                null,
-                leaseContext);
-    }
-
-    public FlinkSource(
-            Configuration flussConf,
-            TablePath tablePath,
-            boolean hasPrimaryKey,
-            boolean isPartitioned,
-            RowType scanRowType,
-            @Nullable int[] projectedFields,
-            @Nullable Predicate logRecordBatchFilter,
-            OffsetsInitializer offsetsInitializer,
-            long scanPartitionDiscoveryIntervalMs,
-            int splitPerAssignmentBatchSize,
-            FlussDeserializationSchema<OUT> deserializationSchema,
-            boolean streaming,
-            @Nullable Predicate partitionFilters,
-            @Nullable LakeSource<LakeSplit> lakeSource,
-            LeaseContext leaseContext) {
-        this(
-                flussConf,
-                tablePath,
-                hasPrimaryKey,
-                isPartitioned,
-                scanRowType,
-                projectedFields,
-                logRecordBatchFilter,
-                offsetsInitializer,
-                streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
-                streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
-                scanPartitionDiscoveryIntervalMs,
-                splitPerAssignmentBatchSize,
-                deserializationSchema,
-                null,
-                streaming,
-                partitionFilters,
-                lakeSource,
-                leaseContext);
-    }
-
-    public FlinkSource(
-            Configuration flussConf,
-            TablePath tablePath,
-            boolean hasPrimaryKey,
-            boolean isPartitioned,
-            RowType scanRowType,
-            @Nullable int[] projectedFields,
-            @Nullable Predicate logRecordBatchFilter,
-            OffsetsInitializer offsetsInitializer,
-            long scanPartitionDiscoveryIntervalMs,
-            int splitPerAssignmentBatchSize,
-            FlussDeserializationSchema<OUT> deserializationSchema,
-            @Nullable RowType producedRowType,
-            boolean streaming,
-            @Nullable Predicate partitionFilters,
-            LeaseContext leaseContext) {
-        this(
-                flussConf,
-                tablePath,
-                hasPrimaryKey,
-                isPartitioned,
-                scanRowType,
-                projectedFields,
-                logRecordBatchFilter,
-                offsetsInitializer,
-                streaming ? new NoStoppingOffsetsInitializer() : OffsetsInitializer.latest(),
-                streaming ? Boundedness.CONTINUOUS_UNBOUNDED : Boundedness.BOUNDED,
-                scanPartitionDiscoveryIntervalMs,
-                splitPerAssignmentBatchSize,
-                deserializationSchema,
-                producedRowType,
-                streaming,
-                partitionFilters,
-                null,
-                leaseContext);
-    }
-
-    public FlinkSource(
-            Configuration flussConf,
-            TablePath tablePath,
-            boolean hasPrimaryKey,
-            boolean isPartitioned,
-            RowType scanRowType,
-            @Nullable int[] projectedFields,
+            @Nullable ScanProjection[] variantProjections,
             @Nullable Predicate logRecordBatchFilter,
             OffsetsInitializer offsetsInitializer,
             OffsetsInitializer stoppingOffsetsInitializer,
@@ -323,13 +110,15 @@ public class FlinkSource<OUT>
             boolean streaming,
             @Nullable Predicate partitionFilters,
             @Nullable LakeSource<LakeSplit> lakeSource,
-            LeaseContext leaseContext) {
+            LeaseContext leaseContext,
+            boolean commitOffsetOnCheckpoint) {
         this.flussConf = flussConf;
         this.tablePath = tablePath;
         this.hasPrimaryKey = hasPrimaryKey;
         this.isPartitioned = isPartitioned;
         this.scanRowType = scanRowType;
         this.projectedFields = projectedFields;
+        this.variantProjections = variantProjections == null ? null : variantProjections.clone();
         this.logRecordBatchFilter = logRecordBatchFilter;
         this.offsetsInitializer = offsetsInitializer;
         this.stoppingOffsetsInitializer = stoppingOffsetsInitializer;
@@ -343,6 +132,7 @@ public class FlinkSource<OUT>
         this.partitionFilters = partitionFilters;
         this.lakeSource = lakeSource;
         this.leaseContext = leaseContext;
+        this.commitOffsetOnCheckpoint = commitOffsetOnCheckpoint;
     }
 
     @Override
@@ -356,8 +146,19 @@ public class FlinkSource<OUT>
     }
 
     @VisibleForTesting
+    @Nullable
+    ScanProjection[] getVariantProjections() {
+        return variantProjections == null ? null : variantProjections.clone();
+    }
+
+    @VisibleForTesting
     OffsetsInitializer getStoppingOffsetsInitializer() {
         return stoppingOffsetsInitializer;
+    }
+
+    @VisibleForTesting
+    boolean isCommitOffsetOnCheckpoint() {
+        return commitOffsetOnCheckpoint;
     }
 
     @Override
@@ -438,7 +239,7 @@ public class FlinkSource<OUT>
 
         Configuration readerConf = new Configuration(flussConf);
         readerConf.set(
-                CLIENT_SCANNER_IO_TMP_DIR,
+                CLIENT_IO_TMP_DIR,
                 getClientScannerIoTmpDir(readerConf, context.getConfiguration()));
         deserializationSchema.open(
                 new DeserializerInitContextImpl(
@@ -451,10 +252,13 @@ public class FlinkSource<OUT>
         return new FlinkSourceReader<>(
                 elementsQueue,
                 readerConf,
+                commitOffsetOnCheckpoint,
+                !streaming,
                 tablePath,
                 scanRowType,
                 context,
                 projectedFields,
+                variantProjections,
                 logRecordBatchFilter,
                 flinkSourceReaderMetrics,
                 recordEmitter,

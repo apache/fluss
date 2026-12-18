@@ -19,6 +19,7 @@ package org.apache.fluss.config;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.annotation.docs.ConfigOverrideDefault;
 import org.apache.fluss.compression.ArrowCompressionType;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -27,6 +28,8 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LakeLookupMode;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.row.encode.KvKeyLayout;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ArrayUtils;
 
@@ -55,6 +58,7 @@ import static org.apache.fluss.config.ConfigOptions.NoKeyAssigner.STICKY;
  */
 @PublicEvolving
 public class ConfigOptions {
+
     public static final String DEFAULT_LISTENER_NAME = "FLUSS";
 
     public static final int KV_FORMAT_VERSION_2 = 2;
@@ -159,16 +163,15 @@ public class ConfigOptions {
                     .asList()
                     .defaultValues()
                     .withDescription(
-                            "The weights of the remote data directories. "
-                                    + "This is a list of weights corresponding to the `"
-                                    + REMOTE_DATA_DIRS.key()
-                                    + "` in the same order. When `"
+                            "When `"
                                     + REMOTE_DATA_DIRS_STRATEGY.key()
                                     + "` is set to `"
                                     + RemoteDataDirStrategy.WEIGHTED_ROUND_ROBIN
-                                    + "`, this must be configured, and its size must be equal to `"
+                                    + "`, specify one non-negative integer for each directory in `"
                                     + REMOTE_DATA_DIRS.key()
-                                    + "`; otherwise, it will be ignored.");
+                                    + "`, in the same order. At least one weight must be positive. "
+                                    + "Directories with zero weight receive no new tables or partitions. "
+                                    + "Other strategies ignore this option.");
 
     public static final ConfigOption<MemorySize> REMOTE_FS_WRITE_BUFFER_SIZE =
             key("remote.fs.write-buffer-size")
@@ -211,6 +214,22 @@ public class ConfigOptions {
                                             + " against the fully qualified class name. These patterns are appended to \""
                                             + PLUGIN_ALWAYS_PARENT_FIRST_LOADER_PATTERNS.key()
                                             + "\".");
+
+    public static final ConfigOption<Integer> COORDINATOR_BULKLOAD_MAX_TARGETS =
+            key("coordinator.bulkload.max-targets")
+                    .intType()
+                    .defaultValue(1000)
+                    .withDescription(
+                            "Maximum number of targets in one bulk load transaction. A bulk load target is"
+                                    + " an entire non-partitioned table or one selected partition of a partitioned table,"
+                                    + " regardless of how many buckets it contains.");
+
+    public static final ConfigOption<Duration> COORDINATOR_BULKLOAD_RESULT_RETENTION =
+            key("coordinator.bulkload.result-retention")
+                    .durationType()
+                    .defaultValue(Duration.ofDays(7))
+                    .withDescription(
+                            "Minimum retention of terminal BulkLoad results while the table exists.");
 
     public static final ConfigOption<Duration> AUTO_PARTITION_CHECK_INTERVAL =
             key("auto-partition.check.interval")
@@ -277,7 +296,7 @@ public class ConfigOptions {
     public static final ConfigOption<Integer> COORDINATOR_REBALANCE_MAX_INFLIGHT_TASKS =
             key("coordinator.rebalance.max-inflight-tasks")
                     .intType()
-                    .defaultValue(1)
+                    .defaultValue(4)
                     .withDescription(
                             "The maximum number of bucket-level rebalance tasks that can be "
                                     + "executed concurrently by the coordinator. A higher value "
@@ -678,6 +697,8 @@ public class ConfigOptions {
                             "A map defining the authentication protocol for each listener. "
                                     + "The format is `listenerName1:protocol1,listenerName2:protocol2`, e.g., `INTERNAL:PLAINTEXT,CLIENT:GSSAPI`. "
                                     + "Each listener can be associated with a specific authentication protocol. "
+                                    + "The built-in protocols are `PLAINTEXT`, `SASL` and `mTLS`. "
+                                    + "An `mTLS` listener must be listed in `security.ssl.enabled.listeners` and authenticates clients by their TLS certificate. "
                                     + "Listeners not included in the map will use PLAINTEXT by default, which does not require authentication.");
 
     public static final ConfigOption<Map<String, String>> SERVER_SASL_CREDENTIALS =
@@ -711,7 +732,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Listener names with TLS enabled, e.g. `CLIENT,INTERNAL`; others "
-                                    + "accept plaintext. Requires `security.ssl.keystore.path`. A "
+                                    + "accept plaintext. Requires `security.ssl.keystore.path`, or "
+                                    + "`security.ssl.certificate.path` and `security.ssl.key.path`. A "
                                     + "listener whose `security.protocol.map` entry is `mTLS` must "
                                     + "be listed here, since it authenticates by certificate. Names "
                                     + "match exactly: spell and case them as in `bind.listeners` "
@@ -741,7 +763,9 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Keystore file with the server certificate and key. Required with "
-                                    + "`security.ssl.enabled.listeners`.");
+                                    + "`security.ssl.enabled.listeners`, unless "
+                                    + "`security.ssl.certificate.path` and "
+                                    + "`security.ssl.key.path` are set.");
 
     public static final ConfigOption<Password> SERVER_SSL_KEYSTORE_PASSWORD =
             key("security.ssl.keystore.password")
@@ -769,7 +793,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the server trusts. Required "
-                                    + "for `mTLS` listeners, to validate client certificates.");
+                                    + "for `mTLS` listeners, to validate client certificates, "
+                                    + "unless `security.ssl.ca.path` is set.");
 
     public static final ConfigOption<Password> SERVER_SSL_TRUSTSTORE_PASSWORD =
             key("security.ssl.truststore.password")
@@ -783,6 +808,29 @@ public class ConfigOptions {
                     .defaultValue("JKS")
                     .withDescription("Format of the server truststore: `JKS` or `PKCS12`.");
 
+    public static final ConfigOption<String> SERVER_SSL_CERTIFICATE_PATH =
+            key("security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the server certificate chain. Set together with "
+                                    + "`security.ssl.key.path`.");
+
+    public static final ConfigOption<String> SERVER_SSL_KEY_PATH =
+            key("security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of `security.ssl.certificate.path`, as "
+                                    + "an unencrypted RSA or EC key in PKCS#8 format "
+                                    + "(`BEGIN PRIVATE KEY`).");
+
+    public static final ConfigOption<String> SERVER_SSL_CA_PATH =
+            key("security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the server trusts.");
+
     public static final ConfigOption<String> SERVER_SSL_PRINCIPAL_MAPPING_RULES =
             key("security.ssl.principal.mapping.rules")
                     .stringType()
@@ -791,6 +839,16 @@ public class ConfigOptions {
                             "Rules that map the distinguished name of a client certificate, in "
                                     + "RFC 2253 form, to the principal name of an `mTLS` listener. "
                                     + "`DEFAULT` keeps the full distinguished name.");
+
+    public static final ConfigOption<Duration> SERVER_SSL_RELOAD_INTERVAL =
+            key("security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the key and trust files of the "
+                                    + "server for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
 
     public static final ConfigOption<Integer> TABLET_SERVER_ID =
             key("tablet-server.id")
@@ -920,6 +978,54 @@ public class ConfigOptions {
                                     + "The effective batch size is min(client-requested batch_size_bytes, "
                                     + "this value). Protects the tablet server from out-of-memory if a "
                                     + "client passes an excessively large batch size. The default value is 10mb.");
+
+    /** Concurrent source read and build cycles per TabletServer. */
+    public static final ConfigOption<Integer> INDEX_REPLICATION_READER_THREADS =
+            key("index.replication.reader.threads")
+                    .intType()
+                    .defaultValue(8)
+                    .withDescription(
+                            "Number of reader workers and maximum concurrent source read/build cycles per TabletServer. Must be positive.");
+
+    /** Soft WAL read target for each index replication cycle. */
+    public static final ConfigOption<MemorySize> INDEX_REPLICATION_SOURCE_MAX_BYTES =
+            key("index.replication.source.max-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("8mb"))
+                    .withDescription(
+                            "The target number of bytes to read from a source bucket's committed WAL in each index replication cycle. The first complete WAL batch is always included, even if it exceeds this target. Valid values range from 1 to 2147483647 bytes.");
+
+    /** Workers dispatching encoded index batches. */
+    public static final ConfigOption<Integer> INDEX_REPLICATION_SENDER_THREADS =
+            key("index.replication.sender.threads")
+                    .intType()
+                    .defaultValue(1)
+                    .withDescription(
+                            "Number of workers dispatching ready PutIndex batches per TabletServer. Must be positive.");
+
+    /** Soft aggregation target for a PutIndex request. */
+    public static final ConfigOption<MemorySize> INDEX_REPLICATION_REQUEST_TARGET_BYTES =
+            key("index.replication.request.target-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("1mb"))
+                    .withDescription(
+                            "Positive soft payload target when combining ready batches into a single PutIndex RPC.");
+
+    /** Hard node-wide limit for retained payload pages. */
+    public static final ConfigOption<MemorySize> INDEX_REPLICATION_BUFFER_MAX_BYTES =
+            key("index.replication.buffer.max-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("128mb"))
+                    .withDescription(
+                            "Hard budget for encoded pages under construction, queued or in flight on a TabletServer. Must be at least 4096 bytes (one page).");
+
+    /** Upper bound on exponential replication retry delays. */
+    public static final ConfigOption<Duration> INDEX_REPLICATION_RETRY_BACKOFF_MAX =
+            key("index.replication.retry-backoff-max")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(10))
+                    .withDescription(
+                            "Maximum retry delay (100 to 2147483647 ms). Delays double from 100 ms with 20% jitter. A maximum of 100 ms gives a fixed delay without jitter.");
 
     public static final ConfigOption<Integer> TABLET_SERVER_CONTROLLED_SHUTDOWN_MAX_RETRIES =
             key("tablet-server.controlled-shutdown.max-retries")
@@ -1420,11 +1526,25 @@ public class ConfigOptions {
                                     + "to be able to track the source of requests beyond just ip/port by allowing "
                                     + "a logical application name to be included in server-side request logging.");
 
+    public static final ConfigOption<Boolean> CLIENT_ARROW_USE_DIRECT_MEMORY =
+            key("client.arrow.use-direct-memory")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to allocate client Arrow buffers through Netty direct buffers. "
+                                    + "Applies to Arrow reads and writes. By default, native memory is "
+                                    + "allocated through Unsafe, without JVM or Netty direct-memory "
+                                    + "accounting. Both modes use off-heap memory and reuse chunks. "
+                                    + "When enabled, allocations are subject to the applicable JVM or "
+                                    + "Netty direct-memory limit, including cached chunks.");
+
     public static final ConfigOption<Duration> CLIENT_CONNECT_TIMEOUT =
             key("client.connect-timeout")
                     .durationType()
                     .defaultValue(Duration.ofSeconds(15))
-                    .withDescription("The Netty client connect timeout.");
+                    .withDescription(
+                            "The Netty client connect timeout. With TLS enabled, this option is also used "
+                                    + "for the TLS handshake timeout.");
 
     public static final ConfigOption<List<String>> BOOTSTRAP_SERVERS =
             key("bootstrap.servers")
@@ -1513,6 +1633,50 @@ public class ConfigOptions {
                                     + " worth of rows for a bucket it will be sent immediately regardless of this setting, "
                                     + "however if we have fewer than this many bytes accumulated for this bucket we will delay"
                                     + " for the specified time waiting for more records to show up.");
+
+    public static final ConfigOption<Boolean> CLIENT_WRITER_VARIANT_SHREDDING_ENABLED =
+            key("client.writer.variant.shredding.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Enable writer-local inference of typed top-level fields in VARIANT columns for Arrow log writes. "
+                                    + "Disabled by default; evaluate write and full-value read overhead before enabling. "
+                                    + "Layouts change only for new batches. Requires servers and readers that support shredded Arrow batches.");
+
+    public static final ConfigOption<Double> CLIENT_WRITER_VARIANT_SHREDDING_PRESENCE_THRESHOLD =
+            key("client.writer.variant.shredding.presence-threshold")
+                    .doubleType()
+                    .defaultValue(0.5)
+                    .withDescription(
+                            "Minimum fraction of sampled rows containing a Variant object field, in [0, 1]. "
+                                    + "SQL NULL and non-object rows count in the denominator; JSON null fields count as present.");
+
+    public static final ConfigOption<Double>
+            CLIENT_WRITER_VARIANT_SHREDDING_TYPE_CONSISTENCY_THRESHOLD =
+                    key("client.writer.variant.shredding.type-consistency-threshold")
+                            .doubleType()
+                            .defaultValue(0.9)
+                            .withDescription(
+                                    "Minimum dominant-type fraction among present, non-null values of a Variant object field, in [0, 1]. "
+                                            + "Combined windows are preferred. If their type consistency is below this threshold, "
+                                            + "the latest complete window can supply the type when both its field presence and type consistency meet their thresholds. "
+                                            + "Null-only fields are not selected for shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MAX_FIELDS =
+            key("client.writer.variant.shredding.max-fields")
+                    .intType()
+                    .defaultValue(100)
+                    .withDescription(
+                            "Maximum number of typed fields selected per Variant column. Must be non-negative; zero disables shredding.");
+
+    public static final ConfigOption<Integer> CLIENT_WRITER_VARIANT_SHREDDING_MIN_SAMPLE_SIZE =
+            key("client.writer.variant.shredding.min-sample-size")
+                    .intType()
+                    .defaultValue(1000)
+                    .withDescription(
+                            "Minimum number of rows from closed batches per table schema to complete a sample window. Must be positive. "
+                                    + "Samples accumulate across closed batches. Layouts for new batches are inferred from the combined counts "
+                                    + "of up to four recent complete windows. An incomplete window retains its samples without changing the layout.");
 
     public static final ConfigOption<NoKeyAssigner> CLIENT_WRITER_BUCKET_NO_KEY_ASSIGNER =
             key("client.writer.bucket.no-key-assigner")
@@ -1696,7 +1860,10 @@ public class ConfigOptions {
                     .stringType()
                     .defaultValue("PLAINTEXT")
                     .withDescription(
-                            "The authentication protocol used to authenticate the client.");
+                            "The authentication protocol used to authenticate the client. "
+                                    + "The built-in protocols are `PLAINTEXT`, `SASL` and `mTLS`. "
+                                    + "`mTLS` authenticates the client with the certificate in `client.security.ssl.keystore.path` "
+                                    + "or `client.security.ssl.certificate.path`, and requires `client.security.ssl.enabled`.");
 
     public static final ConfigOption<Boolean> CLIENT_SECURITY_ENABLE_PLUGIN_DISCOVERY =
             key("client.security.enable-plugin-discovery")
@@ -1720,7 +1887,10 @@ public class ConfigOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Whether the client connects over TLS. Must match the listener it "
-                                    + "connects to (`security.ssl.enabled.listeners`).");
+                                    + "connects to (`security.ssl.enabled.listeners`). In the "
+                                    + "server configuration it controls the connections between "
+                                    + "servers, so it must be true exactly when the internal "
+                                    + "listener (`internal.listener.name`) is TLS-enabled.");
 
     public static final ConfigOption<List<String>> CLIENT_SSL_ENABLED_PROTOCOLS =
             key("client.security.ssl.enabled.protocols")
@@ -1742,7 +1912,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "Truststore file holding the certificates the client trusts. If "
-                                    + "unset, the JVM default truststore is used.");
+                                    + "neither this nor `client.security.ssl.ca.path` is set, the "
+                                    + "JVM default truststore is used.");
 
     public static final ConfigOption<String> CLIENT_SSL_TRUSTSTORE_PASSWORD =
             key("client.security.ssl.truststore.password")
@@ -1782,6 +1953,29 @@ public class ConfigOptions {
                             "Password of the client private key. Defaults to "
                                     + "`client.security.ssl.keystore.password`.");
 
+    public static final ConfigOption<String> CLIENT_SSL_CERTIFICATE_PATH =
+            key("client.security.ssl.certificate.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the client certificate chain. Set together with "
+                                    + "`client.security.ssl.key.path`.");
+
+    public static final ConfigOption<String> CLIENT_SSL_KEY_PATH =
+            key("client.security.ssl.key.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "PEM file with the private key of "
+                                    + "`client.security.ssl.certificate.path`, as an unencrypted "
+                                    + "RSA or EC key in PKCS#8 format (`BEGIN PRIVATE KEY`).");
+
+    public static final ConfigOption<String> CLIENT_SSL_CA_PATH =
+            key("client.security.ssl.ca.path")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription("PEM file with the CA certificates the client trusts.");
+
     public static final ConfigOption<String> CLIENT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM =
             key("client.security.ssl.endpoint.identification.algorithm")
                     .stringType()
@@ -1790,6 +1984,16 @@ public class ConfigOptions {
                             "Algorithm verifying the server hostname against its certificate: "
                                     + "`https` or `ldaps`. Empty disables the check, which is not "
                                     + "recommended in production.");
+
+    public static final ConfigOption<Duration> CLIENT_SSL_RELOAD_INTERVAL =
+            key("client.security.ssl.reload.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "The interval to check the key and trust files of the "
+                                    + "client for changes. A changed file is loaded for new "
+                                    + "connections; open connections keep their session. `0 ms` "
+                                    + "disables the periodic check.");
 
     public static final ConfigOption<MemorySize> CLIENT_SCANNER_LOG_FETCH_MAX_BYTES =
             key("client.scanner.log.fetch.max-bytes")
@@ -1852,8 +2056,8 @@ public class ConfigOptions {
                                     + "on the tablet server instead, which avoids downloading snapshot files "
                                     + "and replaying the changelog, but the scan is not resumable and each "
                                     + "bucket is read at the point in time its scanner was opened. "
-                                    + "This option has no effect when a lake snapshot already exists: the "
-                                    + "bounded read then performs the lake + Fluss-log union read. "
+                                    + "A lake-union read uses the lake snapshot and Fluss log without "
+                                    + "consulting this option; Fluss-only reads still follow this option. "
                                     + "Currently only the Flink connector honours this option.");
 
     public static final ConfigOption<Integer> CLIENT_LOOKUP_QUEUE_SIZE =
@@ -1916,6 +2120,14 @@ public class ConfigOptions {
                             "The maximum delay before retrying a lookup. "
                                     + "Must be between the initial backoff and 2147483647ms.");
 
+    public static final ConfigOption<Integer> CLIENT_LOOKUP_SECONDARY_INDEX_MAX_CANDIDATES =
+            key("client.lookup.secondary-index.max-candidates")
+                    .intType()
+                    .defaultValue(1024)
+                    .withDescription(
+                            "Maximum first-hop candidates per secondary index lookup before deduplication and main-table validation. "
+                                    + "Exceeding this limit fails the lookup with LookupLimitExceededException without partial results. Must be positive.");
+
     public static final ConfigOption<Integer> CLIENT_SCANNER_REMOTE_LOG_PREFETCH_NUM =
             key("client.scanner.remote-log.prefetch-num")
                     .intType()
@@ -1941,13 +2153,55 @@ public class ConfigOptions {
                     .withDescription(
                             "The read preference for LogScanner. Supported values are local-first and remote-first.");
 
-    public static final ConfigOption<String> CLIENT_SCANNER_IO_TMP_DIR =
-            key("client.scanner.io.tmpdir")
+    @ConfigOverrideDefault("System.getProperty(\"java.io.tmpdir\") + \"/fluss\"")
+    public static final ConfigOption<String> CLIENT_IO_TMP_DIR =
+            key("client.io.tmpdir")
                     .stringType()
                     .defaultValue(System.getProperty("java.io.tmpdir") + "/fluss")
                     .withDescription(
-                            "Local directory that is used by client for"
-                                    + " storing the data files (like kv snapshot, log segment files) to read temporarily");
+                            "Local directory for temporary client data, including downloaded KV "
+                                    + "snapshots and log segments, full-cache lookups, and BulkLoad "
+                                    + "bucket writers.")
+                    .withDeprecatedKeys("client.scanner.io.tmpdir");
+
+    /**
+     * @deprecated Use {@link #CLIENT_IO_TMP_DIR} instead.
+     */
+    @Deprecated
+    @ConfigOverrideDefault("System.getProperty(\"java.io.tmpdir\") + \"/fluss\"")
+    public static final ConfigOption<String> CLIENT_SCANNER_IO_TMP_DIR =
+            key("client.scanner.io.tmpdir")
+                    .stringType()
+                    .defaultValue(CLIENT_IO_TMP_DIR.defaultValue())
+                    .withDescription("Deprecated. Use client.io.tmpdir instead.");
+
+    public static final ConfigOption<String> CLIENT_CONSUMER_GROUP_ID =
+            key("client.consumer.group.id")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "A unique identifier for the consumer group used to store offsets.");
+
+    public static final ConfigOption<Boolean> CLIENT_CONSUMER_AUTO_COMMIT_ENABLED =
+            key("client.consumer.auto-commit.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether consumed offsets are committed periodically in the background.");
+
+    public static final ConfigOption<Duration> CLIENT_CONSUMER_AUTO_COMMIT_INTERVAL =
+            key("client.consumer.auto-commit.interval")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(5))
+                    .withDescription("The interval between automatic consumer offset commits.");
+
+    public static final ConfigOption<ConsumerOffsetReset> CLIENT_CONSUMER_AUTO_OFFSET_RESET =
+            key("client.consumer.auto-offset-reset")
+                    .enumType(ConsumerOffsetReset.class)
+                    .defaultValue(ConsumerOffsetReset.EARLIEST)
+                    .withDescription(
+                            "Controls the starting position when no committed offset exists. "
+                                    + "Supported values are earliest, latest, and none.");
 
     public static final ConfigOption<Integer> REMOTE_FILE_DOWNLOAD_THREAD_NUM =
             key("client.remote-file.download-thread-num")
@@ -2076,6 +2330,20 @@ public class ConfigOptions {
                             "The compression level of ZSTD for the log records if the log format is set to `ARROW` "
                                     + "and the compression type is set to `ZSTD`. The valid range is 1 to 22.");
 
+    @Internal
+    public static final ConfigOption<KvKeyLayout> TABLE_KV_KEY_LAYOUT =
+            key("table.kv.key-layout")
+                    .enumType(KvKeyLayout.class)
+                    .defaultValue(KvKeyLayout.PLAIN)
+                    .withDescription("Fixed internal layout for KV keys and WAL records.");
+
+    @Internal
+    public static final ConfigOption<KvValueEncoding> TABLE_KV_VALUE_ENCODING =
+            key("table.kv.value-encoding")
+                    .enumType(KvValueEncoding.class)
+                    .defaultValue(KvValueEncoding.FULL_ROW)
+                    .withDescription("Fixed internal selection of fields persisted in KV values.");
+
     public static final ConfigOption<KvFormat> TABLE_KV_FORMAT =
             key("table.kv.format")
                     .enumType(KvFormat.class)
@@ -2114,6 +2382,14 @@ public class ConfigOptions {
                             "The version of the physical KV value layout in RocksDB. "
                                     + "The coordinator sets this option during table creation. "
                                     + "Tables created before this option was introduced use the plain layout.");
+
+    public static final ConfigOption<MemorySize>
+            TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA =
+                    key("table.kv.rocksdb.managed-memory.max-budget-per-replica")
+                            .memoryType()
+                            .noDefaultValue()
+                            .withDescription(
+                                    "Overrides the server budget for each primary-key replica opening or holding a local RocksDB instance. Reset restores the server budget.");
 
     public static final ConfigOption<Boolean> TABLE_KV_STANDBY_REPLICA_ENABLED =
             key("table.kv.standby-replica.enabled")
@@ -2335,6 +2611,14 @@ public class ConfigOptions {
                             "Specifies the table name of the datalake table. This option is currently supported only for Paimon and Iceberg. "
                                     + "If not set, the Fluss table name is used. The option may be configured before the lake table is created and cannot be changed after creation.");
 
+    public static final ConfigOption<String> TABLE_DATALAKE_BRANCH =
+            key("table.datalake.branch")
+                    .stringType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Specifies the target branch of the datalake table. Currently only supported for Paimon. "
+                                    + "If unset, the lake storage's default behavior is used.");
+
     public static final ConfigOption<Duration> TABLE_DATALAKE_FRESHNESS =
             key("table.datalake.freshness")
                     .durationType()
@@ -2357,6 +2641,15 @@ public class ConfigOptions {
                     .defaultValue(false)
                     .withDescription(
                             "If true, snapshot expiration will be triggered automatically when tiering service commits to the datalake. It is disabled by default.");
+
+    public static final ConfigOption<Boolean> TABLE_DATALAKE_DELETION_VECTORS_ENABLED =
+            key("table.datalake.deletion-vectors.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to enable derived deletion vectors for the primary key table. "
+                                    + "Requires the Iceberg lake format and can only be set when the table is created. "
+                                    + "Disabled by default.");
 
     public static final ConfigOption<MergeEngineType> TABLE_MERGE_ENGINE =
             key("table.merge-engine")
@@ -2686,28 +2979,44 @@ public class ConfigOptions {
                                     + "The RateLimiter is always enabled. The default value is Long.MAX_VALUE (effectively unlimited). "
                                     + "Set to a lower value (e.g., 100MB) to limit the rate.");
 
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE =
+            key("kv.rocksdb.managed-memory.max-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ZERO)
+                    .withDescription(
+                            "Maximum capacity target of the TabletServer's managed RocksDB memory pool. Zero uses legacy memory settings.");
+
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA =
+            key("kv.rocksdb.managed-memory.max-budget-per-replica")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(192))
+                    .withDescription(
+                            "Maximum contribution to the shared memory pool's capacity target per KV replica opening or holding a local RocksDB instance.");
+
+    public static final ConfigOption<Double>
+            KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO =
+                    key("kv.rocksdb.managed-memory.write-buffer.flush-threshold-ratio")
+                            .doubleType()
+                            .defaultValue(0.4)
+                            .withDescription(
+                                    "Shared write buffer flush threshold as a finite fraction in (0, 1] of the current managed pool capacity.");
+
     public static final ConfigOption<MemorySize> KV_SHARED_BLOCK_CACHE_SIZE =
             key("kv.rocksdb.shared-block-cache.size")
                     .memoryType()
                     .defaultValue(MemorySize.ZERO)
                     .withDescription(
-                            "The soft capacity of the shared block cache for all RocksDB instances "
-                                    + "in the TabletServer. All KV tablets share a single block cache "
-                                    + "to improve memory utilization. Hot tablets can use more cache "
-                                    + "while cold tablets use less. Set to 0 to disable the shared "
-                                    + "block cache, in which case each tablet creates its own cache. "
-                                    + "This is not a hard limit on process memory. The default is 0.");
+                            "Soft capacity of the legacy shared RocksDB block cache in a TabletServer. "
+                                    + "Zero disables the legacy shared cache. Managed RocksDB memory ignores this setting.");
 
     public static final ConfigOption<MemorySize> KV_SHARED_WRITE_BUFFER_SIZE =
             key("kv.rocksdb.shared-write-buffer.size")
                     .memoryType()
                     .defaultValue(MemorySize.ZERO)
                     .withDescription(
-                            "The shared soft memory limit for RocksDB memtables across all KV tablets "
-                                    + "in the TabletServer. Reaching the limit makes RocksDB flush memtables "
-                                    + "more aggressively, but it is not a hard limit on process memory. "
-                                    + "Set to 0 to disable the shared write buffer manager. "
-                                    + "The default is 0. Changes require a TabletServer restart.");
+                            "Legacy shared RocksDB memtable flush threshold across KV tablets in a TabletServer. "
+                                    + "Zero disables the legacy shared write buffer manager. Managed RocksDB memory ignores this setting. "
+                                    + "Changes require a TabletServer restart.");
 
     // --------------------------------------------------------------------------
     // Provided configurable ColumnFamilyOptions within Fluss
@@ -2831,18 +3140,28 @@ public class ConfigOptions {
                     .memoryType()
                     .defaultValue(MemorySize.parse("8mb"))
                     .withDescription(
-                            "The amount of the cache for data blocks in RocksDB. "
-                                    + "The default block-cache size is `8MB`. "
-                                    + "This setting is ignored when "
-                                    + "kv.rocksdb.shared-block-cache.size is greater than 0.");
+                            "Capacity of each private RocksDB block cache. "
+                                    + "A shared cache takes precedence when enabled through legacy or managed memory settings.");
 
     public static final ConfigOption<Boolean> KV_USE_BLOOM_FILTER =
             key("kv.rocksdb.use-bloom-filter")
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "If true, every newly created SST file will contain a Bloom filter. "
-                                    + "It is enabled by default.");
+                            "Adds whole-key entries to Bloom filters in new SST files. "
+                                    + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
+
+    public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
+            key("kv.rocksdb.use-prefix-bloom-filter")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Adds prefix entries to Bloom filters for primary-key KV tables whose bucket keys "
+                                    + "form a supported strict prefix of the physical primary key. "
+                                    + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
+                                    + "Unsupported key layouts and historical KV state retain their existing behavior, "
+                                    + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
+                                    + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
 
     public static final ConfigOption<Double> KV_BLOOM_FILTER_BITS_PER_KEY =
             key("kv.rocksdb.bloom-filter.bits-per-key")
@@ -2852,33 +3171,37 @@ public class ConfigOptions {
                             "Bits per key that bloom filter will use, this only take effect when bloom filter is used. "
                                     + "The default value is 10.0.");
 
+    /**
+     * @deprecated RocksDB no longer supports building block-based Bloom filters.
+     */
+    @Deprecated
     public static final ConfigOption<Boolean> KV_BLOOM_FILTER_BLOCK_BASED_MODE =
             key("kv.rocksdb.bloom-filter.block-based-mode")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true, RocksDB will use block-based filter instead of full filter, this only take effect when bloom filter is used. "
-                                    + "The default value is `false`.");
+                            "Deprecated. RocksDB no longer supports building block-based Bloom filters. "
+                                    + "Fluss ignores this option.");
 
+    @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS =
             key("kv.rocksdb.block.cache-index-and-filter-blocks")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true, index and filter blocks will be stored in block cache, "
-                                    + "together with all other data blocks. This helps to limit memory usage "
-                                    + "so that the total memory used by RocksDB is bounded by block cache size. "
-                                    + "The default value is `false`.");
+                            "Stores index and filter blocks in the block cache alongside data blocks. "
+                                    + "Defaults to false in legacy mode. "
+                                    + "Managed RocksDB memory always caches these blocks regardless of this option.");
 
+    @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_PARTITIONED_INDEX_FILTERS =
             key("kv.rocksdb.block.partitioned-index-filters")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Enables partitioned indexes. If `kv.rocksdb.use-bloom-filter` is true, "
-                                    + "Bloom filters are partitioned as well. Requires a positive "
-                                    + "`kv.rocksdb.block.metadata-blocksize`; when `kv.rocksdb.use-bloom-filter` "
-                                    + "is true, `kv.rocksdb.bloom-filter.block-based-mode` must be `false`. "
+                            "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
+                                    + "enabled for the table. Managed RocksDB memory always enables partitioning. "
+                                    + "Requires a positive `kv.rocksdb.block.metadata-blocksize`. "
                                     + "Only newly generated SSTs "
                                     + "use this format; existing SSTs remain readable when this option is enabled or disabled. "
                                     + "Partitions use the block cache even when metadata caching is disabled. "
@@ -2887,31 +3210,28 @@ public class ConfigOptions {
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS_WITH_HIGH_PRIORITY =
             key("kv.rocksdb.block.cache-index-and-filter-blocks-with-high-priority")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true and cache_index_and_filter_blocks is enabled, "
-                                    + "index and filter blocks will be stored with high priority in block cache, "
-                                    + "making them less likely to be evicted than data blocks. "
-                                    + "The default value is `false`.");
+                            "Gives cached index and filter blocks a higher initial eviction countdown. "
+                                    + "Takes effect when opening a RocksDB instance.");
 
+    @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE =
             key("kv.rocksdb.block.pin-l0-filter-and-index-blocks-in-cache")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "If true and cache_index_and_filter_blocks is enabled, "
-                                    + "L0 index and filter blocks will be pinned in block cache and will not be evicted. "
-                                    + "This helps avoid performance degradation due to cache misses on L0 index/filter blocks. "
-                                    + "The default value is `false`.");
+                            "Pins index and filter blocks for eligible L0 SSTs in the block cache, including lower-level partitions. "
+                                    + "Defaults to false in legacy mode. "
+                                    + "Managed RocksDB memory always pins these blocks regardless of this option.");
 
     public static final ConfigOption<Boolean> KV_PIN_TOP_LEVEL_INDEX_AND_FILTER =
             key("kv.rocksdb.block.pin-top-level-index-and-filter")
                     .booleanType()
-                    .defaultValue(false)
+                    .defaultValue(true)
                     .withDescription(
-                            "If true, the top-level index of partitioned index/filter blocks will be pinned "
-                                    + "in block cache and will not be evicted. "
-                                    + "The default value is `false`.");
+                            "Pins the top-level blocks of partitioned indexes and filters in the block cache. "
+                                    + "Managed RocksDB memory always pins these blocks regardless of this option.");
 
     // ------------------------------------------------------------------------
     //  ConfigOptions for Kv recovering

@@ -39,6 +39,7 @@ import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseInfo;
 import org.apache.fluss.metadata.DatabaseSummary;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -49,20 +50,27 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.entity.DatabasePropertyChanges;
 import org.apache.fluss.server.entity.TablePropertyChanges;
 import org.apache.fluss.server.utils.TableDescriptorValidation;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.DatabaseRegistration;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.PartitionUtils;
 import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.function.ThrowingRunnable;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -86,6 +94,7 @@ import java.util.function.BiConsumer;
 
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableSchema;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
 /** A manager for metadata. */
@@ -349,6 +358,44 @@ public class MetadataManager {
         }
     }
 
+    /**
+     * Lists matching regular partitions and optionally system partitions, reading registrations
+     * only for selected names. System partitions bypass predicate evaluation.
+     */
+    public Map<String, PartitionRegistration> listPartitionsByPredicate(
+            TableInfo tableInfo,
+            RowType partitionRowType,
+            Predicate predicate,
+            boolean includeSystemPartitions) {
+        TablePath tablePath = tableInfo.getTablePath();
+        List<String> partitionKeys = tableInfo.getPartitionKeys();
+        List<String> matchingNames = new ArrayList<>();
+        for (String name : getPartitions(tablePath)) {
+            if (PartitionUtils.HISTORICAL_PARTITION_VALUE.equals(name)) {
+                if (includeSystemPartitions) {
+                    matchingNames.add(name);
+                }
+                continue;
+            }
+            GenericRow row;
+            try {
+                ResolvedPartitionSpec spec =
+                        ResolvedPartitionSpec.fromPartitionName(partitionKeys, name);
+                row = PartitionUtils.toPartitionRow(spec.getPartitionValues(), partitionRowType);
+            } catch (RuntimeException e) {
+                throw new FlussRuntimeException(
+                        String.format(
+                                "Failed to parse partition '%s' of table '%s' as %s.",
+                                name, tablePath, partitionRowType),
+                        e);
+            }
+            if (predicate.test(row)) {
+                matchingNames.add(name);
+            }
+        }
+        return getPartitionRegistrations(tablePath, matchingNames);
+    }
+
     public void dropDatabase(String name, boolean ignoreIfNotExists, boolean cascade)
             throws DatabaseNotExistException, DatabaseNotEmptyException {
         inLock(
@@ -462,14 +509,123 @@ public class MetadataManager {
                         // register table assignment
                         zookeeperClient.registerTableAssignment(tableId, tableAssignment);
                     }
-                    // register the table
-                    zookeeperClient.registerTable(
-                            tablePath,
-                            TableRegistration.newTable(tableId, remoteDataDir, tableToCreate),
-                            false);
+                    TableRegistration registration =
+                            TableRegistration.newTable(tableId, remoteDataDir, tableToCreate);
+                    if (maintainsPartitionTombstone(
+                            tableToCreate.isPartitioned(), tableToCreate.getSchema())) {
+                        zookeeperClient.registerTableWithPartitionTombstone(
+                                tablePath, registration);
+                    } else {
+                        zookeeperClient.registerTable(tablePath, registration, false);
+                    }
                     return tableId;
                 },
                 "Fail to create table " + tablePath);
+    }
+
+    /**
+     * Creates a table and its physical indexes atomically against the observed database version.
+     */
+    public long createTableWithIndexes(
+            TablePath tablePath,
+            String remoteDataDir,
+            TableDescriptor tableToCreate,
+            @Nullable TableAssignment mainTableAssignment,
+            Map<String, TableAssignment> indexAssignmentsByName,
+            int coordinatorEpochVersion,
+            boolean ignoreIfExists) {
+        Schema schema = tableToCreate.getSchema();
+        checkArgument(
+                tableToCreate.isPartitioned() == (mainTableAssignment == null),
+                "Main table assignment must be absent for partitioned tables and present for non-partitioned tables.");
+        if (mainTableAssignment != null) {
+            validateBucketAssignment(
+                    mainTableAssignment,
+                    tableToCreate
+                            .getTableDistribution()
+                            .flatMap(TableDescriptor.TableDistribution::getBucketCount)
+                            .orElseThrow(
+                                    () ->
+                                            new IllegalArgumentException(
+                                                    "Main table bucket count is unresolved.")),
+                    "table " + tablePath);
+        }
+        validateIndexAssignments(tablePath, tableToCreate, indexAssignmentsByName);
+
+        try {
+            String database = tablePath.getDatabaseName();
+            int dbVersion =
+                    zookeeperClient
+                            .getDatabaseWithVersion(database)
+                            .orElseThrow(
+                                    () ->
+                                            new DatabaseNotExistException(
+                                                    "Database " + database + " does not exist."))
+                            .zkVersion();
+            long mainTableId = zookeeperClient.getTableIdAndIncrement();
+            TableRegistration mainRegistration =
+                    TableRegistration.newTable(mainTableId, remoteDataDir, tableToCreate);
+            Map<String, Tuple2<IndexRegistration, TableAssignment>> indexes = new HashMap<>();
+            for (Schema.Index index : schema.getIndexes()) {
+                String name = index.getIndexName();
+                long indexTableId = zookeeperClient.getTableIdAndIncrement();
+                IndexRegistration registration =
+                        IndexRegistration.newIndex(
+                                mainTableId, indexTableId, tableToCreate, index, remoteDataDir);
+                indexes.put(name, Tuple2.of(registration, indexAssignmentsByName.get(name)));
+            }
+            zookeeperClient.registerTableWithIndexes(
+                    tablePath,
+                    dbVersion,
+                    coordinatorEpochVersion,
+                    schema,
+                    mainRegistration,
+                    mainTableAssignment,
+                    indexes);
+            return mainTableId;
+        } catch (TableAlreadyExistException exists) {
+            if (ignoreIfExists) {
+                return -1L;
+            }
+            throw exists;
+        } catch (RuntimeException failure) {
+            throw failure;
+        } catch (Exception failure) {
+            throw new FlussRuntimeException(
+                    "Failed to create table with indexes " + tablePath, failure);
+        }
+    }
+
+    private static void validateIndexAssignments(
+            TablePath tablePath,
+            TableDescriptor tableToCreate,
+            Map<String, TableAssignment> indexAssignmentsByName) {
+        Schema schema = tableToCreate.getSchema();
+        checkArgument(
+                !schema.getIndexes().isEmpty(),
+                "Table %s must declare at least one index.",
+                tablePath);
+        checkArgument(
+                indexAssignmentsByName.size() == schema.getIndexes().size(),
+                "Index assignments must match the declared indexes.");
+        for (Schema.Index index : schema.getIndexes()) {
+            String name = index.getIndexName();
+            validateBucketAssignment(
+                    indexAssignmentsByName.get(name),
+                    IndexRegistration.resolveBucketCount(tableToCreate, index),
+                    "index " + name);
+        }
+    }
+
+    private static void validateBucketAssignment(
+            @Nullable TableAssignment assignment, int expectedBucketCount, String target) {
+        checkArgument(
+                assignment != null
+                        && assignment.getBuckets().size() == expectedBucketCount
+                        && assignment.getBuckets().stream()
+                                .allMatch(bucket -> bucket >= 0 && bucket < expectedBucketCount),
+                "Invalid bucket assignment for %s.",
+                target);
     }
 
     public void alterTableSchema(
@@ -977,7 +1133,12 @@ public class MetadataManager {
                 lakeCatalogDynamicLoader.getLakeCatalogContainer().getLakeCatalog();
         boolean enablingDataLake =
                 isDataLakeEnabled(newDescriptor) && !isDataLakeEnabled(tableDescriptor);
-        Long currentLakeSnapshotId = enablingDataLake ? getCurrentLakeSnapshotId(tableInfo) : null;
+        boolean changingLakeDestination =
+                tableChanges.stream().anyMatch(LakeTableUtil::isLakeTablePathChange);
+        Long currentLakeSnapshotId =
+                enablingDataLake || changingLakeDestination
+                        ? getCurrentLakeSnapshotId(tableInfo)
+                        : null;
         LakeCatalog.Context lakeCatalogContext =
                 new CoordinatorService.DefaultLakeCatalogContext(
                         false,
@@ -1019,13 +1180,11 @@ public class MetadataManager {
         // We should always alter lake table even though datalake is disabled.
         // Otherwise, if user alter the fluss table when datalake is disabled, then enable datalake
         // again, the lake table will mismatch.
-        // Sync to lake if this table has ever opted into datalake (key present regardless of
-        // value), or if this change is enabling datalake now. The latter is needed because
-        // resetting table.datalake.enabled removes the key entirely (see
-        // #getUpdatedTableDescriptor), so a later re-enable would otherwise see an old descriptor
-        // without the key and skip the alterTable call that re-applies lakestream.enabled.
+        // Resetting table.datalake.enabled removes the key entirely. Enabling lake storage or
+        // changing its destination must still invoke the lake catalog to validate the binding.
         if (lakeCatalog != null
                 && (enablingDataLake
+                        || changingLakeDestination
                         || tableDescriptor
                                 .getProperties()
                                 .containsKey(ConfigOptions.TABLE_DATALAKE_ENABLED.key()))) {
@@ -1135,6 +1294,46 @@ public class MetadataManager {
                 defaultTableLakeOptions != null ? new HashMap<>(defaultTableLakeOptions) : null;
         removeSensitiveTableOptions(tableLakeOptions);
         return tableReg.toTableInfo(tablePath, schemaInfo, tableLakeOptions);
+    }
+
+    /** Resolves the main table or one of its physical indexes by its ID. */
+    public TableInfo resolvePhysicalTableInfo(TablePath tablePath, long physicalTableId) {
+        TableInfo mainTable = getTable(tablePath);
+        return resolvePhysicalTableInfo(zookeeperClient, mainTable, physicalTableId);
+    }
+
+    /** Resolves a physical table using an already loaded main-table registration. */
+    public static TableInfo resolvePhysicalTableInfo(
+            ZooKeeperClient client, TableInfo mainTable, long physicalTableId) {
+        TablePath tablePath = mainTable.getTablePath();
+        if (mainTable.getTableId() == physicalTableId) {
+            return mainTable;
+        }
+        Schema schema = mainTable.getSchema();
+        Map<String, IndexRegistration> registrations =
+                uncheck(
+                        () -> client.getIndexRegistrations(tablePath, schema),
+                        "Failed to read indexes for " + tablePath);
+        for (Map.Entry<String, IndexRegistration> entry : registrations.entrySet()) {
+            if (entry.getValue().getIndexTableId() == physicalTableId) {
+                Optional<IndexTableInfo> index =
+                        entry.getValue().toIndexTableInfo(mainTable, entry.getKey());
+                if (index.isPresent()) {
+                    return index.get();
+                }
+            }
+        }
+        for (Schema.Index index : schema.getIndexes()) {
+            if (!registrations.containsKey(index.getIndexName())) {
+                throw new IllegalStateException(
+                        "Missing index registration for "
+                                + tablePath
+                                + ": "
+                                + index.getIndexName());
+            }
+        }
+        throw new TableNotExistException(
+                "Physical table " + physicalTableId + " does not exist for " + tablePath + ".");
     }
 
     public Map<TablePath, TableInfo> getTables(Collection<TablePath> tablePaths)
@@ -1308,10 +1507,7 @@ public class MetadataManager {
             int bucketCount) {
         // A delayed task must not register partitions under a replacement table, even if
         // ignoreIfExists is true and the new table already has a partition with this name.
-        if (getTableRegistration(tablePath).tableId != tableId) {
-            throw new TableNotExistException(
-                    String.format("Table '%s' with id %s does not exist.", tablePath, tableId));
-        }
+        checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
 
         String partitionName = partition.getPartitionName();
         Optional<PartitionRegistration> optionalPartitionRegistration =
@@ -1384,30 +1580,69 @@ public class MetadataManager {
         }
     }
 
+    /** Deletes a partition using already resolved table metadata. */
     public void dropPartition(
-            TablePath tablePath, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
-        String partitionName = partition.getPartitionName();
-        Optional<PartitionRegistration> optionalPartitionRegistration =
-                getOptionalPartitionRegistration(tablePath, partitionName);
-        if (!optionalPartitionRegistration.isPresent()) {
-            if (ignoreIfNotExists) {
-                return;
-            }
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        inLock(
+                partitionRegistrationLock,
+                () -> dropPartitionLocked(table, partition, ignoreIfNotExists));
+    }
 
+    private void dropPartitionLocked(
+            TableInfo table, ResolvedPartitionSpec partition, boolean ignoreIfNotExists) {
+        TablePath tablePath = table.getTablePath();
+        long tableId = table.getTableId();
+        String partitionName = partition.getPartitionName();
+        PartitionRegistration registration =
+                getOptionalPartitionRegistration(tablePath, partitionName).orElse(null);
+        boolean indexed = maintainsPartitionTombstone(table);
+        KeeperException.NoNodeException missing = null;
+        if (registration != null) {
+            checkTableGeneration(tablePath, tableId, registration.getTableId());
+            try {
+                if (!indexed) {
+                    zookeeperClient.deletePartition(tablePath, partitionName);
+                    return;
+                }
+                if (zookeeperClient.deletePartitionWithTombstone(
+                        tablePath, tableId, partitionName, registration.getPartitionId())) {
+                    return;
+                }
+            } catch (KeeperException.NoNodeException e) {
+                missing = e;
+            } catch (Exception e) {
+                throw new FlussRuntimeException(
+                        "Failed to delete partition " + partitionName + " of " + tablePath, e);
+            }
+        }
+        checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
+        if (indexed && missing != null) {
+            throw new FlussRuntimeException(
+                    "Missing partition tombstone "
+                            + PartitionTombstoneZNode.path(tablePath, tableId),
+                    missing);
+        }
+        if (!ignoreIfNotExists) {
             throw new PartitionNotExistException(
                     String.format(
                             "Partition '%s' does not exist for table %s",
                             partition.getPartitionQualifiedName(), tablePath));
         }
+    }
 
-        try {
-            zookeeperClient.deletePartition(tablePath, partitionName);
-        } catch (Exception e) {
-            throw new FlussRuntimeException(
-                    String.format(
-                            "Fail to delete partition '%s' from zookeeper for table %s.",
-                            partitionName, tablePath),
-                    e);
+    /** Whether this table owns persistent deleted-partition metadata. */
+    public static boolean maintainsPartitionTombstone(TableInfo table) {
+        return maintainsPartitionTombstone(table.isPartitioned(), table.getSchema());
+    }
+
+    private static boolean maintainsPartitionTombstone(boolean partitioned, Schema schema) {
+        return partitioned && !schema.getIndexes().isEmpty();
+    }
+
+    private static void checkTableGeneration(TablePath tablePath, long tableId, long registeredId) {
+        if (registeredId != tableId) {
+            throw new TableNotExistException(
+                    String.format("Table '%s' with id %s does not exist.", tablePath, tableId));
         }
     }
 

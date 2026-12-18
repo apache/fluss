@@ -20,7 +20,7 @@ package org.apache.fluss.spark.row
 import org.apache.fluss.row.{BinaryString, Decimal, InternalMap, InternalRow => FlussInternalRow, TimestampLtz, TimestampNtz}
 
 import org.apache.spark.sql.catalyst.{InternalRow => SparkInternalRow}
-import org.apache.spark.sql.types.{MapType => SparkMapType, StructType}
+import org.apache.spark.sql.types.{ArrayType => SparkArrayType, MapType => SparkMapType, StructType}
 
 /** Wraps a Spark [[SparkInternalRow]] as a Fluss [[FlussInternalRow]]. */
 class SparkAsFlussRow(schema: StructType) extends FlussInternalRow with Serializable {
@@ -118,7 +118,9 @@ class SparkAsFlussRow(schema: StructType) extends FlussInternalRow with Serializ
 
   /** Returns the array value at the given position. */
   override def getArray(pos: Int) =
-    new SparkAsFlussArray(row.getArray(pos), schema.fields(pos).dataType)
+    new SparkAsFlussArray(
+      row.getArray(pos),
+      schema.fields(pos).dataType.asInstanceOf[SparkArrayType].elementType)
 
   /** Returns the row value at the given position. */
   override def getRow(pos: Int, numFields: Int): FlussInternalRow =

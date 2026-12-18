@@ -22,17 +22,15 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
-import org.apache.iceberg.data.GenericAppenderFactory;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.io.FileAppenderFactory;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.TaskWriter;
+import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.util.PropertyUtil;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Set;
 
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT;
@@ -40,57 +38,41 @@ import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DE
 /** A factory to create Iceberg {@link TaskWriter}. */
 public class TaskWriterFactory {
 
+    /** Uses an equality delta writer when the table has identifier fields. */
     public static TaskWriter<Record> createTaskWriter(
             Table table, @Nullable String partition, int bucket) {
         Schema schema = table.schema();
-        int[] equalityFieldIds =
-                schema.identifierFieldIds().stream().mapToInt(Integer::intValue).toArray();
-
-        // Get target file size from table properties
-        long targetFileSize = targetFileSize(table);
-        FileFormat format = fileFormat(table);
-        OutputFileFactory outputFileFactory =
-                OutputFileFactory.builderFor(
-                                table,
-                                bucket,
-                                // task id always 0
-                                0)
-                        .format(format)
-                        .build();
-
-        if (equalityFieldIds.length == 0) {
-            FileAppenderFactory<Record> fileAppenderFactory =
-                    new GenericAppenderFactory(schema, table.spec());
-            return new GenericRecordAppendOnlyWriter(
-                    table,
-                    format,
-                    fileAppenderFactory,
-                    outputFileFactory,
-                    table.io(),
-                    targetFileSize,
-                    partition,
-                    bucket);
-
-        } else {
-            FileAppenderFactory<Record> appenderFactory =
-                    new GenericAppenderFactory(
-                            schema, table.spec(), equalityFieldIds, schema, null);
-            List<String> columns = new ArrayList<>();
-            for (Integer fieldId : schema.identifierFieldIds()) {
-                columns.add(schema.findField(fieldId).name());
-            }
-            Schema deleteSchema = schema.select(columns);
-            return new GenericRecordDeltaWriter(
-                    table,
-                    deleteSchema,
-                    format,
-                    appenderFactory,
-                    outputFileFactory,
-                    table.io(),
-                    targetFileSize,
-                    partition,
-                    bucket);
+        Set<Integer> equalityFieldIds = schema.identifierFieldIds();
+        if (equalityFieldIds.isEmpty()) {
+            return createAppendWriter(table, partition, bucket);
         }
+        FileFormat format = fileFormat(table);
+        return new GenericRecordDeltaWriter(
+                table,
+                TypeUtil.select(schema, equalityFieldIds),
+                equalityFieldIds.stream().mapToInt(Integer::intValue).toArray(),
+                format,
+                outputFileFactory(table, bucket, format),
+                targetFileSize(table),
+                partition,
+                bucket);
+    }
+
+    /** Writes data files only, including for keyed tables whose deletes come by position. */
+    static GenericRecordAppendOnlyWriter createAppendWriter(
+            Table table, @Nullable String partition, int bucket) {
+        FileFormat format = fileFormat(table);
+        return new GenericRecordAppendOnlyWriter(
+                table,
+                format,
+                outputFileFactory(table, bucket, format),
+                targetFileSize(table),
+                partition,
+                bucket);
+    }
+
+    private static OutputFileFactory outputFileFactory(Table table, int bucket, FileFormat format) {
+        return OutputFileFactory.builderFor(table, bucket, 0).format(format).build();
     }
 
     private static FileFormat fileFormat(Table icebergTable) {

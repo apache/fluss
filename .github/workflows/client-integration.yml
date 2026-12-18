@@ -212,11 +212,17 @@ jobs:
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
+      - name: SASL proxy authorization integration test
+        run: >-
+          cargo test --features integration_tests,kv-snapshot --test test_fluss -p fluss-rs
+          -- --ignored --exact integration::sasl_auth::sasl_auth_test::test_sasl_proxy_authorization
       - name: UnionRead integration tests
-        run: cargo test --locked -p fluss-lake --features integration_tests --test test_prepare --test test_union_read
+        run: cargo test --locked -p fluss-lake --features integration_tests,kv-snapshot --test test_prepare --test test_union_read
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
+      - name: UnionRead partition discovery without KV snapshots
+        run: cargo test --locked -p fluss-lake --features integration_tests --test test_union_read discovery_
       # Needs crate-private APIs, so it lives in the library rather than in test_fluss.
       - name: Lookup failover integration test
         run: cargo test --features integration_tests --lib -p fluss-rs client::lookup::lookup_sender::tests::integration
@@ -371,6 +377,7 @@ jobs:
       run:
         working-directory: fluss-rust
     env:
+      RUSTUP_TOOLCHAIN: 1.95.0
       FLUSS_TEST_CLUSTER_BIN: ${{ github.workspace }}/fluss-rust/target/debug/fluss-test-cluster
       FLUSS_IMAGE: fluss
       FLUSS_VERSION: dev
@@ -388,7 +395,9 @@ jobs:
           wget https://apache.jfrog.io/artifactory/arrow/$(lsb_release --id --short | tr 'A-Z' 'a-z')/apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
           sudo apt-get install -y -V ./apache-arrow-apt-source-latest-$(lsb_release --codename --short).deb
           sudo apt-get update
-          sudo apt-get install -y -V libarrow-dev
+          sudo apt-get install -y -V libarrow-dev libssl-dev libclang-dev
+      - name: Install C++ binding MSRV
+        run: rustup toolchain install 1.95.0 --profile minimal
       - name: Rust Cache
         uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
         with:
@@ -408,7 +417,7 @@ jobs:
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_C_COMPILER_LAUNCHER=sccache \
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
-          cmake --build build --parallel
+          cmake --build build --parallel 4
           sccache --show-stats
       - name: Run fluss-cpp Rust unit tests
         run: cargo test -p fluss-cpp --lib

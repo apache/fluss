@@ -59,6 +59,8 @@ import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
 import org.apache.fluss.rpc.messages.GetTableStatsResponse;
 import org.apache.fluss.rpc.messages.InitWriterRequest;
@@ -87,6 +89,8 @@ import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
+import org.apache.fluss.rpc.messages.PutIndexResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
@@ -143,6 +147,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -188,12 +193,14 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeLookupResp
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeNotifyLeaderAndIsrResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makePrefixLookupResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeProduceLogResponse;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makePutIndexResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makePutKvResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeStopReplicaResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toHistoricalLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPrefixLookupData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toProduceLogDataForBuckets;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPutIndexDataForBuckets;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toPutKvDataForBuckets;
 
 /** An RPC Gateway service for tablet server. */
@@ -428,6 +435,23 @@ public final class TabletService extends RpcServiceBase
     }
 
     @Override
+    public CompletableFuture<PutIndexResponse> putIndex(PutIndexRequest request) {
+        if (!currentSession().isInternal()) {
+            throw new AuthorizationException(
+                    "PutIndex request is only allowed on internal listener.");
+        }
+        if (request.getTimeoutMs() < 0) {
+            throw new InvalidRequestException("PutIndex timeout must be non-negative.");
+        }
+        CompletableFuture<PutIndexResponse> response = new CompletableFuture<>();
+        replicaManager.putIndexRecords(
+                request.getTimeoutMs(),
+                toPutIndexDataForBuckets(request),
+                results -> response.complete(makePutIndexResponse(results)));
+        return response;
+    }
+
+    @Override
     public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
         authorizeTable(WRITE, request.getTableId());
         long tableId = request.getTableId();
@@ -560,6 +584,9 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+        if (request.hasMaxCandidates() && request.getMaxCandidates() <= 0) {
+            throw new InvalidRequestException("max_candidates must be positive when specified.");
+        }
         long tableId = request.getTableId();
         Map<TableBucket, List<byte[]>> prefixLookupData = toPrefixLookupData(request);
         Map<TableBucket, PrefixLookupResultForBucket> errorResponseMap = new HashMap<>();
@@ -584,6 +611,7 @@ public final class TabletService extends RpcServiceBase
         CompletableFuture<PrefixLookupResponse> response = new CompletableFuture<>();
         replicaManager.prefixLookups(
                 prefixLookupData,
+                request.hasMaxCandidates() ? request.getMaxCandidates() : 0,
                 currentSession().getApiVersion(),
                 value -> response.complete(makePrefixLookupResponse(value, errorResponseMap)));
         return response;
@@ -980,6 +1008,15 @@ public final class TabletService extends RpcServiceBase
     }
 
     @Override
+    public CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            GetDeletionVectorsRequest request) {
+        CompletableFuture<GetDeletionVectorsResponse> response = new CompletableFuture<>();
+        response.completeExceptionally(
+                new UnsupportedOperationException("getDeletionVectors is not supported yet"));
+        return response;
+    }
+
+    @Override
     public CompletableFuture<ScanKvResponse> scanKv(ScanKvRequest request) {
         ScanKvResponse response = new ScanKvResponse();
         ScannerContext openedContext = null;
@@ -1133,11 +1170,7 @@ public final class TabletService extends RpcServiceBase
             boolean appendedAny = false;
             while (context.isValid()
                     && (!appendedAny || builder.sizeInBytes() < effectiveBatchSize)) {
-                byte[] value = context.currentValue();
-                builder.append(
-                        value,
-                        context.getKvValueLayout().valueBodyOffset(),
-                        context.getKvValueLayout().valueBodyLength(value.length));
+                context.appendCurrentValue(builder);
                 context.advance();
                 appendedAny = true;
             }
@@ -1232,7 +1265,7 @@ public final class TabletService extends RpcServiceBase
                                     + "metadata cache in the server is not updated yet.",
                             serviceName, tableId));
         }
-        return metadataManager.getTable(tablePath);
+        return metadataManager.resolvePhysicalTableInfo(tablePath, tableId);
     }
 
     private void authorizeAnyTable(OperationType operationType, List<TablePath> tablePaths) {
@@ -1270,7 +1303,7 @@ public final class TabletService extends RpcServiceBase
             return requestData;
         }
 
-        Map<TableBucket, T> interesting = new HashMap<>();
+        Map<TableBucket, T> interesting = new LinkedHashMap<>();
         Set<Long> filteredTableIds = filterAuthorizedTables(requestData.keySet(), operationType);
         requestData.forEach(
                 (tableBucket, bucketData) -> {

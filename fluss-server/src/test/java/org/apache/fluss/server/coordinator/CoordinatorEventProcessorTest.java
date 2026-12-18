@@ -28,6 +28,7 @@ import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -70,6 +71,7 @@ import org.apache.fluss.server.entity.CommitKvSnapshotData;
 import org.apache.fluss.server.entity.CommitRemoteLogManifestData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.entity.TablePropertyChanges;
+import org.apache.fluss.server.kv.SecondaryIndexTestUtils;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.ZooKeeperCompletedSnapshotHandleStore;
@@ -84,11 +86,13 @@ import org.apache.fluss.server.tablet.TestTabletServerGateway;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TabletServerRegistration;
 import org.apache.fluss.server.zk.data.ZkData;
+import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataTypes;
@@ -177,7 +181,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         fromCtx(
                 ctx -> {
                     long now = System.currentTimeMillis();
-                    ctx.putTableInfo(
+                    ctx.registerTable(
                             TableInfo.of(
                                     TablePath.of(defaultDatabase, "known_kv"),
                                     kvTableId,
@@ -186,7 +190,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                     remoteDataDir,
                                     now,
                                     now));
-                    ctx.putTableInfo(
+                    ctx.registerTable(
                             TableInfo.of(
                                     TablePath.of(defaultDatabase, "known_log"),
                                     logTableId,
@@ -212,6 +216,68 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                     return null;
                 });
         assertThat(fromCtx(CoordinatorContext::getKvBucketCount)).isZero();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"missing", "unreadable", "stale_owner"})
+    void testFailoverPreservesAssignmentWithInvalidIndexRegistration(String corruption)
+            throws Exception {
+        initCoordinatorChannel();
+        TablePath path = TablePath.of(defaultDatabase, "failover_index");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index("by_value", "v")
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .build()
+                        .withReplicationFactor(1);
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        metadataManager.createTableWithIndexes(
+                path,
+                remoteDataDir,
+                descriptor,
+                assignment,
+                Collections.singletonMap("by_value", assignment),
+                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                false);
+        IndexRegistration registration =
+                zookeeperClient.getIndexRegistrations(path, descriptor.getSchema()).get("by_value");
+        long indexId = registration.getIndexTableId();
+        verifyTableCreated(indexId, assignment, 1, 1);
+        eventProcessor.shutdown();
+        String registrationPath = IndexZNode.path(path, "by_value");
+        if ("missing".equals(corruption)) {
+            zookeeperClient.getCuratorClient().delete().forPath(registrationPath);
+        } else if ("unreadable".equals(corruption)) {
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(registrationPath, new byte[] {'{'});
+        } else {
+            IndexRegistration staleOwner =
+                    new IndexRegistration(
+                            registration.getMainTableId() + 1000,
+                            indexId,
+                            registration.getBucketCount(),
+                            registration.getProperties(),
+                            registration.getRemoteDataDir());
+            zookeeperClient
+                    .getCuratorClient()
+                    .setData()
+                    .forPath(registrationPath, IndexZNode.encode(staleOwner));
+        }
+        eventProcessor = buildCoordinatorEventProcessor();
+        initCoordinatorChannel();
+        assertThatThrownBy(eventProcessor::startup)
+                .hasMessageContaining("Fail to initialize coordinator context");
+        assertThat(zookeeperClient.getTableAssignment(indexId)).isPresent();
     }
 
     @Test
@@ -1273,6 +1339,59 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         // Lifecycle throttler returns to idle.
         assertThat(cleanupManager.getInflightCount()).isZero();
         assertThat(cleanupManager.getPendingDropCount()).isZero();
+    }
+
+    @Test
+    void testSnapshotNotificationOnlyForPhysicalIndex(@TempDir Path dir) throws Exception {
+        initCoordinatorChannel(Collections.singleton(ApiKeys.UPDATE_METADATA));
+        IndexTableInfo index =
+                SecondaryIndexTestUtils.registerIndex(
+                        metadataManager,
+                        zookeeperClient,
+                        TablePath.of(defaultDatabase, "snapshot_index"),
+                        remoteDataDir,
+                        TableAssignment.builder().add(0, BucketAssignment.of(0, 1, 2)).build(),
+                        false);
+        long indexId = index.getTableId();
+        commitSnapshot(dir, index.getMainTableId());
+        int leader = commitSnapshot(dir, indexId);
+        retry(
+                Duration.ofSeconds(10),
+                () ->
+                        verifyReceiveRequestExceptFor(
+                                3, leader, NotifyKvSnapshotOffsetRequest.class));
+        for (int server = 0; server < 3; server++) {
+            if (server != leader) {
+                TestTabletServerGateway gateway =
+                        (TestTabletServerGateway)
+                                testCoordinatorChannelManager.getTabletServerGateway(server).get();
+                assertThat(gateway.pendingRequestSize()).isOne();
+                assertThat(((NotifyKvSnapshotOffsetRequest) gateway.getRequest(0)).getTableId())
+                        .isEqualTo(indexId);
+            }
+        }
+    }
+
+    private int commitSnapshot(Path dir, long id) throws Exception {
+        TableBucket bucket = new TableBucket(id, 0);
+        LeaderAndIsr role =
+                waitValue(
+                        () -> fromCtx(ctx -> ctx.getBucketLeaderAndIsr(bucket)),
+                        Duration.ofSeconds(30),
+                        "leader not elected");
+        CompletableFuture<CommitKvSnapshotResponse> committed = new CompletableFuture<>();
+        eventProcessor
+                .getCoordinatorEventManager()
+                .put(
+                        new CommitKvSnapshotEvent(
+                                new CommitKvSnapshotData(
+                                        mockCompletedSnapshot(dir, bucket, 0),
+                                        role.coordinatorEpoch(),
+                                        role.leaderEpoch(),
+                                        null),
+                                committed));
+        committed.get(10, TimeUnit.SECONDS);
+        return role.leader();
     }
 
     @Test

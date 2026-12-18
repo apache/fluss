@@ -267,7 +267,51 @@
                                             <excludes>
                                                 <exclude>fluss-test-coverage/**</exclude>
                                                 <exclude>fluss-test-utils/**</exclude>
+                                                <exclude>fluss-spark/fluss-spark-4.2/**</exclude>
                                             </excludes>
+                                        </resource>
+                                    </resources>
+                                    <outputDirectory>${project.build.directory}/classes</outputDirectory>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+
+        <profile>
+            <id>test-spark4</id>
+            <dependencies>
+                <!-- Include Spark 4 classes/data in report-aggregate and order it after its tests. -->
+                <dependency>
+                    <groupId>org.apache.fluss</groupId>
+                    <artifactId>fluss-spark-4.2_2.13</artifactId>
+                    <version>${project.version}</version>
+                    <scope>compile</scope>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <!-- required by jacoco for the goal: check to work -->
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-resources-plugin</artifactId>
+                        <executions>
+                            <execution>
+                                <id>copy-class-files</id>
+                                <phase>generate-resources</phase>
+                                <goals>
+                                    <goal>copy-resources</goal>
+                                </goals>
+                                <configuration>
+                                    <overwrite>false</overwrite>
+                                    <resources>
+                                        <resource>
+                                            <directory>${project.basedir}/../</directory>
+                                            <includes>
+                                                <include>fluss-spark/fluss-spark-4.2/target/classes/**</include>
+                                            </includes>
                                         </resource>
                                     </resources>
                                     <outputDirectory>${project.build.directory}/classes</outputDirectory>
@@ -310,8 +354,6 @@
                                                 <!-- exclude adapter classes to avoid Jacoco error: "Can't add different class with same name" -->
                                                 <exclude>fluss-flink/**/target/classes/org/apache/fluss/flink/adapter/**</exclude>
                                                 <!-- exclude the Iceberg 1.12 classes that replace the classes of the same name in fluss-lake-iceberg-common, for the same reason -->
-                                                <exclude>fluss-lake/fluss-lake-iceberg-1.12/target/classes/org/apache/fluss/lake/iceberg/IcebergLakeStoragePlugin.class</exclude>
-                                                <exclude>fluss-lake/fluss-lake-iceberg-1.12/target/classes/org/apache/fluss/lake/iceberg/source/IcebergSplitSerializer.class</exclude>
                                                 <exclude>fluss-lake/fluss-lake-iceberg-1.12/target/classes/org/apache/fluss/lake/iceberg/tiering/writer/**</exclude>
                                             </excludes>
                                         </resource>
@@ -498,6 +540,9 @@
                                         <exclude>org.apache.fluss.lake.lakestorage.LakeCatalog</exclude>
                                         <exclude>org.apache.fluss.lake.lakestorage.LakeCatalog.Context</exclude>
                                         <exclude>org.apache.fluss.lake.lakestorage.LakeStorage</exclude>
+                                        <exclude>org.apache.fluss.lake.writer.LakeWriter</exclude>
+                                        <exclude>org.apache.fluss.lake.writer.DuplicatePrimaryKeyException</exclude>
+                                        <exclude>org.apache.fluss.lake.deletionvectors.index.StagedBucketDeltaJsonSerde</exclude>
                                         <exclude>
                                             org.apache.fluss.lake.lakestorage.LakeTableLookuper
                                         </exclude>
@@ -574,6 +619,7 @@
                                         <exclude>org.apache.fluss.flink.action.ActionLoader</exclude>
                                         <exclude>org.apache.fluss.flink.action.FlussActionEntrypoint</exclude>
                                         <exclude>org.apache.fluss.flink.action.orphan.*</exclude>
+                                        <exclude>org.apache.fluss.flink.action.bulkload.*</exclude>
                                         <!-- end exclude for flink action -->
                                         <!-- exclude flink compatibility class for catalogs -->
                                         <exclude>org.apache.flink.table.catalog.*</exclude>

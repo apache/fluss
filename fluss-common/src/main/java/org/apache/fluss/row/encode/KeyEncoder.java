@@ -20,6 +20,7 @@ package org.apache.fluss.row.encode;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.row.compacted.NullableCompactedKeyEncoder;
 import org.apache.fluss.row.encode.hudi.HudiKeyEncoder;
 import org.apache.fluss.row.encode.iceberg.IcebergKeyEncoder;
 import org.apache.fluss.row.encode.paimon.PaimonKeyEncoder;
@@ -173,5 +174,10 @@ public interface KeyEncoder {
         } else {
             throw new UnsupportedOperationException("Unsupported datalake format: " + lakeFormat);
         }
+    }
+
+    /** Creates an encoder for physical index keys, including nullable indexed columns. */
+    static KeyEncoder ofIndexKeyEncoder(RowType rowType, List<String> keyFields) {
+        return new NullableCompactedKeyEncoder(rowType, keyFields);
     }
 }

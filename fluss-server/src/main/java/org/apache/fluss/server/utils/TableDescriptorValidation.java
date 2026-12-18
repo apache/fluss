@@ -40,6 +40,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
@@ -89,7 +90,8 @@ public class TableDescriptorValidation {
                                     COMMIT_TIMESTAMP_COLUMN)));
 
     private static final List<DataTypeRoot> KEY_UNSUPPORTED_TYPES =
-            Arrays.asList(DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW);
+            Arrays.asList(
+                    DataTypeRoot.ARRAY, DataTypeRoot.MAP, DataTypeRoot.ROW, DataTypeRoot.VARIANT);
 
     /** Validate table descriptor to create is valid and contain all necessary information. */
     public static void validateTableDescriptor(
@@ -97,6 +99,9 @@ public class TableDescriptorValidation {
             int maxBucketNum,
             @Nullable DataLakeFormat clusterDataLakeFormat) {
         Schema schema = tableDescriptor.getSchema();
+        if (!schema.getIndexes().isEmpty()) {
+            throw new InvalidTableException("Creating tables with indexes is not supported yet.");
+        }
         boolean hasPrimaryKey = schema.getPrimaryKey().isPresent();
         Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
 
@@ -131,6 +136,7 @@ public class TableDescriptorValidation {
         // check individual options
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
+        checkVariantStorageFormat(tableConf, schema);
         checkLogFormat(tableConf, hasPrimaryKey);
         checkArrowCompression(tableConf);
         checkMergeEngine(tableConf, hasPrimaryKey, schema);
@@ -140,18 +146,23 @@ public class TableDescriptorValidation {
         checkHistoricalPartition(tableDescriptor, tableConf);
         checkKvTTL(tableConf, schema, hasPrimaryKey);
         checkKvFormatVersion(tableConf);
+        checkRocksDBMemory(tableConf, hasPrimaryKey);
         checkKvValueLayout(tableConf, hasPrimaryKey);
+        checkKvValueEncoding(tableConf, hasPrimaryKey);
         checkPartition(tableConf, tableDescriptor.getPartitionKeys(), schema.getRowType());
         checkSystemColumns(schema.getRowType());
         validateStatisticsConfig(tableDescriptor);
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
+        checkLakeBranchSupported(tableConf, clusterDataLakeFormat);
+        checkDeletionVectors(tableDescriptor, tableConf, clusterDataLakeFormat);
     }
 
     /** Validates the schema after altering table columns. */
     @Internal
     public static void validateAlterTableSchema(TableInfo table, Schema newSchema) {
         checkSystemColumns(newSchema.getRowType());
+        checkVariantStorageFormat(table.getProperties(), newSchema);
         if (table.getTableConfig()
                 .getMergeEngineType()
                 .map(MergeEngineType.AGGREGATION::equals)
@@ -263,6 +274,66 @@ public class TableDescriptorValidation {
         }
     }
 
+    private static void checkLakeBranchSupported(
+            Configuration tableConf, @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableConf.contains(ConfigOptions.TABLE_DATALAKE_BRANCH)) {
+            return;
+        }
+        DataLakeFormat format =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(clusterDataLakeFormat);
+        if (format != DataLakeFormat.PAIMON) {
+            throw new InvalidConfigException(
+                    "'table.datalake.branch' is only supported for Paimon.");
+        }
+        String branch = tableConf.get(ConfigOptions.TABLE_DATALAKE_BRANCH);
+        if (branch.trim().isEmpty()) {
+            throw new InvalidConfigException("'table.datalake.branch' must not be empty.");
+        }
+    }
+
+    private static void checkDeletionVectors(
+            TableDescriptor tableDescriptor,
+            Configuration tableConf,
+            @Nullable DataLakeFormat clusterDataLakeFormat) {
+        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
+            return;
+        }
+
+        if (!tableDescriptor.hasPrimaryKey()) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for primary key tables.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
+        }
+
+        if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_ENABLED)) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' requires '%s' to be set to true.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            ConfigOptions.TABLE_DATALAKE_ENABLED.key()));
+        }
+
+        // only the Iceberg integration commits deletes with the data
+        DataLakeFormat lakeFormat =
+                tableConf
+                        .getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT)
+                        .orElse(clusterDataLakeFormat);
+        if (lakeFormat != null && lakeFormat != DataLakeFormat.ICEBERG) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' is only supported for the %s lake format, but the table uses %s.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            DataLakeFormat.ICEBERG,
+                            lakeFormat));
+        }
+
+        throw new InvalidTableException(
+                "Creating tables with deletion vectors is not supported yet.");
+    }
+
     public static void validateAlterTableProperties(
             TableInfo currentTable, Set<String> tableKeysToChange) {
         TableConfig currentConfig = currentTable.getTableConfig();
@@ -278,6 +349,16 @@ public class TableDescriptorValidation {
                             unsupportedKeys.stream()
                                     .map(k -> "'" + k + "'")
                                     .collect(Collectors.joining(", "))));
+        }
+
+        if (tableKeysToChange.contains(
+                        ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key())
+                && !currentTable.hasPrimaryKey()) {
+            throw new InvalidAlterTableException(
+                    String.format(
+                            "'%s' can only be altered on primary key tables.",
+                            ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
+                                    .key()));
         }
 
         // Standby replica is only applicable to primary key tables
@@ -320,6 +401,22 @@ public class TableDescriptorValidation {
                                         .collect(Collectors.joining(", "))));
             }
         }
+    }
+
+    private static void checkRocksDBMemory(Configuration tableConf, boolean hasPrimaryKey) {
+        tableConf
+                .getOptional(ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
+                .ifPresent(
+                        value -> {
+                            if (!hasPrimaryKey || value.getBytes() <= 0) {
+                                throw new InvalidConfigException(
+                                        String.format(
+                                                "'%s' must be positive and is only supported for primary key tables.",
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA
+                                                        .key()));
+                            }
+                        });
     }
 
     private static void checkSystemColumns(RowType schema) {
@@ -456,6 +553,19 @@ public class TableDescriptorValidation {
         }
     }
 
+    private static void checkKvValueEncoding(Configuration tableConf, boolean hasPrimaryKey) {
+        if (tableConf.get(ConfigOptions.TABLE_KV_VALUE_ENCODING) != KvValueEncoding.KEY_EXCLUDED) {
+            return;
+        }
+        if (!hasPrimaryKey
+                || tableConf.get(ConfigOptions.TABLE_KV_FORMAT) != KvFormat.COMPACTED
+                || tableConf.getOptional(ConfigOptions.TABLE_DATALAKE_FORMAT).isPresent()
+                || tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
+            throw new InvalidConfigException(
+                    "KEY_EXCLUDED requires a non-lake COMPACTED primary key table.");
+        }
+    }
+
     private static void checkDistribution(TableDescriptor tableDescriptor, int maxBucketNum) {
         if (!tableDescriptor.getTableDistribution().isPresent()) {
             throw new InvalidTableException("Table distribution is required.");
@@ -542,6 +652,38 @@ public class TableDescriptorValidation {
                                                 replicationFactor));
                             }
                         });
+    }
+
+    private static void checkVariantStorageFormat(Configuration tableConf, Schema schema) {
+        if (!containsVariant(schema.getRowType())) {
+            return;
+        }
+        LogFormat logFormat = tableConf.get(ConfigOptions.TABLE_LOG_FORMAT);
+        if (logFormat != LogFormat.COMPACTED && logFormat != LogFormat.ARROW) {
+            throw new InvalidTableException(
+                    String.format(
+                            "VARIANT fields require ARROW or COMPACTED log format, but '%s' is %s.",
+                            ConfigOptions.TABLE_LOG_FORMAT.key(), logFormat));
+        }
+        KvFormat kvFormat = tableConf.get(ConfigOptions.TABLE_KV_FORMAT);
+        if (schema.getPrimaryKey().isPresent() && kvFormat != KvFormat.COMPACTED) {
+            throw new InvalidTableException(
+                    String.format(
+                            "VARIANT fields require COMPACTED KV format, but '%s' is %s.",
+                            ConfigOptions.TABLE_KV_FORMAT.key(), kvFormat));
+        }
+    }
+
+    private static boolean containsVariant(DataType type) {
+        if (type.getTypeRoot() == DataTypeRoot.VARIANT) {
+            return true;
+        }
+        for (DataType child : type.getChildren()) {
+            if (containsVariant(child)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static void checkLogFormat(Configuration tableConf, boolean hasPrimaryKey) {

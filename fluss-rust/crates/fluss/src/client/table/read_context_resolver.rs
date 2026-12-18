@@ -102,7 +102,20 @@ impl ReadContextResolver {
     /// Whether a fetched batch is checked against its CRC. The server rewrites a local
     /// batch fetched with a projection without updating its CRC, so that one is skipped.
     pub fn checks_crc(&self, is_remote: bool) -> bool {
-        self.check_crc && (is_remote || self.projected_fields.is_none())
+        self.check_crc && !self.is_server_projected(is_remote)
+    }
+
+    pub(crate) fn may_prune_remote_file(&self, schema_id: i16) -> bool {
+        if self.fixed_target.is_none() && self.projected_fields.is_none() {
+            return false;
+        }
+        // An uncached write schema may omit or add source columns during alignment.
+        self.resolve(schema_id, true)
+            .is_none_or(|context| context.can_prune_file())
+    }
+
+    fn is_server_projected(&self, is_remote: bool) -> bool {
+        !is_remote && self.projected_fields.is_some()
     }
 
     pub fn with_schema_getter(mut self, schema_getter: Arc<ClientSchemaGetter>) -> Self {
@@ -129,7 +142,7 @@ impl ReadContextResolver {
     /// Returns None if the schema_id is not yet cached.
     pub fn resolve(&self, schema_id: i16, is_remote: bool) -> Option<Arc<ReadContext>> {
         // Server-projected batches already have the requested columns.
-        let effective_id = if self.projected_fields.is_some() && !is_remote {
+        let effective_id = if self.is_server_projected(is_remote) {
             self.initial_schema_id
         } else {
             schema_id
@@ -295,6 +308,28 @@ mod tests {
             &resolver.resolve(0, false).unwrap(),
             &resolver.resolve(1, false).unwrap()
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn unprojected_fixed_scan_can_prune_columns_of_another_write_schema() -> Result<()> {
+        let target = Schema::builder().column("id", DataTypes::int()).build()?;
+        let context = Arc::new(ReadContext::new(
+            to_arrow_schema(target.row_type())?,
+            Arc::new(target.row_type().clone()),
+            true,
+        ));
+        let resolver = ReadContextResolver::new(2, context.clone(), context, None);
+        assert!(!resolver.may_prune_remote_file(1));
+        let resolver = resolver.with_fixed_schema(&target);
+        assert!(!resolver.may_prune_remote_file(2));
+        assert!(resolver.may_prune_remote_file(1));
+        let source = Schema::builder()
+            .column("id", DataTypes::int())
+            .column("removed", DataTypes::string())
+            .build()?;
+        resolver.register_schema(1, &source)?;
+        assert!(resolver.may_prune_remote_file(1));
         Ok(())
     }
 

@@ -21,6 +21,10 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 
+import javax.annotation.Nullable;
+
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 
@@ -55,6 +59,8 @@ public class TableMetadata {
     private final List<BucketMetadata> bucketMetadataList;
 
     private final boolean deleted;
+    private final List<IndexMetadata> indexes;
+    @Nullable private final PartitionTombstone partitionTombstone;
 
     public TableMetadata(TableInfo tableInfo, List<BucketMetadata> bucketMetadataList) {
         this(tableInfo, bucketMetadataList, false);
@@ -63,6 +69,25 @@ public class TableMetadata {
     /** Creates table metadata for a coordinator update, retaining the table ID on deletion. */
     public TableMetadata(
             TableInfo tableInfo, List<BucketMetadata> bucketMetadataList, boolean deleted) {
+        this(tableInfo, bucketMetadataList, deleted, null);
+    }
+
+    public TableMetadata(
+            TableInfo tableInfo,
+            List<BucketMetadata> bucketMetadataList,
+            boolean deleted,
+            @Nullable PartitionTombstone partitionTombstone) {
+        this(tableInfo, bucketMetadataList, deleted, partitionTombstone, Collections.emptyList());
+    }
+
+    public TableMetadata(
+            TableInfo tableInfo,
+            List<BucketMetadata> bucketMetadataList,
+            boolean deleted,
+            @Nullable PartitionTombstone partitionTombstone,
+            List<IndexMetadata> indexes) {
+        this.indexes = Collections.unmodifiableList(new ArrayList<>(indexes));
+        this.partitionTombstone = partitionTombstone;
         this.tableInfo = tableInfo;
         this.bucketMetadataList = bucketMetadataList;
         this.deleted =
@@ -71,8 +96,81 @@ public class TableMetadata {
                         || DELETED_TABLE_PATH.equals(tableInfo.getTablePath());
     }
 
+    /** Returns the optional baseline update; absence leaves the cached baseline unchanged. */
+    @Nullable
+    public PartitionTombstone getPartitionTombstone() {
+        return partitionTombstone;
+    }
+
     public TableInfo getTableInfo() {
         return tableInfo;
+    }
+
+    public List<IndexMetadata> getIndexMetadataList() {
+        return indexes;
+    }
+
+    /** Partial metadata update for one physical index of the enclosing main table. */
+    public static final class IndexMetadata {
+        private final long indexTableId;
+        @Nullable private final String indexName;
+        @Nullable private final Integer bucketCount;
+        private final List<BucketMetadata> bucketMetadataList;
+        private final boolean deleted;
+
+        public IndexMetadata(
+                long indexTableId,
+                @Nullable String indexName,
+                @Nullable Integer bucketCount,
+                List<BucketMetadata> bucketMetadataList,
+                boolean deleted) {
+            this.indexTableId = indexTableId;
+            this.indexName = indexName;
+            this.bucketCount = bucketCount;
+            this.bucketMetadataList =
+                    Collections.unmodifiableList(new ArrayList<>(bucketMetadataList));
+            this.deleted = deleted;
+        }
+
+        public long getIndexTableId() {
+            return indexTableId;
+        }
+
+        @Nullable
+        public String getIndexName() {
+            return indexName;
+        }
+
+        @Nullable
+        public Integer getBucketCount() {
+            return bucketCount;
+        }
+
+        public List<BucketMetadata> getBucketMetadataList() {
+            return bucketMetadataList;
+        }
+
+        public boolean isDeleted() {
+            return deleted;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            if (!(other instanceof IndexMetadata)) {
+                return false;
+            }
+            IndexMetadata that = (IndexMetadata) other;
+            return indexTableId == that.indexTableId
+                    && Objects.equals(indexName, that.indexName)
+                    && Objects.equals(bucketCount, that.bucketCount)
+                    && bucketMetadataList.equals(that.bucketMetadataList)
+                    && deleted == that.deleted;
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hash(indexTableId, indexName, bucketCount, bucketMetadataList, deleted);
+        }
     }
 
     public List<BucketMetadata> getBucketMetadataList() {
@@ -108,11 +206,14 @@ public class TableMetadata {
         if (!tableInfo.equals(that.tableInfo)) {
             return false;
         }
-        return bucketMetadataList.equals(that.bucketMetadataList) && deleted == that.deleted;
+        return bucketMetadataList.equals(that.bucketMetadataList)
+                && deleted == that.deleted
+                && indexes.equals(that.indexes)
+                && Objects.equals(partitionTombstone, that.partitionTombstone);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(tableInfo, bucketMetadataList, deleted);
+        return Objects.hash(tableInfo, bucketMetadataList, deleted, partitionTombstone, indexes);
     }
 }

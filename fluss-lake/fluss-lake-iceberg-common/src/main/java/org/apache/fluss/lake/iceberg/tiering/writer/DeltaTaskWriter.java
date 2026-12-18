@@ -26,6 +26,8 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.TaskWriter;
 
+import java.io.IOException;
+
 /** A {@link RecordWriter} to write to Iceberg's primary-key table. */
 public class DeltaTaskWriter extends RecordWriter {
 
@@ -38,7 +40,7 @@ public class DeltaTaskWriter extends RecordWriter {
             TaskWriter<Record> taskWriter) {
         super(
                 taskWriter,
-                icebergTable.schema(),
+                icebergTable,
                 writerInitContext.tableInfo().getRowType(),
                 writerInitContext.tableBucket());
         this.upsert =
@@ -47,7 +49,7 @@ public class DeltaTaskWriter extends RecordWriter {
     }
 
     @Override
-    public void write(LogRecord record) throws Exception {
+    public void write(LogRecord record) throws IOException {
         GenericRecordDeltaWriter deltaWriter = (GenericRecordDeltaWriter) taskWriter;
         flussRecordAsIcebergRecord.setFlussRecord(record);
         switch (record.getChangeType()) {

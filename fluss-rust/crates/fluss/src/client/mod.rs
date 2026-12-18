@@ -16,6 +16,7 @@
 // under the License.
 
 mod admin;
+mod admin_gateway;
 mod connection;
 mod credentials;
 pub mod lookup;
@@ -32,3 +33,9 @@ pub use metadata::*;
 pub(crate) use schema_getter::ClientSchemaGetter;
 pub use table::*;
 pub use write::*;
+
+mod consumer_offsets;
+pub use consumer_offsets::{
+    ConsumerGroupOptions, ConsumerOffsetReset, DeleteConsumerError, DeleteConsumerResult,
+    OffsetAndMetadata, OffsetCommitError, OffsetCommitOutcome, OffsetCommitResult,
+};

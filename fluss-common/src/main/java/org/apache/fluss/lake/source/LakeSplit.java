@@ -19,6 +19,8 @@ package org.apache.fluss.lake.source;
 
 import org.apache.fluss.annotation.PublicEvolving;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 
 /**
@@ -40,6 +42,15 @@ public interface LakeSplit extends java.io.Serializable {
     int bucket();
 
     /**
+     * Returns the total number of buckets used to write this split's physical partition, or null if
+     * unknown. This can differ from the table's current bucket count after bucket rescaling.
+     */
+    @Nullable
+    default Integer totalBuckets() {
+        return null;
+    }
+
+    /**
      * Returns the hierarchical partition values for this split, or an empty list if the split
      * doesn't belong to a specific partition in non-partitioned table.
      *
@@ -55,4 +66,15 @@ public interface LakeSplit extends java.io.Serializable {
      *     belong to a specific partition in non-partitioned table.
      */
     List<String> partition();
+
+    /**
+     * Returns the names of the data files this split reads, their last path segments, or null if
+     * unknown. Tables with deletion vectors require them.
+     *
+     * @return the data file names, or null
+     */
+    @Nullable
+    default List<String> fileNames() {
+        return null;
+    }
 }

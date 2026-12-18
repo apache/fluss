@@ -84,6 +84,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
@@ -101,6 +102,7 @@ import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.paimon.table.sink.BatchWriteBuilder.COMMIT_IDENTIFIER;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** The UT for tiering to Paimon via {@link PaimonLakeTieringFactory}. */
 class PaimonTieringTest {
@@ -121,10 +123,14 @@ class PaimonTieringTest {
 
     private static Stream<Arguments> tieringWriteArgs() {
         return Stream.of(
-                Arguments.of(true, true),
-                Arguments.of(true, false),
-                Arguments.of(false, true),
-                Arguments.of(false, false));
+                Arguments.of(true, true, "main"),
+                Arguments.of(true, false, "main"),
+                Arguments.of(false, true, "main"),
+                Arguments.of(false, false, "main"),
+                Arguments.of(true, true, "rt"),
+                Arguments.of(true, false, "rt"),
+                Arguments.of(false, true, "rt"),
+                Arguments.of(false, false, "rt"));
     }
 
     private static Stream<Arguments> snapshotExpireArgs() {
@@ -149,7 +155,8 @@ class PaimonTieringTest {
 
     @ParameterizedTest
     @MethodSource("tieringWriteArgs")
-    void testTieringWriteTable(boolean isPrimaryKeyTable, boolean isPartitioned) throws Exception {
+    void testTieringWriteTable(boolean isPrimaryKeyTable, boolean isPartitioned, String branch)
+            throws Exception {
         int bucketNum = 3;
         TablePath tablePath =
                 TablePath.of(
@@ -164,6 +171,16 @@ class PaimonTieringTest {
                 isPartitioned,
                 isPrimaryKeyTable ? bucketNum : null,
                 Collections.emptyMap());
+        TablePath readTablePath = tablePath;
+        if (!"main".equals(branch)) {
+            ((FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath)))
+                    .branchManager()
+                    .createBranch(branch);
+            readTablePath =
+                    TablePath.of(
+                            tablePath.getDatabaseName(),
+                            tablePath.getTableName() + "$branch_" + branch);
+        }
         TableDescriptor descriptor =
                 TableDescriptor.builder()
                         .schema(
@@ -174,6 +191,7 @@ class PaimonTieringTest {
                                         .build())
                         .distributedBy(bucketNum)
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_BRANCH, branch)
                         .build();
         TableInfo tableInfo =
                 TableInfo.of(tablePath, 0, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
@@ -205,7 +223,7 @@ class PaimonTieringTest {
                 Tuple2<String, Integer> partitionBucket = Tuple2.of(partition, bucket);
                 List<LogRecord> expectRecords = recordsByBucket.get(partitionBucket);
                 CloseableIterator<InternalRow> actualRecords =
-                        getPaimonRows(tablePath, partition, isPrimaryKeyTable, bucket);
+                        getPaimonRows(readTablePath, partition, isPrimaryKeyTable, bucket);
                 verifyTableRecords(actualRecords, expectRecords, bucket, partition);
             }
         }
@@ -227,6 +245,13 @@ class PaimonTieringTest {
             committedLakeSnapshot = lakeCommitter.getMissingLakeSnapshot(1L);
             // no any missing committed offset since the latest snapshot is 1L
             assertThat(committedLakeSnapshot).isNull();
+        }
+        if (!"main".equals(branch)) {
+            assertThat(
+                            ((FileStoreTable) paimonCatalog.getTable(toPaimon(tablePath)))
+                                    .snapshotManager()
+                                    .latestSnapshotId())
+                    .isNull();
         }
     }
 
@@ -294,6 +319,20 @@ class PaimonTieringTest {
         }
 
         assertHistoricalPartitions(writeResult);
+    }
+
+    @Test
+    void testPositionDeletesAreUnsupported() throws Exception {
+        TablePath tablePath = TablePath.of("paimon", "test_position_deletes_unsupported");
+        TableInfo tableInfo = createNonPartitionedLogTable(tablePath);
+        try (LakeWriter<PaimonWriteResult> lakeWriter =
+                createLakeWriter(tablePath, 0, null, null, tableInfo)) {
+            assertThatThrownBy(
+                            () ->
+                                    lakeWriter.writePositionDeletes(
+                                            "data-0.parquet", LongStream.of(1L).iterator()))
+                    .isInstanceOf(UnsupportedOperationException.class);
+        }
     }
 
     @Test

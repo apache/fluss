@@ -33,9 +33,11 @@ import javax.annotation.Nullable;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 
@@ -116,9 +118,20 @@ public class LakeTableHelper {
             throw e;
         }
 
-        // After successful upsert, discard snapshots
+        if (snapshotsToDiscard.isEmpty()) {
+            return;
+        }
+
+        // Discarded snapshots may share files with any retained snapshot, across both offset types.
+        Set<FsPath> retainedOffsetFilePaths = new HashSet<>();
+        for (LakeTable.LakeSnapshotMetadata metadata : keptSnapshots) {
+            retainedOffsetFilePaths.add(metadata.getTieredOffsetsFilePath());
+            if (metadata.getReadableOffsetsFilePath() != null) {
+                retainedOffsetFilePaths.add(metadata.getReadableOffsetsFilePath());
+            }
+        }
         for (LakeTable.LakeSnapshotMetadata metadata : snapshotsToDiscard) {
-            metadata.discard();
+            metadata.discard(retainedOffsetFilePaths);
         }
     }
 

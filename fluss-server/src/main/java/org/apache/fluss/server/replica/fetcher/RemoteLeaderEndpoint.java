@@ -25,13 +25,13 @@ import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForBucket;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbFetchLogRespForTable;
 import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.log.ListOffsetsParam;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -156,41 +156,35 @@ final class RemoteLeaderEndpoint implements LeaderEndpoint {
                         .setMaxBytes(maxFetchSize)
                         .setMinBytes(minFetchBytes)
                         .setMaxWaitMs(maxFetchWaitMs);
-        Map<Long, List<PbFetchLogReqForBucket>> fetchLogReqForBuckets = new HashMap<>();
-        int readyForFetchCount = 0;
+        PbFetchLogReqForTable currentTable = null;
         for (Map.Entry<TableBucket, BucketFetchStatus> entry : replicas.entrySet()) {
             TableBucket tb = entry.getKey();
             BucketFetchStatus bucketFetchStatus = entry.getValue();
             if (bucketFetchStatus.isReadyForFetch()) {
+                // Only group consecutive buckets of the same table to preserve the fetch rotation.
+                if (currentTable == null || currentTable.getTableId() != tb.getTableId()) {
+                    currentTable =
+                            fetchRequest
+                                    .addTablesReq()
+                                    .setProjectionPushdownEnabled(false)
+                                    .setTableId(tb.getTableId());
+                }
                 PbFetchLogReqForBucket fetchLogReqForBucket =
-                        new PbFetchLogReqForBucket()
+                        currentTable
+                                .addBucketsReq()
                                 .setBucketId(tb.getBucket())
                                 .setFetchOffset(bucketFetchStatus.fetchOffset())
                                 .setMaxFetchBytes(maxFetchSizeForBucket);
                 if (tb.getPartitionId() != null) {
                     fetchLogReqForBucket.setPartitionId(tb.getPartitionId());
                 }
-                fetchLogReqForBuckets
-                        .computeIfAbsent(tb.getTableId(), key -> new ArrayList<>())
-                        .add(fetchLogReqForBucket);
-
                 tableIdToTablePath.put(tb.getTableId(), bucketFetchStatus.tablePath());
-                readyForFetchCount++;
             }
         }
 
-        if (readyForFetchCount == 0) {
-            return Optional.empty();
-        } else {
-            fetchLogReqForBuckets.forEach(
-                    (tableId, buckets) ->
-                            fetchRequest
-                                    .addTablesReq()
-                                    .setProjectionPushdownEnabled(false)
-                                    .setTableId(tableId)
-                                    .addAllBucketsReqs(buckets));
-            return Optional.of(new FetchLogContext(tableIdToTablePath, fetchRequest));
-        }
+        return currentTable == null
+                ? Optional.empty()
+                : Optional.of(new FetchLogContext(tableIdToTablePath, fetchRequest));
     }
 
     /** Fetch log offset with given offset type. */

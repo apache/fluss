@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.replica.fetcher;
 
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.InvalidOffsetException;
@@ -346,13 +347,10 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                 }
             }
 
-            // Propagate the leader's KV snapshot retention boundary to the follower even when the
-            // successful response contains no records, so obsolete local log segments can be
-            // cleaned up.
+            // The leader can advance retention even when the fetch returns no records.
             Replica replica = replicaManager.getReplicaOrException(tableBucket);
-            if (replica.isKvTable() && replicaData.hasMinRetainOffset()) {
-                replica.getLogTablet().updateMinRetainOffset(replicaData.getMinRetainOffset());
-            }
+            replica.updateFollowerWatermarks(
+                    replicaData.getMinRetainOffset(), replicaData.getAllIndexAckedOffset());
 
             if (nextFetchOffset != -1L && fairBucketStatusMap.contains(tableBucket)) {
                 BucketFetchStatus newFetchStatus =
@@ -364,12 +362,11 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                 fairBucketStatusMap.updateAndMoveToEnd(tableBucket, newFetchStatus);
             }
         } catch (Exception e) {
-            if (e instanceof CorruptRecordException || e instanceof InvalidRecordException) {
-                // we log the error and continue to ensure if there is a corrupt record in a table
-                // bucket, it does not bring the fetcher thread down and cause other table bucket to
-                // also lag.
+            if (e instanceof CorruptMessageException
+                    || e instanceof CorruptRecordException
+                    || e instanceof InvalidRecordException) {
                 LOG.error(
-                        "Found invalid record during fetch for bucket {} at offset {}",
+                        "Invalid record while fetching bucket {} from offset {}. Retrying at the same offset.",
                         tableBucket,
                         currentFetchStatus.fetchOffset(),
                         e);
@@ -644,8 +641,7 @@ final class ReplicaFetcherThread extends ShutdownableThread {
             File snapshotFile = FlussPaths.writerSnapshotFile(log.getLogDir(), nextFetchOffset);
             buildWriterIdSnapshotFile(
                     snapshotFile,
-                    FlussPaths.remoteLogDirFromTabletDir(
-                            new FsPath(rlFetchInfo.remoteLogTabletDir()), tb),
+                    new FsPath(rlFetchInfo.remoteLogTabletDir()),
                     remoteLogSegmentWithMaxStartOffset,
                     rlm);
 
@@ -673,7 +669,7 @@ final class ReplicaFetcherThread extends ShutdownableThread {
 
     private void buildWriterIdSnapshotFile(
             File snapshotFile,
-            FsPath remoteLogDir,
+            FsPath remoteLogTabletDir,
             RemoteLogSegment remoteLogSegment,
             RemoteLogManager rlm)
             throws RemoteStorageException, IOException {
@@ -681,7 +677,10 @@ final class ReplicaFetcherThread extends ShutdownableThread {
         // Copy it to snapshot file in atomic manner.
         try (InputStream input =
                 rlm.getRemoteLogStorage()
-                        .fetchIndex(remoteLogDir, remoteLogSegment, IndexType.WRITER_ID_SNAPSHOT)) {
+                        .fetchIndex(
+                                remoteLogTabletDir,
+                                remoteLogSegment,
+                                IndexType.WRITER_ID_SNAPSHOT)) {
             Files.copy(input, tmpSnapshotFile.toPath(), StandardCopyOption.REPLACE_EXISTING);
         }
         FileUtils.atomicMoveWithFallback(tmpSnapshotFile.toPath(), snapshotFile.toPath(), false);

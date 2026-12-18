@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.memory.MemorySegmentPool;
@@ -36,9 +37,11 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordReadContext;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.PaddingRow;
 import org.apache.fluss.row.arrow.ArrowWriterProvider;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -67,8 +70,17 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
+import java.util.Optional;
 import java.util.Set;
+
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * Processes a KV record batch into local state mutations and the corresponding WAL records.
@@ -108,11 +120,13 @@ public final class KvWriteProcessor {
     private final ChangelogImage changelogImage;
     private final AutoIncrementManager autoIncrementManager;
     private final KvStateValueEncoder stateValueEncoder;
-    private final ValueDecoder valueDecoder;
+    @Nullable private final ValueDecoder historicalLocalValueDecoder;
+    private final KvStateValueDecoder localValueDecoder;
     private final ValueDecoder lakeValueDecoder;
     @Nullable private final RowTtlTimestampProvider rowTtlTimestampProvider;
     private final Clock clock;
     private final boolean skipUnchangedUpsert;
+    @Nullable private final SystemKvCodec systemCodec;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -127,10 +141,15 @@ public final class KvWriteProcessor {
             ChangelogImage changelogImage,
             AutoIncrementManager autoIncrementManager,
             KvStateValueEncoder stateValueEncoder,
-            ValueDecoder valueDecoder,
+            @Nullable ValueDecoder historicalLocalValueDecoder,
+            KvStateValueDecoder localValueDecoder,
             @Nullable RowTtlTimestampProvider rowTtlTimestampProvider,
             Clock clock,
-            boolean skipUnchangedUpsert) {
+            boolean skipUnchangedUpsert,
+            KvKeyLayout keyLayout,
+            KvValueLayout valueLayout) {
+        this.systemCodec =
+                keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec(valueLayout) : null;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.arrowWriterProvider = arrowWriterProvider;
@@ -146,7 +165,8 @@ public final class KvWriteProcessor {
         this.changelogImage = changelogImage;
         this.autoIncrementManager = autoIncrementManager;
         this.stateValueEncoder = stateValueEncoder;
-        this.valueDecoder = valueDecoder;
+        this.historicalLocalValueDecoder = historicalLocalValueDecoder;
+        this.localValueDecoder = localValueDecoder;
         this.lakeValueDecoder = new ValueDecoder(schemaGetter, kvFormat, KvValueLayout.PLAIN);
         this.rowTtlTimestampProvider = rowTtlTimestampProvider;
         this.clock = clock;
@@ -154,40 +174,57 @@ public final class KvWriteProcessor {
     }
 
     /** Processes a KV batch against the supplied state and appends its WAL. */
-    public LogAppendInfo putAsLeader(
+    LogAppendInfo putAsLeader(
             KvRecordBatch kvRecords,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             KvStateAccessor stateAccessor,
             @Nullable String originalPartitionName,
-            @Nullable HistoricalValueLookup historicalValueLookup)
+            @Nullable HistoricalValueLookup historicalValueLookup,
+            List<SystemKvCodec.EncodedSystemRecord> systemRecords)
             throws Exception {
+        SystemKvCodec codec =
+                systemRecords.isEmpty()
+                        ? null
+                        : checkNotNull(systemCodec, "System records require NAMESPACED layout");
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
-        RowType latestRowType = writeContext.latestSchema.getRowType();
-        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, latestRowType);
-        walBuilder.setWriterState(kvRecords.writerId(), kvRecords.batchSequence());
+        RowType walRowType =
+                systemCodec != null
+                        ? SystemKvCodec.walSchema(writeContext.latestSchema).getRowType()
+                        : writeContext.latestSchema.getRowType();
+        WalBuilder walBuilder = createWalBuilder(writeContext.latestSchemaId, walRowType);
         // we only support ADD COLUMN LAST, so the BinaryRow after RowMerger is
         // only has fewer ending columns than latest schema, so we pad nulls to
         // the end of the BinaryRow to get the latest schema row.
-        PaddingRow latestSchemaRow = new PaddingRow(latestRowType.getFieldCount());
+        PaddingRow latestSchemaRow = new PaddingRow(walRowType.getFieldCount());
         // get offset to track the offset corresponded to the kv record
         long logEndOffsetOfPrevBatch = logTablet.localLogEndOffset();
 
         try {
+            walBuilder.setWriterState(kvRecords.writerId(), kvRecords.batchSequence());
             if (rowTtlTimestampProvider != null) {
                 rowTtlTimestampProvider.prepareForBatch(clock.milliseconds());
             }
-            processKvRecords(
-                    kvRecords,
-                    kvRecords.schemaId(),
-                    writeContext.rowMerger,
-                    writeContext.autoIncrementUpdater,
-                    walBuilder,
-                    latestSchemaRow,
-                    logEndOffsetOfPrevBatch,
-                    stateAccessor,
-                    originalPartitionName,
-                    historicalValueLookup);
+            long nextLogOffset =
+                    processKvRecords(
+                            kvRecords,
+                            kvRecords.schemaId(),
+                            writeContext,
+                            walBuilder,
+                            latestSchemaRow,
+                            logEndOffsetOfPrevBatch,
+                            stateAccessor,
+                            originalPartitionName,
+                            historicalValueLookup);
+            if (codec != null) {
+                int walFieldCount = walRowType.getFieldCount();
+                for (SystemKvCodec.EncodedSystemRecord record : systemRecords) {
+                    walBuilder.append(
+                            record.changeType, SystemKvCodec.toSystemWalRow(walFieldCount, record));
+                    stateAccessor.putSystemRecord(
+                            KvPreWriteBuffer.Key.of(record.key), record.kvValue(), nextLogOffset++);
+                }
+            }
 
             // There will be a situation that these batches of kvRecordBatch have not
             // generated any CDC logs, for example, when client attempts to delete
@@ -208,6 +245,26 @@ public final class KvWriteProcessor {
             }
             return logAppendInfo;
         } catch (Throwable t) {
+            if (t instanceof InvalidKvMutationException
+                    && kvRecords.hasMutationType()
+                    && kvRecords.writerId() != NO_WRITER_ID) {
+                Optional<LogAppendInfo> duplicate;
+                try {
+                    duplicate =
+                            logTablet.findDuplicateBatch(
+                                    kvRecords.writerId(), kvRecords.batchSequence());
+                    if (duplicate.isPresent()) {
+                        kvRecords.ensureValid();
+                    }
+                } catch (Throwable duplicateCheckFailure) {
+                    stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.ERROR);
+                    throw duplicateCheckFailure;
+                }
+                if (duplicate.isPresent()) {
+                    stateAccessor.truncateTo(logEndOffsetOfPrevBatch, TruncateReason.DUPLICATED);
+                    return duplicate.get();
+                }
+            }
             // While encounter error here, the CDC logs may fail writing to disk,
             // and the client probably will resend the batch. If we do not remove the
             // values generated by the erroneous batch from the state pre-write buffer,
@@ -220,6 +277,15 @@ public final class KvWriteProcessor {
             // deallocate the memory and arrow writer used by the wal builder
             walBuilder.deallocate();
         }
+    }
+
+    List<SystemKvCodec.EncodedSystemRecord> encodeSystemRecords(List<KvSystemRecord> records) {
+        checkArgument(records != null, "System records must not be null");
+        if (records.isEmpty()) {
+            return Collections.emptyList();
+        }
+        checkArgument(systemCodec != null, "System records require NAMESPACED layout");
+        return systemCodec.encodeSystemRecords(records);
     }
 
     /**
@@ -239,19 +305,22 @@ public final class KvWriteProcessor {
         WriteContext writeContext = createWriteContext(kvRecords, targetColumns, mergeMode);
 
         LocalValueLookupResult localLookupResult =
-                new LocalValueLookupResult(valueDecoder, lakeValueDecoder);
+                new LocalValueLookupResult(
+                        checkNotNull(historicalLocalValueDecoder), lakeValueDecoder);
         Set<ByteArrayWrapper> probedKeys = new HashSet<>();
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
             byte[] primaryKey = BytesUtils.toArray(kvRecord.getKey());
             ByteArrayWrapper wrappedKey = new ByteArrayWrapper(primaryKey);
-            if (kvRecord.getRow() == null) {
+            if (kvRecord.getMutationType() == MutationType.DELETE && kvRecord.getRow() == null) {
                 if (shouldIgnoreDeletion(writeContext.rowMerger)) {
                     continue;
                 }
-            } else if (canSkipOldValueLookup(
-                    writeContext.rowMerger, writeContext.autoIncrementUpdater)) {
+            } else if (kvRecord.getMutationType() == MutationType.UPSERT
+                    && kvRecord.getRow() != null
+                    && canSkipOldValueLookup(
+                            writeContext.rowMerger, writeContext.autoIncrementUpdater)) {
                 // A full-row WAL upsert establishes the state without reading its previous value.
                 probedKeys.add(wrappedKey);
                 continue;
@@ -306,11 +375,10 @@ public final class KvWriteProcessor {
         }
     }
 
-    private void processKvRecords(
+    private long processKvRecords(
             KvRecordBatch kvRecords,
             short schemaIdOfNewData,
-            RowMerger currentMerger,
-            AutoIncrementUpdater autoIncrementUpdater,
+            WriteContext writeContext,
             WalBuilder walBuilder,
             PaddingRow latestSchemaRow,
             long startLogOffset,
@@ -319,43 +387,115 @@ public final class KvWriteProcessor {
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         long logOffset = startLogOffset;
-
-        // TODO: reuse the read context
         KvRecordBatch.ReadContext readContext =
                 KvRecordReadContext.createReadContext(kvFormat, schemaGetter);
 
+        // Every mutation observes the previous mutation's state, including intermediate CDC.
         for (KvRecord kvRecord : kvRecords.records(readContext)) {
-            byte[] keyBytes = BytesUtils.toArray(kvRecord.getKey());
-            KvPreWriteBuffer.Key key = stateAccessor.encodeKey(keyBytes, originalPartitionName);
+            ByteBuffer primaryKey = kvRecord.getKey();
+            KvPreWriteBuffer.Key key = stateAccessor.encodeKey(primaryKey, originalPartitionName);
             BinaryRow row = kvRecord.getRow();
-            BinaryValue currentValue = row == null ? null : new BinaryValue(schemaIdOfNewData, row);
-
-            if (currentValue == null) {
-                logOffset =
-                        processDeletion(
-                                key,
-                                currentMerger,
-                                walBuilder,
-                                latestSchemaRow,
-                                logOffset,
-                                stateAccessor,
-                                keyBytes,
-                                historicalValueLookup);
-            } else {
-                logOffset =
-                        processUpsert(
-                                key,
-                                currentValue,
-                                currentMerger,
-                                autoIncrementUpdater,
-                                walBuilder,
-                                latestSchemaRow,
-                                logOffset,
-                                stateAccessor,
-                                keyBytes,
-                                historicalValueLookup);
+            BinaryValue value = row == null ? null : new BinaryValue(schemaIdOfNewData, row);
+            switch (kvRecord.getMutationType()) {
+                case UPSERT:
+                    if (value == null) {
+                        throw new InvalidKvMutationException(
+                                "UPSERT record must carry a non-null row value.");
+                    }
+                    logOffset =
+                            processUpsert(
+                                    key,
+                                    value,
+                                    writeContext.rowMerger,
+                                    writeContext.autoIncrementUpdater,
+                                    walBuilder,
+                                    latestSchemaRow,
+                                    logOffset,
+                                    stateAccessor,
+                                    primaryKey,
+                                    historicalValueLookup);
+                    break;
+                case DELETE:
+                    if (value != null) {
+                        throw new InvalidKvMutationException(
+                                "DELETE record must not carry a row value.");
+                    }
+                    logOffset =
+                            processDeletion(
+                                    key,
+                                    writeContext.rowMerger,
+                                    walBuilder,
+                                    latestSchemaRow,
+                                    logOffset,
+                                    stateAccessor,
+                                    primaryKey,
+                                    historicalValueLookup);
+                    break;
+                case RETRACT:
+                    if (value == null) {
+                        throw new InvalidKvMutationException(
+                                "RETRACT record must carry a non-null row value.");
+                    }
+                    logOffset =
+                            processRetract(
+                                    key,
+                                    value,
+                                    writeContext,
+                                    walBuilder,
+                                    latestSchemaRow,
+                                    logOffset,
+                                    stateAccessor,
+                                    primaryKey,
+                                    historicalValueLookup);
+                    break;
+                default:
+                    throw new InvalidKvMutationException(
+                            "Unknown MutationType: " + kvRecord.getMutationType());
             }
         }
+        return logOffset;
+    }
+
+    private long processRetract(
+            KvPreWriteBuffer.Key key,
+            BinaryValue value,
+            WriteContext writeContext,
+            WalBuilder walBuilder,
+            PaddingRow latestSchemaRow,
+            long logOffset,
+            KvStateAccessor stateAccessor,
+            ByteBuffer primaryKey,
+            @Nullable HistoricalValueLookup historicalValueLookup)
+            throws Exception {
+        BinaryValue oldValue =
+                getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
+        BinaryValue newValue;
+        try {
+            newValue = writeContext.rowMerger.retract(oldValue, value);
+        } catch (InvalidKvMutationException e) {
+            throw new InvalidKvMutationException(
+                    String.format(
+                            "Cannot retract record in %s with encoded primary key %s: %s",
+                            tableBucket,
+                            Arrays.toString(BytesUtils.toArray(primaryKey)),
+                            e.getMessage()),
+                    e);
+        }
+        if (oldValue == null) {
+            return applyInsert(
+                    key,
+                    newValue,
+                    walBuilder,
+                    latestSchemaRow,
+                    logOffset,
+                    writeContext.autoIncrementUpdater,
+                    stateAccessor);
+        }
+        if (newValue != oldValue) {
+            return applyUpdate(
+                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+        }
+        return logOffset;
     }
 
     private long processDeletion(
@@ -365,7 +505,7 @@ public final class KvWriteProcessor {
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor,
-            byte[] primaryKey,
+            ByteBuffer primaryKey,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         if (shouldIgnoreDeletion(currentMerger)) {
@@ -410,7 +550,7 @@ public final class KvWriteProcessor {
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor,
-            byte[] primaryKey,
+            ByteBuffer primaryKey,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
@@ -505,25 +645,22 @@ public final class KvWriteProcessor {
      * Returns the previous value through the state accessor, using saved results as the fallback
      * for historical writes.
      *
-     * @param localStateKey the key used by the local prewrite buffer and RocksDB; it wraps {@code
-     *     primaryKey} for a normal partition and adds the original partition namespace for a
-     *     historical partition
-     * @param primaryKey the encoded bytes of the logical primary key, without the historical
-     *     partition namespace
+     * @param localStateKey the physical key used by the local prewrite buffer and RocksDB
+     * @param primaryKey the logical primary key buffer, copied only for historical fallback
      * @return the previous value, or null if the key is absent or locally marked as deleted
      */
     private BinaryValue getPreviousValue(
             KvPreWriteBuffer.Key localStateKey,
-            byte[] primaryKey,
+            ByteBuffer primaryKey,
             KvStateAccessor stateAccessor,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         return stateAccessor.lookup(
                 localStateKey,
-                valueDecoder,
+                localValueDecoder,
                 historicalValueLookup == null
                         ? null
-                        : () -> historicalValueLookup.lookup(primaryKey));
+                        : () -> historicalValueLookup.lookup(BytesUtils.toArray(primaryKey)));
     }
 
     private boolean canSkipOldValueLookup(

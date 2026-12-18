@@ -127,6 +127,10 @@ pub struct RebalanceProgress {
     pub rebalance_id: Option<String>,
     pub rebalance_status: Option<RebalanceStatus>,
     pub table_progress: Vec<TableRebalanceProgress>,
+    /// Epoch millis when the rebalance started; `None` from servers that predate the field.
+    pub started_at_ms: Option<i64>,
+    /// Epoch millis when the rebalance reached a final status; `None` while it is running.
+    pub completed_at_ms: Option<i64>,
 }
 
 impl RebalanceProgress {
@@ -142,6 +146,8 @@ impl RebalanceProgress {
                 .iter()
                 .map(TableRebalanceProgress::from_pb)
                 .collect::<Result<Vec<_>>>()?,
+            started_at_ms: pb.started_at_ms,
+            completed_at_ms: pb.completed_at_ms,
         })
     }
 }
@@ -183,5 +189,19 @@ mod tests {
         assert_eq!(p.bucket_id, 2);
         assert_eq!(p.new_leader, Some(4));
         assert_eq!(p.new_replicas, vec![4, 5, 6]);
+    }
+
+    #[test]
+    fn test_rebalance_progress_from_pb_keeps_timestamps() {
+        let pb = ListRebalanceProgressResponse {
+            rebalance_id: Some("r1".to_string()),
+            rebalance_status: Some(RebalanceStatus::Rebalancing.to_i32()),
+            table_progress: vec![],
+            started_at_ms: Some(5),
+            completed_at_ms: None,
+        };
+        let p = RebalanceProgress::from_pb(&pb).unwrap();
+        assert_eq!(p.started_at_ms, Some(5));
+        assert_eq!(p.completed_at_ms, None);
     }
 }

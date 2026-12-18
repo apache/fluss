@@ -5,6 +5,10 @@ sidebar_position: 4
 
 # Upgrade Notes from v1.0 to v1.1
 
+## Rust SDK: consumer group offsets
+
+Rust log scanners configured with a consumer group now enable automatic commits by default. After five seconds, the next poll queues the current positions without waiting for acknowledgment. If you use explicit commits to track completed work, set `ConsumerGroupOptions::auto_commit_enabled = false` before creating the scanner. In particular, do this if another worker is still processing records when you poll again. Scanners without a group and the existing C++ group scanner factories keep their previous behavior.
+
 ## Server Configuration Changes
 
 ### Active Segment Retention Rolling Enabled by Default
@@ -36,6 +40,43 @@ Before upgrading the chart, set `coordinator.readinessProbe.healthCheckAuth` and
 [Coordinator Readiness Probe](../../install-deploy/deploying-with-helm.md#coordinator-readiness-probe).
 
 ## Client Configuration Changes
+
+### Variant Storage, Shredding, and Field Projection
+
+Variant storage and shredding introduce reader requirements independently of
+FetchLog field projection. Before adding a Variant column, upgrade every reader of
+that table to support its Variant physical format. Before enabling
+`client.writer.variant.shredding.enabled`, all servers and readers that may handle
+the table must also support shredded Arrow batches with an embedded physical schema;
+support for unshredded Variant alone is insufficient. Include connector jobs and
+lake-tiering readers in this assessment.
+
+Keep shredding disabled while upgrading servers and readers. Enable it on writers
+only after all participating components support the format. Disabling it later
+only changes new writes: historical shredded batches still need compatible readers.
+Disabling the option alone does not make a downgrade safe; incompatible components
+must not encounter those batches, including retained remote logs.
+
+Java Variant field projection negotiates FetchLog v1 to prune unrelated shredded
+fields on the server. With a v0 server, the client omits field hints, fetches the
+complete Variant column, and extracts fields locally. This fallback requires that
+the server and client already support the stored physical format; it does not make
+Variant or shredded batches readable by older incompatible components. Remote-log
+reads also extract fields on the client.
+
+Projection is currently exposed through explicit Java row-based log scans. The
+Flink Source does not yet generate field projection hints from SQL expressions;
+see [#5568](https://github.com/apache/fluss/issues/5568). Missing fields and failed
+casts return SQL NULL; raw JSON null remains a Variant value. See
+[Variant field projection](../../table-design/data-types.md#projecting-variant-fields-in-java-log-scans)
+for explicit selections, casts, and ownership semantics.
+
+Compatibility tests exercise the current Java scanner against real RPC endpoints
+advertising FetchLog v1 and v0, plus remote-file downloads, with mixed shredded and
+unshredded batches. They compare values, row ordering and consumed offsets. These
+are protocol-capability tests using the current format implementation, not tests
+against released older server binaries. Mixed-version leader failover and readers
+without Variant physical-format support are not covered by these tests.
 
 ### Lookup Retries Back Off by Default
 

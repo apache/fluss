@@ -27,6 +27,7 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.FixedSchemaDecoder;
+import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.utils.CopyOnWriteMap;
 import org.apache.fluss.utils.concurrent.FutureUtils;
@@ -45,6 +46,8 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /** Abstract lookuper implementation for common methods. */
 abstract class AbstractLookuper implements Lookuper {
     protected final TableInfo tableInfo;
+
+    protected final KvKeyLayout keyLayout;
 
     protected final MetadataUpdater metadataUpdater;
 
@@ -66,6 +69,7 @@ abstract class AbstractLookuper implements Lookuper {
             LookupClient lookupClient,
             SchemaGetter schemaGetter) {
         this.tableInfo = tableInfo;
+        this.keyLayout = tableInfo.getTableConfig().getKvKeyLayout();
         this.metadataUpdater = metadataUpdater;
         this.lookupClient = lookupClient;
         this.targetSchemaId = (short) tableInfo.getSchemaId();

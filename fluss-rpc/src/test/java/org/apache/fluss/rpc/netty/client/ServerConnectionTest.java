@@ -21,9 +21,13 @@ import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.DisconnectException;
 import org.apache.fluss.exception.InvalidServerTypeException;
+import org.apache.fluss.exception.RetriableAuthenticationException;
 import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.memory.UnmanagedPagedOutputView;
+import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.Metric;
 import org.apache.fluss.metrics.MetricType;
@@ -31,6 +35,8 @@ import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.groups.MetricGroup;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.metrics.util.NOPMetricsGroup;
+import org.apache.fluss.record.KvRecordBatchBuilder;
+import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.rpc.TestingGatewayService;
 import org.apache.fluss.rpc.TestingTabletGatewayService;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
@@ -38,13 +44,18 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbApiVersion;
+import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.messages.PbTablePath;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupResponse;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -61,8 +72,13 @@ import org.apache.fluss.security.auth.AuthenticationFactory;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.EventLoopGroup;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.DelegatingSslContext;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContextBuilder;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import org.apache.fluss.utils.NetUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -71,6 +87,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.net.ssl.SSLEngine;
+import javax.net.ssl.SSLException;
+
+import java.nio.channels.ClosedChannelException;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
@@ -78,6 +99,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_AVG;
 import static org.apache.fluss.metrics.MetricNames.CLIENT_BYTES_IN_RATE_TOTAL;
@@ -93,6 +115,7 @@ import static org.apache.fluss.metrics.MetricNames.CLIENT_RESPONSES_RATE_TOTAL;
 import static org.apache.fluss.rpc.netty.NettyUtils.getClientSocketChannelClass;
 import static org.apache.fluss.rpc.netty.NettyUtils.newEventLoopGroup;
 import static org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat.DELETED_TABLE_ID;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.utils.NetUtils.getAvailablePort;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -111,6 +134,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignored) -> {});
         try {
             CommitKvSnapshotRequest request = new CommitKvSnapshotRequest();
@@ -166,6 +192,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         ConnectionState connectionState = connection.getConnectionState();
         assertThat(connectionState).isEqualTo(ConnectionState.CONNECTING);
@@ -196,10 +225,24 @@ public class ServerConnectionTest {
         ClientMetricGroup client = new ClientMetricGroup(metricRegistry, "client");
         ServerConnection connection =
                 new ServerConnection(
-                        bootstrap, serverNode, client, clientAuthenticator, (con, ignore) -> {});
+                        bootstrap,
+                        serverNode,
+                        client,
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
         ServerConnection connection2 =
                 new ServerConnection(
-                        bootstrap, serverNode2, client, clientAuthenticator, (con, ignore) -> {});
+                        bootstrap,
+                        serverNode2,
+                        client,
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
         LookupRequest request = new LookupRequest().setTableId(1);
         PbLookupReqForBucket pbLookupReqForBucket = request.addBucketsReq();
         pbLookupReqForBucket.setBucketId(1);
@@ -249,6 +292,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             OutOfMemoryError error = new OutOfMemoryError("Direct buffer memory");
@@ -299,6 +345,9 @@ public class ServerConnectionTest {
                         wrongServerTypeNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
 
         // Pending request will be rejected with InvalidServerTypeException which is
@@ -324,6 +373,93 @@ public class ServerConnectionTest {
     }
 
     @Test
+    void testSendAfterAuthenticationFailureFailsWithSameCause() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        retry(Duration.ofSeconds(20), () -> assertThat(connection.isReady()).isTrue());
+
+        Channel channel = connection.channel();
+        channel.eventLoop()
+                .submit(
+                        () ->
+                                channel.pipeline()
+                                        .fireUserEventTriggered(
+                                                new SslHandshakeCompletionEvent(
+                                                        new SSLException("untrusted"))))
+                .get();
+
+        assertThat(connection.getConnectionState()).isEqualTo(ConnectionState.DISCONNECTED);
+        assertThatThrownBy(
+                        () ->
+                                connection
+                                        .send(ApiKeys.LIST_DATABASES, new ListDatabasesRequest())
+                                        .get())
+                .cause()
+                .isInstanceOf(AuthenticationException.class)
+                .hasMessageContaining("untrusted");
+    }
+
+    @Test
+    void testOnlyNonRetriableAuthenticationFailuresAreKept() {
+        assertThat(
+                        ServerConnection.isAuthenticationFailure(
+                                new AuthenticationException(
+                                        "TLS handshake failed", new SSLException("untrusted"))))
+                .isTrue();
+        assertThat(
+                        ServerConnection.isAuthenticationFailure(
+                                new AuthenticationException("Invalid password")))
+                .isTrue();
+        assertThat(
+                        ServerConnection.isAuthenticationFailure(
+                                new RetriableAuthenticationException("try again")))
+                .isFalse();
+        assertThat(ServerConnection.isAuthenticationFailure(new ClosedChannelException()))
+                .isFalse();
+    }
+
+    @Test
+    void testSslHandlerCreationFailureClosesConnection() throws Exception {
+        SslContext failingSslContext =
+                new DelegatingSslContext(SslContextBuilder.forClient().build()) {
+                    @Override
+                    protected void initEngine(SSLEngine engine) {
+                        throw new IllegalStateException("cannot create engine");
+                    }
+                };
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        () -> failingSslContext,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+
+        // Without the guard the connection is stuck in CONNECTING and never reaches DISCONNECTED.
+        retry(
+                Duration.ofSeconds(20),
+                () ->
+                        assertThat(connection.getConnectionState())
+                                .isEqualTo(ConnectionState.DISCONNECTED));
+        // The close future carries the failure cause.
+        assertThatThrownBy(() -> connection.close().get(20, TimeUnit.SECONDS))
+                .cause()
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("cannot create engine");
+    }
+
+    @Test
     void testRejectBucketCountChangeForOldServer() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
@@ -331,6 +467,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             connection.validateVersionCompatibility(
@@ -350,10 +489,12 @@ public class ServerConnectionTest {
         }
     }
 
-    @Test
-    void testRejectHistoricalWritesForOldServer() throws Exception {
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testRejectUnsupportedRequestsForOldServer(short prefixLookupVersion) throws Exception {
         nettyServer.close();
-        buildNettyServer(new OldWriteGatewayService());
+        OldVersionGatewayService oldServer = new OldVersionGatewayService(prefixLookupVersion);
+        buildNettyServer(oldServer);
 
         ServerConnection connection =
                 new ServerConnection(
@@ -361,6 +502,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             assertThat(connection.send(ApiKeys.PUT_KV, putKvRequest(null)).get())
@@ -390,6 +534,17 @@ public class ServerConnectionTest {
                     .isInstanceOf(UnsupportedVersionException.class)
                     .hasMessageContaining("require PRODUCE_LOG version 1 or newer")
                     .hasMessageContaining("negotiated version 0");
+
+            PrefixLookupRequest lookup = new PrefixLookupRequest().setTableId(1);
+            assertThat(connection.send(ApiKeys.PREFIX_LOOKUP, lookup).get())
+                    .isInstanceOf(PrefixLookupResponse.class);
+            assertThatThrownBy(
+                            () ->
+                                    connection
+                                            .send(ApiKeys.PREFIX_LOOKUP, lookup.setMaxCandidates(2))
+                                            .get())
+                    .hasCauseInstanceOf(UnsupportedVersionException.class);
+            assertThat(oldServer.prefixLookups).hasValue(1);
         } finally {
             connection.close().get();
         }
@@ -431,6 +586,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             UpdateMetadataRequest request = new UpdateMetadataRequest();
@@ -450,6 +608,156 @@ public class ServerConnectionTest {
             assertThat(table.hasDeleted()).isEqualTo(supportedVersion == 1);
         } finally {
             connection.close().get();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(shorts = {0, 1})
+    void testVariantProjectionUsesNegotiatedFetchVersion(short supportedVersion) throws Exception {
+        CompletableFuture<FetchLogRequest> received = new CompletableFuture<>();
+        nettyServer.close();
+        buildNettyServer(
+                new TestingTabletGatewayService() {
+                    @Override
+                    public CompletableFuture<ApiVersionsResponse> apiVersions(
+                            ApiVersionsRequest request) {
+                        return super.apiVersions(request)
+                                .thenApply(
+                                        response -> {
+                                            for (PbApiVersion api : response.getApiVersionsList()) {
+                                                if (api.getApiKey() == ApiKeys.FETCH_LOG.id) {
+                                                    api.setMaxVersion(supportedVersion);
+                                                }
+                                            }
+                                            return response;
+                                        });
+                    }
+
+                    @Override
+                    public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+                        received.complete(new FetchLogRequest().copyFrom(request));
+                        return CompletableFuture.completedFuture(new FetchLogResponse());
+                    }
+                });
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            FetchLogRequest request =
+                    new FetchLogRequest().setFollowerServerId(-1).setMaxBytes(4096);
+            PbFetchLogReqForTable table =
+                    request.addTablesReq()
+                            .setTableId(5)
+                            .setProjectionPushdownEnabled(true)
+                            .setProjectedFields(new int[] {0, 2});
+            table.addVariantFieldProjection().setColumnIndex(2).addFieldName("name");
+            table.addBucketsReq().setBucketId(0).setFetchOffset(12).setMaxFetchBytes(4096);
+            connection.send(ApiKeys.FETCH_LOG, request).get();
+            PbFetchLogReqForTable actual = received.get().getTablesReqAt(0);
+            assertThat(actual.getVariantFieldProjectionsCount()).isEqualTo(supportedVersion);
+            assertThat(actual.isProjectionPushdownEnabled()).isTrue();
+            assertThat(actual.getProjectedFields()).containsExactly(0, 2);
+            assertThat(actual.getBucketsReqAt(0).getFetchOffset()).isEqualTo(12);
+            assertThat(table.getVariantFieldProjectionsCount()).isEqualTo(1);
+            assertThat(table.getVariantFieldProjectionAt(0).getFieldNamesList())
+                    .containsExactly("name");
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(shorts = {3, 4})
+    void testKvRecordFormatVersionNegotiation(short version) throws Exception {
+        nettyServer.close();
+        VersionedWriteGatewayService gateway = new VersionedWriteGatewayService(version);
+        buildNettyServer(gateway);
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignore) -> {});
+        try {
+            connection.send(ApiKeys.PUT_KV, recordFormatRequest(false)).get(10, TimeUnit.SECONDS);
+            assertThat(gateway.writes.get()).isEqualTo(1);
+            PutKvRequest mixed = recordFormatRequest(false);
+            mixed.addBucketsReq().setBucketId(1).setRecordsBytesView(recordBytes(true));
+            if (version < 4) {
+                assertThatThrownBy(
+                                () ->
+                                        connection
+                                                .send(ApiKeys.PUT_KV, mixed)
+                                                .get(10, TimeUnit.SECONDS))
+                        .rootCause()
+                        .isInstanceOf(UnsupportedVersionException.class);
+                assertThat(gateway.writes.get()).isEqualTo(1);
+            } else {
+                connection.send(ApiKeys.PUT_KV, mixed).get(10, TimeUnit.SECONDS);
+                assertThat(gateway.writes.get()).isEqualTo(2);
+            }
+            connection.send(ApiKeys.PUT_KV, recordFormatRequest(false)).get(10, TimeUnit.SECONDS);
+            assertThat(gateway.writes.get()).isEqualTo(version < 4 ? 2 : 3);
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    private static PutKvRequest recordFormatRequest(boolean hasMutationType) throws Exception {
+        PutKvRequest request = new PutKvRequest().setTableId(1L).setAcks(1).setTimeoutMs(10_000);
+        request.addBucketsReq().setBucketId(0).setRecordsBytesView(recordBytes(hasMutationType));
+        return request;
+    }
+
+    private static BytesView recordBytes(boolean hasMutationType) throws Exception {
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        1,
+                        1024,
+                        new UnmanagedPagedOutputView(256),
+                        KvFormat.COMPACTED,
+                        hasMutationType)) {
+            return builder.build();
+        }
+    }
+
+    private static class VersionedWriteGatewayService extends TestingTabletGatewayService {
+        private final short version;
+        private final AtomicInteger writes = new AtomicInteger();
+
+        private VersionedWriteGatewayService(short version) {
+            this.version = version;
+        }
+
+        @Override
+        public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
+            return super.apiVersions(request)
+                    .thenApply(
+                            response -> {
+                                for (PbApiVersion api : response.getApiVersionsList()) {
+                                    if (api.getApiKey() == ApiKeys.PUT_KV.id) {
+                                        api.setMaxVersion(version);
+                                    }
+                                }
+                                return response;
+                            });
+        }
+
+        @Override
+        public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
+            writes.incrementAndGet();
+            return CompletableFuture.completedFuture(new PutKvResponse());
         }
     }
 
@@ -500,7 +808,14 @@ public class ServerConnectionTest {
         }
     }
 
-    private static class OldWriteGatewayService extends TestingTabletGatewayService {
+    private static class OldVersionGatewayService extends TestingTabletGatewayService {
+        private final short prefixLookupVersion;
+        private final AtomicInteger prefixLookups = new AtomicInteger();
+
+        private OldVersionGatewayService(short prefixLookupVersion) {
+            this.prefixLookupVersion = prefixLookupVersion;
+        }
+
         @Override
         public CompletableFuture<ApiVersionsResponse> apiVersions(ApiVersionsRequest request) {
             return super.apiVersions(request)
@@ -511,6 +826,8 @@ public class ServerConnectionTest {
                                         apiVersion.setMaxVersion(2);
                                     } else if (apiVersion.getApiKey() == ApiKeys.PRODUCE_LOG.id) {
                                         apiVersion.setMaxVersion(0);
+                                    } else if (apiVersion.getApiKey() == ApiKeys.PREFIX_LOOKUP.id) {
+                                        apiVersion.setMaxVersion(prefixLookupVersion);
                                     }
                                 }
                                 return response;
@@ -525,6 +842,12 @@ public class ServerConnectionTest {
         @Override
         public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
             return CompletableFuture.completedFuture(new ProduceLogResponse());
+        }
+
+        @Override
+        public CompletableFuture<PrefixLookupResponse> prefixLookup(PrefixLookupRequest request) {
+            prefixLookups.incrementAndGet();
+            return CompletableFuture.completedFuture(new PrefixLookupResponse());
         }
     }
 

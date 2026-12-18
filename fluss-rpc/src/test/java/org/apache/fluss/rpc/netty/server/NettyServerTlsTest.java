@@ -21,30 +21,20 @@ import org.apache.fluss.cluster.Endpoint;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.metrics.groups.MetricGroup;
-import org.apache.fluss.metrics.util.NOPMetricsGroup;
+import org.apache.fluss.exception.AuthenticationException;
+import org.apache.fluss.metrics.Counter;
+import org.apache.fluss.metrics.Gauge;
+import org.apache.fluss.metrics.MetricNames;
+import org.apache.fluss.metrics.groups.AbstractMetricGroup;
+import org.apache.fluss.metrics.groups.GenericMetricGroup;
+import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.rpc.TestingGatewayService;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
-import org.apache.fluss.rpc.netty.NettyUtils;
 import org.apache.fluss.rpc.netty.client.NettyClient;
-import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
 import org.apache.fluss.rpc.netty.ssl.TestSslUtils;
 import org.apache.fluss.rpc.protocol.ApiKeys;
-import org.apache.fluss.rpc.protocol.MessageCodec;
-import org.apache.fluss.rpc.protocol.ResponseType;
-import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
-import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInitializer;
-import org.apache.fluss.shaded.netty4.io.netty.channel.EventLoopGroup;
-import org.apache.fluss.shaded.netty4.io.netty.channel.SimpleChannelInboundHandler;
-import org.apache.fluss.shaded.netty4.io.netty.channel.socket.SocketChannel;
-import org.apache.fluss.shaded.netty4.io.netty.handler.codec.LengthFieldBasedFrameDecoder;
-import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
-import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.util.SelfSignedCertificate;
 
 import org.junit.jupiter.api.AfterEach;
@@ -53,16 +43,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Arrays;
-import java.util.concurrent.CompletableFuture;
 
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/**
- * Tests for a {@link NettyServer} serving a TLS listener next to a plaintext one. The Fluss client
- * cannot speak TLS yet, so the TLS requests come from a minimal Netty client in this test.
- */
+/** Tests for a {@link NettyServer} serving a TLS listener next to a plaintext one. */
 class NettyServerTlsTest {
 
     private static final String PLAINTEXT_LISTENER = "INTERNAL";
@@ -70,6 +59,7 @@ class NettyServerTlsTest {
     @TempDir private Path tempDir;
 
     private Configuration clientSslConf;
+    private GenericMetricGroup metricGroup;
     private NettyServer server;
 
     @BeforeEach
@@ -83,7 +73,7 @@ class NettyServerTlsTest {
         clientSslConf = new Configuration();
         TestSslUtils.setClientSslConfig(clientSslConf, trustStore, null);
 
-        MetricGroup metricGroup = NOPMetricsGroup.newInstance();
+        metricGroup = new GenericMetricGroup(NOPMetricRegistry.INSTANCE, null, "coordinator");
         server =
                 new NettyServer(
                         serverConf,
@@ -105,75 +95,31 @@ class NettyServerTlsTest {
 
     @Test
     void testTlsListenerServesRequestsOverTls() throws Exception {
-        EventLoopGroup group = NettyUtils.newEventLoopGroup(1, "tls-test-client");
-        try {
-            CompletableFuture<SslHandler> sslHandler = new CompletableFuture<>();
-            CompletableFuture<Byte> responseType = new CompletableFuture<>();
-            SslContext sslContext = SslContextFactory.createClientSslContext(clientSslConf).get();
-            Endpoint endpoint = bindEndpoint(TestSslUtils.TLS_LISTENER);
-            Channel channel =
-                    new Bootstrap()
-                            .group(group)
-                            .channel(NettyUtils.getClientSocketChannelClass(group))
-                            .handler(
-                                    new ChannelInitializer<SocketChannel>() {
-                                        @Override
-                                        protected void initChannel(SocketChannel ch) {
-                                            SslHandler handler =
-                                                    SslContextFactory.createClientSslHandler(
-                                                            sslContext,
-                                                            ch.alloc(),
-                                                            endpoint.getHost(),
-                                                            endpoint.getPort(),
-                                                            "");
-                                            sslHandler.complete(handler);
-                                            ch.pipeline()
-                                                    .addLast(handler)
-                                                    .addLast(
-                                                            new LengthFieldBasedFrameDecoder(
-                                                                    Integer.MAX_VALUE, 0, 4, 0, 4))
-                                                    .addLast(
-                                                            new SimpleChannelInboundHandler<
-                                                                    ByteBuf>() {
-                                                                @Override
-                                                                protected void channelRead0(
-                                                                        ChannelHandlerContext ctx,
-                                                                        ByteBuf frame) {
-                                                                    responseType.complete(
-                                                                            frame.readByte());
-                                                                }
-                                                            });
-                                        }
-                                    })
-                            .connect(endpoint.getHost(), endpoint.getPort())
-                            .sync()
-                            .channel();
-            try {
-                channel.writeAndFlush(
-                        MessageCodec.encodeRequest(
-                                channel.alloc(),
-                                ApiKeys.API_VERSIONS.id,
-                                ApiKeys.API_VERSIONS.highestSupportedVersion,
-                                0,
-                                apiVersionsRequest()));
-
-                assertThat(responseType.get()).isEqualTo(ResponseType.SUCCESS_RESPONSE.id);
-                // a real protocol and cipher were negotiated, not a plaintext fallback.
-                SslHandler handler = sslHandler.get();
-                assertThat(handler.engine().getSession().getProtocol()).startsWith("TLS");
-                assertThat(handler.engine().getSession().getCipherSuite()).doesNotContain("NULL");
-            } finally {
-                channel.close().sync();
-            }
-        } finally {
-            NettyUtils.shutdownGroup(group).get();
+        try (NettyClient client =
+                new NettyClient(clientSslConf, TestingClientMetricGroup.newInstance())) {
+            ApiVersionsResponse response =
+                    (ApiVersionsResponse)
+                            client.sendRequest(
+                                            serverNode(TestSslUtils.TLS_LISTENER),
+                                            ApiKeys.API_VERSIONS,
+                                            apiVersionsRequest())
+                                    .get();
+            assertThat(response.getApiVersionsList()).isNotEmpty();
         }
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_SUCCESSES)).isOne());
+        assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_FAILURES)).isZero();
+        // Netty's SelfSignedCertificate is valid until the year 9999.
+        Gauge<?> daysToExpiry =
+                (Gauge<?>) tlsGroup().getMetrics().get(MetricNames.TLS_CERTIFICATE_DAYS_TO_EXPIRY);
+        assertThat((Long) daysToExpiry.getValue()).isGreaterThan(365L);
     }
 
     @Test
     void testTlsListenerRejectsPlaintextClient() throws Exception {
-        // The server reads a plaintext frame as the start of an incomplete TLS record and closes
-        // the connection at the handshake timeout (10s by default), never serving the request.
+        // The listener answers the first plaintext byte with a plaintext failure frame, so the
+        // client fails at once instead of at the handshake timeout of the server.
         try (NettyClient client =
                 new NettyClient(new Configuration(), TestingClientMetricGroup.newInstance())) {
             assertThatThrownBy(
@@ -183,8 +129,16 @@ class NettyServerTlsTest {
                                                     ApiKeys.API_VERSIONS,
                                                     apiVersionsRequest())
                                             .get())
-                    .hasMessageContaining("Disconnected");
+                    .cause()
+                    .isInstanceOf(AuthenticationException.class)
+                    .hasMessageContaining("requires TLS");
         }
+        // The listener counts the rejection once: the SslHandler then fails its handshake with a
+        // ClosedChannelException, which is not counted again.
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_FAILURES)).isOne());
+        assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_SUCCESSES)).isZero();
     }
 
     @Test
@@ -202,6 +156,63 @@ class NettyServerTlsTest {
         }
     }
 
+    @Test
+    void testRotatedKeystoreIsServedToNewConnections() throws Exception {
+        SelfSignedCertificate rotated = TestSslUtils.generateCertificate("localhost");
+        TestSslUtils.createKeyStore(tempDir, "keystore.jks", rotated);
+        Path rotatedTrustStore =
+                TestSslUtils.createTrustStore(tempDir, "rotated-truststore.jks", rotated);
+        Configuration rotatedClientConf = new Configuration();
+        TestSslUtils.setClientSslConfig(rotatedClientConf, rotatedTrustStore, null);
+
+        // The server still serves the certificate it loaded at startup, which this client does
+        // not trust. The failed handshake makes the server reload the keystore.
+        try (NettyClient client =
+                new NettyClient(rotatedClientConf, TestingClientMetricGroup.newInstance())) {
+            assertThatThrownBy(
+                            () ->
+                                    client.sendRequest(
+                                                    serverNode(TestSslUtils.TLS_LISTENER),
+                                                    ApiKeys.API_VERSIONS,
+                                                    apiVersionsRequest())
+                                            .get())
+                    .cause()
+                    .isInstanceOf(AuthenticationException.class)
+                    .hasMessageContaining("TLS handshake");
+        }
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(tlsCount(MetricNames.TLS_HANDSHAKE_FAILURES)).isOne());
+
+        // The server reloads on its own thread, so a reconnect may still see the old certificate.
+        retry(
+                Duration.ofSeconds(30),
+                () -> {
+                    try (NettyClient client =
+                            new NettyClient(
+                                    rotatedClientConf, TestingClientMetricGroup.newInstance())) {
+                        assertThatCode(
+                                        () ->
+                                                client.sendRequest(
+                                                                serverNode(
+                                                                        TestSslUtils.TLS_LISTENER),
+                                                                ApiKeys.API_VERSIONS,
+                                                                apiVersionsRequest())
+                                                        .get())
+                                .doesNotThrowAnyException();
+                    }
+                });
+    }
+
+    private AbstractMetricGroup tlsGroup() {
+        return (AbstractMetricGroup)
+                metricGroup.addGroup("tls").addGroup("listener", TestSslUtils.TLS_LISTENER);
+    }
+
+    private long tlsCount(String name) {
+        return ((Counter) tlsGroup().getMetrics().get(name)).getCount();
+    }
+
     private Endpoint bindEndpoint(String listenerName) {
         return server.getBindEndpoints().stream()
                 .filter(endpoint -> endpoint.getListenerName().equals(listenerName))
@@ -211,7 +222,8 @@ class NettyServerTlsTest {
 
     private ServerNode serverNode(String listenerName) {
         Endpoint endpoint = bindEndpoint(listenerName);
-        return new ServerNode(1, endpoint.getHost(), endpoint.getPort(), ServerType.COORDINATOR);
+        // the host name the certificate is issued for, not the bound address.
+        return new ServerNode(1, "localhost", endpoint.getPort(), ServerType.COORDINATOR);
     }
 
     private static ApiVersionsRequest apiVersionsRequest() {

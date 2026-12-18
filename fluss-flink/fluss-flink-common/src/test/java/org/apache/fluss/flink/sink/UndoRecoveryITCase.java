@@ -23,6 +23,7 @@ import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
 import org.apache.fluss.flink.sink.testutils.CountingSource;
@@ -30,6 +31,7 @@ import org.apache.fluss.flink.sink.testutils.FailingCountingSource;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.JobID;
@@ -50,6 +52,7 @@ import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.bridge.java.StreamTableEnvironment;
 import org.apache.flink.table.data.RowData;
+import org.apache.flink.table.functions.ScalarFunction;
 import org.apache.flink.test.util.MiniClusterWithClientResource;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,6 +65,9 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.concurrent.TimeUnit;
 
@@ -289,6 +295,102 @@ abstract class UndoRecoveryITCase {
                 .as(
                         "Final sum should equal (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD")
                 .isEqualTo(expectedFinalSum);
+    }
+
+    @Test
+    @MultiVersionTest
+    void testRetractAfterFailover() throws Exception {
+        TestTableNames names = new TestTableNames();
+        String source = names.tableName("retract_recovery_source");
+        String target = names.tableName("retract_recovery_target");
+        TablePath sourcePath = TablePath.of(DEFAULT_DB, source);
+        TablePath targetPath = TablePath.of(DEFAULT_DB, target);
+        File failMarker1 = new File(failureMarkerDir, names.tableName("retract-recovery-1"));
+        File failMarker2 = new File(failureMarkerDir, names.tableName("retract-recovery-2"));
+        StreamTableEnvironment tEnv = initTableEnvironment(null, Duration.ofMinutes(10));
+        tEnv.getConfig().set("table.exec.sink.upsert-materialize", "NONE");
+        tEnv.createTemporarySystemFunction(
+                "fail_on_key_once", new FailOnKeyOnce(failMarker1, failMarker2));
+        String schema =
+                " (id BIGINT NOT NULL, total BIGINT NOT NULL, PRIMARY KEY (id) NOT ENFORCED)";
+        tEnv.executeSql("CREATE TABLE " + source + schema + " WITH ('bucket.num' = '1')");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + target
+                        + schema
+                        + " WITH ('bucket.num' = '1', 'table.merge-engine' = 'aggregation', "
+                        + "'sink.enable-retract' = 'true', 'fields.total.agg' = 'sum')");
+        JobClient job =
+                tEnv.executeSql(
+                                "INSERT INTO "
+                                        + target
+                                        + " SELECT id, total FROM "
+                                        + source
+                                        + " WHERE fail_on_key_once(id)")
+                        .getJobClient()
+                        .get();
+        try (Table sourceTable = conn.getTable(sourcePath)) {
+            UpsertWriter writer = sourceTable.newUpsert().createWriter();
+            writer.upsert(row(1L, 30L)).get();
+            writer.upsert(row(3L, 10L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L));
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isEqualTo(10L));
+            miniCluster
+                    .getMiniCluster()
+                    .triggerCheckpoint(job.getJobID())
+                    .get(60, TimeUnit.SECONDS);
+
+            writer.delete(row(3L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 3L)).isZero());
+            writer.upsert(row(99L, 1L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 99L)).isEqualTo(1L));
+            assertThat(failMarker1).exists();
+            assertThat(lookupSum(targetPath, 3L)).isZero();
+            assertThat(lookupSum(targetPath, 1L)).isEqualTo(30L);
+
+            writer.delete(row(1L, null)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 1L)).isZero());
+            miniCluster
+                    .getMiniCluster()
+                    .triggerCheckpoint(job.getJobID())
+                    .get(60, TimeUnit.SECONDS);
+            writer.upsert(row(98L, 1L)).get();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(lookupSum(targetPath, 98L)).isEqualTo(1L));
+            assertThat(failMarker2).exists();
+            assertThat(lookupSum(targetPath, 1L)).isZero();
+            assertThat(lookupSum(targetPath, 3L)).isZero();
+        } finally {
+            try {
+                if (!job.getJobStatus().get(30, TimeUnit.SECONDS).isTerminalState()) {
+                    job.cancel().get(30, TimeUnit.SECONDS);
+                }
+                waitForJobTermination(job, DEFAULT_TIMEOUT);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Exception e) {
+                LOG.warn("Could not clean up retract recovery job", e);
+            }
+        }
+    }
+
+    /** Injects one task failure for each marker key. */
+    public static class FailOnKeyOnce extends ScalarFunction {
+        private final String markerPath1;
+        private final String markerPath2;
+
+        public FailOnKeyOnce(File marker1, File marker2) {
+            this.markerPath1 = marker1.getAbsolutePath();
+            this.markerPath2 = marker2.getAbsolutePath();
+        }
+
+        public boolean eval(long key) throws IOException {
+            String markerPath = key == 99L ? markerPath1 : key == 98L ? markerPath2 : null;
+            if (markerPath != null && !Files.exists(Paths.get(markerPath))) {
+                Files.createFile(Paths.get(markerPath));
+                throw new IllegalStateException("Injected failure after checkpoint");
+            }
+            return true;
+        }
     }
 
     /**
@@ -1028,6 +1130,12 @@ abstract class UndoRecoveryITCase {
 
     protected StreamTableEnvironment initTableEnvironment(
             @Nullable String savepointPath, boolean enableCheckpointing) {
+        return initTableEnvironment(
+                savepointPath, enableCheckpointing ? Duration.ofSeconds(1) : null);
+    }
+
+    private StreamTableEnvironment initTableEnvironment(
+            @Nullable String savepointPath, @Nullable Duration checkpointInterval) {
         Configuration conf = new Configuration();
         if (savepointPath != null) {
             conf.setString("execution.savepoint.path", savepointPath);
@@ -1036,8 +1144,8 @@ abstract class UndoRecoveryITCase {
         StreamExecutionEnvironment execEnv =
                 StreamExecutionEnvironment.getExecutionEnvironment(conf);
         execEnv.setParallelism(1);
-        if (enableCheckpointing) {
-            execEnv.enableCheckpointing(1000);
+        if (checkpointInterval != null) {
+            execEnv.enableCheckpointing(checkpointInterval.toMillis());
         }
 
         StreamTableEnvironment tEnv =

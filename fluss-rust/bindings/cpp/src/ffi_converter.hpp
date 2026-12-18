@@ -28,6 +28,17 @@
 namespace fluss {
 namespace utils {
 
+inline ffi::FfiConsumerGroupOptions to_ffi_group_options(const ConsumerGroupOptions* group,
+                                                         const ConsumerOffsetOptions& options) {
+    if (!group) return {};
+    return {true,
+            rust::String(group->group_id),
+            group->timeout_ms,
+            options.auto_commit_enabled,
+            options.auto_commit_interval_ms,
+            rust::String(options.auto_offset_reset)};
+}
+
 /// Flattened view of an `ARRAY<ARRAY<...<scalar>>>` element type, used by the
 /// data-writer path: `nesting` counts the ARRAY wrappers stripped to reach the
 /// leaf scalar, which `leaf_*` describe. A non-array input yields `nesting == 0`

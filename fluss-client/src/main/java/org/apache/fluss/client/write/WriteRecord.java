@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.CompactedLogRecord;
 import org.apache.fluss.record.DefaultKvRecord;
 import org.apache.fluss.record.IndexedLogRecord;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
@@ -37,14 +38,11 @@ import static org.apache.fluss.record.LogRecordBatchFormat.recordBatchHeaderSize
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
-/**
- * A record to write to a table. It can represent an upsert operation, a delete operation, or an
- * append operation.
- */
+/** A record representing an upsert, retract, delete, or append operation on a table. */
 @Internal
 public final class WriteRecord {
 
-    /** Create a write record for upsert operation and partial-upsert operation. */
+    /** Creates an upsert using the original KV batch format. */
     public static WriteRecord forUpsert(
             TableInfo tableInfo,
             PhysicalTablePath tablePath,
@@ -64,7 +62,7 @@ public final class WriteRecord {
                 MergeMode.DEFAULT);
     }
 
-    /** Create a write record for upsert operation with merge mode control. */
+    /** Creates an upsert using the original KV batch format and the selected merge mode. */
     public static WriteRecord forUpsert(
             TableInfo tableInfo,
             PhysicalTablePath tablePath,
@@ -75,10 +73,113 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
         checkNotNull(row, "row must not be null");
+        return createKvRecord(
+                tableInfo,
+                tablePath,
+                row,
+                key,
+                bucketKey,
+                writeFormat,
+                targetColumns,
+                mergeMode,
+                null);
+    }
+
+    /**
+     * Creates a KV write record carrying an explicit {@link MutationType}.
+     *
+     * <p>{@link MutationType#DELETE} requires a {@code null} row; {@link MutationType#UPSERT} and
+     * {@link MutationType#RETRACT} require a non-null row.
+     */
+    public static WriteRecord forMutation(
+            MutationType mutationType,
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            @Nullable BinaryRow row,
+            byte[] key,
+            byte[] bucketKey,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode) {
+        checkNotNull(mutationType, "mutationType must not be null");
+        if (mutationType == MutationType.DELETE) {
+            checkArgument(row == null, "DELETE record must not carry a row value");
+        } else {
+            checkNotNull(row, "row must not be null");
+        }
+        return createKvRecord(
+                tableInfo,
+                tablePath,
+                row,
+                key,
+                bucketKey,
+                writeFormat,
+                targetColumns,
+                mergeMode,
+                mutationType);
+    }
+
+    /**
+     * Create a write record for retract operation. It carries the row whose contribution is
+     * retracted.
+     */
+    public static WriteRecord forRetract(
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            BinaryRow row,
+            byte[] key,
+            byte[] bucketKey,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode) {
+        return forMutation(
+                MutationType.RETRACT,
+                tableInfo,
+                tablePath,
+                row,
+                key,
+                bucketKey,
+                writeFormat,
+                targetColumns,
+                mergeMode);
+    }
+
+    /** Creates a delete using the original KV batch format and the selected merge mode. */
+    public static WriteRecord forDelete(
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            byte[] key,
+            byte[] bucketKey,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode) {
+        return createKvRecord(
+                tableInfo,
+                tablePath,
+                null,
+                key,
+                bucketKey,
+                writeFormat,
+                targetColumns,
+                mergeMode,
+                null);
+    }
+
+    private static WriteRecord createKvRecord(
+            TableInfo tableInfo,
+            PhysicalTablePath tablePath,
+            @Nullable BinaryRow row,
+            byte[] key,
+            byte[] bucketKey,
+            WriteFormat writeFormat,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode,
+            @Nullable MutationType mutationType) {
         checkNotNull(key, "key must not be null");
         checkNotNull(bucketKey, "bucketKey must not be null");
         checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
-        int estimatedSizeInBytes = DefaultKvRecord.sizeOf(key, row) + RECORD_BATCH_HEADER_SIZE;
+        int estimatedSizeInBytes =
+                DefaultKvRecord.sizeOf(key, row, mutationType != null) + RECORD_BATCH_HEADER_SIZE;
         return new WriteRecord(
                 tableInfo,
                 tablePath,
@@ -88,50 +189,8 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 estimatedSizeInBytes,
-                mergeMode);
-    }
-
-    /** Create a write record for delete operation and partial-delete update. */
-    public static WriteRecord forDelete(
-            TableInfo tableInfo,
-            PhysicalTablePath tablePath,
-            byte[] key,
-            byte[] bucketKey,
-            WriteFormat writeFormat,
-            @Nullable int[] targetColumns) {
-        return forDelete(
-                tableInfo,
-                tablePath,
-                key,
-                bucketKey,
-                writeFormat,
-                targetColumns,
-                MergeMode.DEFAULT);
-    }
-
-    /** Create a write record for delete operation with merge mode control. */
-    public static WriteRecord forDelete(
-            TableInfo tableInfo,
-            PhysicalTablePath tablePath,
-            byte[] key,
-            byte[] bucketKey,
-            WriteFormat writeFormat,
-            @Nullable int[] targetColumns,
-            MergeMode mergeMode) {
-        checkNotNull(key, "key must not be null");
-        checkNotNull(bucketKey, "key must not be null");
-        checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
-        int estimatedSizeInBytes = DefaultKvRecord.sizeOf(key, null) + RECORD_BATCH_HEADER_SIZE;
-        return new WriteRecord(
-                tableInfo,
-                tablePath,
-                key,
-                bucketKey,
-                null,
-                writeFormat,
-                targetColumns,
-                estimatedSizeInBytes,
-                mergeMode);
+                mergeMode,
+                mutationType);
     }
 
     /** Create a write record for append operation for indexed format. */
@@ -152,7 +211,8 @@ public final class WriteRecord {
                 WriteFormat.INDEXED_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                null);
     }
 
     /** Creates a write record for append operation for Arrow format. */
@@ -174,7 +234,8 @@ public final class WriteRecord {
                 WriteFormat.ARROW_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                null);
     }
 
     /** Creates a write record for append operation for Compacted format. */
@@ -195,7 +256,8 @@ public final class WriteRecord {
                 WriteFormat.COMPACTED_LOG,
                 null,
                 estimatedSizeInBytes,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                null);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -222,6 +284,8 @@ public final class WriteRecord {
      */
     private final MergeMode mergeMode;
 
+    private final @Nullable MutationType mutationType;
+
     private WriteRecord(
             TableInfo tableInfo,
             PhysicalTablePath physicalTablePath,
@@ -231,7 +295,8 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             int estimatedSizeInBytes,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            @Nullable MutationType mutationType) {
         this.tableInfo = tableInfo;
         this.physicalTablePath = physicalTablePath;
         this.key = key;
@@ -241,6 +306,7 @@ public final class WriteRecord {
         this.targetColumns = targetColumns;
         this.estimatedSizeInBytes = estimatedSizeInBytes;
         this.mergeMode = mergeMode;
+        this.mutationType = mutationType;
     }
 
     public PhysicalTablePath getPhysicalTablePath() {
@@ -279,6 +345,17 @@ public final class WriteRecord {
      */
     public MergeMode getMergeMode() {
         return mergeMode;
+    }
+
+    /** Returns the explicit mutation type, or null for a legacy KV or LOG record. */
+    @Nullable
+    public MutationType getMutationType() {
+        return mutationType;
+    }
+
+    /** Returns whether this record carries an explicit mutation type. */
+    public boolean hasMutationType() {
+        return mutationType != null;
     }
 
     /**

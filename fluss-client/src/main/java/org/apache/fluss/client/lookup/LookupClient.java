@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.ExponentialBackoff;
@@ -120,11 +121,13 @@ public class LookupClient {
      *
      * @param tablePath path of the table to look up
      * @param tableBucket bucket to look up
-     * @param keyBytes serialized key to look up
+     * @param keyBytes the final KV storage key for a non-partitioned table or active partition, or
+     *     the original partition primary key for historical lookup, which keeps its existing
+     *     partition-name adaptation
      * @param insertIfNotExists whether to insert the key when it does not exist
-     * @param originalPartitionName null for a regular lookup against an active Fluss partition; the
-     *     original partition name for a historical lookup against a partition whose Fluss data has
-     *     expired and is looked up from lake storage
+     * @param originalPartitionName null for a regular lookup against a non-partitioned table or
+     *     active Fluss partition; the original partition name for a historical lookup against a
+     *     partition whose Fluss data has expired and is looked up from lake storage
      * @return a future containing the serialized value, or null if the key does not exist
      */
     public CompletableFuture<byte[]> lookup(
@@ -146,10 +149,27 @@ public class LookupClient {
         return lookup.future();
     }
 
+    /** Queries the supplied final physical prefix without a candidate limit or byte adaptation. */
     public CompletableFuture<List<byte[]>> prefixLookup(
             TablePath tablePath, TableBucket tableBucket, byte[] keyBytes, int bucketCount) {
+        return prefixLookup(tablePath, tableBucket, keyBytes, bucketCount, 0);
+    }
+
+    /**
+     * Looks up a prefix with a per-prefix candidate limit, or 0 for an unbounded lookup.
+     *
+     * <p>If any prefix in the same bucket batch exceeds {@code maxCandidates}, every lookup in that
+     * batch completes exceptionally with {@link LookupLimitExceededException}. The failed batch
+     * returns no partial results. Lookups in other buckets are handled independently.
+     */
+    public CompletableFuture<List<byte[]>> prefixLookup(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] keyBytes,
+            int bucketCount,
+            int maxCandidates) {
         PrefixLookupQuery prefixLookup =
-                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount);
+                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }

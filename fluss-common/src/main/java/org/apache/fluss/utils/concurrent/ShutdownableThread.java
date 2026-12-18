@@ -20,6 +20,8 @@ package org.apache.fluss.utils.concurrent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
@@ -81,6 +83,42 @@ public abstract class ShutdownableThread extends Thread {
             }
             log.info("Shutdown completed");
         }
+    }
+
+    /** Waits up to the given timeout for an initiated shutdown to complete. */
+    public boolean awaitShutdown(long timeout, TimeUnit unit) throws InterruptedException {
+        if (!isShutdownInitiated()) {
+            throw new IllegalStateException(
+                    "initiateShutdown() was not called before awaitShutdown()");
+        }
+        boolean completed = !isStarted || shutdownComplete.await(timeout, unit);
+        if (completed) {
+            log.info("Shutdown completed");
+        }
+        return completed;
+    }
+
+    /** Returns the threads still running at the shared {@link System#nanoTime()} deadline. */
+    public static List<String> awaitShutdown(ShutdownableThread[] threads, long deadlineNanos) {
+        List<String> stillRunning = new ArrayList<>();
+        boolean interrupted = false;
+        for (ShutdownableThread thread : threads) {
+            while (true) {
+                long remainingNanos = Math.max(0L, deadlineNanos - System.nanoTime());
+                try {
+                    if (!thread.awaitShutdown(remainingNanos, TimeUnit.NANOSECONDS)) {
+                        stillRunning.add(thread.getName());
+                    }
+                    break;
+                } catch (InterruptedException ignored) {
+                    interrupted = true;
+                }
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
+        return stillRunning;
     }
 
     /**

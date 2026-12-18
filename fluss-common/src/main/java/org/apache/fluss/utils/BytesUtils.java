@@ -44,19 +44,31 @@ public final class BytesUtils {
      */
     public static byte[] toArray(ByteBuffer buffer, int offset, int size) {
         byte[] dest = new byte[size];
+        copyTo(buffer, offset, dest, 0, size);
+        return dest;
+    }
+
+    /**
+     * Copies the remaining bytes from the buffer into {@code dest} starting at {@code destOffset},
+     * without changing the buffer's position or limit.
+     */
+    public static void copyTo(ByteBuffer buffer, byte[] dest, int destOffset) {
+        copyTo(buffer, 0, dest, destOffset, buffer.remaining());
+    }
+
+    private static void copyTo(
+            ByteBuffer buffer, int srcOffset, byte[] dest, int destOffset, int size) {
         if (buffer.hasArray()) {
             System.arraycopy(
                     buffer.array(),
-                    buffer.position() + buffer.arrayOffset() + offset,
+                    buffer.position() + buffer.arrayOffset() + srcOffset,
                     dest,
-                    0,
+                    destOffset,
                     size);
         } else {
-            int pos = buffer.position();
-            buffer.position(pos + offset);
-            buffer.get(dest);
-            buffer.position(pos);
+            ByteBuffer duplicate = buffer.duplicate();
+            duplicate.position(duplicate.position() + srcOffset);
+            duplicate.get(dest, destOffset, size);
         }
-        return dest;
     }
 }

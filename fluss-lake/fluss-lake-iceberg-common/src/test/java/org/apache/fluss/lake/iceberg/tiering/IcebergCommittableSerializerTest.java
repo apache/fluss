@@ -60,18 +60,16 @@ class IcebergCommittableSerializerTest {
         for (int version = TestingGoldenFiles.firstReadableVersion();
                 version <= serializer.getVersion();
                 version++) {
-            IcebergCommittable actual =
-                    serializer.deserialize(
-                            version, TestingGoldenFiles.read(COMMITTABLE_DIR, version));
-            assertCommittableEquals(actual, expected);
+            for (byte[] golden : TestingGoldenFiles.readAll(COMMITTABLE_DIR, version).values()) {
+                assertCommittableEquals(serializer.deserialize(version, golden), expected);
+            }
         }
     }
 
     @Test
     void testCurrentVersionMatchesGoldenFile() throws Exception {
-        // other Iceberg versions write the Iceberg objects in the JSON differently
         assumeThat(TestingGoldenFiles.isGoldenIcebergVersion())
-                .as("the golden files were written with another Iceberg version")
+                .as("no golden files were written with this Iceberg version")
                 .isTrue();
         // the current format must not change without bumping the version
         assertThat(serializer.serialize(goldenCommittable()))

@@ -26,6 +26,9 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.netty.NettyMetrics;
 import org.apache.fluss.rpc.netty.NettyUtils;
+import org.apache.fluss.rpc.netty.ssl.SslConfig;
+import org.apache.fluss.rpc.netty.ssl.SslContextProvider;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.security.auth.AuthenticationFactory;
 import org.apache.fluss.security.auth.ClientAuthenticator;
@@ -38,6 +41,7 @@ import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
@@ -60,6 +64,13 @@ public final class NettyClient implements RpcClient {
 
     private static final Logger LOG = LoggerFactory.getLogger(NettyClient.class);
 
+    /**
+     * How long a connection that closed with an authentication failure stays in place before the
+     * next request reconnects.
+     */
+    // TODO: replace the fixed hold with a reconnect backoff.
+    private static final long AUTHENTICATION_FAILURE_BACKOFF_MS = 1000L;
+
     /** Netty's Bootstrap. */
     private final Bootstrap bootstrap;
 
@@ -77,34 +88,60 @@ public final class NettyClient implements RpcClient {
 
     private final Supplier<ClientAuthenticator> authenticatorSupplier;
 
+    /**
+     * Shared by every connection of this client; {@code null} when {@code
+     * client.security.ssl.enabled} is false.
+     */
+    @Nullable private final SslContextProvider sslContextProvider;
+
+    @Nullable private final SslHandshakeListener handshakeListener;
+
+    @Nullable private final String endpointIdentificationAlgorithm;
+
     private volatile boolean isClosed = false;
 
     public NettyClient(Configuration conf, ClientMetricGroup clientMetricGroup) {
         this.connections = new ConcurrentHashMap<>();
-
-        // build bootstrap
-        this.eventGroup =
-                NettyUtils.newEventLoopGroup(
-                        conf.getInt(ConfigOptions.NETTY_CLIENT_NUM_NETWORK_THREADS),
-                        "fluss-netty-client");
+        this.clientMetricGroup = clientMetricGroup;
+        this.authenticatorSupplier = AuthenticationFactory.loadClientAuthenticatorSupplier(conf);
+        int numNetworkThreads = conf.getInt(ConfigOptions.NETTY_CLIENT_NUM_NETWORK_THREADS);
         int connectTimeoutMs = (int) conf.get(ConfigOptions.CLIENT_CONNECT_TIMEOUT).toMillis();
         int connectionMaxIdle =
                 (int) conf.get(ConfigOptions.NETTY_CONNECTION_MAX_IDLE_TIME).getSeconds();
         boolean preferHeap =
                 conf.getBoolean(ConfigOptions.NETTY_CLIENT_ALLOCATOR_HEAP_BUFFER_FIRST);
-        PooledByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
-        this.bootstrap =
-                new Bootstrap()
-                        .group(eventGroup)
-                        .channel(NettyUtils.getClientSocketChannelClass(eventGroup))
-                        .option(ChannelOption.ALLOCATOR, allocator)
-                        .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
-                        .option(ChannelOption.TCP_NODELAY, true)
-                        .option(ChannelOption.SO_KEEPALIVE, true)
-                        .handler(new ClientChannelInitializer(connectionMaxIdle, preferHeap));
-        this.clientMetricGroup = clientMetricGroup;
-        this.authenticatorSupplier = AuthenticationFactory.loadClientAuthenticatorSupplier(conf);
-        NettyMetrics.registerNettyMetrics(clientMetricGroup, allocator);
+        SslConfig sslConfig = SslConfig.fromClientConfig(conf).orElse(null);
+        this.sslContextProvider =
+                sslConfig == null ? null : SslContextProvider.forClient(sslConfig);
+        try {
+            this.handshakeListener =
+                    sslContextProvider == null
+                            ? null
+                            : new SslHandshakeListener(
+                                    sslContextProvider::onHandshakeFailure,
+                                    clientMetricGroup.addGroup("tls"));
+            this.endpointIdentificationAlgorithm =
+                    sslConfig == null ? null : sslConfig.endpointIdentificationAlgorithm();
+
+            // build bootstrap
+            this.eventGroup = NettyUtils.newEventLoopGroup(numNetworkThreads, "fluss-netty-client");
+            PooledByteBufAllocator allocator = PooledByteBufAllocator.DEFAULT;
+            this.bootstrap =
+                    new Bootstrap()
+                            .group(eventGroup)
+                            .channel(NettyUtils.getClientSocketChannelClass(eventGroup))
+                            .option(ChannelOption.ALLOCATOR, allocator)
+                            .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, connectTimeoutMs)
+                            .option(ChannelOption.TCP_NODELAY, true)
+                            .option(ChannelOption.SO_KEEPALIVE, true)
+                            .handler(new ClientChannelInitializer(connectionMaxIdle, preferHeap));
+            NettyMetrics.registerNettyMetrics(clientMetricGroup, allocator);
+        } catch (Throwable t) {
+            if (sslContextProvider != null) {
+                sslContextProvider.close();
+            }
+            throw t;
+        }
     }
 
     /**
@@ -212,7 +249,13 @@ public final class NettyClient implements RpcClient {
                 // Shut down the event loop only after the connections are closed, as it
                 // terminates without a quiet period. It is shut down even if closing a
                 // connection failed or timed out.
-                NettyUtils.shutdownGroup(eventGroup).get(10, TimeUnit.SECONDS);
+                try {
+                    NettyUtils.shutdownGroup(eventGroup).get(10, TimeUnit.SECONDS);
+                } finally {
+                    if (sslContextProvider != null) {
+                        sslContextProvider.close();
+                    }
+                }
             }
             LOG.info("Netty client was shutdown successfully.");
         } catch (Exception e) {
@@ -233,10 +276,26 @@ public final class NettyClient implements RpcClient {
                                     node,
                                     clientMetricGroup,
                                     authenticatorSupplier.get(),
+                                    sslContextProvider,
+                                    handshakeListener,
+                                    endpointIdentificationAlgorithm,
                                     // A synchronous failure must not update this map recursively.
-                                    (con, ignore) ->
-                                            eventGroup.execute(
-                                                    () -> connections.remove(connectionKey, con)));
+                                    (con, cause) -> {
+                                        Runnable remove =
+                                                () -> connections.remove(connectionKey, con);
+                                        if (ServerConnection.isAuthenticationFailure(cause)) {
+                                            // Keep the closed connection for a while so that
+                                            // requests fail at once with its cause instead of
+                                            // reconnecting and repeating the TLS handshake and
+                                            // the failing authentication on every request.
+                                            eventGroup.schedule(
+                                                    remove,
+                                                    AUTHENTICATION_FAILURE_BACKOFF_MS,
+                                                    TimeUnit.MILLISECONDS);
+                                        } else {
+                                            eventGroup.execute(remove);
+                                        }
+                                    });
                         });
         // close() may have run before the connection was added and missed it. Its event loop is
         // then terminated, so the connection would never connect and its requests would never

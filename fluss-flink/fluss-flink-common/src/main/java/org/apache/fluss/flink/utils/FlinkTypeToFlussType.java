@@ -17,10 +17,12 @@
 
 package org.apache.fluss.flink.utils;
 
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.types.BytesType;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.StringType;
+import org.apache.fluss.types.VariantType;
 
 import org.apache.flink.table.types.logical.ArrayType;
 import org.apache.flink.table.types.logical.BigIntType;
@@ -170,6 +172,9 @@ class FlinkTypeToFlussType extends LogicalTypeDefaultVisitor<DataType> {
 
     @Override
     protected DataType defaultMethod(LogicalType logicalType) {
+        if (VariantAdapter.isVariant(logicalType)) {
+            return new VariantType(logicalType.isNullable());
+        }
         throw new UnsupportedOperationException("Unsupported data type: " + logicalType);
     }
 }

@@ -17,6 +17,10 @@
 
 mod lookup;
 mod types;
+#[cfg(feature = "union_read")]
+mod union_read;
+#[cfg(feature = "union_read")]
+use union_read::{UnionArrowBatch, UnionReader};
 mod write_callback;
 use lookup::{
     LookupCompletion, PendingLookup, PendingPrefixLookup, PrefixLookupCompletion,
@@ -52,6 +56,10 @@ static RUNTIME: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
 mod ffi {
     unsafe extern "C++" {
         include!("write_callback.hpp");
+
+        include!("commit_callback.hpp");
+        type CommitCallback;
+        fn complete(self: Pin<&mut CommitCallback>, result: &mut FfiConsumerOffsetsResult);
 
         type WriteCallback;
 
@@ -111,6 +119,43 @@ mod ffi {
     struct FfiResult {
         error_code: i32,
         error_message: String,
+    }
+
+    struct FfiConsumerGroupOptions {
+        enabled: bool,
+        group_id: String,
+        timeout_ms: u64,
+        auto_commit_enabled: bool,
+        auto_commit_ms: u64,
+        auto_offset_reset: String,
+    }
+    struct FfiConsumerOffset {
+        table_id: i64,
+        bucket_id: i32,
+        has_partition: bool,
+        partition_id: i64,
+        has_offset: bool,
+        offset: i64,
+        has_metadata: bool,
+        metadata: String,
+        result: FfiResult,
+        unknown: bool,
+    }
+
+    struct FfiConsumerGroupResult {
+        group_id: String,
+        result: FfiResult,
+        unknown: bool,
+    }
+    struct FfiConsumerGroupsResult {
+        result: FfiResult,
+        groups: Vec<FfiConsumerGroupResult>,
+    }
+    struct FfiConsumerOffsetsResult {
+        result: FfiResult,
+        unknown: bool,
+        needs_recovery: bool,
+        offsets: Vec<FfiConsumerOffset>,
     }
 
     struct FfiTablePath {
@@ -276,6 +321,72 @@ mod ffi {
         arrow_batches: FfiArrowRecordBatches,
     }
 
+    #[cfg(feature = "union_read")]
+    enum FfiUnionMode {
+        Bounded,
+        Streaming,
+        Resume,
+    }
+
+    #[cfg(feature = "union_read")]
+    #[namespace = "fluss"]
+    #[repr(i32)]
+    enum UnionReadKind {
+        Snapshot,
+        SnapshotTaskFinished,
+        BucketSnapshot,
+        BucketReady,
+        SchemaChanged,
+        SnapshotFinished,
+        Changes,
+        PartitionsDropped,
+        TimedOut,
+        Finished,
+    }
+
+    #[cfg(feature = "union_read")]
+    #[namespace = "fluss"]
+    extern "C++" {
+        include!("fluss.hpp");
+        type UnionReadKind;
+    }
+
+    #[cfg(feature = "union_read")]
+    struct FfiUnionOptions {
+        mode: FfiUnionMode,
+        completed_tasks: Vec<String>,
+        bootstrap_concurrency: usize,
+        discovery_interval_ms: u64,
+        view_digest: [u8; 32],
+        has_projection: bool,
+        projection: Vec<usize>,
+        names: Vec<String>,
+        predicate: Vec<FfiPredicateNode>,
+        offsets: Vec<FfiReaderStopOffset>,
+        properties: Vec<HashMapValue>,
+        budget: usize,
+        has_budget: bool,
+    }
+
+    #[cfg(feature = "union_read")]
+    struct FfiUnionBatch {
+        bucket: FfiReaderBucket,
+        changes: Vec<u8>,
+        data: Box<UnionArrowBatch>,
+    }
+    #[cfg(feature = "union_read")]
+    struct FfiUnionEvent {
+        result: FfiResult,
+        kind: UnionReadKind,
+        task: String,
+        bucket: FfiReaderBucket,
+        captured_schema_id: i32,
+        observed_schema_id: i32,
+        offsets: Vec<FfiReaderStopOffset>,
+        changes: Vec<FfiUnionBatch>,
+        view_digest: [u8; 32],
+    }
+
     struct FfiBoundedReadResult {
         result: FfiResult,
         arrow_batches: FfiArrowRecordBatches,
@@ -290,6 +401,7 @@ mod ffi {
         offset: i64,
     }
 
+    #[derive(Default)]
     struct FfiReaderBucket {
         table_id: i64,
         has_partition_id: bool,
@@ -426,6 +538,26 @@ mod ffi {
         ptr: usize,
     }
 
+    #[cfg(feature = "union_read")]
+    extern "Rust" {
+        type UnionArrowBatch;
+        unsafe fn export_union_batch(
+            self: &UnionArrowBatch,
+            array: usize,
+            schema: usize,
+        ) -> FfiResult;
+        type UnionReader;
+        unsafe fn delete_union_reader(reader: *mut UnionReader);
+        fn capture_union_context(self: &Table, bytes: &mut Vec<u8>) -> FfiResult;
+        fn open_union(self: &Table, context: &[u8], options: FfiUnionOptions) -> FfiPtrResult;
+        unsafe fn union_next(
+            self: &mut UnionReader,
+            timeout_ms: u64,
+            array: usize,
+            schema: usize,
+        ) -> FfiUnionEvent;
+    }
+
     extern "Rust" {
         type Connection;
         type Admin;
@@ -455,7 +587,7 @@ mod ffi {
         // Connection
         fn new_connection(config: &FfiConfig) -> FfiPtrResult;
         unsafe fn delete_connection(conn: *mut Connection);
-        fn get_admin(self: &Connection) -> FfiPtrResult;
+        fn get_admin(self: &Connection, request_timeout_ms: u64) -> FfiPtrResult;
         fn get_table(self: &Connection, table_path: &FfiTablePath) -> FfiPtrResult;
 
         // Admin
@@ -537,6 +669,7 @@ mod ffi {
             column_indices: Vec<usize>,
             predicate_nodes: Vec<FfiPredicateNode>,
             batch: bool,
+            group: FfiConsumerGroupOptions,
         ) -> FfiPtrResult;
         fn create_bucket_batch_scanner(
             self: &Table,
@@ -871,6 +1004,40 @@ mod ffi {
         ) -> Result<Box<ValueInner>>;
 
         // LogScanner
+        fn subscribe_from_committed(
+            self: &LogScanner,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiResult;
+        fn list_consumer_group_offsets(self: &Admin, group_id: &str) -> FfiConsumerOffsetsResult;
+        fn alter_consumer_group_offsets(
+            self: &Admin,
+            group_id: &str,
+            offsets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn delete_consumer_group_offsets(
+            self: &Admin,
+            group_id: &str,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn list_consumer_groups(self: &Admin) -> FfiConsumerGroupsResult;
+        fn delete_consumer_groups(self: &Admin, groups: Vec<String>) -> FfiConsumerGroupsResult;
+        fn get_consumer_offsets(
+            self: &Admin,
+            group_id: &str,
+            buckets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
+        fn close_log_scanner(scanner: Box<LogScanner>) -> FfiResult;
+        fn begin_commit(
+            self: &LogScanner,
+            current: bool,
+            offsets: Vec<FfiConsumerOffset>,
+            callback: UniquePtr<CommitCallback>,
+        ) -> FfiResult;
+        fn commit_sync(
+            self: &LogScanner,
+            current: bool,
+            offsets: Vec<FfiConsumerOffset>,
+        ) -> FfiConsumerOffsetsResult;
         unsafe fn delete_log_scanner(scanner: *mut LogScanner);
         fn subscribe(self: &LogScanner, bucket_id: i32, start_offset: i64) -> FfiResult;
         fn subscribe_buckets(
@@ -1152,6 +1319,13 @@ fn err_from_core_error(e: &Error) -> ffi::FfiResult {
     }
 }
 
+fn to_ffi_result(result: Result<(), fluss::error::Error>) -> ffi::FfiResult {
+    match result {
+        Ok(()) => ok_result(),
+        Err(e) => err_from_core_error(&e),
+    }
+}
+
 fn ok_ptr(ptr: usize) -> ffi::FfiPtrResult {
     ffi::FfiPtrResult {
         result: ok_result(),
@@ -1263,6 +1437,7 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         security_sasl_mechanism: config.security_sasl_mechanism.to_string(),
         security_sasl_username: config.security_sasl_username.to_string(),
         security_sasl_password: config.security_sasl_password.to_string(),
+        security_sasl_authorization_id: None,
         lookup_queue_size: config.lookup_queue_size,
         lookup_max_batch_size: config.lookup_max_batch_size,
         lookup_batch_timeout_ms: config.lookup_batch_timeout_ms,
@@ -1295,8 +1470,15 @@ unsafe fn delete_connection(conn: *mut Connection) {
 }
 
 impl Connection {
-    fn get_admin(&self) -> ffi::FfiPtrResult {
-        let admin_result = self.inner.get_admin();
+    fn get_admin(&self, request_timeout_ms: u64) -> ffi::FfiPtrResult {
+        let admin_result = if request_timeout_ms == 0 {
+            self.inner.get_admin()
+        } else {
+            self.inner
+                .get_admin_with_request_timeout(std::time::Duration::from_millis(
+                    request_timeout_ms,
+                ))
+        };
 
         match admin_result {
             Ok(admin) => {
@@ -2054,10 +2236,22 @@ impl Table {
         column_indices: Vec<usize>,
         predicate_nodes: Vec<ffi::FfiPredicateNode>,
         batch: bool,
+        group: ffi::FfiConsumerGroupOptions,
     ) -> ffi::FfiPtrResult {
         RUNTIME.block_on(async {
             let fluss_table = self.fluss_table();
             let scan = fluss_table.new_scan();
+            let scan = if group.enabled {
+                match group
+                    .core_options()
+                    .and_then(|options| scan.with_consumer_group(options))
+                {
+                    Ok(scan) => scan,
+                    Err(error) => return err_ptr_from_core(&error),
+                }
+            } else {
+                scan
+            };
             let scan =
                 match predicate_from_ffi_nodes(&predicate_nodes, self.table_info.get_row_type()) {
                     Ok(Some(predicate)) => match scan.filter(predicate) {
@@ -2490,6 +2684,15 @@ unsafe fn delete_prefix_lookuper(lookuper: *mut PrefixLookuper) {
     }
 }
 
+fn close_log_scanner(scanner: Box<LogScanner>) -> ffi::FfiResult {
+    to_ffi_result(RUNTIME.block_on(async {
+        match scanner.scanner {
+            ScannerKind::Record(s) => s.close().await,
+            ScannerKind::Batch(s) => s.close().await,
+        }
+    }))
+}
+
 // LogScanner implementation
 unsafe fn delete_log_scanner(scanner: *mut LogScanner) {
     if !scanner.is_null() {
@@ -2665,20 +2868,9 @@ impl LogScanner {
             return client_err_ptr("Batch-based scanner not available".to_string());
         };
 
-        let mut stopping_offsets = HashMap::with_capacity(offsets.len());
-        for offset in offsets {
-            let partition_id = offset.has_partition_id.then_some(offset.partition_id);
-            let bucket = fcore::metadata::TableBucket::new_with_partition(
-                offset.table_id,
-                partition_id,
-                offset.bucket_id,
-            );
-            if stopping_offsets.insert(bucket, offset.offset).is_some() {
-                return client_err_ptr(
-                    "Duplicate bucket in bounded reader stopping offsets".to_string(),
-                );
-            }
-        }
+        let Some(stopping_offsets) = unique_reader_offsets(offsets) else {
+            return client_err_ptr("Duplicate bucket in bounded reader stopping offsets".into());
+        };
 
         match fcore::client::RecordBatchLogReader::new_until_offsets(
             scanner.new_shared_handle(),
@@ -2776,6 +2968,24 @@ impl LogScanner {
     }
 }
 
+fn unique_reader_offsets(
+    offsets: Vec<ffi::FfiReaderStopOffset>,
+) -> Option<HashMap<fcore::metadata::TableBucket, i64>> {
+    let mut result = HashMap::with_capacity(offsets.len());
+    for offset in offsets {
+        let bucket = reader_bucket_to_core(
+            offset.table_id,
+            offset.has_partition_id,
+            offset.partition_id,
+            offset.bucket_id,
+        );
+        if result.insert(bucket, offset.offset).is_some() {
+            return None;
+        }
+    }
+    Some(result)
+}
+
 fn reader_bucket_to_core(
     table_id: i64,
     has_partition_id: bool,
@@ -2795,6 +3005,11 @@ fn reader_bucket_to_core(
 const BATCH_AVAILABLE: i32 = 0;
 const TIMED_OUT: i32 = 1;
 const FINISHED: i32 = 2;
+
+#[cfg(feature = "union_read")]
+unsafe fn delete_union_reader(reader: *mut UnionReader) {
+    unsafe { drop(Box::from_raw(reader)) };
+}
 
 unsafe fn delete_record_batch_log_reader(reader: *mut RecordBatchLogReader) {
     if !reader.is_null() {
@@ -4621,3 +4836,5 @@ fn structurally_compatible(a: &fcore::metadata::DataType, b: &fcore::metadata::D
         _ => false,
     }
 }
+
+mod consumer_offsets;

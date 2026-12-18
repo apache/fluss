@@ -713,6 +713,22 @@ class KafkaProduceProtocolTest {
     }
 
     @Test
+    void testEmptyTransactionalIdAllowsNonTransactionalProduce() {
+        MemoryRecords transactional =
+                MemoryRecords.withTransactionalRecords(
+                        Compression.NONE, 10L, (short) 0, 0, new SimpleRecord(new byte[] {1}));
+        ProduceRequest request =
+                request((short) 8, (short) 1, partition(2, records()), partition(3, transactional));
+        request.data().setTransactionalId("");
+
+        ProduceRequest parsed = ProduceRequest.parse(request.serialize(), request.version());
+        assertErrors(
+                dispatch(parsed, KafkaProduceProtocolTest::successful),
+                Errors.NONE,
+                Errors.INVALID_REQUEST);
+    }
+
+    @Test
     void testRequestValidationNeverCallsBackend() {
         KafkaProduceBackend unused =
                 command -> {

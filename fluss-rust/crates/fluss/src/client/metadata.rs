@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::admin_gateway::GatewayTarget;
 use crate::cluster::{Cluster, ServerNode, ServerType};
 use crate::error::{Error, FlussError, Result};
 use crate::metadata::{PhysicalTablePath, TableBucket, TablePath};
@@ -26,9 +27,10 @@ use crate::{PartitionId, TableId};
 use arc_swap::{ArcSwap, Guard};
 use log::{info, warn};
 use parking_lot::{Mutex, MutexGuard, RwLock};
+use rand::seq::SliceRandom;
 use std::collections::HashSet;
 use std::future::Future;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -50,16 +52,12 @@ pub struct Metadata {
     request_timeout: Duration,
 }
 
-#[derive(Debug)]
-struct BootstrapServer {
-    raw: String,
-    address: Result<SocketAddr>,
-}
-
 impl Metadata {
     pub async fn new(bootstrap: &str, connections: Arc<RpcClient>) -> Result<Self> {
-        let cluster =
-            Self::init_cluster(bootstrap, connections.clone(), METADATA_REQUEST_TIMEOUT).await?;
+        let nodes =
+            Self::bootstrap_metadata(bootstrap, &connections, METADATA_REQUEST_TIMEOUT, None)
+                .await?;
+        let cluster = Cluster::from_metadata_response(nodes, None)?;
         let (cluster_version_tx, _) = watch::channel(0);
         Ok(Metadata {
             cluster: ArcSwap::from_pointee(cluster),
@@ -81,63 +79,49 @@ impl Metadata {
             .send_modify(|v| *v = v.wrapping_add(1));
     }
 
-    fn parse_bootstrap(bootstrap: &str) -> Result<SocketAddr> {
-        // Resolve all socket addresses and deterministically choose one.
-        let addrs = bootstrap
-            .to_socket_addrs()
-            .map_err(|e| Error::IllegalArgument {
-                message: format!("Invalid bootstrap address '{bootstrap}': {e}"),
-            })?;
+    async fn resolve_bootstrap(bootstrap: &str) -> Result<ServerNode> {
+        let addrs =
+            tokio::net::lookup_host(bootstrap)
+                .await
+                .map_err(|e| Error::IllegalArgument {
+                    message: format!("Invalid bootstrap address '{bootstrap}': {e}"),
+                })?;
 
         // Prefer IPv4 addresses; if none are available, fall back to the first IPv6.
-        let mut ipv6_candidate: Option<SocketAddr> = None;
-        for addr in addrs {
-            if addr.is_ipv4() {
-                return Ok(addr);
-            }
-            if ipv6_candidate.is_none() {
-                ipv6_candidate = Some(addr);
-            }
-        }
-
-        let addr = ipv6_candidate.ok_or_else(|| Error::IllegalArgument {
-            message: format!("Unable to resolve bootstrap address '{bootstrap}'"),
-        })?;
-        Ok(addr)
+        let addr = addrs
+            .min_by_key(SocketAddr::is_ipv6)
+            .ok_or_else(|| Error::IllegalArgument {
+                message: format!("Unable to resolve bootstrap address '{bootstrap}'"),
+            })?;
+        Ok(ServerNode::new(
+            -1,
+            addr.ip().to_string(),
+            addr.port().into(),
+            ServerType::Unknown,
+        ))
     }
 
-    fn parse_bootstrap_servers(bootstrap_servers: &str) -> Result<Vec<BootstrapServer>> {
-        let mut bootstraps = Vec::new();
-
-        for bootstrap in bootstrap_servers.split(',') {
-            let bootstrap = bootstrap.trim();
-            if bootstrap.is_empty() {
-                continue;
-            }
-            bootstraps.push(BootstrapServer {
-                raw: bootstrap.to_string(),
-                address: Self::parse_bootstrap(bootstrap),
-            });
-        }
-
-        if bootstraps.is_empty() {
+    fn bootstrap_addresses(bootstrap: &str) -> Result<Vec<&str>> {
+        let addresses: Vec<_> = bootstrap
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if addresses.is_empty() {
             return Err(Error::IllegalArgument {
-                message: "No bootstrap servers configured".to_string(),
+                message: "No bootstrap servers configured".into(),
             });
         }
-
-        Ok(bootstraps)
+        Ok(addresses)
     }
 
-    async fn retry_bootstrap<T, Operation, OperationFuture, Disconnect>(
+    async fn retry_bootstrap<T, Operation, OperationFuture>(
         bootstrap: &str,
         mut operation: Operation,
-        mut disconnect: Disconnect,
     ) -> Result<T>
     where
         Operation: FnMut() -> OperationFuture,
         OperationFuture: Future<Output = Result<T>>,
-        Disconnect: FnMut(),
     {
         let mut retry_count = 0;
 
@@ -145,7 +129,6 @@ impl Metadata {
             match operation().await {
                 Ok(result) => return Ok(result),
                 Err(err) if err.is_retriable() && retry_count < MAX_BOOTSTRAP_RETRIES => {
-                    disconnect();
                     let delay_ms = BOOTSTRAP_RETRY_INTERVAL_MS * (1_u64 << retry_count);
                     retry_count += 1;
                     warn!(
@@ -160,79 +143,62 @@ impl Metadata {
         }
     }
 
-    async fn init_cluster(
-        bootstrap_servers: &str,
-        connections: Arc<RpcClient>,
-        request_timeout: Duration,
-    ) -> Result<Cluster> {
-        let bootstraps = Self::parse_bootstrap_servers(bootstrap_servers)?;
-        let bootstrap_count = bootstraps.len();
-        let mut errors = Vec::new();
-        let mut last_connection_error = None;
-
-        for (index, bootstrap) in bootstraps.into_iter().enumerate() {
-            let socket_address = match bootstrap.address {
-                Ok(socket_address) => socket_address,
-                Err(err) => {
-                    if index + 1 < bootstrap_count {
-                        warn!(
-                            "Failed to resolve bootstrap server '{}', trying the next server: {err}",
-                            bootstrap.raw
-                        );
-                    }
-                    errors.push(format!("{}: {err}", bootstrap.raw));
-                    continue;
-                }
-            };
-            let server_node = ServerNode::new(
-                -1,
-                socket_address.ip().to_string(),
-                socket_address.port() as u32,
-                ServerType::Unknown,
-            );
-
-            let cluster_result = if bootstrap_count == 1 {
-                Self::retry_bootstrap(
-                    &bootstrap.raw,
-                    || {
-                        Self::fetch_cluster_from_bootstrap(
-                            &server_node,
-                            connections.clone(),
-                            request_timeout,
-                        )
-                    },
-                    || connections.disconnect_endpoint(&server_node),
-                )
+    async fn bootstrap_metadata(
+        bootstrap: &str,
+        connections: &RpcClient,
+        timeout: Duration,
+        target: Option<GatewayTarget>,
+    ) -> Result<MetadataResponse> {
+        let addresses = Self::bootstrap_addresses(bootstrap)?;
+        let request = async |server: &ServerNode| {
+            Self::request_server_nodes(connections, server, timeout, target)
                 .await
-            } else {
-                Self::fetch_cluster_from_bootstrap(
-                    &server_node,
-                    connections.clone(),
-                    request_timeout,
-                )
-                .await
-            };
-
-            match cluster_result {
-                Ok(cluster) => return Ok(cluster),
-                Err(err) => {
-                    if index + 1 < bootstrap_count {
-                        warn!(
-                            "Failed to initialize cluster from bootstrap server '{}', trying the next server: {err}",
-                            bootstrap.raw
-                        );
-                    }
-                    errors.push(format!("{}: {err}", bootstrap.raw));
-                    last_connection_error = Some(err);
-                }
-            }
+                // A load balancer may keep this connection on a stale backend.
+                .inspect_err(|_| connections.disconnect_endpoint(server))
+        };
+        if target.is_none()
+            && let [address] = addresses.as_slice()
+        {
+            let server = Self::resolve_bootstrap(address).await?;
+            return Self::retry_bootstrap(address, || request(&server)).await;
         }
 
-        Err(Self::bootstrap_initialization_error(
-            bootstrap_servers,
-            errors,
-            last_connection_error,
-        ))
+        let round = || async {
+            let mut errors = Vec::new();
+            let mut last_connection_error = None;
+            for &address in &addresses {
+                let server = match Self::resolve_bootstrap(address).await {
+                    Ok(server) => server,
+                    Err(error) => {
+                        errors.push(format!("{address}: {error}"));
+                        continue;
+                    }
+                };
+                match request(&server).await {
+                    Ok(nodes) => return Ok(nodes),
+                    Err(error) if target.is_some() && !GatewayTarget::needs_refresh(&error) => {
+                        return Err(error);
+                    }
+                    Err(error) => {
+                        errors.push(format!("{address}: {error}"));
+                        last_connection_error = Some(error);
+                    }
+                }
+            }
+            Err(Self::bootstrap_initialization_error(
+                bootstrap,
+                errors,
+                last_connection_error,
+            ))
+        };
+
+        // Multi-address startup tries one round. Recovery repeats whole rounds so a
+        // responsive bootstrap with a stale node list doesn't delay the next address.
+        if target.is_some() {
+            Self::retry_bootstrap(bootstrap, round).await
+        } else {
+            round().await
+        }
     }
 
     fn bootstrap_initialization_error(
@@ -255,19 +221,26 @@ impl Metadata {
         Error::IllegalArgument { message }
     }
 
-    async fn fetch_cluster_from_bootstrap(
+    async fn request_server_nodes(
+        connections: &RpcClient,
         server_node: &ServerNode,
-        connections: Arc<RpcClient>,
         request_timeout: Duration,
-    ) -> Result<Cluster> {
+        target: Option<GatewayTarget>,
+    ) -> Result<MetadataResponse> {
         let response = Self::request_metadata(
-            &connections,
+            connections,
             server_node,
             UpdateMetadataRequest::new(&HashSet::default(), &HashSet::new(), vec![]),
             request_timeout,
         )
         .await?;
-        Cluster::from_metadata_response(response, None)
+        if let Some(target) = target.filter(|target| !target.is_available(&response)) {
+            return Err(crate::rpc::RpcError::ConnectionError(format!(
+                "Cluster metadata contains no {target:?}"
+            ))
+            .into());
+        }
+        Ok(response)
     }
 
     /// Fails as retriable if `server` does not answer within `timeout`, so the caller can ask
@@ -293,16 +266,16 @@ impl Metadata {
             })
     }
 
-    pub(crate) async fn reinit_cluster(&self) -> Result<()> {
-        let cluster = Self::init_cluster(
-            &self.bootstrap,
-            self.connections.clone(),
-            self.request_timeout,
-        )
-        .await?;
-        let changing = self.changing.lock();
-        self.replace_cluster(&changing, cluster);
-        Ok(())
+    pub(super) async fn refresh_table_routing(
+        &self,
+        server: ServerNode,
+        table: &TablePath,
+    ) -> Result<()> {
+        let request = UpdateMetadataRequest::new(&HashSet::from([table]), &HashSet::new(), vec![]);
+        let response =
+            Self::request_metadata(&self.connections, &server, request, self.request_timeout)
+                .await?;
+        self.update(response).await
     }
 
     fn replace_cluster(&self, changing: &MutexGuard<'_, ()>, cluster: Cluster) {
@@ -430,6 +403,36 @@ impl Metadata {
             .cloned()
     }
 
+    /// A rolling replacement can invalidate every cached address. Try each known tablet
+    /// once, then rediscover nodes from bootstrap using the existing backoff.
+    pub(super) async fn refresh_server_nodes(&self, target: Option<GatewayTarget>) -> Result<()> {
+        let mut tablets = self.get_cluster().get_server_nodes();
+        tablets.retain(|s| s.server_type() == &ServerType::TabletServer);
+        tablets.shuffle(&mut rand::rng());
+        for tablet in tablets {
+            match Self::request_server_nodes(
+                &self.connections,
+                &tablet,
+                self.request_timeout,
+                target,
+            )
+            .await
+            {
+                Ok(response) => return self.update(response).await,
+                Err(error) if GatewayTarget::needs_refresh(&error) => continue,
+                Err(error) => return Err(error),
+            }
+        }
+        let response = Self::bootstrap_metadata(
+            &self.bootstrap,
+            &self.connections,
+            self.request_timeout,
+            target,
+        )
+        .await?;
+        self.update(response).await
+    }
+
     pub async fn update_tables_metadata(
         &self,
         table_paths: &HashSet<&TablePath>,
@@ -485,7 +488,15 @@ impl Metadata {
                 info!(
                     "No available tablet server to update metadata, attempting to re-initialize cluster using bootstrap server."
                 );
-                self.reinit_cluster().await?;
+                let nodes = Self::bootstrap_metadata(
+                    &self.bootstrap,
+                    &self.connections,
+                    self.request_timeout,
+                    None,
+                )
+                .await?;
+                let cluster = Cluster::from_metadata_response(nodes, None)?;
+                self.replace_cluster(&self.changing.lock(), cluster);
                 return Ok(None);
             }
         };
@@ -701,6 +712,8 @@ impl Metadata {
 
 #[cfg(test)]
 mod tests {
+    mod admin_gateway;
+
     use super::*;
     use crate::error::ApiError;
     use crate::metadata::{TableBucket, TablePath};
@@ -711,7 +724,6 @@ mod tests {
         pb_table_metadata,
     };
     use prost::Message;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::{TcpListener, TcpStream};
@@ -745,7 +757,7 @@ mod tests {
         server_type: ServerType,
         response: std::result::Result<MetadataResponse, FlussError>,
     ) -> TcpStream {
-        let mut stream = accept_handshake(listener, server_type).await;
+        let mut stream = accept_handshake(&listener, server_type, &[ApiKey::MetaData]).await;
         let mut reply = read_request(&mut stream, ApiKey::MetaData).await;
         match &response {
             Ok(metadata) => metadata.encode(&mut reply).unwrap(),
@@ -764,15 +776,22 @@ mod tests {
     }
 
     // Accept a connection and serve the API-version handshake.
-    async fn accept_handshake(listener: TcpListener, server_type: ServerType) -> TcpStream {
+    async fn accept_handshake(
+        listener: &TcpListener,
+        server_type: ServerType,
+        apis: &[ApiKey],
+    ) -> TcpStream {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut reply = read_request(&mut stream, ApiKey::ApiVersion).await;
         ApiVersionsResponse {
-            api_versions: vec![PbApiVersion {
-                api_key: i32::from(i16::from(ApiKey::MetaData)),
-                min_version: 0,
-                max_version: 0,
-            }],
+            api_versions: apis
+                .iter()
+                .map(|api| PbApiVersion {
+                    api_key: i32::from(i16::from(*api)),
+                    min_version: 0,
+                    max_version: 0,
+                })
+                .collect(),
             server_type: Some(server_type.to_type_id()),
         }
         .encode(&mut reply)
@@ -799,6 +818,101 @@ mod tests {
     async fn write_reply(stream: &mut TcpStream, reply: &[u8]) {
         stream.write_u32(reply.len() as u32).await.unwrap();
         stream.write_all(reply).await.unwrap();
+    }
+
+    async fn serve_success(stream: &mut TcpStream, api: ApiKey, response: &impl Message) {
+        let mut reply = read_request(stream, api).await;
+        response.encode(&mut reply).unwrap();
+        write_reply(stream, &reply).await;
+    }
+
+    async fn serve_error(stream: &mut TcpStream, api: ApiKey, error: FlussError) {
+        let mut reply = read_request(stream, api).await;
+        reply[0] = 1;
+        ErrorResponse {
+            error_code: error.code(),
+            error_message: Some(error.message().to_string()),
+        }
+        .encode(&mut reply)
+        .unwrap();
+        write_reply(stream, &reply).await;
+    }
+
+    #[tokio::test]
+    async fn terminal_token_error_reaches_waiting_readers() {
+        use crate::client::SecurityTokenManager;
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata);
+        let mut credentials = manager.subscribe_for_download();
+        let server = tokio::spawn(async move {
+            let mut stream =
+                accept_handshake(&listener, ServerType::TabletServer, &[token_api]).await;
+            serve_error(&mut stream, token_api, FlussError::SecurityTokenException).await;
+        });
+
+        manager.start();
+        let error = tokio::time::timeout(Duration::from_secs(5), credentials.get())
+            .await
+            .expect("the credential wait should return the RPC failure without retrying first")
+            .unwrap_err();
+        assert_eq!(error.api_error(), Some(FlussError::SecurityTokenException));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn token_manager_recovers_from_a_retriable_error() {
+        use crate::client::SecurityTokenManager;
+        use crate::proto::GetFileSystemSecurityTokenResponse;
+
+        let token_api = ApiKey::GetFileSystemSecurityToken;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Arc::new(Metadata::new_for_test(cluster));
+        let manager = SecurityTokenManager::new(metadata.connections.clone(), metadata)
+            .with_retry_backoff_for_test(Duration::ZERO);
+        let mut credentials = manager.subscribe_for_download();
+        let mut last_error = credentials.last_error.clone();
+        let (allow_success, observed_failure) = oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut stream =
+                accept_handshake(&listener, ServerType::TabletServer, &[token_api]).await;
+            serve_error(&mut stream, token_api, FlussError::NetworkException).await;
+            observed_failure.await.unwrap();
+            serve_success(
+                &mut stream,
+                token_api,
+                &GetFileSystemSecurityTokenResponse {
+                    schema: "s3".into(),
+                    token: br#"{"access_key_id":"test-key","access_key_secret":"test-secret"}"#
+                        .to_vec(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        });
+
+        manager.start();
+        let properties = tokio::time::timeout(Duration::from_secs(5), async {
+            let (properties, ()) = tokio::join!(credentials.get(), async {
+                let error = last_error.wait_for(Option::is_some).await.unwrap();
+                assert_eq!(
+                    error.as_ref().unwrap().api_error(),
+                    Some(FlussError::NetworkException)
+                );
+                allow_success.send(()).unwrap();
+            });
+            properties.unwrap()
+        })
+        .await
+        .expect("the token manager should retry within the credential wait");
+        assert_eq!(properties["access_key_id"], "test-key");
+        server.await.unwrap();
     }
 
     fn unavailable_ids(metadata: &Metadata) -> HashSet<i32> {
@@ -835,6 +949,65 @@ mod tests {
         })
         .await
         .unwrap_or_else(|_| panic!("the coordinator request did not reach {address}"))
+    }
+
+    #[tokio::test]
+    async fn partition_listing_uses_an_alive_tablet_even_after_a_failed_metadata_refresh() {
+        use crate::client::FlussAdmin;
+        use crate::proto::{GetTableInfoResponse, ListPartitionInfosResponse, PbPartitionInfo};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
+        let cluster = Arc::new(Cluster::from_metadata_response(nodes, None).unwrap());
+        let metadata = Arc::new(Metadata::new_for_test(cluster.clone()));
+        metadata
+            .unavailable_tablet_servers
+            .write()
+            .insert(cluster.get_tablet_server(1).unwrap().clone());
+        let admin = FlussAdmin::new(metadata.connections.clone(), metadata);
+
+        let server = tokio::spawn(async move {
+            let mut stream = accept_handshake(
+                &listener,
+                ServerType::TabletServer,
+                &[ApiKey::ListPartitionInfos, ApiKey::GetTable],
+            )
+            .await;
+            // A legacy response needs a second Admin read for the table's bucket count.
+            serve_success(
+                &mut stream,
+                ApiKey::ListPartitionInfos,
+                &ListPartitionInfosResponse {
+                    partitions_info: vec![PbPartitionInfo {
+                        partition_id: 42,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await;
+            serve_success(
+                &mut stream,
+                ApiKey::GetTable,
+                &GetTableInfoResponse {
+                    table_id: 1,
+                    table_json: pb_table_metadata("parts", 1, true, vec![]).table_json,
+                    ..Default::default()
+                },
+            )
+            .await;
+        });
+
+        let partitions = tokio::time::timeout(
+            Duration::from_secs(5),
+            admin.list_partition_infos(&TablePath::new("db", "parts")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(partitions[0].get_partition_id(), 42);
+        assert_eq!(partitions[0].get_bucket_count(), 4);
+        server.await.unwrap();
     }
 
     #[tokio::test]
@@ -984,40 +1157,21 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_retry_succeeds_after_retriable_failures() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let disconnects = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0;
         let started_at = tokio::time::Instant::now();
 
-        let result = Metadata::retry_bootstrap(
-            "localhost:9123",
-            {
-                let attempts = attempts.clone();
-                move || {
-                    let attempt = attempts.fetch_add(1, Ordering::SeqCst);
-                    async move {
-                        if attempt < 2 {
-                            Err(crate::rpc::RpcError::ConnectionError(
-                                "bootstrap is recovering".to_string(),
-                            )
-                            .into())
-                        } else {
-                            Ok(Cluster::default())
-                        }
-                    }
-                }
-            },
-            {
-                let disconnects = disconnects.clone();
-                move || {
-                    disconnects.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
+        let result = Metadata::retry_bootstrap("localhost:9123", || {
+            attempts += 1;
+            std::future::ready(if attempts < 3 {
+                Err(crate::rpc::RpcError::ConnectionError("bootstrap is recovering".into()).into())
+            } else {
+                Ok(())
+            })
+        })
         .await;
 
         assert!(result.is_ok());
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert_eq!(disconnects.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts, 3);
         assert_eq!(
             tokio::time::Instant::now().duration_since(started_at),
             std::time::Duration::from_millis(300)
@@ -1026,41 +1180,22 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_retry_returns_last_error_after_exhaustion() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let disconnects = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0;
         let started_at = tokio::time::Instant::now();
 
-        let result = Metadata::retry_bootstrap(
-            "localhost:9123",
-            {
-                let attempts = attempts.clone();
-                move || {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        Err::<Cluster, Error>(
-                            FlussError::RequestTimeOut
-                                .to_api_error(Some("bootstrap is recovering".to_string()))
-                                .into(),
-                        )
-                    }
-                }
-            },
-            {
-                let disconnects = disconnects.clone();
-                move || {
-                    disconnects.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
+        let result = Metadata::retry_bootstrap("localhost:9123", || {
+            attempts += 1;
+            std::future::ready(Err::<(), Error>(
+                FlussError::RequestTimeOut
+                    .to_api_error(Some("bootstrap is recovering".into()))
+                    .into(),
+            ))
+        })
         .await;
 
-        let error = match result {
-            Ok(_) => panic!("retries should be exhausted"),
-            Err(error) => error,
-        };
+        let error = result.unwrap_err();
         assert_eq!(error.api_error(), Some(FlussError::RequestTimeOut));
-        assert_eq!(attempts.load(Ordering::SeqCst), 4);
-        assert_eq!(disconnects.load(Ordering::SeqCst), 3);
+        assert_eq!(attempts, 4);
         assert_eq!(
             tokio::time::Instant::now().duration_since(started_at),
             std::time::Duration::from_millis(700)
@@ -1069,34 +1204,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn bootstrap_retry_does_not_retry_non_retriable_error() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let disconnects = Arc::new(AtomicUsize::new(0));
+        let mut attempts = 0;
 
-        let result = Metadata::retry_bootstrap(
-            "localhost:9123",
-            {
-                let attempts = attempts.clone();
-                move || {
-                    attempts.fetch_add(1, Ordering::SeqCst);
-                    async {
-                        Err::<Cluster, Error>(Error::IllegalArgument {
-                            message: "invalid bootstrap response".to_string(),
-                        })
-                    }
-                }
-            },
-            {
-                let disconnects = disconnects.clone();
-                move || {
-                    disconnects.fetch_add(1, Ordering::SeqCst);
-                }
-            },
-        )
+        let result = Metadata::retry_bootstrap("localhost:9123", || {
+            attempts += 1;
+            std::future::ready(Err::<(), Error>(Error::IllegalArgument {
+                message: "invalid bootstrap response".into(),
+            }))
+        })
         .await;
 
         assert!(matches!(result, Err(Error::IllegalArgument { .. })));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-        assert_eq!(disconnects.load(Ordering::SeqCst), 0);
+        assert_eq!(attempts, 1);
     }
 
     #[tokio::test]
@@ -1209,7 +1328,8 @@ mod tests {
         let (release_tx, release_rx) = oneshot::channel::<()>();
         // The old address holds the refresh until released, then drops it.
         let server = tokio::spawn(async move {
-            let mut stream = accept_handshake(listener, ServerType::TabletServer).await;
+            let mut stream =
+                accept_handshake(&listener, ServerType::TabletServer, &[ApiKey::MetaData]).await;
             read_request(&mut stream, ApiKey::MetaData).await;
             received_tx.send(()).unwrap();
             release_rx.await.unwrap();
@@ -1290,84 +1410,30 @@ mod tests {
         assert_eq!(error.api_error(), Some(FlussError::AuthenticateException));
     }
 
-    #[test]
-    fn parse_bootstrap_variants() {
-        // valid IP
-        let bootstraps = Metadata::parse_bootstrap_servers("127.0.0.1:8080").unwrap();
-        let addr = bootstraps[0].address.as_ref().unwrap();
-        assert_eq!(addr.ip().to_string(), "127.0.0.1");
-        assert_eq!(addr.port(), 8080);
-
-        // valid hostname
-        let bootstraps = Metadata::parse_bootstrap_servers("localhost:9090").unwrap();
-        let addr = bootstraps[0].address.as_ref().unwrap();
-        assert_eq!(addr.ip().to_string(), "127.0.0.1");
-        assert_eq!(addr.port(), 9090);
-
-        // valid IPv6 address
-        let bootstraps = Metadata::parse_bootstrap_servers("[::1]:8080").unwrap();
-        let addr = bootstraps[0].address.as_ref().unwrap();
-        assert_eq!(addr.ip().to_string(), "::1");
-        assert_eq!(addr.port(), 8080);
-
-        // invalid input: missing port is preserved as an entry-level parse error
-        let bootstraps = Metadata::parse_bootstrap_servers("localhost").unwrap();
-        assert!(bootstraps[0].address.is_err());
-
-        // invalid input: out-of-range port is preserved as an entry-level parse error
-        let bootstraps = Metadata::parse_bootstrap_servers("localhost:99999").unwrap();
-        assert!(bootstraps[0].address.is_err());
-
-        // invalid input: empty string
-        assert!(Metadata::parse_bootstrap_servers("").is_err());
-
-        // invalid input: nonsensical address is preserved as an entry-level parse error
-        let bootstraps = Metadata::parse_bootstrap_servers("invalid_address").unwrap();
-        assert!(bootstraps[0].address.is_err());
+    #[tokio::test]
+    async fn resolves_bootstrap_hostnames_and_prefers_ipv4() {
+        for (address, host) in [
+            ("127.0.0.1:8080", "127.0.0.1"),
+            ("localhost:8080", "127.0.0.1"),
+            ("[::1]:8080", "::1"),
+        ] {
+            let node = Metadata::resolve_bootstrap(address).await.unwrap();
+            assert_eq!((node.host(), node.port()), (host, 8080));
+        }
+        assert!(Metadata::resolve_bootstrap("localhost").await.is_err());
+        assert!(
+            Metadata::resolve_bootstrap("localhost:99999")
+                .await
+                .is_err()
+        );
     }
 
     #[test]
-    fn parse_bootstrap_accepts_comma_separated_servers() {
-        let bootstraps =
-            Metadata::parse_bootstrap_servers("127.0.0.1:8080, localhost:9090, [::1]:7070")
-                .unwrap();
-
-        assert_eq!(bootstraps.len(), 3);
-        let first = bootstraps[0].address.as_ref().unwrap();
-        assert_eq!(first.ip().to_string(), "127.0.0.1");
-        assert_eq!(first.port(), 8080);
-        let second = bootstraps[1].address.as_ref().unwrap();
-        assert_eq!(second.ip().to_string(), "127.0.0.1");
-        assert_eq!(second.port(), 9090);
-        let third = bootstraps[2].address.as_ref().unwrap();
-        assert_eq!(third.ip().to_string(), "::1");
-        assert_eq!(third.port(), 7070);
-    }
-
-    #[test]
-    fn parse_bootstrap_preserves_later_entries_when_one_entry_is_unresolvable() {
-        let bootstraps =
-            Metadata::parse_bootstrap_servers("invalid.invalid:8080, 127.0.0.1:9090").unwrap();
-
-        assert_eq!(bootstraps.len(), 2);
-        assert!(bootstraps[0].address.is_err());
-        let addr = bootstraps[1].address.as_ref().unwrap();
-        assert_eq!(addr.ip().to_string(), "127.0.0.1");
-        assert_eq!(addr.port(), 9090);
-    }
-
-    #[test]
-    fn parse_bootstrap_ignores_empty_comma_separated_entries() {
-        let bootstraps =
-            Metadata::parse_bootstrap_servers("127.0.0.1:8080, , localhost:9090,").unwrap();
-
-        assert_eq!(bootstraps.len(), 2);
-        assert_eq!(bootstraps[0].raw, "127.0.0.1:8080");
-        assert_eq!(bootstraps[1].raw, "localhost:9090");
-    }
-
-    #[test]
-    fn parse_bootstrap_rejects_config_without_servers() {
-        assert!(Metadata::parse_bootstrap_servers(" , ").is_err());
+    fn bootstrap_list_ignores_empty_entries_and_rejects_an_empty_list() {
+        assert_eq!(
+            Metadata::bootstrap_addresses("127.0.0.1:8080, ,localhost:9090,").unwrap(),
+            ["127.0.0.1:8080", "localhost:9090"]
+        );
+        assert!(Metadata::bootstrap_addresses(" , ").is_err());
     }
 }

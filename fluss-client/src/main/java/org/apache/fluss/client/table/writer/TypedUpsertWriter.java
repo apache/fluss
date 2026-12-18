@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.row.InternalRow;
 
 import java.util.concurrent.CompletableFuture;
 
@@ -37,6 +38,16 @@ public interface TypedUpsertWriter<T> extends TableWriter {
      * @return A {@link CompletableFuture} that always returns upsert result when complete normally.
      */
     CompletableFuture<UpsertResult> upsert(T record);
+
+    /**
+     * Retract the record's contribution from an aggregation table.
+     *
+     * @param record the record whose contribution is retracted
+     * @return the retract result when the operation completes
+     * @see UpsertWriter#retract(InternalRow)
+     * @since 1.1
+     */
+    CompletableFuture<RetractResult> retract(T record);
 
     /**
      * Delete a certain record from the Fluss table. The input must contain the primary key fields.

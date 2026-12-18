@@ -41,7 +41,9 @@ import org.apache.fluss.flink.lake.LakeFlinkCatalog;
 import org.apache.fluss.flink.procedure.FlussProcedureContext;
 import org.apache.fluss.flink.procedure.ProcedureManager;
 import org.apache.fluss.flink.utils.CatalogExceptionUtils;
+import org.apache.fluss.flink.utils.FlinkAggFunctionParser;
 import org.apache.fluss.flink.utils.FlinkConversions;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -115,6 +117,7 @@ import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
 import static org.apache.flink.util.Preconditions.checkArgument;
 import static org.apache.fluss.config.ConfigOptions.BOOTSTRAP_SERVERS;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ALTER_DISALLOW_OPTIONS;
+import static org.apache.fluss.flink.FlinkConnectorOptions.SECONDARY_INDEX_PREFIX;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.supportIndex;
 import static org.apache.fluss.flink.adapter.SchemaAdapter.withIndex;
 import static org.apache.fluss.flink.utils.CatalogExceptionUtils.isPartitionAlreadyExists;
@@ -139,6 +142,7 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlussDatabase;
 public class FlinkCatalog extends AbstractCatalog {
 
     public static final String LAKE_TABLE_SPLITTER = "$lake";
+    public static final String STREAM_TABLE_SUFFIX = "$stream";
     public static final String CHANGELOG_TABLE_SUFFIX = "$changelog";
     public static final String BINLOG_TABLE_SUFFIX = "$binlog";
     public static final String BUCKETS_TABLE_SUFFIX = "$buckets";
@@ -150,12 +154,16 @@ public class FlinkCatalog extends AbstractCatalog {
     static final String LAKE_TABLE_NAME_OPTION =
             FLUSS_CONF_PREFIX + ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key();
 
+    static final String LAKE_TABLE_BRANCH_OPTION =
+            FLUSS_CONF_PREFIX + ConfigOptions.TABLE_DATALAKE_BRANCH.key();
+
     protected final ClassLoader classLoader;
 
     protected final String catalogName;
     protected final String defaultDatabase;
     protected final String bootstrapServers;
     protected final Map<String, String> securityConfigs;
+    private final Map<String, String> fileSystemConfigs;
     protected final LakeFlinkCatalog lakeFlinkCatalog;
     protected volatile Map<String, String> lakeCatalogProperties;
     protected final Supplier<Map<String, String>> lakeCatalogPropertiesSupplier;
@@ -197,6 +205,27 @@ public class FlinkCatalog extends AbstractCatalog {
                 classLoader,
                 securityConfigs,
                 lakeCatalogPropertiesSupplier,
+                Collections.emptyMap(),
+                new LakeFlinkCatalog(name, classLoader));
+    }
+
+    /** Creates a catalog with explicit filesystem configuration for its client and procedures. */
+    public FlinkCatalog(
+            String name,
+            String defaultDatabase,
+            String bootstrapServers,
+            ClassLoader classLoader,
+            Map<String, String> securityConfigs,
+            Supplier<Map<String, String>> lakeCatalogPropertiesSupplier,
+            Map<String, String> fileSystemConfigs) {
+        this(
+                name,
+                defaultDatabase,
+                bootstrapServers,
+                classLoader,
+                securityConfigs,
+                lakeCatalogPropertiesSupplier,
+                fileSystemConfigs,
                 new LakeFlinkCatalog(name, classLoader));
     }
 
@@ -209,12 +238,33 @@ public class FlinkCatalog extends AbstractCatalog {
             Map<String, String> securityConfigs,
             Supplier<Map<String, String>> lakeCatalogPropertiesSupplier,
             LakeFlinkCatalog lakeFlinkCatalog) {
+        this(
+                name,
+                defaultDatabase,
+                bootstrapServers,
+                classLoader,
+                securityConfigs,
+                lakeCatalogPropertiesSupplier,
+                Collections.emptyMap(),
+                lakeFlinkCatalog);
+    }
+
+    private FlinkCatalog(
+            String name,
+            String defaultDatabase,
+            String bootstrapServers,
+            ClassLoader classLoader,
+            Map<String, String> securityConfigs,
+            Supplier<Map<String, String>> lakeCatalogPropertiesSupplier,
+            Map<String, String> fileSystemConfigs,
+            LakeFlinkCatalog lakeFlinkCatalog) {
         super(name, defaultDatabase);
         this.catalogName = name;
         this.defaultDatabase = defaultDatabase;
         this.bootstrapServers = bootstrapServers;
         this.classLoader = classLoader;
         this.securityConfigs = securityConfigs;
+        this.fileSystemConfigs = Collections.unmodifiableMap(new HashMap<>(fileSystemConfigs));
         this.lakeCatalogPropertiesSupplier = lakeCatalogPropertiesSupplier;
         this.lakeFlinkCatalog = lakeFlinkCatalog;
     }
@@ -455,7 +505,7 @@ public class FlinkCatalog extends AbstractCatalog {
             return getVirtualBucketsTable(objectPath);
         }
 
-        TablePath tablePath = toTablePath(objectPath);
+        TablePath tablePath = toPhysicalTablePath(objectPath);
         try {
             TableInfo tableInfo;
             // table name contains $lake, means to read from datalake
@@ -476,7 +526,11 @@ public class FlinkCatalog extends AbstractCatalog {
                 }
                 TablePath lakeTablePath = tableInfo.getLakeTablePath();
                 String lakeObjectName =
-                        resolveToLakeObjectName(lakeTablePath.getTableName(), tableName);
+                        resolveToLakeObjectName(
+                                lakeTablePath.getTableName(),
+                                tableName,
+                                tableInfo.getTableConfig().getDataLakeFormat().orElse(null),
+                                tableInfo.getTableConfig().getDataLakeBranch().orElse(null));
 
                 CatalogBaseTable lakeTable =
                         getLakeTable(
@@ -484,7 +538,11 @@ public class FlinkCatalog extends AbstractCatalog {
                                 lakeObjectName,
                                 tableInfo.getProperties(),
                                 getLakeCatalogProperties());
-                return withResolvedLakeTablePath(lakeTable, flussTablePath, lakeTablePath);
+                return withResolvedLakeTablePath(
+                        lakeTable,
+                        flussTablePath,
+                        lakeTablePath,
+                        tableInfo.getTableConfig().getDataLakeBranch().orElse(null));
             } else {
                 tableInfo = admin.getTableInfo(tablePath).get();
             }
@@ -534,7 +592,10 @@ public class FlinkCatalog extends AbstractCatalog {
      * lake table name is provided, the Fluss table name before {@code $lake} is used.
      */
     static String resolveToLakeObjectName(
-            @Nullable String mappedLakeTableName, String flinkObjectName) {
+            @Nullable String mappedLakeTableName,
+            String flinkObjectName,
+            @Nullable DataLakeFormat lakeFormat,
+            @Nullable String branch) {
         int splitterIndex = flinkObjectName.indexOf(LAKE_TABLE_SPLITTER);
         if (splitterIndex < 0) {
             // Already a physical lake object name, such as "orders" or "orders$snapshots".
@@ -546,6 +607,8 @@ public class FlinkCatalog extends AbstractCatalog {
                 mappedLakeTableName == null
                         ? flinkObjectName.substring(0, splitterIndex)
                         : mappedLakeTableName;
+        resolvedLakeTableName =
+                LakeFlinkCatalog.resolveTableName(lakeFormat, resolvedLakeTableName, branch);
 
         // Keep everything after "$lake": "orders$lake$snapshots" becomes "orders$snapshots".
         String suffixAfterLakeSplitter =
@@ -565,8 +628,12 @@ public class FlinkCatalog extends AbstractCatalog {
     }
 
     private static CatalogBaseTable withResolvedLakeTablePath(
-            CatalogBaseTable lakeTable, TablePath flussTablePath, TablePath lakeTablePath) {
-        if (!(lakeTable instanceof CatalogTable) || lakeTablePath.equals(flussTablePath)) {
+            CatalogBaseTable lakeTable,
+            TablePath flussTablePath,
+            TablePath lakeTablePath,
+            @Nullable String branch) {
+        if (!(lakeTable instanceof CatalogTable)
+                || (lakeTablePath.equals(flussTablePath) && branch == null)) {
             return lakeTable;
         }
 
@@ -575,6 +642,11 @@ public class FlinkCatalog extends AbstractCatalog {
         // path as the source of truth for factory identifier resolution.
         options.put(LAKE_TABLE_DATABASE_NAME_OPTION, lakeTablePath.getDatabaseName());
         options.put(LAKE_TABLE_NAME_OPTION, lakeTablePath.getTableName());
+        if (branch == null) {
+            options.remove(LAKE_TABLE_BRANCH_OPTION);
+        } else {
+            options.put(LAKE_TABLE_BRANCH_OPTION, branch);
+        }
         return ((CatalogTable) lakeTable).copy(options);
     }
 
@@ -675,7 +747,10 @@ public class FlinkCatalog extends AbstractCatalog {
             } else if (change instanceof TableChange.ResetOption) {
                 key = ((TableChange.ResetOption) change).getKey();
             }
-            if (key != null && ALTER_DISALLOW_OPTIONS.contains(key)) {
+            if (key != null
+                    && (ALTER_DISALLOW_OPTIONS.contains(key)
+                            || FlinkAggFunctionParser.isIgnoreRetractOption(key)
+                            || key.startsWith(SECONDARY_INDEX_PREFIX))) {
                 throw new CatalogException(
                         "The option '" + key + "' is not supported to alter yet.");
             }
@@ -1000,13 +1075,11 @@ public class FlinkCatalog extends AbstractCatalog {
     }
 
     /**
-     * Converts an {@link ObjectPath} to a physical {@link TablePath}, stripping any virtual table
-     * suffix ({@code $changelog}, {@code $binlog}, or {@code $buckets}) if present. This is needed
-     * because virtual tables are resolved from their base table.
+     * Resolves the physical {@link TablePath} for a virtual table or a {@code $stream} read of the
+     * base table.
      */
     private TablePath toPhysicalTablePath(ObjectPath objectPath) {
         String tableName = objectPath.getObjectName();
-        // Strip virtual table suffixes to get the base physical table name
         if (tableName.contains(LAKE_TABLE_SPLITTER)) {
             return TablePath.of(objectPath.getDatabaseName(), tableName);
         } else if (tableName.endsWith(CHANGELOG_TABLE_SUFFIX)) {
@@ -1016,6 +1089,8 @@ public class FlinkCatalog extends AbstractCatalog {
             tableName = tableName.substring(0, tableName.length() - BINLOG_TABLE_SUFFIX.length());
         } else if (tableName.endsWith(BUCKETS_TABLE_SUFFIX)) {
             tableName = tableName.substring(0, tableName.length() - BUCKETS_TABLE_SUFFIX.length());
+        } else if (tableName.endsWith(STREAM_TABLE_SUFFIX)) {
+            tableName = tableName.substring(0, tableName.length() - STREAM_TABLE_SUFFIX.length());
         }
         return TablePath.of(objectPath.getDatabaseName(), tableName);
     }
@@ -1023,6 +1098,11 @@ public class FlinkCatalog extends AbstractCatalog {
     /** Returns whether the given path refers to a read-only Fluss virtual table. */
     private static boolean isVirtualTable(ObjectPath objectPath) {
         return isVirtualTableName(objectPath.getObjectName());
+    }
+
+    /** Returns whether the name explicitly selects the Fluss side of a table. */
+    static boolean isStreamTableName(String tableName) {
+        return !tableName.contains(LAKE_TABLE_SPLITTER) && tableName.endsWith(STREAM_TABLE_SUFFIX);
     }
 
     static boolean isVirtualTableName(String tableName) {
@@ -1087,10 +1167,12 @@ public class FlinkCatalog extends AbstractCatalog {
         return lakeCatalogProperties;
     }
 
-    private Configuration getFlussConfiguration() {
+    @VisibleForTesting
+    Configuration getFlussConfiguration() {
         Map<String, String> flussConfigs = new HashMap<>();
         flussConfigs.put(ConfigOptions.BOOTSTRAP_SERVERS.key(), bootstrapServers);
         flussConfigs.putAll(securityConfigs);
+        flussConfigs.putAll(fileSystemConfigs);
         return Configuration.fromMap(flussConfigs);
     }
 

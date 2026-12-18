@@ -19,12 +19,13 @@ package org.apache.fluss.flink.source;
 
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.table.getter.PartitionGetter;
+import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.adapter.SupportsExpressionPushDownAdapter;
 import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter;
-import org.apache.fluss.flink.adapter.SupportsLookupCustomShuffleAdapter.InputDataPartitionerAdapter;
 import org.apache.fluss.flink.row.FlinkAsFlussRow;
 import org.apache.fluss.flink.source.deserializer.RowDataDeserializationSchema;
 import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
@@ -123,7 +124,8 @@ public class FlinkTableSource
                 SupportsLimitPushDown,
                 SupportsAggregatePushDown,
                 SupportsWatermarkPushDown,
-                SupportsLookupCustomShuffleAdapter {
+                SupportsLookupCustomShuffleAdapter,
+                SupportsExpressionPushDownAdapter {
 
     public static final Logger LOG = LoggerFactory.getLogger(FlinkTableSource.class);
 
@@ -149,7 +151,7 @@ public class FlinkTableSource
 
     private final long scanPartitionDiscoveryIntervalMs;
     private final int splitPerAssignmentBatchSize;
-    private final boolean isDataLakeEnabled;
+    private final boolean lakeUnionReadEnabled;
     private final LeaseContext leaseContext;
 
     @Nullable private final MergeEngineType mergeEngineType;
@@ -165,6 +167,7 @@ public class FlinkTableSource
 
     // projection push down
     @Nullable private int[] projectedFields;
+    @Nullable private ScanProjection[] variantProjections;
 
     @Nullable private GenericRowData singleRowFilter;
 
@@ -187,138 +190,7 @@ public class FlinkTableSource
     /** Custom partitioner prepared for the current lookup runtime provider. */
     @Nullable private InputDataPartitionerAdapter lookupInputPartitioner;
 
-    public FlinkTableSource(
-            TablePath tablePath,
-            Configuration flussConfig,
-            TableConfig tableConfig,
-            org.apache.flink.table.types.logical.RowType tableOutputType,
-            int[] primaryKeyIndexes,
-            int[] bucketKeyIndexes,
-            int[] partitionKeyIndexes,
-            boolean streaming,
-            FlinkConnectorOptionsUtils.StartupOptions startupOptions,
-            boolean lookupAsync,
-            boolean insertIfNotExists,
-            @Nullable LookupCache cache,
-            long scanPartitionDiscoveryIntervalMs,
-            boolean isDataLakeEnabled,
-            @Nullable MergeEngineType mergeEngineType,
-            Map<String, String> tableOptions,
-            LeaseContext leaseContext) {
-        this(
-                tablePath,
-                flussConfig,
-                tableConfig,
-                tableOutputType,
-                primaryKeyIndexes,
-                bucketKeyIndexes,
-                partitionKeyIndexes,
-                streaming,
-                startupOptions,
-                FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
-                lookupAsync,
-                insertIfNotExists,
-                cache,
-                scanPartitionDiscoveryIntervalMs,
-                FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
-                isDataLakeEnabled,
-                mergeEngineType,
-                tableOptions,
-                leaseContext);
-    }
-
-    /**
-     * Creates a table source with the legacy default bounded options.
-     *
-     * @deprecated Use the constructor that explicitly accepts bounded options.
-     */
-    @Deprecated
-    public FlinkTableSource(
-            TablePath tablePath,
-            Configuration flussConfig,
-            TableConfig tableConfig,
-            org.apache.flink.table.types.logical.RowType tableOutputType,
-            int[] primaryKeyIndexes,
-            int[] bucketKeyIndexes,
-            int[] partitionKeyIndexes,
-            boolean streaming,
-            FlinkConnectorOptionsUtils.StartupOptions startupOptions,
-            boolean lookupAsync,
-            boolean insertIfNotExists,
-            @Nullable LookupCache cache,
-            long scanPartitionDiscoveryIntervalMs,
-            int splitPerAssignmentBatchSize,
-            boolean isDataLakeEnabled,
-            @Nullable MergeEngineType mergeEngineType,
-            Map<String, String> tableOptions,
-            LeaseContext leaseContext) {
-        this(
-                tablePath,
-                flussConfig,
-                tableConfig,
-                tableOutputType,
-                primaryKeyIndexes,
-                bucketKeyIndexes,
-                partitionKeyIndexes,
-                streaming,
-                startupOptions,
-                FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
-                lookupAsync,
-                insertIfNotExists,
-                cache,
-                scanPartitionDiscoveryIntervalMs,
-                splitPerAssignmentBatchSize,
-                isDataLakeEnabled,
-                mergeEngineType,
-                tableOptions,
-                leaseContext);
-    }
-
-    public FlinkTableSource(
-            TablePath tablePath,
-            Configuration flussConfig,
-            TableConfig tableConfig,
-            org.apache.flink.table.types.logical.RowType tableOutputType,
-            int[] primaryKeyIndexes,
-            int[] bucketKeyIndexes,
-            int[] partitionKeyIndexes,
-            boolean streaming,
-            FlinkConnectorOptionsUtils.StartupOptions startupOptions,
-            FlinkConnectorOptionsUtils.BoundedOptions boundedOptions,
-            boolean lookupAsync,
-            boolean insertIfNotExists,
-            @Nullable LookupCache cache,
-            long scanPartitionDiscoveryIntervalMs,
-            int splitPerAssignmentBatchSize,
-            boolean isDataLakeEnabled,
-            @Nullable MergeEngineType mergeEngineType,
-            Map<String, String> tableOptions,
-            LeaseContext leaseContext) {
-        this(
-                tablePath,
-                flussConfig,
-                tableConfig,
-                tableOutputType,
-                primaryKeyIndexes,
-                bucketKeyIndexes,
-                partitionKeyIndexes,
-                streaming,
-                startupOptions,
-                boundedOptions,
-                lookupAsync,
-                insertIfNotExists,
-                cache,
-                cache == null
-                        ? LookupOptions.LookupCacheType.NONE
-                        : LookupOptions.LookupCacheType.PARTIAL,
-                scanPartitionDiscoveryIntervalMs,
-                splitPerAssignmentBatchSize,
-                isDataLakeEnabled,
-                mergeEngineType,
-                tableOptions,
-                leaseContext);
-    }
-
+    /** Creates a source with optional lake union reads. */
     public FlinkTableSource(
             TablePath tablePath,
             Configuration flussConfig,
@@ -336,7 +208,7 @@ public class FlinkTableSource
             LookupOptions.LookupCacheType lookupCacheType,
             long scanPartitionDiscoveryIntervalMs,
             int splitPerAssignmentBatchSize,
-            boolean isDataLakeEnabled,
+            boolean lakeUnionReadEnabled,
             @Nullable MergeEngineType mergeEngineType,
             Map<String, String> tableOptions,
             LeaseContext leaseContext) {
@@ -358,13 +230,13 @@ public class FlinkTableSource
 
         this.scanPartitionDiscoveryIntervalMs = scanPartitionDiscoveryIntervalMs;
         this.splitPerAssignmentBatchSize = splitPerAssignmentBatchSize;
-        this.isDataLakeEnabled = isDataLakeEnabled;
+        this.lakeUnionReadEnabled = lakeUnionReadEnabled;
         this.leaseContext = leaseContext;
         this.mergeEngineType = mergeEngineType;
         this.tableOptions = tableOptions;
         // A FULL lookup reads Fluss snapshots and logs, without requiring a lake reader plugin.
         // Defer creating the lake source until this instance is actually used for a full scan.
-        if (isDataLakeEnabled && lookupCacheType != LookupOptions.LookupCacheType.FULL) {
+        if (lakeUnionReadEnabled && lookupCacheType != LookupOptions.LookupCacheType.FULL) {
             this.lakeSource =
                     checkNotNull(
                             createLakeSource(tablePath, tableOptions),
@@ -394,7 +266,7 @@ public class FlinkTableSource
         this.lookupCacheType = source.lookupCacheType;
         this.scanPartitionDiscoveryIntervalMs = source.scanPartitionDiscoveryIntervalMs;
         this.splitPerAssignmentBatchSize = source.splitPerAssignmentBatchSize;
-        this.isDataLakeEnabled = source.isDataLakeEnabled;
+        this.lakeUnionReadEnabled = source.lakeUnionReadEnabled;
         this.leaseContext = source.leaseContext;
         this.mergeEngineType = source.mergeEngineType;
         this.tableConfig = source.tableConfig;
@@ -403,6 +275,8 @@ public class FlinkTableSource
         this.producedDataType = source.producedDataType;
         this.projectedFields =
                 source.projectedFields == null ? null : source.projectedFields.clone();
+        this.variantProjections =
+                source.variantProjections == null ? null : source.variantProjections.clone();
         this.singleRowFilter = copyGenericRowData(source.singleRowFilter);
         this.selectRowCount = source.selectRowCount;
         this.limit = source.limit;
@@ -482,8 +356,9 @@ public class FlinkTableSource
 
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
-        // handle single row filter scan
-        if (singleRowFilter != null || limit > 0 || selectRowCount) {
+        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
+        boolean pushDownLimit = limit > 0 && variantProjections == null;
+        if (singleRowFilter != null || pushDownLimit || selectRowCount) {
             Collection<RowData> results;
             if (singleRowFilter != null) {
                 results =
@@ -493,8 +368,9 @@ public class FlinkTableSource
                                 flussConfig,
                                 tableOutputType,
                                 primaryKeyIndexes,
-                                projectedFields);
-            } else if (limit > 0) {
+                                projectedFields,
+                                lakeUnionReadEnabled);
+            } else if (pushDownLimit) {
                 results =
                         PushdownUtils.limitScan(
                                 tablePath, flussConfig, tableOutputType, projectedFields, limit);
@@ -522,7 +398,11 @@ public class FlinkTableSource
         }
 
         // handle normal scan
-        RowType flussRowType = FlinkConversions.toFlussRowType(tableOutputType);
+        RowType flussRowType =
+                FlinkConversions.toFlussRowType(
+                        variantProjections == null
+                                ? tableOutputType
+                                : (org.apache.flink.table.types.logical.RowType) producedDataType);
         if (projectedFields != null) {
             flussRowType = flussRowType.project(projectedFields);
         }
@@ -537,7 +417,7 @@ public class FlinkTableSource
                 break;
             case FULL:
                 offsetsInitializer = OffsetsInitializer.full();
-                enableLakeSource = isDataLakeEnabled;
+                enableLakeSource = lakeUnionReadEnabled;
                 if (enableLakeSource) {
                     initializeLakeSource();
                 }
@@ -546,6 +426,11 @@ public class FlinkTableSource
                 offsetsInitializer =
                         OffsetsInitializer.timestamp(startupOptions.startupTimestampMs);
                 break;
+            case GROUP_OFFSETS:
+                offsetsInitializer =
+                        OffsetsInitializer.committed(
+                                startupOptions.groupId, startupOptions.consumerOffsetReset);
+                break;
             default:
                 throw new IllegalArgumentException(
                         "Unsupported startup mode: " + startupOptions.startupMode);
@@ -553,14 +438,20 @@ public class FlinkTableSource
 
         OffsetsInitializer stoppingOffsetsInitializer = createStoppingOffsetsInitializer();
 
+        Configuration sourceConf = new Configuration(flussConfig);
+        if (!lakeUnionReadEnabled) {
+            // Fluss-only reads must not subscribe to the shared historical partition.
+            sourceConf.set(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, false);
+        }
         FlinkSource<RowData> source =
                 new FlinkSource<>(
-                        flussConfig,
+                        sourceConf,
                         tablePath,
                         hasPrimaryKey(),
                         isPartitioned(),
                         flussRowType,
                         projectedFields,
+                        variantProjections,
                         logRecordBatchFilter,
                         offsetsInitializer,
                         stoppingOffsetsInitializer,
@@ -573,7 +464,8 @@ public class FlinkTableSource
                         streaming,
                         partitionFilters,
                         enableLakeSource ? lakeSource : null,
-                        leaseContext);
+                        leaseContext,
+                        FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(tableOptions));
 
         if (!streaming) {
             // return a bounded source provide to make planner happy,
@@ -664,7 +556,7 @@ public class FlinkTableSource
                                 FlinkConnectorOptions.ScanStartupMode.FULL));
             }
         }
-        if (isDataLakeEnabled
+        if (lakeUnionReadEnabled
                 && startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -679,6 +571,10 @@ public class FlinkTableSource
 
     @Override
     public LookupRuntimeProvider getLookupRuntimeProvider(LookupContext context) {
+        if (variantProjections != null) {
+            throw new UnsupportedOperationException(
+                    "Variant expression pushdown only supports log scans, not lookups.");
+        }
         if (lookupCacheType == LookupOptions.LookupCacheType.FULL) {
             this.lookupInputPartitioner = null;
             validateFullCacheLookup(context);
@@ -716,7 +612,8 @@ public class FlinkTableSource
                             tableOutputType,
                             lookupNormalizer,
                             projectedFields,
-                            insertIfNotExists);
+                            insertIfNotExists,
+                            lakeUnionReadEnabled);
             if (cache != null) {
                 return PartialCachingAsyncLookupProvider.of(asyncLookupFunction, cache);
             } else {
@@ -730,7 +627,8 @@ public class FlinkTableSource
                             tableOutputType,
                             lookupNormalizer,
                             projectedFields,
-                            insertIfNotExists);
+                            insertIfNotExists,
+                            lakeUnionReadEnabled);
             if (cache != null) {
                 return PartialCachingLookupProvider.of(lookupFunction, cache);
             } else {
@@ -811,8 +709,39 @@ public class FlinkTableSource
     }
 
     @Override
+    public List<ResolvedExpression> applyExpressions(List<ResolvedExpression> expressions) {
+        // Snapshot and lake readers cannot produce these synthetic fields.
+        // An installed watermark strategy may still reference the original field positions.
+        if (hasPrimaryKey()
+                || lakeUnionReadEnabled
+                || selectRowCount
+                || watermarkStrategy != null
+                || projectedFields != null
+                || variantProjections != null) {
+            return expressions;
+        }
+        VariantProjectionPushDown.Result result =
+                VariantProjectionPushDown.apply(
+                        expressions, tableOutputType, this::isVariantFieldAccess);
+        if (result == null) {
+            return expressions;
+        }
+        variantProjections = result.projections;
+        producedDataType = result.outputType;
+        return result.expressions;
+    }
+
+    @Override
     public void applyProjection(int[][] projectedFields, DataType producedDataType) {
-        this.projectedFields = Arrays.stream(projectedFields).mapToInt(value -> value[0]).toArray();
+        if (variantProjections == null) {
+            this.projectedFields =
+                    Arrays.stream(projectedFields).mapToInt(value -> value[0]).toArray();
+        } else {
+            variantProjections =
+                    Arrays.stream(projectedFields)
+                            .map(path -> variantProjections[path[0]])
+                            .toArray(ScanProjection[]::new);
+        }
         this.producedDataType = producedDataType.getLogicalType();
         if (lakeSource != null) {
             lakeSource.withProject(projectedFields);
@@ -826,6 +755,9 @@ public class FlinkTableSource
 
     @Override
     public Result applyFilters(List<ResolvedExpression> filters) {
+        if (variantProjections != null) {
+            return Result.of(Collections.emptyList(), filters);
+        }
 
         List<ResolvedExpression> acceptedFilters = new ArrayList<>();
         List<ResolvedExpression> remainingFilters = new ArrayList<>();
@@ -889,8 +821,8 @@ public class FlinkTableSource
                         remainingFilters.add(filter);
                     } else {
                         acceptedFilters.add(filter);
+                        converted.add(p);
                     }
-                    converted.add(p);
                 } else {
                     remainingFilters.add(filter);
                 }
@@ -911,7 +843,7 @@ public class FlinkTableSource
             // Lake pushdown only contributes extra accepted filters; see
             // pushdownLakeFilters(...) for why remainingFilters must stay unchanged.
             pushdownLakeFilters(filters, acceptedFilters);
-        } else if (isDataLakeEnabled) {
+        } else if (lakeUnionReadEnabled) {
             // Projection and filters may be pushed before the planner chooses lookup versus scan.
             deferredLakeFilters = new ArrayList<>(filters);
         }
@@ -1016,13 +948,14 @@ public class FlinkTableSource
             DataType dataType) {
         // Only supports global count when an exact row count is available.
         if (streaming
+                || variantProjections != null
                 || aggregateExpressions.size() != 1
                 || groupingSets.size() > 1
                 || (groupingSets.size() == 1 && groupingSets.get(0).length > 0)
                 // The count pushdown feature is not supported when the data lake is enabled.
                 // Otherwise, it'll cause miss count data in lake. But In the future, we can push
                 // down count into lake.
-                || isDataLakeEnabled
+                || lakeUnionReadEnabled
                 || (hasPrimaryKey() && tableConfig.getKvTTL().isPresent())) {
             return false;
         }
@@ -1073,6 +1006,8 @@ public class FlinkTableSource
                 new FlinkConnectorOptionsUtils.StartupOptions();
         copy.startupMode = startupOptions.startupMode;
         copy.startupTimestampMs = startupOptions.startupTimestampMs;
+        copy.groupId = startupOptions.groupId;
+        copy.consumerOffsetReset = startupOptions.consumerOffsetReset;
         return copy;
     }
 
@@ -1100,7 +1035,7 @@ public class FlinkTableSource
     }
 
     private boolean lookupCoversAllData(GenericRowData lookupRow) {
-        if (!isDataLakeEnabled || !isPartitioned()) {
+        if (!lakeUnionReadEnabled || !isPartitioned()) {
             return true;
         }
         // TODO: drop this gate once FIP-28 lets the lookup path read expired partitions from the

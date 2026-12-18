@@ -65,6 +65,10 @@ Fluss supports all Iceberg-compatible catalog types:
 - `nessie` - Nessie catalog
 - `jdbc` - JDBC catalog
 
+:::note
+Fluss does not support server-side scan planning. A REST catalog whose configuration requires it (`scan-planning-mode=server`) fails when Fluss creates it. If the REST server only sets it as a default, set `datalake.iceberg.scan-planning-mode: client`. If the server enforces it as an override, change the REST server configuration.
+:::
+
 **Custom Catalog Implementation:**
 For other catalog types, you can use:
 ```yaml
@@ -187,6 +191,13 @@ If you are using remote storage, download the corresponding Fluss filesystem JAR
 ##### 3. Iceberg Lake Connector
 - **Fluss Lake Iceberg**: Put [fluss-lake-iceberg-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-iceberg/$FLUSS_VERSION$/fluss-lake-iceberg-$FLUSS_VERSION$.jar) into `${FLINK_HOME}/lib`
 - For Iceberg 1.12, put [fluss-lake-iceberg-1.12-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-iceberg-1.12/$FLUSS_VERSION$/fluss-lake-iceberg-1.12-$FLUSS_VERSION$.jar) into `${FLINK_HOME}/lib` instead, and run the Flink cluster on Java 17 or later. Any Iceberg JARs you add, such as `iceberg-flink-runtime` or `iceberg-aws`, must then also be version `1.12.0`.
+
+Iceberg publishes its Flink connector for some Flink versions only, so pick the plugin that matches your Flink version:
+
+| Iceberg plugin     | Flink versions |
+|--------------------|----------------|
+| `1.10.1` (default) | 1.19, 1.20     |
+| `1.12.0`           | 1.20, 2.2, 2.3 |
 
 ##### 4. Iceberg Catalog Dependencies
 Put the JARs required by your Iceberg Catalog into `${FLINK_HOME}/lib`.

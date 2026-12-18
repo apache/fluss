@@ -99,8 +99,8 @@ public interface Upsert {
 
     /**
      * Create a new {@link UpsertWriter} using {@code InternalRow} with the optional {@link
-     * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert and delete
-     * data to a Primary Key Table.
+     * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert, retract,
+     * and delete data in a Primary Key Table.
      */
     UpsertWriter createWriter();
 

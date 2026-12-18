@@ -31,6 +31,7 @@ import org.apache.fluss.flink.source.ChangelogFlinkTableSource;
 import org.apache.fluss.flink.source.FlinkTableSource;
 import org.apache.fluss.flink.source.reader.LeaseContext;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.TablePath;
 
@@ -38,6 +39,8 @@ import org.apache.flink.api.common.RuntimeExecutionMode;
 import org.apache.flink.configuration.ConfigOption;
 import org.apache.flink.configuration.ExecutionOptions;
 import org.apache.flink.configuration.ReadableConfig;
+import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.api.config.ExecutionConfigOptions.UpsertMaterialize;
 import org.apache.flink.table.api.config.TableConfigOptions;
 import org.apache.flink.table.catalog.ObjectIdentifier;
 import org.apache.flink.table.catalog.ResolvedCatalogTable;
@@ -61,10 +64,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
+import static org.apache.flink.table.api.config.ExecutionConfigOptions.TABLE_EXEC_SINK_UPSERT_MATERIALIZE;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_FORMAT;
 import static org.apache.fluss.config.ConfigOptions.TABLE_DELETE_BEHAVIOR;
 import static org.apache.fluss.config.FlussConfigUtils.CLIENT_PREFIX;
 import static org.apache.fluss.config.FlussConfigUtils.TABLE_PREFIX;
+import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_BRANCH_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_DATABASE_NAME_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_NAME_OPTION;
 import static org.apache.fluss.flink.catalog.FlinkCatalog.LAKE_TABLE_SPLITTER;
@@ -92,7 +97,9 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         if (tableName.contains(LAKE_TABLE_SPLITTER)) {
             ObjectIdentifier lakeIdentifier =
                     resolveToLakeIdentifier(
-                            tableIdentifier, context.getCatalogTable().getOptions());
+                            tableIdentifier,
+                            context.getCatalogTable().getOptions(),
+                            lakeFlinkCatalog.getLakeFormat());
             lakeTableFactory = mayInitLakeTableFactory();
             return lakeTableFactory.createDynamicTableSource(context, lakeIdentifier);
         }
@@ -154,8 +161,26 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOptions.get(FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE);
 
         LeaseContext leaseContext = LeaseContext.fromConf(tableOptions);
+        boolean streamTable = FlinkCatalog.isStreamTableName(tableName);
+        boolean lakeUnionReadEnabled =
+                !streamTable
+                        && tableOptions.get(toFlinkOption(ConfigOptions.TABLE_DATALAKE_ENABLED));
+        TablePath sourceTablePath = toFlussTablePath(tableIdentifier);
+        if (streamTable) {
+            sourceTablePath =
+                    TablePath.of(
+                            tableIdentifier.getDatabaseName(),
+                            tableName.substring(
+                                    0,
+                                    tableName.length()
+                                            - FlinkCatalog.STREAM_TABLE_SUFFIX.length()));
+            if (tableOptions.get(FlinkConnectorOptions.LOOKUP_INSERT_IF_NOT_EXISTS)) {
+                throw new UnsupportedOperationException(
+                        "lookup.insert-if-not-exists is not supported for read-only $stream tables.");
+            }
+        }
         return new FlinkTableSource(
-                toFlussTablePath(context.getObjectIdentifier()),
+                sourceTablePath,
                 toFlussClientConfig(
                         context.getCatalogTable().getOptions(), context.getConfiguration()),
                 toFlussTableConfig(tableOptions),
@@ -172,7 +197,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 lookupCacheType,
                 partitionDiscoveryIntervalMs,
                 splitAssignmentBatchSize,
-                tableOptions.get(toFlinkOption(ConfigOptions.TABLE_DATALAKE_ENABLED)),
+                lakeUnionReadEnabled,
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE)),
                 context.getCatalogTable().getOptions(),
                 leaseContext);
@@ -181,6 +206,10 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
     @Override
     public DynamicTableSink createDynamicTableSink(Context context) {
         String tableName = context.getObjectIdentifier().getObjectName();
+        if (FlinkCatalog.isStreamTableName(tableName)) {
+            throw new UnsupportedOperationException(
+                    String.format("Cannot write to read-only $stream table %s.", tableName));
+        }
         if (FlinkCatalog.isVirtualTableName(tableName)) {
             throw new UnsupportedOperationException(
                     String.format("Cannot write to read-only virtual table %s.", tableName));
@@ -197,6 +226,11 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
 
         RowType rowType = (RowType) context.getPhysicalRowDataType().getLogicalType();
 
+        TablePath tablePath = toFlussTablePath(context.getObjectIdentifier());
+        Configuration clientConfig =
+                toFlussClientConfig(resolvedCatalogTable.getOptions(), context.getConfiguration());
+        boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
+        boolean sinkIgnoreDelete = tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE);
         MergeEngineType mergeEngineType =
                 tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE));
 
@@ -209,22 +243,36 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
             validateDistributionModeForMergeEngine(mergeEngineType, distributionMode);
         }
 
-        return new FlinkTableSink(
-                toFlussTablePath(context.getObjectIdentifier()),
-                toFlussClientConfig(
-                        context.getCatalogTable().getOptions(), context.getConfiguration()),
-                rowType,
-                primaryKeyIndexes,
-                partitionKeys,
-                isStreamingMode,
-                tableOptions.get(toFlinkOption(ConfigOptions.TABLE_MERGE_ENGINE)),
-                tableOptions.get(toFlinkOption(TABLE_DATALAKE_FORMAT)),
-                tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE),
-                tableOptions.get(toFlinkOption(TABLE_DELETE_BEHAVIOR)),
-                tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
-                getBucketKeys(tableOptions),
-                distributionMode,
-                tableOptions.getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID).orElse(null));
+        FlinkTableSink sink =
+                new FlinkTableSink(
+                        tablePath,
+                        clientConfig,
+                        rowType,
+                        primaryKeyIndexes,
+                        partitionKeys,
+                        isStreamingMode,
+                        mergeEngineType,
+                        tableOptions.get(toFlinkOption(TABLE_DATALAKE_FORMAT)),
+                        sinkIgnoreDelete,
+                        tableOptions.get(toFlinkOption(TABLE_DELETE_BEHAVIOR)),
+                        tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
+                        getBucketKeys(tableOptions),
+                        distributionMode,
+                        tableOptions
+                                .getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID)
+                                .orElse(null),
+                        enableRetract);
+        if (isStreamingMode
+                && enableRetract
+                && context.getConfiguration().get(TABLE_EXEC_SINK_UPSERT_MATERIALIZE)
+                        != UpsertMaterialize.NONE) {
+            throw new ValidationException(
+                    "Flink SQL aggregation sinks with retract enabled require the upsert "
+                            + "materializer to be disabled. Run SET '"
+                            + TABLE_EXEC_SINK_UPSERT_MATERIALIZE.key()
+                            + "' = 'NONE' before planning the INSERT.");
+        }
+        return sink;
     }
 
     @Override
@@ -247,6 +295,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.BUCKET_NUMBER,
                                 FlinkConnectorOptions.SCAN_STARTUP_MODE,
                                 FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP,
+                                FlinkConnectorOptions.SCAN_COMMIT_OFFSET_ON_CHECKPOINT,
                                 FlinkConnectorOptions.SCAN_BOUNDED_MODE,
                                 FlinkConnectorOptions.SCAN_BOUNDED_TIMESTAMP,
                                 FlinkConnectorOptions.SCAN_PARTITION_DISCOVERY_INTERVAL,
@@ -262,6 +311,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.LOOKUP_FULL_CACHE_MAX_BACKGROUND_JOBS,
                                 FlinkConnectorOptions.LOOKUP_FULL_CACHE_MAX_OPEN_FILES,
                                 FlinkConnectorOptions.SINK_IGNORE_DELETE,
+                                FlinkConnectorOptions.SINK_ENABLE_RETRACT,
                                 FlinkConnectorOptions.SINK_BUCKET_SHUFFLE,
                                 FlinkConnectorOptions.SINK_DISTRIBUTION_MODE,
                                 FlinkConnectorOptions.SINK_PRODUCER_ID,
@@ -278,14 +328,18 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
     }
 
     static ObjectIdentifier resolveToLakeIdentifier(
-            ObjectIdentifier flinkIdentifier, Map<String, String> lakeTableOptions) {
+            ObjectIdentifier flinkIdentifier,
+            Map<String, String> lakeTableOptions,
+            DataLakeFormat lakeFormat) {
         String lakeDatabaseName =
                 lakeTableOptions.getOrDefault(
                         LAKE_TABLE_DATABASE_NAME_OPTION, flinkIdentifier.getDatabaseName());
         String lakeObjectName =
                 resolveToLakeObjectName(
                         lakeTableOptions.get(LAKE_TABLE_NAME_OPTION),
-                        flinkIdentifier.getObjectName());
+                        flinkIdentifier.getObjectName(),
+                        lakeFormat,
+                        lakeTableOptions.get(LAKE_TABLE_BRANCH_OPTION));
         return ObjectIdentifier.of(
                 flinkIdentifier.getCatalogName(), lakeDatabaseName, lakeObjectName);
     }

@@ -18,7 +18,6 @@
 package org.apache.fluss.server.kv;
 
 import org.apache.fluss.annotation.VisibleForTesting;
-import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
@@ -28,7 +27,6 @@ import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
-import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
@@ -37,6 +35,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.ZkSequenceGeneratorFactory;
+import org.apache.fluss.server.kv.rocksdb.RocksDBMemoryManager;
 import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatisticsRegistry;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
@@ -146,6 +145,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
 
     private final RocksDBStatisticsRegistry statisticsRegistry = new RocksDBStatisticsRegistry();
 
+    @Nullable private final RocksDBMemoryManager managedMemory;
+
     /**
      * For arrow log format. The buffer allocator to allocate memory for arrow write batch of
      * changelog records.
@@ -188,7 +189,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             throws IOException {
         super(TabletType.KV, localDiskManager.dataDirs(), conf, recoveryThreadsPerDataDir);
         RocksDBResourceContainer.validateConfiguration(conf);
-        if (conf.get(ConfigOptions.KV_PIN_L0_FILTER_AND_INDEX_BLOCKS_IN_CACHE)
+        if (RocksDBResourceContainer.isL0MetadataPinningEnabled(conf)
                 && conf.get(ConfigOptions.KV_COMPACTION_STYLE)
                         != ConfigOptions.CompactionStyle.LEVEL) {
             LOG.warn("RocksDB L0 metadata pinning is recommended only for LEVEL compaction.");
@@ -200,8 +201,21 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         this.zkClient = zkClient;
         this.clock = clock;
         this.serverMetricGroup = tabletServerMetricGroup;
+        this.managedMemory =
+                conf.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0
+                        ? new RocksDBMemoryManager(
+                                conf.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE)
+                                        .getBytes(),
+                                conf.get(
+                                                ConfigOptions
+                                                        .KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
+                                        .getBytes(),
+                                conf.get(
+                                        ConfigOptions
+                                                .KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO))
+                        : null;
         this.sharedRocksDBRateLimiter = createSharedRateLimiter(conf);
-        this.sharedBlockCache = createSharedBlockCache(conf);
+        this.sharedBlockCache = managedMemory == null ? createSharedBlockCache(conf) : null;
         this.currentSharedRateLimitBytesPerSec =
                 conf.get(ConfigOptions.KV_SHARED_RATE_LIMITER_BYTES_PER_SEC).getBytes();
         KvFlushScheduler createdFlushScheduler =
@@ -210,7 +224,9 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         @Nullable WriteBufferManager createdWriteBufferManager = null;
         try {
             long sharedWriteBufferCapacity =
-                    conf.get(ConfigOptions.KV_SHARED_WRITE_BUFFER_SIZE).getBytes();
+                    managedMemory == null
+                            ? conf.get(ConfigOptions.KV_SHARED_WRITE_BUFFER_SIZE).getBytes()
+                            : 0;
             if (sharedWriteBufferCapacity > 0) {
                 RocksDB.loadLibrary();
                 createdWriteBufferAccountingCache = new LRUCache(sharedWriteBufferCapacity);
@@ -247,6 +263,15 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                     this::getSharedBlockCacheUsage,
                     this::getSharedBlockCachePinnedUsage,
                     conf.get(ConfigOptions.KV_SHARED_BLOCK_CACHE_SIZE).getBytes());
+        }
+        if (managedMemory != null) {
+            tabletServerMetricGroup.setManagedRocksDBMemoryMetrics(
+                    managedMemory::getCacheUsage,
+                    managedMemory::getPinnedUsage,
+                    managedMemory::getCapacity,
+                    managedMemory::getWriteBufferUsage,
+                    managedMemory::getWriteBufferCapacity,
+                    managedMemory::getCacheUsageWithoutWriteBuffer);
         }
     }
 
@@ -538,19 +563,20 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
      * @param tablePath the table path of the bucket belongs to
      * @param tableBucket the table bucket
      * @param logTablet the cdc log tablet of the kv tablet
-     * @param kvFormat the kv format
+     * @param tableInfo the table metadata used to configure and encode this tablet
      * @param flushCompleteListener invoked after each kv flush that made progress, nullable
+     * @param valueTagSpec optional specification for tagged KV values
      */
     public KvTablet getOrCreateKv(
             PhysicalTablePath tablePath,
             TableBucket tableBucket,
             LogTablet logTablet,
-            KvFormat kvFormat,
+            TableInfo tableInfo,
             SchemaGetter schemaGetter,
-            TableConfig tableConfig,
-            ArrowCompressionInfo arrowCompressionInfo,
-            @Nullable Runnable flushCompleteListener)
+            @Nullable Runnable flushCompleteListener,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
+        TableConfig tableConfig = tableInfo.getTableConfig();
         return inKvLock(
                 tableBucket,
                 () -> {
@@ -560,7 +586,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
 
                     File tabletDir =
                             getOrCreateTabletDir(logTablet.getDataDir(), tablePath, tableBucket);
-                    RowMerger merger = RowMerger.create(tableConfig, kvFormat, schemaGetter);
+                    RowMerger merger =
+                            RowMerger.create(tableConfig, tableConfig.getKvFormat(), schemaGetter);
                     AutoIncrementManager autoIncrementManager =
                             new AutoIncrementManager(
                                     schemaGetter,
@@ -578,20 +605,22 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                     serverMetricGroup,
                                     arrowBufferAllocator,
                                     memorySegmentPool,
-                                    kvFormat,
+                                    tableConfig.getKvFormat(),
                                     merger,
-                                    arrowCompressionInfo,
+                                    tableConfig.getArrowCompressionInfo(),
                                     schemaGetter,
                                     tableConfig.getChangelogImage(),
                                     sharedRocksDBRateLimiter,
                                     sharedBlockCache,
                                     sharedWriteBufferManager,
                                     statisticsRegistry,
+                                    managedMemory,
                                     kvFlushScheduler,
                                     flushCompleteListener,
                                     autoIncrementManager,
                                     clock,
-                                    tableConfig);
+                                    tableInfo,
+                                    valueTagSpec);
                     currentKvs.put(tableBucket, tablet);
 
                     LOG.info(
@@ -678,8 +707,13 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         }
     }
 
+    /** Opens a restored KV tablet with an optional value tag specification. */
     public KvTablet loadKv(
-            File tabletDir, SchemaGetter schemaGetter, @Nullable Runnable flushCompleteListener)
+            File tabletDir,
+            TableInfo tableInfo,
+            SchemaGetter schemaGetter,
+            @Nullable Runnable flushCompleteListener,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
         Tuple2<PhysicalTablePath, TableBucket> pathAndBucket = FlussPaths.parseTabletDir(tabletDir);
         PhysicalTablePath physicalTablePath = pathAndBucket.f0;
@@ -691,16 +725,20 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                 tabletDir,
                                 physicalTablePath,
                                 tableBucket,
+                                tableInfo,
                                 schemaGetter,
-                                flushCompleteListener));
+                                flushCompleteListener,
+                                valueTagSpec));
     }
 
     private KvTablet doLoadKv(
             File tabletDir,
             PhysicalTablePath physicalTablePath,
             TableBucket tableBucket,
+            TableInfo tableInfo,
             SchemaGetter schemaGetter,
-            @Nullable Runnable flushCompleteListener)
+            @Nullable Runnable flushCompleteListener,
+            @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
         KvTablet currentKv = currentKvs.get(tableBucket);
         if (currentKv != null) {
@@ -730,9 +768,12 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                                         tabletDir.getAbsolutePath(),
                                                         tabletDir.getAbsolutePath())));
 
-        // TODO: we should support recover schema from disk to decouple put and schema.
         TablePath tablePath = physicalTablePath.getTablePath();
-        TableInfo tableInfo = getTableInfo(zkClient, tablePath);
+        checkState(
+                tableInfo.getTableId() == tableBucket.getTableId()
+                        && tableInfo.getTablePath().equals(tablePath),
+                "Mismatched table for %s",
+                tableBucket);
         TableConfig tableConfig = tableInfo.getTableConfig();
         RowMerger rowMerger =
                 RowMerger.create(tableConfig, tableConfig.getKvFormat(), schemaGetter);
@@ -761,21 +802,38 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         sharedBlockCache,
                         sharedWriteBufferManager,
                         statisticsRegistry,
+                        managedMemory,
                         kvFlushScheduler,
                         flushCompleteListener,
                         autoIncrementManager,
                         clock,
-                        tableConfig);
+                        tableInfo,
+                        valueTagSpec);
         currentKvs.put(tableBucket, kvTablet);
 
         return kvTablet;
     }
 
+    /** Applies the latest table contribution once per metadata update. */
+    public void updateTableMemory(long tableId, TableConfig tableConfig) {
+        if (managedMemory != null) {
+            managedMemory.updateTable(
+                    tableId,
+                    tableConfig
+                            .getRocksDBManagedMemoryMaxBudgetPerReplica()
+                            .map(MemorySize::getBytes)
+                            .orElse(0L));
+        }
+    }
+
     public void deleteRemoteKvSnapshot(
-            String remoteDataDir, PhysicalTablePath physicalTablePath, TableBucket tableBucket) {
+            String remoteDataDir,
+            TableInfo tableInfo,
+            PhysicalTablePath physicalTablePath,
+            TableBucket tableBucket) {
         FsPath remoteKvTabletDir =
-                FlussPaths.remoteKvTabletDir(
-                        FlussPaths.remoteKvDir(remoteDataDir), physicalTablePath, tableBucket);
+                remoteTabletDir(
+                        TabletType.KV, remoteDataDir, tableInfo, physicalTablePath, tableBucket);
         try {
             if (remoteKvTabletDir.getFileSystem().exists(remoteKvTabletDir)) {
                 remoteKvTabletDir.getFileSystem().delete(remoteKvTabletDir, true);
@@ -793,20 +851,27 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
 
     @Override
     public void validate(Configuration newConfig) throws ConfigException {
-        // Config validation is already handled by KvConfigValidator which is registered
-        // on both CoordinatorServer and TabletServer. Here we only need to check runtime state.
-
-        // Check if KvManager is in a valid state to accept reconfiguration
         if (isShutdown) {
             throw new ConfigException("Cannot reconfigure KvManager during shutdown");
         }
-
-        // All config value validations are delegated to KvConfigValidator
-        LOG.debug("KvManager runtime state validation passed for reconfiguration");
     }
 
     @Override
     public void reconfigure(Configuration newConfig) throws ConfigException {
+        if (managedMemory != null) {
+            long maxSize =
+                    newConfig.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes();
+            long defaultBudget =
+                    newConfig
+                            .get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA)
+                            .getBytes();
+            double writeBufferRatio =
+                    newConfig.get(
+                            ConfigOptions
+                                    .KV_ROCKSDB_MANAGED_MEMORY_WRITE_BUFFER_FLUSH_THRESHOLD_RATIO);
+            managedMemory.reconfigure(maxSize, defaultBudget, writeBufferRatio);
+        }
+
         long newSharedRateLimitBytes =
                 newConfig.get(ConfigOptions.KV_SHARED_RATE_LIMITER_BYTES_PER_SEC).getBytes();
 

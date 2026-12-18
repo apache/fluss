@@ -118,6 +118,7 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
             request =
                     parseRequest(
                             ctx, future, buffer, listenerName, saslConnection, header, nioBuffer);
+            request.setMetrics(resolveMetrics(request.apiKey()));
             inflightResponses.addLast(request);
             future.whenCompleteAsync((r, t) -> sendResponse(ctx), ctx.executor());
             requestChannel.putRequest(request);
@@ -263,19 +264,23 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
                 inflightResponses.size());
     }
 
-    private void updateRequestMetrics(KafkaRequest request) {
-        String requestName;
-        switch (request.apiKey()) {
+    @Nullable
+    private RequestsMetrics.Metrics resolveMetrics(ApiKeys apiKey) {
+        switch (apiKey) {
             case PRODUCE:
-                requestName = KAFKA_PRODUCE_REQUEST_NAME;
-                break;
+                return requestMetrics.getMetrics(KAFKA_PRODUCE_REQUEST_NAME).orElse(null);
             case METADATA:
-                requestName = KAFKA_METADATA_REQUEST_NAME;
-                break;
+                return requestMetrics.getMetrics(KAFKA_METADATA_REQUEST_NAME).orElse(null);
             default:
-                return;
+                return null;
         }
-        RequestsMetrics.Metrics metrics = requestMetrics.getMetrics(requestName).get();
+    }
+
+    private void updateRequestMetrics(KafkaRequest request) {
+        RequestsMetrics.Metrics metrics = request.getMetrics();
+        if (metrics == null) {
+            return;
+        }
         if (request.failed()) {
             metrics.getErrorsCount().inc();
         } else {

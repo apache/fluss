@@ -17,11 +17,13 @@
 
 package org.apache.fluss.lake.paimon;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
+import org.apache.fluss.lake.paimon.utils.PaimonTableValidation;
 import org.apache.fluss.lake.paimon.utils.PaimonTestUtils.CompactHelper;
 import org.apache.fluss.metadata.AggFunctionType;
 import org.apache.fluss.metadata.AggFunctions;
@@ -34,9 +36,11 @@ import org.apache.fluss.types.DataTypes;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
+import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -55,7 +59,9 @@ import java.io.File;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 import static org.apache.fluss.config.ConfigOptions.TABLE_DATALAKE_ENABLED;
@@ -64,7 +70,6 @@ import static org.apache.fluss.config.ConfigOptions.TABLE_MERGE_ENGINE;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.LAKESTREAM_ENABLED_OPTION_KEY;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.PARTITION_GENERATE_LEGACY_NAME_OPTION_KEY;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
-import static org.apache.fluss.lake.paimon.utils.PaimonTableValidation.isPaimonSchemaCompatible;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -95,6 +100,132 @@ class PaimonLakeCatalogTest {
     void cleanup() {
         flussPaimonCatalog.close();
         setUp();
+    }
+
+    @Test
+    void testBindAndAlterExistingBranch() throws Exception {
+        TablePath tablePath = TablePath.of("branch_db", "events");
+        createTable(tablePath.getDatabaseName(), tablePath.getTableName());
+        Catalog catalog = flussPaimonCatalog.getPaimonCatalog();
+        ((FileStoreTable) catalog.getTable(toPaimon(tablePath))).branchManager().createBranch("rt");
+        TableDescriptor descriptor =
+                TableDescriptor.builder(getTableDescriptor(FLUSS_SCHEMA))
+                        .property(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt")
+                        .build();
+        flussPaimonCatalog.createTable(
+                tablePath, descriptor, new TestingLakeCatalogContext(descriptor));
+
+        List<TableChange> changes =
+                Collections.singletonList(
+                        TableChange.addColumn(
+                                "extra",
+                                DataTypes.STRING(),
+                                null,
+                                TableChange.ColumnPosition.last()));
+        TableDescriptor updated =
+                TableDescriptor.builder(descriptor)
+                        .schema(SchemaUpdate.applySchemaChanges(FLUSS_SCHEMA, changes))
+                        .build();
+        flussPaimonCatalog.alterTable(
+                tablePath, changes, new TestingLakeCatalogContext(descriptor, updated));
+        assertThat(
+                        ((FileStoreTable) catalog.getTable(toPaimon(tablePath, "rt")))
+                                .rowType()
+                                .getFieldNames())
+                .contains("extra");
+        assertThat(
+                        ((FileStoreTable) catalog.getTable(toPaimon(tablePath)))
+                                .rowType()
+                                .getFieldNames())
+                .doesNotContain("extra");
+        // The existing branch may evolve independently of the main branch.
+        flussPaimonCatalog.createTable(tablePath, updated, new TestingLakeCatalogContext(updated));
+    }
+
+    @Test
+    void testMissingBranchIsCreatedEmptyAndReused() throws Exception {
+        TablePath tablePath = TablePath.of("branch_db", "auto_branch");
+        TableDescriptor mainDescriptor =
+                TableDescriptor.builder(
+                                getTableDescriptor(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.BIGINT())
+                                                .build()))
+                        .property(ConfigOptions.TABLE_DATALAKE_BRANCH, "main")
+                        .build();
+        flussPaimonCatalog.createTable(
+                tablePath, mainDescriptor, new TestingLakeCatalogContext(mainDescriptor));
+        long mainSnapshotId = writeSingleRow(tablePath);
+        TableDescriptor branchDescriptor =
+                TableDescriptor.builder(mainDescriptor)
+                        .property(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt")
+                        .build();
+        TestingLakeCatalogContext context = new TestingLakeCatalogContext(branchDescriptor);
+
+        flussPaimonCatalog.createTable(tablePath, branchDescriptor, context);
+        flussPaimonCatalog.createTable(tablePath, branchDescriptor, context);
+
+        Catalog catalog = flussPaimonCatalog.getPaimonCatalog();
+        FileStoreTable branch = (FileStoreTable) catalog.getTable(toPaimon(tablePath, "rt"));
+        assertThat(branch.rowType().getFieldNames()).containsExactly("id");
+        assertThat(branch.snapshotManager().latestSnapshotId()).isNull();
+        assertThat(
+                        ((FileStoreTable) catalog.getTable(toPaimon(tablePath)))
+                                .snapshotManager()
+                                .latestSnapshotId())
+                .isEqualTo(mainSnapshotId);
+    }
+
+    @Test
+    void testMissingBranchWithRegisteredSnapshotIsNotRecreated() {
+        TablePath tablePath = TablePath.of("branch_db", "lost_branch");
+        TableDescriptor descriptor =
+                TableDescriptor.builder(getTableDescriptor(FLUSS_SCHEMA))
+                        .property(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt")
+                        .build();
+        TestingLakeCatalogContext context =
+                new TestingLakeCatalogContext(descriptor) {
+                    @Override
+                    public Optional<Long> getCurrentLakeSnapshotId() {
+                        return Optional.of(1L);
+                    }
+                };
+        assertThatThrownBy(() -> flussPaimonCatalog.createTable(tablePath, descriptor, context))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("registered lake snapshot");
+        Catalog catalog = flussPaimonCatalog.getPaimonCatalog();
+        assertThatThrownBy(() -> catalog.getTable(toPaimon(tablePath, "rt")))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+        assertThatThrownBy(() -> catalog.getTable(toPaimon(tablePath)))
+                .isInstanceOf(Catalog.TableNotExistException.class);
+    }
+
+    @Test
+    void testIncompatibleSchemaDoesNotCreateBranch() {
+        TablePath tablePath = TablePath.of("branch_db", "incompatible_branch");
+        createTable(tablePath.getDatabaseName(), tablePath.getTableName());
+        TableDescriptor descriptor =
+                TableDescriptor.builder(
+                                getTableDescriptor(
+                                        Schema.newBuilder()
+                                                .column("id", DataTypes.BIGINT())
+                                                .build()))
+                        .property(ConfigOptions.TABLE_DATALAKE_BRANCH, "rt")
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                flussPaimonCatalog.createTable(
+                                        tablePath,
+                                        descriptor,
+                                        new TestingLakeCatalogContext(descriptor)))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("schema is not compatible");
+        assertThatThrownBy(
+                        () ->
+                                flussPaimonCatalog
+                                        .getPaimonCatalog()
+                                        .getTable(toPaimon(tablePath, "rt")))
+                .isInstanceOf(Catalog.TableNotExistException.class);
     }
 
     @Test
@@ -629,10 +760,14 @@ class PaimonLakeCatalogTest {
                 .isFalse();
         assertThat(
                         isPaimonSchemaCompatible(
-                                schema,
                                 createPaimonSchema(
                                         Arrays.asList("id", "pt"),
-                                        Collections.singletonList("pt"),
+                                        Collections.emptyList(),
+                                        "1",
+                                        "id"),
+                                createPaimonSchema(
+                                        Arrays.asList("id", "pt"),
+                                        Collections.emptyList(),
                                         "1",
                                         "pt")))
                 .isFalse();
@@ -693,6 +828,32 @@ class PaimonLakeCatalogTest {
                         .option(CoreOptions.BUCKET_FUNCTION_TYPE.key(), "mod")
                         .build();
         assertThat(isPaimonSchemaCompatible(schema, schemaWithDifferentImmutableOption)).isFalse();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"'id,version',true", "id,false", "'version,id',false"})
+    void testDefaultBucketKey(String bucketKey, boolean compatible) {
+        org.apache.paimon.schema.Schema implicit =
+                org.apache.paimon.schema.Schema.newBuilder()
+                        .column("id", org.apache.paimon.types.DataTypes.INT().notNull())
+                        .column("version", org.apache.paimon.types.DataTypes.BIGINT().notNull())
+                        .column("pt", org.apache.paimon.types.DataTypes.STRING().notNull())
+                        .primaryKey("id", "version", "pt")
+                        .partitionKeys("pt")
+                        .option(CoreOptions.BUCKET.key(), "3")
+                        .build();
+        Map<String, String> options = new HashMap<>(implicit.options());
+        options.put(CoreOptions.BUCKET_KEY.key(), bucketKey);
+        org.apache.paimon.schema.Schema explicit =
+                new org.apache.paimon.schema.Schema(
+                        implicit.fields(),
+                        implicit.partitionKeys(),
+                        implicit.primaryKeys(),
+                        options,
+                        implicit.comment());
+        assertThat(isPaimonSchemaCompatible(implicit, explicit)).isEqualTo(compatible);
+        assertThat(isPaimonSchemaCompatible(explicit, implicit)).isEqualTo(compatible);
+        assertThat(implicit.options()).doesNotContainKey(CoreOptions.BUCKET_KEY.key());
     }
 
     @ParameterizedTest
@@ -1152,6 +1313,12 @@ class PaimonLakeCatalogTest {
                 LAKE_CATALOG_CONTEXT);
         table = flussPaimonCatalog.getPaimonCatalog().getTable(identifier);
         assertThat(table.options()).doesNotContainKey(LAKESTREAM_ENABLED_OPTION_KEY);
+    }
+
+    private static boolean isPaimonSchemaCompatible(
+            org.apache.paimon.schema.Schema existing, org.apache.paimon.schema.Schema proposed) {
+        return PaimonTableValidation.isPaimonSchemaCompatible(
+                TableSchema.create(0, existing), TableSchema.create(0, proposed));
     }
 
     private org.apache.paimon.schema.Schema createPaimonSchema(

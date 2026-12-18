@@ -17,6 +17,8 @@
 
 package org.apache.fluss.trino;
 
+import org.apache.fluss.client.admin.FlussAdmin;
+import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -25,12 +27,21 @@ import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.RpcClient;
+import org.apache.fluss.rpc.messages.ApiMessage;
+import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
+import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -41,7 +52,9 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 import static org.apache.fluss.trino.FlussErrorCode.FLUSS_METADATA_CHANGED;
 import static org.apache.fluss.trino.FlussErrorCode.FLUSS_METADATA_ERROR;
@@ -237,7 +250,7 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
                         new PartitionSpec(Collections.singletonMap("Region", "west")),
                         false)
                 .get(30, TimeUnit.SECONDS);
-        List<PartitionInfo> partitions = access.listScanPartitions(handle, Optional.empty());
+        List<PartitionInfo> partitions = access.listScanPartitions(handle, usersTable());
         assertThat(partitions)
                 .extracting(PartitionInfo::getBucketCount)
                 .containsExactlyInAnyOrder(4, 2);
@@ -246,13 +259,19 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
                 .isInstanceOf(UnsupportedOperationException.class);
         admin.dropPartition(tablePath, east, false).get(30, TimeUnit.SECONDS);
         assertThat(partitions).hasSize(2);
-        assertThat(access.listScanPartitions(handle, Optional.empty())).hasSize(1);
+        assertThat(access.listScanPartitions(handle, usersTable())).hasSize(1);
     }
 
     @Test
-    void testListScanPartitionsUsesPartitionSpec() throws Exception {
+    void testListScanPartitionsUsesPartitionPredicate() throws Exception {
+        TableInfo table = createTable(tablePath, usersTable().toTableDescriptor());
         FlussTableHandle handle =
-                tableHandle(createTable(tablePath, usersTable().toTableDescriptor()));
+                tableHandle(table)
+                        .withConstraint(
+                                TupleDomain.withColumnDomains(
+                                        Collections.singletonMap(
+                                                new FlussColumnHandle("Region", 0),
+                                                Domain.singleValue(VARCHAR, utf8Slice("east")))));
         PartitionSpec spec = new PartitionSpec(Collections.singletonMap("Region", "east"));
         admin.createPartition(tablePath, spec, false).get(30, TimeUnit.SECONDS);
         admin.createPartition(
@@ -260,9 +279,90 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
                         new PartitionSpec(Collections.singletonMap("Region", "west")),
                         false)
                 .get(30, TimeUnit.SECONDS);
-        assertThat(access.listScanPartitions(handle, Optional.of(spec)))
+        assertThat(access.listScanPartitions(handle, table))
                 .extracting(PartitionInfo::getPartitionName)
                 .containsExactly("east");
+    }
+
+    @Test
+    void testLegacyServerFiltersBeforePartitionValidation() throws Exception {
+        ListPartitionInfosResponse response = new ListPartitionInfosResponse();
+        response.addPartitionsInfo()
+                .setPartitionId(10)
+                .setBucketCount(2)
+                .setPartitionSpec()
+                .addPartitionKeyValue()
+                .setKey("Region")
+                .setValue("east");
+        response.addPartitionsInfo()
+                .setPartitionId(20)
+                .setBucketCount(0)
+                .setPartitionSpec()
+                .addPartitionKeyValue()
+                .setKey("Region")
+                .setValue("west");
+        RpcClient legacyServer =
+                new RpcClient() {
+                    @Override
+                    public boolean connect(ServerNode node) {
+                        return true;
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> disconnect(ServerNode node) {
+                        return completedFuture(null);
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> disconnect(String serverUid) {
+                        return completedFuture(null);
+                    }
+
+                    @Override
+                    public boolean isReady(ServerNode node) {
+                        return true;
+                    }
+
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys api, ApiMessage request) {
+                        assertThat(api).isEqualTo(ApiKeys.LIST_PARTITION_INFOS);
+                        ListPartitionInfosRequest listing = (ListPartitionInfosRequest) request;
+                        assertThat(listing.hasPartitionPredicate()).isTrue();
+                        assertThat(listing.hasPartialPartitionSpec()).isFalse();
+                        assertThat(listing.hasIncludeSystemPartitions()).isFalse();
+                        // A legacy server ignores the predicate and returns all partitions.
+                        return completedFuture(response);
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+        useAdmin(new FlussAdmin(legacyServer, testMetadataUpdater()));
+        TableInfo table = usersTable();
+        for (Domain domain :
+                Arrays.asList(
+                        Domain.singleValue(VARCHAR, utf8Slice("east")),
+                        Domain.multipleValues(
+                                VARCHAR, Arrays.asList(utf8Slice("east"), utf8Slice("north"))),
+                        Domain.create(
+                                ValueSet.ofRanges(Range.lessThan(VARCHAR, utf8Slice("west"))),
+                                false))) {
+            FlussTableHandle handle =
+                    tableHandle(table)
+                            .withConstraint(
+                                    TupleDomain.withColumnDomains(
+                                            Collections.singletonMap(
+                                                    new FlussColumnHandle("Region", 0), domain)));
+            assertThat(access.listScanPartitions(handle, table))
+                    .singleElement()
+                    .satisfies(
+                            partition -> {
+                                assertThat(partition.getPartitionId()).isEqualTo(10);
+                                assertThat(partition.getPartitionName()).isEqualTo("east");
+                                assertThat(partition.getBucketCount()).isEqualTo(2);
+                            });
+        }
     }
 
     @Test
@@ -276,7 +376,7 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
             assertThatThrownBy(
                             () ->
                                     access.listScanPartitions(
-                                            tableHandle(usersTable()), Optional.empty()))
+                                            tableHandle(usersTable()), usersTable()))
                     .isInstanceOfSatisfying(
                             TrinoException.class,
                             e ->
@@ -293,7 +393,7 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
             assertThatThrownBy(
                             () ->
                                     access.listScanPartitions(
-                                            tableHandle(usersTable()), Optional.empty()))
+                                            tableHandle(usersTable()), usersTable()))
                     .isInstanceOfSatisfying(
                             TrinoException.class,
                             e ->
@@ -306,10 +406,7 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
     @Test
     void testListScanPartitionsRejectsNegativePartitionId() throws Exception {
         usePartitions(Collections.singletonList(partitionInfo(-1, "east", 2)));
-        assertThatThrownBy(
-                        () ->
-                                access.listScanPartitions(
-                                        tableHandle(usersTable()), Optional.empty()))
+        assertThatThrownBy(() -> access.listScanPartitions(tableHandle(usersTable()), usersTable()))
                 .isInstanceOfSatisfying(
                         TrinoException.class,
                         e ->
@@ -335,7 +432,7 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
             assertThatThrownBy(
                             () ->
                                     access.listScanPartitions(
-                                            tableHandle(usersTable()), Optional.empty()))
+                                            tableHandle(usersTable()), usersTable()))
                     .isInstanceOfSatisfying(
                             TrinoException.class,
                             e ->
@@ -349,12 +446,12 @@ final class FlussMetadataAccessTest extends FlussTrinoTestBase {
     void testListScanPartitionsReturnsEmptyList() throws Exception {
         FlussTableHandle handle =
                 tableHandle(createTable(tablePath, usersTable().toTableDescriptor()));
-        assertThat(access.listScanPartitions(handle, Optional.empty())).isEmpty();
+        assertThat(access.listScanPartitions(handle, usersTable())).isEmpty();
         admin.dropTable(tablePath, false).get(30, TimeUnit.SECONDS);
-        assertThatThrownBy(() -> access.listScanPartitions(handle, Optional.empty()))
+        assertThatThrownBy(() -> access.listScanPartitions(handle, usersTable()))
                 .isInstanceOf(TableNotFoundException.class);
         admin.dropDatabase(databaseName("Sales"), false, true).get(30, TimeUnit.SECONDS);
-        assertThatThrownBy(() -> access.listScanPartitions(handle, Optional.empty()))
+        assertThatThrownBy(() -> access.listScanPartitions(handle, usersTable()))
                 .isInstanceOf(TableNotFoundException.class);
     }
 

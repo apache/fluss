@@ -89,6 +89,8 @@ public class FlussPaths {
     /** The directory name for storing remote kv snapshot files. */
     public static final String REMOTE_KV_DIR_NAME = "kv";
 
+    public static final String REMOTE_INDEXES_DIR_NAME = "indexes";
+
     /** The prefix of directory containing the remote kv snapshot data exclusive to a snapshot. */
     public static final String REMOTE_KV_SNAPSHOT_DIR_PREFIX = "snap-";
 
@@ -497,19 +499,6 @@ public class FlussPaths {
     }
 
     /**
-     * Returns the remote log root from a tablet directory created by {@link
-     * #remoteLogTabletDir(FsPath, PhysicalTablePath, TableBucket)}.
-     *
-     * @param remoteLogTabletDir the remote log tablet directory
-     * @param tableBucket the bucket identifying whether the directory includes a partition
-     */
-    public static FsPath remoteLogDirFromTabletDir(
-            FsPath remoteLogTabletDir, TableBucket tableBucket) {
-        FsPath remoteLogDir = remoteLogTabletDir.getParent().getParent().getParent();
-        return tableBucket.getPartitionId() == null ? remoteLogDir : remoteLogDir.getParent();
-    }
-
-    /**
      * Returns the remote file path of manifest file.
      *
      * <p>The path contract:
@@ -545,17 +534,6 @@ public class FlussPaths {
         return new FsPath(remoteLogTabletDir, remoteLogSegmentId.toString());
     }
 
-    /** Returns the remote directory path for storing log segment files (log and index files). */
-    public static FsPath remoteLogSegmentDir(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment) {
-        return new FsPath(
-                remoteLogTabletDir(
-                        remoteLogDir,
-                        remoteLogSegment.physicalTablePath(),
-                        remoteLogSegment.tableBucket()),
-                remoteLogSegment.remoteLogSegmentId().toString());
-    }
-
     /**
      * Returns the remote file path for storing the log segment file.
      *
@@ -572,33 +550,6 @@ public class FlussPaths {
     public static FsPath remoteLogSegmentFile(FsPath remoteLogSegmentDir, long baseOffset) {
         return new FsPath(
                 remoteLogSegmentDir, filenamePrefixFromOffset(baseOffset) + LOG_FILE_SUFFIX);
-    }
-
-    /** Returns the remote file path for storing the offset index file. */
-    public static FsPath remoteOffsetIndexFile(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, String indexSuffix) {
-        return remoteLogIndexFile(
-                remoteLogSegmentDir(
-                        remoteLogTabletDir(
-                                remoteLogDir,
-                                remoteLogSegment.physicalTablePath(),
-                                remoteLogSegment.tableBucket()),
-                        remoteLogSegment.remoteLogSegmentId()),
-                remoteLogSegment.remoteLogStartOffset(),
-                indexSuffix);
-    }
-
-    public static FsPath remoteWriterSnapshotFile(
-            FsPath remoteLogDir, RemoteLogSegment remoteLogSegment, String indexSuffix) {
-        return remoteLogIndexFile(
-                remoteLogSegmentDir(
-                        remoteLogTabletDir(
-                                remoteLogDir,
-                                remoteLogSegment.physicalTablePath(),
-                                remoteLogSegment.tableBucket()),
-                        remoteLogSegment.remoteLogSegmentId()),
-                remoteLogSegment.remoteLogEndOffset(),
-                indexSuffix);
     }
 
     /**
@@ -715,6 +666,18 @@ public class FlussPaths {
                 String.format(
                         "%s/%s-%d",
                         tablePath.getDatabaseName(), tablePath.getTableName(), tableId));
+    }
+
+    /** Returns the index root under its owning main-table directory. */
+    public static FsPath remoteIndexDir(
+            FsPath remoteKvOrLogBaseDir,
+            TablePath mainTablePath,
+            long mainTableId,
+            String indexName,
+            long indexTableId) {
+        return new FsPath(
+                remoteTableDir(remoteKvOrLogBaseDir, mainTablePath, mainTableId),
+                REMOTE_INDEXES_DIR_NAME + "/" + indexName + "-" + indexTableId);
     }
 
     /**

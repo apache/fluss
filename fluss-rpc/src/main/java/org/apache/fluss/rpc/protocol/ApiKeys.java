@@ -45,7 +45,8 @@ public enum ApiKeys {
     UPDATE_METADATA(1013, 0, 1, PRIVATE),
     // Version 1: Supports original_partition_name in requests and responses for historical writes.
     PRODUCE_LOG(1014, 0, 1, PUBLIC),
-    FETCH_LOG(1015, 0, 0, PUBLIC),
+    // Version 1: Supports Variant field projection hints in fetch requests.
+    FETCH_LOG(1015, 0, 1, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -54,7 +55,9 @@ public enum ApiKeys {
     //            KV storage engine rejects a write under pressure; older versions receive the
     //            retriable KV_STORAGE_EXCEPTION instead.
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
-    PUT_KV(1016, 0, 3, PUBLIC),
+    // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
+    //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
+    PUT_KV(1016, 0, 4, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -82,7 +85,8 @@ public enum ApiKeys {
     // Version 0: Uses lake's encoder for prefix key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for prefix key encoding when bucket key differs from
     //            primary key, ensuring encoded bucket key bytes are a prefix of primary key bytes.
-    PREFIX_LOOKUP(1034, 0, 1, PUBLIC),
+    // Version 2: Supports an optional per-prefix max_candidates limit.
+    PREFIX_LOOKUP(1034, 0, 2, PUBLIC),
 
     GET_DATABASE_INFO(1035, 0, 0, PUBLIC),
     CREATE_PARTITION(1036, 0, 0, PUBLIC),
@@ -131,7 +135,19 @@ public enum ApiKeys {
     LIST_CONSUMER_GROUPS(1072, 0, 0, PUBLIC),
     DELETE_CONSUMER_GROUPS(1073, 0, 0, PUBLIC),
     CREATE_TABLE_FROM_LAKE(1074, 0, 0, PUBLIC),
-    DESCRIBE_CLUSTER(1075, 0, 0, PUBLIC);
+    DESCRIBE_CLUSTER(1075, 0, 0, PUBLIC),
+    ALLOCATE_BULK_LOAD_BUCKET_SNAPSHOT(1076, 0, 0, PUBLIC),
+    COMMIT_BULK_LOAD_BUCKET_SNAPSHOT(1077, 0, 0, PUBLIC),
+    BEGIN_BULK_LOAD(1078, 0, 0, PUBLIC),
+    COMMIT_BULK_LOAD(1079, 0, 0, PUBLIC),
+    ABORT_BULK_LOAD(1080, 0, 0, PUBLIC),
+    GET_BULK_LOAD_INFO(1081, 0, 0, PUBLIC),
+    LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC),
+    PUT_INDEX(1083, 0, 0, PRIVATE),
+    GET_DELETION_VECTORS(1084, 0, 0, PRIVATE);
+
+    /** First PUT_KV version supporting batches with per-record mutation types. */
+    public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;
 
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())

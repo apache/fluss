@@ -62,10 +62,12 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 import static org.apache.flink.table.factories.FactoryUtil.CONNECTOR;
@@ -135,6 +137,7 @@ public class FlinkConversions {
         }
 
         Schema schema = tableInfo.getSchema();
+        SecondaryIndexOptions.write(schema, newOptions);
 
         // convert aggregation functions to flink options
         for (Schema.Column column : schema.getColumns()) {
@@ -193,7 +196,10 @@ public class FlinkConversions {
 
     /** Convert Flink's table to Fluss's table. */
     public static TableDescriptor toFlussTable(ResolvedCatalogBaseTable<?> catalogBaseTable) {
-        Configuration flinkTableConf = Configuration.fromMap(catalogBaseTable.getOptions());
+        Map<String, String> options = new HashMap<>(catalogBaseTable.getOptions());
+        Schema.Builder schemBuilder = Schema.newBuilder();
+        SecondaryIndexOptions.extractAndRemove(options, schemBuilder);
+        Configuration flinkTableConf = Configuration.fromMap(options);
         String connector = flinkTableConf.get(CONNECTOR);
         if (!StringUtils.isNullOrWhitespaceOnly(connector)
                 && !FlinkCatalogFactory.IDENTIFIER.equals(connector)) {
@@ -207,8 +213,6 @@ public class FlinkConversions {
 
         ResolvedSchema resolvedSchema = catalogBaseTable.getResolvedSchema();
 
-        // now, build Fluss's table
-        Schema.Builder schemBuilder = Schema.newBuilder();
         if (resolvedSchema.getPrimaryKey().isPresent()) {
             schemBuilder.primaryKey(resolvedSchema.getPrimaryKey().get().getColumns());
         }
@@ -217,12 +221,24 @@ public class FlinkConversions {
         boolean isAggregationEngine = isAggregationMergeEngine(flinkTableConf);
 
         // Build schema with physical columns
+        Set<String> physicalColumns = new HashSet<>();
         resolvedSchema.getColumns().stream()
                 .filter(Column::isPhysical)
                 .forEachOrdered(
-                        column ->
-                                addColumnToSchema(
-                                        schemBuilder, column, flinkTableConf, isAggregationEngine));
+                        column -> {
+                            physicalColumns.add(column.getName());
+                            addColumnToSchema(
+                                    schemBuilder, column, flinkTableConf, isAggregationEngine);
+                        });
+        for (String key : flinkTableConf.keySet()) {
+            if (FlinkAggFunctionParser.isIgnoreRetractOption(key)) {
+                String column = FlinkAggFunctionParser.ignoreRetractColumn(key);
+                if (!isAggregationEngine || !physicalColumns.contains(column)) {
+                    throw new IllegalArgumentException(
+                            "Option '" + key + "' requires a known aggregation table column.");
+                }
+            }
+        }
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
         if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {
@@ -381,7 +397,11 @@ public class FlinkConversions {
             option = builder.stringType().defaultValue(defaultValue);
         } else if (clazz.equals(MemorySize.class)) {
             // use string type in Flink option instead to make convert back easier
-            option = builder.stringType().defaultValue(flussOption.defaultValue().toString());
+            option =
+                    flussOption.hasDefaultValue()
+                            ? builder.stringType()
+                                    .defaultValue(flussOption.defaultValue().toString())
+                            : builder.stringType().noDefaultValue();
         } else if (clazz.isEnum()) {
             //noinspection unchecked
             option =
@@ -802,6 +822,7 @@ public class FlinkConversions {
             Configuration allProperties, Map<String, String> flussTableProperties) {
         Map<String, String> customProperties = new HashMap<>(allProperties.toMap());
         customProperties.keySet().removeAll(flussTableProperties.keySet());
+        customProperties.keySet().removeIf(FlinkAggFunctionParser::isIgnoreRetractOption);
         // Remove bucket key and bucket num which is stored as table distribution rather than custom
         // properties.
         customProperties.remove(BUCKET_KEY.key());

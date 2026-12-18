@@ -225,10 +225,10 @@ class RemoteLogFetcherTest extends RemoteLogTestBase {
                                     Collections.emptyList(),
                                     Collections.singletonList(newLeaderSegment));
         }
-        FsPath originalManifestPath =
-                remoteLogStorage.writeRemoteLogManifestSnapshot(
-                        FlussPaths.remoteLogDir(conf), manifest);
         RemoteLogTablet tablet = remoteLogManager.remoteLogTablet(targetBucket);
+        FsPath remoteLogTabletDir = tablet.getRemoteLogTabletDir();
+        FsPath originalManifestPath =
+                remoteLogStorage.writeRemoteLogManifestSnapshot(remoteLogTabletDir, manifest);
         tablet.loadRemoteLogManifest(
                 remoteLogStorage.readRemoteLogManifestSnapshot(originalManifestPath));
 
@@ -258,8 +258,7 @@ class RemoteLogFetcherTest extends RemoteLogTestBase {
                         sameStart ? Collections.singletonList(30L) : Arrays.asList(10L, 30L));
 
         FsPath normalizedManifestPath =
-                remoteLogStorage.writeRemoteLogManifestSnapshot(
-                        FlussPaths.remoteLogDir(conf), normalized);
+                remoteLogStorage.writeRemoteLogManifestSnapshot(remoteLogTabletDir, normalized);
         tablet.loadRemoteLogManifest(
                 remoteLogStorage.readRemoteLogManifestSnapshot(normalizedManifestPath));
         // Loading and writing the logical view leaves the old snapshot and its physical files
@@ -267,7 +266,7 @@ class RemoteLogFetcherTest extends RemoteLogTestBase {
         assertThat(remoteLogStorage.readRemoteLogManifestSnapshot(originalManifestPath))
                 .isEqualTo(manifest);
         try (InputStream oldSegmentData =
-                remoteLogStorage.fetchLogData(FlussPaths.remoteLogDir(conf), oldLeaderSegment)) {
+                remoteLogStorage.fetchLogData(remoteLogTabletDir, oldLeaderSegment)) {
             assertThat(oldSegmentData.read()).isNotEqualTo(-1);
         }
 
@@ -1187,7 +1186,10 @@ class RemoteLogFetcherTest extends RemoteLogTestBase {
                         .tableBucket(targetBucket)
                         .physicalTablePath(sourceLog.getPhysicalTablePath())
                         .build();
-        remoteLogStorage.copyLogSegmentFiles(FlussPaths.remoteLogDir(conf), remoteSegment, files);
+        remoteLogStorage.copyLogSegmentFiles(
+                replicaManager.getReplicaOrException(targetBucket).getRemoteLogTabletDir(),
+                remoteSegment,
+                files);
         return remoteSegment;
     }
 }

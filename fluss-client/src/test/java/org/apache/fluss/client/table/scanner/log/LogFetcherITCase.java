@@ -26,9 +26,13 @@ import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogRecordReadContext;
@@ -47,8 +51,10 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutorService;
@@ -125,7 +131,9 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         DEFAULT_REMOTE_DATA_DIR,
                         System.currentTimeMillis(),
                         System.currentTimeMillis());
-        logFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        logFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
     }
 
     @Test
@@ -206,7 +214,8 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                                 DATA1_TABLE_INFO.getCreatedTime(),
                                 DATA1_TABLE_INFO.getModifiedTime()),
                         null,
-                        null),
+                        null,
+                        Collections.emptyMap()),
                 clientSchemaGetter);
         newSchemaLogFetcher.sendFetches();
         // The fetcher is async to fetch data, so we need to wait the result write to the
@@ -263,6 +272,88 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testSmallFetchBudgetDoesNotStarveInterleavedTables() throws Exception {
+        TablePath otherTablePath = tableNames.tablePath("test_db_1", "log_fetch_fairness");
+        long otherTableId =
+                createTable(
+                        otherTablePath,
+                        TableDescriptor.builder().schema(DATA1_SCHEMA).distributedBy(9).build(),
+                        true);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(otherTableId);
+        metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(otherTablePath));
+
+        TableBucket middleBucket = new TableBucket(tableId, bucketId0);
+        int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(middleBucket);
+        List<TableBucket> sameLeaderBuckets = new ArrayList<>();
+        for (int bucketId = 0; bucketId < 9; bucketId++) {
+            TableBucket bucket = new TableBucket(otherTableId, bucketId);
+            if (FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(bucket) == leader) {
+                sameLeaderBuckets.add(bucket);
+            }
+        }
+        assertThat(sameLeaderBuckets).hasSizeGreaterThanOrEqualTo(2);
+        TableBucket emptyBucket = sameLeaderBuckets.get(0);
+        TableBucket trailingBucket = sameLeaderBuckets.get(1);
+
+        // Each hot bucket remains non-empty after all four fetch rounds.
+        for (long baseOffset = 0; baseOffset < 30; baseOffset += 10) {
+            addRecordsToBucket(middleBucket, genMemoryLogRecordsByObject(DATA1), baseOffset);
+            addRecordsToBucket(trailingBucket, genMemoryLogRecordsByObject(DATA1), baseOffset);
+        }
+
+        LogScannerStatus status = new LogScannerStatus();
+        Map<TableBucket, Long> orderedBuckets = new LinkedHashMap<>();
+        orderedBuckets.put(emptyBucket, 0L);
+        orderedBuckets.put(middleBucket, 0L);
+        orderedBuckets.put(trailingBucket, 0L);
+        status.assignScanBuckets(orderedBuckets);
+
+        Configuration smallFetchConf = new Configuration(clientConf);
+        smallFetchConf.set(
+                ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MAX_BYTES, MemorySize.parse("1b"));
+        LogFetcher fairFetcher =
+                new LogFetcher(
+                        "fair-fetch-scanner",
+                        status,
+                        smallFetchConf,
+                        metadataUpdater,
+                        TestingScannerMetricGroup.newInstance(),
+                        new RemoteFileDownloader(1),
+                        LogRecordReadContext.SchemaResolution.TARGET);
+        fairFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
+        TableInfo otherTableInfo = admin.getTableInfo(otherTablePath).get();
+        fairFetcher.registerTable(
+                new TableScanSpec(otherTableInfo, null, null, Collections.emptyMap()),
+                new ClientSchemaGetter(otherTablePath, otherTableInfo.getSchemaInfo(), admin));
+
+        try {
+            TableBucket[] expectedWinners = {
+                middleBucket, trailingBucket, middleBucket, trailingBucket
+            };
+            for (int round = 0; round < expectedWinners.length; round++) {
+                fairFetcher.sendFetches();
+                retry(
+                        Duration.ofMinutes(1),
+                        () -> assertThat(fairFetcher.hasAvailableFetches()).isTrue());
+                ScanRecords records = fairFetcher.collectFetch();
+                TableBucket winner = expectedWinners[round];
+                TableBucket loser = winner.equals(middleBucket) ? trailingBucket : middleBucket;
+                assertThat(records.records(winner)).hasSize(DATA1.size());
+                assertThat(records.records(loser)).isEmpty();
+                assertThat(records.records(emptyBucket)).isEmpty();
+                assertThat(status.getBucketOffset(middleBucket))
+                        .isEqualTo((long) (round / 2 + 1) * DATA1.size());
+                assertThat(status.getBucketOffset(trailingBucket))
+                        .isEqualTo((long) ((round + 1) / 2) * DATA1.size());
+            }
+        } finally {
+            fairFetcher.close();
+        }
+    }
+
+    @Test
     void testFetchWhenDestinationIsNullInMetadata() throws Exception {
         TableBucket tb0 = new TableBucket(tableId, bucketId0);
         addRecordsToBucket(tb0, genMemoryLogRecordsByObject(DATA1), 0L);
@@ -309,7 +400,9 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         new RemoteFileDownloader(1),
                         LogRecordReadContext.SchemaResolution.TARGET);
 
-        logFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        logFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
         // send fetches to fetch data, should have no available fetch.
         logFetcher.sendFetches();
         assertThat(logFetcher.hasAvailableFetches()).isFalse();
@@ -348,7 +441,9 @@ public class LogFetcherITCase extends ClientToServerITCaseBase {
                         TestingScannerMetricGroup.newInstance(),
                         new RemoteFileDownloader(1),
                         LogRecordReadContext.SchemaResolution.TARGET);
-        logFetcher.registerTable(new TableScanSpec(tableInfo, null, null), clientSchemaGetter);
+        logFetcher.registerTable(
+                new TableScanSpec(tableInfo, null, null, Collections.emptyMap()),
+                clientSchemaGetter);
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Future<?> future =

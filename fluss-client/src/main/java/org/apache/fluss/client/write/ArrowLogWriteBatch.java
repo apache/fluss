@@ -50,8 +50,11 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 public class ArrowLogWriteBatch extends WriteBatch {
     private final MemoryLogRecordsArrowBuilder recordsBuilder;
     private final AbstractPagedOutputView outputView;
+    private final @Nullable VariantShreddingManager.TableState shreddingState;
+    private @Nullable VariantShreddingManager.BatchStatistics shreddingStatistics;
+    private boolean discardShreddingStatistics;
 
-    public ArrowLogWriteBatch(
+    ArrowLogWriteBatch(
             long tableId,
             int bucketId,
             int bucketCount,
@@ -61,7 +64,8 @@ public class ArrowLogWriteBatch extends WriteBatch {
             AbstractPagedOutputView outputView,
             boolean isHistoricalPartition,
             long createdMs,
-            @Nullable LogRecordBatchStatisticsCollector statisticsCollector) {
+            @Nullable LogRecordBatchStatisticsCollector statisticsCollector,
+            @Nullable VariantShreddingManager.TableState shreddingState) {
         super(
                 tableId,
                 bucketId,
@@ -72,6 +76,9 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 isHistoricalPartition,
                 createdMs);
         this.outputView = outputView;
+        this.shreddingState = shreddingState;
+        this.shreddingStatistics =
+                shreddingState == null ? null : shreddingState.newBatchStatistics();
         this.recordsBuilder =
                 MemoryLogRecordsArrowBuilder.builder(
                         schemaId, arrowWriter, outputView, true, statisticsCollector);
@@ -89,16 +96,26 @@ public class ArrowLogWriteBatch extends WriteBatch {
                 writeRecord.getTargetColumns() == null,
                 "target columns must be null for log record");
         checkArgument(writeRecord.getKey() == null, "key must be null for log record");
-        checkNotNull(row != null, "row must not be null for log record");
+        checkNotNull(row, "row must not be null for log record");
         checkNotNull(callback, "write callback must be not null");
         if (recordsBuilder.isClosed() || recordsBuilder.isFull()) {
             return false;
-        } else {
-            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
-            recordCount++;
-            callbacks.add(callback);
-            return true;
         }
+        try {
+            // Sampling may reject malformed Variant data. Arrow cannot roll back an appended row.
+            if (shreddingStatistics != null) {
+                shreddingStatistics.observe(row);
+            }
+            recordsBuilder.append(ChangeType.APPEND_ONLY, row);
+        } catch (Exception e) {
+            // A rejected row may have updated some collectors. Keep validating subsequent
+            // rows, but exclude this batch from layout inference.
+            discardShreddingStatistics = true;
+            throw e;
+        }
+        recordCount++;
+        callbacks.add(callback);
+        return true;
     }
 
     @Override
@@ -112,8 +129,13 @@ public class ArrowLogWriteBatch extends WriteBatch {
 
     @Override
     public void close() throws Exception {
+        boolean alreadyClosed = recordsBuilder.isClosed();
         recordsBuilder.close();
         reopened = false;
+        if (!alreadyClosed && !discardShreddingStatistics && shreddingStatistics != null) {
+            shreddingState.merge(shreddingStatistics);
+        }
+        shreddingStatistics = null;
     }
 
     @Override
@@ -155,5 +177,6 @@ public class ArrowLogWriteBatch extends WriteBatch {
     @Override
     public void abortRecordAppends() {
         recordsBuilder.abort();
+        shreddingStatistics = null;
     }
 }

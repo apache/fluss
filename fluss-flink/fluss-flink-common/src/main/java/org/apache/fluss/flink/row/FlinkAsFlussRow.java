@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.row;
 
+import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.InternalArray;
@@ -24,6 +25,7 @@ import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.variant.Variant;
 
 import org.apache.flink.table.data.DecimalData;
 import org.apache.flink.table.data.RowData;
@@ -137,6 +139,11 @@ public class FlinkAsFlussRow implements InternalRow {
     @Override
     public byte[] getBytes(int pos) {
         return flinkRow.getBinary(pos);
+    }
+
+    @Override
+    public Variant getVariant(int pos) {
+        return VariantAdapter.getVariant(flinkRow, pos);
     }
 
     @Override

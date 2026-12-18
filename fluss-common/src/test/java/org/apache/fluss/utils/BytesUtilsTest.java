@@ -53,4 +53,33 @@ class BytesUtilsTest {
         assertThat(BytesUtils.toArray(buffer)).isEqualTo(new byte[] {2, 3, 4});
         assertThat(buffer.position()).isEqualTo(2);
     }
+
+    @Test
+    void copyToHeapSlice() {
+        assertCopyTo(ByteBuffer.wrap(new byte[] {0, 1, 2, 3, 4}, 1, 4).slice());
+    }
+
+    @Test
+    void copyToReadOnlyBuffer() {
+        assertCopyTo(ByteBuffer.wrap(new byte[] {1, 2, 3, 4}).asReadOnlyBuffer());
+    }
+
+    @Test
+    void copyToDirectBuffer() {
+        ByteBuffer buffer = ByteBuffer.allocateDirect(4);
+        buffer.put(new byte[] {1, 2, 3, 4});
+        assertCopyTo(buffer);
+    }
+
+    private static void assertCopyTo(ByteBuffer buffer) {
+        buffer.position(1);
+        buffer.limit(3);
+        byte[] dest = {9, 9, 9, 9};
+
+        BytesUtils.copyTo(buffer, dest, 1);
+
+        assertThat(dest).containsExactly((byte) 9, (byte) 2, (byte) 3, (byte) 9);
+        assertThat(buffer.position()).isEqualTo(1);
+        assertThat(buffer.limit()).isEqualTo(3);
+    }
 }

@@ -33,6 +33,7 @@ public class IcebergLakeStoragePlugin implements LakeStoragePlugin {
 
     @Override
     public LakeStorage createLakeStorage(Configuration configuration) {
+        IcebergVersionAdapters.get().initialize();
         return new IcebergLakeStorage(configuration);
     }
 }

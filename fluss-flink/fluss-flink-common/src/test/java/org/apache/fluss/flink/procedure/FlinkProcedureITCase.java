@@ -45,6 +45,7 @@ import org.apache.fluss.server.zk.data.ServerTags;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
+import org.apache.flink.runtime.util.EnvironmentInformation;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.types.Row;
@@ -59,6 +60,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -77,6 +79,7 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** ITCase for Flink Procedure. */
 public abstract class FlinkProcedureITCase {
@@ -141,6 +144,27 @@ public abstract class FlinkProcedureITCase {
     void after() {
         tEnv.useDatabase(BUILTIN_DATABASE);
         tEnv.executeSql(String.format("drop database %s cascade", DEFAULT_DB));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"'missing'", "'missing', ''", "`table` => 'missing'"})
+    @MultiVersionTest
+    void testEnableFlussOnLakeTableCallSignatures(String arguments) {
+        assumeThat(
+                        arguments.contains("=>")
+                                && EnvironmentInformation.getVersion().startsWith("1.18"))
+                .as("Named procedure arguments require Flink 1.19 or later")
+                .isFalse();
+        // Resolve the SQL signature before rejecting the missing source table.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        "CALL "
+                                                + CATALOG_NAME
+                                                + ".sys.enable_fluss_on_lake_table("
+                                                + arguments
+                                                + ")"))
+                .hasStackTraceContaining("EnableFlussOnLakeTableProcedure.call");
     }
 
     @Test
@@ -291,6 +315,48 @@ public abstract class FlinkProcedureITCase {
         try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
             assertCallResult(listProceduresIterator, new String[0]);
         }
+    }
+
+    @Test
+    void testAclProcedureWithColonsInPrincipalName() throws Exception {
+        String principal = "User:spiffe://example.org/fluss";
+        String listAcl =
+                String.format(
+                        "Call %s.sys.list_acl( resource => 'ANY', principal => '%s' )",
+                        CATALOG_NAME, principal);
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.add_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                CATALOG_NAME, principal))
+                .await();
+        try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(
+                    listProceduresIterator,
+                    new String[] {
+                        "+I[resource=\"cluster\";permission=\"ALLOW\";principal=\"User:spiffe://example.org/fluss\";operation=\"READ\";host=\"*\"]"
+                    });
+        }
+        tEnv.executeSql(
+                        String.format(
+                                "Call %s.sys.drop_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                CATALOG_NAME, principal))
+                .await();
+        try (CloseableIterator<Row> listProceduresIterator = tEnv.executeSql(listAcl).collect()) {
+            assertCallResult(listProceduresIterator, new String[0]);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"User:", ":Alice"})
+    void testAclProcedureRejectsEmptyPrincipalTypeOrName(String principal) {
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                                String.format(
+                                                        "Call %s.sys.add_acl('CLUSTER', 'ALLOW', '%s', 'READ', '*' )",
+                                                        CATALOG_NAME, principal))
+                                        .await())
+                .hasMessageContaining("principal must be in format PrincipalType:PrincipalName");
     }
 
     @Test
@@ -1148,11 +1214,14 @@ public abstract class FlinkProcedureITCase {
                                     .collect()) {
                         List<Row> listProgressResult = CollectionUtil.iteratorToList(rows);
                         Row row = listProgressResult.get(0);
-                        assertThat(row.getArity()).isEqualTo(4);
+                        assertThat(row.getArity()).isEqualTo(6);
                         assertThat(row.getField(0)).isEqualTo(progress.rebalanceId());
                         assertThat(row.getField(1)).isEqualTo(RebalanceStatus.COMPLETED.toString());
                         assertThat((String) row.getField(2)).endsWith("%");
                         assertThat((String) row.getField(3)).startsWith("{\"rebalance_id\":");
+                        assertThat(row.getField(4)).isInstanceOf(Instant.class);
+                        assertThat((Instant) row.getField(5))
+                                .isAfterOrEqualTo((Instant) row.getField(4));
                     }
                 });
     }

@@ -18,8 +18,10 @@
 pub use crate::rpc::RpcError;
 pub use crate::rpc::{ApiError, FlussError};
 
+use crate::metadata::TableBucket;
 use arrow_schema::ArrowError;
 use snafu::Snafu;
+use std::sync::Arc;
 use std::{io, result};
 use strum::ParseError;
 
@@ -134,6 +136,24 @@ pub enum Error {
     /// server address).
     #[snafu(visibility(pub(crate)), display("Invalid server type: {}.", message))]
     InvalidServerType { message: String },
+
+    /// A malformed or undecodable log batch in `table_bucket`.
+    ///
+    /// Polling repeats the cached error for the bucket's current subscription.
+    /// Subscribe at `next_offset` when available to skip any remaining records
+    /// in the failed batch.
+    #[snafu(visibility(pub(crate)), display("{}: {}", message, source))]
+    LogDecodeError {
+        message: String,
+        table_bucket: TableBucket,
+        /// Base offset of the failed batch when available. Otherwise this is
+        /// the scan position, which may be inside a batch.
+        offset: i64,
+        /// Verified offset after the failed batch when it is ahead of the scan
+        /// position.
+        next_offset: Option<i64>,
+        source: Arc<Error>,
+    },
 }
 
 /// Convenience constructors for API errors that may be raised client-side.

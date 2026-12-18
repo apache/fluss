@@ -17,6 +17,7 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.row.BinaryRow;
 
@@ -25,7 +26,7 @@ import javax.annotation.Nullable;
 import java.nio.ByteBuffer;
 
 /**
- * A kv record is a tuple consisting of a key, and a nullable {@link BinaryRow}.
+ * A kv record consisting of a key and a nullable {@link BinaryRow}.
  *
  * @since 0.1
  */
@@ -40,9 +41,10 @@ public interface KvRecord {
     ByteBuffer getKey();
 
     /**
-     * Get the row of the kv record. If the row is null, it means the record is a delete record.
+     * Get the row of the kv record. Delete records carry no row ({@code null}); upsert and retract
+     * records carry a non-null row.
      *
-     * @return the row of the kv record, which is BinaryRow.
+     * @return the row of the kv record, or {@code null} for deletes
      */
     @Nullable
     BinaryRow getRow();
@@ -53,4 +55,14 @@ public interface KvRecord {
      * @return the size of the record in bytes
      */
     int getSizeInBytes();
+
+    /**
+     * Get the mutation type of this record. Records without an explicit mutation type infer it from
+     * the row: {@link MutationType#UPSERT} for a non-null row, {@link MutationType#DELETE} for a
+     * null row.
+     *
+     * @return the mutation type of this record
+     */
+    @Internal
+    MutationType getMutationType();
 }

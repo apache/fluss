@@ -23,7 +23,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 
 /**
- * Interface for customizing Flink execution environment and configurations for lake tiering jobs.
+ * Customizes the Flink execution environment, configurations and job builder for lake tiering.
  *
  * <p>Implementations of this interface can customize the Flink execution environment and
  * configurations as needed for specific deployment environments (e.g., injecting internal security
@@ -52,4 +52,18 @@ public interface LakeTieringDecorator {
             Configuration dataLakeConfig,
             Configuration lakeTieringConfig,
             String dataLakeFormat);
+
+    /**
+     * Customizes the job builder after all decorators have configured the environment and the job.
+     * The same decorator instance is used in both phases.
+     *
+     * <p>For example, a decorator can register storage client metrics with {@link
+     * LakeTieringJobBuilder#addReaderMetricsRegistrar}. The entrypoint calls {@link
+     * LakeTieringJobBuilder#build()} after all decorators have run. Decorators must not call it.
+     *
+     * @param builder the builder shared by all decorators
+     * @param dataLakeFormat the data lake format identifier
+     * @since 1.1
+     */
+    default void customizeJobBuilder(LakeTieringJobBuilder builder, String dataLakeFormat) {}
 }

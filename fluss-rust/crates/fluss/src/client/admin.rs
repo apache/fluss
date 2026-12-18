@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use super::admin_gateway::{GatewayTarget, RetryableGateway};
 use crate::client::metadata::Metadata;
 use crate::cluster::{Cluster, ServerNode};
 use crate::metadata::{
@@ -26,6 +27,7 @@ use crate::metadata::{
     RebalanceProgress, RegisterProducerResult, RemoteLogManifestEntry, Schema, SchemaInfo,
     ServerTag, TableBucket, TableDescriptor, TableInfo, TableOrPartition, TablePath, TableStats,
 };
+use crate::rpc::RpcClient;
 use crate::rpc::message::{
     AcquireKvSnapshotLeaseRequest, AddServerTagRequest, AlterClusterConfigsRequest,
     AlterDatabaseRequest, AlterTableRequest, CancelRebalanceRequest, CreateAclsRequest,
@@ -41,7 +43,6 @@ use crate::rpc::message::{
     ReleaseKvSnapshotLeaseRequest, RemoveServerTagRequest, TableExistsRequest,
 };
 use crate::rpc::message::{ListOffsetsRequest, OffsetSpec};
-use crate::rpc::{RpcClient, ServerConnection};
 
 use crate::error::{Error, Result};
 use crate::proto::GetTableInfoResponse;
@@ -59,28 +60,175 @@ fn parse_table_descriptor(bytes: &[u8]) -> Result<TableDescriptor> {
 }
 
 pub struct FlussAdmin {
+    pub(super) offset_request_timeout: std::time::Duration,
     metadata: Arc<Metadata>,
     rpc_client: Arc<RpcClient>,
+    tablet_gateway: RetryableGateway,
+    coordinator_gateway: RetryableGateway,
 }
 
 impl FlussAdmin {
     pub fn new(connections: Arc<RpcClient>, metadata: Arc<Metadata>) -> Self {
         FlussAdmin {
+            offset_request_timeout: crate::client::consumer_offsets::DEFAULT_OFFSET_REQUEST_TIMEOUT,
+            tablet_gateway: RetryableGateway::new(
+                GatewayTarget::TabletServer,
+                metadata.clone(),
+                connections.clone(),
+            ),
+            coordinator_gateway: RetryableGateway::new(
+                GatewayTarget::Coordinator,
+                metadata.clone(),
+                connections.clone(),
+            ),
             metadata,
             rpc_client: connections,
         }
     }
 
-    async fn admin_gateway(&self) -> Result<ServerConnection> {
-        let cluster = self.metadata.get_cluster();
-        let coordinator =
-            cluster
-                .get_coordinator_server()
-                .ok_or_else(|| Error::UnexpectedError {
-                    message: "Coordinator server not found in cluster metadata".to_string(),
-                    source: None,
-                })?;
-        self.rpc_client.get_connection(coordinator).await
+    /// Reads saved next offsets across tables without moving a scanner.
+    /// Returns `None` for a bucket with no commit; any bucket error fails the query.
+    /// The offset request deadline includes owner discovery and routing retries.
+    pub async fn get_consumer_offsets(
+        &self,
+        group_id: &str,
+        buckets: &[TableBucket],
+    ) -> Result<HashMap<TableBucket, Option<crate::client::OffsetAndMetadata>>> {
+        self.consumer_group(group_id)?.fetch(buckets).await
+    }
+
+    fn consumer_group(
+        &self,
+        group_id: &str,
+    ) -> Result<crate::client::consumer_offsets::ConsumerGroupClient> {
+        let options = crate::client::ConsumerGroupOptions::new(group_id)
+            .with_request_timeout(self.offset_request_timeout);
+        options.validate()?;
+        Ok(crate::client::consumer_offsets::ConsumerGroupClient::new(
+            options,
+            self.rpc_client.clone(),
+            self.metadata.clone(),
+        ))
+    }
+
+    /// Lists saved offsets visible to the caller. Unauthorized source tables are omitted
+    /// by the server; lack of group DESCRIBE fails the request. Not a consistent snapshot.
+    pub async fn list_consumer_group_offsets(
+        &self,
+        group_id: &str,
+    ) -> Result<HashMap<TableBucket, crate::client::OffsetAndMetadata>> {
+        self.consumer_group(group_id)?
+            .fetch_all()
+            .await?
+            .into_iter()
+            .map(|(bucket, offset)| {
+                offset.map(|value| (bucket, value)).ok_or_else(|| {
+                    crate::client::consumer_offsets::invalid(
+                        "All-offset response contains an absent offset",
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Lists visible groups by querying every current TabletServer. Fails rather than
+    /// returning a partial list when a server cannot be queried. Concurrent owner movement
+    /// or group creation/deletion can change this non-transactional view.
+    pub async fn list_consumer_groups(&self) -> Result<Vec<String>> {
+        tokio::time::timeout(self.offset_request_timeout, async {
+            let nodes = self.get_server_nodes().await?;
+            let tablets = nodes
+                .iter()
+                .filter(|node| *node.server_type() == crate::cluster::ServerType::TabletServer);
+            let responses = try_join_all(tablets.map(|node| async move {
+                self.rpc_client
+                    .get_connection(node)
+                    .await?
+                    .request(crate::rpc::message::ListConsumerGroupsRequest {
+                        inner_request: crate::proto::ListConsumerGroupsRequest {},
+                    })
+                    .await
+            }))
+            .await?;
+            let mut groups: Vec<_> = responses
+                .into_iter()
+                .flat_map(|r| r.groups.into_iter().map(|g| g.group_id))
+                .collect();
+            groups.sort_unstable();
+            groups.dedup();
+            Ok(groups)
+        })
+        .await
+        .map_err(|_| super::consumer_offsets::offset_timeout("group listing"))?
+    }
+
+    /// Sets explicit next offsets across tables, including rewinds. Quiesce consumers first:
+    /// the server provides no fencing against concurrent commits. Unknown writes are not retried.
+    /// Any bucket failure returns `BucketFailures` with all outcomes, including successes.
+    /// Cancellation after dispatch cannot undo a reset.
+    pub async fn alter_consumer_group_offsets(
+        &self,
+        group_id: &str,
+        offsets: HashMap<TableBucket, crate::client::OffsetAndMetadata>,
+    ) -> std::result::Result<crate::client::OffsetCommitResult, crate::client::OffsetCommitError>
+    {
+        let group = self
+            .consumer_group(group_id)
+            .map_err(crate::client::OffsetCommitError::Rejected)?;
+        group.alter_offsets(offsets).await
+    }
+
+    /// Deletes selected offsets; missing entries succeed. Requires group WRITE.
+    /// A partial failure retains all bucket outcomes. Stop writers first: a timeout after
+    /// dispatch may mean deletion took effect and must not be blindly retried.
+    pub async fn delete_consumer_group_offsets(
+        &self,
+        group_id: &str,
+        buckets: &[TableBucket],
+    ) -> std::result::Result<
+        crate::client::DeleteConsumerResult<TableBucket>,
+        crate::client::DeleteConsumerError<TableBucket>,
+    > {
+        self.consumer_group(group_id)
+            .map_err(crate::client::OffsetCommitError::Rejected)?
+            .delete_offsets(buckets)
+            .await
+    }
+
+    /// Deletes each group's metadata and all offsets, routing each group to its owner.
+    /// Missing groups succeed. Requires group DROP. Quiesce writers to prevent recreation.
+    /// All IDs are validated before dispatch and duplicates are deleted once.
+    /// A partial failure retains all group outcomes; cancellation can leave some deletions applied.
+    pub async fn delete_consumer_groups(
+        &self,
+        group_ids: &[String],
+    ) -> std::result::Result<
+        crate::client::DeleteConsumerResult<String>,
+        crate::client::DeleteConsumerError<String>,
+    > {
+        let ids: HashSet<_> = group_ids.iter().collect();
+        let groups = ids
+            .into_iter()
+            .map(|id| {
+                if TablePath::detect_invalid_name(id).is_some() || id.starts_with("__") {
+                    return Err(crate::client::consumer_offsets::invalid(
+                        "Invalid consumer group ID for deletion",
+                    ));
+                }
+                Ok((id, self.consumer_group(id)?))
+            })
+            .collect::<Result<Vec<_>>>()
+            .map_err(crate::client::OffsetCommitError::Rejected)?;
+        super::consumer_offsets::all_deleted(
+            futures::future::join_all(
+                groups
+                    .into_iter()
+                    .map(|(id, group)| async move { (id.clone(), group.delete_group().await) }),
+            )
+            .await
+            .into_iter()
+            .collect(),
+        )
     }
 
     pub async fn create_database(
@@ -90,8 +238,7 @@ impl FlussAdmin {
         ignore_if_exists: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(CreateDatabaseRequest::new(
                 database_name,
                 database_descriptor,
@@ -108,8 +255,7 @@ impl FlussAdmin {
         ignore_if_exists: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(CreateTableRequest::new(
                 table_path,
                 table_descriptor,
@@ -125,8 +271,7 @@ impl FlussAdmin {
         ignore_if_not_exists: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DropTableRequest::new(table_path, ignore_if_not_exists))
             .await?;
         Ok(())
@@ -140,8 +285,7 @@ impl FlussAdmin {
         schema_id: Option<i32>,
     ) -> Result<SchemaInfo> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(GetTableSchemaRequestMsg::new(table_path, schema_id))
             .await?;
 
@@ -154,17 +298,19 @@ impl FlussAdmin {
     }
 
     pub async fn get_table_info(&self, table_path: &TablePath) -> Result<TableInfo> {
+        let info = self.fetch_table_info(table_path).await?;
+        // Refresh bucket routing for callers that use the table id to request table stats.
+        self.tablet_gateway
+            .refresh_table_routing(table_path)
+            .await?;
+        Ok(info)
+    }
+
+    async fn fetch_table_info(&self, table_path: &TablePath) -> Result<TableInfo> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(GetTableRequest::new(table_path))
             .await?;
-
-        // force update to avoid stale data in cache
-        self.metadata
-            .update_tables_metadata(&HashSet::from([table_path]), &HashSet::new(), vec![])
-            .await?;
-
         let GetTableInfoResponse {
             table_id,
             schema_id,
@@ -189,8 +335,7 @@ impl FlussAdmin {
     /// List all tables in the given database
     pub async fn list_tables(&self, database_name: &str) -> Result<Vec<String>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(ListTablesRequest::new(database_name))
             .await?;
         Ok(response.table_name)
@@ -208,8 +353,7 @@ impl FlussAdmin {
         partial_partition_spec: Option<&PartitionSpec>,
     ) -> Result<Vec<PartitionInfo>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(ListPartitionInfosRequest::new(
                 table_path,
                 partial_partition_spec,
@@ -222,7 +366,7 @@ impl FlussAdmin {
         {
             return Ok(partitions);
         }
-        let table_info = self.get_table_info(table_path).await?;
+        let table_info = self.fetch_table_info(table_path).await?;
         fill_bucket_counts(partitions, &table_info)
     }
 
@@ -234,8 +378,7 @@ impl FlussAdmin {
         ignore_if_exists: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(CreatePartitionRequest::new(
                 table_path,
                 partition_spec,
@@ -253,8 +396,7 @@ impl FlussAdmin {
         ignore_if_not_exists: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DropPartitionRequest::new(
                 table_path,
                 partition_spec,
@@ -267,8 +409,7 @@ impl FlussAdmin {
     /// Check if a table exists
     pub async fn table_exists(&self, table_path: &TablePath) -> Result<bool> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(TableExistsRequest::new(table_path))
             .await?;
         Ok(response.exists)
@@ -282,8 +423,7 @@ impl FlussAdmin {
         cascade: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DropDatabaseRequest::new(
                 database_name,
                 ignore_if_not_exists,
@@ -296,8 +436,7 @@ impl FlussAdmin {
     /// List all databases
     pub async fn list_databases(&self) -> Result<Vec<String>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(ListDatabasesRequest::new())
             .await?;
         Ok(response.database_name)
@@ -306,8 +445,7 @@ impl FlussAdmin {
     /// Check if a database exists
     pub async fn database_exists(&self, database_name: &str) -> Result<bool> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(DatabaseExistsRequest::new(database_name))
             .await?;
         Ok(response.exists)
@@ -316,7 +454,7 @@ impl FlussAdmin {
     /// Get database information
     pub async fn get_database_info(&self, database_name: &str) -> Result<DatabaseInfo> {
         let request = GetDatabaseInfoRequest::new(database_name);
-        let response = self.admin_gateway().await?.request(request).await?;
+        let response = self.tablet_gateway.request(request).await?;
 
         // Convert proto response to DatabaseInfo
         let database_descriptor = DatabaseDescriptor::from_json_bytes(&response.database_json)?;
@@ -332,15 +470,14 @@ impl FlussAdmin {
     /// Get all alive server nodes in the cluster, including the coordinator
     /// and all tablet servers. Refreshes cluster metadata before returning.
     pub async fn get_server_nodes(&self) -> Result<Vec<ServerNode>> {
-        self.metadata.reinit_cluster().await?;
+        self.metadata.refresh_server_nodes(None).await?;
         Ok(self.metadata.get_cluster().get_server_nodes())
     }
 
     /// Get the latest lake snapshot for a table
     pub async fn get_latest_lake_snapshot(&self, table_path: &TablePath) -> Result<LakeSnapshot> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(GetLatestLakeSnapshotRequest::new(table_path))
             .await?;
 
@@ -465,11 +602,9 @@ impl FlussAdmin {
         for bucket_id in buckets {
             let table_bucket = TableBucket::new_with_partition(table_id, partition_id, *bucket_id);
             let leader = cluster.leader_for(&table_bucket).ok_or_else(|| {
-                // todo: consider retry?
-                Error::UnexpectedError {
-                    message: format!("No leader found for table bucket: {table_bucket}."),
-                    source: None,
-                }
+                Error::leader_not_available(format!(
+                    "No leader found for table bucket: {table_bucket}."
+                ))
             })?;
 
             node_for_bucket_list
@@ -519,8 +654,7 @@ impl FlussAdmin {
     /// List database summaries (name, created_time, table_count).
     pub async fn list_database_summaries(&self) -> Result<Vec<DatabaseSummary>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(ListDatabaseSummariesRequest::new())
             .await?;
         Ok(response
@@ -539,8 +673,7 @@ impl FlussAdmin {
         ignore_if_not_exists: bool,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(AlterDatabaseRequest::new(
                 name,
                 ignore_if_not_exists,
@@ -561,8 +694,7 @@ impl FlussAdmin {
     ) -> Result<()> {
         changes.validate()?;
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(AlterTableRequest::new(
                 table_path,
                 ignore_if_not_exists,
@@ -652,8 +784,7 @@ impl FlussAdmin {
         partition_name: Option<&str>,
     ) -> Result<LatestKvSnapshots> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(GetLatestKvSnapshotsRequest::new(table_path, partition_name))
             .await?;
         Ok(LatestKvSnapshots::from_pb(&response))
@@ -668,8 +799,7 @@ impl FlussAdmin {
         snapshot_id: SnapshotId,
     ) -> Result<KvSnapshotMetadata> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(GetKvSnapshotMetadataRequest::new(
                 table_id,
                 partition_id,
@@ -688,8 +818,7 @@ impl FlussAdmin {
         snapshots_to_lease: Vec<KvSnapshotLeaseForTable>,
     ) -> Result<AcquireKvSnapshotLeaseResult> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(AcquireKvSnapshotLeaseRequest::new(
                 lease_id,
                 lease_duration_ms,
@@ -707,8 +836,7 @@ impl FlussAdmin {
         readable: Option<bool>,
     ) -> Result<LakeSnapshotInfo> {
         let response = self
-            .admin_gateway()
-            .await?
+            .tablet_gateway
             .request(GetLakeSnapshotRequest::new(
                 table_path,
                 snapshot_id,
@@ -721,8 +849,7 @@ impl FlussAdmin {
     /// Create ACLs. Returns one result per submitted ACL (success or per-ACL error).
     pub async fn create_acls(&self, acls: Vec<AclInfo>) -> Result<Vec<CreateAclResult>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(CreateAclsRequest::new(acls))
             .await?;
         response
@@ -735,8 +862,7 @@ impl FlussAdmin {
     /// List ACLs matching a filter.
     pub async fn list_acls(&self, acl_filter: AclFilter) -> Result<Vec<AclInfo>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(ListAclsRequest::new(acl_filter))
             .await?;
         response.acl.iter().map(AclInfo::from_pb).collect()
@@ -748,8 +874,7 @@ impl FlussAdmin {
         acl_filters: Vec<AclFilter>,
     ) -> Result<Vec<DropAclsFilterResult>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DropAclsRequest::new(acl_filters))
             .await?;
         response
@@ -762,8 +887,7 @@ impl FlussAdmin {
     /// Describe cluster configuration.
     pub async fn describe_cluster_configs(&self) -> Result<Vec<DescribeConfig>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DescribeClusterConfigsRequest::new())
             .await?;
         Ok(response
@@ -776,8 +900,7 @@ impl FlussAdmin {
     /// Alter cluster configuration.
     pub async fn alter_cluster_configs(&self, alter_configs: Vec<AlterConfig>) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(AlterClusterConfigsRequest::new(alter_configs))
             .await?;
         Ok(())
@@ -786,8 +909,7 @@ impl FlussAdmin {
     /// Add a tag to servers.
     pub async fn add_server_tag(&self, server_ids: Vec<i32>, server_tag: ServerTag) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(AddServerTagRequest::new(server_ids, server_tag))
             .await?;
         Ok(())
@@ -800,8 +922,7 @@ impl FlussAdmin {
         server_tag: ServerTag,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(RemoveServerTagRequest::new(server_ids, server_tag))
             .await?;
         Ok(())
@@ -810,8 +931,7 @@ impl FlussAdmin {
     /// Trigger a rebalance. Returns the rebalance id assigned by the server.
     pub async fn rebalance(&self, goals: Vec<GoalType>) -> Result<String> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(RebalanceRequest::new(goals))
             .await?;
         Ok(response.rebalance_id)
@@ -823,8 +943,7 @@ impl FlussAdmin {
         rebalance_id: Option<&str>,
     ) -> Result<RebalanceProgress> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(ListRebalanceProgressRequest::new(rebalance_id))
             .await?;
         RebalanceProgress::from_pb(&response)
@@ -833,8 +952,7 @@ impl FlussAdmin {
     /// Cancel a rebalance.
     pub async fn cancel_rebalance(&self, rebalance_id: Option<&str>) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(CancelRebalanceRequest::new(rebalance_id))
             .await?;
         Ok(())
@@ -848,8 +966,7 @@ impl FlussAdmin {
         ttl_ms: Option<i64>,
     ) -> Result<Option<RegisterProducerResult>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(RegisterProducerOffsetsRequest::new(
                 producer_id,
                 table_offsets,
@@ -865,8 +982,7 @@ impl FlussAdmin {
     /// Get producer offsets.
     pub async fn get_producer_offsets(&self, producer_id: &str) -> Result<ProducerOffsets> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(GetProducerOffsetsRequest::new(producer_id))
             .await?;
         Ok(ProducerOffsets::from_pb(&response))
@@ -875,8 +991,7 @@ impl FlussAdmin {
     /// Delete producer offsets.
     pub async fn delete_producer_offsets(&self, producer_id: &str) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DeleteProducerOffsetsRequest::new(producer_id))
             .await?;
         Ok(())
@@ -885,8 +1000,7 @@ impl FlussAdmin {
     /// Get cluster health status.
     pub async fn get_cluster_health(&self) -> Result<ClusterHealth> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(GetClusterHealthRequest::new())
             .await?;
         ClusterHealth::from_pb(&response)
@@ -899,8 +1013,7 @@ impl FlussAdmin {
         partition_id: Option<PartitionId>,
     ) -> Result<Vec<RemoteLogManifestEntry>> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(ListRemoteLogManifestsRequest::new(table_id, partition_id))
             .await?;
         Ok(response
@@ -917,8 +1030,7 @@ impl FlussAdmin {
         partition_id: Option<PartitionId>,
     ) -> Result<ActiveKvSnapshots> {
         let response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(ListKvSnapshotsRequest::new(table_id, partition_id))
             .await?;
         Ok(ActiveKvSnapshots::from_pb(&response))
@@ -931,8 +1043,7 @@ impl FlussAdmin {
         buckets_to_release: Vec<TableBucket>,
     ) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(ReleaseKvSnapshotLeaseRequest::new(
                 lease_id,
                 buckets_to_release,
@@ -944,8 +1055,7 @@ impl FlussAdmin {
     /// Drop an entire KV snapshot lease.
     pub async fn drop_kv_snapshot_lease(&self, lease_id: &str) -> Result<()> {
         let _response = self
-            .admin_gateway()
-            .await?
+            .coordinator_gateway
             .request(DropKvSnapshotLeaseRequest::new(lease_id))
             .await?;
         Ok(())
@@ -1000,13 +1110,18 @@ fn fill_bucket_counts(
 
 #[cfg(test)]
 mod tests {
-    use super::{fill_bucket_counts, group_stats_requests_by_leader, parse_table_descriptor};
+    use super::{
+        FlussAdmin, fill_bucket_counts, group_stats_requests_by_leader, parse_table_descriptor,
+    };
+    use crate::client::metadata::Metadata;
     use crate::cluster::{BucketLocation, Cluster, ServerNode, ServerType};
     use crate::error::{Error, FlussError};
     use crate::metadata::{
         BucketStatsRequest, PartitionInfo, PhysicalTablePath, ResolvedPartitionSpec, TableBucket,
         TablePath,
     };
+    use crate::rpc::RpcClient;
+    use crate::rpc::message::OffsetSpec;
     use crate::test_utils::build_table_info;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1073,6 +1188,19 @@ mod tests {
     fn a_bucket_without_a_leader_fails_the_table_stats_request() {
         let cluster = cluster([Some(1), None, Some(1), Some(1)]);
         let error = group_stats_requests_by_leader(&cluster, TABLE_ID, all_buckets()).unwrap_err();
+        assert_eq!(
+            error.api_error(),
+            Some(FlussError::LeaderNotAvailableException)
+        );
+    }
+
+    #[test]
+    fn list_offsets_reports_a_missing_bucket_leader() {
+        let metadata = Metadata::new_for_test(Arc::new(cluster([None; 4])));
+        let admin = FlussAdmin::new(Arc::new(RpcClient::new()), Arc::new(metadata));
+        let error = admin
+            .prepare_list_offsets_requests(TABLE_ID, None, &[0], OffsetSpec::Earliest)
+            .unwrap_err();
         assert_eq!(
             error.api_error(),
             Some(FlussError::LeaderNotAvailableException)

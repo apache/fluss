@@ -46,6 +46,12 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
     String FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY = "fluss-offsets";
 
     /**
+     * The property key used to store the path of the position index recovery manifest of a table
+     * with deletion vectors in snapshot properties.
+     */
+    String FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY = "fluss-dv-manifest";
+
+    /**
      * Converts a list of write results to a committable object.
      *
      * @param writeResults the list of write results
@@ -56,6 +62,10 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
 
     /**
      * Commits the given committable object.
+     *
+     * <p>For a table with deletion vectors, the data and delete files must land in one lake commit,
+     * on the base snapshot ({@link CommitContext#baseSnapshotId()}) or on a later one that rewrote
+     * no data file. The commit must also keep the snapshot Fluss registered last from expiring.
      *
      * @param committable the committable object
      * @param context the snapshot properties and tiered log end offsets for this commit
@@ -71,6 +81,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
     final class CommitContext {
         private final Map<String, String> snapshotProperties;
         private final Map<TableBucket, Long> tieredLogEndOffsets;
+        private final long baseSnapshotId;
 
         /**
          * Creates a commit context.
@@ -82,8 +93,24 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
         public CommitContext(
                 Map<String, String> snapshotProperties,
                 Map<TableBucket, Long> tieredLogEndOffsets) {
+            this(snapshotProperties, tieredLogEndOffsets, -1L);
+        }
+
+        /**
+         * Creates a commit context with a base snapshot.
+         *
+         * @param snapshotProperties the properties stored in the lake snapshot
+         * @param tieredLogEndOffsets the previous lake snapshot offsets merged with this commit's
+         *     log end offsets
+         * @param baseSnapshotId the lake snapshot the commit is based on, -1 for none
+         */
+        public CommitContext(
+                Map<String, String> snapshotProperties,
+                Map<TableBucket, Long> tieredLogEndOffsets,
+                long baseSnapshotId) {
             this.snapshotProperties = checkNotNull(snapshotProperties);
             this.tieredLogEndOffsets = checkNotNull(tieredLogEndOffsets);
+            this.baseSnapshotId = baseSnapshotId;
         }
 
         /** Returns the properties stored in the lake snapshot. */
@@ -95,10 +122,18 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
         public Map<TableBucket, Long> tieredLogEndOffsets() {
             return tieredLogEndOffsets;
         }
+
+        /** Returns the lake snapshot the commit is based on, or -1 if none. */
+        public long baseSnapshotId() {
+            return baseSnapshotId;
+        }
     }
 
     /**
      * Aborts the given committable object.
+     *
+     * <p>For a table with deletion vectors, it deletes only files the committable wrote, never one
+     * a lake snapshot references.
      *
      * @param committable the committable object
      * @throws IOException if an I/O error occurs

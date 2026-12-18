@@ -20,6 +20,7 @@ package org.apache.fluss.rpc.netty.client;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.exception.AuthenticationException;
 import org.apache.fluss.exception.DisconnectException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidServerTypeException;
@@ -32,28 +33,39 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.apache.fluss.rpc.metrics.ConnectionMetrics;
+import org.apache.fluss.rpc.netty.ssl.SslContextFactory;
+import org.apache.fluss.rpc.netty.ssl.SslHandshakeListener;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
+import org.apache.fluss.rpc.protocol.FetchLogRequestCompat;
 import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.NotSslRecordException;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslContext;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
+import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandshakeCompletionEvent;
 import org.apache.fluss.utils.ExponentialBackoff;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -66,10 +78,13 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiConsumer;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasKvMutationType;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
 
 /** Connection to a Netty server used by the {@link NettyClient}. */
@@ -79,6 +94,7 @@ final class ServerConnection {
     private static final short HISTORICAL_PRODUCE_LOG_MIN_VERSION = 1;
     private static final short HISTORICAL_PUT_KV_MIN_VERSION = 3;
     private static final short ALTER_BUCKET_COUNT_MIN_VERSION = 1;
+    private static final short BOUNDED_PREFIX_LOOKUP_MIN_VERSION = 2;
 
     private final ServerNode node;
 
@@ -88,6 +104,9 @@ final class ServerConnection {
     private final ConnectionMetrics connectionMetrics;
     private final ClientAuthenticator authenticator;
     private final ExponentialBackoff backoff;
+    @Nullable private final Supplier<SslContext> sslContextSupplier;
+    @Nullable private final SslHandshakeListener handshakeListener;
+    @Nullable private final String endpointIdentificationAlgorithm;
     private final Object lock = new Object();
 
     @GuardedBy("lock")
@@ -111,11 +130,19 @@ final class ServerConnection {
     @GuardedBy("lock")
     private int retryAuthCount = 0;
 
+    /** The cause the connection closed with, null while it is open. */
+    @GuardedBy("lock")
+    @Nullable
+    private Throwable closeCause;
+
     ServerConnection(
             Bootstrap bootstrap,
             ServerNode node,
             ClientMetricGroup clientMetricGroup,
             ClientAuthenticator authenticator,
+            @Nullable Supplier<SslContext> sslContextSupplier,
+            @Nullable SslHandshakeListener handshakeListener,
+            @Nullable String endpointIdentificationAlgorithm,
             BiConsumer<ServerConnection, Throwable> closeCallback) {
         this.node = node;
         this.state = ConnectionState.CONNECTING;
@@ -124,6 +151,9 @@ final class ServerConnection {
                         node.uid() + "@" + node.host() + ":" + node.port());
         this.authenticator = authenticator;
         this.backoff = new ExponentialBackoff(100L, 2, 5000L, 0.2);
+        this.sslContextSupplier = sslContextSupplier;
+        this.handshakeListener = handshakeListener;
+        this.endpointIdentificationAlgorithm = endpointIdentificationAlgorithm;
         whenClose(closeCallback);
 
         // connect and handle should be last in case of other variables are nullable and close
@@ -144,8 +174,15 @@ final class ServerConnection {
     }
 
     /** Send an RPC request to the server and return a future for the response. */
-    public CompletableFuture<ApiMessage> send(ApiKeys apikey, ApiMessage request) {
-        return doSend(apikey, request, new CompletableFuture<>(), false);
+    public CompletableFuture<ApiMessage> send(ApiKeys apiKey, ApiMessage request) {
+        synchronized (lock) {
+            if (!state.isReady() && !state.isDisconnected()) {
+                PendingRequest pending = new PendingRequest(apiKey, request);
+                pendingRequests.add(pending);
+                return pending;
+            }
+            return doSend(apiKey, request, new CompletableFuture<>());
+        }
     }
 
     /** Register a callback to be called when the connection is closed. */
@@ -166,6 +203,7 @@ final class ServerConnection {
             }
 
             switchState(ConnectionState.DISCONNECTED);
+            closeCause = cause;
 
             // when the remote server shutdowns, the exception may be
             // AnnotatedConnectException/ClosedChannelException/
@@ -187,7 +225,7 @@ final class ServerConnection {
             // notify all the pending requests
             PendingRequest pending;
             while ((pending = pendingRequests.pollFirst()) != null) {
-                pending.responseFuture.completeExceptionally(requestCause);
+                pending.completeExceptionally(requestCause);
             }
 
             if (channel != null) {
@@ -273,7 +311,31 @@ final class ServerConnection {
                 LOG.debug("Established connection to server {}.", node);
                 channel = future.channel();
                 channel.pipeline()
-                        .addLast("handler", new NettyClientHandler(new ResponseCallback()));
+                        .addLast(
+                                "handler",
+                                new NettyClientHandler(new ResponseCallback(), handshakeListener));
+                if (sslContextSupplier != null) {
+                    SslHandler sslHandler;
+                    try {
+                        sslHandler =
+                                SslContextFactory.createClientSslHandler(
+                                        sslContextSupplier.get(),
+                                        channel.alloc(),
+                                        node.host(),
+                                        node.port(),
+                                        endpointIdentificationAlgorithm);
+                    } catch (Throwable t) {
+                        // Without this the connection stays CONNECTING forever and every request
+                        // queues up behind it.
+                        LOG.error("Failed to create the TLS handler for server {}.", node, t);
+                        close(t);
+                        return;
+                    }
+                    sslHandler.setHandshakeTimeoutMillis(
+                            channel.config().getConnectTimeoutMillis());
+                    channel.pipeline().addFirst("ssl", sslHandler);
+                    channel.pipeline().addFirst("tls-record-check", new TlsRecordCheck());
+                }
                 // start checking api versions
                 switchState(ConnectionState.CHECKING_API_VERSIONS);
                 // TODO: set correct client software name and version, used for metrics in server
@@ -281,7 +343,7 @@ final class ServerConnection {
                         new ApiVersionsRequest()
                                 .setClientSoftwareName("fluss")
                                 .setClientSoftwareVersion("0.1.0");
-                doSend(ApiKeys.API_VERSIONS, request, new CompletableFuture<>(), true)
+                doSend(ApiKeys.API_VERSIONS, request, new CompletableFuture<>())
                         .whenComplete(this::handleApiVersionsResponse);
             } else {
                 LOG.error("Failed to establish connection to server {}.", node, future.cause());
@@ -290,110 +352,134 @@ final class ServerConnection {
         }
     }
 
+    /**
+     * Check if {@code cause} is a non-retriable authentication failure: a failed TLS handshake or
+     * credentials rejected by the server.
+     */
+    static boolean isAuthenticationFailure(@Nullable Throwable cause) {
+        return cause instanceof AuthenticationException
+                && !(cause instanceof RetriableAuthenticationException);
+    }
+
+    @GuardedBy("lock")
     private CompletableFuture<ApiMessage> doSend(
-            ApiKeys apiKey,
-            ApiMessage rawRequest,
-            CompletableFuture<ApiMessage> responseFuture,
-            boolean isInternalRequest) {
-        synchronized (lock) {
-            if (state.isDisconnected()) {
-                Exception exception =
-                        new NetworkException(
-                                new DisconnectException(
-                                        "Cannot send request to server "
-                                                + node
-                                                + " because it is disconnected."));
-                responseFuture.completeExceptionally(exception);
+            ApiKeys apiKey, ApiMessage rawRequest, CompletableFuture<ApiMessage> responseFuture) {
+        if (state.isDisconnected()) {
+            if (isAuthenticationFailure(closeCause)) {
+                responseFuture.completeExceptionally(closeCause);
                 return responseFuture;
             }
-            // 1. connection is not established: all requests are queued
-            // 2. connection is established but not ready: internal requests are processed, other
-            // requests are queued
-            if (!state.isEstablished() || (!state.isReady() && !isInternalRequest)) {
-                pendingRequests.add(
-                        new PendingRequest(apiKey, rawRequest, isInternalRequest, responseFuture));
-                return responseFuture;
-            }
-
-            // version equals highestSupportedVersion might happen when requesting api version check
-            // before serverApiVersions is  initialized. We always use the highest version for api
-            // version checking.
-            short version = apiKey.highestSupportedVersion;
-            if (serverApiVersions != null) {
-                try {
-                    version = serverApiVersions.highestAvailableVersion(apiKey);
-                    validateVersionCompatibility(apiKey, version, rawRequest);
-                    if (apiKey == ApiKeys.UPDATE_METADATA && version == 0) {
-                        rawRequest =
-                                UpdateMetadataRequestCompat.toVersion0(
-                                        (UpdateMetadataRequest) rawRequest);
-                    }
-                } catch (Throwable t) {
-                    responseFuture.completeExceptionally(t);
-                    return responseFuture;
-                }
-            }
-
-            InflightRequest inflight =
-                    new InflightRequest(
-                            apiKey.id, version, requestCount++, rawRequest, responseFuture);
-            inflightRequests.put(inflight.requestId, inflight);
-
-            // TODO: maybe we need to add timeout for the inflight requests
-            ByteBuf byteBuf = null;
-            try {
-                byteBuf = inflight.toByteBuf(channel.alloc());
-                connectionMetrics.updateMetricsBeforeSendRequest(apiKey, rawRequest.totalSize());
-            } catch (Throwable t) {
-                LOG.error("Failed to encode request for '{}'.", ApiKeys.forId(inflight.apiKey), t);
-                if (byteBuf != null) {
-                    try {
-                        byteBuf.release();
-                    } catch (Throwable releaseFailure) {
-                        if (releaseFailure != t) {
-                            t.addSuppressed(releaseFailure);
-                        }
-                    }
-                }
-                inflightRequests.remove(inflight.requestId);
-                if (t instanceof Error) {
-                    responseFuture.completeExceptionally(t);
-                    return responseFuture;
-                }
-                responseFuture.completeExceptionally(
-                        new FlussRuntimeException(
-                                String.format(
-                                        "Failed to encode request for '%s'",
-                                        ApiKeys.forId(inflight.apiKey)),
-                                t));
-                return responseFuture;
-            }
-
-            channel.writeAndFlush(byteBuf)
-                    .addListener(
-                            (ChannelFutureListener)
-                                    future -> {
-                                        if (!future.isSuccess()) {
-                                            connectionMetrics.updateMetricsAfterGetResponse(
-                                                    apiKey, inflight.requestStartTime, 0);
-                                            Throwable cause = future.cause();
-                                            if (cause instanceof IOException) {
-                                                // when server close the channel, the cause will be
-                                                // IOException, if the cause is IOException, we wrap
-                                                // it as retryable NetworkException to retry to
-                                                // connect
-                                                cause = new NetworkException(cause);
-                                            }
-                                            inflight.responseFuture.completeExceptionally(cause);
-                                            inflightRequests.remove(inflight.requestId);
-                                        }
-                                    });
-            return inflight.responseFuture;
+            Exception exception =
+                    new NetworkException(
+                            new DisconnectException(
+                                    "Cannot send request to server "
+                                            + node
+                                            + " because it is disconnected."));
+            responseFuture.completeExceptionally(exception);
+            return responseFuture;
         }
+        // version equals highestSupportedVersion might happen when requesting api version check
+        // before serverApiVersions is  initialized. We always use the highest version for api
+        // version checking.
+        short version = apiKey.highestSupportedVersion;
+        if (serverApiVersions != null) {
+            try {
+                version = serverApiVersions.highestAvailableVersion(apiKey);
+                validateVersionCompatibility(apiKey, version, rawRequest);
+                if (apiKey == ApiKeys.FETCH_LOG) {
+                    rawRequest =
+                            FetchLogRequestCompat.forVersion((FetchLogRequest) rawRequest, version);
+                }
+                if (apiKey == ApiKeys.UPDATE_METADATA && version == 0) {
+                    rawRequest =
+                            UpdateMetadataRequestCompat.toVersion0(
+                                    (UpdateMetadataRequest) rawRequest);
+                }
+            } catch (Throwable t) {
+                responseFuture.completeExceptionally(t);
+                return responseFuture;
+            }
+        }
+
+        int requestId = requestCount++;
+        InflightRequest inflight = new InflightRequest(apiKey.id, requestId, responseFuture);
+        ByteBuf byteBuf = null;
+        try {
+            byteBuf =
+                    MessageCodec.encodeRequest(
+                            channel.alloc(), apiKey.id, version, requestId, rawRequest);
+            connectionMetrics.updateMetricsBeforeSendRequest(apiKey, rawRequest.totalSize());
+        } catch (Throwable t) {
+            LOG.error("Failed to encode request for '{}'.", apiKey, t);
+            if (byteBuf != null) {
+                try {
+                    byteBuf.release();
+                } catch (Throwable releaseFailure) {
+                    if (releaseFailure != t) {
+                        t.addSuppressed(releaseFailure);
+                    }
+                }
+            }
+            if (t instanceof Error) {
+                responseFuture.completeExceptionally(t);
+                return responseFuture;
+            }
+            responseFuture.completeExceptionally(
+                    new FlussRuntimeException(
+                            String.format("Failed to encode request for '%s'", apiKey), t));
+            return responseFuture;
+        }
+
+        inflightRequests.put(requestId, inflight);
+        channel.writeAndFlush(byteBuf)
+                .addListener(
+                        (ChannelFutureListener)
+                                future -> {
+                                    if (!future.isSuccess()) {
+                                        connectionMetrics.updateMetricsAfterGetResponse(
+                                                apiKey, inflight.requestStartTime, 0);
+                                        Throwable cause = future.cause();
+                                        if (cause instanceof IOException) {
+                                            // when server close the channel, the cause will be
+                                            // IOException, if the cause is IOException, we wrap
+                                            // it as retryable NetworkException to retry to
+                                            // connect
+                                            cause = new NetworkException(cause);
+                                        }
+                                        inflight.responseFuture.completeExceptionally(cause);
+                                        inflightRequests.remove(inflight.requestId);
+                                    }
+                                });
+        return inflight.responseFuture;
     }
 
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
+        if (apiKey == ApiKeys.PREFIX_LOOKUP
+                && version < BOUNDED_PREFIX_LOOKUP_MIN_VERSION
+                && ((PrefixLookupRequest) rawRequest).hasMaxCandidates()) {
+            throw new UnsupportedVersionException(
+                    "Bounded prefix lookups require PREFIX_LOOKUP version "
+                            + BOUNDED_PREFIX_LOOKUP_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
+
+        if (apiKey == ApiKeys.PUT_KV
+                && version < ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
+                && hasKvMutationType((PutKvRequest) rawRequest)) {
+            throw new UnsupportedVersionException(
+                    "KV records with mutation types require PUT_KV version "
+                            + ApiKeys.PUT_KV_MUTATION_TYPE_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {
             ProduceLogRequest produceLogRequest = (ProduceLogRequest) rawRequest;
             if (hasHistoricalProduce(produceLogRequest)) {
@@ -502,7 +588,7 @@ final class ServerConnection {
                             new AuthenticateRequest()
                                     .setToken(token)
                                     .setProtocol(authenticator.protocol());
-                    doSend(ApiKeys.AUTHENTICATE, request, new CompletableFuture<>(), true)
+                    doSend(ApiKeys.AUTHENTICATE, request, new CompletableFuture<>())
                             .whenComplete(this::handleAuthenticateResponse);
                     return;
                 }
@@ -561,11 +647,10 @@ final class ServerConnection {
             // process pending requests
             PendingRequest pending;
             while ((pending = pendingRequests.pollFirst()) != null) {
-                doSend(
-                        pending.apikey,
-                        pending.request,
-                        pending.responseFuture,
-                        pending.isInternalRequest);
+                ApiMessage request = pending.request.getAndSet(null);
+                if (request != null && !pending.isDone()) {
+                    doSend(pending.apiKey, request, pending);
+                }
             }
         }
     }
@@ -594,60 +679,54 @@ final class ServerConnection {
             return this == DISCONNECTED;
         }
 
-        public boolean isEstablished() {
-            return this == CHECKING_API_VERSIONS || this == AUTHENTICATING || this == READY;
-        }
-
         public boolean isReady() {
             return this == READY;
         }
     }
 
     /** A pending request that is waiting for the connection to be ready. */
-    private static class PendingRequest {
-        final ApiKeys apikey;
-        final ApiMessage request;
-        final boolean isInternalRequest;
-        final CompletableFuture<ApiMessage> responseFuture;
+    private static final class PendingRequest extends CompletableFuture<ApiMessage> {
+        final ApiKeys apiKey;
+        final AtomicReference<ApiMessage> request;
 
-        public PendingRequest(
-                ApiKeys apikey,
-                ApiMessage request,
-                boolean isInternalRequest,
-                CompletableFuture<ApiMessage> responseFuture) {
-            this.apikey = apikey;
-            this.request = request;
-            this.isInternalRequest = isInternalRequest;
-            this.responseFuture = responseFuture;
+        PendingRequest(ApiKeys apiKey, ApiMessage request) {
+            this.apiKey = apiKey;
+            this.request = new AtomicReference<>(request);
+        }
+
+        // Drop queued payloads before completing the future. A dependent callback may
+        // immediately reuse the sender's budget, regardless of callback registration order.
+        @Override
+        public boolean complete(ApiMessage response) {
+            request.set(null);
+            return super.complete(response);
+        }
+
+        @Override
+        public boolean completeExceptionally(Throwable failure) {
+            request.set(null);
+            return super.completeExceptionally(failure);
+        }
+
+        @Override
+        public boolean cancel(boolean mayInterruptIfRunning) {
+            request.set(null);
+            return super.cancel(mayInterruptIfRunning);
         }
     }
 
     /** A request has been sent to server but waiting for response. */
     private static class InflightRequest {
-
         final short apiKey;
-        final short apiVersion;
         final int requestId;
-        final ApiMessage request;
         final long requestStartTime;
         final CompletableFuture<ApiMessage> responseFuture;
 
-        InflightRequest(
-                short apiKey,
-                short apiVersion,
-                int requestId,
-                ApiMessage request,
-                CompletableFuture<ApiMessage> responseFuture) {
+        InflightRequest(short apiKey, int requestId, CompletableFuture<ApiMessage> responseFuture) {
             this.apiKey = apiKey;
-            this.apiVersion = apiVersion;
             this.requestId = requestId;
-            this.request = request;
             this.responseFuture = responseFuture;
             this.requestStartTime = System.currentTimeMillis();
-        }
-
-        ByteBuf toByteBuf(ByteBufAllocator allocator) {
-            return MessageCodec.encodeRequest(allocator, apiKey, apiVersion, requestId, request);
         }
     }
 
@@ -664,7 +743,57 @@ final class ServerConnection {
     }
 
     @VisibleForTesting
+    Channel channel() {
+        synchronized (lock) {
+            return channel;
+        }
+    }
+
+    @VisibleForTesting
     int numInflightRequests() {
         return inflightRequests.size();
+    }
+
+    /**
+     * Detects a TLS client connected to a plaintext listener.
+     *
+     * <p>The plaintext server answers with a {@code SERVER_FAILURE} frame. The {@link SslHandler}
+     * reads its first bytes as the start of an incomplete TLS record and waits for more data. The
+     * handshake fails only when the server closes the connection, and then as a retriable error.
+     *
+     * <p>This handler checks the first byte from the server. If it cannot start a TLS record, the
+     * handler fires a failed {@link SslHandshakeCompletionEvent}, which {@link NettyClientHandler}
+     * reports as a non-retriable error, and closes the connection. It removes itself after the
+     * first byte.
+     */
+    private static final class TlsRecordCheck extends ChannelInboundHandlerAdapter {
+
+        /** TLS record content types: change_cipher_spec, alert, handshake, data, heartbeat. */
+        private static final int MIN_TLS_CONTENT_TYPE = 20;
+
+        private static final int MAX_TLS_CONTENT_TYPE = 24;
+
+        @Override
+        public void channelRead(ChannelHandlerContext ctx, Object msg) {
+            ByteBuf buf = (ByteBuf) msg;
+            if (!buf.isReadable()) {
+                ctx.fireChannelRead(msg);
+                return;
+            }
+            ctx.pipeline().remove(this);
+            int contentType = buf.getUnsignedByte(buf.readerIndex());
+            if (contentType >= MIN_TLS_CONTENT_TYPE && contentType <= MAX_TLS_CONTENT_TYPE) {
+                ctx.fireChannelRead(msg);
+                return;
+            }
+            buf.release();
+            ctx.fireUserEventTriggered(
+                    new SslHandshakeCompletionEvent(
+                            new NotSslRecordException(
+                                    "The server sent data that is not TLS. Check that its "
+                                            + "listener is listed in 'security.ssl.enabled."
+                                            + "listeners'.")));
+            ctx.close();
+        }
     }
 }

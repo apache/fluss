@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.CorruptRecordException;
 import org.apache.fluss.exception.DuplicateSequenceException;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -68,6 +69,8 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_BATCH_SEQUENCE;
+import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -124,8 +127,8 @@ public final class LogTablet {
     /** The leader end offset snapshot when become leader. */
     private volatile long leaderEndOffsetSnapshot = -1L;
 
-    // The minimum offset needed for KV recovery: the KV snapshot offset for ordinary partitions,
-    // or the lake log end offset for historical partitions.
+    // The earliest WAL offset needed for KV recovery and secondary index replay.
+    // Historical partitions use the lake log end offset.
     private final AtomicLong minRetainOffset;
     // tracking the log start offset in remote storage
     private volatile long remoteLogStartOffset = Long.MAX_VALUE;
@@ -219,9 +222,22 @@ public final class LogTablet {
         return remoteLogStartOffset <= fetchOffset && fetchOffset < remoteLogEndOffset;
     }
 
-    /** The available start offset of the log tablet, maybe on local log or remote log. */
+    /** Returns the earliest start offset across local log, remote log, and lake storage. */
     public long logStartOffset() {
         return Math.min(Math.min(localLogStartOffset(), remoteLogStartOffset), lakeLogStartOffset);
+    }
+
+    /**
+     * Returns the earliest start offset across local and remote logs, excluding lake storage. If
+     * the local log is empty and a remote log is available, returns the remote start offset.
+     */
+    public long logStartOffsetExcludingLake() {
+        long localStart = localLogStartOffset();
+        long remoteStart = remoteLogStartOffset;
+        if (remoteStart != Long.MAX_VALUE && localStart == localLogEndOffset()) {
+            return remoteStart;
+        }
+        return Math.min(localStart, remoteStart);
     }
 
     public long localLogStartOffset() {
@@ -359,6 +375,30 @@ public final class LogTablet {
     @VisibleForTesting
     public WriterStateManager writerStateManager() {
         return writerStateManager;
+    }
+
+    /**
+     * Looks up an already committed writer batch under the tablet lock.
+     *
+     * <p>Intended only for cold-path duplicate recovery when a batch fails before reaching {@link
+     * #appendAsLeader}; do not call this as a pre-append check on the normal write path.
+     */
+    public Optional<LogAppendInfo> findDuplicateBatch(long writerId, int batchSequence) {
+        if (writerId == NO_WRITER_ID || batchSequence == NO_BATCH_SEQUENCE) {
+            return Optional.empty();
+        }
+        synchronized (lock) {
+            localLog.checkIfMemoryMappedBufferClosed();
+            return writerStateManager
+                    .lastEntry(writerId)
+                    .flatMap(entry -> entry.findDuplicateBatch(batchSequence))
+                    .map(
+                            batch ->
+                                    LogAppendInfo.duplicated(
+                                            batch.firstOffset(),
+                                            batch.lastOffset,
+                                            batch.timestamp));
+        }
     }
 
     public static LogTablet create(
@@ -1307,6 +1347,15 @@ public final class LogTablet {
         boolean readFirstMessage = false;
 
         for (LogRecordBatch batch : records.batches()) {
+            try {
+                batch.ensureValid();
+            } catch (CorruptMessageException | IllegalArgumentException e) {
+                throw new CorruptRecordException(
+                        String.format(
+                                "Record is corrupt in table bucket %s: %s",
+                                localLog.getTableBucket(), e.getMessage()),
+                        e);
+            }
             if (!readFirstMessage) {
                 firstOffset = batch.baseLogOffset();
                 readFirstMessage = true;
@@ -1319,13 +1368,6 @@ public final class LogTablet {
             lastOffset = batch.lastLogOffset();
 
             int batchSize = batch.sizeInBytes();
-            if (!batch.isValid()) {
-                throw new CorruptRecordException(
-                        String.format(
-                                "Record is corrupt (stored crc = %s) in table bucket %s",
-                                batch.checksum(), localLog.getTableBucket()));
-            }
-
             long batchAppendTimestamp = batch.commitTimestamp();
             if (batchAppendTimestamp > maxTimestamp) {
                 maxTimestamp = batchAppendTimestamp;
@@ -1683,7 +1725,7 @@ public final class LogTablet {
         return localLog.getSegments().values();
     }
 
-    @VisibleForTesting
+    /** Returns the minimum log offset that local and remote cleanup must retain. */
     public long getMinRetainOffset() {
         return minRetainOffset.get();
     }

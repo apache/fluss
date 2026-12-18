@@ -20,12 +20,15 @@ package org.apache.fluss.server.tablet;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidRequiredAcksException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -42,6 +45,7 @@ import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
@@ -63,6 +67,7 @@ import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
+import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
 import org.apache.fluss.rpc.messages.ScanKvResponse;
@@ -119,6 +124,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
 import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertLookupResponse;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertPrefixLookupResponse;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.assertFetchLogResponse;
@@ -148,12 +154,35 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 public class TabletServiceITCase {
     @RegisterExtension
     public static final FlussClusterExtension FLUSS_CLUSTER_EXTENSION =
-            FlussClusterExtension.builder().setNumOfTabletServers(3).build();
+            FlussClusterExtension.builder()
+                    .setNumOfTabletServers(3)
+                    .setTabletServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
+                    .setClusterConf(
+                            new Configuration().set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, true))
+                    .build();
 
     private final TestTableNames tableNames = new TestTableNames();
     private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
     private final TablePath data1TablePathPk = tableNames.tablePath(TestData.DATA1_TABLE_PATH_PK);
     private final PhysicalTablePath data1PhysicalTablePath = PhysicalTablePath.of(data1TablePath);
+
+    @Test
+    void testPutIndexAccessAndTimeoutValidation() {
+        ServerNode client = FLUSS_CLUSTER_EXTENSION.getTabletServerNodes("CLIENT").get(0);
+        TabletServerGateway gateway =
+                GatewayClientProxy.createGatewayProxy(
+                        () -> client,
+                        FLUSS_CLUSTER_EXTENSION.getRpcClient(),
+                        TabletServerGateway.class);
+        PutIndexRequest request =
+                new PutIndexRequest().setIndexTableId(1L).setMainTableId(2L).setTimeoutMs(10000);
+        assertThatThrownBy(() -> gateway.putIndex(request).get())
+                .hasRootCauseInstanceOf(AuthorizationException.class);
+        TabletServerGateway internal =
+                FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(client.id());
+        assertThatThrownBy(() -> internal.putIndex(request.setTimeoutMs(-1)).get())
+                .hasRootCauseInstanceOf(InvalidRequestException.class);
+    }
 
     @Test
     void testFindConsumerGroupOwner() throws Exception {
@@ -193,6 +222,7 @@ public class TabletServiceITCase {
         Configuration expectedProperties =
                 new Configuration()
                         .set(ConfigOptions.TABLE_LOG_FORMAT, LogFormat.COMPACTED)
+                        .set(ConfigOptions.TABLE_CHANGELOG_IMAGE, ChangelogImage.WAL)
                         .set(
                                 ConfigOptions.TABLE_LOG_TTL,
                                 ConfigOptions.OFFSETS_RETENTION.defaultValue())
@@ -600,6 +630,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
+        waitUntilKvFlushed(tb);
 
         // second lookup in table, key = 1, value = 1, "a1".
         Object[] value1 = DATA_1_WITH_KEY_AND_VALUE.get(3).f1;
@@ -707,6 +738,7 @@ public class TabletServiceITCase {
                                         1,
                                         genKvRecordBatch(primaryKeyType, rowType, data1)))
                         .get());
+        waitUntilKvFlushed(tb);
 
         // second prefix lookup in table, prefix key = (1, "a").
         List<byte[]> key1ExpectedValues =
@@ -793,6 +825,7 @@ public class TabletServiceITCase {
                 (DefaultKvRecordBatch) genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE);
         assertPutKvResponse(
                 leaderGateWay.putKv(newPutKvRequest(tableId, 0, 1, kvRecordBatch)).get());
+        waitUntilKvFlushed(tb);
         builder.append(DEFAULT_SCHEMA_ID, compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a1"}));
         // second limit scan from table
         assertLimitScanResponse(
@@ -1145,6 +1178,7 @@ public class TabletServiceITCase {
         assertThat(putKvResponse.getBucketsRespsCount()).isEqualTo(1);
         PbPutKvRespForBucket putKvRespForBucket = putKvResponse.getBucketsRespsList().get(0);
         assertThat(putKvRespForBucket.getBucketId()).isEqualTo(0);
+        assertThat(putKvRespForBucket.hasErrorCode()).isFalse();
     }
 
     private static void assertListOffsetsResponse(
@@ -1322,7 +1356,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse response =
                 leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1024 * 1024)).get();
@@ -1356,7 +1390,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         // batch_size_bytes=1 forces one record per batch via the appendedAny progress guard.
         ScanKvResponse first = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
@@ -1406,7 +1440,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         // Tiny batch keeps the session open after the first response.
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
@@ -1437,7 +1471,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         byte[] scannerId = open.getScannerId();
@@ -1484,7 +1518,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         assertThat(open.hasErrorCode()).isFalse();
@@ -1518,7 +1552,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         assertThat(open.hasErrorCode()).isFalse();
@@ -1550,7 +1584,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse open = leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, 1)).get();
         byte[] scannerId = open.getScannerId();
@@ -1577,7 +1611,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         // Open request without call_seq_id should be rejected.
         ScanKvRequest openWithoutSeqId = new ScanKvRequest();
@@ -1616,7 +1650,7 @@ public class TabletServiceITCase {
                                 newPutKvRequest(
                                         tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)))
                         .get());
-        FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
+        waitUntilKvFlushed(tb);
 
         ScanKvResponse response =
                 leaderGateWay.scanKv(newScanKvOpenRequest(tableId, 0, Integer.MAX_VALUE)).get();
@@ -1688,5 +1722,15 @@ public class TabletServiceITCase {
                                                 makeStopBucketReplica(
                                                         tb, false, false, la.leaderEpoch()))))
                 .get();
+    }
+
+    /**
+     * Lookups and scans read RocksDB only, never the kv pre-write buffer, so wait until the
+     * asynchronous flush has published what was just written to the bucket.
+     */
+    private static void waitUntilKvFlushed(TableBucket tableBucket) {
+        flushAndWait(
+                FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tableBucket).getKvTablet(),
+                Long.MAX_VALUE);
     }
 }

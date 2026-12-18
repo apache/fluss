@@ -149,7 +149,8 @@ public class MultiTableLogScannerITCase extends ClientToServerITCaseBase {
                 new TableScanSpec(
                         tableInfo,
                         null,
-                        new PredicateBuilder(LOG_SCHEMA.getRowType()).greaterThan(0, 5)),
+                        new PredicateBuilder(LOG_SCHEMA.getRowType()).greaterThan(0, 5),
+                        Collections.emptyMap()),
                 new ClientSchemaGetter(tablePath, tableInfo.getSchemaInfo(), admin));
 
         try (MultiTableLogScanner scanner =
@@ -773,7 +774,8 @@ public class MultiTableLogScannerITCase extends ClientToServerITCaseBase {
                 admin,
                 logScannerStatus,
                 logFetcher,
-                scannerMetricGroup);
+                scannerMetricGroup,
+                clientConf);
     }
 
     private static void appendRows(Table table, int fromInclusive, int toInclusive)

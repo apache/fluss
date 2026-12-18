@@ -276,6 +276,58 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExistingConfigOfOtherLakeFormatDoesNotBlockConfigChanges() throws Exception {
+        // the static server config isn't validated on startup, so it may carry a datalake config
+        // of a format that is not the datalake format of the cluster
+        Configuration configuration = new Configuration();
+        configuration.setString(DATALAKE_FORMAT.key(), "paimon");
+        configuration.setString("datalake.iceberg.type", "rest");
+        try (LakeCatalogDynamicLoader lakeCatalogDynamicLoader =
+                new LakeCatalogDynamicLoader(configuration, null, true)) {
+            DynamicConfigManager dynamicConfigManager = createManager(configuration);
+            dynamicConfigManager.register(lakeCatalogDynamicLoader);
+            dynamicConfigManager.startup();
+
+            // the existing config is already ignored, it must not block other config changes
+            dynamicConfigManager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    "datalake.paimon.metastore",
+                                    "filesystem",
+                                    AlterConfigOpType.SET)));
+            assertThat(
+                            lakeCatalogDynamicLoader
+                                    .getLakeCatalogContainer()
+                                    .getDefaultTableLakeOptions())
+                    .isEqualTo(
+                            Collections.singletonMap(
+                                    "table.datalake.paimon.metastore", "filesystem"));
+
+            // changing the existing config or adding a new one of another format is still invalid
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            "datalake.iceberg.type",
+                                                            "hive",
+                                                            AlterConfigOpType.SET))))
+                    .hasMessage(
+                            "Invalid configuration 'datalake.iceberg.type' for 'paimon' datalake format");
+            assertThatThrownBy(
+                            () ->
+                                    dynamicConfigManager.alterConfigs(
+                                            Collections.singletonList(
+                                                    new AlterConfig(
+                                                            "datalake.iceberg.warehouse",
+                                                            "/tmp/iceberg",
+                                                            AlterConfigOpType.SET))))
+                    .hasMessage(
+                            "Invalid configuration 'datalake.iceberg.warehouse' for 'paimon' datalake format");
+        }
+    }
+
+    @Test
     void testWrongLakeFormatPrefix() throws Exception {
         Configuration configuration = new Configuration();
         try (LakeCatalogDynamicLoader lakeCatalogDynamicLoader =
@@ -558,6 +610,32 @@ public class DynamicConfigChangeTest {
     }
 
     @Test
+    void testExplicitManagedOverrideAndDisabledReset() throws Exception {
+        String key = ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE.key();
+        Configuration config = new Configuration();
+        config.setString(key, "0b");
+        DynamicConfigManager manager = createManager(config);
+        manager.startup();
+        AlterConfig reset = new AlterConfig(key, null, AlterConfigOpType.DELETE);
+        assertThatThrownBy(
+                        () ->
+                                manager.alterConfigs(
+                                        Arrays.asList(
+                                                new AlterConfig(key, "0b", AlterConfigOpType.SET),
+                                                reset)))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining(key);
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+        manager.alterConfigs(
+                Collections.singletonList(new AlterConfig(key, "8mb", AlterConfigOpType.SET)));
+        manager.alterConfigs(Collections.singletonList(reset));
+        assertThat(manager.describeConfigs())
+                .contains(
+                        new ConfigEntry(key, "0b", ConfigEntry.ConfigSource.INITIAL_SERVER_CONFIG));
+        assertThat(zookeeperClient.fetchEntityConfig()).isEmpty();
+    }
+
+    @Test
     void testDynamicSnapshotIntervalChange() throws Exception {
         Configuration configuration = new Configuration();
         configuration.set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofMinutes(10));
@@ -715,6 +793,53 @@ public class DynamicConfigChangeTest {
                                 "6",
                                 AlterConfigOpType.SET)));
         assertThat(recorder.value).isEqualTo(4);
+    }
+
+    @Test
+    void testRestoreDefaultRemoteDataDirAfterUpgrade() throws Exception {
+        Configuration configuration = new Configuration();
+        configuration.set(ConfigOptions.REMOTE_DATA_DIR, DEFAULT_REMOTE_DATA_DIR);
+        String key = ConfigOptions.REMOTE_DATA_DIRS.key();
+        String reordered = "/tmp/other," + DEFAULT_REMOTE_DATA_DIR;
+        String corrected = DEFAULT_REMOTE_DATA_DIR + ",/tmp/other";
+
+        // An older coordinator could persist a different first entry before the upgrade.
+        zookeeperClient.upsertServerEntityConfig(Collections.singletonMap(key, reordered));
+        try (RemoteDirDynamicLoader loader = new RemoteDirDynamicLoader(configuration)) {
+            DynamicConfigManager manager = createManager(configuration);
+            manager.register(loader);
+            manager.startup();
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(
+                                    ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(),
+                                    "1,1",
+                                    AlterConfigOpType.SET)));
+            Map<String, String> beforeRepair = zookeeperClient.fetchEntityConfig();
+            assertThat(beforeRepair)
+                    .containsEntry(key, reordered)
+                    .containsEntry(ConfigOptions.REMOTE_DATA_DIRS_WEIGHTS.key(), "1,1");
+
+            AlterConfig addDirectory =
+                    new AlterConfig(key, reordered + ",/tmp/third", AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(addDirectory)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).isEqualTo(beforeRepair);
+
+            manager.alterConfigs(
+                    Collections.singletonList(
+                            new AlterConfig(key, corrected, AlterConfigOpType.SET)));
+            assertThat(loader.getRemoteDirSelector().nextDataDir())
+                    .isEqualTo(DEFAULT_REMOTE_DATA_DIR);
+
+            AlterConfig invalid = new AlterConfig(key, reordered, AlterConfigOpType.SET);
+            assertThatThrownBy(() -> manager.alterConfigs(Collections.singletonList(invalid)))
+                    .isInstanceOf(ConfigException.class)
+                    .hasMessageContaining("first entry");
+            assertThat(zookeeperClient.fetchEntityConfig()).containsEntry(key, corrected);
+        }
     }
 
     @Test

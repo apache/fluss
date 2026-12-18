@@ -17,7 +17,9 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidRecordException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.memory.OutputView;
@@ -38,7 +40,7 @@ import java.nio.ByteBuffer;
 
 /**
  * This class is an immutable kv record. Different from {@link IndexedLogRecord}, it isn't designed
- * for persistence. The schema is as follows:
+ * for persistence. The layout without a mutation type is as follows:
  *
  * <ul>
  *   <li>Length => int32
@@ -47,7 +49,17 @@ import java.nio.ByteBuffer;
  *   <li>Row => {@link BinaryRow}
  * </ul>
  *
- * <p>When the row is null, no any byte will be remained after Key.
+ * <p>When the enclosing batch carries mutation types, a MutationType byte follows Length:
+ *
+ * <ul>
+ *   <li>Length => int32
+ *   <li>MutationType => int8
+ *   <li>KeyLength => unsigned varint
+ *   <li>Key => bytes
+ *   <li>Row => {@link BinaryRow}
+ * </ul>
+ *
+ * <p>When the row is null, no bytes remain after Key.
  *
  * @since 0.1
  */
@@ -55,28 +67,67 @@ import java.nio.ByteBuffer;
 public class DefaultKvRecord implements KvRecord {
 
     static final int LENGTH_LENGTH = 4;
-    private final RowDecoder rowDecoder;
 
-    private MemorySegment segment;
-    private int offset;
-    private int sizeInBytes;
+    /** Size of the MutationType byte. */
+    private static final int MUTATION_TYPE_LENGTH = 1;
 
-    private ByteBuffer key;
-    private BinaryRow value;
+    /**
+     * Minimum body size of a record with a mutation type: 1 byte MutationType + 1 byte varint key
+     * length.
+     */
+    private static final int MIN_TYPED_RECORD_BODY_SIZE = MUTATION_TYPE_LENGTH + 1;
 
-    private DefaultKvRecord(RowDecoder rowDecoder) {
-        this.rowDecoder = rowDecoder;
-    }
+    private final MemorySegment segment;
+    private final int offset;
+    private final int sizeInBytes;
+    private final boolean hasMutationType;
 
-    private void pointTo(MemorySegment segment, int offset, int sizeInBytes) {
+    private final ByteBuffer key;
+    private final @Nullable BinaryRow value;
+    private final MutationType mutationType;
+
+    private DefaultKvRecord(
+            MemorySegment segment,
+            int offset,
+            int sizeInBytes,
+            boolean hasMutationType,
+            ByteBuffer key,
+            @Nullable BinaryRow value,
+            MutationType mutationType) {
         this.segment = segment;
         this.offset = offset;
         this.sizeInBytes = sizeInBytes;
-        try {
-            readKeyAndRow();
-        } catch (IOException e) {
-            throw new InvalidRecordException("Found invalid kv record structure.", e);
-        }
+        this.hasMutationType = hasMutationType;
+        this.key = key;
+        this.value = value;
+        this.mutationType = mutationType;
+    }
+
+    private static DefaultKvRecord create(
+            MemorySegment segment,
+            int offset,
+            int sizeInBytes,
+            int keyOffset,
+            int keyLength,
+            @Nullable MutationType explicitMutationType,
+            RowDecoder rowDecoder) {
+        ByteBuffer key = segment.wrap(keyOffset, keyLength);
+        int currentOffset = keyOffset + keyLength;
+        int valueLength = sizeInBytes - (currentOffset - offset);
+        BinaryRow value =
+                valueLength == 0 ? null : rowDecoder.decode(segment, currentOffset, valueLength);
+        MutationType mutationType =
+                explicitMutationType != null
+                        ? explicitMutationType
+                        : (value == null ? MutationType.DELETE : MutationType.UPSERT);
+        return new DefaultKvRecord(
+                segment,
+                offset,
+                sizeInBytes,
+                explicitMutationType != null,
+                key,
+                value,
+                mutationType);
     }
 
     @Override
@@ -89,33 +140,39 @@ public class DefaultKvRecord implements KvRecord {
         }
         DefaultKvRecord that = (DefaultKvRecord) o;
         return sizeInBytes == that.sizeInBytes
+                && hasMutationType == that.hasMutationType
                 && segment.equalTo(that.segment, offset, that.offset, sizeInBytes);
     }
 
     @Override
     public int hashCode() {
-        return MurmurHashUtils.hashBytes(segment, offset, sizeInBytes);
+        return 31 * MurmurHashUtils.hashBytes(segment, offset, sizeInBytes)
+                + (hasMutationType ? 1 : 0);
     }
 
     public static int writeTo(OutputView outputView, byte[] key, @Nullable BinaryRow row)
             throws IOException {
-        // bytes for key length + bytes for key + bytes for row
-        int sizeInBytes = sizeWithoutLength(key, row);
+        return writeTo(outputView, null, key, row);
+    }
 
-        // TODO using varint instead int to reduce storage size.
-        // write record total bytes size.
-        outputView.writeInt(sizeInBytes);
-
-        // write key length, unsigned var int;
+    static int writeTo(
+            OutputView outputView,
+            @Nullable MutationType mutationType,
+            byte[] key,
+            @Nullable BinaryRow row)
+            throws IOException {
+        int bodySize = sizeWithoutLength(key, row, mutationType != null);
+        outputView.writeInt(bodySize);
+        if (mutationType != null) {
+            outputView.writeByte(mutationType.toByteValue());
+        }
         VarLengthUtils.writeUnsignedVarInt(key.length, outputView);
-        // write the real key
         outputView.write(key);
 
         if (row != null) {
-            // write internal row, which is the value.
             serializeInternalRow(outputView, row);
         }
-        return sizeInBytes + LENGTH_LENGTH;
+        return LENGTH_LENGTH + bodySize;
     }
 
     public static KvRecord readFrom(
@@ -123,44 +180,106 @@ public class DefaultKvRecord implements KvRecord {
             int position,
             short schemaId,
             KvRecordBatch.ReadContext readContext) {
-        int sizeInBytes = segment.getInt(position);
-        DefaultKvRecord kvRecord = new DefaultKvRecord(readContext.getRowDecoder(schemaId));
-        kvRecord.pointTo(segment, position, sizeInBytes + LENGTH_LENGTH);
-        return kvRecord;
+        int sizeInBytes = segment.getInt(position) + LENGTH_LENGTH;
+        int keyOffset = position + LENGTH_LENGTH;
+        int keyLength;
+        try {
+            keyLength = VarLengthUtils.readUnsignedVarInt(segment, keyOffset);
+        } catch (IOException e) {
+            throw new InvalidRecordException("Found invalid kv record structure.", e);
+        }
+        keyOffset += VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
+        return create(
+                segment,
+                position,
+                sizeInBytes,
+                keyOffset,
+                keyLength,
+                null,
+                readContext.getRowDecoder(schemaId));
+    }
+
+    /** Reads a KV record with mutation type within its enclosing batch. */
+    static KvRecord readFromWithMutationType(
+            MemorySegment segment,
+            int position,
+            int remaining,
+            short schemaId,
+            KvRecordBatch.ReadContext readContext) {
+        if (remaining < LENGTH_LENGTH) {
+            throw new InvalidKvMutationException("Truncated KV record with mutation type length.");
+        }
+        int bodySize = segment.getInt(position);
+        if (bodySize < MIN_TYPED_RECORD_BODY_SIZE || bodySize > remaining - LENGTH_LENGTH) {
+            throw new InvalidKvMutationException(
+                    "Invalid KV record with mutation type length "
+                            + bodySize
+                            + " at position "
+                            + position
+                            + ".");
+        }
+        byte mutationByte = segment.get(position + LENGTH_LENGTH);
+        MutationType mutationType;
+        try {
+            mutationType = MutationType.fromByteValue(mutationByte);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidKvMutationException(
+                    "Invalid MutationType byte 0x"
+                            + Integer.toHexString(mutationByte & 0xFF)
+                            + " at position "
+                            + (position + LENGTH_LENGTH)
+                            + ".",
+                    e);
+        }
+        int totalSize = bodySize + LENGTH_LENGTH;
+        int keyOffset = position + LENGTH_LENGTH + MUTATION_TYPE_LENGTH;
+        int keyLength;
+        try {
+            keyLength = VarLengthUtils.readUnsignedVarInt(segment, keyOffset, position + totalSize);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidKvMutationException(
+                    "Invalid key length in KV record with mutation type at position "
+                            + position
+                            + ".",
+                    e);
+        }
+        keyOffset += VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
+        if (keyLength > position + totalSize - keyOffset) {
+            throw new InvalidKvMutationException(
+                    "Invalid key length in KV record with mutation type at position "
+                            + position
+                            + ".");
+        }
+        return create(
+                segment,
+                position,
+                totalSize,
+                keyOffset,
+                keyLength,
+                mutationType,
+                readContext.getRowDecoder(schemaId));
     }
 
     /** Calculate the size of the kv record write to batch, including {@link #LENGTH_LENGTH}. */
     public static int sizeOf(byte[] key, @Nullable BinaryRow row) {
-        return sizeWithoutLength(key, row) + LENGTH_LENGTH;
+        return sizeOf(key, row, false);
     }
 
-    private static int sizeWithoutLength(byte[] key, @Nullable BinaryRow row) {
-        return VarLengthUtils.sizeOfUnsignedVarInt(key.length)
+    /**
+     * Calculate the size of a kv record written to a batch, including {@link #LENGTH_LENGTH} and,
+     * when {@code hasMutationType} is true, the {@link MutationType} byte.
+     */
+    @Internal
+    public static int sizeOf(byte[] key, @Nullable BinaryRow row, boolean hasMutationType) {
+        return LENGTH_LENGTH + sizeWithoutLength(key, row, hasMutationType);
+    }
+
+    private static int sizeWithoutLength(
+            byte[] key, @Nullable BinaryRow row, boolean hasMutationType) {
+        return (hasMutationType ? MUTATION_TYPE_LENGTH : 0)
+                + VarLengthUtils.sizeOfUnsignedVarInt(key.length)
                 + key.length
                 + (row == null ? 0 : row.getSizeInBytes());
-    }
-
-    private void readKeyAndRow() throws IOException {
-        // start to read from the offset of key
-        int currentOffset = offset + LENGTH_LENGTH;
-        // now, read key;
-        // read the length of key size
-        int keyLength = VarLengthUtils.readUnsignedVarInt(segment, currentOffset);
-        int bytesForKeyLength = VarLengthUtils.sizeOfUnsignedVarInt(keyLength);
-        // seek to the position of real key
-        currentOffset += bytesForKeyLength;
-        key = segment.wrap(currentOffset, keyLength);
-
-        // seek to the position of value
-        currentOffset += keyLength;
-        // now, read value;
-        int nonValueLength = currentOffset - this.offset;
-        int valueLength = sizeInBytes - nonValueLength;
-        if (valueLength == 0) {
-            value = null;
-        } else {
-            value = rowDecoder.decode(segment, currentOffset, valueLength);
-        }
     }
 
     @Override
@@ -171,6 +290,12 @@ public class DefaultKvRecord implements KvRecord {
     @Override
     public @Nullable BinaryRow getRow() {
         return value;
+    }
+
+    @Override
+    @Internal
+    public MutationType getMutationType() {
+        return mutationType;
     }
 
     @Override

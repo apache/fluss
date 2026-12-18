@@ -153,12 +153,48 @@ Complete API reference for the Fluss C++ client.
 |-------------------------------------------|-------------------------------------|
 | `CreateLookuper(Lookuper& out) -> Result` | Create a lookuper for point lookups |
 
+## Bounded and streaming UnionRead
+
+Capture a boundary with `Table::CaptureUnionReadContext`, or pass the boundary bytes
+captured by the Java or Rust SDK for the same table. Apply projection and filtering
+on `TableScan` before opening a reader. Call `Next` from one thread at a time
+and wait for it to return before destroying the reader. Returned Arrow batches
+remain valid independently of the reader.
+
+| Method | What `UnionReadReader::Next` returns |
+|---|---|
+| `CreateBoundedUnionReader` | Arrow snapshot batches, then `Finished`. |
+| `CreateStreamingUnionReader` | Snapshot batches tagged with a task token, then `SnapshotTaskFinished` for each task. `SnapshotFinished` hands off to live changes. |
+| `ResumeUnionReadBootstrap` | Skips tasks whose tokens were committed with their staged rows; reads the remaining snapshot tasks and follows changes. |
+| `ResumeStreamingUnionReader` | Continues from the committed checkpoint with the same boundary, projection, filter and discovery mode. |
+
+Stage rows by task token. On `SnapshotTaskFinished`, persist the opaque token with that task's staged rows. Discard incomplete task output before retrying. On `SnapshotFinished`, publish the snapshot and its checkpoint together. For each `Changes` event, commit the rows and merge its offset advances into the checkpoint, including when no row passes the filter. PK streaming requires FULL changelog images.
+
+By default the assignment is fixed. A single reader can follow new partitions by setting
+`UnionReadOptions::partition_discovery_interval_ms` to a positive interval. Stage any
+`BucketSnapshot` rows by bucket; at `BucketReady`, publish them and add the supplied cursor together.
+On `PartitionsDropped`, remove the retired cursors. `SchemaChanged` reports both schema IDs;
+output still uses the captured schema. On `TimedOut`, continue polling the same reader.
+Use `bootstrap_concurrency` to limit active snapshot tasks per reader (default: two).
+
+For each PK bucket, bounded reads and streaming bootstrap use the baseline captured in
+the context: a readable Paimon snapshot, a Fluss KV snapshot, or the complete log.
+A KV snapshot must remain available until the reader downloads it.
+Use `UnionReadOptions::catalog_properties` to override lake catalog settings.
+`pk_memory_budget_bytes` limits retained PK overlay state during bounded reads and
+streaming bootstrap. It excludes lake backend allocations and output batches.
+
 ## `TableScan`
+
+By default, scans return all columns. Passing an empty list to `ProjectByIndex` or
+`ProjectByName` returns zero columns and preserves row counts in UnionRead.
+Log and bucket scanners reject an empty projection at creation.
 
 | Method                                                               | Description                                   |
 |----------------------------------------------------------------------|-----------------------------------------------|
 | `ProjectByIndex(std::vector<size_t> column_indices) -> TableScan&`   | Project columns by index                      |
 | `ProjectByName(std::vector<std::string> column_names) -> TableScan&` | Project columns by name                       |
+| `Filter(Predicate predicate) -> TableScan&`                          | Replaces the scan predicate; use `Filter(a.And(b))` to require both conditions. UnionRead returns exact matches; Arrow log scans may return non-matching rows. |
 | `Limit(int32_t row_number) -> TableScan&`                            | Set a positive row limit (enables `CreateBucketBatchScanner`; rejected by log scanners) |
 | `CreateLogScanner(LogScanner& out) -> Result`                        | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `change_type`) |
 | `CreateRecordBatchLogScanner(LogScanner& out) -> Result`             | Create an Arrow RecordBatch-based log scanner (log tables only — no per-record change types) |
@@ -245,6 +281,39 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 | `UnsubscribePartition(int64_t partition_id, int32_t bucket_id) -> Result`                            | Unsubscribe from a partition bucket       |
 | `Poll(int64_t timeout_ms, ScanRecords& out) -> Result`                                               | Poll individual records                   |
 | `PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                             | Poll Arrow RecordBatches                  |
+
+### Automatic commits and offset management
+
+The existing single-table factory uses manual commits. To enable periodic commits:
+
+```cpp
+fluss::ConsumerGroupOptions group{"billing"};
+fluss::ConsumerOffsetOptions options;
+options.auto_commit_enabled = true;
+options.auto_commit_interval_ms = 1000;  // Default when enabled: 5000 ms.
+fluss::LogScanner scanner;
+Check(table.NewScan().CreateLogScanner(group, options, scanner));
+Check(scanner.SubscribeFromCommitted({bucket}));
+```
+
+When the interval expires, the next `Poll` enqueues the current positions without waiting for the
+server. It does not commit while the application is processing. If workers process records in
+parallel, keep automatic commits disabled and explicitly commit processed offsets. `Close` drains
+pending commits and submits a periodic commit only if due. Use `CommitSync` to confirm the final positions.
+
+The group's `timeout_ms` bounds commits, committed-position recovery, and each latest lookup (default 30000). For Admin offset operations, use `connection.GetAdmin(request_timeout_ms, admin)` to set a separate deadline for that handle.
+
+For buckets with no saved position, `options.auto_offset_reset` accepts `"earliest"` (default),
+`"latest"`, or `"none"` to return an error. These values are case-insensitive. A lookup or authorization failure does not trigger this fallback.
+
+| Admin method | Use |
+| --- | --- |
+| `ListConsumerGroups` / `ListConsumerGroupOffsets` | List visible groups or all visible saved positions for one group. |
+| `GetConsumerOffsets` | Query selected buckets. A missing position has no value. |
+| `AlterConsumerGroupOffsets` / `DeleteConsumerGroupOffsets` | Reset or remove selected positions. Check `OffsetCommitResult::Ok()` and inspect failed buckets. |
+| `DeleteConsumerGroups` | Delete groups and their offsets. The return status fails if any group fails; inspect the output for each group. |
+
+Stop writers to the group's offsets before resetting or deleting positions. A later commit can recreate them.
 
 ## `BatchScanner`
 

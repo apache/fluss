@@ -207,7 +207,7 @@ writer.flush();
 
 ## Supported Aggregate Functions
 
-Fluss currently supports the following aggregate functions:
+The descriptions below cover `upsert(row)` and Flink `INSERT` and `UPDATE_AFTER` events. For retraction behavior, see [Field Rules](#field-rules).
 
 ### count
 
@@ -234,7 +234,7 @@ INSERT INTO event_counts VALUES (1, 100), (1, 0), (1, NULL);
 
 For the Java API, use `.column("cnt", DataTypes.BIGINT(), AggFunctions.COUNT())`.
 To count every input row, provide a non-null value for this column in every row.
-To accumulate counts already computed upstream, use `sum` instead. Like other aggregation functions, `count` does not support retractions.
+To accumulate counts already computed upstream, use `sum` instead.
 
 When `'table.delete.behavior' = 'allow'`, a partial delete targeting the count column clears it to `NULL` rather than decrementing it. A subsequent targeted update starts the count at `1` for a non-null input or `0` for a null input. If the count column is not targeted by the delete, its value is retained; a count of `0` is non-null and therefore prevents the entire record from being removed when deleting other columns. See [Delete Behavior](#delete-behavior) for the full and partial delete rules.
 
@@ -1437,6 +1437,113 @@ TableDescriptor.builder()
 </TabItem>
 </Tabs>
 
+## Retraction
+
+Retraction applies each field's retract rule to an input contribution. It does not restore a previous row or reconstruct the history of values for a key.
+
+The Java client exposes three distinct operations:
+
+| Operation | Effect |
+| --- | --- |
+| `upsert(row)` | Aggregate the supplied fields into the current state. |
+| `retract(row)` | Apply the supplied fields' retract rules to the current state. The row must include its primary key and the values to retract. |
+| `delete(row)` | Apply the configured delete behavior. Full writes delete the record; partial writes clear the target fields. Non-key values supplied in the input do not become retract contributions. |
+
+For example, after `upsert((1, 10))` on a SUM field, `retract((1, 3))` produces `(1, 7)`. Calling `delete((1, 3))` instead requests deletion according to `table.delete.behavior` and the writer's target columns; it does not subtract `3`.
+
+### Input Determinism
+
+To remove or replace a source record, retract its previous primary key and the original contribution to each participating target field. For a key-changing update, retract the contribution under the old key and upsert the contribution under the new key.
+
+Lookup joins against changing dimension data and non-deterministic expressions can produce different values when an old source row is evaluated again. With `amount = 10` and a lookup rate of `2`, a SUM field receives `20`. If the rate changes to `3` and the pipeline recomputes the old contribution, it retracts `30`, leaving `-10`. Removing the original contribution requires retracting `20`.
+
+Flink's `table.optimizer.non-deterministic-update.strategy = TRY_RESOLVE` can add lookup materialization according to the query plan. For the actual query, inspect the physical plan and verify that UPDATE_BEFORE and DELETE carry the original contributions as dimension data changes. See [Flink's determinism guidance](https://nightlies.apache.org/flink/flink-docs-release-2.3/docs/concepts/sql-table-concepts/determinism/).
+
+### Field Rules
+
+| Function | Retract rule |
+| --- | --- |
+| `sum` | Subtract a non-null input. A null input leaves the accumulator unchanged. If the accumulator is null, retracting `x` produces `-x`. |
+| `product` | Divide when both accumulator and input are non-null; otherwise preserve the accumulator. Integer division truncates, integer/decimal division by zero fails, and non-terminating decimal division fails. Floating-point division can produce Infinity/NaN. |
+| `collect` | Remove one accumulated occurrence per matching input element, including null, preserving the remaining order. Null or empty input leaves the accumulator unchanged; a null accumulator stays null. Binary elements compare by content, as in forward distinct collection. |
+| `merge_map` | Remove entries by the input keys, ignoring the input values. Key matching follows forward map merging, including content equality for binary keys. Null or empty input leaves the accumulator unchanged; a null accumulator stays null. Removing an overwritten key does not restore its previous value. |
+| `last_value` | Clear the accumulator to null, including when the input is null. |
+| `last_value_ignore_nulls` | Clear the accumulator when the input is non-null; otherwise retain it. |
+
+Retraction is unavailable for `count`, `max`, `min`, `first_value`, `first_value_ignore_nulls`, `listagg`, `string_agg`, `rbm32`, `rbm64`, `hll_sketch`, `kll_double_sketch`, `bool_and`, `bool_or`, and `last_n`.
+
+These rules do not check whether the input matches a previously written contribution. In particular, the last-value functions do not retain earlier values to restore after a retract.
+
+With `collect` and `distinct=true`, two inputs containing the same element produce one stored occurrence. Retracting either input removes that occurrence. With `merge_map`, adding `1 -> A` and then `1 -> B` overwrites `A`. Retracting key `1` removes the entry. For both functions, a retract received before its contribution does not cancel a later upsert.
+
+Primary keys are retained. For partial writes, only target value fields are retracted; other fields retain their state. Retraction also applies when the key has no current row: each targeted field starts with a null accumulator. For example, retracting `(1, 3)` from an absent SUM key creates `(1, -3)`, including when the SUM column is declared `NOT NULL`. A retract that would produce NULL for a `NOT NULL` column fails the batch and identifies the column. A participating `NOT NULL` input to LAST_VALUE or LAST_VALUE_IGNORE_NULLS is rejected when the TabletServer handles the retract. Insert-only writes can still use these functions on `NOT NULL` columns.
+
+Zero, a product of one, empty arrays or maps, and all-null aggregate fields do not imply that the record should be removed. Retraction retains the row, including a row whose only non-null fields are its primary key. Explicit deletion has separate rules described below.
+
+### Arithmetic Failures
+
+Integer SUM uses the same fixed-width arithmetic as forward aggregation, including wraparound at the type boundary. Decimal SUM subtraction returns `NULL` when the result exceeds the column's declared precision (and fails with `InvalidKvMutationException` on a `NOT NULL` column).
+
+Decimal PRODUCT results use the field's scale and become `NULL` if they exceed its precision. Division cannot recover factors lost through multiplication by zero or overflow.
+
+An arithmetic failure while retracting a field rejects the write batch with `InvalidKvMutationException`, a subclass of `InvalidRecordException`. The error identifies the field, aggregation function, table ID, bucket and encoded primary key, and includes the arithmetic failure reason. Valid writes to other keys in the same batch also fail.
+
+For example, a `DECIMAL(10, 2)` PRODUCT accumulator stores `1.33 * 1.33` as `1.77`. Retracting `1.33` then requires the non-terminating division `1.77 / 1.33`, which fails because decimal division must be exact.
+
+In a Flink job, the failed write causes task failure. Recovery can replay the same contribution and fail again until the input or computation is corrected. Locate the record using the error context and inspect its field values and numeric constraints.
+
+### Table Options
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `fields.<column>.ignore-retract` | `false` | Preserve this field on retract while retaining its configured upsert aggregation. This also permits a function without a retract implementation, such as MAX, to coexist with retractable fields. |
+
+Configure `fields.<column>.ignore-retract=true` on value columns of the aggregation table. In Java, set the same rule with `AggFunction.withIgnoreRetract(true)`. Primary key columns always identify the row and cannot enable this option. Field retraction is independent of `table.delete.behavior`, which controls explicit delete operations.
+
+For example, an aggregation table can configure `fields.maximum.ignore-retract=true` alongside a SUM field. Retracting a row subtracts its SUM contribution and preserves the existing maximum. Upserting a row still applies MAX to that field. A field missing from an older input schema is preserved, rather than treated as an explicit null retract.
+
+### Flink Changelog
+
+`sink.enable-retract` defaults to `false`. In this default mode, Flink keeps the existing upsert changelog negotiation: UPDATE_BEFORE is excluded, and DELETE follows the existing delete path. Existing jobs do not acquire field retract semantics automatically.
+
+Use SQL `OPTIONS` to set job options such as `sink.enable-retract` and `sink.ignore-delete`. Configure `fields.<column>.ignore-retract` in the table definition: it is stored with the column's aggregation function and is not a job option. The TabletServer applies the persisted field rules.
+
+Flink SQL aggregation sinks with `sink.enable-retract=true` require the sink upsert materializer to be disabled. Set the following option in the session before planning the INSERT.
+
+```sql
+SET 'table.exec.sink.upsert-materialize' = 'NONE';
+```
+
+The materializer maintains an upsert view for each target primary key. It can suppress the original retraction and emit an older row as a new contribution. For example, if two source keys contribute 10 and 20 to the same target key, deleting the second source row should leave a SUM of 10. Restoring the earlier row as another contribution can produce 40. With retract disabled, the sink follows Flink's existing planning rules. On Flink 2.3+, when the source primary key differs from the target aggregation primary key, also configure `table.exec.sink.require-on-conflict` (or specify an `ON CONFLICT` clause) according to Flink's planner rules.
+
+For an aggregation sink with `sink.enable-retract=true`:
+
+| Changelog kind | Operation |
+| --- | --- |
+| INSERT / UPDATE_AFTER | Upsert the input contribution. |
+| UPDATE_BEFORE | Retract the input contribution. |
+| DELETE | Retract the input contribution. |
+
+`sink.enable-retract=true` and `sink.ignore-delete=true` are mutually exclusive and fail validation during planning. If a table sets `'sink.enable-retract' = 'true'` in its DDL and a specific statement needs to ignore deletes instead, override both options explicitly in SQL hints: `/*+ OPTIONS('sink.enable-retract' = 'false', 'sink.ignore-delete' = 'true') */`. Explicit deletes follow `table.delete.behavior`. `allow` permits deletion, `ignore` skips it, and `disable` rejects it.
+
+Java callers can use `UpsertWriter.retract(row)` (or `TypedUpsertWriter.retract(record)`) in the default merge mode independently of the sink option. An `OVERWRITE` writer rejects retract calls before enqueueing them. DataStream applications with custom serializers choose their operation types explicitly; configure `.setOption("sink.enable-retract", "true")` on `FlussSinkBuilder` to enable their RETRACT operations, and both UPSERT and RETRACT use the target columns configured on the writer. The table's field rules apply to each retract.
+
+### Retract Validation
+
+The Flink SQL sink validates its job options during planning, including `sink.enable-retract` compatibility with `sink.ignore-delete`, `table.exec.sink.upsert-materialize`, and `client.writer.enable-idempotence`. Field rules are validated when the table is created and stored in its schema; statement hints cannot change them. A Java writer checks `client.writer.enable-idempotence` when `retract()` is called. The server checks participating fields against the record's input schema, the writer's target columns and the persisted aggregation rules. An unsupported participating field produces an `InvalidKvMutationException` that identifies the column.
+
+For example, a table with a SUM field and a MAX field accepts forward contributions to both, even with retract enabled. An actual retract targeting both fields fails for MAX. Targeting only the SUM field, or configuring the MAX field with `ignore-retract=true`, permits the retract while preserving MAX. Ignoring retract does not recompute the maximum after a historical maximum is removed.
+
+### Ordering and Recovery
+
+Each retract is processed independently in the order received. An adjacent retract and upsert are two operations with an observable intermediate state; adjacency does not establish an update pair. For a fixed ordered sequence of successful operations, changing the client batch boundaries does not change the resulting aggregate state. This does not provide atomicity across separate requests, and failures are subject to the actual write boundaries.
+
+Retract is not idempotent: applying a SUM retract twice subtracts the contribution twice. The client requires `client.writer.enable-idempotence` so transport retries can use writer-batch deduplication. This deduplication applies within a writer session; application replay with a new writer requires a recovery protocol. Flink undo recovery restores checkpoint state using OVERWRITE and is distinct from normal retract processing.
+
+Upgrade all TabletServers before enabling retraction.
+
+SQL writers already running before `ADD COLUMN` keep using their original schema, so retract skips newly added fields. A sink can restart across `ADD COLUMN` with an explicit target-column list that is a strict subset of the planned table columns (for example, `INSERT INTO table_name (k, col1)` on a table planned with `k`, `col1`, and `col2`). Upserts and retracts remain scoped to that list. Listing every planned column is a full-row write: the retract-enabled sink fails to initialize with a `ValidationException` after `ADD COLUMN`. To evolve a full-row job, stop it with a savepoint, replan against the new schema or use a partial target-column list, and restore from the savepoint.
+
 ## Delete Behavior
 
 The aggregation merge engine provides limited support for delete operations. You can configure the behavior using the `'table.delete.behavior'` option:
@@ -1489,15 +1596,6 @@ UpsertWriter partialWriter = table.newUpsert()
 partialWriter.delete(primaryKeyRow);
 ```
 
-:::note
-**Current Limitation**: The aggregation merge engine does not support retraction semantics (e.g., subtracting from a sum, reverting a max). 
-
-- **Full update mode**: Delete operations can only remove the entire record
-- **Partial update mode**: Delete operations can only null out target columns, not retract aggregated values
-
-Future versions may support fine-grained retraction by enhancing the protocol to carry row data with delete operations.
-:::
-
 ## Limitations
 
 :::warning Critical Limitations
@@ -1505,11 +1603,19 @@ When using the `aggregation` merge engine, be aware of the following critical li
 
 ### Exactly-Once Semantics
 
-When writing to an aggregate merge engine table using the Flink engine, Fluss does provide exactly-once guarantees. Thanks to Flink's checkpointing mechanism, in the event of a failure and recovery, the Flink connector automatically performs an undo operation to roll back the table state to what it was at the last successful checkpoint. This ensures no over-counting or under-counting: data remains consistent and accurate.
+Flink provides exactly-once writes to an aggregation table when a single Flink job is the only writer, or when multiple Flink jobs use explicit partial updates on non-overlapping sets of non-primary-key columns. Thanks to Flink's checkpointing mechanism, in the event of a failure and recovery, the Flink connector automatically performs an undo operation to roll back the table state to what it was at the last successful checkpoint. This ensures no over-counting or under-counting: data remains consistent and accurate.
 
 However, when using the Fluss client API directly (outside of Flink), exactly-once is not provided out of the box. In such cases, users must implement their own recovery logic (similar to what the Flink connector does) by explicitly resetting the table state to a previous version by performing undo operations.
 
 For detailed information about Exactly-Once implementation, please refer to: [FIP-21: Aggregation Merge Engine](https://cwiki.apache.org/confluence/display/FLUSS/FIP-21%3A+Aggregation+Merge+Engine)
+
+### Undo Recovery for Full-Row Writes
+
+When a Flink job writes full rows to an aggregation table, restoring the job from a checkpoint can undo other writers’ changes in the same bucket. For each bucket, undo starts at the recovery offset. That offset can already be behind the end of the bucket log when the checkpoint is taken, so recovery can undo another writer’s changes made before the checkpoint.
+
+For example, Job A writes a row with key `1` and takes a checkpoint. Job B then inserts a row with key `1001` in the same bucket. When Job A recovers from its checkpoint, it deletes the row Job B inserted.
+
+When two Flink jobs use explicit partial updates on the same key, recovering one job preserves the other job’s updates if they update separate sets of non-key columns. For example, if Job A updates only `price` and Job B updates only `stock`, recovering Job A preserves Job B’s `stock` update.
 
 :::
 

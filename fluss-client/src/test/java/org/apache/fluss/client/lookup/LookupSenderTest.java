@@ -26,6 +26,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -52,6 +53,8 @@ import org.apache.fluss.utils.clock.SystemClock;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import javax.annotation.Nullable;
 
@@ -72,7 +75,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntFunction;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO_PK;
@@ -80,6 +85,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Tests for {@link LookupSender}. */
 public class LookupSenderTest {
@@ -791,8 +797,16 @@ public class LookupSenderTest {
         assertThat(query.retries()).isZero();
     }
 
-    @Test
-    void testPartitionNotExistCompletesAllLookupsForBucket() throws Exception {
+    private static Stream<RuntimeException> missingTableOrPartition() {
+        return Stream.of(
+                new PartitionNotExistException("partition dropped"),
+                new TableNotExistException("table dropped"));
+    }
+
+    @ParameterizedTest
+    @MethodSource("missingTableOrPartition")
+    void testMissingTableOrPartitionCompletesAllLookupsForBucket(RuntimeException failure)
+            throws Exception {
         ManualClock clock = new ManualClock(1_000);
         restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
         metadataUpdater.failLeaderLookups(TABLE_BUCKET, 1, null);
@@ -802,26 +816,109 @@ public class LookupSenderTest {
         assertThat(lookupSender.getLookupsWaitingForLeader(TABLE_BUCKET))
                 .containsExactly(waitingQuery);
 
-        // The refresh after the backoff finds that the partition was dropped.
+        // The refresh after the backoff finds that the table or partition was dropped.
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
-        metadataUpdater.failLeaderLookups(
-                TABLE_BUCKET,
-                Integer.MAX_VALUE,
-                new PartitionNotExistException("partition dropped"));
+        metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, failure);
         LookupQuery query1 = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key1"));
         LookupQuery query2 = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key2"));
         lookupSender.sendLookups(Arrays.asList(query1, query2));
         assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(2);
         assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
-        assertFailedWithPartitionNotExist(Arrays.asList(query1, query2));
+        assertThat(query1.future()).hasFailedWithThrowableThat().isSameAs(failure);
+        assertThat(query2.future()).hasFailedWithThrowableThat().isSameAs(failure);
         // The waiting lookup goes back to the queue and fails in the next batch.
         assertThat(waitingQuery.future()).isNotDone();
         assertThat(lookupQueue.getReEnqueuedLookupQueue()).containsExactly(waitingQuery);
 
         lookupSender.runOnce(false);
         assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(3);
-        assertFailedWithPartitionNotExist(Collections.singletonList(waitingQuery));
+        assertThat(waitingQuery.future()).hasFailedWithThrowableThat().isSameAs(failure);
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
         assertThat(lookupQueue.hasUnDrained()).isFalse();
+    }
+
+    @Test
+    void testMissingPartitionOfRecreatedTableFailsWithTableNotExist() throws Exception {
+        ManualClock clock = new ManualClock(1_000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
+        PartitionNotExistException partitionDropped =
+                new PartitionNotExistException("partition dropped");
+        metadataUpdater.failLeaderLookups(TABLE_BUCKET, Integer.MAX_VALUE, partitionDropped);
+        metadataUpdater.failLeaderLookups(OTHER_TABLE_BUCKET, Integer.MAX_VALUE, partitionDropped);
+        // Refreshing the table alone shows that the path now belongs to a re-created table.
+        metadataUpdater.remapTableOnRefresh(DATA1_TABLE_PATH_PK, DATA1_TABLE_ID_PK + 100);
+        LookupQuery query1 = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key1"));
+        LookupQuery query2 =
+                new LookupQuery(DATA1_TABLE_PATH_PK, OTHER_TABLE_BUCKET, bytes("key2"));
+        lookupSender.sendLookups(Arrays.asList(query1, query2));
+
+        assertThat(metadataUpdater.tableRefreshes()).isEqualTo(1);
+        for (LookupQuery query : Arrays.asList(query1, query2)) {
+            assertThatThrownBy(() -> query.future().get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasRootCauseInstanceOf(TableNotExistException.class)
+                    .hasMessageContaining("re-created with table id " + (DATA1_TABLE_ID_PK + 100));
+        }
+    }
+
+    @Test
+    void testMissingPartitionOfDroppedTableFailsWithTableNotExist() throws Exception {
+        ManualClock clock = new ManualClock(1_000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
+        metadataUpdater.failLeaderLookups(
+                TABLE_BUCKET,
+                Integer.MAX_VALUE,
+                new PartitionNotExistException("partition dropped"));
+        metadataUpdater.failTableRefreshes(
+                new FlussRuntimeException(
+                        "Failed to update metadata", new TableNotExistException("table dropped")));
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+
+        assertThatThrownBy(() -> query.future().get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasRootCauseInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("does not exist");
+    }
+
+    @Test
+    void testDroppedTableCompletesLookupsWithoutBackoff() throws Exception {
+        ManualClock clock = new ManualClock(1_000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
+        // The metadata refresh fails as the table no longer exists.
+        metadataUpdater.failLeaderLookups(
+                TABLE_BUCKET,
+                Integer.MAX_VALUE,
+                new FlussRuntimeException(
+                        "Failed to update metadata", new TableNotExistException("table dropped")));
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+
+        assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(1);
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(TABLE_BUCKET)).isNull();
+        assertThatThrownBy(() -> query.future().get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasRootCauseInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("does not exist");
+    }
+
+    @Test
+    void testRecreatedTableCompletesLookupsWithoutBackoff() throws Exception {
+        ManualClock clock = new ManualClock(1_000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10_000, 0), clock);
+        // The lookup still carries the id of the dropped table, while the refreshed metadata maps
+        // the path to the re-created table.
+        TableBucket droppedTableBucket = new TableBucket(DATA1_TABLE_ID_PK + 100, 0);
+        metadataUpdater.failLeaderLookups(droppedTableBucket, Integer.MAX_VALUE, null);
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, droppedTableBucket, bytes("key"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+
+        assertThat(metadataUpdater.failedLeaderLookups()).isEqualTo(1);
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(droppedTableBucket)).isNull();
+        assertThatThrownBy(() -> query.future().get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasRootCauseInstanceOf(TableNotExistException.class)
+                .hasMessageContaining("re-created with table id " + DATA1_TABLE_ID_PK);
     }
 
     @Test
@@ -1331,6 +1428,62 @@ public class LookupSenderTest {
         assertThat(request.getBucketsReqAt(0).getRoutingBucketCount()).isEqualTo(4);
     }
 
+    @Test
+    void testPrefixLookupsBatchByCandidateLimit() throws Exception {
+        IntFunction<PrefixLookupQuery> prefix =
+                limit ->
+                        new PrefixLookupQuery(
+                                DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("prefix"), 4, limit);
+        assertThatThrownBy(() -> prefix.apply(-1))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("maxCandidates must be nonnegative.");
+        restartLookupSenderWithoutThread(new ExponentialBackoff(10, 2, 100, 0), new ManualClock());
+        List<PrefixLookupRequest> requests = new ArrayList<>();
+        gateway.setPrefixLookupHandler(
+                request -> {
+                    requests.add(new PrefixLookupRequest().copyFrom(request));
+                    return createSuccessPrefixLookupResponse(request);
+                });
+        List<AbstractLookupQuery<?>> queries =
+                Arrays.asList(
+                        prefix.apply(2),
+                        new PrefixLookupQuery(
+                                DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("other"), 4, 2),
+                        prefix.apply(3),
+                        new PrefixLookupQuery(
+                                DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("prefix"), 4));
+        lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, queries);
+        assertThat(requests)
+                .extracting(
+                        r -> r.hasMaxCandidates() ? r.getMaxCandidates() : null,
+                        r -> r.getBucketsReqAt(0).getKeysCount())
+                .containsExactlyInAnyOrder(tuple(2, 2), tuple(3, 1), tuple(null, 1));
+        assertThat(queries).allSatisfy(query -> assertThat(query.future()).isCompleted());
+    }
+
+    @Test
+    void testPrefixLookupOverflowFailsBucketWithoutRetry() throws Exception {
+        restartLookupSenderWithoutThread(new ExponentialBackoff(10, 2, 100, 0), new ManualClock());
+        AtomicInteger requests = new AtomicInteger();
+        gateway.setPrefixLookupHandler(
+                request -> {
+                    requests.incrementAndGet();
+                    return createFailedPrefixLookupResponse(
+                            request, new LookupLimitExceededException("candidate limit"));
+                });
+        PrefixLookupQuery first =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("a"), 4, 2);
+        PrefixLookupQuery sibling =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("b"), 4, 2);
+        lookupSender.sendLookups(1, LookupType.PREFIX_LOOKUP, Arrays.asList(first, sibling));
+        for (PrefixLookupQuery query : Arrays.asList(first, sibling)) {
+            assertThatThrownBy(() -> query.future().get())
+                    .hasCauseInstanceOf(LookupLimitExceededException.class);
+            assertThat(query.retries()).isZero();
+        }
+        assertThat(requests).hasValue(1);
+    }
+
     // Helper methods
 
     private CompletableFuture<LookupResponse> createPartitionNameEchoResponse(
@@ -1542,6 +1695,12 @@ public class LookupSenderTest {
 
         private final AtomicInteger failedLeaderLookups = new AtomicInteger();
 
+        private final Map<TablePath, Long> remappedTables = new HashMap<>();
+
+        private final AtomicInteger tableRefreshes = new AtomicInteger();
+
+        @Nullable private RuntimeException tableRefreshFailure;
+
         TestingLeaderlessMetadataUpdater(
                 Map<TablePath, TableInfo> tableInfos, TestTabletServerGateway gateway) {
             super(
@@ -1587,6 +1746,43 @@ public class LookupSenderTest {
 
         int failedLeaderLookups() {
             return failedLeaderLookups.get();
+        }
+
+        /** Maps the path to {@code tableId} on the next table-only metadata refresh. */
+        synchronized void remapTableOnRefresh(TablePath tablePath, long tableId) {
+            remappedTables.put(tablePath, tableId);
+        }
+
+        /** Fails the table-only metadata refreshes with {@code failure}. */
+        synchronized void failTableRefreshes(RuntimeException failure) {
+            tableRefreshFailure = failure;
+        }
+
+        int tableRefreshes() {
+            return tableRefreshes.get();
+        }
+
+        @Override
+        public synchronized void updateTableOrPartitionMetadata(
+                TablePath tablePath, @Nullable Long partitionId) {
+            tableRefreshes.incrementAndGet();
+            if (tableRefreshFailure != null) {
+                throw tableRefreshFailure;
+            }
+            Long tableId = remappedTables.get(tablePath);
+            if (tableId != null) {
+                Map<TablePath, Long> tableIdByPath = new HashMap<>(cluster.getTableIdByPath());
+                tableIdByPath.put(tablePath, tableId);
+                updateCluster(
+                        new Cluster(
+                                new HashMap<>(cluster.getAliveTabletServers()),
+                                cluster.getCoordinatorServer(),
+                                cluster.getBucketLocationsByPath(),
+                                tableIdByPath,
+                                cluster.getPartitionIdByPath(),
+                                cluster.getBucketCountByTableOrPartition(),
+                                Collections.emptyMap()));
+            }
         }
 
         @Override

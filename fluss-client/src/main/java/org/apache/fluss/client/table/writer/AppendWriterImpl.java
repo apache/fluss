@@ -43,8 +43,8 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
     private final @Nullable BucketCalculator bucketCalculator;
 
     private final LogFormat logFormat;
-    private final IndexedRowEncoder indexedRowEncoder;
-    private final CompactedRowEncoder compactedRowEncoder;
+    private final @Nullable IndexedRowEncoder indexedRowEncoder;
+    private final @Nullable CompactedRowEncoder compactedRowEncoder;
     private final FieldGetter[] fieldGetters;
     private final TableInfo tableInfo;
 
@@ -57,8 +57,12 @@ class AppendWriterImpl extends AbstractTableWriter implements AppendWriter {
                 tableInfo.getSchema().getRowType().getChildren().toArray(new DataType[0]);
 
         this.logFormat = tableInfo.getTableConfig().getLogFormat();
-        this.indexedRowEncoder = new IndexedRowEncoder(tableInfo.getRowType());
-        this.compactedRowEncoder = new CompactedRowEncoder(fieldDataTypes);
+        this.indexedRowEncoder =
+                logFormat == LogFormat.INDEXED
+                        ? new IndexedRowEncoder(tableInfo.getRowType())
+                        : null;
+        this.compactedRowEncoder =
+                logFormat == LogFormat.COMPACTED ? new CompactedRowEncoder(fieldDataTypes) : null;
         this.fieldGetters = InternalRow.createFieldGetters(tableInfo.getRowType());
         this.tableInfo = tableInfo;
     }

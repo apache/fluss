@@ -154,6 +154,14 @@ public class KvPreWriteBuffer {
         doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), logSequenceNumber);
     }
 
+    /**
+     * Writes or deletes (when value is null) a system record without changing business rowCount.
+     */
+    public void putSystemRecord(Key key, @Nullable byte[] value, long lsn) {
+        // System records never affect business row count, matching UPDATE_AFTER's zero delta.
+        doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), lsn);
+    }
+
     private void doPut(ChangeType changeType, Key key, Value value, long lsn) {
         if (maxLogSequenceNumber >= lsn) {
             throw new IllegalArgumentException(

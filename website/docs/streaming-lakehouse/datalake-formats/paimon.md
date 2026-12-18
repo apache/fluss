@@ -119,6 +119,21 @@ ALTER TABLE fluss_table SET (
 
 Tables created before datalake was configured for the Fluss cluster do not support altering these options. Once the Paimon table has been created, including an automatically created Paimon table, the name mapping options cannot be modified.
 
+### Configure a Target Paimon Branch
+
+Use `table.datalake.branch` to select the Paimon branch used for lake storage. If unset, the default
+behavior is unchanged. Before the Paimon table is created, enable lake storage with the `rt` branch:
+
+```sql title="Flink SQL"
+ALTER TABLE fluss_table SET (
+    'table.datalake.enabled' = 'true',
+    'table.datalake.branch' = 'rt'
+);
+```
+
+Fluss automatically creates missing Paimon tables and empty branches. Once the target branch is
+created, `table.datalake.branch` cannot be changed or reset, even if lake storage is disabled.
+
 ### Configure Paimon Table Properties
 
 Since Fluss version 0.7, you can also specify Paimon table properties when creating a datalake-enabled Fluss table by using the `paimon.` prefix within the Fluss table properties clause.
@@ -142,6 +157,111 @@ CREATE TABLE fluss_order_with_lake (
 ```
 
 For example, you can specify the Paimon property `file.format` to change the file format of the Paimon table, or set `deletion-vectors.enabled` to enable or disable deletion vectors for the Paimon table.
+
+## Enable Fluss on an Existing Paimon Table
+
+Use [`sys.enable_fluss_on_lake_table`](../../engine-flink/procedures.md#enable_fluss_on_lake_table)
+to create a datalake-enabled Fluss table from an existing Paimon table.
+The Fluss table uses the same database and table name; its database is created if absent.
+
+### Prerequisites and Limitations
+
+- Set up [Paimon lake storage](../../install-deploy/deploying-streaming-lakehouse.md) and install
+  matching connectors and the required JARs.
+- Supports fixed hash buckets with the default bucket function, plus bucket-unaware append-only
+  tables. Primary-key tables must use the default `deduplicate` merge engine without sequence
+  fields or row TTL.
+- Stop external Paimon writers before initialization. During initialization, do not change the
+  Paimon table schema or allow its snapshots and data files to be deleted.
+
+### Configure the Flink Catalog
+
+Add `paimon.*` options to the Fluss Flink catalog, matching the cluster's `datalake.paimon.*`
+configuration. For example:
+
+```sql title="Flink SQL"
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-host:9123',
+    'paimon.metastore' = 'filesystem',
+    'paimon.warehouse' = '/path/to/paimon/warehouse'
+);
+USE CATALOG fluss_catalog;
+```
+
+Primary-key initialization also needs writable Fluss remote storage. Install the corresponding
+[filesystem JAR](../../maintenance/tiered-storage/filesystems/overview.md#pluggable-file-systems)
+in Flink and supply credentials through `client.fs.*` catalog options.
+
+For example, if Fluss remote storage uses OSS:
+
+```sql title="Flink SQL"
+CREATE CATALOG fluss_catalog WITH (
+    'type' = 'fluss',
+    'bootstrap.servers' = 'coordinator-host:9123',
+    'paimon.metastore' = 'filesystem',
+    'paimon.warehouse' = '/path/to/paimon/warehouse',
+    'client.fs.oss.endpoint' = 'oss-cn-hangzhou.aliyuncs.com',
+    'client.fs.oss.region' = 'cn-hangzhou',
+    'client.fs.oss.accessKeyId' = '<access-key-id>',
+    'client.fs.oss.accessKeySecret' = '<access-key-secret>'
+);
+USE CATALOG fluss_catalog;
+```
+
+The procedure's optional second argument accepts Fluss table options as comma-separated
+`key=value` pairs. Source-derived properties cannot be overridden with conflicting values.
+For fixed-bucket sources, `bucket.num` must match Paimon; for bucket-unaware sources, it chooses
+the Fluss bucket count. Do not set `table.datalake.enabled`, `table.datalake.database-name`, or
+`table.datalake.table-name`: the procedure manages enablement and uses the source table path.
+
+### Append-Only Tables
+
+For an existing append-only Paimon table:
+
+```sql title="Flink SQL"
+CALL fluss_catalog.sys.enable_fluss_on_lake_table(
+    'analytics.events', 'table.datalake.freshness=30s'
+);
+```
+
+The procedure registers the latest Paimon snapshot, if one exists, and sets `table.datalake.enabled` to `true`.
+Historical rows remain in Paimon without being copied into the Fluss log.
+[Union reads](#union-read-of-data-in-fluss-and-paimon) combine this history with new Fluss writes.
+
+### Primary-Key Tables
+
+For a supported primary-key table, the procedure automatically starts a Flink job to load existing
+data into Fluss for lookups and updates. Set `table.dml-sync` to wait for completion:
+
+```sql title="Flink SQL"
+SET 'table.dml-sync' = 'true';
+CALL fluss_catalog.sys.enable_fluss_on_lake_table(
+    'analytics.customers', 'table.datalake.freshness=30s'
+);
+```
+
+After loading, the job registers the selected Paimon snapshot and enables datalake.
+The source data remains in Paimon.
+With the default `table.dml-sync = false`, the call returns `JobID=<id>`; wait for that job to
+finish successfully before writing to Fluss. Tables without a Paimon snapshot need no load job.
+
+:::note
+If the Load job fails before registering the lake snapshot, datalake stays disabled
+on the Fluss table and the procedure rejects another `CALL` on that table.
+
+To restart initialization, drop the Fluss table created by the procedure and rerun `CALL`.
+:::
+
+For regular partitioned tables, all source partitions are loaded. For auto-partitioned tables,
+only partitions within the configured retention window and future partitions are loaded.
+Older partitions remain in Paimon and are available through union reads.
+
+### After Initialization
+
+Send new writes to Fluss and run the tiering service to update the existing Paimon table.
+External engines can continue reading Paimon, but must not write to it directly.
+Apply schema changes through Fluss; see [Schema Evolution](#schema-evolution).
 
 ## Read Tables
 
@@ -280,9 +400,17 @@ The following table shows the mapping between [Fluss data types](../../table-des
 | TIMESTAMP WITH LOCAL TIMEZONE                                   | TIMESTAMP WITH LOCAL TIMEZONE                                   |
 | BINARY                                                          | BINARY                                                          |
 | BYTES                                                           | BYTES                                                           |
+| VARIANT                                                         | VARIANT                                                         |
 | ARRAY\<t\>                                                      | ARRAY\<t\>                                                      |
 | MAP\<kt, vt\>                                                   | MAP\<kt, vt\>                                                   |
 | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\> |
+
+VARIANT fields, including nested fields, require Paimon 2.1.0 with matching `paimon-bundle` and
+`paimon-arrow` versions, and Parquet storage (`paimon.file.format = parquet`); ORC is not supported.
+Flink SQL reads, including union reads, require the Fluss and Paimon Flink 2.2 connectors; the
+tiering job itself can run on Flink 1.20. Complete binary values are preserved, including the
+distinction between SQL NULL and JSON null. Variant field projection and predicate pushdown
+into Paimon are not supported yet.
 
 ## Snapshot Metadata
 

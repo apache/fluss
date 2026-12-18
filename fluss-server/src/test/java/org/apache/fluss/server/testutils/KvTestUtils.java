@@ -20,6 +20,8 @@ package org.apache.fluss.server.testutils;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.LookupResponse;
 import org.apache.fluss.rpc.messages.PbLookupRespForBucket;
 import org.apache.fluss.rpc.messages.PbPrefixLookupRespForBucket;
@@ -37,6 +39,8 @@ import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.kv.snapshot.PlaceholderKvFileHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FileUtils;
@@ -60,6 +64,24 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test utils related to Kv. */
 public class KvTestUtils {
+
+    /** Registers an internal table without using the public create-table RPC. */
+    public static long registerInternalTable(
+            FlussClusterExtension cluster,
+            TablePath path,
+            TableDescriptor descriptor,
+            TableAssignment assignment)
+            throws Exception {
+        ZooKeeperClient client = cluster.getZooKeeperClient();
+        long tableId = client.getTableIdAndIncrement();
+        client.registerFirstSchema(path, descriptor.getSchema());
+        client.registerTableAssignment(tableId, assignment);
+        client.registerTable(
+                path,
+                TableRegistration.newTable(tableId, cluster.getRemoteDataDir(), descriptor),
+                false);
+        return tableId;
+    }
 
     /** Prepares an ordinary snapshot reference and its recovery selection for tests. */
     public static void registerRecoverySnapshot(

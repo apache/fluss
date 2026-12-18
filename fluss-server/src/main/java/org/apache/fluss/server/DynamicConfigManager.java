@@ -29,6 +29,7 @@ import org.apache.fluss.config.provider.ConfigProviders;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.authorizer.ZkNodeChangeNotificationWatcher;
+import org.apache.fluss.server.kv.rocksdb.ManagedMemoryConfigValidator;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.ZkData.ConfigEntityChangeNotificationSequenceZNode;
 import org.apache.fluss.server.zk.data.ZkData.ConfigEntityChangeNotificationZNode;
@@ -198,6 +199,7 @@ public class DynamicConfigManager {
             throws Exception {
         Map<String, String> persistentProps = zooKeeperClient.fetchEntityConfig();
         prepareIncrementalConfigs(clusterConfigChanges, persistentProps);
+        ManagedMemoryConfigValidator.validateOverrides(clusterConfigChanges);
         alterServerConfigs(persistentProps, requester);
     }
 
