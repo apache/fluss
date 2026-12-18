@@ -266,6 +266,43 @@ class IndexReplicatorAndSchedulerTest {
     }
 
     @Test
+    void testRetainIndexesReleasesReadBlockedByDroppedIndex() throws Exception {
+        buffer = new IndexSendBuffer(PAGE);
+        targetBytes = 1;
+        IndexReplicator replicator = start(Arrays.asList(batch(0, 1), batch(1, 2)), 0, 2);
+        poll();
+        assertThat(coordinator.isCapacityContended()).isTrue();
+
+        replicator.retainIndexes(Collections.singleton("sync"));
+        assertThat(coordinator.isCapacityContended()).isFalse();
+        ack(2);
+        poll();
+        assertThat(reads).isEqualTo(2);
+        ack(2);
+        worker.poll();
+        assertThat(replicator.getAllIndexAckedOffset()).isEqualTo(2L);
+    }
+
+    @Test
+    void testRetainHealthySyncIndex() throws Exception {
+        IndexReplicator replicator = start(Collections.singletonList(batch(0, 1)), 0, 2);
+        poll();
+        ack(2);
+        worker.poll();
+        IndexReplicator.IndexReplicationState stalled = replicator.indexes.get(1);
+        assertThat(stalled.inFlightWindow).isNotNull();
+        assertThat(buffer.budget().reservedBytes()).isPositive();
+        assertThat(replicator.getSyncIndexAckedOffset()).isZero();
+        IndexReplicator.IndexProgress progress =
+                replicator.retainIndexes(Collections.singleton("sync"));
+        assertThat(progress.syncAckedOffset()).isOne();
+        assertThat(replicator.getSyncIndexAckedOffset()).isOne();
+        assertThat(stalled.inFlightWindow).isNull();
+        assertThat(stalled.metrics.group().isClosed()).isTrue();
+        assertThat(buffer.budget().reservedBytes()).isZero();
+    }
+
+    @Test
     void testCloseFencesQueuedAndLateAcksAcrossReplacement() throws Exception {
         List<LogRecordBatch> wal = Collections.singletonList(batch(0, 1));
         IndexReplicator old = start(wal, 0, 1);
@@ -493,7 +530,15 @@ class IndexReplicatorAndSchedulerTest {
         TableMetricGroup table = IndexReplicationTestUtils.createTableMetrics();
         Map<String, IndexReplicationMetricGroup.Source> metrics = new HashMap<>();
         for (int position : indexes) {
-            Schema.Index index = main.getSchema().getIndexes().get(position);
+            Schema.Index index =
+                    position == 2
+                            ? Schema.newBuilder()
+                                    .fromSchema(main.getSchema())
+                                    .index("second", "id", "v")
+                                    .build()
+                                    .getIndexes()
+                                    .get(2)
+                            : main.getSchema().getIndexes().get(position);
             metrics.put(
                     index.getIndexName(),
                     table.addIndexReplicationSource(index, clock, reader::highWatermark, 0));
@@ -516,6 +561,7 @@ class IndexReplicatorAndSchedulerTest {
                         reader,
                         encoders,
                         metrics,
+                        table::removeIndexReplicationSource,
                         buffer,
                         LogRecordReadContext.createIndexedReadContext(main.getRowType(), 1, null),
                         0,

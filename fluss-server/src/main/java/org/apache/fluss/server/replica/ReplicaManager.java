@@ -138,6 +138,7 @@ import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -754,7 +755,12 @@ public class ReplicaManager implements ServerReconfigurable {
         // Register any delayed write before waking followers. The append has already released
         // the replica locks, so completion checks can run directly here.
         maybeAddDelayedWrite(
-                timeoutMs, requiredAcks, entriesPerBucket.size(), appendResult, responseCallback);
+                timeoutMs,
+                requiredAcks,
+                entriesPerBucket.size(),
+                appendResult,
+                false,
+                responseCallback);
         completeDelayedFetches(appendResult);
     }
 
@@ -844,16 +850,19 @@ public class ReplicaManager implements ServerReconfigurable {
         localDiskManager.ensureWritable();
 
         long startTime = System.currentTimeMillis();
-        Map<TableBucket, PutKvResultForBucket> kvPutResult =
+        Tuple2<Map<TableBucket, PutKvResultForBucket>, Boolean> kvPutResult =
                 putToLocalKv(entriesPerBucket, targetColumns, mergeMode, requiredAcks, apiVersion);
         LOG.debug(
                 "Put records to local kv storage and wait generate cdc log in {} ms",
                 System.currentTimeMillis() - startTime);
 
-        // maybe do delay write operation to write cdc log to be replicated to other follower
-        // replicas.
         maybeAddDelayedWrite(
-                timeoutMs, requiredAcks, entriesPerBucket.size(), kvPutResult, responseCallback);
+                timeoutMs,
+                requiredAcks,
+                entriesPerBucket.size(),
+                kvPutResult.f0,
+                kvPutResult.f1,
+                responseCallback);
     }
 
     /** Puts records to historical partition leaders. */
@@ -898,6 +907,7 @@ public class ReplicaManager implements ServerReconfigurable {
                                                     1,
                                                     Collections.singletonMap(
                                                             putData.tableBucket(), completedResult),
+                                                    false,
                                                     delayedResult -> {
                                                         results.add(delayedResult.get(0));
                                                         if (remaining.decrementAndGet() == 0) {
@@ -953,6 +963,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 -1, // all replicas
                 pendingPutResults.size(),
                 pendingPutResults,
+                false,
                 delayedPutResults -> {
                     immediatePutResults.addAll(delayedPutResults);
                     responseCallback.accept(immediatePutResults);
@@ -1809,13 +1820,14 @@ public class ReplicaManager implements ServerReconfigurable {
         return resultForBucketMap;
     }
 
-    private Map<TableBucket, PutKvResultForBucket> putToLocalKv(
+    private Tuple2<Map<TableBucket, PutKvResultForBucket>, Boolean> putToLocalKv(
             Map<TableBucket, KvRecordBatch> entriesPerBucket,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             int requiredAcks,
             short apiVersion) {
         Map<TableBucket, PutKvResultForBucket> putResultForBucketMap = new HashMap<>();
+        boolean requireSyncIndexAck = false;
         for (Map.Entry<TableBucket, KvRecordBatch> entry : entriesPerBucket.entrySet()) {
             TableBucket tb = entry.getKey();
             TableMetricGroup tableMetrics = null;
@@ -1840,6 +1852,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         tb,
                         new PutKvResultForBucket(
                                 tb, appendInfo.lastOffset() + 1, replica.samplePressure()));
+                requireSyncIndexAck |= replica.hasSyncIndexes();
 
                 // metric for kv
                 tableMetrics.incKvMessageIn(entry.getValue().getRecordCount());
@@ -1884,7 +1897,7 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
 
-        return putResultForBucketMap;
+        return Tuple2.of(putResultForBucketMap, requireSyncIndexAck);
     }
 
     public void getTableStats(
@@ -2249,8 +2262,10 @@ public class ReplicaManager implements ServerReconfigurable {
             int requiredAcks,
             int requestBucketSize,
             Map<TableBucket, T> writeResults,
+            boolean requireSyncIndexAck,
             Consumer<List<T>> responseCallback) {
-        if (delayedWriteRequired(requiredAcks, requestBucketSize, writeResults)) {
+        if (delayedWriteRequired(
+                requiredAcks, requestBucketSize, writeResults, requireSyncIndexAck)) {
             Map<TableBucket, DelayedWrite.DelayedBucketStatus<T>> bucketStatusMap = new HashMap<>();
             writeResults.forEach(
                     (tb, result) ->
@@ -2465,7 +2480,7 @@ public class ReplicaManager implements ServerReconfigurable {
      * delayed write manager and wait for replication to complete.
      *
      * <pre>
-     *     1. requiredAcks = -1.
+     *     1. requiredAcks = -1 or a synchronous index requires acknowledgement.
      *     2. there is data to append.
      *     3. at least one bucket append was successful.
      * </pre>
@@ -2473,19 +2488,17 @@ public class ReplicaManager implements ServerReconfigurable {
     private boolean delayedWriteRequired(
             int requiredAcks,
             int inputBucketSize,
-            Map<TableBucket, ? extends WriteResultForBucket> writeResults) {
-        boolean needDelayedWrite = false;
-        int failedBucketSize = 0;
+            Map<TableBucket, ? extends WriteResultForBucket> writeResults,
+            boolean requireSyncIndexAck) {
+        if (inputBucketSize <= 0 || (!requireSyncIndexAck && requiredAcks != -1)) {
+            return false;
+        }
         for (WriteResultForBucket result : writeResults.values()) {
-            if (result.failed()) {
-                failedBucketSize++;
+            if (!result.failed()) {
+                return true;
             }
         }
-        if (requiredAcks == -1 && inputBucketSize > 0 && failedBucketSize < inputBucketSize) {
-            needDelayedWrite = true;
-        }
-
-        return needDelayedWrite;
+        return false;
     }
 
     private void maybeShrinkIsr() {

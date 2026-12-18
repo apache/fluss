@@ -160,7 +160,6 @@ class SecondaryIndexLookupITCase {
             UpsertWriter writer = table.newUpsert().createWriter();
             for (int id : new int[] {1, 2}) {
                 writer.upsert(row(id, 7, 8)).get();
-                seed(7, 8, id);
             }
             Lookup lookup = table.newLookup().lookupBy("n", "v");
             Lookuper reader = lookup.createLookuper();

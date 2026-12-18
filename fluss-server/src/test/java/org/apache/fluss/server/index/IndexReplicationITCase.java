@@ -40,9 +40,12 @@ import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.rpc.messages.PutKvRequest;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
@@ -78,6 +81,7 @@ import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.assertPlainProg
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.assertTaggedWindow;
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.indexBatch;
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.indexKey;
+import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequest;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,6 +91,7 @@ class IndexReplicationITCase {
     private final TestTableNames names = new TestTableNames();
     private final Map<String, IndexTableInfo> indexes = new HashMap<>();
     private final Configuration config = new Configuration();
+    private IndexVisibility otherVisibility = IndexVisibility.ASYNC;
     private FlussClusterExtension cluster;
     private TableInfo main;
     private TableBucket bucket;
@@ -315,6 +320,96 @@ class IndexReplicationITCase {
         assertMetrics();
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSyncWriteAcknowledgement(boolean remove) throws Exception {
+        otherVisibility = IndexVisibility.SYNC;
+        start(false, 2, IndexVisibility.SYNC);
+        Replica follower = cluster.waitAndGetFollowerReplica(bucket, 1);
+        cluster.stopTabletServer(2);
+        cluster.stopTabletServer(3);
+        CompletableFuture<Errors> all = putKv(1, -1, 60000);
+        CompletableFuture<Errors> leader = putKv(2, 1, 60000);
+        assertThat(putKv(3, 0, 250).get(10, TimeUnit.SECONDS)).isEqualTo(Errors.REQUEST_TIME_OUT);
+        Gauge<?> lag =
+                (Gauge<?>)
+                        source.tableMetrics()
+                                .getIndexReplicationMetricGroup("by_w")
+                                .getMetrics()
+                                .get(MetricNames.INDEX_REPLICATION_MAX_LAG_OFFSETS);
+        waitUntil(
+                () ->
+                        source.getLogHighWatermark() == 3
+                                && follower.getLogHighWatermark() == 3
+                                && ((Long) lag.getValue()) < 3L,
+                Duration.ofSeconds(20),
+                "healthy index made progress and follower caught up");
+        byte[] key = primaryKey(main, GenericRow.of(3));
+        assertThat(source.lookups(Collections.singletonList(key)).get(0)).isNotNull();
+        assertThat(source.getSyncIndexAckedOffset()).isZero();
+        assertThat(all).isNotDone();
+        assertThat(leader).isNotDone();
+        if (remove) {
+            Schema.Builder schema =
+                    Schema.newBuilder().fromColumns(main.getSchema().getColumns()).primaryKey("id");
+            TableDescriptor descriptor =
+                    TableDescriptor.builder(main.toTableDescriptor())
+                            .schema(withOtherIndex(schema))
+                            .build();
+            source.updateTableInfo(
+                    TableInfo.of(
+                            main.getTablePath(),
+                            main.getTableId(),
+                            main.getSchemaId() + 1,
+                            descriptor,
+                            main.getRemoteDataDir(),
+                            0,
+                            0));
+        } else {
+            cluster.startTabletServer(2);
+            cluster.startTabletServer(3);
+        }
+        assertThat(all.get(45, TimeUnit.SECONDS)).isEqualTo(Errors.NONE);
+        assertThat(leader.get(5, TimeUnit.SECONDS)).isEqualTo(Errors.NONE);
+        assertThat(source.getSyncIndexAckedOffset()).isGreaterThanOrEqualTo(2);
+        waitUntil(
+                () -> source.getSyncIndexAckedOffset() == 3,
+                Duration.ofSeconds(20),
+                "sync index caught up");
+        verify("by_w", 3, valueFor(0), true);
+    }
+
+    @Test
+    void testAsyncTargetOffline() throws Exception {
+        start(false, 1, IndexVisibility.ASYNC);
+        cluster.stopTabletServer(1);
+        assertThat(putKv(1, -1, 10000).get(5, TimeUnit.SECONDS)).isEqualTo(Errors.NONE);
+        assertThat(source.getAllIndexAckedOffset()).isZero();
+    }
+
+    private CompletableFuture<Errors> putKv(int id, int acks, int timeout) throws Exception {
+        DefaultKvRecordBatch records = batch(main, id, valueFor(1), valueFor(0), false);
+        PutKvRequest request = newPutKvRequest(main.getTableId(), 0, acks, records);
+        return cluster.newTabletServerClientForNode(0)
+                .putKv(request.setTimeoutMs(timeout))
+                .thenApply(response -> response.getBucketsRespsList().get(0))
+                .thenApply(
+                        result ->
+                                result.hasErrorCode()
+                                        ? Errors.forCode(result.getErrorCode())
+                                        : Errors.NONE);
+    }
+
+    private Schema withOtherIndex(Schema.Builder schema) {
+        return schema.index(
+                        "by_w",
+                        IndexType.SECONDARY,
+                        Collections.singletonList("w"),
+                        otherVisibility,
+                        2)
+                .build();
+    }
+
     private void start(boolean partitioned, int replication, IndexVisibility visibility)
             throws Exception {
         cluster =
@@ -343,15 +438,13 @@ class IndexReplicationITCase {
         } else {
             schema.primaryKey("id");
         }
-        schema.index("by_v", IndexType.SECONDARY, Collections.singletonList("v"), visibility, 2)
-                .index(
-                        "by_w",
-                        IndexType.SECONDARY,
-                        Collections.singletonList("w"),
-                        IndexVisibility.ASYNC,
-                        2);
+        schema.index("by_v", IndexType.SECONDARY, Collections.singletonList("v"), visibility, 2);
         createTable(
-                path, descriptor.schema(schema.build()).build().withReplicationFactor(replication));
+                path,
+                descriptor
+                        .schema(withOtherIndex(schema))
+                        .build()
+                        .withReplicationFactor(replication));
         main = manager.getTable(path);
         Map<String, IndexRegistration> registrations =
                 cluster.getZooKeeperClient().getIndexRegistrations(path, main.getSchema());
@@ -423,29 +516,41 @@ class IndexReplicationITCase {
             boolean delete,
             @Nullable int[] targetColumns)
             throws Exception {
-        TableInfo table = leader.getTableInfo();
-        BinaryRow row =
-                compactedRow(
-                        table.getRowType(),
-                        partition == null
-                                ? new Object[] {id, value, other}
-                                : new Object[] {id, value, other, "p"});
-        byte[] key =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                                table.getRowType(),
-                                table.getPhysicalPrimaryKeys(),
-                                table.getTableConfig(),
-                                table.isDefaultBucketKey())
-                        .encodeKey(row);
         long before = leader.getLogHighWatermark();
         leader.putRecordsToLeader(
-                DefaultKvRecordBatch.pointToBytes(indexBatch(key, delete ? null : row)),
+                batch(leader.getTableInfo(), id, value, other, delete),
                 targetColumns,
                 MergeMode.DEFAULT,
                 -1);
         long end = leader.getLocalLogEndOffset();
         assertThat(end).isGreaterThan(before);
         return end;
+    }
+
+    private DefaultKvRecordBatch batch(
+            TableInfo table,
+            int id,
+            @Nullable Integer value,
+            @Nullable Integer other,
+            boolean delete)
+            throws Exception {
+        BinaryRow row =
+                compactedRow(
+                        table.getRowType(),
+                        partition == null
+                                ? new Object[] {id, value, other}
+                                : new Object[] {id, value, other, "p"});
+        return DefaultKvRecordBatch.pointToBytes(
+                indexBatch(primaryKey(table, row), delete ? null : row));
+    }
+
+    private static byte[] primaryKey(TableInfo table, InternalRow row) {
+        return KeyEncoder.ofPrimaryKeyEncoder(
+                        table.getRowType(),
+                        table.getPhysicalPrimaryKeys(),
+                        table.getTableConfig(),
+                        table.isDefaultBucketKey())
+                .encodeKey(row);
     }
 
     private int valueFor(int target) {
