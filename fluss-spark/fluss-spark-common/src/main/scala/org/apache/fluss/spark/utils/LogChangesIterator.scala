@@ -26,7 +26,6 @@ import org.apache.fluss.utils.CloseableIterator
 import java.util.Comparator
 
 import scala.collection.JavaConverters._
-import scala.collection.mutable
 
 /**
  * An iterator that processes log records and merges changes for rows with the same primary key.
@@ -35,7 +34,7 @@ import scala.collection.mutable
  * primary key together, and merges them according to change type semantics. The merging logic
  * follows these rules:
  *   - INSERT: replaces previous state
- *   - DELETE: removes the record
+ *   - DELETE: emits a delete marker so the merge can remove the corresponding snapshot row
  *   - UPDATE_BEFORE: ignored during merge
  *   - UPDATE_AFTER: replaces previous state
  *
@@ -78,27 +77,23 @@ case class LogChangesIterator(
       return false
     }
 
-    val recordsWithSamePK = mutable.ArrayBuffer(recordsIterator.next())
-    val current = recordsWithSamePK.head
-
+    currentScanRecord = recordsIterator.next()
     var continue = true
     while (continue && recordsIterator.hasNext) {
       val next = recordsIterator.next()
-      if (hasSamePrimaryKey(current, next)) {
-        recordsWithSamePK.append(next)
+      if (hasSamePrimaryKey(currentScanRecord, next)) {
+        next.getChangeType match {
+          case ChangeType.INSERT | ChangeType.UPDATE_AFTER | ChangeType.DELETE =>
+            currentScanRecord = next
+          case ChangeType.UPDATE_BEFORE => // Keep the preceding change.
+          case other => throw new IllegalArgumentException(s"Unknown change type: $other")
+        }
       } else {
         recordsIterator = SingleElementHeadIterator.addElementToHead(next, recordsIterator)
         continue = false
       }
     }
-
-    mergeLogRecordsWithSamePK(recordsWithSamePK.toArray) match {
-      case Some(record) =>
-        currentScanRecord = record
-        true
-      case None =>
-        hasNext
-    }
+    true
   }
 
   override def next(): KeyValueRow = {
@@ -118,26 +113,6 @@ case class LogChangesIterator(
       projectRow1.replaceRow(s1.getRow),
       projectRow2.replaceRow(s2.getRow)
     ) == 0
-  }
-
-  private def mergeLogRecordsWithSamePK(logRecords: Array[ScanRecord]): Option[ScanRecord] = {
-    var result: Option[ScanRecord] = Some(logRecords.head)
-    logRecords.tail.foreach {
-      record =>
-        record.getChangeType match {
-          case ChangeType.INSERT =>
-            result = Some(record)
-          case ChangeType.DELETE =>
-            result = None
-          case ChangeType.UPDATE_BEFORE =>
-          // Ignore
-          case ChangeType.UPDATE_AFTER =>
-            result = Some(record)
-          case _ =>
-            throw new IllegalArgumentException(s"Unknown change type: ${record.getChangeType}")
-        }
-    }
-    result
   }
 
   private def isDelete(changeType: ChangeType): Boolean = {
