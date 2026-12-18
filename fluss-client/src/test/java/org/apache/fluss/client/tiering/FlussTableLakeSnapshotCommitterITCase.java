@@ -194,6 +194,9 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
     void testCommitCurrentCompactWithSeparateReadableOffsets() throws Exception {
         TablePath tablePath = tableNames.tablePath("fluss", "test_current_compact_readable");
         long tableId = createTable(tablePath, DATA1_TABLE_DESCRIPTOR, true);
+        // The coordinator learns about the new table asynchronously; committing before it does
+        // fails with TableNotExistException.
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
         TableBucket bucket = new TableBucket(tableId, 0);
         long previousSnapshotId = 1L;
         long compactSnapshotId = 2L;
