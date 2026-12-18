@@ -46,6 +46,7 @@ Complete API reference for the Fluss C++ client.
 | `lookup_retry_max_backoff_ms`         | `uint64_t`    | `1000`               | Cap in ms for the lookup retry delay and the refresh delay of a bucket without a known leader, applied before jitter; must be >= `lookup_retry_backoff_ms` |
 | `connect_timeout_ms`                  | `uint64_t`    | `15000`              | Connection establishment timeout in milliseconds, including TCP connect, API negotiation and SASL authentication |
 | `connection_max_idle_time_ms`         | `uint64_t`    | `600000` (10 min)    | Idle cached connections are closed after this many milliseconds, failing the requests still waiting on them with a retriable error; `0` disables closing idle connections |
+| `filesystem_security_token_renewal_backoff_ms` | `uint64_t` | `30000`            | Delay in ms before retrying to obtain a new security token for the filesystem after a failure; must be > 0. Same option as Java `client.filesystem.security.token.renewal.backoff` (1 hour there) |
 | `security_protocol`                   | `std::string` | `"PLAINTEXT"`        | `"PLAINTEXT"` (default) or `"sasl"` for SASL auth                                        |
 | `security_sasl_mechanism`             | `std::string` | `"PLAIN"`            | SASL mechanism (only `"PLAIN"` is supported)                                             |
 | `security_sasl_username`              | `std::string` | (empty)              | SASL username (required when protocol is `"sasl"`)                                       |

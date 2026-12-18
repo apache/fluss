@@ -102,6 +102,16 @@ TEST(FfiConverterTest, ConnectionMaxIdleTimeConfiguration) {
     EXPECT_EQ(fluss::utils::to_ffi_config(config).connection_max_idle_time_ms, 0u);
 }
 
+TEST(FfiConverterTest, FilesystemSecurityTokenRenewalBackoffConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(
+        fluss::utils::to_ffi_config(config).filesystem_security_token_renewal_backoff_ms, 30000u);
+
+    config.filesystem_security_token_renewal_backoff_ms = 60000;
+    EXPECT_EQ(
+        fluss::utils::to_ffi_config(config).filesystem_security_token_renewal_backoff_ms, 60000u);
+}
+
 TEST(FfiConverterTest, LookupRetryBackoffConfiguration) {
     fluss::Configuration config;
     EXPECT_EQ(config.lookup_retry_backoff_ms, 100u);
