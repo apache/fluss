@@ -489,6 +489,51 @@ class AutoPartitionManagerTest {
     }
 
     @Test
+    void testPreCreateSkipsValuesIncompatibleWithPartitionType() throws Exception {
+        TablePath path = TablePath.of("db", "invalid_auto_partition");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("dt", DataTypes.TINYINT())
+                                        .build())
+                        .distributedBy(1)
+                        .partitionedBy("dt")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 1)
+                        .build();
+        zookeeperClient.registerTable(
+                path, TableRegistration.newTable(1L, remoteDataDir, descriptor));
+        zookeeperClient.registerSchema(path, descriptor.getSchema(), 1);
+        TableInfo table = metadataManager.getTable(path);
+        ManuallyTriggeredScheduledExecutorService executor =
+                new ManuallyTriggeredScheduledExecutorService();
+        try (AutoPartitionManager manager =
+                new AutoPartitionManager(
+                        new TestingServerMetadataCache(3),
+                        metadataManager,
+                        remoteDirDynamicLoader,
+                        new Configuration(),
+                        disabledCapacityController(),
+                        new ManualClock(),
+                        executor)) {
+            manager.start();
+            manager.addAutoPartitionTable(table, true);
+            executor.triggerNonPeriodicScheduledTask();
+            // The four digit year can not fit in TINYINT. The system partition has no typed value.
+            assertThat(zookeeperClient.getPartitions(path)).isEmpty();
+            manager.createHistoricalPartition(table);
+            assertThat(zookeeperClient.getPartitions(path))
+                    .containsExactly(HISTORICAL_PARTITION_VALUE);
+        }
+    }
+
+    @Test
     void testDayFormatWithDashes() throws Exception {
         ZonedDateTime startTime =
                 LocalDateTime.parse("2024-09-10T00:00:00").atZone(ZoneId.systemDefault());

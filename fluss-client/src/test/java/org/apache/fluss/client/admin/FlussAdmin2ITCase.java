@@ -27,9 +27,11 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -43,6 +45,8 @@ import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.PbTablePath;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.tablet.TabletServer;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -397,17 +401,72 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                 .extracting(PartitionInfo::getPartitionName)
                 .containsExactlyInAnyOrder("us$2026-01-01", "eu$2026-01-31");
 
-        Map<String, String> malformedSpec = new HashMap<>();
-        malformedSpec.put("region", "us");
-        malformedSpec.put("dt", "bad_date");
-        admin.createPartition(tablePath, new PartitionSpec(malformedSpec), false).get();
+        PartitionSpec invalid =
+                newPartitionSpec(Arrays.asList("dt", "region"), Arrays.asList("2026-02-30", "eu"));
+        assertThatThrownBy(() -> admin.createPartition(tablePath, invalid, false).get())
+                .cause()
+                .isInstanceOf(InvalidPartitionException.class)
+                .hasMessageContaining("2026-02-30")
+                .hasMessageContaining("dt")
+                .hasMessageContaining("DATE");
+        Predicate regionOnly = builder.equal(0, BinaryString.fromString("us"));
+        assertThat(admin.listPartitionInfosByPredicate(tableInfo, regionOnly, false).get())
+                .extracting(PartitionInfo::getPartitionName)
+                .containsExactlyInAnyOrder("us$2026-01-01", "us$2026-02-01");
+    }
+
+    @Test
+    void testLegacyPartitionWithInvalidValue() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db", "legacy_partition");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("dt", DataTypes.DATE())
+                                        .build())
+                        .distributedBy(1)
+                        .partitionedBy("dt")
+                        .build();
+        long tableId = createTable(tablePath, descriptor, false);
+        TableInfo tableInfo = admin.getTableInfo(tablePath).get();
+        // Simulate a partition registered by an older coordinator before type validation.
+        ResolvedPartitionSpec legacy = ResolvedPartitionSpec.fromPartitionValue("dt", "bad_date");
+        FLUSS_CLUSTER_EXTENSION
+                .getMetadataManager()
+                .createPartition(
+                        tablePath,
+                        tableId,
+                        tableInfo.getRemoteDataDir(),
+                        new PartitionAssignment(
+                                tableId, Collections.singletonMap(0, BucketAssignment.of(0, 1, 2))),
+                        legacy,
+                        false,
+                        1);
+
+        admin.createPartition(tablePath, legacy.toPartitionSpec(), true).get();
+        assertThatThrownBy(
+                        () ->
+                                admin.createPartition(tablePath, legacy.toPartitionSpec(), false)
+                                        .get())
+                .cause()
+                .isInstanceOf(PartitionAlreadyExistsException.class);
+        Predicate predicate = new PredicateBuilder(partitionRowType(tableInfo)).equal(0, 0);
         assertThatThrownBy(
                         () ->
                                 admin.listPartitionInfosByPredicate(tableInfo, predicate, false)
                                         .get())
                 .cause()
-                .hasMessageContaining("partition 'us$bad_date'")
+                .hasMessageContaining("partition 'bad_date'")
                 .hasMessageContaining("DATE");
+        admin.dropPartition(tablePath, legacy.toPartitionSpec(), false).get();
+        assertThat(admin.listPartitionInfos(tablePath).get()).isEmpty();
+        assertThatThrownBy(
+                        () ->
+                                admin.createPartition(tablePath, legacy.toPartitionSpec(), true)
+                                        .get())
+                .cause()
+                .isInstanceOf(InvalidPartitionException.class);
     }
 
     @Test
