@@ -502,9 +502,12 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         // get table info
         TableInfo tableInfo = metadataManager.getTable(tablePath);
 
-        if (request.hasReadMode() && currentApiVersion() < 1) {
+        if (request.hasReadMode()
+                && currentApiVersion() < ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION) {
             throw new UnsupportedVersionException(
-                    "Read mode requires GET_LATEST_KV_SNAPSHOTS version 1 or newer.");
+                    "Read mode requires GET_LATEST_KV_SNAPSHOTS version "
+                            + ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION
+                            + " or newer.");
         }
         boolean sync =
                 request.hasReadMode()

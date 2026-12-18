@@ -233,13 +233,7 @@ class ZooKeeperCompletedSnapshotStoreTest {
     @Test
     void testSyncSnapshotSurvivesRetentionUntilReplaced(@TempDir Path root) throws Exception {
         TableBucket bucket = new TableBucket(3L, 0);
-        zooKeeperClient
-                .getCuratorClient()
-                .create()
-                .creatingParentsIfNeeded()
-                .forPath(
-                        ZkData.LeaderAndIsrZNode.path(bucket),
-                        ZkData.LeaderAndIsrZNode.encode(new LeaderAndIsr(0, 0)));
+        createLeader(bucket);
         CompletedSnapshotStore store =
                 createZooKeeperSnapshotStore(zooKeeperClient, new SharedKvFileRegistry());
         Path shared = root.resolve("shared.sst");

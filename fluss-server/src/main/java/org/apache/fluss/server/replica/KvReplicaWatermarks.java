@@ -117,20 +117,25 @@ final class KvReplicaWatermarks {
                 logStartOffset,
                 highWatermark,
                 logTablet.getTableBucket());
+        checkArgument(
+                !hasSyncIndex || syncSnapshotOffset >= 0,
+                "Invalid SYNC snapshot offset %s for %s.",
+                syncSnapshotOffset,
+                logTablet.getTableBucket());
         long minRetainOffset;
         synchronized (this) {
             allIndexAckedOffset =
                     Math.max(logStartOffset, Math.min(allIndexAckedOffset, highWatermark));
             syncIndexAckedOffset =
-                    syncSnapshotOffset < 0
-                            ? -1L
-                            : Math.min(
+                    hasSyncIndex
+                            ? Math.min(
                                     highWatermark,
-                                    Math.max(allIndexAckedOffset, syncSnapshotOffset));
+                                    Math.max(allIndexAckedOffset, syncSnapshotOffset))
+                            : -1L;
             snapshotRetainOffset =
-                    syncSnapshotOffset < 0
-                            ? restoreStartOffset
-                            : Math.min(restoreStartOffset, syncSnapshotOffset);
+                    hasSyncIndex
+                            ? Math.min(restoreStartOffset, syncSnapshotOffset)
+                            : restoreStartOffset;
             minRetainOffset = leaderMinRetainOffset();
             latestSnapshotOffset = restoreStartOffset;
         }

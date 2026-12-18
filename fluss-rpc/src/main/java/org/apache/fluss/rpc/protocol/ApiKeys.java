@@ -151,6 +151,12 @@ public enum ApiKeys {
     /** First PUT_KV version supporting batches with per-record mutation types. */
     public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;
 
+    /** First FETCH_LOG version supporting explicit read_mode. */
+    public static final short FETCH_LOG_READ_MODE_VERSION = 2;
+
+    /** First GET_LATEST_KV_SNAPSHOTS version supporting explicit read_mode. */
+    public static final short GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION = 1;
+
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())
                     .collect(Collectors.toMap(key -> (int) key.id, Function.identity()));

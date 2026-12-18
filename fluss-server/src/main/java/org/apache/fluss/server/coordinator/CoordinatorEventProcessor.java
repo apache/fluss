@@ -2999,9 +2999,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                             completedSnapshot,
                                             previousRecoverySnapshotId,
                                             event.getBucketLeaderEpoch(),
-                                            progress == null
-                                                    ? zooKeeperClient.getSyncSnapshotOffset(tb)
-                                                    : progress);
+                                            progress == null ? -1L : progress);
                             callback.complete(
                                     new CommitKvSnapshotResponse()
                                             .setMinRetainedSnapshotLogOffset(retainOffset));
