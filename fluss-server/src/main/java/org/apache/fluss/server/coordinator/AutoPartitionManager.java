@@ -23,6 +23,7 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InsufficientKvLeaderReplicaCapacityException;
+import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -72,6 +73,7 @@ import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignm
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartitionTime;
+import static org.apache.fluss.utils.PartitionUtils.validatePartitionValueTypes;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 
@@ -517,8 +519,12 @@ public class AutoPartitionManager implements AutoCloseable {
         long tableId = tableInfo.getTableId();
         int replicaFactor = tableInfo.getTableConfig().getReplicationFactor();
         TabletServerInfo[] servers = metadataCache.getLiveServers();
+        String partitionName = partition.getPartitionName();
         long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? bucketCount : 0;
         try {
+            if (!HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+                validatePartitionValueTypes(tableInfo, partition);
+            }
             replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
 
             Map<Integer, BucketAssignment> bucketAssignments =
@@ -535,7 +541,7 @@ public class AutoPartitionManager implements AutoCloseable {
                     partition,
                     false,
                     bucketCount);
-            currentPartitions.put(partition.getPartitionName(), null);
+            currentPartitions.put(partitionName, null);
             LOG.info(
                     "Auto partitioning created partition {} for table [{}].", partition, tablePath);
         } catch (TableNotExistException e) {
@@ -544,7 +550,7 @@ public class AutoPartitionManager implements AutoCloseable {
                     tablePath,
                     tableId);
         } catch (PartitionAlreadyExistsException e) {
-            currentPartitions.put(partition.getPartitionName(), null);
+            currentPartitions.put(partitionName, null);
             LOG.info(
                     "Auto partitioning skip to create partition {} for table [{}] as the partition is exist.",
                     partition,
@@ -561,7 +567,7 @@ public class AutoPartitionManager implements AutoCloseable {
                             + "because exceed the maximum number of buckets per partition.",
                     partition,
                     tablePath);
-        } catch (InsufficientKvLeaderReplicaCapacityException t) {
+        } catch (InsufficientKvLeaderReplicaCapacityException | InvalidPartitionException t) {
             LOG.warn(
                     "Auto partitioning skip to create partition {} for table [{}], because {}",
                     partition,

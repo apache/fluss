@@ -23,14 +23,20 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.time.Instant;
 import java.time.LocalDate;
@@ -39,6 +45,7 @@ import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.metadata.TablePath.detectInvalidName;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
@@ -50,6 +57,7 @@ import static org.apache.fluss.utils.PartitionUtils.isPastAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.parseValueOfType;
 import static org.apache.fluss.utils.PartitionUtils.validateAutoPartitionTime;
 import static org.apache.fluss.utils.PartitionUtils.validatePartitionSpec;
+import static org.apache.fluss.utils.PartitionUtils.validatePartitionValueTypes;
 import static org.apache.fluss.utils.PartitionUtils.validatePartitionValues;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatNoException;
@@ -104,6 +112,64 @@ class PartitionUtilsTest {
                 .hasMessageContaining(
                         "PartitionSpec size is not equal to partition keys size for "
                                 + "partitioned table test_db_1.test_non_pk_table_1.");
+    }
+
+    @ParameterizedTest
+    @MethodSource("partitionValues")
+    void testValidatePartitionValueTypes(DataType type, String valid, String invalid) {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("pt", type).build())
+                        .distributedBy(1)
+                        .partitionedBy("pt")
+                        .build();
+        TableInfo table =
+                TableInfo.of(DATA1_TABLE_PATH, 1L, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+
+        validatePartitionValueTypes(table, ResolvedPartitionSpec.fromPartitionValue("pt", valid));
+        assertThatThrownBy(
+                        () ->
+                                validatePartitionValueTypes(
+                                        table,
+                                        ResolvedPartitionSpec.fromPartitionValue("pt", invalid)))
+                .isInstanceOf(InvalidPartitionException.class)
+                .hasMessageContaining(invalid)
+                .hasMessageContaining("pt")
+                .hasMessageContaining(type.toString());
+    }
+
+    private static Stream<Arguments> partitionValues() {
+        return Stream.of(
+                Arguments.of(DataTypes.BOOLEAN(), "true", "yes"),
+                Arguments.of(DataTypes.BOOLEAN(), "false", "TRUE"),
+                Arguments.of(DataTypes.INT(), "-1", "2147483648"),
+                Arguments.of(DataTypes.INT(), "1", "001"),
+                Arguments.of(DataTypes.FLOAT(), "1", "abc"),
+                Arguments.of(DataTypes.DOUBLE(), "2", "abc"),
+                Arguments.of(DataTypes.DATE(), "2026-01-01", "2026-1-1"),
+                Arguments.of(DataTypes.DATE(), "1969-12-31", "2026-02-30"),
+                Arguments.of(DataTypes.DATE(), "2024-02-29", "2026-02"),
+                Arguments.of(DataTypes.DATE(), "0000-01-01", "10000-01-01"),
+                Arguments.of(DataTypes.DATE(), "9999-12-31", "2026-01-01-extra"),
+                Arguments.of(DataTypes.BYTES(), "ab01", "abc"),
+                Arguments.of(DataTypes.BYTES(), "ab01", "aB01"),
+                Arguments.of(DataTypes.BINARY(1), "ef", "zz"),
+                Arguments.of(DataTypes.BINARY(1), "ef", "EF"),
+                Arguments.of(DataTypes.TIME(3), "01-02-03_001", "1-2-3_1"),
+                Arguments.of(DataTypes.TIME(3), "23-59-59_999", "24-00-00_000"),
+                Arguments.of(DataTypes.TIME(3), "00-00-00_000", "00-60-00_000"),
+                Arguments.of(DataTypes.TIME(3), "01-02-03_001", "01-02-03_1000"),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_LTZ(9),
+                        "2026-01-01-00-00-00_123456789",
+                        "2026-01-01-00-00-00_1000000000"),
+                Arguments.of(
+                        DataTypes.TIMESTAMP_LTZ(9),
+                        "2026-01-01-00-00-00_120000000",
+                        "2026-01-01-00-00-00_abc"),
+                Arguments.of(DataTypes.TIMESTAMP(), "2026-01-01", "2026-01-01-00-00-00-extra"),
+                Arguments.of(
+                        DataTypes.TIMESTAMP(), "2026-01-01-00-00-00_", "2026-01-01-24-00-00_"));
     }
 
     @Test
