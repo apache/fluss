@@ -1472,6 +1472,20 @@ public class MetadataManager {
                 "Fail to get partitions from zookeeper for table " + tablePath);
     }
 
+    boolean partitionExists(TableInfo table, ResolvedPartitionSpec partition) {
+        return getOptionalPartitionRegistration(table.getTablePath(), partition.getPartitionName())
+                .filter(registration -> registration.getTableId() == table.getTableId())
+                .isPresent();
+    }
+
+    static PartitionAlreadyExistsException partitionAlreadyExists(
+            TablePath tablePath, ResolvedPartitionSpec partition) {
+        return new PartitionAlreadyExistsException(
+                String.format(
+                        "Partition '%s' already exists for table %s",
+                        partition.getPartitionQualifiedName(), tablePath));
+    }
+
     /**
      * Creates a partition. The {@code bucketCount} is the table-level count the partition is
      * created under; it becomes the partition's own persisted bucket count from here on.
@@ -1516,10 +1530,7 @@ public class MetadataManager {
             if (ignoreIfExists) {
                 return;
             }
-            throw new PartitionAlreadyExistsException(
-                    String.format(
-                            "Partition '%s' already exists for table %s",
-                            partition.getPartitionQualifiedName(), tablePath));
+            throw partitionAlreadyExists(tablePath, partition);
         }
 
         try {
@@ -1566,10 +1577,7 @@ public class MetadataManager {
                     "Register partition {} to zookeeper for table [{}].", partitionName, tablePath);
         } catch (KeeperException.NodeExistsException nodeExistsException) {
             if (!ignoreIfExists) {
-                throw new PartitionAlreadyExistsException(
-                        String.format(
-                                "Partition '%s' already exists for table %s",
-                                partition.getPartitionQualifiedName(), tablePath));
+                throw partitionAlreadyExists(tablePath, partition);
             }
         } catch (Exception e) {
             throw new FlussRuntimeException(
