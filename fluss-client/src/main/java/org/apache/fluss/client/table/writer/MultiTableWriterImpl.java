@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
+import org.apache.fluss.client.write.WriteCallback;
 import org.apache.fluss.client.write.WriteFormat;
 import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
@@ -85,28 +86,37 @@ class MultiTableWriterImpl implements MultiTableWriter {
         TablePath tablePath = record.getTablePath();
         MultiTableWriteRecord.Operation operation = record.getOperation();
         InternalRow row = record.getRow();
+        Integer bucketId = record.getBucketId();
 
         final WriteRecord writeRecord;
+        CompletableFuture<WriteResult> future = new CompletableFuture<>();
         try {
             TableWriteState state = resolveWriteState(tablePath, record.getSchemaId());
             state.checkFieldCount(row);
-            writeRecord = state.build(operation, row);
+            WriteRecord encoded = state.build(operation, row);
+            writeRecord = bucketId == null ? encoded : encoded.withBucket(bucketId);
         } catch (Exception e) {
-            CompletableFuture<WriteResult> failed = new CompletableFuture<>();
-            failed.completeExceptionally(e);
-            return failed;
+            future.completeExceptionally(e);
+            return future;
         }
 
-        CompletableFuture<WriteResult> future = new CompletableFuture<>();
-        writerClient.send(
-                writeRecord,
+        WriteCallback callback =
                 (bucket, logEndOffset, exception) -> {
                     if (exception == null) {
                         future.complete(new WriteResult());
                     } else {
                         future.completeExceptionally(exception);
                     }
-                });
+                };
+        if (bucketId == null) {
+            writerClient.send(writeRecord, callback);
+        } else {
+            try {
+                writerClient.send(writeRecord, callback);
+            } catch (Exception e) {
+                future.completeExceptionally(e);
+            }
+        }
         return future;
     }
 
