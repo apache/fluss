@@ -78,12 +78,25 @@ impl FlussConnection {
         let mut connections = RpcClient::new()
             .with_timeout(timeout)
             .with_max_idle_time(Duration::from_millis(arg.connection_max_idle_time_ms));
+        if arg.security_ssl_enabled {
+            // Reading the certificate files and the system trust store blocks.
+            let tls_arg = arg.clone();
+            let tls = tokio::task::spawn_blocking(move || crate::rpc::tls_client_config(&tls_arg))
+                .await
+                .map_err(|e| Error::UnexpectedError {
+                    message: "Failed to build the TLS settings".to_string(),
+                    source: Some(Box::new(e)),
+                })??;
+            connections = connections.with_tls(tls);
+        }
         if arg.is_sasl_enabled() {
             connections = connections.with_sasl_and_authorization_id(
                 arg.security_sasl_username.clone(),
                 arg.security_sasl_password.clone(),
                 arg.security_sasl_authorization_id.clone(),
             );
+        } else if arg.is_mtls_enabled() {
+            connections = connections.with_mutual_tls();
         }
         let connections = Arc::new(connections);
         let metadata = Metadata::new(arg.bootstrap_servers.as_str(), connections.clone()).await?;

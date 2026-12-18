@@ -255,6 +255,12 @@ impl From<ArrowError> for Error {
 
 impl From<RpcError> for Error {
     fn from(value: RpcError) -> Self {
+        // Reported as the server's error, so that its code decides whether to retry.
+        if let Some(api_error) = value.server_failure() {
+            return Error::FlussAPIError {
+                api_error: api_error.clone(),
+            };
+        }
         Error::RpcError {
             message: format!("{value}"),
             source: value,

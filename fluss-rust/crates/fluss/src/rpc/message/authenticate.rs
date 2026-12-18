@@ -66,6 +66,16 @@ impl AuthenticateRequest {
         }
     }
 
+    /// Build an mTLS request. The server takes the identity from the client certificate.
+    pub fn new_mtls() -> Self {
+        Self {
+            inner_request: ProtoAuthenticateRequest {
+                protocol: "mTLS".to_string(),
+                token: Vec::new(),
+            },
+        }
+    }
+
     /// Build an authenticate request from a server challenge (for multi-round auth).
     pub fn from_challenge(protocol: &str, challenge: Vec<u8>) -> Self {
         Self {
@@ -127,6 +137,16 @@ mod tests {
             }
             assert!(!debug.contains(&format!("{:?}", request.inner_request.token)));
         }
+    }
+
+    #[test]
+    fn test_new_mtls_has_empty_token() {
+        let req = AuthenticateRequest::new_mtls();
+        let mut encoded = Vec::new();
+        req.write(&mut encoded).unwrap();
+        let decoded = ProtoAuthenticateRequest::decode(encoded.as_slice()).unwrap();
+        assert_eq!(decoded.protocol, "mTLS");
+        assert!(decoded.token.is_empty());
     }
 
     #[test]

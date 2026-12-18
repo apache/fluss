@@ -323,6 +323,7 @@ parse-display@0.9.1		X									X
 parse-display-derive@0.10.0		X									X							
 parse-display-derive@0.9.1		X									X							
 paste@1.0.15		X									X							
+pem@4.0.0											X							
 percent-encoding@2.3.2		X									X							
 phf@0.12.1											X							
 phf@0.13.1											X							
@@ -368,6 +369,7 @@ rapidhash@4.4.1		X									X
 rawpointer@0.2.1		X									X							
 rayon@1.12.0		X									X							
 rayon-core@1.13.0		X									X							
+rcgen@0.14.12		X									X							
 redox_syscall@0.5.18											X							
 redox_syscall@0.7.3											X							
 regex@1.12.3		X									X							
@@ -556,6 +558,7 @@ writeable@0.6.3														X
 wyz@0.5.1											X							
 xattr@1.6.1		X									X							
 yansi@1.0.1		X									X							
+yasna@0.6.0		X									X							
 yoke@0.8.2														X				
 yoke-derive@0.8.2														X				
 zerocopy@0.8.48		X		X							X							

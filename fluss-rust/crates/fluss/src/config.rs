@@ -58,6 +58,8 @@ const DEFAULT_LOOKUP_RETRY_BACKOFF_MS: u64 = 100;
 const DEFAULT_LOOKUP_RETRY_MAX_BACKOFF_MS: u64 = 1000;
 const DEFAULT_SECURITY_PROTOCOL: &str = "PLAINTEXT";
 const DEFAULT_SASL_MECHANISM: &str = "PLAIN";
+const DEFAULT_SSL_ENABLED_PROTOCOLS: &str = "TLSv1.2,TLSv1.3";
+const DEFAULT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: &str = "https";
 
 /// Bucket assigner strategy for tables without bucket keys.
 /// Matches Java `client.writer.bucket.no-key-assigner`.
@@ -219,7 +221,7 @@ pub struct Config {
     pub writer_kv_backpressure_max_throttle_ms: u64,
 
     /// Connection establishment timeout in milliseconds, including TCP connect,
-    /// API negotiation and SASL authentication.
+    /// TLS handshake, API negotiation and authentication.
     /// Default: 15000 (15 seconds), matching Java `client.connect-timeout`.
     #[arg(long, default_value_t = DEFAULT_CONNECT_TIMEOUT_MS)]
     pub connect_timeout_ms: u64,
@@ -231,8 +233,40 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_CONNECTION_MAX_IDLE_TIME_MS)]
     pub connection_max_idle_time_ms: u64,
 
+    /// Authentication of the client: `PLAINTEXT` (none), `SASL` or `mTLS` (client certificate,
+    /// requires `security_ssl_enabled`), case-insensitive. Default: `PLAINTEXT`.
     #[arg(long, default_value_t = String::from(DEFAULT_SECURITY_PROTOCOL))]
     pub security_protocol: String,
+
+    /// Connect over TLS. Must match the server listener. Default: false.
+    #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+    pub security_ssl_enabled: bool,
+
+    /// PEM file with the CA certificates that sign the server certificates. Unset uses the
+    /// system trust store.
+    #[arg(long)]
+    pub security_ssl_ca_path: Option<String>,
+
+    /// PEM file with the client certificate chain, for mTLS. Set together with
+    /// `security_ssl_key_path`.
+    #[arg(long)]
+    pub security_ssl_certificate_path: Option<String>,
+
+    /// PEM file with the client private key, for mTLS: one unencrypted PKCS#8 key
+    /// (`BEGIN PRIVATE KEY`).
+    #[arg(long)]
+    pub security_ssl_key_path: Option<String>,
+
+    /// Comma-separated TLS versions the client accepts: `TLSv1.2`, `TLSv1.3` or both.
+    /// Default: `TLSv1.2,TLSv1.3`.
+    #[arg(long, default_value_t = String::from(DEFAULT_SSL_ENABLED_PROTOCOLS))]
+    pub security_ssl_enabled_protocols: String,
+
+    /// `https` checks that the server certificate is valid for the host name or IP address the
+    /// client connects to. Empty skips that check; the certificate chain is still verified.
+    /// Default: `https`.
+    #[arg(long, default_value_t = String::from(DEFAULT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM))]
+    pub security_ssl_endpoint_identification_algorithm: String,
 
     #[arg(long, default_value_t = String::from(DEFAULT_SASL_MECHANISM))]
     pub security_sasl_mechanism: String,
@@ -377,6 +411,21 @@ impl std::fmt::Debug for Config {
                 &self.connection_max_idle_time_ms,
             )
             .field("security_protocol", &self.security_protocol)
+            .field("security_ssl_enabled", &self.security_ssl_enabled)
+            .field("security_ssl_ca_path", &self.security_ssl_ca_path)
+            .field(
+                "security_ssl_certificate_path",
+                &self.security_ssl_certificate_path,
+            )
+            .field("security_ssl_key_path", &self.security_ssl_key_path)
+            .field(
+                "security_ssl_enabled_protocols",
+                &self.security_ssl_enabled_protocols,
+            )
+            .field(
+                "security_ssl_endpoint_identification_algorithm",
+                &self.security_ssl_endpoint_identification_algorithm,
+            )
             .field("security_sasl_mechanism", &self.security_sasl_mechanism)
             .field("security_sasl_username", &"[REDACTED]")
             .field("security_sasl_password", &"[REDACTED]")
@@ -433,6 +482,14 @@ impl Default for Config {
             connect_timeout_ms: DEFAULT_CONNECT_TIMEOUT_MS,
             connection_max_idle_time_ms: DEFAULT_CONNECTION_MAX_IDLE_TIME_MS,
             security_protocol: String::from(DEFAULT_SECURITY_PROTOCOL),
+            security_ssl_enabled: false,
+            security_ssl_ca_path: None,
+            security_ssl_certificate_path: None,
+            security_ssl_key_path: None,
+            security_ssl_enabled_protocols: String::from(DEFAULT_SSL_ENABLED_PROTOCOLS),
+            security_ssl_endpoint_identification_algorithm: String::from(
+                DEFAULT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM,
+            ),
             security_sasl_mechanism: String::from(DEFAULT_SASL_MECHANISM),
             security_sasl_username: String::new(),
             security_sasl_password: String::new(),
@@ -455,10 +512,57 @@ impl Config {
     pub fn is_sasl_enabled(&self) -> bool {
         self.security_protocol.eq_ignore_ascii_case("sasl")
     }
+
+    /// Returns true when the client authenticates with its TLS certificate, that is when the
+    /// security protocol is `mTLS` (case-insensitive).
+    pub fn is_mtls_enabled(&self) -> bool {
+        self.security_protocol.eq_ignore_ascii_case("mTLS")
+    }
+
+    /// The TLS versions of `security_ssl_enabled_protocols`, as `(TLSv1.2, TLSv1.3)`.
+    pub(crate) fn ssl_enabled_protocols(&self) -> Result<(bool, bool), String> {
+        let (mut tls12, mut tls13) = (false, false);
+        for protocol in self
+            .security_ssl_enabled_protocols
+            .split(',')
+            .map(str::trim)
+        {
+            match protocol {
+                "TLSv1.2" => tls12 = true,
+                "TLSv1.3" => tls13 = true,
+                _ => {
+                    return Err(format!(
+                        "security_ssl_enabled_protocols must list TLSv1.2, TLSv1.3 or both, \
+                         but got '{}'",
+                        self.security_ssl_enabled_protocols
+                    ));
+                }
+            }
+        }
+        Ok((tls12, tls13))
+    }
+
+    /// Whether the server certificate must be valid for the host name the client connects to.
+    pub(crate) fn ssl_checks_host_name(&self) -> bool {
+        !self
+            .security_ssl_endpoint_identification_algorithm
+            .is_empty()
+    }
+
     /// Validates security configuration. Returns `Ok(())` when the config is
-    /// consistent, or an error message when SASL is enabled but the config is
-    /// incomplete or uses an unsupported mechanism.
+    /// consistent, or an error message naming the wrong option. Does not read the
+    /// certificate files.
     pub fn validate_security(&self) -> Result<(), String> {
+        if !["PLAINTEXT", "SASL", "mTLS"]
+            .iter()
+            .any(|protocol| self.security_protocol.eq_ignore_ascii_case(protocol))
+        {
+            return Err(format!(
+                "security_protocol must be 'PLAINTEXT', 'SASL' or 'mTLS', but got '{}'",
+                self.security_protocol
+            ));
+        }
+        self.validate_ssl()?;
         if !self.is_sasl_enabled() {
             return Ok(());
         }
@@ -500,6 +604,63 @@ impl Config {
         }
         Ok(())
     }
+    fn validate_ssl(&self) -> Result<(), String> {
+        let paths = [
+            ("security_ssl_ca_path", &self.security_ssl_ca_path),
+            (
+                "security_ssl_certificate_path",
+                &self.security_ssl_certificate_path,
+            ),
+            ("security_ssl_key_path", &self.security_ssl_key_path),
+        ];
+        if !self.security_ssl_enabled {
+            if self.is_mtls_enabled() {
+                return Err(
+                    "security_protocol 'mTLS' requires security_ssl_enabled to be true".to_string(),
+                );
+            }
+            // A forgotten switch must not send the requests in plaintext.
+            return match paths.iter().find(|(_, path)| path.is_some()) {
+                Some((name, _)) => Err(format!(
+                    "{name} is set, but security_ssl_enabled is false. Set \
+                     security_ssl_enabled to true to connect over TLS."
+                )),
+                None => Ok(()),
+            };
+        }
+        for (name, path) in paths {
+            if path.as_deref().is_some_and(str::is_empty) {
+                return Err(format!("{name} must not be empty"));
+            }
+        }
+        if self.security_ssl_certificate_path.is_some() != self.security_ssl_key_path.is_some() {
+            return Err(
+                "security_ssl_certificate_path and security_ssl_key_path must be set together"
+                    .to_string(),
+            );
+        }
+        if self.is_mtls_enabled() && self.security_ssl_certificate_path.is_none() {
+            return Err(
+                "security_protocol 'mTLS' requires security_ssl_certificate_path and \
+                 security_ssl_key_path"
+                    .to_string(),
+            );
+        }
+        self.ssl_enabled_protocols()?;
+        // Only `https` is accepted: `ldaps` would check the same certificate entries.
+        if !["", "https"].iter().any(|algorithm| {
+            self.security_ssl_endpoint_identification_algorithm
+                .eq_ignore_ascii_case(algorithm)
+        }) {
+            return Err(format!(
+                "security_ssl_endpoint_identification_algorithm must be 'https' or empty, but \
+                 got '{}'",
+                self.security_ssl_endpoint_identification_algorithm
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate_scanner(&self) -> Result<(), String> {
         if self.scanner_remote_log_prefetch_num == 0 {
             return Err("scanner_remote_log_prefetch_num must be > 0".to_string());
@@ -733,6 +894,202 @@ mod tests {
             ..Config::default()
         };
         assert!(config.validate_security().is_err());
+    }
+
+    #[test]
+    fn test_unknown_security_protocol_rejected() {
+        for protocol in ["", "ssl", "sasl_ssl", "mtls2"] {
+            let config = Config {
+                security_protocol: protocol.to_string(),
+                ..Config::default()
+            };
+            let error = config.validate_security().unwrap_err();
+            assert!(error.contains("security_protocol"), "{error}");
+        }
+    }
+
+    fn tls_config() -> Config {
+        Config {
+            security_ssl_enabled: true,
+            ..Config::default()
+        }
+    }
+
+    fn mtls_config() -> Config {
+        Config {
+            security_protocol: "mTLS".to_string(),
+            security_ssl_certificate_path: Some("client.crt".to_string()),
+            security_ssl_key_path: Some("client.key".to_string()),
+            ..tls_config()
+        }
+    }
+
+    #[test]
+    fn test_tls_config_valid() {
+        let sasl_over_tls = Config {
+            security_protocol: "sasl".to_string(),
+            security_sasl_username: "admin".to_string(),
+            security_sasl_password: "secret".to_string(),
+            ..tls_config()
+        };
+        let mtls_upper_case = Config {
+            security_protocol: "MTLS".to_string(),
+            ..mtls_config()
+        };
+        let with_ca_and_options = Config {
+            security_ssl_ca_path: Some("ca.crt".to_string()),
+            security_ssl_enabled_protocols: " TLSv1.3 ".to_string(),
+            security_ssl_endpoint_identification_algorithm: String::new(),
+            ..tls_config()
+        };
+        let https_upper_case = Config {
+            security_ssl_endpoint_identification_algorithm: "HTTPS".to_string(),
+            ..tls_config()
+        };
+        for config in [
+            tls_config(),
+            sasl_over_tls,
+            mtls_config(),
+            mtls_upper_case,
+            with_ca_and_options,
+            https_upper_case,
+        ] {
+            assert_eq!(config.validate_security(), Ok(()), "{config:?}");
+        }
+        assert!(mtls_config().is_mtls_enabled());
+        assert_eq!(tls_config().ssl_enabled_protocols(), Ok((true, true)));
+    }
+
+    #[test]
+    fn test_tls_config_invalid() {
+        for (config, option) in [
+            (
+                Config {
+                    security_ssl_key_path: None,
+                    ..mtls_config()
+                },
+                "security_ssl_key_path",
+            ),
+            (
+                Config {
+                    security_protocol: "PLAINTEXT".to_string(),
+                    security_ssl_certificate_path: None,
+                    ..mtls_config()
+                },
+                "security_ssl_certificate_path",
+            ),
+            (
+                Config {
+                    security_ssl_certificate_path: None,
+                    security_ssl_key_path: None,
+                    ..mtls_config()
+                },
+                "security_ssl_certificate_path",
+            ),
+            (
+                Config {
+                    security_ssl_enabled: false,
+                    ..mtls_config()
+                },
+                "security_ssl_enabled",
+            ),
+            (
+                Config {
+                    security_ssl_ca_path: Some(String::new()),
+                    ..tls_config()
+                },
+                "security_ssl_ca_path",
+            ),
+            (
+                Config {
+                    security_ssl_enabled_protocols: "TLSv1.1".to_string(),
+                    ..tls_config()
+                },
+                "security_ssl_enabled_protocols",
+            ),
+            (
+                Config {
+                    security_ssl_enabled_protocols: "TLSv1.2,".to_string(),
+                    ..tls_config()
+                },
+                "security_ssl_enabled_protocols",
+            ),
+            (
+                Config {
+                    security_ssl_endpoint_identification_algorithm: "ldaps".to_string(),
+                    ..tls_config()
+                },
+                "security_ssl_endpoint_identification_algorithm",
+            ),
+        ] {
+            let error = config.validate_security().unwrap_err();
+            assert!(error.contains(option), "{option}: {error}");
+        }
+    }
+
+    #[test]
+    fn test_tls_paths_require_tls_enabled() {
+        for (name, config) in [
+            (
+                "security_ssl_ca_path",
+                Config {
+                    security_ssl_ca_path: Some("ca.crt".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "security_ssl_certificate_path",
+                Config {
+                    security_ssl_certificate_path: Some("client.crt".to_string()),
+                    security_ssl_key_path: Some("client.key".to_string()),
+                    ..Config::default()
+                },
+            ),
+            (
+                "security_ssl_key_path",
+                Config {
+                    security_ssl_key_path: Some("client.key".to_string()),
+                    ..Config::default()
+                },
+            ),
+        ] {
+            let error = config.validate_security().unwrap_err();
+            assert!(error.contains(name), "{error}");
+            assert!(error.contains("security_ssl_enabled is false"), "{error}");
+        }
+    }
+
+    #[test]
+    fn test_tls_config_from_cli_and_json() {
+        let config = Config::try_parse_from([
+            "fluss",
+            "--security-protocol=mTLS",
+            "--security-ssl-enabled",
+            "true",
+            "--security-ssl-ca-path=ca.crt",
+            "--security-ssl-certificate-path=client.crt",
+            "--security-ssl-key-path=client.key",
+            "--security-ssl-enabled-protocols=TLSv1.3",
+            "--security-ssl-endpoint-identification-algorithm=",
+        ])
+        .unwrap();
+        assert_eq!(config.validate_security(), Ok(()));
+        assert_eq!(config.ssl_enabled_protocols(), Ok((false, true)));
+        assert!(!config.ssl_checks_host_name());
+        let mut json = serde_json::to_value(&config).unwrap();
+        json["security_sasl_password"] = "".into();
+        let restored: Config = serde_json::from_value(json).unwrap();
+        assert_eq!(format!("{restored:?}"), format!("{config:?}"));
+        let debug = format!("{config:?}");
+        for value in ["ca.crt", "client.crt", "client.key", "TLSv1.3"] {
+            assert!(debug.contains(value), "{debug}");
+        }
+
+        let disabled =
+            Config::try_parse_from(["fluss", "--security-ssl-enabled", "false"]).unwrap();
+        assert!(!disabled.security_ssl_enabled);
+        assert!(!Config::default().security_ssl_enabled);
+        assert!(Config::default().ssl_checks_host_name());
     }
 
     #[test]
