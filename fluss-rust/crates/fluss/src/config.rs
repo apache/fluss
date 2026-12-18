@@ -60,6 +60,7 @@ const DEFAULT_SECURITY_PROTOCOL: &str = "PLAINTEXT";
 const DEFAULT_SASL_MECHANISM: &str = "PLAIN";
 const DEFAULT_SSL_ENABLED_PROTOCOLS: &str = "TLSv1.2,TLSv1.3";
 const DEFAULT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM: &str = "https";
+const DEFAULT_SSL_RELOAD_INTERVAL_MS: u64 = 5 * 60 * 1000;
 
 /// Bucket assigner strategy for tables without bucket keys.
 /// Matches Java `client.writer.bucket.no-key-assigner`.
@@ -268,6 +269,12 @@ pub struct Config {
     #[arg(long, default_value_t = String::from(DEFAULT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM))]
     pub security_ssl_endpoint_identification_algorithm: String,
 
+    /// Time in milliseconds between two checks of the CA, client certificate and client key files.
+    /// 0 disables the checks. The client checks only these files, not the system trust store.
+    /// Default: 300000 (5 minutes), matching Java `client.security.ssl.reload.interval`.
+    #[arg(long, default_value_t = DEFAULT_SSL_RELOAD_INTERVAL_MS)]
+    pub security_ssl_reload_interval_ms: u64,
+
     #[arg(long, default_value_t = String::from(DEFAULT_SASL_MECHANISM))]
     pub security_sasl_mechanism: String,
 
@@ -426,6 +433,10 @@ impl std::fmt::Debug for Config {
                 "security_ssl_endpoint_identification_algorithm",
                 &self.security_ssl_endpoint_identification_algorithm,
             )
+            .field(
+                "security_ssl_reload_interval_ms",
+                &self.security_ssl_reload_interval_ms,
+            )
             .field("security_sasl_mechanism", &self.security_sasl_mechanism)
             .field("security_sasl_username", &"[REDACTED]")
             .field("security_sasl_password", &"[REDACTED]")
@@ -490,6 +501,7 @@ impl Default for Config {
             security_ssl_endpoint_identification_algorithm: String::from(
                 DEFAULT_SSL_ENDPOINT_IDENTIFICATION_ALGORITHM,
             ),
+            security_ssl_reload_interval_ms: DEFAULT_SSL_RELOAD_INTERVAL_MS,
             security_sasl_mechanism: String::from(DEFAULT_SASL_MECHANISM),
             security_sasl_username: String::new(),
             security_sasl_password: String::new(),
@@ -1071,11 +1083,13 @@ mod tests {
             "--security-ssl-key-path=client.key",
             "--security-ssl-enabled-protocols=TLSv1.3",
             "--security-ssl-endpoint-identification-algorithm=",
+            "--security-ssl-reload-interval-ms=0",
         ])
         .unwrap();
         assert_eq!(config.validate_security(), Ok(()));
         assert_eq!(config.ssl_enabled_protocols(), Ok((false, true)));
         assert!(!config.ssl_checks_host_name());
+        assert_eq!(config.security_ssl_reload_interval_ms, 0);
         let mut json = serde_json::to_value(&config).unwrap();
         json["security_sasl_password"] = "".into();
         let restored: Config = serde_json::from_value(json).unwrap();
@@ -1090,6 +1104,8 @@ mod tests {
         assert!(!disabled.security_ssl_enabled);
         assert!(!Config::default().security_ssl_enabled);
         assert!(Config::default().ssl_checks_host_name());
+        assert_eq!(Config::default().security_ssl_reload_interval_ms, 300_000);
+        assert_eq!(disabled.security_ssl_reload_interval_ms, 300_000);
     }
 
     #[test]
