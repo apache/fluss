@@ -19,6 +19,7 @@ package org.apache.fluss.lake.delta.source;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.delta.DeltaConfig;
@@ -353,7 +354,8 @@ class DeltaLakeSourceTest {
     // ------------------------------------------------------------------------------------------
 
     private LakeSource<DeltaSplit> createLakeSource(TablePath tablePath) {
-        return new DeltaLakeStorage(configuration).createLakeSource(tablePath);
+        return new DeltaLakeStorage(configuration)
+                .createLakeSource(tablePath, new TableConfig(new Configuration()));
     }
 
     private static List<DeltaSplit> plan(LakeSource<DeltaSplit> source, long snapshotId)

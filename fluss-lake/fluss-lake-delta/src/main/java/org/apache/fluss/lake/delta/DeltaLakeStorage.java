@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.delta;
 
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.lake.delta.source.DeltaLakeSource;
 import org.apache.fluss.lake.delta.tiering.DeltaCommittable;
 import org.apache.fluss.lake.delta.tiering.DeltaLakeTieringFactory;
@@ -46,7 +47,7 @@ public class DeltaLakeStorage implements LakeStorage {
     }
 
     @Override
-    public DeltaLakeSource createLakeSource(TablePath tablePath) {
+    public DeltaLakeSource createLakeSource(TablePath tablePath, TableConfig tableConfig) {
         return new DeltaLakeSource(config, tablePath);
     }
 }
