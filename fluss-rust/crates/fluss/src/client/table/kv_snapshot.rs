@@ -241,7 +241,8 @@ impl FlussTable<'_> {
         let table_info = self.table_info.clone();
         let config = self.conn.config().clone();
         let download_slots = self.conn.snapshot_download_slots();
-        let tokens = SecurityTokenManager::new(self.conn.get_connections(), self.metadata.clone());
+        let tokens = SecurityTokenManager::new(self.conn.get_connections(), self.metadata.clone())
+            .with_token_renewal_ratio(config.filesystem_security_token_renewal_time_ratio);
         let (mut tx, rx) = oneshot::channel();
         // This task owns acquisition as well as cleanup: dropping the caller cannot race a
         // successful acquire response or remove a directory underneath an in-flight file write.

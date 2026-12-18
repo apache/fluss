@@ -220,6 +220,13 @@ impl SecurityTokenManager {
         }
     }
 
+    /// Sets the fraction of a token's remaining lifetime at which it is renewed,
+    /// replacing the 0.8 default.
+    pub fn with_token_renewal_ratio(mut self, ratio: f64) -> Self {
+        self.token_renewal_ratio = ratio;
+        self
+    }
+
     /// Subscribe to credential updates.
     /// Returns a receiver that always contains the latest credentials.
     /// Consumers can call `receiver.borrow()` to get the current value.

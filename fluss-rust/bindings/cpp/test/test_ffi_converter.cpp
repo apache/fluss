@@ -114,6 +114,15 @@ TEST(FfiConverterTest, LookupRetryBackoffConfiguration) {
     EXPECT_EQ(ffi_config.lookup_retry_max_backoff_ms, 5000u);
 }
 
+TEST(FfiConverterTest, FilesystemSecurityTokenRenewalTimeRatioConfiguration) {
+    fluss::Configuration config;
+    EXPECT_DOUBLE_EQ(config.filesystem_security_token_renewal_time_ratio, 0.8);
+
+    config.filesystem_security_token_renewal_time_ratio = 0.75;
+    EXPECT_DOUBLE_EQ(fluss::utils::to_ffi_config(config).filesystem_security_token_renewal_time_ratio,
+                     0.75);
+}
+
 TEST(FfiConverterTest, LookupPendingOperationsConfiguration) {
     fluss::Configuration config;
     EXPECT_EQ(config.lookup_max_pending_operations, 25600u);
