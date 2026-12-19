@@ -167,7 +167,21 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 throw new IllegalArgumentException(
                         "Rewrite data file results must have same snapshot id.");
             }
-            rewriteFiles.validateFromSnapshot(rewriteDataFileResults.get(0).snapshotId());
+            long startingSnapshotId = rewriteDataFileResults.get(0).snapshotId();
+            rewriteFiles.validateFromSnapshot(startingSnapshotId);
+            // The rewrite is committed after this round's data, so by default its files would get
+            // a newer data sequence number than the data and be read after it. Keep the sequence
+            // number of the snapshot the rewrite was planned from, as Spark's rewrite does, so
+            // compacted rows stay ordered before rows tiered later.
+            // This also changes validation on primary key tables: with a fixed sequence number,
+            // Iceberg no longer rejects the rewrite when equality deletes were committed since the
+            // starting snapshot, as the round's own updates are. That is safe, because those
+            // deletes have a higher sequence number and still apply to the rewritten files.
+            // Position deletes are still validated.
+            Snapshot startingSnapshot = icebergTable.snapshot(startingSnapshotId);
+            if (startingSnapshot != null) {
+                rewriteFiles.dataSequenceNumber(startingSnapshot.sequenceNumber());
+            }
             for (RewriteDataFileResult rewriteDataFileResult : rewriteDataFileResults) {
                 rewriteDataFileResult.addedDataFiles().forEach(rewriteFiles::addFile);
                 rewriteDataFileResult.deletedDataFiles().forEach(rewriteFiles::deleteFile);
