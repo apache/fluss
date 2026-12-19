@@ -50,7 +50,8 @@ class SerializedTaskResultTest extends AnyFunSuite {
       new WriteResult("files"),
       123L,
       456L,
-      3)
+      3,
+      null)
     val serialized = SerializedTaskResult.fromWriteResult(result, serializer)
     val bytes = InstantiationUtils.serializeObject(serialized)
     val transported =
@@ -73,7 +74,8 @@ class SerializedTaskResultTest extends AnyFunSuite {
       null,
       10L,
       -1L,
-      1)
+      1,
+      null)
     val restored =
       SerializedTaskResult.fromWriteResult(result, serializer).toWriteResult(serializer)
     assertThat(restored.writeResult()).isNull()

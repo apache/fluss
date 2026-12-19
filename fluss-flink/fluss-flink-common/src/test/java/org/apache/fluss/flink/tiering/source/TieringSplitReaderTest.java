@@ -349,6 +349,49 @@ class TieringSplitReaderTest extends FlinkTestBase {
     }
 
     /**
+     * The splits of a table dropped or created again before the reader starts it end without
+     * tiering, which fails the table's round at the committer; the reader goes on with the next
+     * table.
+     */
+    @Test
+    void testSplitsOfATableNoLongerTieredEnd() throws Exception {
+        TablePath tablePath = tableNames.tablePath("fluss", "tiering_table_created_again");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        // the id the table had before it was created again
+        long previousId = tableId + 1000;
+        TestingLakeTieringFactory lakeTieringFactory = new TestingLakeTieringFactory();
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                TieringSplitReader<TestingWriteResult> tieringSplitReader =
+                        createTieringReader(connection, lakeTieringFactory)) {
+            tieringSplitReader.handleSplitsChanges(
+                    new SplitsAddition<>(
+                            Arrays.asList(
+                                    createLogSplit(tablePath, previousId, 0, 0, 10),
+                                    createLogSplit(tablePath, tableId, 0, 0, 0))));
+            List<TableBucketWriteResult<TestingWriteResult>> results = new ArrayList<>();
+            for (int fetch = 0; fetch < 6 && results.size() < 2; fetch++) {
+                RecordsWithSplitIds<TableBucketWriteResult<TestingWriteResult>> fetched =
+                        tieringSplitReader.fetch();
+                while (fetched.nextSplit() != null) {
+                    results.add(fetched.nextRecordFromSplit());
+                }
+            }
+            assertThat(results)
+                    .extracting(TableBucketWriteResult::tableBucket)
+                    .containsExactly(new TableBucket(previousId, 0), new TableBucket(tableId, 0));
+            assertThat(results)
+                    .allSatisfy(
+                            result -> {
+                                assertThat(result.writeResult()).isNull();
+                                assertThat(result.logEndOffset()).isEqualTo(-1);
+                            });
+            assertThat(lakeTieringFactory.getCreatedLakeWriters()).isEmpty();
+        }
+    }
+
+    /**
      * Verifies the lake writer is always closed even if {@link LakeWriter#complete()} fails,
      * otherwise the writer is leaked since it has been removed from the tracking map and can never
      * be reached again.
