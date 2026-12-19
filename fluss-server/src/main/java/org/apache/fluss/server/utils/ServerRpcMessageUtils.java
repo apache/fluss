@@ -2400,7 +2400,8 @@ public class ServerRpcMessageUtils {
                     entry.getValue(),
                     tableBucketsMaxTimestamp.get(tableId),
                     null, // no metadata for V1
-                    LakeCommitResult.KEEP_LATEST); // V1: keep only latest snapshot
+                    LakeCommitResult.KEEP_LATEST, // V1: keep only latest snapshot
+                    null);
         }
 
         // Add V2 format snapshots (current)
@@ -2428,7 +2429,10 @@ public class ServerRpcMessageUtils {
                     lakeTableInfoByTableId.get(tableId), // may be null for V2-only
                     tableBucketsMaxTimestamp.get(tableId), // may be null
                     lakeSnapshotMetadata,
-                    earliestSnapshotIDToKeep);
+                    earliestSnapshotIDToKeep,
+                    pbLakeTableSnapshotMetadata.hasIndexManifest()
+                            ? pbLakeTableSnapshotMetadata.getIndexManifest()
+                            : null);
         }
 
         return builder.build();

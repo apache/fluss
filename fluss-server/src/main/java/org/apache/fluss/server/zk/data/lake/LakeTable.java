@@ -21,6 +21,7 @@ package org.apache.fluss.server.zk.data.lake;
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.IOUtils;
@@ -222,13 +223,40 @@ public class LakeTable {
         // will be null if we don't now the readable offsets for this snapshot
         @Nullable private final FsPath readableOffsetsFilePath;
 
+        // the manifest of the position index delta that leads to this snapshot, for a table with
+        // deletion vectors; null for other tables. The delta's largest file id is kept only there.
+        @Nullable private final String indexManifest;
+
+        // the snapshot the position index delta applies to, if there is one
+        private final long indexBaseSnapshotId;
+
         public LakeSnapshotMetadata(
                 long snapshotId,
                 FsPath tieredOffsetsFilePath,
                 @Nullable FsPath readableOffsetsFilePath) {
+            this(
+                    snapshotId,
+                    tieredOffsetsFilePath,
+                    readableOffsetsFilePath,
+                    null,
+                    LakeIndexRegistration.EMPTY_LAKE);
+        }
+
+        /**
+         * Creates the metadata of a snapshot registered with a position index delta, whose manifest
+         * is {@code indexManifest} and whose base is {@code indexBaseSnapshotId}.
+         */
+        public LakeSnapshotMetadata(
+                long snapshotId,
+                FsPath tieredOffsetsFilePath,
+                @Nullable FsPath readableOffsetsFilePath,
+                @Nullable String indexManifest,
+                long indexBaseSnapshotId) {
             this.snapshotId = snapshotId;
             this.tieredOffsetsFilePath = tieredOffsetsFilePath;
             this.readableOffsetsFilePath = readableOffsetsFilePath;
+            this.indexManifest = indexManifest;
+            this.indexBaseSnapshotId = indexBaseSnapshotId;
         }
 
         public long getSnapshotId() {
@@ -241,6 +269,23 @@ public class LakeTable {
 
         public FsPath getReadableOffsetsFilePath() {
             return readableOffsetsFilePath;
+        }
+
+        /**
+         * Returns the manifest of the position index delta that leads to this snapshot, or null if
+         * there is none.
+         */
+        @Nullable
+        public String getIndexManifest() {
+            return indexManifest;
+        }
+
+        /**
+         * Returns the snapshot the position index delta applies to, {@link
+         * LakeIndexRegistration#EMPTY_LAKE} for the first one.
+         */
+        public long getIndexBaseSnapshotId() {
+            return indexBaseSnapshotId;
         }
 
         /**
@@ -282,12 +327,19 @@ public class LakeTable {
             LakeSnapshotMetadata that = (LakeSnapshotMetadata) o;
             return snapshotId == that.snapshotId
                     && Objects.equals(tieredOffsetsFilePath, that.tieredOffsetsFilePath)
-                    && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath);
+                    && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath)
+                    && Objects.equals(indexManifest, that.indexManifest)
+                    && indexBaseSnapshotId == that.indexBaseSnapshotId;
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath);
+            return Objects.hash(
+                    snapshotId,
+                    tieredOffsetsFilePath,
+                    readableOffsetsFilePath,
+                    indexManifest,
+                    indexBaseSnapshotId);
         }
     }
 

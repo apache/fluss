@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ThreadLocalRandom;
 import java.util.function.Function;
 
@@ -45,6 +46,8 @@ import static org.apache.fluss.fs.utils.FileSystemUtils.readBytes;
  * A {@link PositionIndexStore} that keeps its files under {@code rowPos/} in the table's remote
  * lake directory. Each file is written once, under a name no other writer uses, so reading and
  * writing a delta never rename, lock or list files.
+ *
+ * <p>It delegates checkpoints to {@link IndexCheckpoints}; {@link IndexLayout} has every path.
  */
 @Internal
 public final class FlussPositionIndexStore implements PositionIndexStore {
@@ -52,6 +55,7 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     private final IndexLayout layout;
     // null to use the JVM's temporary directory
     @Nullable private final File localTmpDir;
+    private final IndexCheckpoints checkpoints;
 
     /** Creates the store under the table's remote lake directory. */
     public FlussPositionIndexStore(FsPath lakeTableDir) {
@@ -67,6 +71,7 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     public FlussPositionIndexStore(FsPath lakeTableDir, @Nullable File localTmpDir) {
         this.layout = new IndexLayout(lakeTableDir);
         this.localTmpDir = localTmpDir;
+        this.checkpoints = new IndexCheckpoints(layout);
     }
 
     @Override
@@ -155,6 +160,26 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
         // A reader fails on a delta without its manifest instead of reading part of it.
         deleteOrThrow(layout.deltaManifestPath(deltaId), false);
         deleteOrThrow(layout.deltaDir(deltaId), true);
+    }
+
+    @Override
+    @Nullable
+    public IndexCheckpoint latestCheckpoint(TableBucket bucket, List<ChainEntry> chain, int upTo)
+            throws IOException {
+        return checkpoints.latestCheckpoint(bucket, chain, upTo);
+    }
+
+    @Override
+    public LocalBucketCheckpoint readCheckpoint(
+            IndexCheckpoint checkpoint, TableBucket bucket, File localDir) throws IOException {
+        return checkpoints.readCheckpoint(checkpoint, bucket, localDir);
+    }
+
+    @Override
+    public void writeCheckpoint(
+            ChainEntry entry, TableBucket bucket, @Nullable File localSst, Map<Long, String> files)
+            throws IOException {
+        checkpoints.writeCheckpoint(entry, bucket, localSst, files);
     }
 
     /** Creates a local directory for temporary files, under {@code parent} if it is not null. */

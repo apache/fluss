@@ -58,13 +58,16 @@ public class CommitLakeTableSnapshotsData {
          * @param lakeSnapshotMetadata the lake snapshot metadata (for V2 format, can be null in v1)
          * @param earliestSnapshotIDToKeep the earliest snapshot ID to keep (can be null in v1 or
          *     not to keep previous snapshot)
+         * @param indexManifest the delta manifest of the position index delta the snapshot
+         *     registers, or null if it registers none
          */
         public void addTableSnapshot(
                 long tableId,
                 @Nullable LakeTableSnapshot lakeTableSnapshot,
                 @Nullable Map<TableBucket, Long> tableMaxTieredTimestamps,
                 @Nullable LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
-                @Nullable Long earliestSnapshotIDToKeep) {
+                @Nullable Long earliestSnapshotIDToKeep,
+                @Nullable String indexManifest) {
             snapshotMap.put(
                     tableId,
                     new CommitLakeTableSnapshot(
@@ -73,7 +76,8 @@ public class CommitLakeTableSnapshotsData {
                                     ? tableMaxTieredTimestamps
                                     : Collections.emptyMap(),
                             lakeSnapshotMetadata,
-                            earliestSnapshotIDToKeep));
+                            earliestSnapshotIDToKeep,
+                            indexManifest));
         }
 
         /**
@@ -149,15 +153,20 @@ public class CommitLakeTableSnapshotsData {
         // The earliest snapshot ID to keep for Paimon DV tables. Null for non-Paimon-DV tables.
         @Nullable private final Long earliestSnapshotIDToKeep;
 
+        // The manifest of the position index delta, for a table with deletion vectors.
+        @Nullable private final String indexManifest;
+
         public CommitLakeTableSnapshot(
                 @Nullable LakeTableSnapshot lakeTableSnapshot,
                 @Nullable Map<TableBucket, Long> tableMaxTieredTimestamps,
                 @Nullable LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
-                @Nullable Long earliestSnapshotIDToKeep) {
+                @Nullable Long earliestSnapshotIDToKeep,
+                @Nullable String indexManifest) {
             this.lakeTableSnapshot = lakeTableSnapshot;
             this.tableMaxTieredTimestamps = tableMaxTieredTimestamps;
             this.lakeSnapshotMetadata = lakeSnapshotMetadata;
             this.earliestSnapshotIDToKeep = earliestSnapshotIDToKeep;
+            this.indexManifest = indexManifest;
         }
 
         @Nullable
@@ -173,6 +182,11 @@ public class CommitLakeTableSnapshotsData {
         @Nullable
         public Long getEarliestSnapshotIDToKeep() {
             return earliestSnapshotIDToKeep;
+        }
+
+        @Nullable
+        public String getIndexManifest() {
+            return indexManifest;
         }
     }
 }
