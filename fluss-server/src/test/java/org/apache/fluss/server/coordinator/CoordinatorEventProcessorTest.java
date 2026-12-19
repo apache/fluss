@@ -44,11 +44,14 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.AdjustIsrResponse;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotResponse;
 import org.apache.fluss.rpc.messages.CommitRemoteLogManifestResponse;
 import org.apache.fluss.rpc.messages.NotifyKvSnapshotOffsetRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
+import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataResponse;
@@ -120,6 +123,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -1640,7 +1644,8 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         int leader = replicas.get(0);
         TableBucketReplica tableBucketReplica = new TableBucketReplica(tableBucket, leader);
 
-        putFailedNotifyResponse(tableBucket, leader, Collections.emptyMap());
+        putFailedNotifyResponse(
+                tableBucket, leader, Errors.DISK_WRITE_LOCKED, Collections.emptyMap());
 
         fromCtx(
                 ctx -> {
@@ -1656,6 +1661,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         putFailedNotifyResponse(
                 tableBucket,
                 follower,
+                Errors.DISK_WRITE_LOCKED,
                 Collections.singletonMap(
                         tableBucket,
                         new NotifyLeaderAndIsrRequestContext(
@@ -1678,9 +1684,174 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 }));
     }
 
+    @Test
+    void testStaleBucketEpochNotifyLeaderResponseKeepsSoleIsrLeader() throws Exception {
+        Map.Entry<TableBucket, LeaderAndIsr> entry = shrinkIsrToLeader("stale_bucket_epoch");
+        TableBucket tableBucket = entry.getKey();
+        LeaderAndIsr stale = entry.getValue();
+        LeaderAndIsr shrunk = zookeeperClient.getLeaderAndIsr(tableBucket).get();
+        assertThat(stale.bucketEpoch()).isLessThan(shrunk.bucketEpoch());
+        List<Integer> resentBucketEpochs = recordNotifiedBucketEpochs();
+
+        putInvalidUpdateVersionResponse(tableBucket, stale);
+
+        // The current leader and ISR are resent unchanged.
+        retryVerifyContext(
+                ctx -> {
+                    assertThat(resentBucketEpochs).isNotEmpty().containsOnly(shrunk.bucketEpoch());
+                    assertThat(ctx.getBucketLeaderAndIsr(tableBucket)).contains(shrunk);
+                    assertThat(
+                                    ctx.getReplicaState(
+                                            new TableBucketReplica(tableBucket, shrunk.leader())))
+                            .isEqualTo(OnlineReplica);
+                    assertThat(ctx.isLeaderActive(tableBucket)).isTrue();
+                });
+        assertThat(zookeeperClient.getLeaderAndIsr(tableBucket)).contains(shrunk);
+        assertThat(eventProcessor.hasOfflineLeaderRetryTaskScheduled()).isFalse();
+    }
+
+    @Test
+    void testStaleBucketEpochNotifyLeaderResponseResendsPersistedLeaderAndIsr() throws Exception {
+        Map.Entry<TableBucket, LeaderAndIsr> entry = shrinkIsrToLeader("unpersisted_bucket_epoch");
+        TableBucket tableBucket = entry.getKey();
+        LeaderAndIsr shrunk = zookeeperClient.getLeaderAndIsr(tableBucket).get();
+        cacheUnpersistedBucketEpoch(tableBucket, shrunk);
+        List<Integer> resentBucketEpochs = recordNotifiedBucketEpochs();
+
+        putInvalidUpdateVersionResponse(tableBucket, entry.getValue());
+
+        retryVerifyContext(
+                ctx -> {
+                    assertThat(resentBucketEpochs).isNotEmpty().containsOnly(shrunk.bucketEpoch());
+                    assertThat(ctx.getBucketLeaderAndIsr(tableBucket)).contains(shrunk);
+                });
+        assertThat(zookeeperClient.getLeaderAndIsr(tableBucket)).contains(shrunk);
+    }
+
+    @Test
+    void testUnpersistedBucketEpochIsNotResentOnRejectedPersistedEpoch() throws Exception {
+        Map.Entry<TableBucket, LeaderAndIsr> entry = shrinkIsrToLeader("unpersisted_not_resent");
+        TableBucket tableBucket = entry.getKey();
+        TableBucketReplica leaderReplica =
+                new TableBucketReplica(tableBucket, entry.getValue().leader());
+        LeaderAndIsr shrunk = zookeeperClient.getLeaderAndIsr(tableBucket).get();
+        cacheUnpersistedBucketEpoch(tableBucket, shrunk);
+        List<Integer> resentBucketEpochs = recordNotifiedBucketEpochs();
+
+        putInvalidUpdateVersionResponse(tableBucket, shrunk);
+
+        retryVerifyContext(
+                ctx -> assertThat(ctx.getReplicaState(leaderReplica)).isEqualTo(OfflineReplica));
+        assertThat(resentBucketEpochs).doesNotContain(shrunk.bucketEpoch() + 1);
+
+        eventProcessor.getCoordinatorEventManager().put(new RetryOfflineLeaderEvent());
+
+        retryVerifyContext(
+                ctx -> {
+                    assertThat(ctx.getReplicaState(leaderReplica)).isEqualTo(OnlineReplica);
+                    assertThat(ctx.isLeaderActive(tableBucket)).isTrue();
+                });
+        LeaderAndIsr cached = fromCtx(ctx -> ctx.getBucketLeaderAndIsr(tableBucket)).get();
+        assertThat(zookeeperClient.getLeaderAndIsr(tableBucket)).contains(cached);
+    }
+
+    @Test
+    void testRejectedCurrentBucketEpochNotifyLeaderResponseRetriesAsOfflineLeader()
+            throws Exception {
+        Map.Entry<TableBucket, LeaderAndIsr> entry = shrinkIsrToLeader("current_bucket_epoch");
+        TableBucket tableBucket = entry.getKey();
+        int leader = entry.getValue().leader();
+        TableBucketReplica leaderReplica = new TableBucketReplica(tableBucket, leader);
+        LeaderAndIsr shrunk = zookeeperClient.getLeaderAndIsr(tableBucket).get();
+
+        putInvalidUpdateVersionResponse(tableBucket, shrunk);
+
+        retryVerifyContext(
+                ctx -> assertThat(ctx.getReplicaState(leaderReplica)).isEqualTo(OfflineReplica));
+        assertThat(eventProcessor.hasOfflineLeaderRetryTaskScheduled()).isTrue();
+
+        eventProcessor.getCoordinatorEventManager().put(new RetryOfflineLeaderEvent());
+
+        retryVerifyContext(
+                ctx -> {
+                    assertThat(ctx.getReplicaState(leaderReplica)).isEqualTo(OnlineReplica);
+                    assertThat(ctx.getBucketState(tableBucket)).isEqualTo(OnlineBucket);
+                    assertThat(ctx.getBucketLeaderAndIsr(tableBucket).get().leader())
+                            .isEqualTo(leader);
+                    assertThat(ctx.isLeaderActive(tableBucket)).isTrue();
+                });
+    }
+
+    /** The leader shrinks the ISR to itself before the earlier request reaches it. */
+    private Map.Entry<TableBucket, LeaderAndIsr> shrinkIsrToLeader(String tableName)
+            throws Exception {
+        Map.Entry<TableBucket, LeaderAndIsr> entry = createTableAndGetLeaderAndIsr(tableName);
+        LeaderAndIsr sent = entry.getValue();
+        assertThat(
+                        submitAdjustIsr(
+                                        entry.getKey(),
+                                        new LeaderAndIsr(
+                                                sent.leader(),
+                                                sent.leaderEpoch(),
+                                                Collections.singletonList(sent.leader()),
+                                                sent.standbyReplicas(),
+                                                sent.coordinatorEpoch(),
+                                                sent.bucketEpoch()))
+                                .succeeded())
+                .isTrue();
+        return entry;
+    }
+
+    /** Mimics a bucket epoch that was cached but whose ZooKeeper write failed. */
+    private void cacheUnpersistedBucketEpoch(TableBucket tableBucket, LeaderAndIsr persisted)
+            throws Exception {
+        fromCtx(
+                ctx -> {
+                    ctx.putBucketLeaderAndIsr(
+                            tableBucket, persisted.newLeaderAndIsr(persisted.isr()));
+                    return null;
+                });
+    }
+
+    private void putInvalidUpdateVersionResponse(TableBucket tableBucket, LeaderAndIsr rejected) {
+        putFailedNotifyResponse(
+                tableBucket,
+                rejected.leader(),
+                Errors.INVALID_UPDATE_VERSION_EXCEPTION,
+                Collections.singletonMap(
+                        tableBucket,
+                        new NotifyLeaderAndIsrRequestContext(
+                                eventProcessor.getCoordinatorEpoch(),
+                                rejected.leader(),
+                                rejected.leaderEpoch(),
+                                rejected.bucketEpoch())));
+    }
+
+    /** Makes every tablet server accept NotifyLeaderAndIsr and record the bucket epochs sent. */
+    private List<Integer> recordNotifiedBucketEpochs() throws Exception {
+        List<Integer> bucketEpochs = new CopyOnWriteArrayList<>();
+        Map<Integer, TabletServerGateway> gateways = new HashMap<>();
+        for (int serverId : zookeeperClient.getSortedTabletServerList()) {
+            gateways.put(
+                    serverId,
+                    new TestTabletServerGateway(false, Collections.emptySet()) {
+                        @Override
+                        public CompletableFuture<NotifyLeaderAndIsrResponse> notifyLeaderAndIsr(
+                                NotifyLeaderAndIsrRequest request) {
+                            request.getNotifyBucketsLeaderReqsList()
+                                    .forEach(req -> bucketEpochs.add(req.getBucketEpoch()));
+                            return super.notifyLeaderAndIsr(request);
+                        }
+                    });
+        }
+        testCoordinatorChannelManager.setGateways(gateways);
+        return bucketEpochs;
+    }
+
     private void putFailedNotifyResponse(
             TableBucket tableBucket,
             int serverId,
+            Errors error,
             Map<TableBucket, NotifyLeaderAndIsrRequestContext> requestContexts) {
         eventProcessor
                 .getCoordinatorEventManager()
@@ -1688,10 +1859,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                         new NotifyLeaderAndIsrResponseReceivedEvent(
                                 Collections.singletonList(
                                         new NotifyLeaderAndIsrResultForBucket(
-                                                tableBucket,
-                                                new ApiError(
-                                                        Errors.DISK_WRITE_LOCKED,
-                                                        "disk write locked"))),
+                                                tableBucket, new ApiError(error, error.name()))),
                                 serverId,
                                 requestContexts));
     }
