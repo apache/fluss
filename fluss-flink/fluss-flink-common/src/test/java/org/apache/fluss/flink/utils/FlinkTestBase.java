@@ -69,6 +69,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.config.ConfigOptions.NoKeyAssigner.ROUND_ROBIN;
@@ -303,6 +305,12 @@ public class FlinkTestBase extends AbstractTestBase {
 
     /** Waits for a table of non-null INT columns to contain exactly the expected rows. */
     protected static void awaitIntRows(TablePath tablePath, Row... expected) {
+        awaitIntRows(conn, tablePath, -1, expected);
+    }
+
+    /** Checks the leading INT columns, or all columns when numColumns is non-positive. */
+    public static void awaitIntRows(
+            Connection conn, TablePath tablePath, int numColumns, Row... expected) {
         retry(
                 Duration.ofSeconds(60),
                 () -> {
@@ -317,7 +325,9 @@ public class FlinkTestBase extends AbstractTestBase {
                                 }
                                 while (batch.hasNext()) {
                                     InternalRow record = batch.next();
-                                    Row result = new Row(record.getFieldCount());
+                                    int arity =
+                                            numColumns > 0 ? numColumns : record.getFieldCount();
+                                    Row result = new Row(arity);
                                     for (int i = 0; i < result.getArity(); i++) {
                                         result.setField(i, record.getInt(i));
                                     }
@@ -331,8 +341,15 @@ public class FlinkTestBase extends AbstractTestBase {
     }
 
     /** Cancels the job and waits for a globally terminal state. */
-    protected static void cancelAndWait(JobClient job) {
-        job.cancel();
+    public static void cancelAndWait(JobClient job) throws Exception {
+        try {
+            job.cancel().get(30, TimeUnit.SECONDS);
+        } catch (ExecutionException failure) {
+            if (!job.getJobStatus().get().isGloballyTerminalState()) {
+                throw failure;
+            }
+            return;
+        }
         retry(
                 Duration.ofSeconds(30),
                 () -> assertThat(job.getJobStatus().get().isGloballyTerminalState()).isTrue());

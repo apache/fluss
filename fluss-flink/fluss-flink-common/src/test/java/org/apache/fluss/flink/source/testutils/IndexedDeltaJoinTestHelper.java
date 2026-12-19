@@ -22,10 +22,10 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
-import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
@@ -39,7 +39,6 @@ import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
-import org.apache.fluss.utils.CloseableIterator;
 
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.core.execution.SavepointFormatType;
@@ -49,14 +48,11 @@ import org.junit.jupiter.api.function.Executable;
 
 import java.io.File;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.flink.utils.FlinkTestBase.createTableWithIndexes;
@@ -158,68 +154,23 @@ public final class IndexedDeltaJoinTestHelper {
         return start();
     }
 
-    private void awaitRows(Row... expected) throws Exception {
-        try (Table table = conn.getTable(sink)) {
-            retry(
-                    Duration.ofSeconds(60),
-                    () -> {
-                        assertThat(readRows(table)).containsExactlyInAnyOrder(expected);
-                    });
-        }
-    }
-
-    private static List<Row> readRows(Table table) throws Exception {
-        List<Row> rows = new ArrayList<>();
-        try (BatchScanner scanner = table.newScan().createBatchScanner()) {
-            CloseableIterator<InternalRow> batch;
-            while ((batch = scanner.pollBatch(Duration.ofSeconds(5))) != null) {
-                try (CloseableIterator<InternalRow> records = batch) {
-                    while (records.hasNext()) {
-                        InternalRow row = records.next();
-                        rows.add(
-                                Row.of(row.getInt(0), row.getInt(1), row.getInt(2), row.getInt(3)));
-                    }
-                }
-            }
-        }
-        return rows;
-    }
-
     /** Verifies cross-input progress while the orders index is stalled. */
     public void interleave() throws Throwable {
         JobClient job = startWithSnapshots();
         try {
-            awaitRows(Row.of(1, 1, 10, 10));
+            FlinkTestBase.awaitIntRows(conn, sink, 4, Row.of(1, 1, 10, 10));
             withStalledIndex(
-                    cluster,
-                    conn,
-                    orders,
-                    "by_user",
                     row(2, 2, 1, 7, 20),
                     () -> {
                         write(customers, 2, 21);
                         write(customers, 1, 11);
-                        awaitRows(Row.of(1, 1, 10, 11));
+                        FlinkTestBase.awaitIntRows(conn, sink, 4, Row.of(1, 1, 10, 11));
                     });
             write(orders, 1, 12);
-            awaitRows(Row.of(1, 1, 12, 11), Row.of(2, 2, 20, 21));
+            FlinkTestBase.awaitIntRows(conn, sink, 4, Row.of(1, 1, 12, 11), Row.of(2, 2, 20, 21));
         } finally {
-            cancelAndWait(job);
+            FlinkTestBase.cancelAndWait(job);
         }
-    }
-
-    private void cancelAndWait(JobClient job) throws Exception {
-        try {
-            job.cancel().get(30, TimeUnit.SECONDS);
-        } catch (ExecutionException failure) {
-            if (!job.getJobStatus().get().isGloballyTerminalState()) {
-                throw failure;
-            }
-            return;
-        }
-        retry(
-                Duration.ofSeconds(30),
-                () -> assertThat(job.getJobStatus().get().isGloballyTerminalState()).isTrue());
     }
 
     /** Restores both inputs while an order is committed but not yet indexed. */
@@ -229,16 +180,16 @@ public final class IndexedDeltaJoinTestHelper {
         Row incremental = Row.of(2, 2, 22, 23);
         String savepoint;
         try {
-            awaitRows(initial);
+            FlinkTestBase.awaitIntRows(conn, sink, 4, initial);
             write(orders, 2, 20);
             write(customers, 2, 21);
-            awaitRows(initial, Row.of(2, 2, 20, 21));
+            FlinkTestBase.awaitIntRows(conn, sink, 4, initial, Row.of(2, 2, 20, 21));
             // Advance both inputs past id=2 before the savepoint so neither side has an in-flight
             // id=2 record left to emit after recovery.
             write(orders, 2, 22);
-            awaitRows(initial, Row.of(2, 2, 22, 21));
+            FlinkTestBase.awaitIntRows(conn, sink, 4, initial, Row.of(2, 2, 22, 21));
             write(customers, 2, 23);
-            awaitRows(initial, incremental);
+            FlinkTestBase.awaitIntRows(conn, sink, 4, initial, incremental);
             savepoint =
                     job.stopWithSavepoint(
                                     false,
@@ -247,7 +198,7 @@ public final class IndexedDeltaJoinTestHelper {
                             .get(60, TimeUnit.SECONDS);
         } catch (Throwable failure) {
             try {
-                cancelAndWait(job);
+                FlinkTestBase.cancelAndWait(job);
             } catch (Exception cleanupFailure) {
                 failure.addSuppressed(cleanupFailure);
             }
@@ -264,24 +215,27 @@ public final class IndexedDeltaJoinTestHelper {
         CompletableFuture<JobClient> restored = new CompletableFuture<>();
         try {
             withStalledIndex(
-                    cluster,
-                    conn,
-                    orders,
-                    "by_user",
                     row(3, 3, 1, 7, 30),
                     () -> {
                         write(customers, 3, 31);
                         restored.complete(start());
                         write(customers, 1, 11);
-                        awaitRows(Row.of(1, 1, 10, 11), incremental);
+                        FlinkTestBase.awaitIntRows(
+                                conn, sink, 4, Row.of(1, 1, 10, 11), incremental);
                     });
             write(orders, 4, 40);
             write(customers, 4, 41);
-            awaitRows(
-                    Row.of(1, 1, 10, 11), incremental, Row.of(3, 3, 30, 31), Row.of(4, 4, 40, 41));
+            FlinkTestBase.awaitIntRows(
+                    conn,
+                    sink,
+                    4,
+                    Row.of(1, 1, 10, 11),
+                    incremental,
+                    Row.of(3, 3, 30, 31),
+                    Row.of(4, 4, 40, 41));
         } finally {
             if (restored.isDone()) {
-                cancelAndWait(restored.get());
+                FlinkTestBase.cancelAndWait(restored.get());
             }
         }
         long end = sinkReplica.getLogHighWatermark();
@@ -328,9 +282,9 @@ public final class IndexedDeltaJoinTestHelper {
                                 .isEqualTo(main.getLogHighWatermark()));
         JobClient job = start();
         try {
-            awaitRows(Row.of(1, 1, 10, 11));
+            FlinkTestBase.awaitIntRows(conn, sink, 4, Row.of(1, 1, 10, 11));
         } finally {
-            cancelAndWait(job);
+            FlinkTestBase.cancelAndWait(job);
         }
         String lookup =
                 "SELECT o.id, o.val FROM (SELECT *, PROCTIME() AS pt FROM (VALUES (1, 1, 7)) AS v(uid, reg, cat)) p JOIN "
@@ -342,22 +296,15 @@ public final class IndexedDeltaJoinTestHelper {
     }
 
     /** Runs assertions while a one-bucket table's committed write is not yet indexed. */
-    public static void withStalledIndex(
-            FlussClusterExtension cluster,
-            Connection conn,
-            TablePath path,
-            String indexName,
-            InternalRow record,
-            Executable assertions)
-            throws Throwable {
+    private void withStalledIndex(InternalRow record, Executable assertions) throws Throwable {
         try (Connection stalledConnection =
                         ConnectionFactory.createConnection(conn.getConfiguration());
-                Table table = stalledConnection.getTable(path)) {
+                Table table = stalledConnection.getTable(orders)) {
             TableInfo info = table.getTableInfo();
             long targetId =
                     cluster.getZooKeeperClient()
-                            .getIndexRegistrations(path, info.getSchema())
-                            .get(indexName)
+                            .getIndexRegistrations(orders, info.getSchema())
+                            .get("by_user")
                             .getIndexTableId();
             RocksDBKv target =
                     cluster.waitAndGetLeaderReplica(new TableBucket(targetId, 0))
