@@ -17,81 +17,188 @@
 
 defmodule Fluss.LogScanner do
   @moduledoc """
-  Scanner for reading records from a log table.
+  Scanner for reading records from a log table, or the changelog of a primary key table.
 
-  `poll/2` is non-blocking — it returns `:ok` immediately and sends results
-  as `{:fluss_records, records}` or `{:fluss_poll_error, %Fluss.Error{}}` to
-  the calling process. No dirty scheduler threads are held during the wait.
+  Subscribe to buckets, each from an offset, then poll. Partitioned tables use
+  `subscribe_partition/4` and `subscribe_partition_buckets/2`, with ids from
+  `Fluss.Admin.list_partition_infos/4`.
 
-  Each record is an atom-keyed map: `:offset`, `:timestamp`, `:change_type`, `:row`.
-  Row values are also atom-keyed (column names interned as atoms).
+  `poll/2` returns `{:ok, ref}` at once, then sends the caller one of:
+
+    * `{:fluss_records, ref, %Fluss.ScanRecords{}}` (no new rows: every bucket maps to `[]`,
+      or there are no buckets);
+    * `{:fluss_poll_error, ref, %Fluss.Error{}}`.
+
+  One poll at a time: `poll/2` returns an error until the previous reply is sent. If the
+  caller exits mid-poll, the poll is cancelled and its records are lost; resubscribe from the
+  last `next_offsets` you processed.
+
+  Subscription changes apply from the next poll. Subscribing an already subscribed bucket
+  moves it to the new offset. A bucket the table doesn't have, or a dropped partition, is
+  accepted but returns nothing.
 
   ## Examples
 
       scanner = Fluss.LogScanner.new!(table)
       :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
-      :ok = Fluss.LogScanner.poll(scanner, 5_000)
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 5_000)
 
       receive do
-        {:fluss_records, records} ->
-          for record <- records, do: IO.inspect(record[:row])
-        {:fluss_poll_error, %Fluss.Error{code: code, message: msg}} ->
-          IO.puts("poll error [\#{code}]: \#{msg}")
+        {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}} ->
+          for {_bucket, rows} <- records, record <- rows, do: IO.inspect(record.row)
+
+        {:fluss_poll_error, ^ref, %Fluss.Error{} = error} ->
+          IO.puts("poll failed: \#{Exception.message(error)}")
       end
 
   """
 
+  import Fluss.ArgumentValidation, only: [validate_integer!: 3]
+
   alias Fluss.Native
 
   @type t :: reference()
-  @type record :: %{atom() => term()}
+
+  @max_i32 0x7FFFFFFF
+  @i64 -0x8000000000000000..0x7FFFFFFFFFFFFFFF
+  @max_u64 0xFFFFFFFFFFFFFFFF
 
   @spec new(Fluss.Table.t()) :: {:ok, t()} | {:error, Fluss.Error.t()}
   def new(table) do
     case Native.log_scanner_new(table) do
-      {:error, _} = err -> err
-      s -> {:ok, s}
+      {:error, _} = error -> error
+      scanner -> {:ok, scanner}
     end
   end
 
   @spec new!(Fluss.Table.t()) :: t()
   def new!(table) do
     case new(table) do
-      {:ok, s} -> s
-      {:error, %Fluss.Error{} = err} -> raise err
+      {:ok, scanner} -> scanner
+      {:error, %Fluss.Error{} = error} -> raise error
     end
   end
 
-  @spec subscribe(t(), integer(), integer()) :: :ok | {:error, Fluss.Error.t()}
+  @doc """
+  Subscribes to a bucket of a non-partitioned table, from `offset` or
+  `Fluss.earliest_offset/0`.
+  """
+  @spec subscribe(t(), non_neg_integer(), integer()) :: :ok | {:error, Fluss.Error.t()}
   def subscribe(scanner, bucket, offset) do
+    bucket = validate_bucket!(bucket)
+    offset = validate_offset!(offset)
+
     scanner
     |> Native.log_scanner_subscribe(bucket, offset)
     |> Native.await_nif()
   end
 
   @doc """
-  Subscribes to multiple buckets. Takes a list of `{bucket_id, offset}` tuples.
+  `subscribe/3` for several buckets: `%{bucket => offset}`, e.g. from
+  `Fluss.Admin.list_offsets/5`.
   """
-  @spec subscribe_buckets(t(), [{integer(), integer()}]) :: :ok | {:error, Fluss.Error.t()}
-  def subscribe_buckets(scanner, bucket_offsets) when is_list(bucket_offsets) do
+  @spec subscribe_buckets(t(), %{non_neg_integer() => integer()}) ::
+          :ok | {:error, Fluss.Error.t()}
+  def subscribe_buckets(scanner, bucket_offsets) do
+    bucket_offsets =
+      validate_offsets_map!(bucket_offsets, "%{bucket => offset}", &validate_bucket!/1)
+
     scanner
     |> Native.log_scanner_subscribe_buckets(bucket_offsets)
     |> Native.await_nif()
   end
 
-  @spec unsubscribe(t(), integer()) :: :ok | {:error, Fluss.Error.t()}
+  @doc """
+  Subscribes to a bucket of one partition.
+  """
+  @spec subscribe_partition(t(), integer(), non_neg_integer(), integer()) ::
+          :ok | {:error, Fluss.Error.t()}
+  def subscribe_partition(scanner, partition_id, bucket, offset) do
+    partition_id = validate_partition_id!(partition_id)
+    bucket = validate_bucket!(bucket)
+    offset = validate_offset!(offset)
+
+    scanner
+    |> Native.log_scanner_subscribe_partition(partition_id, bucket, offset)
+    |> Native.await_nif()
+  end
+
+  @doc """
+  `subscribe_partition/4` for several buckets: `%{{partition_id, bucket} => offset}`.
+  """
+  @spec subscribe_partition_buckets(t(), %{
+          {integer(), non_neg_integer()} => integer()
+        }) :: :ok | {:error, Fluss.Error.t()}
+  def subscribe_partition_buckets(scanner, partition_bucket_offsets) do
+    partition_bucket_offsets =
+      validate_offsets_map!(
+        partition_bucket_offsets,
+        "%{{partition_id, bucket} => offset}",
+        &validate_partition_bucket!/1
+      )
+
+    scanner
+    |> Native.log_scanner_subscribe_partition_buckets(partition_bucket_offsets)
+    |> Native.await_nif()
+  end
+
+  @spec unsubscribe(t(), non_neg_integer()) :: :ok | {:error, Fluss.Error.t()}
   def unsubscribe(scanner, bucket) do
+    bucket = validate_bucket!(bucket)
+
     scanner
     |> Native.log_scanner_unsubscribe(bucket)
     |> Native.await_nif()
   end
 
+  @spec unsubscribe_partition(t(), integer(), non_neg_integer()) ::
+          :ok | {:error, Fluss.Error.t()}
+  def unsubscribe_partition(scanner, partition_id, bucket) do
+    partition_id = validate_partition_id!(partition_id)
+    bucket = validate_bucket!(bucket)
+
+    scanner
+    |> Native.log_scanner_unsubscribe_partition(partition_id, bucket)
+    |> Native.await_nif()
+  end
+
   @doc """
-  Starts a non-blocking poll. Returns `:ok` immediately.
-  Results arrive as `{:fluss_records, [record]}` or
-  `{:fluss_poll_error, %Fluss.Error{}}`.
+  Polls for up to `timeout_ms`. Returns `{:ok, ref}` at once; the result arrives as a message
+  (see the moduledoc).
   """
-  @spec poll(t(), non_neg_integer()) :: :ok
-  def poll(scanner, timeout_ms),
-    do: Native.log_scanner_poll(scanner, timeout_ms)
+  @spec poll(t(), non_neg_integer()) :: {:ok, reference()} | {:error, Fluss.Error.t()}
+  def poll(scanner, timeout_ms) do
+    timeout_ms = validate_integer!(timeout_ms, 0..@max_u64, "timeout")
+
+    case Native.log_scanner_poll(scanner, timeout_ms) do
+      {:error, _} = error -> error
+      ref -> {:ok, ref}
+    end
+  end
+
+  # Core accepts any bucket and then scans nothing, silently; negatives are clearly malformed,
+  # so they're rejected (a too-high bucket isn't: partitions can differ in bucket count).
+  # A bad partition id or offset gets a clear error from the server: only the type is checked.
+  defp validate_bucket!(bucket), do: validate_integer!(bucket, 0..@max_i32, "bucket")
+
+  defp validate_partition_id!(partition_id),
+    do: validate_integer!(partition_id, @i64, "partition id")
+
+  defp validate_offset!(offset), do: validate_integer!(offset, @i64, "offset")
+
+  defp validate_partition_bucket!({partition_id, bucket}),
+    do: {validate_partition_id!(partition_id), validate_bucket!(bucket)}
+
+  defp validate_partition_bucket!(key) do
+    raise ArgumentError, "expected a {partition_id, bucket} key, got: #{inspect(key)}"
+  end
+
+  defp validate_offsets_map!(offsets, _shape, validate_key)
+       when is_map(offsets) and not is_struct(offsets) do
+    Map.new(offsets, fn {key, offset} -> {validate_key.(key), validate_offset!(offset)} end)
+  end
+
+  defp validate_offsets_map!(offsets, shape, _validate_key) do
+    raise ArgumentError, "expected a map #{shape}, got: #{inspect(offsets)}"
+  end
 end

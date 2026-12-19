@@ -327,20 +327,149 @@ defmodule Fluss.Integration.LogTableTest do
       :ok = Fluss.AppendWriter.flush(writer)
 
       scanner = Fluss.LogScanner.new!(table)
-      earliest = Fluss.earliest_offset()
+      offsets = Map.new(0..2, &{&1, Fluss.earliest_offset()})
+      :ok = Fluss.LogScanner.subscribe_buckets(scanner, offsets)
 
-      :ok =
-        Fluss.LogScanner.subscribe_buckets(scanner, [
-          {0, earliest},
-          {1, earliest},
-          {2, earliest}
-        ])
-
-      records = poll_records(scanner, 9)
+      scan_records = poll_scan_records(scanner, 9)
+      records = for s <- scan_records, {_bucket, rows} <- s.records, row <- rows, do: row
       assert length(records) == 9
 
       ids = records |> Enum.map(fn r -> r[:row][:id] end) |> Enum.sort()
       assert ids == Enum.to_list(1..9)
+
+      buckets = for s <- scan_records, {bucket, _rows} <- s.records, uniq: true, do: bucket
+
+      assert Enum.all?(buckets, &match?(%Fluss.TableBucket{partition_id: nil}, &1))
+
+      # Resuming from next_offsets returns nothing new.
+      next_offsets =
+        for s <- scan_records,
+            {bucket, offset} <- s.next_offsets,
+            into: %{},
+            do: {bucket.bucket_id, offset}
+
+      assert next_offsets |> Map.values() |> Enum.sum() == 9
+
+      resumed = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe_buckets(resumed, next_offsets)
+      {:ok, ref} = Fluss.LogScanner.poll(resumed, 1_000)
+      assert_receive {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}}, 5_000
+      assert Enum.all?(records, fn {_bucket, rows} -> rows == [] end)
+
+      cleanup_table(admin, table_name)
+    end
+  end
+
+  describe "poll" do
+    test "rejects a poll while one is pending", %{conn: conn, admin: admin} do
+      table_name = "ex_test_overlapping_poll_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema())
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 500)
+      assert {:error, %Fluss.Error{code: :client_error}} = Fluss.LogScanner.poll(scanner, 500)
+      assert_receive {:fluss_records, ^ref, %Fluss.ScanRecords{}}, 5_000
+
+      # The reply released the scanner.
+      assert {:ok, _ref} = Fluss.LogScanner.poll(scanner, 500)
+
+      cleanup_table(admin, table_name)
+    end
+
+    test "cancels the poll of a process that exits", %{conn: conn, admin: admin} do
+      table_name = "ex_test_poll_caller_exits_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema())
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+
+      task = Task.async(fn -> Fluss.LogScanner.poll(scanner, 60_000) end)
+      assert {:ok, _ref} = Task.await(task)
+
+      # The task has exited, so its 60 s poll is cancelled long before its timeout.
+      assert eventually(fn -> match?({:ok, _}, Fluss.LogScanner.poll(scanner, 0)) end)
+
+      cleanup_table(admin, table_name)
+    end
+  end
+
+  describe "partitioned tables" do
+    test "subscribe, scan and unsubscribe partition buckets", %{conn: conn, admin: admin} do
+      table_name = "ex_test_partitioned_scan_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+
+      schema =
+        Fluss.Schema.new()
+        |> Fluss.Schema.column("id", :int)
+        |> Fluss.Schema.column("region", :string)
+
+      descriptor =
+        Fluss.TableDescriptor.new!(schema, partition_keys: ["region"], bucket_count: 1)
+
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      for region <- ["EU", "US"] do
+        :ok = Fluss.Admin.create_partition(admin, @database, table_name, %{"region" => region})
+      end
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      writer = Fluss.AppendWriter.new!(table)
+
+      for {id, region} <- [{1, "EU"}, {2, "EU"}, {3, "US"}],
+          do: {:ok, _} = Fluss.AppendWriter.append(writer, [id, region])
+
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      partition_ids =
+        admin
+        |> Fluss.Admin.list_partition_infos!(@database, table_name)
+        |> Map.new(&{&1.partition_name, &1.partition_id})
+
+      scanner = Fluss.LogScanner.new!(table)
+
+      assert {:error, %Fluss.Error{}} =
+               Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+
+      offsets = Map.new(partition_ids, fn {_name, id} -> {{id, 0}, Fluss.earliest_offset()} end)
+      :ok = Fluss.LogScanner.subscribe_partition_buckets(scanner, offsets)
+
+      ids_by_partition =
+        for s <- poll_scan_records(scanner, 3),
+            {bucket, rows} <- s.records,
+            row <- rows,
+            reduce: %{} do
+          acc -> Map.update(acc, bucket.partition_id, [row.row.id], &[row.row.id | &1])
+        end
+
+      assert Enum.sort(ids_by_partition[partition_ids["EU"]]) == [1, 2]
+      assert ids_by_partition[partition_ids["US"]] == [3]
+
+      # EU is unsubscribed: only US, resubscribed from the start, is read.
+      :ok = Fluss.LogScanner.unsubscribe_partition(scanner, partition_ids["EU"], 0)
+      {:ok, _} = Fluss.AppendWriter.append(writer, [4, "EU"])
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      :ok =
+        Fluss.LogScanner.subscribe_partition(
+          scanner,
+          partition_ids["US"],
+          0,
+          Fluss.earliest_offset()
+        )
+
+      assert [%{row: %{id: 3}}] = poll_records(scanner, 1)
+
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 1_000)
+      assert_receive {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}}, 5_000
+      refute Enum.any?(records, fn {bucket, _} -> bucket.partition_id == partition_ids["EU"] end)
 
       cleanup_table(admin, table_name)
     end
@@ -594,38 +723,22 @@ defmodule Fluss.Integration.LogTableTest do
     poll_records(scanner, expected_count)
   end
 
-  defp poll_records(scanner, expected_count, timeout_ms \\ 10_000) do
-    deadline = System.monotonic_time(:millisecond) + timeout_ms
-    do_poll(scanner, expected_count, deadline, [])
-  end
-
-  defp do_poll(_scanner, expected_count, _deadline, acc) when length(acc) >= expected_count do
-    acc
-  end
-
-  defp do_poll(scanner, expected_count, deadline, acc) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    if remaining <= 0 do
-      acc
-    else
-      :ok = Fluss.LogScanner.poll(scanner, min(5_000, remaining))
-
-      receive do
-        {:fluss_records, records} ->
-          do_poll(scanner, expected_count, deadline, acc ++ records)
-
-        {:fluss_poll_error, reason} ->
-          IO.warn("poll error during test: #{inspect(reason)}")
-          do_poll(scanner, expected_count, deadline, acc)
-      after
-        min(6_000, remaining) ->
-          acc
-      end
-    end
-  end
-
   defp cleanup_table(admin, table_name) do
     Fluss.Admin.drop_table(admin, @database, table_name, ignore_if_not_exists: true)
+  end
+
+  # Retries `check` for up to 2 s.
+  defp eventually(check, attempts \\ 20) do
+    cond do
+      check.() ->
+        true
+
+      attempts == 0 ->
+        false
+
+      true ->
+        Process.sleep(100)
+        eventually(check, attempts - 1)
+    end
   end
 end

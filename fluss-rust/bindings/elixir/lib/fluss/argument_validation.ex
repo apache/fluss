@@ -47,6 +47,15 @@ defmodule Fluss.ArgumentValidation do
     raise ArgumentError, "expected #{field} to be a list, got: #{inspect(other)}"
   end
 
+  def validate_integer!(value, first..last//_ = range, what) do
+    if is_integer(value) and value in range do
+      value
+    else
+      raise ArgumentError,
+            "expected the #{what} to be an integer in #{first}..#{last}, got: #{inspect(value)}"
+    end
+  end
+
   def validate_keyword!(opts, defaults) when is_list(opts), do: Keyword.validate!(opts, defaults)
 
   def validate_keyword!(opts, _defaults) do
