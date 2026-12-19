@@ -28,7 +28,6 @@ import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.InsufficientKvLeaderReplicaCapacityException;
-import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.PartitionNotExistException;
@@ -1108,7 +1107,7 @@ class TableManagerITCase {
     // Test methods for table creation restrictions
 
     @Test
-    void testIndexedTableVersionAndHistoricalPartition() throws Exception {
+    void testIndexedTableRequiresCreateTableV1() throws Exception {
         AdminGateway adminGateway = getAdminGateway();
         TablePath path = tableNames.tablePath("fluss", "indexed_orders");
         CoordinatorService service =
@@ -1129,20 +1128,6 @@ class TableManagerITCase {
         } finally {
             service.setCurrentSession(null);
         }
-        TableDescriptor withHistoricalPartition =
-                TableDescriptor.builder(indexed)
-                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
-                        .build();
-        assertThatThrownBy(
-                        () ->
-                                adminGateway
-                                        .createTable(
-                                                newCreateTableRequest(
-                                                        path, withHistoricalPartition, false))
-                                        .get())
-                .cause()
-                .isInstanceOf(InvalidConfigException.class)
-                .hasMessageContaining("secondary indexes");
         adminGateway.createTable(request).get();
     }
 

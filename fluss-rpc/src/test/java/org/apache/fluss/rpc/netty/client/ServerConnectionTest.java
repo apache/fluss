@@ -473,32 +473,6 @@ public class ServerConnectionTest {
     }
 
     @Test
-    void testCreateTableVersionCompatibility() throws Exception {
-        ServerConnection connection =
-                new ServerConnection(
-                        bootstrap,
-                        serverNode,
-                        TestingClientMetricGroup.newInstance(),
-                        clientAuthenticator,
-                        null,
-                        null,
-                        null,
-                        (con, ignore) -> {});
-        try {
-            CreateTableRequest request = new CreateTableRequest();
-            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
-            request.setTableJson(new byte[0]);
-            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
-            request.setTableJson(new byte[] {'{'});
-            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
-            connection.validateVersionCompatibility(
-                    ApiKeys.CREATE_TABLE, (short) 1, createTableRequest(true));
-        } finally {
-            connection.close().get();
-        }
-    }
-
-    @Test
     void testRejectBucketCountChangeForOldServer() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
@@ -608,7 +582,10 @@ public class ServerConnectionTest {
         } finally {
             connection.close().get();
         }
+    }
 
+    @Test
+    void testCreateTableVersionCompatibility() throws Exception {
         try (ServerSocket coordinator = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             coordinator.setSoTimeout(10000);
             ServerNode node =
@@ -628,6 +605,15 @@ public class ServerConnectionTest {
                             null,
                             (con, ignored) -> {});
             try {
+                CreateTableRequest request = new CreateTableRequest();
+                admin.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+                request.setTableJson(new byte[0]);
+                admin.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+                request.setTableJson(new byte[] {'{'});
+                admin.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
+                CreateTableRequest indexed = createTableRequest(true);
+                admin.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 1, indexed);
+
                 CreateTableRequest ordinary = createTableRequest(false);
                 CompletableFuture<ApiMessage> result = admin.send(ApiKeys.CREATE_TABLE, ordinary);
                 try (Socket socket = coordinator.accept()) {
@@ -639,20 +625,14 @@ public class ServerConnectionTest {
                             .setApiKey(ApiKeys.CREATE_TABLE.id)
                             .setMinVersion(0)
                             .setMaxVersion(0);
-                    oldServer.respondV0(socket, ApiKeys.API_VERSIONS, versions);
-                    assertThat(
-                                    oldServer.respondV0(
-                                            socket,
-                                            ApiKeys.CREATE_TABLE,
-                                            new CreateTableResponse()))
+                    respondV0(socket, ApiKeys.API_VERSIONS, versions);
+                    assertThat(respondV0(socket, ApiKeys.CREATE_TABLE, new CreateTableResponse()))
                             .isEqualTo(ordinary.toByteArray());
                     assertThat(result.get(10, TimeUnit.SECONDS))
                             .isInstanceOf(CreateTableResponse.class);
                     assertThatThrownBy(
                                     () ->
-                                            admin.send(
-                                                            ApiKeys.CREATE_TABLE,
-                                                            createTableRequest(true))
+                                            admin.send(ApiKeys.CREATE_TABLE, indexed)
                                                     .get(10, TimeUnit.SECONDS))
                             .rootCause()
                             .isInstanceOf(UnsupportedVersionException.class)
@@ -925,28 +905,28 @@ public class ServerConnectionTest {
         }
     }
 
+    private static byte[] respondV0(Socket socket, ApiKeys api, ApiMessage response)
+            throws IOException {
+        DataInputStream input = new DataInputStream(socket.getInputStream());
+        byte[] payload = new byte[input.readInt() - MessageCodec.REQUEST_HEADER_LENGTH];
+        assertThat(input.readShort()).isEqualTo(api.id);
+        assertThat(input.readShort()).isZero();
+        int requestId = input.readInt();
+        input.readFully(payload);
+        socket.getOutputStream()
+                .write(
+                        toByteArray(
+                                MessageCodec.encodeSuccessResponse(
+                                        ByteBufAllocator.DEFAULT, requestId, response)));
+        return payload;
+    }
+
     private static class OldVersionGatewayService extends TestingTabletGatewayService {
         private final short prefixLookupVersion;
         private final AtomicInteger prefixLookups = new AtomicInteger();
 
         private OldVersionGatewayService(short prefixLookupVersion) {
             this.prefixLookupVersion = prefixLookupVersion;
-        }
-
-        private byte[] respondV0(Socket socket, ApiKeys api, ApiMessage response)
-                throws IOException {
-            DataInputStream input = new DataInputStream(socket.getInputStream());
-            byte[] payload = new byte[input.readInt() - MessageCodec.REQUEST_HEADER_LENGTH];
-            assertThat(input.readShort()).isEqualTo(api.id);
-            assertThat(input.readShort()).isZero();
-            int requestId = input.readInt();
-            input.readFully(payload);
-            socket.getOutputStream()
-                    .write(
-                            toByteArray(
-                                    MessageCodec.encodeSuccessResponse(
-                                            ByteBufAllocator.DEFAULT, requestId, response)));
-            return payload;
         }
 
         @Override

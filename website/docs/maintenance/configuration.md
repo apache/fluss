@@ -121,14 +121,14 @@ The logging-related environment options (`env.log.dir`, `env.log.level`, `env.lo
 
 These TabletServer settings control how Fluss reads the committed write-ahead log (WAL) and sends updates to [secondary indexes](../table-design/secondary-indexes.md).
 
-| Key | Default | Type | Description |
+| Option | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `index.replication.reader.threads` | `8` | Integer | Number of reader workers per TabletServer. Limits concurrent cycles that read source buckets and build index updates. Must be positive. |
-| `index.replication.source.max-bytes` | `8mb` | MemorySize | Target size of each read from a source bucket's committed WAL. The first complete batch is always included, even if it exceeds the target. Valid range: 1 to 2147483647 bytes. |
-| `index.replication.sender.threads` | `1` | Integer | Number of workers per TabletServer that dispatch ready `PutIndex` batches. Must be positive. |
-| `index.replication.request.target-bytes` | `1mb` | MemorySize | Soft payload target when combining ready batches into one `PutIndex` RPC. Must be positive. |
-| `index.replication.buffer.max-bytes` | `128mb` | MemorySize | Hard limit per TabletServer for encoded pages under construction, queued or in flight. Must be at least 4096 bytes (one page). |
-| `index.replication.retry-backoff-max` | `10 s` | Duration | Maximum retry delay, from 100 to 2147483647 ms. Delays double from 100 ms with 20% jitter. Set to `100 ms` for a fixed delay without jitter. |
+| `index.replication.reader.threads` | Integer | `8` | Number of reader workers per TabletServer. Limits concurrent cycles that read source buckets and build index updates. Must be positive. |
+| `index.replication.source.max-bytes` | MemorySize | `8mb` | Target size of each read from a source bucket's committed WAL. The first complete batch is always included, even if it exceeds the target. Valid range: 1 to 2147483647 bytes. |
+| `index.replication.sender.threads` | Integer | `1` | Number of workers per TabletServer that dispatch ready `PutIndex` batches. Must be positive. |
+| `index.replication.request.target-bytes` | MemorySize | `1mb` | Soft payload target when combining ready batches into one `PutIndex` RPC. Must be positive. |
+| `index.replication.buffer.max-bytes` | MemorySize | `128mb` | Hard limit per TabletServer for encoded pages under construction, queued or in flight. Must be at least 4096 bytes (one page). |
+| `index.replication.retry-backoff-max` | Duration | `10 s` | Maximum retry delay, from 100 to 2147483647 ms. Delays double from 100 ms with 20% jitter. Set to `100 ms` for a fixed delay without jitter. |
 
 ## Zookeeper
 

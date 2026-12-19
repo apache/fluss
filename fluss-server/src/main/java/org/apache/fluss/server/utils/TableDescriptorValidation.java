@@ -43,7 +43,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
-import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
@@ -585,17 +584,10 @@ public class TableDescriptorValidation {
         if (schema.getIndexes().isEmpty()) {
             return;
         }
-        if (!schema.getPrimaryKey().isPresent()) {
-            throw new InvalidTableException("Secondary indexes require a primary key.");
-        }
         RowType rowType = schema.getRowType();
         for (Schema.Index index : schema.getIndexes()) {
             for (String column : index.getColumnNames()) {
                 int position = rowType.getFieldIndex(column);
-                if (position < 0) {
-                    throw new InvalidTableException(
-                            "Secondary index column '" + column + "' does not exist.");
-                }
                 DataType type = rowType.getTypeAt(position);
                 if (KEY_UNSUPPORTED_TYPES.contains(type.getTypeRoot())) {
                     throw new InvalidTableException(
@@ -605,8 +597,8 @@ public class TableDescriptorValidation {
                                     column, type, KEY_UNSUPPORTED_TYPES));
                 }
             }
-            int indexBucketCount = IndexRegistration.resolveBucketCount(tableDescriptor, index);
-            if (indexBucketCount > maxBucketNum) {
+            Integer indexBucketCount = index.getBucketCount();
+            if (indexBucketCount != null && indexBucketCount > maxBucketNum) {
                 throw new TooManyBucketsException(
                         String.format(
                                 "Bucket count %s for secondary index '%s' exceeds the maximum limit %s.",
