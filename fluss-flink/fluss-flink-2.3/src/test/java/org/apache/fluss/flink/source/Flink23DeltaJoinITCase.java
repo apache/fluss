@@ -28,6 +28,7 @@ import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.types.DataTypes;
 
+import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.ValidationException;
@@ -191,8 +192,8 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
-    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
-        assertSecondaryIndexDeltaJoinPlan(tEnv, tableNames);
+    void testDeltaJoinWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoin(tEnv, tableNames);
     }
 
     @Test
@@ -1101,7 +1102,8 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
-    void testCascadedDeltaJoinPlanWithSecondaryIndex() throws Exception {
+    void testCascadedDeltaJoinWithSecondaryIndex() throws Exception {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
         // Cascaded Delta Join in Flink 2.3 propagates DuplicateChanges.ALLOW only for
         // ONLY_UPDATE_AFTER joins (table.delete.behavior=IGNORE). Using non-prefix PK columns
         // (orders.user_id, users.region_id) ensures reverse lookups must use SYNC secondary
@@ -1115,8 +1117,9 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                         .index("by_user", "user_id")
                         .build();
         String orders = tableNames.tableName("orders");
+        TablePath ordersPath = TablePath.of(DEFAULT_DB, orders);
         createTableWithIndexes(
-                TablePath.of(DEFAULT_DB, orders),
+                ordersPath,
                 TableDescriptor.builder()
                         .schema(orderSchema)
                         .distributedBy(1, "order_id")
@@ -1131,8 +1134,9 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                         .index("by_region", "region_id")
                         .build();
         String users = tableNames.tableName("users");
+        TablePath usersPath = TablePath.of(DEFAULT_DB, users);
         createTableWithIndexes(
-                TablePath.of(DEFAULT_DB, users),
+                usersPath,
                 TableDescriptor.builder()
                         .schema(userSchema)
                         .distributedBy(1, "user_id")
@@ -1158,6 +1162,26 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                                 + "INNER JOIN %s r ON u.region_id = r.region_id",
                         sink, orders, users, regions);
         assertThat(tEnv.explainSql(sql)).contains("DeltaJoin", "round=[1]", "round=[2]");
+
+        TablePath regionsPath = TablePath.of(DEFAULT_DB, regions);
+        TablePath sinkPath = TablePath.of(DEFAULT_DB, sink);
+        writeRows(conn, ordersPath, Collections.singletonList(row(1, 10, 100)), false);
+        writeRows(conn, usersPath, Collections.singletonList(row(10, 1000, 1)), false);
+        writeRows(conn, regionsPath, Collections.singletonList(row(1000, 99)), false);
+
+        JobClient job = tEnv.executeSql(sql).getJobClient().get();
+        try {
+            awaitIntRows(sinkPath, Row.of(1, 10, 10, 1000, 1000, 100, 1, 99));
+
+            writeRows(conn, regionsPath, Collections.singletonList(row(1000, 88)), false);
+            writeRows(conn, ordersPath, Collections.singletonList(row(2, 10, 200)), false);
+            awaitIntRows(
+                    sinkPath,
+                    Row.of(1, 10, 10, 1000, 1000, 100, 1, 88),
+                    Row.of(2, 10, 10, 1000, 1000, 200, 1, 88));
+        } finally {
+            cancelAndWait(job);
+        }
     }
 
     @Test

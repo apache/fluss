@@ -161,8 +161,8 @@ public class Flink22DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
-    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
-        assertSecondaryIndexDeltaJoinPlan(tEnv, tableNames);
+    void testDeltaJoinWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoin(tEnv, tableNames);
     }
 
     @Test

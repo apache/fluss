@@ -21,6 +21,7 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.TableWriter;
 import org.apache.fluss.client.table.writer.UpsertWriter;
@@ -46,10 +47,13 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.CloseableIterator;
 
+import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.test.util.AbstractTestBase;
+import org.apache.flink.types.Row;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -59,6 +63,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,6 +74,7 @@ import java.util.stream.Collectors;
 import static org.apache.fluss.config.ConfigOptions.NoKeyAssigner.ROUND_ROBIN;
 import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignment;
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -228,14 +234,19 @@ public class FlinkTestBase extends AbstractTestBase {
         cluster.waitUntilTableReady(path);
     }
 
-    /** Checks Delta Join planning with synchronous and asynchronous secondary indexes. */
-    protected static void assertSecondaryIndexDeltaJoinPlan(
+    /** Verifies Delta Join execution with SYNC indexes and rejection of ASYNC-only indexes. */
+    protected static void assertSecondaryIndexDeltaJoin(
             TableEnvironment tEnv, TestTableNames tableNames) throws Exception {
+        tEnv.getConfig()
+                .getConfiguration()
+                .setString("table.exec.delta-join.cache-enabled", "false");
         String orders = tableNames.tableName("orders");
         String customers = tableNames.tableName("customers");
         String sink = tableNames.tableName("sink");
-        createTableWithIndexes(
-                TablePath.of(DEFAULT_DB, orders), indexedOrders(IndexVisibility.SYNC));
+        TablePath ordersPath = TablePath.of(DEFAULT_DB, orders);
+        TablePath customersPath = TablePath.of(DEFAULT_DB, customers);
+        TablePath sinkPath = TablePath.of(DEFAULT_DB, sink);
+        createTableWithIndexes(ordersPath, indexedOrders(IndexVisibility.SYNC));
         Schema customerSchema =
                 Schema.newBuilder()
                         .column("c_id", DataTypes.INT())
@@ -246,7 +257,7 @@ public class FlinkTestBase extends AbstractTestBase {
                         .index("by_customer", "c_user_id", "c_region")
                         .build();
         createTableWithIndexes(
-                TablePath.of(DEFAULT_DB, customers),
+                customersPath,
                 TableDescriptor.builder()
                         .schema(customerSchema)
                         .distributedBy(1, "c_id")
@@ -260,8 +271,26 @@ public class FlinkTestBase extends AbstractTestBase {
         String sql =
                 "INSERT INTO %s SELECT o.order_id, c.c_id, o.amount, c.tier FROM %s o "
                         + "INNER JOIN %s c ON o.user_id = c.c_user_id AND o.region = c.c_region";
-        assertThat(tEnv.explainSql(String.format(sql, sink, orders, customers)))
-                .contains("DeltaJoin(joinType=[InnerJoin]");
+        String syncSql = String.format(sql, sink, orders, customers);
+        assertThat(tEnv.explainSql(syncSql)).contains("DeltaJoin(joinType=[InnerJoin]");
+
+        writeRows(conn, ordersPath, Collections.singletonList(row(1, 10, 1, 100)), false);
+        writeRows(conn, customersPath, Collections.singletonList(row(100, 10, 1, 5)), false);
+        JobClient job = tEnv.executeSql(syncSql).getJobClient().get();
+        try {
+            awaitIntRows(sinkPath, Row.of(1, 100, 100, 5));
+
+            writeRows(conn, customersPath, Collections.singletonList(row(101, 10, 1, 7)), false);
+            writeRows(conn, ordersPath, Collections.singletonList(row(2, 10, 1, 200)), false);
+            awaitIntRows(
+                    sinkPath,
+                    Row.of(1, 100, 100, 5),
+                    Row.of(1, 101, 100, 7),
+                    Row.of(2, 100, 200, 5),
+                    Row.of(2, 101, 200, 7));
+        } finally {
+            cancelAndWait(job);
+        }
 
         String asyncOrders = tableNames.tableName("async_orders");
         createTableWithIndexes(
@@ -270,6 +299,43 @@ public class FlinkTestBase extends AbstractTestBase {
         assertThatThrownBy(() -> tEnv.explainSql(asyncSql))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("doesn't support to do delta join optimization");
+    }
+
+    /** Waits for a table of non-null INT columns to contain exactly the expected rows. */
+    protected static void awaitIntRows(TablePath tablePath, Row... expected) {
+        retry(
+                Duration.ofSeconds(60),
+                () -> {
+                    List<Row> rows = new ArrayList<>();
+                    try (Table table = conn.getTable(tablePath);
+                            BatchScanner scanner = table.newScan().createBatchScanner()) {
+                        while (true) {
+                            try (CloseableIterator<InternalRow> batch =
+                                    scanner.pollBatch(Duration.ofSeconds(5))) {
+                                if (batch == null) {
+                                    break;
+                                }
+                                while (batch.hasNext()) {
+                                    InternalRow record = batch.next();
+                                    Row result = new Row(record.getFieldCount());
+                                    for (int i = 0; i < result.getArity(); i++) {
+                                        result.setField(i, record.getInt(i));
+                                    }
+                                    rows.add(result);
+                                }
+                            }
+                        }
+                    }
+                    assertThat(rows).containsExactlyInAnyOrder(expected);
+                });
+    }
+
+    /** Cancels the job and waits for a globally terminal state. */
+    protected static void cancelAndWait(JobClient job) {
+        job.cancel();
+        retry(
+                Duration.ofSeconds(30),
+                () -> assertThat(job.getJobStatus().get().isGloballyTerminalState()).isTrue());
     }
 
     private static TableDescriptor indexedOrders(IndexVisibility visibility) {
