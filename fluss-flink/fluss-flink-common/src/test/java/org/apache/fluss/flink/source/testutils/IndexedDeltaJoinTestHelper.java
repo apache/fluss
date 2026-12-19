@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.source.testutils;
 
 import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
@@ -225,12 +226,18 @@ public final class IndexedDeltaJoinTestHelper {
     public void recover(File directory) throws Throwable {
         JobClient job = startWithSnapshots();
         Row initial = Row.of(1, 1, 10, 10);
-        Row incremental = Row.of(2, 2, 20, 21);
+        Row incremental = Row.of(2, 2, 22, 23);
         String savepoint;
         try {
             awaitRows(initial);
             write(orders, 2, 20);
             write(customers, 2, 21);
+            awaitRows(initial, Row.of(2, 2, 20, 21));
+            // Advance both inputs past id=2 before the savepoint so neither side has an in-flight
+            // id=2 record left to emit after recovery.
+            write(orders, 2, 22);
+            awaitRows(initial, Row.of(2, 2, 22, 21));
+            write(customers, 2, 23);
             awaitRows(initial, incremental);
             savepoint =
                     job.stopWithSavepoint(
@@ -343,7 +350,9 @@ public final class IndexedDeltaJoinTestHelper {
             InternalRow record,
             Executable assertions)
             throws Throwable {
-        try (Table table = conn.getTable(path)) {
+        try (Connection stalledConnection =
+                        ConnectionFactory.createConnection(conn.getConfiguration());
+                Table table = stalledConnection.getTable(path)) {
             TableInfo info = table.getTableInfo();
             long targetId =
                     cluster.getZooKeeperClient()

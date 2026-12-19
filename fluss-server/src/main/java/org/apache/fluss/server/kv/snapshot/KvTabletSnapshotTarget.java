@@ -40,6 +40,7 @@ import java.io.IOException;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Executor;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -70,7 +71,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
     private final FileSystem remoteFileSystem;
     private final SequenceIDCounter snapshotIdCounter;
     private final Supplier<TabletState> tabletStateSupplier;
-    private final Consumer<Long> updateMinRetainOffset;
+    private final BiConsumer<Long, Long> updateMinRetainOffset;
     private final LongSupplier syncIndexAckedOffset;
     private final int bucketLeaderEpoch;
     private final Supplier<Integer> coordinatorEpochSupplier;
@@ -110,7 +111,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
                 cancelStreamRegistry,
                 snapshotIdCounter,
                 tabletStateSupplier,
-                updateMinRetainOffset,
+                (offset, retainOffset) -> updateMinRetainOffset.accept(retainOffset),
                 () -> -1L,
                 bucketLeaderEpoch,
                 coordinatorEpochSupplier,
@@ -129,7 +130,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
             CloseableRegistry cancelStreamRegistry,
             SequenceIDCounter snapshotIdCounter,
             Supplier<TabletState> tabletStateSupplier,
-            Consumer<Long> updateMinRetainOffset,
+            BiConsumer<Long, Long> updateMinRetainOffset,
             LongSupplier syncIndexAckedOffset,
             int bucketLeaderEpoch,
             Supplier<Integer> coordinatorEpochSupplier,
@@ -341,7 +342,7 @@ public class KvTabletSnapshotTarget implements PeriodicSnapshotManager.SnapshotT
         try {
             logOffsetOfLatestSnapshot = flushedLogOffset;
             snapshotSize = size;
-            updateMinRetainOffset.accept(retainOffset);
+            updateMinRetainOffset.accept(flushedLogOffset, retainOffset);
         } finally {
             rocksIncrementalSnapshot.notifySnapshotComplete(snapshotId);
         }

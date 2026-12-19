@@ -276,7 +276,7 @@ class KvSnapshotConcurrencyTest {
                             cancelRegistry,
                             new TestingSequenceIDCounter(new AtomicLong(1)),
                             tablet::getTabletState,
-                            ignored -> {},
+                            (offset, retainOffset) -> {},
                             () -> -1L,
                             1,
                             () -> 1,
