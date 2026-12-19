@@ -21,6 +21,7 @@ Complete API reference for the Fluss Rust client.
 | `writer_dynamic_create_partition_enabled` | `bool`     | `true`             | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PartitionNotExists` |
 | `scanner_remote_log_prefetch_num`     | `usize`         | `4`                | Number of remote log segments to prefetch                                            |
 | `remote_file_download_thread_num`     | `usize`         | `3`                | Number of threads for remote log downloads                                           |
+| `filesystem_security_token_renewal_backoff_ms` | `u64` | `30000`            | Positive retry delay in milliseconds after a filesystem token renewal fails. Before the first token arrives, retriable failures wait at most 5 seconds. The CLI and deserializer also accept `client.filesystem.security.token.renewal.backoff` in milliseconds. |
 | `scanner_remote_log_read_concurrency` | `usize`         | `4`                | Streaming read concurrency within a remote log file                                  |
 | `scanner_io_tmp_dir`                  | `Option<String>` | `None`            | Parent for remote log downloads; `None` uses the OS temporary directory plus `/fluss`              |
 | `scanner_log_max_poll_records`        | `usize`         | `500`              | Maximum number of records returned in a single poll()                                |
