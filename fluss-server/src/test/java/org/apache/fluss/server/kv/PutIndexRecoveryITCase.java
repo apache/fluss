@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
@@ -28,17 +29,27 @@ import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.messages.PutIndexRequest;
 import org.apache.fluss.rpc.messages.PutIndexResponse;
+import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.replica.fetcher.InitialFetchStatus;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.utils.ByteArraySlice;
 
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.indexBatch;
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.indexKey;
@@ -58,6 +69,16 @@ public class PutIndexRecoveryITCase {
                     .setClusterConf(
                             new Configuration()
                                     .set(ConfigOptions.DEFAULT_REPLICATION_FACTOR, 3)
+                                    .set(
+                                            ConfigOptions.LOG_SEGMENT_FILE_SIZE,
+                                            MemorySize.parse("100b"))
+                                    .set(
+                                            ConfigOptions.REMOTE_LOG_TASK_INTERVAL_DURATION,
+                                            Duration.ofSeconds(1))
+                                    .set(ConfigOptions.TABLE_TIERED_LOG_LOCAL_SEGMENTS, 1)
+                                    .set(
+                                            ConfigOptions.LOG_REPLICA_MAX_LAG_TIME,
+                                            Duration.ofSeconds(5))
                                     .set(ConfigOptions.KV_SNAPSHOT_INTERVAL, Duration.ofHours(1)))
                     .build();
 
@@ -78,30 +99,29 @@ public class PutIndexRecoveryITCase {
                         false);
         TableBucket targetBucket = new TableBucket(indexTable.getTableId(), 0);
         FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(targetBucket);
-        assertThat(FLUSS_CLUSTER_EXTENSION.waitLeaderAndIsrReady(targetBucket).isr()).hasSize(3);
+        LeaderAndIsr initial = FLUSS_CLUSTER_EXTENSION.waitLeaderAndIsrReady(targetBucket);
+        assertThat(initial.isr()).hasSize(3);
         Replica leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(targetBucket);
+        if (snapshot) {
+            recoverFromSnapshot(indexTable, targetBucket, initial, leader);
+            return;
+        }
         BinaryRow row = compactedRow(indexTable.getRowType(), new Object[] {7, 1});
         byte[] key = indexKey(indexTable, row);
         byte[] insert = indexBatch(key, row);
         put(indexTable, targetBucket, 5, insert);
         long firstEnd = leader.getLocalLogEndOffset();
         assertThat(leader.getLogHighWatermark()).isEqualTo(firstEnd);
-        if (snapshot) {
-            assertThat(FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(targetBucket).getLogOffset())
-                    .isEqualTo(firstEnd);
-        }
         byte[] delete = indexBatch(key, null);
         put(indexTable, targetBucket, 6, delete);
         put(indexTable, targetBucket, 7, delete);
         long logEndOffset = leader.getLocalLogEndOffset();
         assertThat(leader.getLogHighWatermark()).isEqualTo(logEndOffset);
-        if (!snapshot) {
-            assertThat(
-                            FLUSS_CLUSTER_EXTENSION
-                                    .getZooKeeperClient()
-                                    .getTableBucketLatestSnapshot(targetBucket))
-                    .isEmpty();
-        }
+        assertThat(
+                        FLUSS_CLUSTER_EXTENSION
+                                .getZooKeeperClient()
+                                .getTableBucketLatestSnapshot(targetBucket))
+                .isEmpty();
         int stoppedServer = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(targetBucket);
         FLUSS_CLUSTER_EXTENSION.stopTabletServer(stoppedServer);
         try {
@@ -111,14 +131,8 @@ public class PutIndexRecoveryITCase {
                     "index leader promotion");
             Replica promoted = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(targetBucket);
             KvTablet kvTablet = promoted.getKvTablet();
-            SystemKvCodec codec = new SystemKvCodec(KvValueLayout.PLAIN);
-            byte[] progressKey = progressKey(codec, SystemKvCodec.NO_PARTITION_ID);
-            byte[] progress = kvTablet.getRocksDBKv().get(progressKey);
+            assertProgress(kvTablet, 7L);
             byte[] physicalKey = KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, key);
-            assertThat(
-                            codec.decodeValue(KvNamespace.INDEX_PROGRESS, progressKey, progress)
-                                    .getLong(SystemKvCodec.INDEX_PROGRESS_OFFSET_FIELD_INDEX))
-                    .isEqualTo(7L);
             assertThat(kvTablet.getRocksDBKv().get(physicalKey)).isNull();
             put(indexTable, targetBucket, 5, insert);
             assertThat(promoted.getLocalLogEndOffset()).isEqualTo(logEndOffset);
@@ -129,18 +143,150 @@ public class PutIndexRecoveryITCase {
         }
     }
 
+    private static void recoverFromSnapshot(
+            IndexTableInfo indexTable,
+            TableBucket targetBucket,
+            LeaderAndIsr initial,
+            Replica leader)
+            throws Exception {
+        FlussClusterExtension cluster = FLUSS_CLUSTER_EXTENSION;
+        int followerToPromote =
+                initial.isr().stream()
+                        .filter(id -> id != initial.leader())
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        ReplicaManager manager = cluster.getTabletServerById(followerToPromote).getReplicaManager();
+        Replica follower = manager.getReplicaOrException(targetBucket);
+        BinaryRow before = compactedRow(indexTable.getRowType(), new Object[] {7, 1});
+        BinaryRow after = compactedRow(indexTable.getRowType(), new Object[] {8, 1});
+        BinaryRow deleted = compactedRow(indexTable.getRowType(), new Object[] {7, 2});
+        BinaryRow inserted = compactedRow(indexTable.getRowType(), new Object[] {7, 3});
+        BinaryRow retained = compactedRow(indexTable.getRowType(), new Object[] {7, 4});
+        byte[] oldKey = indexKey(indexTable, before);
+        byte[] newKey = indexKey(indexTable, after);
+        byte[] k2 = indexKey(indexTable, deleted);
+        byte[] k3 = indexKey(indexTable, inserted);
+        byte[] k4 = indexKey(indexTable, retained);
+        long expectedFence = 7L;
+        LogTablet leaderLog = leader.getLogTablet();
+        manager.getReplicaFetcherManager()
+                .removeFetcherForBuckets(Collections.singleton(targetBucket));
+        long pausedFollowerOffset = follower.getLocalLogEndOffset();
+        long kvSnapshotOffset;
+        try {
+            put(indexTable, targetBucket, 1, indexBatch(k4, retained));
+            put(indexTable, targetBucket, 2, indexBatch(oldKey, before));
+            put(indexTable, targetBucket, 3, indexBatch(k2, deleted));
+            kvSnapshotOffset = cluster.triggerAndWaitSnapshot(targetBucket).getLogOffset();
+            assertThat(kvSnapshotOffset)
+                    .isGreaterThan(pausedFollowerOffset)
+                    .isEqualTo(leader.getLocalLogEndOffset());
+            leaderLog.roll(Optional.empty());
+            put(indexTable, targetBucket, 4, indexBatch(oldKey, null));
+            put(indexTable, targetBucket, 5, indexBatch(newKey, after));
+            leaderLog.roll(Optional.empty());
+            put(indexTable, targetBucket, 6, indexBatch(k2, null));
+            leaderLog.roll(Optional.empty());
+            put(indexTable, targetBucket, expectedFence, indexBatch(k3, inserted));
+            leaderLog.roll(Optional.empty());
+            cluster.waitUntilSomeLogSegmentsCopyToRemote(targetBucket);
+            waitUntil(
+                    () ->
+                            leaderLog.canFetchFromRemoteLog(pausedFollowerOffset)
+                                    && leaderLog.localLogStartOffset() > pausedFollowerOffset,
+                    Duration.ofMinutes(2),
+                    "tier and evict WAL at the paused follower offset");
+        } finally {
+            manager.getReplicaFetcherManager()
+                    .addFetcherForBuckets(
+                            Collections.singletonMap(
+                                    targetBucket,
+                                    new InitialFetchStatus(
+                                            indexTable.getTableId(),
+                                            indexTable.getTablePath(),
+                                            initial.leader(),
+                                            pausedFollowerOffset)));
+        }
+        cluster.waitUntilReplicaExpandToIsr(targetBucket, followerToPromote);
+        Replica recoveredReplica =
+                cluster.waitAndGetFollowerReplica(targetBucket, followerToPromote);
+        assertThat(recoveredReplica.getLogTablet().localLogStartOffset())
+                .isGreaterThan(pausedFollowerOffset);
+        long end = leader.getLocalLogEndOffset();
+        assertThat(recoveredReplica.getLocalLogEndOffset()).isEqualTo(end);
+        int otherFollower =
+                initial.isr().stream()
+                        .filter(id -> id != initial.leader() && id != followerToPromote)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        try {
+            cluster.stopTabletServer(otherFollower);
+            cluster.stopTabletServer(initial.leader());
+            waitUntil(
+                    () ->
+                            cluster.waitAndGetLeader(targetBucket) == followerToPromote
+                                    && recoveredReplica.isLeader(),
+                    Duration.ofMinutes(1),
+                    "promote recovered index follower");
+            byte[] physicalK3 = KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, k3);
+            List<ByteArraySlice> values =
+                    recoveredReplica.lookups(
+                            Arrays.asList(
+                                    KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, k4),
+                                    KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, oldKey),
+                                    KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, newKey),
+                                    KvKeyLayout.NAMESPACED.encode(KvNamespace.DATA, k2),
+                                    physicalK3));
+            assertThat(values.get(0)).isNotNull();
+            assertThat(values.get(1)).isNull();
+            assertThat(values.get(2)).isNotNull();
+            assertThat(values.get(3)).isNull();
+            assertThat(values.get(4)).isNotNull();
+            byte[] original = values.get(4).toByteArray();
+            assertProgress(recoveredReplica.getKvTablet(), expectedFence);
+            assertThat(recoveredReplica.getLocalLogEndOffset()).isEqualTo(end);
+            put(indexTable, followerToPromote, expectedFence, indexBatch(k3, null));
+            assertThat(recoveredReplica.getLocalLogEndOffset()).isEqualTo(end);
+            assertThat(
+                            recoveredReplica
+                                    .lookups(Collections.singletonList(physicalK3))
+                                    .get(0)
+                                    .toByteArray())
+                    .isEqualTo(original);
+        } finally {
+            cluster.startTabletServer(initial.leader());
+            cluster.startTabletServer(otherFollower);
+            cluster.waitUntilReplicaExpandToIsr(targetBucket, initial.leader());
+            cluster.waitUntilReplicaExpandToIsr(targetBucket, otherFollower);
+        }
+    }
+
+    private static void assertProgress(KvTablet tablet, long expectedFence) throws Exception {
+        SystemKvCodec codec = new SystemKvCodec(KvValueLayout.PLAIN);
+        byte[] key = progressKey(codec, SystemKvCodec.NO_PARTITION_ID);
+        byte[] progress = tablet.getRocksDBKv().get(key);
+        assertThat(
+                        codec.decodeValue(KvNamespace.INDEX_PROGRESS, key, progress)
+                                .getLong(SystemKvCodec.INDEX_PROGRESS_OFFSET_FIELD_INDEX))
+                .isEqualTo(expectedFence);
+    }
+
     private static void put(
             IndexTableInfo indexTable, TableBucket targetBucket, long offset, byte[] payload)
+            throws Exception {
+        put(indexTable, FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(targetBucket), offset, payload);
+    }
+
+    private static void put(IndexTableInfo indexTable, int server, long offset, byte[] payload)
             throws Exception {
         PutIndexRequest request =
                 putIndexRequest(
                         indexTable.getMainTableId(), indexTable.getTableId(), offset, payload);
         PutIndexResponse response =
                 FLUSS_CLUSTER_EXTENSION
-                        .newTabletServerClientForNode(
-                                FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(targetBucket))
+                        .newTabletServerClientForNode(server)
                         .putIndex(request)
-                        .get();
+                        .get(60, TimeUnit.SECONDS);
         assertThat(response.getBucketsRespsCount()).isOne();
         assertThat(response.getBucketsRespAt(0).hasErrorCode()).as(response.toString()).isFalse();
     }

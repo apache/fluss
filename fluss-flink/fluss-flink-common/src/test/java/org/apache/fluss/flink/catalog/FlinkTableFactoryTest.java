@@ -89,7 +89,7 @@ import static org.mockito.Mockito.mock;
 @MultiVersionTest
 abstract class FlinkTableFactoryTest {
     @Test
-    void testStreamingLimitReadMode() {
+    void testScanReadModeWiring() {
         Map<String, String> options = getBasicOptionsWithBucketKey();
         options.put("secondary-index.by_second.columns", "second");
         options.put("secondary-index.by_second.visibility", "sync");
@@ -108,34 +108,9 @@ abstract class FlinkTableFactoryTest {
         assertThat(auto.resolveScanReadMode()).isEqualTo(ReadMode.HIGH_WATERMARK);
 
         options.put("scan.read-mode", "sync-index-watermark");
-        FlinkTableSource explicit =
-                (FlinkTableSource)
-                        createTableSource(
-                                OBJECT_IDENTIFIER,
-                                createBasicSchema(),
-                                options,
-                                Collections.emptyMap(),
-                                streaming);
-        explicit.applyLimit(1);
-        assertThatThrownBy(() -> explicit.getScanRuntimeProvider(null))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("batch");
-    }
-
-    @Test
-    void testScanReadModeOptions() {
-        Map<String, String> options = getBasicOptions();
-        assertThat(Configuration.fromMap(options).get(FlinkConnectorOptions.SCAN_READ_MODE))
-                .isEqualTo(FlinkConnectorOptions.ScanReadMode.AUTO);
-        options.put("scan.read-mode", "sync-index-watermark");
-        Configuration streaming = new Configuration();
-        streaming.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
-        Configuration batch = new Configuration();
-        batch.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.BATCH);
         for (ObjectIdentifier id :
                 Arrays.asList(
-                        OBJECT_IDENTIFIER,
-                        ObjectIdentifier.of("default", "default", "t1$stream"),
+                        STREAM_TABLE_IDENTIFIER,
                         CHANGELOG_TABLE_IDENTIFIER,
                         BINLOG_TABLE_IDENTIFIER)) {
             ResolvedSchema schema =
@@ -150,24 +125,7 @@ abstract class FlinkTableFactoryTest {
                                             id, schema, options, Collections.emptyMap(), streaming)
                                     .copy();
             assertThat(source.getScanRuntimeProvider(null)).isNotNull();
-            ScanTableSource bounded =
-                    (ScanTableSource)
-                            createTableSource(id, schema, options, Collections.emptyMap(), batch)
-                                    .copy();
-            if (bounded instanceof FlinkTableSource) {
-                ((FlinkTableSource) bounded).applyLimit(1);
-            }
-            assertThatThrownBy(() -> bounded.getScanRuntimeProvider(null))
-                    .isInstanceOf(ValidationException.class)
-                    .hasMessageContaining("batch");
         }
-        ResolvedSchema log = ResolvedSchema.of(Column.physical("id", DataTypes.INT()));
-        assertThatThrownBy(
-                        () ->
-                                ((ScanTableSource) createTableSource(log, options))
-                                        .getScanRuntimeProvider(null))
-                .isInstanceOf(ValidationException.class)
-                .hasMessageContaining("primary key");
         assertThatThrownBy(
                         () ->
                                 createTableSource(

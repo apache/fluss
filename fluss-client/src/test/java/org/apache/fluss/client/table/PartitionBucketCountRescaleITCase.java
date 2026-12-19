@@ -33,6 +33,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -46,7 +47,11 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.IndexRegistration;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -89,6 +94,104 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
     private static final List<String> OLD_NEW_PARTITIONS = Arrays.asList("old", "new");
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testDefaultIndexBucketCountSurvivesMainTableRescale() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "index_rescale");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .column("year", DataTypes.STRING())
+                        .primaryKey("id", "year")
+                        .index("idx_name", "name")
+                        .build();
+        admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        TableAssignment buckets =
+                TableAssignment.builder()
+                        .add(0, BucketAssignment.of(0))
+                        .add(1, BucketAssignment.of(1))
+                        .build();
+        long tableId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                TableDescriptor.builder()
+                                        .schema(schema)
+                                        .distributedBy(2, "id")
+                                        .partitionedBy("year")
+                                        .build()
+                                        .withReplicationFactor(1),
+                                null,
+                                Collections.singletonMap("idx_name", buckets),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        ZooKeeperClient zkClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        IndexRegistration index = zkClient.getIndexRegistrations(path, schema).get("idx_name");
+        assertThat(index.getBucketCount()).isEqualTo(2);
+        waitAllReplicasReady(index.getIndexTableId(), 2);
+        admin.createPartition(path, newPartitionSpec("year", "2023"), false).get();
+        long oldPartition = FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(path, 1).get("2023");
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            Lookuper reader = table.newLookup().lookupBy("name").createLookuper();
+            writer.upsert(row(1, "Alice", "2023")).get(30, TimeUnit.SECONDS);
+            assertIndexedRow(reader, schema, 1, "Alice", "2023");
+            admin.alterTable(
+                            path,
+                            Collections.singletonList(TableChange.modifyBucketCount(5)),
+                            false)
+                    .get();
+            assertThat(admin.getTableInfo(path).get().getNumBuckets()).isEqualTo(5);
+            assertThat(
+                            zkClient.getIndexRegistrations(path, schema)
+                                    .get("idx_name")
+                                    .getBucketCount())
+                    .isEqualTo(2);
+            admin.createPartition(path, newPartitionSpec("year", "2024"), false).get();
+            long newPartition =
+                    FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsCreated(path, 2).get("2024");
+            assertThat(admin.listPartitionInfos(path).get())
+                    .extracting(PartitionInfo::getBucketCount)
+                    .containsExactlyInAnyOrder(2, 5);
+            writer.upsert(row(2, "Bob", "2024")).get(30, TimeUnit.SECONDS);
+            assertIndexedRow(reader, schema, 2, "Bob", "2024");
+
+            for (int server = 0; server < 3; server++) {
+                FLUSS_CLUSTER_EXTENSION.restartTabletServer(server, new Configuration());
+                for (int bucket = 0; bucket < 5; bucket++) {
+                    FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(
+                            new TableBucket(tableId, newPartition, bucket));
+                    if (bucket < 2) {
+                        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(
+                                new TableBucket(tableId, oldPartition, bucket));
+                    }
+                }
+                waitAllReplicasReady(index.getIndexTableId(), 2);
+            }
+        }
+        try (Connection fresh = ConnectionFactory.createConnection(clientConf);
+                Table table = fresh.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            Lookuper reader = table.newLookup().lookupBy("name").createLookuper();
+            writer.upsert(row(1, "Alice-updated", "2023"));
+            writer.upsert(row(2, "Bob-updated", "2024"));
+            writer.flush();
+            assertIndexedRow(reader, schema, 1, "Alice-updated", "2023");
+            assertIndexedRow(reader, schema, 2, "Bob-updated", "2024");
+        }
+        assertThat(zkClient.getIndexRegistrations(path, schema).get("idx_name").getBucketCount())
+                .isEqualTo(2);
+    }
+
+    private static void assertIndexedRow(
+            Lookuper reader, Schema schema, int id, String name, String year) throws Exception {
+        List<InternalRow> rows = reader.lookup(row(name)).get(30, TimeUnit.SECONDS).getRowList();
+        assertThat(rows).hasSize(1);
+        assertThatRow(rows.get(0)).withSchema(schema.getRowType()).isEqualTo(row(id, name, year));
+    }
 
     @Test
     void testCoordinatorReloadsLegacyPartitionCountAtEpochZero() throws Exception {

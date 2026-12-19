@@ -24,9 +24,11 @@ import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.FlussAdmin;
 import org.apache.fluss.client.admin.KvSnapshotLease;
 import org.apache.fluss.client.admin.OffsetSpec;
+import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.cluster.rebalance.ServerTag;
 import org.apache.fluss.config.ConfigOptions;
@@ -41,6 +43,7 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -78,9 +81,13 @@ import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.security.acl.ResourceFilter;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Lists;
 import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.assertj.core.api.ThrowableAssert;
@@ -101,6 +108,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.config.ConfigOptions.DATALAKE_FORMAT;
 import static org.apache.fluss.record.TestData.DATA1;
@@ -698,6 +706,85 @@ public class FlussAuthorizationITCase {
         // test 3: one table has write permission, the other doesn't have permission
         InitWriterResponse response = tabletServerGateway.initWriter(request).get();
         assertThat(response.getWriterId()).isGreaterThanOrEqualTo(0);
+    }
+
+    @Test
+    void testIndexTableReadInheritsMainTablePermission() throws Exception {
+        TablePath mainTable = tableNames.tablePath("test_db_1", "indexed_acl_table");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("name", DataTypes.STRING())
+                        .primaryKey("id")
+                        .index("idx_name", "name")
+                        .build();
+        TableAssignment buckets = TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        long mainId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getMetadataManager()
+                        .createTableWithIndexes(
+                                mainTable,
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                TableDescriptor.builder()
+                                        .schema(schema)
+                                        .distributedBy(1, "id")
+                                        .build()
+                                        .withReplicationFactor(1),
+                                buckets,
+                                Collections.singletonMap("idx_name", buckets),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        long indexId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getIndexRegistrations(mainTable, schema)
+                        .get("idx_name")
+                        .getIndexTableId();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(new TableBucket(mainId, 0));
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(new TableBucket(indexId, 0));
+        try (Table table = rootConn.getTable(mainTable)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, "alice")).get(30, TimeUnit.SECONDS);
+            Lookuper lookuper = table.newLookup().lookupBy("name").createLookuper();
+            assertThat(lookuper.lookup(row("alice")).get(30, TimeUnit.SECONDS).getRowList())
+                    .hasSize(1);
+        }
+        Resource resource = Resource.table(mainTable);
+        List<AclBinding> acl =
+                Collections.singletonList(
+                        new AclBinding(
+                                resource,
+                                new AccessControlEntry(
+                                        guestPrincipal,
+                                        WILD_CARD_HOST,
+                                        READ,
+                                        PermissionType.ALLOW)));
+        rootAdmin.createAcls(acl).all().get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(acl, true);
+        try (Table table = guestConn.getTable(mainTable)) {
+            Lookuper lookuper = table.newLookup().lookupBy("name").createLookuper();
+            assertThat(lookuper.lookup(row("alice")).get(30, TimeUnit.SECONDS).getRowList())
+                    .hasSize(1);
+            rootAdmin
+                    .dropAcls(
+                            Collections.singletonList(
+                                    new AclBindingFilter(
+                                            new ResourceFilter(
+                                                    resource.getType(), resource.getName()),
+                                            new AccessControlEntryFilter(
+                                                    guestPrincipal,
+                                                    WILD_CARD_HOST,
+                                                    READ,
+                                                    PermissionType.ALLOW))))
+                    .all()
+                    .get();
+            FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(acl, false);
+            assertThatThrownBy(() -> lookuper.lookup(row("absent")).get(30, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(AuthorizationException.class)
+                    .hasMessageContaining(mainTable.getTableName())
+                    .hasMessageContaining(mainTable.getDatabaseName());
+        }
     }
 
     @Test
