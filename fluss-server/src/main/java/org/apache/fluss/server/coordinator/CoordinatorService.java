@@ -48,6 +48,7 @@ import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.TieringStats;
@@ -60,6 +61,7 @@ import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -173,6 +175,7 @@ import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
@@ -222,6 +225,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.TableBucketAndManifest;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.CoordinatorAddress;
+import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
@@ -734,6 +738,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             }
         }
 
+        if (!tableDescriptor.getSchema().getIndexes().isEmpty()
+                && currentApiVersion() < ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION) {
+            throw new UnsupportedVersionException(
+                    "Creating tables with secondary indexes requires CREATE_TABLE version "
+                            + ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
+                            + " or newer.");
+        }
+
         LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer =
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();
 
@@ -850,23 +862,32 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         // to avoid orphaned lake tables when validation fails
         metadataManager.validateTableDescriptor(tablePath, tableDescriptor);
 
+        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
+            return;
+        }
+
         // the distribution and bucket count must be set now
         //noinspection OptionalGetWithoutIsPresent
         int bucketCount = tableDescriptor.getTableDistribution().get().getBucketCount().get();
         long newKvLeaderReplicaCount = getNewKvLeaderReplicaCount(tableDescriptor);
 
-        // first, generate the assignment
+        int replicaFactor = tableDescriptor.getReplicationFactor();
+        TabletServerInfo[] servers = metadataCache.getLiveServers();
         TableAssignment tableAssignment = null;
-        // only when it's no partitioned table do we generate the assignment for it
         if (!tableDescriptor.isPartitioned()) {
-            // the replication factor must be set now
-            int replicaFactor = tableDescriptor.getReplicationFactor();
-            TabletServerInfo[] servers = metadataCache.getLiveServers();
             tableAssignment = generateAssignment(bucketCount, replicaFactor, servers);
         }
 
-        if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
-            return;
+        List<Schema.Index> indexes = tableDescriptor.getSchema().getIndexes();
+        Map<String, TableAssignment> indexAssignmentsByName =
+                indexes.isEmpty() ? Collections.emptyMap() : new HashMap<>();
+        for (Schema.Index index : indexes) {
+            indexAssignmentsByName.put(
+                    index.getIndexName(),
+                    generateAssignment(
+                            IndexRegistration.resolveBucketCount(tableDescriptor, index),
+                            replicaFactor,
+                            servers));
         }
 
         replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
@@ -899,8 +920,21 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         // then create table;
         long tableId =
-                metadataManager.createTable(
-                        tablePath, remoteDataDir, tableDescriptor, tableAssignment, ignoreIfExists);
+                indexes.isEmpty()
+                        ? metadataManager.createTable(
+                                tablePath,
+                                remoteDataDir,
+                                tableDescriptor,
+                                tableAssignment,
+                                ignoreIfExists)
+                        : metadataManager.createTableWithIndexes(
+                                tablePath,
+                                remoteDataDir,
+                                tableDescriptor,
+                                tableAssignment,
+                                indexAssignmentsByName,
+                                coordinatorZkVersionSupplier.get(),
+                                ignoreIfExists);
         if (tableId >= 0 && isHistoricalPartitionEnabled(tableDescriptor)) {
             try {
                 createHistoricalPartition(tablePath, tableId, tableDescriptor);
@@ -1044,12 +1078,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         if (!tableDescriptor.hasPrimaryKey()) {
             return 0;
         }
-        if (tableDescriptor.isPartitioned() && !isHistoricalPartitionEnabled(tableDescriptor)) {
-            return 0;
+        long count = 0;
+        if (!tableDescriptor.isPartitioned() || isHistoricalPartitionEnabled(tableDescriptor)) {
+            count = tableDescriptor.getTableDistribution().get().getBucketCount().get();
         }
-        // the distribution and bucket count must be set now
-        //noinspection OptionalGetWithoutIsPresent
-        return tableDescriptor.getTableDistribution().get().getBucketCount().get();
+        for (Schema.Index index : tableDescriptor.getSchema().getIndexes()) {
+            count += IndexRegistration.resolveBucketCount(tableDescriptor, index);
+        }
+        return count;
     }
 
     @Override

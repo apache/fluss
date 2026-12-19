@@ -117,6 +117,19 @@ The logging-related environment options (`env.log.dir`, `env.log.level`, `env.lo
 | server.historical-partition.lookup-cache.max-disk-ratio | Double | 0.10            | The maximum fraction of the volume containing the first available data directory used by historical lookup files. All tables share one disk budget, with eviction at file granularity. The valid range is (0.0, 1.0]. This configuration can be updated dynamically. |
 | server.historical-partition.lookuper-cache.expire-after-access | Duration | 3 h             | Idle expiration for historical table lookupers and their shared file cache. Each cache tracks access independently. Replaces Paimon's table-level `lookup.cache-file-retention` for historical lookups. Dynamic changes apply to both caches without replacing active lookupers. |
 
+## Index Replication
+
+These TabletServer settings control how Fluss reads the committed write-ahead log (WAL) and sends updates to [secondary indexes](../table-design/secondary-indexes.md).
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `index.replication.reader.threads` | Integer | `8` | Number of reader workers per TabletServer. Limits concurrent cycles that read source buckets and build index updates. Must be positive. |
+| `index.replication.source.max-bytes` | MemorySize | `8mb` | Target size of each read from a source bucket's committed WAL. The first complete batch is always included, even if it exceeds the target. Valid range: 1 to 2147483647 bytes. |
+| `index.replication.sender.threads` | Integer | `1` | Number of workers per TabletServer that dispatch ready `PutIndex` batches. Must be positive. |
+| `index.replication.request.target-bytes` | MemorySize | `1mb` | Soft payload target when combining ready batches into one `PutIndex` RPC. Must be positive. |
+| `index.replication.buffer.max-bytes` | MemorySize | `128mb` | Hard limit per TabletServer for encoded pages under construction, queued or in flight. Must be at least 4096 bytes (one page). |
+| `index.replication.retry-backoff-max` | Duration | `10 s` | Maximum retry delay, from 100 to 2147483647 ms. Delays double from 100 ms with 20% jitter. Set to `100 ms` for a fixed delay without jitter. |
+
 ## Zookeeper
 
 | Option                                          | Type     | Default | Description                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -459,7 +472,13 @@ exponential growth, preserves the longest active deadline when several failures 
 bucket, and remains subject to `client.writer.retries`. Setting `client.writer.retry-backoff` to `0`
 restores immediate retry behavior.
 
-## Client lookup retry backoff
+## Client lookup
+
+| Key | Default | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `client.lookup.secondary-index.max-candidates` | `1024` | Integer | Maximum first-hop candidates per secondary index lookup after filtering locally tombstoned partitions and before deduplication and main-table validation. Must be positive. Exceeding the limit raises `LookupLimitExceededException` without returning partial results. |
+
+### Client lookup retry backoff
 
 | Key | Default | Type | Description |
 | :--- | :--- | :--- | :--- |

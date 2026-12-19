@@ -20,6 +20,7 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.FlussBucketingFunction;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
@@ -40,9 +41,6 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
-import org.apache.fluss.server.zk.data.BucketAssignment;
-import org.apache.fluss.server.zk.data.TableAssignment;
-import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 
@@ -103,20 +101,12 @@ class SecondaryIndexLookupITCase {
     }
 
     private long createIndexedTable(TableDescriptor descriptor) throws Exception {
-        BucketAssignment leader = BucketAssignment.of(0);
-        TableAssignment buckets = TableAssignment.builder().add(0, leader).add(1, leader).build();
-        CLUSTER.getMetadataManager()
-                .createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
-        tableId =
-                CLUSTER.getMetadataManager()
-                        .createTableWithIndexes(
-                                path,
-                                CLUSTER.getRemoteDataDir(),
-                                descriptor.withReplicationFactor(1),
-                                descriptor.isPartitioned() ? null : buckets,
-                                Collections.singletonMap("idx", buckets),
-                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
-                                false);
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin()) {
+            admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+            admin.createTable(path, descriptor.withReplicationFactor(1), false).get();
+            tableId = admin.getTableInfo(path).get().getTableId();
+        }
         return CLUSTER.getZooKeeperClient()
                 .getIndexRegistrations(path, descriptor.getSchema())
                 .get("idx")
@@ -163,9 +153,12 @@ class SecondaryIndexLookupITCase {
             }
             Lookup lookup = table.newLookup().lookupBy("n", "v");
             Lookuper reader = lookup.createLookuper();
-            assertThat(reader.lookup(key).get().getRowList())
-                    .extracting(r -> r.getInt(0))
-                    .containsExactlyInAnyOrder(1, 2);
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(reader.lookup(key).get().getRowList())
+                                    .extracting(r -> r.getInt(0))
+                                    .containsExactlyInAnyOrder(1, 2));
             assertThat(reader.lookup(row(8, null)).get().getRowList()).isEmpty();
             writer.upsert(row(1, 9, 8)).get();
             TypedLookuper<IndexKey> typed = lookup.createTypedLookuper(IndexKey.class);
@@ -192,9 +185,12 @@ class SecondaryIndexLookupITCase {
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Table table = connection.getTable(path)) {
             Lookuper reader = table.newLookup().lookupBy("n", "v").createLookuper();
-            assertThat(reader.lookup(key).get().getRowList())
-                    .extracting(r -> r.getString(3).toString())
-                    .containsExactlyInAnyOrder("p", "q");
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(reader.lookup(key).get().getRowList())
+                                    .extracting(r -> r.getString(3).toString())
+                                    .containsExactlyInAnyOrder("p", "q"));
             for (String pt : Arrays.asList("p", "q")) {
                 connection.getAdmin().dropPartition(path, spec(pt), false).get();
             }
@@ -221,7 +217,6 @@ class SecondaryIndexLookupITCase {
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Table table = connection.getTable(path)) {
             table.newUpsert().createWriter().upsert(row(1, 7, 8, pt)).get();
-            seed(7, 8, partition, 1, pt);
         }
     }
 

@@ -20,6 +20,7 @@ package org.apache.fluss.rpc.util;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.LogRecords;
@@ -27,6 +28,7 @@ import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbAclFilter;
 import org.apache.fluss.rpc.messages.PbAclInfo;
@@ -63,6 +65,21 @@ import java.util.stream.Collectors;
  * request/response for client and server.
  */
 public class CommonRpcMessageUtils {
+
+    /**
+     * Returns whether the request declares secondary indexes, leaving malformed JSON to the server.
+     */
+    public static boolean hasSecondaryIndexes(CreateTableRequest request) {
+        if (!request.hasTableJson()) {
+            return false;
+        }
+        try {
+            TableDescriptor tableDescriptor = TableDescriptor.fromJsonBytes(request.getTableJson());
+            return !tableDescriptor.getSchema().getIndexes().isEmpty();
+        } catch (RuntimeException ignored) {
+            return false;
+        }
+    }
 
     /**
      * Returns whether the lookup request is for historical partition lookup.

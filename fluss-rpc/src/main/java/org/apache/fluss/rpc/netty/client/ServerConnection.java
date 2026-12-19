@@ -33,6 +33,7 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
@@ -85,6 +86,7 @@ import java.util.function.Supplier;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProduce;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalPut;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasKvMutationType;
+import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasSecondaryIndexes;
 import static org.apache.fluss.utils.IOUtils.closeQuietly;
 
 /** Connection to a Netty server used by the {@link NettyClient}. */
@@ -455,6 +457,19 @@ final class ServerConnection {
 
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
+        if (apiKey == ApiKeys.CREATE_TABLE
+                && version < ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
+                && hasSecondaryIndexes((CreateTableRequest) rawRequest)) {
+            throw new UnsupportedVersionException(
+                    "Creating tables with secondary indexes requires CREATE_TABLE version "
+                            + ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
+        }
+
         if (apiKey == ApiKeys.PREFIX_LOOKUP
                 && version < BOUNDED_PREFIX_LOOKUP_MIN_VERSION
                 && ((PrefixLookupRequest) rawRequest).hasMaxCandidates()) {

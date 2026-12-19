@@ -32,6 +32,7 @@ import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DeleteBehavior;
+import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
@@ -87,7 +88,8 @@ public class TableDescriptorValidation {
                                     BUCKET_COLUMN_NAME,
                                     CHANGE_TYPE_COLUMN,
                                     LOG_OFFSET_COLUMN,
-                                    COMMIT_TIMESTAMP_COLUMN)));
+                                    COMMIT_TIMESTAMP_COLUMN,
+                                    IndexTableInfo.PARTITION_ID_COLUMN_NAME)));
 
     private static final List<DataTypeRoot> KEY_UNSUPPORTED_TYPES =
             Arrays.asList(
@@ -99,9 +101,6 @@ public class TableDescriptorValidation {
             int maxBucketNum,
             @Nullable DataLakeFormat clusterDataLakeFormat) {
         Schema schema = tableDescriptor.getSchema();
-        if (!schema.getIndexes().isEmpty()) {
-            throw new InvalidTableException("Creating tables with indexes is not supported yet.");
-        }
         boolean hasPrimaryKey = schema.getPrimaryKey().isPresent();
         Configuration tableConf = Configuration.fromMap(tableDescriptor.getProperties());
 
@@ -133,6 +132,7 @@ public class TableDescriptorValidation {
         // check distribution
         checkDistribution(tableDescriptor, maxBucketNum);
         checkPrimaryKey(tableDescriptor);
+        checkSecondaryIndexes(tableDescriptor, tableConf, maxBucketNum);
         // check individual options
         checkReplicationFactor(tableConf);
         checkMinInSyncReplicas(tableConf);
@@ -200,6 +200,12 @@ public class TableDescriptorValidation {
             TableDescriptor tableDescriptor, Configuration tableConf) {
         if (!tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
             return;
+        }
+        if (!tableDescriptor.getSchema().getIndexes().isEmpty()) {
+            throw new InvalidConfigException(
+                    "'"
+                            + ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key()
+                            + "' is not supported on tables with secondary indexes.");
         }
 
         List<String> unmetRequirements = new ArrayList<>();
@@ -449,6 +455,12 @@ public class TableDescriptorValidation {
         if (!rowTTL.isPresent()) {
             return;
         }
+        if (!schema.getIndexes().isEmpty()) {
+            throw new InvalidConfigException(
+                    "'"
+                            + ConfigOptions.TABLE_KV_TTL.key()
+                            + "' is not supported on tables with secondary indexes.");
+        }
 
         if (!hasPrimaryKey) {
             throw new InvalidTableException(
@@ -563,6 +575,41 @@ public class TableDescriptorValidation {
                 || tableConf.get(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED)) {
             throw new InvalidConfigException(
                     "KEY_EXCLUDED requires a non-lake COMPACTED primary key table.");
+        }
+    }
+
+    private static void checkSecondaryIndexes(
+            TableDescriptor tableDescriptor, Configuration tableConf, int maxBucketNum) {
+        Schema schema = tableDescriptor.getSchema();
+        if (schema.getIndexes().isEmpty()) {
+            return;
+        }
+        RowType rowType = schema.getRowType();
+        for (Schema.Index index : schema.getIndexes()) {
+            for (String column : index.getColumnNames()) {
+                int position = rowType.getFieldIndex(column);
+                DataType type = rowType.getTypeAt(position);
+                if (KEY_UNSUPPORTED_TYPES.contains(type.getTypeRoot())) {
+                    throw new InvalidTableException(
+                            String.format(
+                                    "Secondary index column '%s' has unsupported data type %s. "
+                                            + "Currently, secondary index column does not support types: %s.",
+                                    column, type, KEY_UNSUPPORTED_TYPES));
+                }
+            }
+            Integer indexBucketCount = index.getBucketCount();
+            if (indexBucketCount != null && indexBucketCount > maxBucketNum) {
+                throw new TooManyBucketsException(
+                        String.format(
+                                "Bucket count %s for secondary index '%s' exceeds the maximum limit %s.",
+                                indexBucketCount, index.getIndexName(), maxBucketNum));
+            }
+        }
+        if (tableConf.get(ConfigOptions.TABLE_CHANGELOG_IMAGE) != ChangelogImage.FULL) {
+            throw new InvalidConfigException(
+                    "Tables with secondary indexes require '"
+                            + ConfigOptions.TABLE_CHANGELOG_IMAGE.key()
+                            + "' to be FULL.");
         }
     }
 

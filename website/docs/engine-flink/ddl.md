@@ -75,6 +75,10 @@ CREATE TABLE my_pk_table (
 );
 ```
 
+To declare a [secondary index](../table-design/secondary-indexes.md) at creation time, add
+`secondary-index.<name>.*` options to `WITH`. For example, `'secondary-index.by_user.columns' = 'user_id'`
+indexes orders by user across all shops in the table above.
+
 ### Log Table
 
 The following SQL statement creates a [Log Table](table-design/table-types/log-table.md) by not specifying primary key clause.
