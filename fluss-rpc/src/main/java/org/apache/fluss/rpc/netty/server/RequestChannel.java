@@ -17,268 +17,407 @@
 
 package org.apache.fluss.rpc.netty.server;
 
-import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
-
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import javax.annotation.concurrent.ThreadSafe;
 
-import java.util.Set;
-import java.util.concurrent.BlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.ArrayDeque;
+import java.util.BitSet;
+import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
+import static org.apache.fluss.utils.Preconditions.checkState;
+
 /**
- * A queue channel that can receive requests and send responses.
+ * A worker's view of the per-connection request queues in a listener resource group.
  *
- * <p>Uses an unbounded LinkedBlockingQueue to ensure that putRequest() never blocks, preventing
- * EventLoop threads from being blocked. Backpressure is applied at the TCP level by pausing channel
- * reads when the queue size exceeds the backpressure threshold.
+ * <p>All workers in a listener resource group share one {@link ChannelGroup} and lock:
  *
- * <p>Each RequestChannel instance manages its own associated Netty channels (those hashed to this
- * RequestChannel) and independently controls their backpressure state. This design encapsulates all
- * backpressure logic within the RequestChannel, eliminating the need for global state management.
+ * <ul>
+ *   <li>Each TCP {@link Connection} has its own FIFO and at most one synchronous request in flight
+ *       ({@code running == connection}), preserving per-connection ordering without pinning a
+ *       connection to one worker.
+ *   <li>Idle workers poll their own {@code ready} queue first and otherwise steal the oldest
+ *       eligible ready connection ({@code readyOrder}) from another worker, transferring {@code
+ *       connection.owner} without moving the Netty EventLoop.
+ *   <li>Admission bounds queued requests plus EventLoop pre-reserved slots by {@code
+ *       group.capacity}, while each connection's FIFO is bounded by {@code
+ *       maxPendingPerConnection}.
+ * </ul>
  */
 @ThreadSafe
 public class RequestChannel {
-    private static final Logger LOG = LoggerFactory.getLogger(RequestChannel.class);
+    final ChannelGroup group;
+    private final Condition available;
+    private final ArrayDeque<Connection> ready = new ArrayDeque<>();
+    private Connection running;
+    private final int workerIndex;
+    // Updates still use the group lock. Per-worker gauges read a single snapshot.
+    private volatile int queued;
 
-    /** Unbounded blocking queue to hold incoming requests. Never blocks on put. */
-    protected final BlockingQueue<RpcRequest> requestQueue;
-
-    /**
-     * The threshold at which backpressure should be applied (pausing channel reads). When queue
-     * size exceeds this value, channels should be paused to prevent memory exhaustion.
-     */
-    private final int backpressureThreshold;
-
-    /**
-     * The threshold at which to resume paused channels. Set to 50% of backpressureThreshold to
-     * provide hysteresis and avoid thrashing.
-     */
-    private final int resumeThreshold;
-
-    /**
-     * All Netty channels that are hashed to this RequestChannel. Channels are registered when they
-     * become active and unregistered when they become inactive.
-     *
-     * <p>When backpressure is applied, ALL channels in this set are paused simultaneously. When
-     * backpressure is released, ALL channels are resumed simultaneously.
-     */
-    private final Set<Channel> associatedChannels = ConcurrentHashMap.newKeySet();
-
-    /**
-     * Indicates whether backpressure is currently active. When true, all associated channels have
-     * been paused (setAutoRead(false)). When false, all channels are running normally.
-     *
-     * <p>Volatile ensures visibility for fast-path reads (outside the lock). All modifications are
-     * protected by backpressureLock, so atomicity is guaranteed by the lock, not by atomic
-     * operations.
-     */
-    private volatile boolean isBackpressureActive = false;
-
-    /**
-     * Lock to protect backpressure state transitions and task submissions. This lock ensures that:
-     * 1. State checks and task submissions are atomic (preventing permanent channel blocking) 2.
-     * Pause and resume operations are mutually exclusive 3. New channel registration correctly
-     * synchronizes with current backpressure state
-     *
-     * <p>The lock eliminates the need for CAS operations - simple boolean checks and assignments
-     * under the lock are sufficient for correctness.
-     */
-    private final ReentrantLock backpressureLock = new ReentrantLock();
-
-    public RequestChannel(int backpressureThreshold) {
-        this.requestQueue = new LinkedBlockingQueue<>();
-        this.backpressureThreshold = Math.max(1, backpressureThreshold);
-        this.resumeThreshold = this.backpressureThreshold / 2;
+    /** Creates a standalone request channel. */
+    public RequestChannel(int queueCapacity) {
+        this(new ChannelGroup(1, queueCapacity, queueCapacity), 0);
+        group.workers[0] = this;
     }
 
-    /**
-     * Send a request to be handled. Since this uses an unbounded queue, this method never blocks,
-     * ensuring EventLoop threads are never blocked by queue operations.
-     *
-     * <p>After adding the request, automatically checks if backpressure should be applied. If the
-     * queue size exceeds the backpressure threshold, ALL channels associated with this
-     * RequestChannel will be paused to prevent further memory growth.
-     *
-     * <p>The common path uses lock-free state and queue-size reads. The lock is acquired only when
-     * a backpressure transition may be required.
-     */
-    public void putRequest(RpcRequest request) {
-        requestQueue.add(request);
-        reconcileBackpressure();
+    private RequestChannel(ChannelGroup group, int workerIndex) {
+        this.workerIndex = workerIndex;
+        this.group = group;
+        this.available = group.lock.newCondition();
     }
 
-    /**
-     * Sends a shutdown request to the channel. This can allow request processor gracefully
-     * shutdown.
-     */
-    public void putShutdownRequest() {
-        putRequest(ShutdownRequest.INSTANCE);
+    static ChannelGroup forGroup(int workers, int capacity, int maxPendingPerConnection) {
+        ChannelGroup group = new ChannelGroup(workers, capacity, maxPendingPerConnection);
+        RequestChannel[] channels = group.workers;
+        for (int i = 0; i < workers; i++) {
+            channels[i] = new RequestChannel(group, i);
+        }
+        return group;
     }
 
-    /**
-     * Get the next request, waiting up to the specified timeout if the queue is empty. After
-     * successfully polling a request, attempts to resume paused channels if the queue size has
-     * dropped below the resume threshold.
-     *
-     * @return the head of this queue, or null if the specified waiting time elapses before an
-     *     element is available.
-     */
+    /** Claims a connection head and advances that connection only after synchronous completion. */
     public RpcRequest pollRequest(long timeoutMs) {
+        group.lock.lock();
         try {
-            RpcRequest request = requestQueue.poll(timeoutMs, TimeUnit.MILLISECONDS);
-            if (request != null) {
-                reconcileBackpressure();
+            checkState(running == null, "Previous request has not finished.");
+            long remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+            Connection connection;
+            while ((connection = claimReady()) == null) {
+                if (group.closed) {
+                    return ShutdownRequest.INSTANCE;
+                }
+                if (remaining <= 0) {
+                    return null;
+                }
+                group.waitingWorkers.set(workerIndex);
+                try {
+                    remaining = available.awaitNanos(remaining);
+                } finally {
+                    group.waitingWorkers.clear(workerIndex);
+                }
             }
+            running = connection;
+            queued--;
+            // A worker woken to steal may have claimed local work instead. Wake another thief.
+            wakeIdleWorkerIfStealable();
+            boolean wasFull = connection.pending.size() == group.maxPendingPerConnection;
+            RpcRequest request = connection.pending.removeFirst();
+            // Slots bound queued/reserved work rather than worker execution (already capped by
+            // worker count), so release on claim to allow pipelining; requestFinished() enforces
+            // the single-in-flight ordering per connection.
+            group.releaseQueueSlot(connection, wasFull);
             return request;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return null;
+        } finally {
+            group.lock.unlock();
         }
     }
 
-    /** Get the number of requests in the queue. */
-    public int requestsCount() {
-        return requestQueue.size();
-    }
-
-    /**
-     * Registers a Netty channel as being associated with this RequestChannel. This is called when a
-     * channel becomes active and is hashed to this RequestChannel.
-     *
-     * <p>IMPORTANT: New channels are NOT immediately paused even if backpressure is active. This is
-     * critical for system health: 1. Health check connections must not be blocked at startup 2. New
-     * connections will naturally be controlled by the next backpressure check 3. Immediately
-     * pausing new connections can cause deadlock at startup when queue is full but processing is
-     * slow
-     *
-     * @param channel the channel to register
-     */
-    public void registerChannel(Channel channel) {
-        associatedChannels.add(channel);
-
-        if (LOG.isDebugEnabled()) {
-            LOG.debug(
-                    "Registered channel {} to RequestChannel (backpressure threshold: {}, associated channels: {}, backpressure active: {})",
-                    channel.remoteAddress(),
-                    backpressureThreshold,
-                    associatedChannels.size(),
-                    isBackpressureActive);
-        }
-    }
-
-    /**
-     * Unregisters a Netty channel from this RequestChannel. This is called when a channel becomes
-     * inactive.
-     *
-     * @param channel the channel to unregister
-     */
-    public void unregisterChannel(Channel channel) {
-        associatedChannels.remove(channel);
-        if (LOG.isDebugEnabled()) {
-            LOG.debug(
-                    "Unregistered channel {} from RequestChannel (associated channels: {}, backpressure active: {})",
-                    channel.remoteAddress(),
-                    associatedChannels.size(),
-                    isBackpressureActive);
-        }
-    }
-
-    /** Reconciles the backpressure state with the current queue size. */
-    private void reconcileBackpressure() {
-        int queueSize = requestQueue.size();
-        boolean backpressureActive = isBackpressureActive;
-        if (backpressureActive ? queueSize > resumeThreshold : queueSize < backpressureThreshold) {
-            return;
-        }
-
-        backpressureLock.lock();
+    /** Makes the next request from the claimed connection eligible to run. */
+    public void requestFinished() {
+        group.lock.lock();
         try {
-            while (true) {
-                queueSize = requestQueue.size();
-                if (isBackpressureActive) {
-                    if (queueSize > resumeThreshold) {
-                        return;
-                    }
-                    isBackpressureActive = false;
-                    resumeAllChannels(queueSize);
-                } else {
-                    if (queueSize < backpressureThreshold) {
-                        return;
-                    }
-                    isBackpressureActive = true;
-                    pauseAllChannels(queueSize);
-                }
+            Connection connection = running;
+            running = null;
+            if (!connection.pending.isEmpty()) {
+                makeReady(connection);
+            } else {
+                updateStealableState();
             }
         } finally {
-            backpressureLock.unlock();
+            group.lock.unlock();
         }
     }
 
-    private void pauseAllChannels(int queueSize) {
-        for (Channel channel : associatedChannels) {
-            if (channel.isActive()) {
-                // Submit to the channel's EventLoop to ensure thread safety
-                executeOnEventLoop(
-                        channel,
-                        () -> {
-                            if (channel.isActive() && channel.config().isAutoRead()) {
-                                channel.config().setAutoRead(false);
-                                LOG.warn(
-                                        "Queue size ({}) reached backpressure threshold ({}), paused channel: {}",
-                                        queueSize,
-                                        backpressureThreshold,
-                                        channel.remoteAddress());
-                            }
-                        });
+    /** Returns the number of requests queued for this worker. */
+    public int requestsCount() {
+        return queued;
+    }
+
+    Connection newConnection(Runnable onResume) {
+        return new Connection(this, onResume);
+    }
+
+    private void makeReady(Connection connection) {
+        connection.readyOrder = group.nextReadyOrder++;
+        ready.addLast(connection);
+        boolean stealable = updateStealableState();
+        if (group.waitingWorkers.get(workerIndex)) {
+            signal();
+        } else if (stealable) {
+            wakeIdleWorkerIfStealable();
+        }
+    }
+
+    private Connection claimReady() {
+        if (!ready.isEmpty()) {
+            return ready.removeFirst();
+        }
+        Connection oldest = null;
+        BitSet donors = group.stealableWorkers;
+        for (int i = donors.nextSetBit(0); i >= 0; i = donors.nextSetBit(i + 1)) {
+            Connection candidate = group.workers[i].peekStealableConnection();
+            if (oldest == null || candidate.readyOrder < oldest.readyOrder) {
+                oldest = candidate;
+            }
+        }
+        if (oldest != null) {
+            RequestChannel donor = oldest.owner;
+            donor.ready.removeFirstOccurrence(oldest);
+            donor.updateStealableState();
+            int pending = oldest.pending.size();
+            donor.queued -= pending;
+            queued += pending;
+            oldest.owner = this;
+            return oldest;
+        }
+        return null;
+    }
+
+    // Claiming local work replaces one ready connection with one running connection,
+    // so the donor set changes only on enqueue, completion or a steal from this worker.
+    private boolean updateStealableState() {
+        boolean stealable = ready.size() > (running == null ? 1 : 0);
+        group.stealableWorkers.set(workerIndex, stealable);
+        return stealable;
+    }
+
+    private Connection peekStealableConnection() {
+        if (running != null) {
+            return ready.getFirst();
+        }
+        // Leave the oldest ready connection for this worker while it is between requests (or
+        // signalled and waking up), so stealing cannot strand it idle.
+        Iterator<Connection> candidates = ready.iterator();
+        candidates.next();
+        return candidates.next();
+    }
+
+    private void wakeIdleWorkerIfStealable() {
+        if (group.stealableWorkers.isEmpty()) {
+            return;
+        }
+        int idle = group.waitingWorkers.nextSetBit(0);
+        if (idle >= 0) {
+            group.workers[idle].signal();
+        }
+    }
+
+    private void signal() {
+        group.waitingWorkers.clear(workerIndex);
+        available.signal();
+    }
+
+    enum EnqueueResult {
+        ACCEPTED,
+        CONNECTION_LIMIT_REACHED,
+        CLOSED
+    }
+
+    /** The FIFO and current worker assignment for one TCP connection. */
+    static class Connection {
+        private final ChannelGroup group;
+        private final ArrayDeque<RpcRequest> pending = new ArrayDeque<>(1);
+        private final Runnable onResume;
+        private RequestChannel owner;
+        private long readyOrder;
+        private boolean waitingForLocalSlot;
+        // Includes slots granted before the EventLoop runs its resume task.
+        private boolean slotReserved;
+        private boolean closed;
+
+        Connection(RequestChannel owner, Runnable onResume) {
+            this.group = owner.group;
+            this.owner = owner;
+            this.onResume = onResume;
+        }
+
+        /**
+         * Reserves a group slot before parsing, or takes the slot granted before resumption.
+         * Enqueue transfers it to the FIFO without charging twice; releaseSlot or close returns an
+         * unused reservation.
+         */
+        boolean tryAcquireSlot() {
+            group.lock.lock();
+            try {
+                if (group.closed || closed) {
+                    return false;
+                }
+                if (slotReserved) {
+                    return true;
+                }
+                if (pending.size() == group.maxPendingPerConnection) {
+                    waitingForLocalSlot = true;
+                } else if (group.usedSlots == group.capacity) {
+                    group.slotWaiters.add(this);
+                } else {
+                    group.reserveSlot(this);
+                    return true;
+                }
+                return false;
+            } finally {
+                group.lock.unlock();
+            }
+        }
+
+        EnqueueResult enqueue(RpcRequest request) {
+            group.lock.lock();
+            try {
+                if (group.closed || closed) {
+                    group.releaseReservedSlot(this);
+                    return EnqueueResult.CLOSED;
+                }
+                checkState(slotReserved, "Request has no reserved slot.");
+                slotReserved = false;
+                pending.addLast(request);
+                int size = pending.size();
+                owner.queued++;
+                if (size == 1 && owner.running != this) {
+                    owner.makeReady(this);
+                }
+                if (size == group.maxPendingPerConnection) {
+                    return EnqueueResult.CONNECTION_LIMIT_REACHED;
+                }
+                return EnqueueResult.ACCEPTED;
+            } finally {
+                group.lock.unlock();
+            }
+        }
+
+        void releaseSlot() {
+            group.lock.lock();
+            try {
+                group.releaseReservedSlot(this);
+            } finally {
+                group.lock.unlock();
+            }
+        }
+
+        boolean hasLocalCapacity() {
+            group.lock.lock();
+            try {
+                return !group.closed && !closed && pending.size() < group.maxPendingPerConnection;
+            } finally {
+                group.lock.unlock();
+            }
+        }
+
+        void close() {
+            group.lock.lock();
+            try {
+                group.slotWaiters.remove(this);
+                closed = true;
+                group.releaseReservedSlot(this);
+            } finally {
+                group.lock.unlock();
             }
         }
     }
 
-    private void resumeAllChannels(int queueSize) {
-        for (Channel channel : associatedChannels) {
-            if (channel.isActive()) {
-                // Submit resume task to the channel's EventLoop to ensure thread safety
-                executeOnEventLoop(
-                        channel,
-                        () -> {
-                            if (channel.isActive() && !channel.config().isAutoRead()) {
-                                channel.config().setAutoRead(true);
-                                LOG.info(
-                                        "Queue size ({}) reached resume threshold ({}), resumed channel: {}",
-                                        queueSize,
-                                        resumeThreshold,
-                                        channel.remoteAddress());
-                            }
-                        });
+    static final class ChannelGroup {
+        private final ReentrantLock lock = new ReentrantLock();
+        final RequestChannel[] workers;
+        private final int capacity;
+        private final int maxPendingPerConnection;
+        private final LinkedHashSet<Connection> slotWaiters = new LinkedHashSet<>();
+        private int usedSlots;
+        private final BitSet waitingWorkers;
+        private final BitSet stealableWorkers;
+        private long nextReadyOrder;
+        private boolean closed;
+
+        private ChannelGroup(int workers, int capacity, int maxPendingPerConnection) {
+            this.workers = new RequestChannel[workers];
+            this.waitingWorkers = new BitSet(workers);
+            this.stealableWorkers = new BitSet(workers);
+            this.capacity = Math.max(1, capacity);
+            this.maxPendingPerConnection = Math.max(1, maxPendingPerConnection);
+        }
+
+        int requestsCount() {
+            // A steal moves all pending requests between workers in one critical section.
+            lock.lock();
+            try {
+                int total = 0;
+                for (RequestChannel worker : workers) {
+                    total += worker.queued;
+                }
+                return total;
+            } finally {
+                lock.unlock();
             }
         }
-    }
 
-    /**
-     * Executes the task on the channel's EventLoop. The EventLoop may already be shutting down
-     * (e.g. during server shutdown) even though the channel was still active when checked; in that
-     * case the task is skipped, because the channel is about to be closed anyway. Letting the
-     * rejection propagate would kill the calling request processor thread, and its shutdown future
-     * would never complete.
-     *
-     * <p>A skipped task leaves {@link #isBackpressureActive} out of sync with the channel's actual
-     * auto-read state. This is harmless, as the channel is closed together with its EventLoop.
-     */
-    private static void executeOnEventLoop(Channel channel, Runnable task) {
-        try {
-            channel.eventLoop().execute(task);
-        } catch (RejectedExecutionException e) {
-            LOG.debug(
-                    "Skip backpressure task for channel {} because its event loop is shutting down.",
-                    channel.remoteAddress(),
-                    e);
+        void close() {
+            lock.lock();
+            try {
+                closed = true;
+                slotWaiters.clear();
+                for (RequestChannel worker : workers) {
+                    worker.signal();
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+
+        private void reserveSlot(Connection connection) {
+            usedSlots++;
+            connection.slotReserved = true;
+        }
+
+        private void releaseReservedSlot(Connection connection) {
+            if (connection.slotReserved) {
+                connection.slotReserved = false;
+                usedSlots--;
+                grantWaitingSlot();
+            }
+        }
+
+        private void releaseQueueSlot(Connection connection, boolean wasFull) {
+            usedSlots--;
+            if (wasFull && !closed && !connection.closed) {
+                if (connection.waitingForLocalSlot) {
+                    // An already buffered frame competes in arrival order with other waiters.
+                    connection.waitingForLocalSlot = false;
+                    slotWaiters.add(connection);
+                } else {
+                    // Resume socket reads without reserving a slot for a possibly idle connection.
+                    scheduleResume(connection);
+                }
+            }
+            grantWaitingSlot();
+        }
+
+        private void grantWaitingSlot() {
+            while (!closed && usedSlots < capacity && !slotWaiters.isEmpty()) {
+                Iterator<Connection> iterator = slotWaiters.iterator();
+                Connection connection = iterator.next();
+                iterator.remove();
+                // Pre-reserve under the lock so newly arriving frames on other connections cannot
+                // jump the queue before the woken EventLoop runs.
+                reserveSlot(connection);
+                if (scheduleResume(connection)) {
+                    return;
+                }
+                connection.slotReserved = false;
+                usedSlots--;
+            }
+        }
+
+        private boolean scheduleResume(Connection connection) {
+            try {
+                connection.onResume.run();
+                return true;
+            } catch (RejectedExecutionException ignored) {
+                connection.closed = true;
+                return false;
+            }
         }
     }
 }
