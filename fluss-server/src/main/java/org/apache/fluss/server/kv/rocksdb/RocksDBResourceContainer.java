@@ -322,6 +322,12 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return blockCache;
     }
 
+    /** Gets the write buffer manager the memtables count against, null if none. */
+    @Nullable
+    public WriteBufferManager getWriteBufferManager() {
+        return sharedWriteBufferManager;
+    }
+
     /** Gets the RocksDB {@link ColumnFamilyOptions} to be used for all RocksDB instances. */
     public ColumnFamilyOptions getColumnOptions() {
         // initial options from common profile

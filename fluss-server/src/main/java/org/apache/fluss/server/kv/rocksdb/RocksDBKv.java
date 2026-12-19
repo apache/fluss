@@ -40,6 +40,7 @@ import io.github.fluss_contrib.rocksdb.RocksIterator;
 import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.Statistics;
+import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import io.github.fluss_contrib.rocksdb.WriteOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -565,6 +566,12 @@ public class RocksDBKv implements AutoCloseable {
     @Nullable
     public Cache getBlockCache() {
         return optionsContainer.getBlockCache();
+    }
+
+    /** Returns the write buffer manager the memtables count against, or null if none. */
+    @Nullable
+    public WriteBufferManager getWriteBufferManager() {
+        return optionsContainer.getWriteBufferManager();
     }
 
     public ColumnFamilyHandle getDefaultColumnFamilyHandle() {
