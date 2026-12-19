@@ -1193,9 +1193,9 @@ public class FlinkSourceEnumerator
                 continue;
             }
             OptionalLong snapshotId = snapshots.getSnapshotId(bucketId);
+            OptionalLong logOffset = snapshots.getLogOffset(bucketId);
             if (snapshotId.isPresent()) {
                 // hybrid snapshot log split;
-                OptionalLong logOffset = snapshots.getLogOffset(bucketId);
                 checkState(
                         logOffset.isPresent(),
                         "Log offset should be present if snapshot id is present.");
@@ -1209,6 +1209,8 @@ public class FlinkSourceEnumerator
                                 logOffset.getAsLong(),
                                 LogSplit.NO_STOPPING_OFFSET,
                                 false));
+            } else if (logOffset.isPresent()) {
+                splits.add(new LogSplit(tb, partitionName, logOffset.getAsLong()));
             } else {
                 bucketsNeedInitOffset.add(bucketId);
             }

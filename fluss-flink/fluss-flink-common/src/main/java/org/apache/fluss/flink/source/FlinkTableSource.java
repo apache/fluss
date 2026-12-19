@@ -360,23 +360,38 @@ public class FlinkTableSource
         return partitionKeyIndexes.length > 0;
     }
 
+    private boolean isLakeSourceEnabled() {
+        return lakeUnionReadEnabled
+                && startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL;
+    }
+
+    private boolean canPushDownLimit() {
+        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
+        return limit > 0 && variantProjections == null;
+    }
+
+    private boolean hasPushDown() {
+        return singleRowFilter != null || canPushDownLimit() || selectRowCount;
+    }
+
+    /** Resolves the read mode before the scan starts. */
+    @VisibleForTesting
+    public ReadMode resolveScanReadMode() {
+        return FlinkConnectorOptionsUtils.resolveScanReadMode(
+                scanReadMode,
+                streaming && !hasPushDown(),
+                startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL,
+                hasPrimaryKey(),
+                FlinkConversions.getIndexes(tableOptions, tableOutputType, primaryKeyIndexes),
+                isLakeSourceEnabled(),
+                tablePath);
+    }
+
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
-        boolean enableLakeSource =
-                lakeUnionReadEnabled
-                        && startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL;
-        ReadMode readMode =
-                FlinkConnectorOptionsUtils.resolveScanReadMode(
-                        scanReadMode,
-                        streaming,
-                        hasPrimaryKey(),
-                        FlinkConversions.getIndexes(
-                                tableOptions, tableOutputType, primaryKeyIndexes),
-                        enableLakeSource,
-                        tablePath);
-        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
-        boolean pushDownLimit = limit > 0 && variantProjections == null;
-        if (singleRowFilter != null || pushDownLimit || selectRowCount) {
+        boolean enableLakeSource = isLakeSourceEnabled();
+        ReadMode readMode = resolveScanReadMode();
+        if (hasPushDown()) {
             Collection<RowData> results;
             if (singleRowFilter != null) {
                 results =
@@ -388,7 +403,7 @@ public class FlinkTableSource
                                 primaryKeyIndexes,
                                 projectedFields,
                                 lakeUnionReadEnabled);
-            } else if (pushDownLimit) {
+            } else if (canPushDownLimit()) {
                 results =
                         PushdownUtils.limitScan(
                                 tablePath, flussConfig, tableOutputType, projectedFields, limit);
