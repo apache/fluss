@@ -648,7 +648,10 @@ public class FlinkConversionsTest {
         assertThat(flussTable.getSchema().getAggFunction("sum_val").get().isIgnoreRetract())
                 .isTrue();
         assertThat(flussTable.getCustomProperties())
-                .doesNotContainKey("fields.sum_val.ignore-retract");
+                .doesNotContainKey("fields.sum_val.ignore-retract")
+                .doesNotContainKey("fields.sum_val.agg")
+                .doesNotContainKey("fields.tags.agg")
+                .doesNotContainKey("fields.tags.listagg.delimiter");
 
         // Fluss → Flink
         TablePath tablePath = TablePath.of("db", "table");
@@ -699,8 +702,31 @@ public class FlinkConversionsTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("primary key column 'id'");
 
+        options.put("fields.id.ignore-retract", "false");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("primary key column 'id'");
+
         options.remove("fields.id.ignore-retract");
+        options.put("fields.missing.agg", "sum");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.missing.agg");
+
+        options.remove("fields.missing.agg");
         options.put("fields.total.agg", "sum");
+        options.remove("table.merge-engine");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.total.agg");
+
+        options.put("table.merge-engine", "aggregation");
+        options.put("fields.total.listagg.delimiter", ";");
+        assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.total.listagg.delimiter");
+        options.remove("fields.total.listagg.delimiter");
+
         options.put("fields.total.sum.ignore-retract", "true");
         assertThatThrownBy(() -> toFlussTableWithOptions(schema, options))
                 .isInstanceOf(IllegalArgumentException.class)
