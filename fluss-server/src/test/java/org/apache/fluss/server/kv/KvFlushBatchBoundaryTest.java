@@ -78,7 +78,7 @@ class KvFlushBatchBoundaryTest extends ReplicaTestBase {
             assertThat(tablet.getFlushedLogOffset()).isEqualTo(target);
             assertThat(replica.getLogHighWatermark()).isEqualTo(target);
             assertThat(replica.checkEnoughReplicasReachOffset(target).f0).isTrue();
-            assertThat(tablet.getRowCount()).isEqualTo(601);
+            assertThat(tablet.getMaterializedRowCount()).isEqualTo(601);
             assertThat(tablet.getKvPreWriteBuffer().pendingFlushBytes()).isZero();
             assertValue(tablet, 0, "before");
             assertValue(tablet, 600, "tail");
@@ -124,7 +124,7 @@ class KvFlushBatchBoundaryTest extends ReplicaTestBase {
                     .singleElement()
                     .satisfies(batch -> assertThat(batch.nextLogOffset()).isEqualTo(hw));
             replica.makeLeader(state(TABLET_SERVER_ID, 4));
-            assertThat(replica.getKvTablet().getRowCount()).isEqualTo(600);
+            assertThat(replica.getKvTablet().getMaterializedRowCount()).isEqualTo(600);
             assertValue(replica.getKvTablet(), 0, "before");
             replica.putRecordsToLeader(
                     genKvRecordBatch(new Object[] {600, "tail"}), null, MergeMode.DEFAULT, 0);
@@ -197,7 +197,7 @@ class KvFlushBatchBoundaryTest extends ReplicaTestBase {
         assertThat(replica.getLogHighWatermark()).isEqualTo(600);
         assertThat(replica.checkEnoughReplicasReachOffset(600).f0).isTrue();
         assertThat(replica.checkEnoughReplicasReachOffset(601).f0).isFalse();
-        assertThat(tablet.getRowCount()).isEqualTo(600);
+        assertThat(tablet.getMaterializedRowCount()).isEqualTo(600);
         assertValue(tablet, 0, "before");
         assertValue(tablet, 599, "before");
         assertThat(

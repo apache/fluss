@@ -178,22 +178,6 @@ public class KvRecoverHelper {
                             resumeRecordApplier);
         }
 
-        // the all data up to nextLogOffset has been flush into kv
-        kvTablet.setFlushedLogOffset(nextLogOffset);
-        // if we have valid row count (means this table supports row count),
-        // update the row count in kv tablet
-        if (recoverPointRowCount != null) {
-            kvTablet.setRowCount(rowCountUpdater.getRowCount());
-            LOG.info(
-                    "Updated row count to {} for tablet '{}' after recovering from log",
-                    rowCountUpdater.getRowCount(),
-                    kvTablet.getTableBucket());
-        } else {
-            LOG.info(
-                    "Skipping row count update after recovering from log, because this table '{}' doesn't support row count.",
-                    kvTablet.getTablePath());
-        }
-
         // read to log end offset
         ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordApplier =
                 (resumeRecord) ->
@@ -222,6 +206,18 @@ public class KvRecoverHelper {
                     newRange.getStart(),
                     newRange.getEnd(),
                     kvTablet.getTableBucket());
+        }
+        kvTablet.finishRecovery(
+                nextLogOffset, recoverPointRowCount == null ? null : rowCountUpdater.getRowCount());
+        if (recoverPointRowCount != null) {
+            LOG.info(
+                    "Updated row count to {} for tablet '{}' after recovering from log",
+                    rowCountUpdater.getRowCount(),
+                    kvTablet.getTableBucket());
+        } else {
+            LOG.info(
+                    "Skipping row count update after recovering from log, because this table '{}' doesn't support row count.",
+                    kvTablet.getTablePath());
         }
     }
 

@@ -17,32 +17,43 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.exception.KvStorageException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.server.kv.scan.OpenScanResult;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
+import org.apache.fluss.server.utils.ResourceGuard;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.utils.ByteArraySlice;
+import org.apache.fluss.utils.types.Tuple2;
 
+import io.github.fluss_contrib.rocksdb.FlushOptions;
+import io.github.fluss_contrib.rocksdb.RocksDBException;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.lang.reflect.Field;
+import java.io.RandomAccessFile;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Duration;
-import java.util.ArrayList;
+import java.util.AbstractList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
@@ -52,12 +63,13 @@ import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecords;
 import static org.apache.fluss.testutils.DataTestUtils.getKeyValuePairs;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
+import static org.apache.fluss.utils.function.ThrowingRunnable.unchecked;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests lookup isolation and resource lifetime while writes and close run concurrently. */
 class KvTabletLookupTest extends ReplicaTestBase {
-    private final ExecutorService executor = Executors.newFixedThreadPool(3);
+    private final ExecutorService executor = Executors.newFixedThreadPool(2);
     private KvTablet kvTablet;
 
     @AfterEach
@@ -66,162 +78,224 @@ class KvTabletLookupTest extends ReplicaTestBase {
         assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {1, 15, 16, 32})
-    void testMultiGetPreservesReadViewAcrossFlush(int keyCount) throws Exception {
-        createTablet();
-        kvTablet.putAsLeader(genKvRecordBatch(new Object[] {1, "old"}), null);
-        flushAndWait(kvTablet, Long.MAX_VALUE);
-        byte[] key = getKeyValuePairs(genKvRecords(new Object[] {1, "old"})).get(0).f0;
-        byte[] missing = getKeyValuePairs(genKvRecords(new Object[] {2, "missing"})).get(0).f0;
-        List<byte[]> keys = new ArrayList<>(Collections.nCopies(keyCount, key));
-        if (keyCount > 1) {
-            keys.set(1, missing);
-        }
-        BlockingReadWriteLock lock = pauseAfterReadUnlock();
-        RocksDBKv reader = kvTablet.getRocksDBKv();
-        Future<List<ByteArraySlice>> read = executor.submit(() -> kvTablet.multiGet(keys));
+    @Test
+    void testReadsAndPublicationProceedDuringNativeWrite() throws Exception {
+        Replica replica = createTablet();
+        kvTablet.setFlushCompleteListener(null);
+        kvTablet.putAsLeader(genKvRecordBatch(Tuple2.of("k1", new Object[] {1, "first"})), null);
+        flushAndWait(kvTablet, 1);
+        kvTablet.putAsLeader(genKvRecordBatch(Tuple2.of("k2", new Object[] {2, "second"})), null);
+
+        CompletableFuture<Void> writing = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        kvTablet.setBeforeNativeWrite(
+                () -> {
+                    writing.complete(null);
+                    resume.join();
+                });
+        kvTablet.requestFlush(2, writing::completeExceptionally);
+        Future<?> publication;
         try {
-            assertThat(lock.readUnlocked.await(10, TimeUnit.SECONDS)).isTrue();
-            int expectedViews = keyCount < 16 ? 0 : 1;
-            assertThat(reader.getResourceGuard().getLeaseCount()).isEqualTo(expectedViews);
-            assertThat(reader.getDb().getLongProperty("rocksdb.num-snapshots"))
-                    .isEqualTo(expectedViews);
+            writing.get(10, TimeUnit.SECONDS);
+            byte[] key = "k1".getBytes();
             executor.submit(
                             () -> {
-                                kvTablet.putAsLeader(
-                                        genKvRecordBatch(
-                                                new Object[] {1, "new"},
-                                                new Object[] {2, "inserted"}),
-                                        null);
-                                flushAndWait(kvTablet, Long.MAX_VALUE);
+                                assertThat(replica.lookups(Collections.singletonList(key)))
+                                        .containsOnlyNulls();
+                                assertThat(replica.prefixLookup(key)).isEmpty();
+                                assertThat(replica.limitKvScan(1).getRecordCount()).isZero();
+                                OpenScanResult scan = scannerManager.createScanner(replica, null);
+                                try {
+                                    assertThat(scan.getLogOffset()).isZero();
+                                    assertThat(scan.getContext()).isNull();
+                                } finally {
+                                    if (scan.getContext() != null) {
+                                        scannerManager.removeScanner(scan.getContext());
+                                    }
+                                }
                                 return null;
                             })
                     .get(10, TimeUnit.SECONDS);
-            assertThat(read).isNotDone();
+
+            // Recompute HW while the second write still holds the tablet lock.
+            publication =
+                    executor.submit(
+                            () -> {
+                                replica.makeLeader(
+                                        assignment(replica.getTableBucket(), TABLET_SERVER_ID, 0));
+                                return null;
+                            });
+            waitUntil(
+                    () -> replica.getLogHighWatermark() == 1,
+                    Duration.ofSeconds(10),
+                    "Publish the first write without waiting for the second");
+            assertThat(
+                            executor.submit(() -> replica.lookups(Collections.singletonList(key)))
+                                    .get(10, TimeUnit.SECONDS))
+                    .doesNotContainNull();
         } finally {
-            lock.continueRead.countDown();
+            resume.complete(null);
         }
-        List<ByteArraySlice> values = read.get(10, TimeUnit.SECONDS);
-        byte[] expected = getKeyValuePairs(genKvRecords(new Object[] {1, "old"})).get(0).f1;
-        assertThat(values).hasSize(keyCount);
-        for (int i = 0; i < keyCount; i++) {
-            if (i == 1) {
-                assertThat(values.get(i)).isNull();
-            } else {
-                assertThat(values.get(i).toByteArray()).containsExactly(expected);
-            }
-        }
-        assertThat(reader.getResourceGuard().getLeaseCount()).isZero();
-        assertThat(reader.getDb().getLongProperty("rocksdb.num-snapshots")).isZero();
+        publication.get(10, TimeUnit.SECONDS);
     }
 
-    @ParameterizedTest
-    @ValueSource(ints = {15, 16})
-    void testInvalidMultiGetReleasesResources(int keyCount) throws Exception {
-        createTablet();
-        RocksDBKv reader = kvTablet.getRocksDBKv();
-        assertThatThrownBy(() -> kvTablet.multiGet(Collections.nCopies(keyCount, null)))
-                .isInstanceOf(NullPointerException.class);
-        assertThat(reader.getResourceGuard().getLeaseCount()).isZero();
-        assertThat(reader.getDb().getLongProperty("rocksdb.num-snapshots")).isZero();
-        assertThat(kvTablet.multiGet(Collections.nCopies(keyCount, new byte[] {1})))
-                .containsOnlyNulls();
+    @Test
+    void testLookupKeepsItsVersionAcrossPublicationAndDemotion() throws Exception {
+        Replica replica = createTablet();
+        byte[] key = "k".getBytes();
+        CompletableFuture<Void> reading = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        List<byte[]> keys =
+                new AbstractList<byte[]>() {
+                    @Override
+                    public byte[] get(int index) {
+                        reading.complete(null);
+                        resume.join();
+                        return key;
+                    }
+
+                    @Override
+                    public int size() {
+                        return 1;
+                    }
+                };
+        Future<List<ByteArraySlice>> read = executor.submit(() -> replica.lookups(keys));
+        Future<Boolean> demotion;
+        try {
+            reading.get(10, TimeUnit.SECONDS);
+            executor.submit(
+                            () ->
+                                    replica.putRecordsToLeader(
+                                            genKvRecordBatch(
+                                                    Tuple2.of("k", new Object[] {1, "new"})),
+                                            null,
+                                            MergeMode.DEFAULT,
+                                            0))
+                    .get(10, TimeUnit.SECONDS);
+            waitUntil(
+                    () -> replica.getLogHighWatermark() == 1,
+                    Duration.ofSeconds(10),
+                    "A slow lookup must not delay publication");
+            assertThat(replica.lookups(Collections.singletonList(key))).doesNotContainNull();
+
+            NotifyLeaderAndIsrData follower =
+                    assignment(replica.getTableBucket(), TABLET_SERVER_ID + 1, 1);
+            demotion = executor.submit(() -> replica.makeFollower(follower));
+            waitUntil(
+                    kvTablet.getRocksDBKv().getResourceGuard()::isClosed,
+                    Duration.ofSeconds(10),
+                    "Demotion must wait for the lookup before closing RocksDB");
+            assertThat(demotion).isNotDone();
+            assertThatThrownBy(() -> replica.lookups(Collections.singletonList(key)))
+                    .isInstanceOf(NotLeaderOrFollowerException.class);
+        } finally {
+            resume.complete(null);
+        }
+        assertThat(read.get(10, TimeUnit.SECONDS)).containsOnlyNulls();
+        assertThat(demotion.get(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(kvTablet.getKvTabletDir()).doesNotExist();
+    }
+
+    @Test
+    void testFailedReadsReleaseCommittedSnapshot() throws Exception {
+        Replica replica = createTablet();
+        byte[] key = getKeyValuePairs(genKvRecords(new Object[] {1, "value"})).get(0).f0;
+        kvTablet.putAsLeader(genKvRecordBatch(new Object[] {1, "value"}), null);
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        waitUntil(
+                () -> replica.getLogHighWatermark() == replica.getLocalLogEndOffset(),
+                Duration.ofSeconds(10),
+                "Publish before corrupting the SST");
+        try (FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+            kvTablet.getRocksDBKv().getDb().flush(options);
+        }
+        try (Stream<Path> files = Files.walk(kvTablet.getKvTabletDir().toPath())) {
+            Path sst = files.filter(path -> path.toString().endsWith(".sst")).findFirst().get();
+            try (RandomAccessFile file = new RandomAccessFile(sst.toFile(), "rw")) {
+                int firstByte = file.readUnsignedByte();
+                file.seek(0);
+                file.writeByte(firstByte ^ 0xff);
+            }
+        }
+        assertThatThrownBy(() -> replica.prefixLookup(key))
+                .isInstanceOf(KvStorageException.class)
+                .hasCauseInstanceOf(IOException.class)
+                .hasRootCauseInstanceOf(RocksDBException.class)
+                .satisfies(
+                        error -> {
+                            assertThat(error.getCause().getCause())
+                                    .hasMessageContaining("checksum");
+                        });
+
+        assertThatThrownBy(() -> replica.lookups(Collections.singletonList(key)))
+                .isInstanceOf(KvStorageException.class)
+                .hasRootCauseInstanceOf(RocksDBException.class);
+        assertThatThrownBy(() -> scannerManager.createScanner(replica, null))
+                .isInstanceOf(KvStorageException.class)
+                .hasRootCauseInstanceOf(RocksDBException.class);
+
+        RocksDBKv rocks = kvTablet.getRocksDBKv();
+        ResourceGuard guard = rocks.getResourceGuard();
+        Future<?> close;
+        // Keep the DB open to inspect native snapshots after the tablet releases both owners.
+        try (ResourceGuard.Lease ignored = guard.acquireResource()) {
+            close =
+                    executor.submit(
+                            () -> {
+                                kvTablet.close();
+                                return null;
+                            });
+            waitUntil(guard::isClosed, Duration.ofSeconds(10), "Waiting for tablet close");
+            assertThat(rocks.getDb().getLongProperty("rocksdb.num-snapshots")).isZero();
+        }
+        close.get(10, TimeUnit.SECONDS);
+        assertThat(guard.getLeaseCount()).isZero();
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testCloseOrDropWaitsForMultiGet(boolean drop) throws Exception {
+    void testConcurrentCloseOrDropWaitsForPhysicalClose(boolean drop) throws Exception {
         createTablet();
-        RocksDBKv rocks = kvTablet.getRocksDBKv();
-        RocksDBKv.MultiGetLookup read = rocks.openMultiGet();
-        Future<?> closing =
-                executor.submit(
-                        () -> {
-                            if (drop) {
-                                kvTablet.drop();
-                            } else {
-                                kvTablet.close();
-                            }
-                            return null;
-                        });
-        try {
+        ResourceGuard guard = kvTablet.getRocksDBKv().getResourceGuard();
+        Future<?> first;
+        FutureTask<Void> second =
+                new FutureTask<>(unchecked(drop ? kvTablet::drop : kvTablet::close), null);
+        Thread closer = new Thread(second);
+        try (ResourceGuard.Lease ignored = guard.acquireResource()) {
+            first = executor.submit(unchecked(kvTablet::close));
+            waitUntil(guard::isClosed, Duration.ofSeconds(10), "Waiting for tablet close");
+            closer.start();
             waitUntil(
-                    rocks.getResourceGuard()::isClosed,
+                    () -> second.isDone() || closer.getState() == Thread.State.WAITING,
                     Duration.ofSeconds(10),
-                    "Close must wait for the lookup lease.");
-            assertThat(closing).isNotDone();
+                    "Waiting for the second closer");
+            assertThat(second).isNotDone();
             assertThat(kvTablet.getKvTabletDir()).exists();
-            for (int keyCount : new int[] {1, 16}) {
-                assertThatThrownBy(
-                                () ->
-                                        kvTablet.multiGet(
-                                                Collections.nCopies(keyCount, new byte[] {1})))
-                        .isInstanceOf(IOException.class)
-                        .hasMessageContaining("closing");
-            }
-            assertThat(read.read(Collections.singletonList(new byte[] {1})))
-                    .containsExactly((byte[]) null);
-        } finally {
-            read.close();
-            closing.get(10, TimeUnit.SECONDS);
         }
-        assertThat(rocks.getResourceGuard().getLeaseCount()).isZero();
-        if (drop) {
-            assertThat(kvTablet.getKvTabletDir()).doesNotExist();
-        }
+        first.get(10, TimeUnit.SECONDS);
+        second.get(10, TimeUnit.SECONDS);
+        assertThat(kvTablet.getKvTabletDir().exists()).isEqualTo(!drop);
     }
 
-    private void createTablet() throws Exception {
+    private Replica createTablet() throws Exception {
         TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
         Replica replica = makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, bucket);
-        replica.makeLeader(
-                new NotifyLeaderAndIsrData(
-                        DATA1_PHYSICAL_TABLE_PATH_PK,
-                        bucket,
-                        Arrays.asList(TABLET_SERVER_ID, TABLET_SERVER_ID + 1),
-                        new LeaderAndIsr(
-                                TABLET_SERVER_ID,
-                                0,
-                                Collections.singletonList(TABLET_SERVER_ID),
-                                Collections.emptyList(),
-                                INITIAL_COORDINATOR_EPOCH,
-                                0)));
+        replica.makeLeader(assignment(bucket, TABLET_SERVER_ID, 0));
         kvTablet = replica.getKvTablet();
+        return replica;
     }
 
-    private BlockingReadWriteLock pauseAfterReadUnlock() throws Exception {
-        BlockingReadWriteLock lock = new BlockingReadWriteLock();
-        Field field = KvTablet.class.getDeclaredField("kvLock");
-        field.setAccessible(true);
-        field.set(kvTablet, lock);
-        return lock;
-    }
-
-    private static class BlockingReadWriteLock extends ReentrantReadWriteLock {
-        private final CountDownLatch readUnlocked = new CountDownLatch(1);
-        private final CountDownLatch continueRead = new CountDownLatch(1);
-        private final AtomicBoolean pauseNextRead = new AtomicBoolean(true);
-        private final ReadLock readLock =
-                new ReadLock(this) {
-                    @Override
-                    public void unlock() {
-                        super.unlock();
-                        if (pauseNextRead.compareAndSet(true, false)) {
-                            readUnlocked.countDown();
-                            try {
-                                assertThat(continueRead.await(10, TimeUnit.SECONDS)).isTrue();
-                            } catch (InterruptedException e) {
-                                Thread.currentThread().interrupt();
-                                throw new AssertionError(e);
-                            }
-                        }
-                    }
-                };
-
-        @Override
-        public ReadLock readLock() {
-            return readLock;
-        }
+    private static NotifyLeaderAndIsrData assignment(TableBucket bucket, int leader, int epoch) {
+        return new NotifyLeaderAndIsrData(
+                DATA1_PHYSICAL_TABLE_PATH_PK,
+                bucket,
+                Arrays.asList(TABLET_SERVER_ID, TABLET_SERVER_ID + 1),
+                new LeaderAndIsr(
+                        leader,
+                        epoch,
+                        Collections.singletonList(leader),
+                        Collections.emptyList(),
+                        INITIAL_COORDINATOR_EPOCH,
+                        epoch));
     }
 }

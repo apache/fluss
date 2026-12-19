@@ -61,6 +61,7 @@ import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.kv.KvFlushScheduler;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.TestingHoldableKvFlushScheduler;
+import org.apache.fluss.server.kv.scan.OpenScanResult;
 import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
@@ -655,6 +656,56 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     @Test
+    void testFlushRechecksReplicationBoundAfterIsrExpansion() throws Exception {
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
+        Replica replica = makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, bucket);
+        makeKvReplicaAsLeader(replica);
+        holdableKvFlushScheduler.holdFlushes();
+        for (int i = 1; i <= 2; i++) {
+            replica.putRecordsToLeader(
+                    genKvRecordBatch(Tuple2.of("k" + i, new Object[] {i, "v"})),
+                    null,
+                    MergeMode.DEFAULT,
+                    -1);
+        }
+
+        // The old ISR authorized a flush to 2. The new follower has only fetched through 1.
+        int follower = TABLET_SERVER_ID + 1;
+        List<Integer> expanded = Arrays.asList(TABLET_SERVER_ID, follower);
+        replica.makeLeader(
+                new NotifyLeaderAndIsrData(
+                        DATA1_PHYSICAL_TABLE_PATH_PK,
+                        bucket,
+                        expanded,
+                        new LeaderAndIsr(
+                                TABLET_SERVER_ID,
+                                INITIAL_LEADER_EPOCH,
+                                expanded,
+                                Collections.emptyList(),
+                                INITIAL_COORDINATOR_EPOCH,
+                                INITIAL_LEADER_EPOCH + 1),
+                        3,
+                        0L));
+        fetchRecords(replica, 1, follower);
+        holdableKvFlushScheduler.runHeldFlushes();
+
+        List<byte[]> keys = Arrays.asList("k1".getBytes(), "k2".getBytes());
+        assertThat(replica.getKvTablet().getFlushedLogOffset()).isEqualTo(2);
+        assertThat(replica.getLogHighWatermark()).isZero();
+        assertThat(replica.getRowCount()).isZero();
+        assertThat(replica.lookups(keys)).containsOnlyNulls();
+        assertThat(replica.checkEnoughReplicasReachOffset(1))
+                .isEqualTo(Tuple2.of(false, Errors.NONE));
+
+        fetchRecords(replica, 2, follower);
+        assertThat(replica.checkEnoughReplicasReachOffset(1))
+                .isEqualTo(Tuple2.of(true, Errors.NONE));
+        assertThat(replica.getLogHighWatermark()).isEqualTo(2);
+        assertThat(replica.getRowCount()).isEqualTo(2);
+        assertThat(replica.lookups(keys)).doesNotContainNull();
+    }
+
+    @Test
     void testHighWatermarkAdvancesToCompletedFlushOffsetBeforeNewerTarget() throws Exception {
         Replica kvReplica =
                 makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, new TableBucket(DATA1_TABLE_ID_PK, 1));
@@ -701,6 +752,11 @@ final class ReplicaTest extends ReplicaTestBase {
         // After the remaining flush completes, the next attempt publishes the final HW.
         holdableKvFlushScheduler.runHeldFlushes();
         assertThat(kvTablet.getFlushedLogOffset()).isEqualTo(2);
+        List<byte[]> keys = Arrays.asList("k1".getBytes(), "k2".getBytes());
+        List<ByteArraySlice> rows = kvReplica.lookups(keys);
+        assertThat(rows.get(0)).isNotNull();
+        assertThat(rows.get(1)).isNull();
+        assertThat(kvReplica.getRowCount()).isEqualTo(1);
         kvReplica.putRecordsToLeader(
                 kvRecordBatchFactory.ofRecords(
                         kvRecordFactory.ofRecord("k3", new Object[] {3, "c"})),
@@ -708,6 +764,7 @@ final class ReplicaTest extends ReplicaTestBase {
                 MergeMode.DEFAULT,
                 0);
         assertThat(kvReplica.getLogHighWatermark()).isEqualTo(2);
+        assertThat(kvReplica.lookups(keys)).doesNotContainNull();
     }
 
     @Test
@@ -1141,6 +1198,9 @@ final class ReplicaTest extends ReplicaTestBase {
 
     @Test
     void testKvReplicaSnapshot(@TempDir File snapshotKvTabletDir) throws Exception {
+        // Keep the first SST live so the second checkpoint must reuse it. Releasing a lookup
+        // snapshot can otherwise schedule bottommost compaction and replace that file.
+        conf.set(ConfigOptions.KV_COMPACTION_STYLE, ConfigOptions.CompactionStyle.NONE);
         TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
 
         // create test context
@@ -1224,8 +1284,27 @@ final class ReplicaTest extends ReplicaTestBase {
         // check the kv tablet should be null since it has become follower
         assertThat(kvReplica.getKvTablet()).isNull();
 
-        // make as leader again, should restore from snapshot
+        // The local HW checkpoint is missing and the ISR cannot advance HW yet.
+        conf.set(ConfigOptions.LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER, 2);
         makeKvReplicaAsLeader(kvReplica, 2);
+        verifyGetKeyValues(kvReplica.getKvTablet(), expectedKeyValues);
+        assertThat(kvReplica.getRowCount()).isEqualTo(1);
+        OpenScanResult scan = scannerManager.createScanner(kvReplica, null);
+        assertThat(scan.getContext()).isNotNull();
+        try {
+            assertThat(scan.getLogOffset()).isEqualTo(expectedLogOffset);
+            assertThat(scan.getContext().currentValue()).isEqualTo(expectedKeyValues.get(0).f1);
+            scan.getContext().advance();
+            assertThat(scan.getContext().isValid()).isFalse();
+        } finally {
+            scannerManager.removeScanner(scan.getContext());
+        }
+        assertThat(kvReplica.getLogHighWatermark()).isZero();
+
+        // A same-epoch update recomputes HW without recovering the tablet again.
+        conf.set(ConfigOptions.LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER, 1);
+        makeKvReplicaAsLeader(kvReplica, 2);
+        assertThat(kvReplica.getLogHighWatermark()).isEqualTo(expectedLogOffset);
 
         // put some data
         kvRecords =
