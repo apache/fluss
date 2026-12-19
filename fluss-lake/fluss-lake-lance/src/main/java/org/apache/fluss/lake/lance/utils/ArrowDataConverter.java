@@ -274,9 +274,10 @@ public class ArrowDataConverter {
             int valueCount,
             int listSize) {
 
-        // Source child data buffer (index 1 for fixed-width vectors: [validity, data])
+        org.apache.fluss.shaded.arrow.org.apache.arrow.vector.FieldVector shadedChildVector =
+                shadedListVector.getDataVector();
         org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ArrowBuf srcDataBuf =
-                shadedListVector.getDataVector().getFieldBuffers().get(1);
+                shadedChildVector.getDataBuffer();
         // Source offset buffer: offset[i] is the start element index for row i
         org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ArrowBuf srcOffsetBuf =
                 shadedListVector.getOffsetBuffer();
@@ -308,13 +309,12 @@ public class ArrowDataConverter {
                 ByteBuffer srcSlice = srcDataBuf.nioBuffer(srcByteOffset, rowByteWidth);
                 tgtDataBuf.setBytes(tgtByteOffset, srcSlice);
 
-                // Set validity bits for each child element in this row
+                // A non-null list can still contain null elements.
                 for (int j = 0; j < listSize; j++) {
-                    int bitIndex = tgtElementStart + j;
-                    int byteIndex = bitIndex / 8;
-                    int bitOffset = bitIndex % 8;
-                    byte currentByte = tgtValidityBuf.getByte(byteIndex);
-                    tgtValidityBuf.setByte(byteIndex, currentByte | (1 << bitOffset));
+                    org.apache.arrow.vector.BitVectorHelper.setValidityBit(
+                            tgtValidityBuf,
+                            tgtElementStart + j,
+                            shadedChildVector.isNull(srcElementStart + j) ? 0 : 1);
                 }
             }
         }
