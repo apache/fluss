@@ -557,22 +557,19 @@ public class LogFetcher implements Closeable {
         checkNotNull(remoteLogFetchInfo);
         FsPath remoteLogTabletDir = new FsPath(remoteLogFetchInfo.remoteLogTabletDir());
         List<RemoteLogSegment> remoteLogSegments = remoteLogFetchInfo.remoteLogSegmentList();
-        int posInLogSegment = remoteLogFetchInfo.firstStartPos();
-        long fetchOffset = firstFetchOffset;
         for (int i = 0; i < remoteLogSegments.size(); i++) {
             RemoteLogSegment segment = remoteLogSegments.get(i);
-            if (i > 0) {
-                posInLogSegment = 0;
-                fetchOffset = segment.remoteLogStartOffset();
-            }
+            // The sparse index points to a batch boundary that may precede the requested offset.
+            int startPosition = i == 0 ? remoteLogFetchInfo.firstStartPos() : 0;
+            long fetchOffset = i == 0 ? firstFetchOffset : segment.remoteLogStartOffset();
             RemoteLogDownloadFuture downloadFuture =
-                    remoteLogDownloader.requestRemoteLog(remoteLogTabletDir, segment);
+                    remoteLogDownloader.requestRemoteLog(
+                            remoteLogTabletDir, segment, startPosition);
             RemotePendingFetch pendingFetch =
                     new RemotePendingFetch(
                             segment,
                             downloadFuture,
                             tableReadContext.tablePath,
-                            posInLogSegment,
                             fetchOffset,
                             highWatermark,
                             tableReadContext.remoteReadContext,

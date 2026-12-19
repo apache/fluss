@@ -84,7 +84,7 @@ public class RemoteLogDownloader implements Closeable {
      */
     private final PriorityBlockingQueue<RemoteLogDownloadRequest> segmentsToFetch;
 
-    private final BlockingQueue<RemoteLogSegment> segmentsToRecycle;
+    private final BlockingQueue<RemoteLogDownloadRequest> segmentsToRecycle;
 
     private final Semaphore prefetchSemaphore;
 
@@ -135,20 +135,22 @@ public class RemoteLogDownloader implements Closeable {
         downloadThread.start();
     }
 
-    /** Request to fetch remote log segment to local. This method is non-blocking. */
-    public RemoteLogDownloadFuture requestRemoteLog(FsPath logTabletDir, RemoteLogSegment segment) {
-        RemoteLogDownloadRequest request = new RemoteLogDownloadRequest(segment, logTabletDir);
+    /** Requests a remote segment starting at the given batch boundary in bytes. */
+    public RemoteLogDownloadFuture requestRemoteLog(
+            FsPath logTabletDir, RemoteLogSegment segment, int startPosition) {
+        RemoteLogDownloadRequest request =
+                new RemoteLogDownloadRequest(segment, logTabletDir, startPosition);
         segmentsToFetch.add(request);
         return new RemoteLogDownloadFuture(
-                request.future, () -> recycleRemoteLog(segment), () -> discardRemoteLog(request));
+                request.future, () -> recycleRemoteLog(request), () -> discardRemoteLog(request));
     }
 
     /**
      * Recycle the consumed remote log. The removal of the log file is async in the {@link
      * #downloadThread}.
      */
-    void recycleRemoteLog(RemoteLogSegment segment) {
-        segmentsToRecycle.add(segment);
+    private void recycleRemoteLog(RemoteLogDownloadRequest request) {
+        segmentsToRecycle.add(request);
         prefetchSemaphore.release();
     }
 
@@ -156,7 +158,7 @@ public class RemoteLogDownloader implements Closeable {
         if (request.future.cancel(false)) {
             segmentsToFetch.remove(request);
         } else if (!request.future.isCompletedExceptionally()) {
-            recycleRemoteLog(request.segment);
+            recycleRemoteLog(request);
         }
     }
 
@@ -209,7 +211,8 @@ public class RemoteLogDownloader implements Closeable {
 
             // download the remote file to local
             CompletableFuture<Long> completableFuture =
-                    remoteFileDownloader.downloadFileAsync(fsPathAndFileName, localLogDir);
+                    remoteFileDownloader.downloadFileAsync(
+                            fsPathAndFileName, localLogDir, request.startPosition);
             completableFuture.whenComplete(
                     (bytes, throwable) -> {
                         if (closed) {
@@ -232,7 +235,7 @@ public class RemoteLogDownloader implements Closeable {
                         if (request.future.isCancelled()) {
                             prefetchSemaphore.release();
                             if (throwable == null) {
-                                cleanupFinishedRemoteLog(request.segment);
+                                cleanupFinishedRemoteLog(request);
                             }
                             return;
                         }
@@ -250,7 +253,7 @@ public class RemoteLogDownloader implements Closeable {
                             scannerMetricGroup.remoteFetchBytes().inc(bytes);
                             if (!request.future.complete(localFile)) {
                                 prefetchSemaphore.release();
-                                cleanupFinishedRemoteLog(request.segment);
+                                cleanupFinishedRemoteLog(request);
                             }
                         }
                     });
@@ -323,20 +326,23 @@ public class RemoteLogDownloader implements Closeable {
     }
 
     private void cleanupRemoteLogs() {
-        RemoteLogSegment segment;
-        while ((segment = segmentsToRecycle.poll()) != null) {
-            cleanupFinishedRemoteLog(segment);
+        RemoteLogDownloadRequest request;
+        while ((request = segmentsToRecycle.poll()) != null) {
+            cleanupFinishedRemoteLog(request);
         }
     }
 
-    private void cleanupFinishedRemoteLog(RemoteLogSegment segment) {
+    private void cleanupFinishedRemoteLog(RemoteLogDownloadRequest request) {
         try {
-            Path logFile = localLogDir.resolve(getLocalFileNameOfRemoteSegment(segment));
+            Path logFile =
+                    localLogDir.resolve(
+                            getLocalFileNameOfRemoteSegment(
+                                    request.segment, request.startPosition));
             Files.deleteIfExists(logFile);
             LOG.info(
                     "Consumed and deleted the fetched log segment file {} for bucket {}.",
                     logFile.getFileName(),
-                    segment.tableBucket());
+                    request.getTableBucket());
         } catch (IOException e) {
             LOG.warn("Failed to delete the local fetch segment file {}.", localLogDir, e);
         }
@@ -381,27 +387,22 @@ public class RemoteLogDownloader implements Closeable {
     }
 
     protected static FsPathAndFileName getFsPathAndFileName(
-            FsPath remoteLogTabletDir, RemoteLogSegment segment) {
+            FsPath remoteLogTabletDir, RemoteLogSegment segment, int startPosition) {
         FsPath remotePath =
                 remoteLogSegmentFile(
                         remoteLogSegmentDir(remoteLogTabletDir, segment.remoteLogSegmentId()),
                         segment.remoteLogStartOffset());
-        return new FsPathAndFileName(remotePath, getLocalFileNameOfRemoteSegment(segment));
+        return new FsPathAndFileName(
+                remotePath, getLocalFileNameOfRemoteSegment(segment, startPosition));
     }
 
-    /**
-     * Get the local file name of the remote log segment.
-     *
-     * <p>The file name is in pattern:
-     *
-     * <pre>
-     *     ${remote_segment_id}_${offset_prefix}.log
-     * </pre>
-     */
-    private static String getLocalFileNameOfRemoteSegment(RemoteLogSegment segment) {
+    /** A resubscription can fetch a different suffix of the same segment before cleanup. */
+    private static String getLocalFileNameOfRemoteSegment(
+            RemoteLogSegment segment, int startPosition) {
         return segment.remoteLogSegmentId()
                 + "_"
                 + FlussPaths.filenamePrefixFromOffset(segment.remoteLogStartOffset())
+                + (startPosition == 0 ? "" : "_" + startPosition)
                 + LOG_FILE_SUFFIX;
     }
 
@@ -425,15 +426,19 @@ public class RemoteLogDownloader implements Closeable {
     static class RemoteLogDownloadRequest implements Comparable<RemoteLogDownloadRequest> {
         final RemoteLogSegment segment;
         final FsPath remoteLogTabletDir;
+        final int startPosition;
         final CompletableFuture<File> future = new CompletableFuture<>();
 
-        public RemoteLogDownloadRequest(RemoteLogSegment segment, FsPath remoteLogTabletDir) {
+        public RemoteLogDownloadRequest(
+                RemoteLogSegment segment, FsPath remoteLogTabletDir, int startPosition) {
             this.segment = segment;
             this.remoteLogTabletDir = remoteLogTabletDir;
+            this.startPosition = startPosition;
         }
 
         public FsPathAndFileName getFsPathAndFileName() {
-            return RemoteLogDownloader.getFsPathAndFileName(remoteLogTabletDir, segment);
+            return RemoteLogDownloader.getFsPathAndFileName(
+                    remoteLogTabletDir, segment, startPosition);
         }
 
         public TableBucket getTableBucket() {
