@@ -38,7 +38,9 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toFlussPartitionValues;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toFlussRowType;
@@ -46,23 +48,31 @@ import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toFlussRowTyp
 /** Split panner for paimon table. */
 public class PaimonSplitPlanner implements Planner<PaimonSplit> {
 
+    private static final String DEFAULT_READ_TAG_TTL = "1 d";
+
     private final PaimonTableLoader tableLoader;
     private final @Nullable Predicate predicate;
     private final long snapshotId;
+    // A caller that leaves this unset uses the table's Paimon options as-is.
+    private final @Nullable Boolean streaming;
 
     public PaimonSplitPlanner(
             Configuration paimonConfig,
             TablePath tablePath,
             @Nullable Predicate predicate,
             long snapshotId) {
-        this(new CatalogTableLoader(paimonConfig, tablePath, null), predicate, snapshotId);
+        this(new CatalogTableLoader(paimonConfig, tablePath, null), predicate, snapshotId, null);
     }
 
     PaimonSplitPlanner(
-            PaimonTableLoader tableLoader, @Nullable Predicate predicate, long snapshotId) {
+            PaimonTableLoader tableLoader,
+            @Nullable Predicate predicate,
+            long snapshotId,
+            @Nullable Boolean streaming) {
         this.tableLoader = tableLoader;
         this.predicate = predicate;
         this.snapshotId = snapshotId;
+        this.streaming = streaming;
     }
 
     @Override
@@ -98,9 +108,16 @@ public class PaimonSplitPlanner implements Planner<PaimonSplit> {
     private FileStoreTable getTable(PaimonTableHandle handle, long snapshotId) {
         // Filters are built with the current schema. Keep it when selecting an older snapshot so
         // Paimon can evolve the file statistics to match the predicates.
-        return handle.table()
-                .copyWithoutTimeTravel(
-                        Collections.singletonMap(
-                                CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(snapshotId)));
+        Map<String, String> scanOptions = new HashMap<>();
+        scanOptions.put(CoreOptions.SCAN_SNAPSHOT_ID.key(), String.valueOf(snapshotId));
+        FileStoreTable table = handle.table();
+        String ttlOption = CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key();
+        if (Boolean.TRUE.equals(streaming) && !table.options().containsKey(ttlOption)) {
+            scanOptions.put(ttlOption, DEFAULT_READ_TAG_TTL);
+        } else if (Boolean.FALSE.equals(streaming)) {
+            // Flink batch union reads suppress auto-tagging even when the table enables it.
+            scanOptions.put(ttlOption, null);
+        }
+        return table.copyWithoutTimeTravel(scanOptions);
     }
 }

@@ -21,8 +21,11 @@
 package org.apache.fluss.lake.paimon.source;
 
 import org.apache.fluss.lake.source.LakeSource;
+import org.apache.fluss.lake.source.LakeSource.PlannerContext;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
+import org.apache.fluss.record.LogRecord;
+import org.apache.fluss.utils.CloseableIterator;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.Snapshot;
@@ -30,16 +33,22 @@ import org.apache.paimon.catalog.Catalog.TableNotExistException;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.options.ExpireConfig;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -52,6 +61,101 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test case for {@link PaimonSplitPlanner}. */
 class PaimonSplitPlannerTest extends PaimonSourceTestBase {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReadProtectionRetainsFilesForRestoredSplit(boolean streaming) throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, DEFAULT_TABLE);
+        createTable(tablePath, Schema.newBuilder().column("id", DataTypes.INT()).build());
+        writeRecord(tablePath, Collections.singletonList(GenericRow.of(1)));
+        FileStoreTable table = (FileStoreTable) getTable(tablePath);
+        long snapshotId = table.snapshotManager().latestSnapshot().id();
+
+        LakeSource<PaimonSplit> lakeSource = new PaimonLakeSource(table);
+        List<PaimonSplit> splits =
+                lakeSource.createPlanner(PlannerContext.of(snapshotId, streaming)).plan();
+        assertThat(splits).hasSize(1);
+        PaimonSplit split = splits.get(0);
+        PaimonSplitSerializer serializer = new PaimonSplitSerializer();
+        byte[] checkpointedSplit = serializer.serialize(split);
+        Path oldFile =
+                new Path(
+                        split.dataSplit().bucketPath(),
+                        split.dataSplit().dataFiles().get(0).fileName());
+        assertThat(table.fileIO().exists(oldFile)).isTrue();
+
+        // Replace the file so the new snapshot cannot keep it alive on its own.
+        BatchWriteBuilder overwrite = table.newBatchWriteBuilder().withOverwrite();
+        try (BatchTableWrite writer = overwrite.newWrite();
+                BatchTableCommit committer = overwrite.newCommit()) {
+            writer.write(GenericRow.of(2));
+            committer.commit(writer.prepareCommit());
+        }
+        table.newExpireSnapshots()
+                .config(ExpireConfig.builder().snapshotRetainMin(1).snapshotRetainMax(1).build())
+                .expire();
+
+        assertThat(table.snapshotManager().snapshotExists(snapshotId)).isFalse();
+        assertThat(table.fileIO().exists(oldFile)).isEqualTo(streaming);
+        if (streaming) {
+            assertThat(table.tagManager().tagObjects())
+                    .singleElement()
+                    .satisfies(
+                            entry -> {
+                                assertThat(entry.getLeft().id()).isEqualTo(snapshotId);
+                                assertThat(entry.getLeft().getTagTimeRetained())
+                                        .isEqualTo(Duration.ofDays(1));
+                            });
+            PaimonSplit restoredSplit =
+                    serializer.deserialize(serializer.getVersion(), checkpointedSplit);
+            try (CloseableIterator<LogRecord> records =
+                    lakeSource.createRecordReader(() -> restoredSplit).read()) {
+                assertThat(records.next().getRow().getInt(0)).isEqualTo(1);
+                assertThat(records.hasNext()).isFalse();
+            }
+        } else {
+            assertThat(table.tagManager().taggedSnapshots()).isEmpty();
+        }
+    }
+
+    @Test
+    void testBatchSkipsAndStreamingRespectsConfiguredReadTagTtl() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, DEFAULT_TABLE);
+        createTable(
+                tablePath,
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .option(CoreOptions.SCAN_PLAN_AUTO_TAG_FOR_READ_TIME_RETAINED.key(), "6 h")
+                        .build());
+        writeRecord(tablePath, Collections.singletonList(GenericRow.of(1)));
+        FileStoreTable table = (FileStoreTable) getTable(tablePath);
+        long snapshotId = table.snapshotManager().latestSnapshot().id();
+        LakeSource<PaimonSplit> lakeSource = new PaimonLakeSource(table);
+
+        assertThat(lakeSource.createPlanner(PlannerContext.of(snapshotId, false)).plan())
+                .hasSize(1);
+        assertThat(table.tagManager().tagObjects()).isEmpty();
+
+        assertThat(lakeSource.createPlanner(PlannerContext.of(snapshotId, true)).plan()).hasSize(1);
+        assertThat(table.tagManager().tagObjects())
+                .extracting(entry -> entry.getLeft().getTagTimeRetained())
+                .containsExactly(Duration.ofHours(6));
+    }
+
+    @Test
+    void testPlanContinuesWhenReadProtectionTagCannotBeCreated() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, DEFAULT_TABLE);
+        createTable(tablePath, Schema.newBuilder().column("id", DataTypes.INT()).build());
+        writeRecord(tablePath, Collections.singletonList(GenericRow.of(1)));
+        FileStoreTable table = (FileStoreTable) getTable(tablePath);
+        long snapshotId = table.snapshotManager().latestSnapshot().id();
+        Path tagDirectory = table.tagManager().tagPath("test").getParent();
+        table.fileIO().overwriteFileUtf8(tagDirectory, "block tag directory creation");
+
+        LakeSource<PaimonSplit> lakeSource = new PaimonLakeSource(table);
+        assertThat(lakeSource.createPlanner(PlannerContext.of(snapshotId, true)).plan()).hasSize(1);
+    }
+
     @Test
     void testPlanForMissingTable() {
         LakeSource<PaimonSplit> lakeSource =
