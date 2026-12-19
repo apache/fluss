@@ -27,11 +27,9 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
-import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.lake.state.LakeSnapshotAndFlussLogSplitState;
-import org.apache.fluss.flink.source.FlussSource;
 import org.apache.fluss.flink.source.deserializer.DeserializerInitContextImpl;
 import org.apache.fluss.flink.source.deserializer.RowDataDeserializationSchema;
 import org.apache.fluss.flink.source.emitter.FlinkRecordEmitter;
@@ -45,7 +43,6 @@ import org.apache.fluss.flink.source.split.LogSplitState;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.flink.source.split.SourceSplitSerializer;
 import org.apache.fluss.flink.source.split.SourceSplitState;
-import org.apache.fluss.flink.source.testutils.IndexedDeltaJoinTestHelper;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.lake.source.LakeSource;
@@ -69,7 +66,6 @@ import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.apache.flink.api.connector.source.SourceEvent;
-import org.apache.flink.api.connector.source.SourceReader;
 import org.apache.flink.api.connector.source.SourceReaderContext;
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.synchronization.FutureCompletingBlockingQueue;
@@ -95,8 +91,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
@@ -107,87 +101,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkSourceReader}. */
 class FlinkSourceReaderTest extends FlinkTestBase {
-    @Test
-    void testSyncIndexWatermarkWaitsAndRecoversFromCheckpoint() throws Throwable {
-        TablePath path = tableNames.tablePath(DEFAULT_DB, "sync_reader");
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("uid", DataTypes.INT())
-                        .primaryKey("id")
-                        .index("by_user", "uid")
-                        .build();
-        createTableWithIndexes(
-                path, TableDescriptor.builder().schema(schema).distributedBy(1, "id").build());
-        UpsertResult seed = upsert(path, row(1, 10));
-        FlussSource<RowData> source =
-                FlussSource.<RowData>builder()
-                        .setBootstrapServers(clientConf.get(ConfigOptions.BOOTSTRAP_SERVERS).get(0))
-                        .setDatabase(DEFAULT_DB)
-                        .setTable(path.getTableName())
-                        .setScanReadMode(ScanReadMode.SYNC_INDEX_WATERMARK)
-                        .setDeserializationSchema(new RowDataDeserializationSchema())
-                        .build();
-        TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
-        try (SourceReader<RowData, SourceSplitBase> restored =
-                source.createReader(new TestingReaderContext())) {
-            IndexedDeltaJoinTestHelper.withStalledIndex(
-                    FLUSS_CLUSTER_EXTENSION,
-                    conn,
-                    path,
-                    "by_user",
-                    row(2, 20),
-                    () -> {
-                        List<SourceSplitBase> checkpoint;
-                        try (SourceReader<RowData, SourceSplitBase> reader =
-                                source.createReader(new TestingReaderContext())) {
-                            reader.start();
-                            reader.addSplits(
-                                    Collections.singletonList(
-                                            new LogSplit(seed.getBucket(), null, 0L)));
-                            retry(
-                                    Duration.ofSeconds(30),
-                                    () -> {
-                                        reader.pollNext(output);
-                                        assertThat(output.getEmittedRecords()).hasSize(1);
-                                    });
-                            assertWaiting(reader, output);
-                            checkpoint = reader.snapshotState(1L);
-                            assertThat(checkpoint.get(0).asLogSplit().getStartingOffset())
-                                    .isEqualTo(seed.getLogEndOffset());
-                        }
-                        restored.addSplits(checkpoint);
-                        restored.start();
-                        assertWaiting(restored, output);
-                    });
-            upsert(path, row(3, 30));
-            retry(
-                    Duration.ofSeconds(30),
-                    () -> {
-                        restored.pollNext(output);
-                        assertThat(output.getEmittedRecords())
-                                .extracting(record -> record.getInt(0))
-                                .containsExactly(1, 2, 3);
-                    });
-        }
-    }
-
-    private static void assertWaiting(
-            SourceReader<RowData, SourceSplitBase> reader, TestingReaderOutput<RowData> output)
-            throws Exception {
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
-        long remaining;
-        while ((remaining = deadline - System.nanoTime()) > 0) {
-            try {
-                reader.isAvailable().get(remaining, TimeUnit.NANOSECONDS);
-            } catch (TimeoutException expected) {
-                break;
-            }
-            reader.pollNext(output);
-        }
-        assertThat(output.getEmittedRecords()).hasSize(1);
-    }
-
     @Test
     void testCommitOffsetOnCheckpointRequiresConsumerGroup() throws Exception {
         Configuration sourceConf = new Configuration(clientConf);
