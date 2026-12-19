@@ -188,7 +188,12 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                         new TableBucket(info.getTableId(), partitioned ? (long) round : null, 0);
                 assertThat(getReadersAssignments(context).get(0))
                         .containsExactly(
-                                new LogSplit(bucket, snapshots.partitionName(), EARLIEST_OFFSET));
+                                new LogSplit(
+                                        bucket,
+                                        snapshots.partitionName(),
+                                        mode == ReadMode.SYNC_INDEX_WATERMARK
+                                                ? 0L
+                                                : EARLIEST_OFFSET));
                 state = enumerator.snapshotState(round);
                 enumerator.notifyCheckpointComplete(round);
             }
@@ -254,7 +259,8 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                             info.getTableId(),
                             name == null ? null : partition.getPartitionId(),
                             Collections.singletonMap(0, null),
-                            Collections.singletonMap(0, 0L)));
+                            Collections.singletonMap(
+                                    0, mode == ReadMode.SYNC_INDEX_WATERMARK ? 0L : null)));
         }
     }
 

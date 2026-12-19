@@ -31,6 +31,7 @@ import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkFullCacheLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkLookupFunction;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -87,6 +88,40 @@ import static org.mockito.Mockito.mock;
 /** Test for {@link FlinkTableFactory}. */
 @MultiVersionTest
 abstract class FlinkTableFactoryTest {
+    @Test
+    void testStreamingLimitReadMode() {
+        Map<String, String> options = getBasicOptionsWithBucketKey();
+        options.put("secondary-index.by_second.columns", "second");
+        options.put("secondary-index.by_second.visibility", "sync");
+        Configuration streaming = new Configuration();
+        streaming.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
+        FlinkTableSource auto =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER,
+                                createBasicSchema(),
+                                options,
+                                Collections.emptyMap(),
+                                streaming);
+        assertThat(auto.resolveScanReadMode()).isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
+        auto.applyLimit(1);
+        assertThat(auto.resolveScanReadMode()).isEqualTo(ReadMode.HIGH_WATERMARK);
+
+        options.put("scan.read-mode", "sync-index-watermark");
+        FlinkTableSource explicit =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER,
+                                createBasicSchema(),
+                                options,
+                                Collections.emptyMap(),
+                                streaming);
+        explicit.applyLimit(1);
+        assertThatThrownBy(() -> explicit.getScanRuntimeProvider(null))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("batch");
+    }
+
     @Test
     void testScanReadModeOptions() {
         Map<String, String> options = getBasicOptions();

@@ -524,6 +524,7 @@ public class FlussSourceBuilder<OUT> {
                 FlinkConnectorOptionsUtils.resolveScanReadMode(
                         requestedMode,
                         !isBatch,
+                        fullStartup,
                         hasPrimaryKey,
                         tableInfo.getSchema().getIndexes(),
                         lakeSource != null,

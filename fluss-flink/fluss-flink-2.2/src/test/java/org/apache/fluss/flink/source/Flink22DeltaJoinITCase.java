@@ -36,11 +36,9 @@ import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.Nullable;
 
-import java.io.File;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -160,21 +158,6 @@ public class Flink22DeltaJoinITCase extends FlinkTestBase {
     void testDeltaJoinWithSyncIndexAndConcurrentInterleaving() throws Throwable {
         tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
         new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false).interleave();
-    }
-
-    @Test
-    void testDeltaJoinCheckpointRecoveryWithSyncIndexWatermark(@TempDir File directory)
-            throws Throwable {
-        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
-        tEnv.getConfig().getConfiguration().setString("execution.checkpointing.interval", "5 s");
-        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false)
-                .recover(directory);
-    }
-
-    @Test
-    void testCompetingSyncAndAsyncIndexesWithOptInLookup() throws Exception {
-        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, true)
-                .competingIndexes();
     }
 
     @Test

@@ -176,9 +176,9 @@ public class FlinkConnectorOptions {
                     .enumType(ScanReadMode.class)
                     .defaultValue(ScanReadMode.AUTO)
                     .withDescription(
-                            "'auto' waits for SYNC secondary indexes on streaming primary-key scans in all startup modes except lake union reads. "
-                                    + "Other scans, including $changelog and $binlog, use 'high-watermark'. "
-                                    + "Explicit 'sync-index-watermark' also waits on $changelog and $binlog, "
+                            "'auto' waits for SYNC secondary indexes on streaming primary-key full scans (excluding lake union reads and single-row/limit/count pushdowns). "
+                                    + "Other scans, including non-full startup modes, $changelog, and $binlog, use 'high-watermark'. "
+                                    + "Explicit 'sync-index-watermark' also waits on non-full startup modes, $changelog, and $binlog, "
                                     + "but is unsupported for batch scans, log tables, $lake, and lake union reads.");
 
     public static final ConfigOption<ScanStartupMode> SCAN_STARTUP_MODE =

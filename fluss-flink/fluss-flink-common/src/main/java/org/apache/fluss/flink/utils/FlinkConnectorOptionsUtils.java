@@ -74,12 +74,14 @@ public class FlinkConnectorOptionsUtils {
     public static ReadMode resolveScanReadMode(
             ScanReadMode requestedMode,
             boolean streaming,
+            boolean fullStartup,
             boolean hasPrimaryKey,
             List<Schema.Index> indexes,
             boolean enableLakeSource,
             TablePath tablePath) {
         if (requestedMode == ScanReadMode.AUTO) {
             return streaming
+                            && fullStartup
                             && hasPrimaryKey
                             && !enableLakeSource
                             && indexes.stream()
