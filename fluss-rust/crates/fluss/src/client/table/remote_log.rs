@@ -14,7 +14,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::client::credentials::RemoteStorageCredentials;
+use crate::client::credentials::SecurityTokenManager;
 use crate::config::Config;
 use crate::error::{Error, Result};
 use crate::io::{FileIO, FileIOBuilder, Storage};
@@ -387,7 +387,7 @@ impl Drop for RemoteLogDirectory {
 
 /// Production implementation of RemoteLogFetcher that downloads from actual storage
 struct ProductionFetcher {
-    credentials: RemoteStorageCredentials,
+    security_token_manager: Arc<SecurityTokenManager>,
     local_log_dir: Arc<RemoteLogDirectory>,
     remote_log_read_concurrency: usize,
 }
@@ -397,7 +397,7 @@ impl RemoteLogFetcher for ProductionFetcher {
         &self,
         request: &RemoteLogDownloadRequest,
     ) -> Pin<Box<dyn Future<Output = std::result::Result<FetchResult, FetchError>> + Send>> {
-        let mut credentials = self.credentials.clone();
+        let security_token_manager = Arc::clone(&self.security_token_manager);
         let local_log_dir = self.local_log_dir.clone();
         let remote_log_read_concurrency = self.remote_log_read_concurrency;
 
@@ -416,7 +416,11 @@ impl RemoteLogFetcher for ProductionFetcher {
                 remote_log_tablet_dir, segment.segment_id, offset_prefix
             );
 
-            let remote_fs_props = credentials.get().await.map_err(FetchError::Credentials)?;
+            let remote_fs_props = security_token_manager
+                .credentials_for_download()
+                .get()
+                .await
+                .map_err(FetchError::Credentials)?;
 
             // Download file to disk (streaming, no memory spike)
             let file_path = RemoteLogDownloader::download_file(
@@ -854,11 +858,11 @@ impl RemoteLogDownloader {
         max_prefetch_segments: usize,
         max_concurrent_downloads: usize,
         remote_log_read_concurrency: usize,
-        credentials: RemoteStorageCredentials,
+        security_token_manager: Arc<SecurityTokenManager>,
         metrics: Arc<ScannerMetrics>,
     ) -> Result<Self> {
         let fetcher = Arc::new(ProductionFetcher {
-            credentials,
+            security_token_manager,
             local_log_dir: Arc::new(local_log_dir),
             remote_log_read_concurrency,
         });
@@ -1037,10 +1041,21 @@ impl RemoteLogDownloader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::FlussConnection;
+    use crate::client::metadata::Metadata;
     use crate::metadata::TablePath;
     use crate::test_utils::test_scanner_metrics;
     use crate::{BucketId, TableId};
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn token_manager_with_result(
+        result: Result<HashMap<String, String>>,
+    ) -> Arc<SecurityTokenManager> {
+        let metadata = Arc::new(Metadata::new_for_test(Arc::default()));
+        let manager = FlussConnection::new_for_test(metadata).security_token_manager();
+        manager.set_credentials_for_test(result);
+        manager
+    }
 
     #[test]
     fn remote_log_directory_defaults_and_reserves_paths_without_io() -> Result<()> {
@@ -1175,13 +1190,8 @@ mod tests {
             scanner_io_tmp_dir: Some(file.to_string_lossy().into_owned()),
             ..Default::default()
         };
-        let (_credentials_tx, credentials_rx) = tokio::sync::watch::channel(Some(HashMap::new()));
-        let (_error_tx, last_error) = tokio::sync::watch::channel(None);
         let fetcher: Arc<dyn RemoteLogFetcher> = Arc::new(ProductionFetcher {
-            credentials: RemoteStorageCredentials {
-                properties: credentials_rx,
-                last_error,
-            },
+            security_token_manager: token_manager_with_result(Ok(HashMap::new())),
             local_log_dir: Arc::new(RemoteLogDirectory::new(&config)),
             remote_log_read_concurrency: 1,
         });
@@ -1235,16 +1245,11 @@ mod tests {
     async fn remote_log_credential_failure_releases_the_download_permit() {
         use crate::error::FlussError;
 
-        let (_properties_tx, properties) = tokio::sync::watch::channel(None);
         let error = Error::FlussAPIError {
             api_error: FlussError::SecurityTokenException.to_api_error(None),
         };
-        let (_error_tx, last_error) = tokio::sync::watch::channel(Some(Arc::new(error)));
         let fetcher = Arc::new(ProductionFetcher {
-            credentials: RemoteStorageCredentials {
-                properties,
-                last_error,
-            },
+            security_token_manager: token_manager_with_result(Err(error)),
             local_log_dir: Arc::new(RemoteLogDirectory::new(&Config::default())),
             remote_log_read_concurrency: 1,
         });
