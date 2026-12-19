@@ -27,8 +27,10 @@ import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.decode.FixedSchemaDecoder;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
+import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CopyOnWriteMap;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
@@ -62,6 +64,32 @@ abstract class AbstractLookuper implements Lookuper {
      * not frequently updated.
      */
     private final CopyOnWriteMap<Short, FixedSchemaDecoder> decoders;
+
+    KeyEncoder createKeyEncoder(RowType rowType, List<String> keys) {
+        return tableInfo.isIndexTable()
+                ? KeyEncoder.ofIndexKeyEncoder(rowType, keys)
+                : KeyEncoder.ofPrimaryKeyEncoder(
+                        rowType, keys, tableInfo.getTableConfig(), tableInfo.isDefaultBucketKey());
+    }
+
+    KeyEncoder createBucketKeyEncoder(RowType rowType, List<String> keys, KeyEncoder keyEncoder) {
+        List<String> bucketKeys = tableInfo.getBucketKeys();
+        if (tableInfo.isIndexTable()) {
+            return keys.equals(bucketKeys)
+                    ? keyEncoder
+                    : KeyEncoder.ofIndexKeyEncoder(rowType, bucketKeys);
+        }
+        if (keys.equals(bucketKeys)
+                && !tableInfo.getTableConfig().getDataLakeFormat().isPresent()) {
+            return keyEncoder;
+        }
+        return KeyEncoder.ofBucketKeyEncoder(
+                rowType,
+                bucketKeys,
+                tableInfo.getTableConfig(),
+                tableInfo.isDefaultBucketKey(),
+                keyEncoder);
+    }
 
     AbstractLookuper(
             TableInfo tableInfo,

@@ -54,7 +54,7 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
     /** Encode bucket key from prefix lookup key row. */
     private final KeyEncoder bucketKeyEncoder;
 
-    /** Encode prefix key for prefix lookup (follows primary key encoding rules). */
+    /** Encode the lookup prefix using the table's physical key encoding. */
     private final KeyEncoder prefixKeyEncoder;
 
     private final BucketingFunction bucketingFunction;
@@ -92,12 +92,9 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         // otherwise (e.g. Paimon on legacy tables) the keys after the bucket key are
         // client-filtered
         boolean compactedKey =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                                lookupRowType,
-                                bucketKeys,
-                                tableInfo.getTableConfig(),
-                                tableInfo.isDefaultBucketKey())
-                        instanceof CompactedKeyEncoder;
+                tableInfo.isIndexTable()
+                        || createKeyEncoder(lookupRowType, bucketKeys)
+                                instanceof CompactedKeyEncoder;
         List<String> clientFilterKeys =
                 compactedKey
                         ? Collections.emptyList()
@@ -107,19 +104,8 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         this.clientFilterResultGetters =
                 createFieldGetters(tableInfo.getRowType(), clientFilterKeys);
 
-        // Use ofPrimaryKeyEncoder which follows primary key encoding rules
-        this.prefixKeyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        lookupRowType,
-                        prefixKeys,
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
-
-        // the prefix key bytes can be reused for bucketing only if they encode just the bucket key
-        this.bucketKeyEncoder =
-                lakeFormat == null && prefixKeys.equals(bucketKeys)
-                        ? this.prefixKeyEncoder
-                        : KeyEncoder.ofBucketKeyEncoder(lookupRowType, bucketKeys, lakeFormat);
+        this.prefixKeyEncoder = createKeyEncoder(lookupRowType, prefixKeys);
+        this.bucketKeyEncoder = createBucketKeyEncoder(lookupRowType, prefixKeys, prefixKeyEncoder);
 
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
         this.partitionGetter =

@@ -38,6 +38,7 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
@@ -97,19 +98,9 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
         // the row type of the input lookup row
         RowType lookupRowType = tableInfo.getRowType().project(tableInfo.getPrimaryKeys());
         DataLakeFormat lakeFormat = tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
-        this.primaryKeyEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        lookupRowType,
-                        tableInfo.getPhysicalPrimaryKeys(),
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
-        this.bucketKeyEncoder =
-                KeyEncoder.ofBucketKeyEncoder(
-                        lookupRowType,
-                        tableInfo.getBucketKeys(),
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey(),
-                        primaryKeyEncoder);
+        List<String> keys = tableInfo.getPhysicalPrimaryKeys();
+        this.primaryKeyEncoder = createKeyEncoder(lookupRowType, keys);
+        this.bucketKeyEncoder = createBucketKeyEncoder(lookupRowType, keys, primaryKeyEncoder);
 
         this.bucketingFunction = BucketingFunction.of(lakeFormat);
 
