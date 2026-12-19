@@ -312,6 +312,15 @@ pub unsafe fn arrow_ffi_to_data_types(schema_ptr: usize) -> Result<Vec<fcore::me
     Ok(out)
 }
 
+impl From<Option<&str>> for ffi::FfiOptionalString {
+    fn from(value: Option<&str>) -> Self {
+        Self {
+            present: value.is_some(),
+            value: value.unwrap_or_default().to_owned(),
+        }
+    }
+}
+
 pub fn core_table_info_to_ffi(info: &fcore::metadata::TableInfo) -> ffi::FfiTableInfo {
     let schema = info.get_schema();
     let columns: Vec<ffi::FfiColumn> = schema.columns().iter().map(core_column_to_ffi).collect();
@@ -357,6 +366,7 @@ pub fn core_table_info_to_ffi(info: &fcore::metadata::TableInfo) -> ffi::FfiTabl
         properties,
         custom_properties,
         comment: info.get_comment().unwrap_or("").to_string(),
+        remote_data_dir: info.get_remote_data_dir().into(),
         schema: ffi::FfiSchema {
             columns,
             primary_keys,
@@ -367,6 +377,7 @@ pub fn core_table_info_to_ffi(info: &fcore::metadata::TableInfo) -> ffi::FfiTabl
 
 pub fn empty_table_info() -> ffi::FfiTableInfo {
     ffi::FfiTableInfo {
+        remote_data_dir: Default::default(),
         table_id: 0,
         schema_id: 0,
         table_path: ffi::FfiTablePath {
