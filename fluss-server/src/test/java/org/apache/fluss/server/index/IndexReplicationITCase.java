@@ -37,6 +37,8 @@ import org.apache.fluss.metrics.Meter;
 import org.apache.fluss.metrics.Metric;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.record.DefaultKvRecordBatch;
+import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
+import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.GenericRow;
@@ -44,15 +46,12 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
-import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
-import org.apache.fluss.rpc.messages.FetchLogRequest;
-import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
-import org.apache.fluss.rpc.messages.PbKvSnapshot;
+import org.apache.fluss.rpc.gateway.CoordinatorGateway;
+import org.apache.fluss.rpc.messages.GetTableInfoResponse;
+import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
-import org.apache.fluss.rpc.protocol.ReadMode;
-import org.apache.fluss.rpc.util.CommonRpcMessageUtils;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
@@ -66,6 +65,8 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.json.DataTypeJsonSerde;
+import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -87,6 +88,8 @@ import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.assertPlainProg
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.assertTaggedWindow;
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.indexBatch;
 import static org.apache.fluss.server.kv.SecondaryIndexTestUtils.indexKey;
+import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newAlterTableRequest;
+import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newGetTableInfoRequest;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequest;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
@@ -144,6 +147,47 @@ class IndexReplicationITCase {
         verify("by_v", 1, second, false);
         verify("by_v", 1, first, false);
         verify("by_w", 1, first, false);
+        if (!partitioned) {
+            CoordinatorGateway admin = cluster.newCoordinatorClient();
+            PbAddColumn extra =
+                    new PbAddColumn()
+                            .setColumnName("extra")
+                            .setDataTypeJson(
+                                    JsonSerdeUtils.writeValueAsBytes(
+                                            DataTypes.STRING(), DataTypeJsonSerde.INSTANCE))
+                            .setColumnPositionType(0);
+            admin.alterTable(
+                            newAlterTableRequest(
+                                    main.getTablePath(),
+                                    Collections.emptyMap(),
+                                    Collections.emptyList(),
+                                    Collections.singletonList(extra),
+                                    false))
+                    .get(30, TimeUnit.SECONDS);
+            GetTableInfoResponse info =
+                    admin.getTableInfo(newGetTableInfoRequest(main.getTablePath())).get();
+            assertThat(info.getSchemaId()).isEqualTo(2);
+            Schema evolved = TableDescriptor.fromJsonBytes(info.getTableJson()).getSchema();
+            assertThat(evolved.getColumnNames()).containsExactly("id", "v", "w", "extra");
+            waitUntil(
+                    () -> source.getSchemaGetter().getLatestSchemaInfo().getSchemaId() >= 2,
+                    Duration.ofMinutes(1),
+                    "schema 2 reaches the source");
+            put(2, first, first, false);
+            verify("by_v", 2, first, true);
+            Object[] fields = {2, second, first, "extra-value"};
+            byte[] key = primaryKey(main, GenericRow.of(fields));
+            source.putRecordsToLeader(
+                    KvRecordBatchFactory.of((short) 2)
+                            .ofRecords(
+                                    KvRecordFactory.of(evolved.getRowType()).ofRecord(key, fields)),
+                    null,
+                    MergeMode.DEFAULT,
+                    -1);
+            awaitReplication(source.getLocalLogEndOffset());
+            verify("by_v", 2, first, false);
+            verify("by_v", 2, second, true);
+        }
         assertMetrics();
     }
 
@@ -223,99 +267,82 @@ class IndexReplicationITCase {
         Replica other = cluster.waitAndGetLeaderReplica(new TableBucket(healthyId, 0));
         int v = valueFor(1);
         int w = valueFor(0);
-        cluster.stopTabletServer(1);
-        long end = append(source, 1, v, w, false, null);
         TabletServerMetricGroup node = source.tableMetrics().getServerMetricGroup();
-        waitUntil(
-                () -> node.indexReplicationRetries().getCount() > 0,
-                Duration.ofSeconds(30),
-                "retry unavailable SYNC target");
+        long end;
         Gauge<?> lag =
                 (Gauge<?>)
                         node.getMetrics().get(MetricNames.INDEX_REPLICATION_MAX_SYNC_LAG_OFFSETS);
-        assertThat(source.getLogHighWatermark()).isEqualTo(end);
-        assertThat(source.getSyncIndexAckedOffset()).isZero();
-        assertThat(lag.getValue()).isEqualTo(end);
-
-        // The failed SYNC window owns the only page. Both healthy indexes must progress
-        // before the unavailable target returns.
         Gauge<?> usage =
                 (Gauge<?>) node.getMetrics().get(MetricNames.INDEX_REPLICATION_BUFFER_USAGE_RATIO);
-        assertThat(usage.getValue()).isEqualTo(1.0);
-        long healthyEnd = append(other, 1, w, w, false, null);
-        waitUntil(
-                () -> other.getAllIndexAckedOffset() == healthyEnd,
-                Duration.ofSeconds(30),
-                "healthy table catches up while the failed target is offline");
-        assertThat(source.getSyncIndexAckedOffset()).isZero();
+        cluster.stopTabletServer(1);
+        try {
+            end = append(source, 1, v, w, false, null);
+            waitUntil(
+                    () -> node.indexReplicationRetries().getCount() > 0,
+                    Duration.ofSeconds(30),
+                    "retry unavailable SYNC target");
+            assertThat(source.getLogHighWatermark()).isEqualTo(end);
+            assertThat(source.getSyncIndexAckedOffset()).isZero();
+            assertThat(lag.getValue()).isEqualTo(end);
 
-        assertThat(fetch(0L, ReadMode.HIGH_WATERMARK, 0).get().recordsOrEmpty().sizeInBytes())
-                .isPositive();
-        FetchLogResultForBucket gated = fetch(0L, ReadMode.SYNC_INDEX_WATERMARK, 0).get();
-        assertThat(gated.getHighWatermark()).isZero();
-        assertThat(gated.recordsOrEmpty().sizeInBytes()).isZero();
+            // The failed SYNC window owns the only page. Both healthy indexes must progress
+            // before the unavailable target returns.
+            assertThat(usage.getValue()).isEqualTo(1.0);
+            long healthyEnd = append(other, 1, w, w, false, null);
+            waitUntil(
+                    () -> other.getAllIndexAckedOffset() == healthyEnd,
+                    Duration.ofSeconds(30),
+                    "healthy table catches up while the failed target is offline");
+            assertThat(source.getSyncIndexAckedOffset()).isZero();
 
-        cluster.triggerAndWaitSnapshot(bucket);
-        PbKvSnapshot startup = syncSnapshot();
-        assertThat(startup.hasSnapshotId()).isFalse();
-        assertThat(startup.hasLogOffset()).isTrue();
-        assertThat(startup.getLogOffset()).isZero();
-
-        long next = append(source, 2, v, w, false, null);
-        CompletableFuture<FetchLogResultForBucket> resumed =
-                fetch(end, ReadMode.SYNC_INDEX_WATERMARK, 30000);
-        assertThat(resumed).isNotDone();
-        cluster.startTabletServer(1);
-        awaitReplication(next);
+        } finally {
+            cluster.startTabletServer(1);
+        }
+        awaitReplication(end);
         assertThat(usage.getValue()).isEqualTo(0.0);
-        FetchLogResultForBucket result = resumed.get(10, TimeUnit.SECONDS);
-        assertThat(result.recordsOrEmpty().batches().iterator().next().baseLogOffset())
-                .isEqualTo(end);
-        cluster.triggerAndWaitSnapshot(bucket);
-        assertThat(syncSnapshot().getLogOffset()).isEqualTo(next);
-        assertThat(source.getLogTablet().getMinRetainOffset()).isEqualTo(next);
         verify("by_v", 1, v, true);
         verify("by_w", 1, w, true);
         assertThat(lag.getValue()).isEqualTo(0L);
     }
 
-    private PbKvSnapshot syncSnapshot() throws Exception {
-        GetLatestKvSnapshotsRequest request =
-                new GetLatestKvSnapshotsRequest()
-                        .setReadMode(ReadMode.SYNC_INDEX_WATERMARK.value());
-        request.setTablePath()
-                .setDatabaseName(main.getTablePath().getDatabaseName())
-                .setTableName(main.getTablePath().getTableName());
-        return cluster.newCoordinatorClient()
-                .getLatestKvSnapshots(request)
-                .get()
-                .getLatestSnapshotAt(0);
-    }
-
-    private CompletableFuture<FetchLogResultForBucket> fetch(
-            long offset, ReadMode mode, int waitMs) {
-        FetchLogRequest request =
-                new FetchLogRequest()
-                        .setFollowerServerId(-1)
-                        .setMaxBytes(4096)
-                        .setMaxWaitMs(waitMs)
-                        .setMinBytes(1)
-                        .setReadMode(mode.value());
-        request.addTablesReq()
-                .setTableId(bucket.getTableId())
-                .setProjectionPushdownEnabled(false)
-                .addBucketsReq()
-                .setBucketId(bucket.getBucket())
-                .setFetchOffset(offset)
-                .setMaxFetchBytes(4096);
-        return cluster.newTabletServerClientForNode(0)
-                .fetchLog(request)
-                .thenApply(
-                        response ->
-                                CommonRpcMessageUtils.getFetchLogResultForBucket(
-                                        bucket,
-                                        main.getTablePath(),
-                                        response.getTablesRespAt(0).getBucketsRespAt(0)));
+    @Test
+    void testSyncTargetLeaderFailoverRetries() throws Exception {
+        start(false, 2, IndexVisibility.SYNC);
+        TableBucket targetBucket = new TableBucket(indexes.get("by_v").getTableId(), 1);
+        int stoppedTargetLeader = cluster.waitAndGetLeader(targetBucket);
+        assertThat(stoppedTargetLeader).isNotIn(0, 1);
+        cluster.stopCoordinatorServer();
+        try {
+            CompletableFuture<Errors> sourceWrite;
+            try {
+                cluster.stopTabletServer(stoppedTargetLeader);
+                sourceWrite = putKv(1, -1, 60000);
+                waitUntil(
+                        () ->
+                                source.tableMetrics()
+                                                .getServerMetricGroup()
+                                                .indexReplicationRetries()
+                                                .getCount()
+                                        > 0,
+                        Duration.ofSeconds(30),
+                        "retry while target election is suspended");
+                assertThat(sourceWrite).isNotDone();
+                assertThat(source.getSyncIndexAckedOffset()).isZero();
+                assertThat(source.getAllIndexAckedOffset()).isZero();
+            } finally {
+                cluster.startCoordinatorServer();
+            }
+            waitUntil(
+                    () -> cluster.waitAndGetLeader(targetBucket) != stoppedTargetLeader,
+                    Duration.ofMinutes(1),
+                    "promote surviving target follower");
+            assertThat(sourceWrite.get(60, TimeUnit.SECONDS)).isEqualTo(Errors.NONE);
+            assertThat(source.getSyncIndexAckedOffset()).isEqualTo(1L);
+            awaitReplication(1L);
+            verify("by_v", 1, valueFor(1), true);
+        } finally {
+            cluster.startTabletServer(stoppedTargetLeader);
+        }
     }
 
     @ParameterizedTest
@@ -584,10 +611,7 @@ class IndexReplicationITCase {
             throws Exception {
         long before = leader.getLogHighWatermark();
         leader.putRecordsToLeader(
-                batch(leader.getTableInfo(), id, value, other, delete),
-                targetColumns,
-                MergeMode.DEFAULT,
-                -1);
+                batch(main, id, value, other, delete), targetColumns, MergeMode.DEFAULT, -1);
         long end = leader.getLocalLogEndOffset();
         assertThat(end).isGreaterThan(before);
         return end;

@@ -32,16 +32,11 @@ import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
-import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
 import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.TimestampNtz;
-import org.apache.fluss.row.encode.KeyEncoder;
-import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -106,7 +101,6 @@ import static org.apache.fluss.flink.utils.FlinkTestBase.createTableWithIndexes;
 import static org.apache.fluss.flink.utils.FlinkTestBase.waitUntilPartitions;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRows;
 import static org.apache.fluss.flink.utils.FlinkTestBase.writeRowsToPartition;
-import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.testutils.FlussClusterExtension.BUILTIN_DATABASE;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -1134,23 +1128,22 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                     .customProperty("lookup.partial-cache.max-rows", "1000")
                     .customProperty("lookup.partial-cache.expire-after-write", "10min");
         }
-        // TODO: Replace manual index registration and seeding with SQL DDL and ordinary writes
-        // once the server supports indexed DDL and automatic index maintenance.
         createTableWithIndexes(FLUSS_CLUSTER_EXTENSION, path, builder.build());
-        long indexId =
-                FLUSS_CLUSTER_EXTENSION
-                        .getZooKeeperClient()
-                        .getIndexRegistrations(path, schema)
-                        .get("by_user")
-                        .getIndexTableId();
-        Replica replica =
-                FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(indexId, 0));
         try (Table table = conn.getTable(path)) {
             UpsertWriter writer = table.newUpsert().createWriter();
             for (int id = 1; id <= 3; id++) {
                 writer.upsert(row(id, 7, 8, id == 3 ? 0 : 1)).get();
-                seedIndexEntry(replica, 8, 7, id);
             }
+        }
+        if (visibility == IndexVisibility.ASYNC) {
+            long mainId = admin.getTableInfo(path).get().getTableId();
+            Replica mainReplica =
+                    FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(new TableBucket(mainId, 0));
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(mainReplica.getAllIndexAckedOffset())
+                                    .isEqualTo(mainReplica.getLogHighWatermark()));
         }
 
         tEnv.executeSql(
@@ -1166,23 +1159,6 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                     .toIterable()
                     .containsExactlyInAnyOrder(Row.of(8, 1), Row.of(8, 2), Row.of(9, null));
         }
-    }
-
-    private static void seedIndexEntry(Replica replica, Object... fields) throws Exception {
-        TableInfo info = replica.getTableInfo();
-        byte[] key =
-                KeyEncoder.ofIndexKeyEncoder(info.getRowType(), info.getPhysicalPrimaryKeys())
-                        .encodeKey(row(fields));
-        replica.getKvTablet()
-                .putAsLeader(
-                        KvRecordBatchFactory.of((short) info.getSchemaId())
-                                .ofRecords(
-                                        KvRecordFactory.of(info.getRowType())
-                                                .ofRecord(key, fields)),
-                        null);
-        long end = replica.getLogTablet().localLogEndOffset();
-        replica.getLogTablet().maybeIncrementHighWatermark(new LogOffsetMetadata(end));
-        flushAndWait(replica.getKvTablet(), end);
     }
 
     /** lookup table with one pk, one join condition. */
