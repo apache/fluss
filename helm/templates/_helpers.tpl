@@ -121,7 +121,14 @@ annotation tracks exactly what the ConfigMap renders.
 {{- define "fluss.config.data" }}
   server.yaml: |
     {{- range $key, $val := .Values.configurationOverrides }}
-    {{ $key }}: {{ tpl (printf "%v" $val) $ }}
+    {{- $rendered := tpl (printf "%v" $val) $ }}
+    {{- if ne $rendered "" }}
+    {{- if regexMatch "[\\r\\n]|^([\\s#\"'']|.*\\s#|.*:\\s|.*\\s$)" $rendered }}
+    {{ $key }}: {{ $rendered | quote }}
+    {{- else }}
+    {{ $key }}: {{ $rendered }}
+    {{- end }}
+    {{- end }}
     {{- end }}
 
     {{- if .Values.tablet.storage.volumes }}
