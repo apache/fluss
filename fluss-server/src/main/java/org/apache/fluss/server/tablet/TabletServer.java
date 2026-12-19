@@ -328,7 +328,8 @@ public class TabletServer extends ServerBase {
                             scannerManager,
                             coordinatorGateway,
                             interListenerName,
-                            ConsumerOffsetTableConfig.from(conf));
+                            ConsumerOffsetTableConfig.from(conf),
+                            rpcClient);
 
             RequestsMetrics requestsMetrics =
                     RequestsMetrics.createTabletServerRequestMetrics(tabletServerMetricGroup);

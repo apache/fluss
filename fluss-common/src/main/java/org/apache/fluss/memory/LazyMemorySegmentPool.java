@@ -34,6 +34,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
+import java.util.Optional;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
@@ -124,6 +125,24 @@ public class LazyMemorySegmentPool implements MemorySegmentPool, Closeable {
     @Override
     public MemorySegment nextSegment() throws IOException {
         return inLock(lock, () -> allocatePages(1).get(0));
+    }
+
+    /**
+     * Allocates all requested pages or returns empty without waiting for other users to release
+     * pages.
+     */
+    public Optional<List<MemorySegment>> tryAllocatePages(int requiredPages) {
+        checkArgument(requiredPages >= 0, "The number of requested pages must be non-negative.");
+        return inLock(
+                lock,
+                () -> {
+                    checkClosed();
+                    if (freePages() < requiredPages) {
+                        return Optional.empty();
+                    }
+                    lazilyAllocatePages(requiredPages);
+                    return Optional.of(drain(requiredPages));
+                });
     }
 
     @Override
