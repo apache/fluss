@@ -31,6 +31,7 @@ import org.apache.fluss.flink.source.lookup.FlinkAsyncLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkFullCacheLookupFunction;
 import org.apache.fluss.flink.source.lookup.FlinkLookupFunction;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
 import org.apache.flink.api.common.RuntimeExecutionMode;
@@ -87,6 +88,55 @@ import static org.mockito.Mockito.mock;
 /** Test for {@link FlinkTableFactory}. */
 @MultiVersionTest
 abstract class FlinkTableFactoryTest {
+    @Test
+    void testScanReadModeWiring() {
+        Map<String, String> options = getBasicOptionsWithBucketKey();
+        options.put("secondary-index.by_second.columns", "second");
+        options.put("secondary-index.by_second.visibility", "sync");
+        Configuration streaming = new Configuration();
+        streaming.set(ExecutionOptions.RUNTIME_MODE, RuntimeExecutionMode.STREAMING);
+        FlinkTableSource auto =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER,
+                                createBasicSchema(),
+                                options,
+                                Collections.emptyMap(),
+                                streaming);
+        assertThat(auto.resolveScanReadMode()).isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
+        auto.applyLimit(1);
+        assertThat(auto.resolveScanReadMode()).isEqualTo(ReadMode.HIGH_WATERMARK);
+
+        options.put("scan.read-mode", "sync-index-watermark");
+        for (ObjectIdentifier id :
+                Arrays.asList(
+                        STREAM_TABLE_IDENTIFIER,
+                        CHANGELOG_TABLE_IDENTIFIER,
+                        BINLOG_TABLE_IDENTIFIER)) {
+            ResolvedSchema schema =
+                    id.equals(CHANGELOG_TABLE_IDENTIFIER)
+                            ? createChangelogSchema()
+                            : id.equals(BINLOG_TABLE_IDENTIFIER)
+                                    ? createBinlogSchema()
+                                    : createBasicSchema();
+            ScanTableSource source =
+                    (ScanTableSource)
+                            createTableSource(
+                                            id, schema, options, Collections.emptyMap(), streaming)
+                                    .copy();
+            assertThat(source.getScanRuntimeProvider(null)).isNotNull();
+        }
+        assertThatThrownBy(
+                        () ->
+                                createTableSource(
+                                        ObjectIdentifier.of("default", "default", "t1$lake"),
+                                        createBasicSchema(),
+                                        options,
+                                        Collections.emptyMap(),
+                                        streaming))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("$lake");
+    }
 
     public static final ObjectIdentifier OBJECT_IDENTIFIER =
             ObjectIdentifier.of("default", "default", "t1");

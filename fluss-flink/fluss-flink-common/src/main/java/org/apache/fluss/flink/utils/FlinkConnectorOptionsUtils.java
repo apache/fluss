@@ -25,10 +25,16 @@ import org.apache.fluss.config.ConsumerOffsetReset;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanBoundedMode;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.GroupId;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.configuration.ConfigurationUtils;
@@ -63,6 +69,59 @@ import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 
 /** Utility class for {@link FlinkConnectorOptions}. */
 public class FlinkConnectorOptionsUtils {
+
+    /** Resolves the visibility boundary shared by SQL and DataStream scans. */
+    public static ReadMode resolveScanReadMode(
+            ScanReadMode requestedMode,
+            boolean streaming,
+            boolean fullStartup,
+            boolean hasPrimaryKey,
+            List<Schema.Index> indexes,
+            boolean enableLakeSource,
+            TablePath tablePath) {
+        if (requestedMode == ScanReadMode.AUTO) {
+            return streaming
+                            && fullStartup
+                            && hasPrimaryKey
+                            && !enableLakeSource
+                            && indexes.stream()
+                                    .anyMatch(
+                                            index ->
+                                                    index.getIndexType() == IndexType.SECONDARY
+                                                            && index.getVisibility()
+                                                                    == IndexVisibility.SYNC)
+                    ? ReadMode.SYNC_INDEX_WATERMARK
+                    : ReadMode.HIGH_WATERMARK;
+        }
+        if (requestedMode == ScanReadMode.SYNC_INDEX_WATERMARK) {
+            if (!hasPrimaryKey) {
+                throw new ValidationException(
+                        "scan.read-mode='sync-index-watermark' requires a primary key on "
+                                + tablePath);
+            }
+            if (enableLakeSource) {
+                throw new ValidationException(
+                        "scan.read-mode='sync-index-watermark' does not support lake union reads on "
+                                + tablePath
+                                + ". Use $stream or disable lake union reads.");
+            }
+        }
+        return resolveVirtualLogScanReadMode(requestedMode, streaming, tablePath);
+    }
+
+    /** Virtual changelog and binlog scans only wait for indexes on explicit request. */
+    public static ReadMode resolveVirtualLogScanReadMode(
+            ScanReadMode requestedMode, boolean streaming, TablePath tablePath) {
+        if (requestedMode != ScanReadMode.SYNC_INDEX_WATERMARK) {
+            return ReadMode.HIGH_WATERMARK;
+        }
+        if (!streaming) {
+            throw new ValidationException(
+                    "scan.read-mode='sync-index-watermark' does not support batch scans of "
+                            + tablePath);
+        }
+        return ReadMode.SYNC_INDEX_WATERMARK;
+    }
 
     private static final DateTimeFormatter DATE_TIME_FORMATTER =
             DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss");

@@ -20,6 +20,7 @@ package org.apache.fluss.flink.source.enumerator;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
@@ -32,6 +33,7 @@ import org.apache.fluss.config.KvBatchStrategy;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
+import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.flink.source.FlinkSource;
 import org.apache.fluss.flink.source.deserializer.RowDataDeserializationSchema;
 import org.apache.fluss.flink.source.event.PartitionBucketsUnsubscribedEvent;
@@ -60,6 +62,7 @@ import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
@@ -78,6 +81,7 @@ import org.apache.flink.util.FlinkRuntimeException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
@@ -93,6 +97,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
@@ -118,6 +123,145 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
         flussConf.setString(
                 FlinkConnectorOptions.SCAN_PARTITION_DISCOVERY_INTERVAL.key(),
                 Duration.ofSeconds(10).toString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "HIGH_WATERMARK, false",
+        "HIGH_WATERMARK, true",
+        "SYNC_INDEX_WATERMARK, false",
+        "SYNC_INDEX_WATERMARK, true"
+    })
+    void testSyncIndexWatermarkSnapshotDiscoveryAndRestore(ReadMode mode, boolean partitioned)
+            throws Throwable {
+        TableInfo info =
+                TableInfo.of(
+                        defaultTablePath,
+                        1L,
+                        1,
+                        partitioned
+                                ? DEFAULT_AUTO_PARTITIONED_PK_TABLE_DESCRIPTOR
+                                : DEFAULT_PK_TABLE_DESCRIPTOR,
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        FlinkSource<RowData> source =
+                new FlinkSource<>(
+                        new Configuration(),
+                        defaultTablePath,
+                        mode,
+                        true,
+                        partitioned,
+                        info.getRowType(),
+                        null,
+                        null,
+                        null,
+                        OffsetsInitializer.full(),
+                        new NoStoppingOffsetsInitializer(),
+                        Boundedness.CONTINUOUS_UNBOUNDED,
+                        0L,
+                        10,
+                        new RowDataDeserializationSchema(),
+                        null,
+                        true,
+                        null,
+                        null,
+                        LeaseContext.DEFAULT,
+                        false);
+        SourceEnumeratorState state = null;
+        for (int round = 1; round <= (partitioned ? 2 : 1); round++) {
+            try (MockSplitEnumeratorContext<SourceSplitBase> context =
+                            new MockSplitEnumeratorContext<>(1);
+                    FlinkSourceEnumerator enumerator =
+                            (FlinkSourceEnumerator)
+                                    (state == null
+                                            ? source.createEnumerator(context)
+                                            : source.restoreEnumerator(context, state))) {
+                SnapshotAdmin snapshots = new SnapshotAdmin(info, mode, round);
+                enumerator.start(snapshots);
+                registerReader(context, enumerator, 0);
+                if (partitioned) {
+                    context.runNextOneTimeCallable();
+                }
+                context.runNextOneTimeCallable();
+                TableBucket bucket =
+                        new TableBucket(info.getTableId(), partitioned ? (long) round : null, 0);
+                assertThat(getReadersAssignments(context).get(0))
+                        .containsExactly(
+                                new LogSplit(
+                                        bucket,
+                                        snapshots.partitionName(),
+                                        mode == ReadMode.SYNC_INDEX_WATERMARK
+                                                ? 0L
+                                                : EARLIEST_OFFSET));
+                state = enumerator.snapshotState(round);
+                enumerator.notifyCheckpointComplete(round);
+            }
+        }
+    }
+
+    private static class SnapshotAdmin extends TestAdminAdapter {
+        private final TableInfo info;
+        private final ReadMode expectedMode;
+        private final PartitionInfo partition;
+
+        SnapshotAdmin(TableInfo info, ReadMode expectedMode, int round) {
+            this.info = info;
+            this.expectedMode = expectedMode;
+            partition =
+                    new PartitionInfo(
+                            round,
+                            ResolvedPartitionSpec.fromPartitionName(
+                                    Collections.singletonList("dt"), "p" + round),
+                            null,
+                            1);
+        }
+
+        @Nullable
+        private String partitionName() {
+            return info.isPartitioned() ? partition.getPartitionName() : null;
+        }
+
+        @Override
+        public CompletableFuture<TableInfo> getTableInfo(TablePath path) {
+            return CompletableFuture.completedFuture(info);
+        }
+
+        @Override
+        public CompletableFuture<List<PartitionInfo>> listPartitionInfos(
+                TablePath path, boolean includeSystemPartitions) {
+            return CompletableFuture.completedFuture(Collections.singletonList(partition));
+        }
+
+        @Override
+        public CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath path) {
+            return snapshots(null, ReadMode.HIGH_WATERMARK);
+        }
+
+        @Override
+        public CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath path, String name) {
+            assertThat(name).isNotNull();
+            return snapshots(name, ReadMode.HIGH_WATERMARK);
+        }
+
+        @Override
+        public CompletableFuture<KvSnapshots> getLatestKvSnapshots(
+                TablePath path, @Nullable String name, ReadMode mode) {
+            assertThat(mode).isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
+            return snapshots(name, mode);
+        }
+
+        private CompletableFuture<KvSnapshots> snapshots(@Nullable String name, ReadMode mode) {
+            assertThat(mode).isEqualTo(expectedMode);
+            assertThat(name).isEqualTo(partitionName());
+            return CompletableFuture.completedFuture(
+                    new KvSnapshots(
+                            info.getTableId(),
+                            name == null ? null : partition.getPartitionId(),
+                            Collections.singletonMap(0, null),
+                            Collections.singletonMap(
+                                    0, mode == ReadMode.SYNC_INDEX_WATERMARK ? 0L : null)));
+        }
     }
 
     @Test
@@ -1274,6 +1418,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                             OffsetsInitializer.earliest(),
                             OffsetsInitializer.timestamp(stoppingTimestamp),
                             Boundedness.BOUNDED,
+                            ReadMode.HIGH_WATERMARK,
                             DEFAULT_SCAN_PARTITION_DISCOVERY_INTERVAL_MS,
                             FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
                             false,
@@ -1334,6 +1479,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                             OffsetsInitializer.earliest(),
                             OffsetsInitializer.latest(),
                             Boundedness.BOUNDED,
+                            ReadMode.HIGH_WATERMARK,
                             DEFAULT_SCAN_PARTITION_DISCOVERY_INTERVAL_MS,
                             FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
                             true,
@@ -1410,6 +1556,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                                 OffsetsInitializer.earliest(),
                                 OffsetsInitializer.latest(),
                                 Boundedness.BOUNDED,
+                                ReadMode.HIGH_WATERMARK,
                                 DEFAULT_SCAN_PARTITION_DISCOVERY_INTERVAL_MS,
                                 FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE
                                         .defaultValue(),
@@ -1447,6 +1594,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                                 OffsetsInitializer.earliest(),
                                 OffsetsInitializer.latest(),
                                 Boundedness.BOUNDED,
+                                ReadMode.HIGH_WATERMARK,
                                 DEFAULT_SCAN_PARTITION_DISCOVERY_INTERVAL_MS,
                                 FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE
                                         .defaultValue(),
@@ -1835,6 +1983,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
         return new FlinkSource<>(
                 flussConf,
                 defaultTablePath,
+                ReadMode.HIGH_WATERMARK,
                 false,
                 true,
                 DEFAULT_LOG_TABLE_SCHEMA.getRowType(),

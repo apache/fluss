@@ -24,6 +24,13 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.ConsumerOffsetReset;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanBoundedMode;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.types.DataTypes;
 
 import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.table.api.ValidationException;
@@ -31,7 +38,9 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.time.ZoneId;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
 import java.util.TimeZone;
 
@@ -44,12 +53,88 @@ import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode.GROUP_OFFSETS;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.parseTimestamp;
+import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.resolveScanReadMode;
+import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.resolveVirtualLogScanReadMode;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkConnectorOptionsUtils}. */
 class FlinkConnectorOptionsUtilTest {
+    @Test
+    void testResolveScanReadMode() {
+        TablePath path = TablePath.of("db", "orders");
+        List<Schema.Index> none = Collections.emptyList();
+        for (IndexVisibility visibility : IndexVisibility.values()) {
+            List<Schema.Index> indexes =
+                    Schema.newBuilder()
+                            .column("id", DataTypes.INT())
+                            .column("uid", DataTypes.INT())
+                            .primaryKey("id")
+                            .index(
+                                    "by_user",
+                                    IndexType.SECONDARY,
+                                    Collections.singletonList("uid"),
+                                    visibility,
+                                    null)
+                            .build()
+                            .getIndexes();
+            assertThat(
+                            resolveScanReadMode(
+                                    ScanReadMode.AUTO, true, true, true, indexes, false, path))
+                    .isEqualTo(
+                            visibility == IndexVisibility.SYNC
+                                    ? ReadMode.SYNC_INDEX_WATERMARK
+                                    : ReadMode.HIGH_WATERMARK);
+            assertThat(
+                            resolveScanReadMode(
+                                    ScanReadMode.AUTO, true, false, true, indexes, false, path))
+                    .isEqualTo(ReadMode.HIGH_WATERMARK);
+            assertThat(
+                            resolveScanReadMode(
+                                    ScanReadMode.HIGH_WATERMARK,
+                                    true,
+                                    true,
+                                    true,
+                                    indexes,
+                                    false,
+                                    path))
+                    .isEqualTo(ReadMode.HIGH_WATERMARK);
+            assertThat(
+                            resolveScanReadMode(
+                                    ScanReadMode.AUTO, false, true, true, indexes, false, path))
+                    .isEqualTo(ReadMode.HIGH_WATERMARK);
+            assertThat(
+                            resolveScanReadMode(
+                                    ScanReadMode.AUTO, true, true, true, indexes, true, path))
+                    .isEqualTo(ReadMode.HIGH_WATERMARK);
+        }
+        ScanReadMode sync = ScanReadMode.SYNC_INDEX_WATERMARK;
+        assertThat(resolveScanReadMode(ScanReadMode.AUTO, true, true, true, none, false, path))
+                .isEqualTo(ReadMode.HIGH_WATERMARK);
+        assertThat(resolveScanReadMode(ScanReadMode.AUTO, true, true, false, none, false, path))
+                .isEqualTo(ReadMode.HIGH_WATERMARK);
+        assertThat(resolveScanReadMode(sync, true, false, true, none, false, path))
+                .isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
+        assertThatThrownBy(() -> resolveScanReadMode(sync, false, true, true, none, false, path))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("batch");
+        assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, false, none, false, path))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("primary key");
+        assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, true, none, true, path))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("$stream");
+        assertThat(resolveVirtualLogScanReadMode(ScanReadMode.AUTO, true, path))
+                .isEqualTo(ReadMode.HIGH_WATERMARK);
+        assertThat(resolveVirtualLogScanReadMode(ScanReadMode.HIGH_WATERMARK, false, path))
+                .isEqualTo(ReadMode.HIGH_WATERMARK);
+        assertThat(resolveVirtualLogScanReadMode(sync, true, path))
+                .isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
+        assertThatThrownBy(() -> resolveVirtualLogScanReadMode(sync, false, path))
+                .isInstanceOf(ValidationException.class);
+    }
+
     @Test
     void testParseTimestamp() {
         assertThat(

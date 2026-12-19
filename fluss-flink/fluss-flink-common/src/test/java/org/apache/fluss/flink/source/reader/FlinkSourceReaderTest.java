@@ -59,6 +59,7 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.GenericRecord;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -100,7 +101,6 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkSourceReader}. */
 class FlinkSourceReaderTest extends FlinkTestBase {
-
     @Test
     void testCommitOffsetOnCheckpointRequiresConsumerGroup() throws Exception {
         Configuration sourceConf = new Configuration(clientConf);
@@ -1302,6 +1302,7 @@ class FlinkSourceReaderTest extends FlinkTestBase {
                     commitOffsetOnCheckpoint,
                     batchExecution,
                     tablePath,
+                    ReadMode.HIGH_WATERMARK,
                     sourceOutputType,
                     context,
                     null,

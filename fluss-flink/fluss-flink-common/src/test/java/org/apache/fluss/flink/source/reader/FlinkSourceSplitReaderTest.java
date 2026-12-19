@@ -48,6 +48,7 @@ import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.types.variant.Variant;
@@ -141,6 +142,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                 new FlinkSourceSplitReader(
                         conf,
                         path,
+                        ReadMode.HIGH_WATERMARK,
                         outputType,
                         null,
                         selections,
@@ -373,6 +375,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                 new FlinkSourceSplitReader(
                         sourceConf,
                         tablePath,
+                        ReadMode.HIGH_WATERMARK,
                         sourceOutputType,
                         projectedFields,
                         null,
@@ -430,6 +433,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                 new FlinkSourceSplitReader(
                                         clientConf,
                                         tablePath1,
+                                        ReadMode.HIGH_WATERMARK,
                                         DataTypes.ROW(
                                                 DataTypes.FIELD(
                                                         "id", DataTypes.BIGINT().copy(false)),
@@ -450,6 +454,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                                 new FlinkSourceSplitReader(
                                         clientConf,
                                         tablePath1,
+                                        ReadMode.HIGH_WATERMARK,
                                         DataTypes.ROW(
                                                 DataTypes.FIELD("name2", DataTypes.STRING()),
                                                 DataTypes.FIELD("id", DataTypes.BIGINT())),
@@ -465,6 +470,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                 new FlinkSourceSplitReader(
                         clientConf,
                         tablePath1,
+                        ReadMode.HIGH_WATERMARK,
                         DataTypes.ROW(
                                 DataTypes.FIELD("name", DataTypes.STRING()),
                                 DataTypes.FIELD("id", DataTypes.BIGINT().copy(false))),
@@ -631,6 +637,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
                 new FlinkSourceSplitReader(
                         sourceConf,
                         tablePath,
+                        ReadMode.HIGH_WATERMARK,
                         schema.getRowType(),
                         null,
                         null,
@@ -982,6 +989,7 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
         return new FlinkSourceSplitReader(
                 clientConf,
                 tablePath,
+                ReadMode.HIGH_WATERMARK,
                 rowType,
                 null,
                 null,

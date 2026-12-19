@@ -34,6 +34,7 @@ import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
 import org.apache.fluss.metadata.DatabaseInfo;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -84,6 +85,7 @@ import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.ApiManager;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
@@ -500,6 +502,18 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         // get table info
         TableInfo tableInfo = metadataManager.getTable(tablePath);
 
+        if (request.hasReadMode()
+                && currentApiVersion() < ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION) {
+            throw new UnsupportedVersionException(
+                    "Read mode requires GET_LATEST_KV_SNAPSHOTS version "
+                            + ApiKeys.GET_LATEST_KV_SNAPSHOTS_READ_MODE_VERSION
+                            + " or newer.");
+        }
+        boolean sync =
+                request.hasReadMode()
+                        && ReadMode.from(request.getReadMode()) == ReadMode.SYNC_INDEX_WATERMARK
+                        && tableInfo.getSchema().getIndexes().stream()
+                                .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
         boolean hasPrimaryKey = tableInfo.hasPrimaryKey();
         boolean hasPartitionName = request.hasPartitionName();
         boolean isPartitioned = tableInfo.isPartitioned();
@@ -532,12 +546,13 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
             }
             Map<Integer, Optional<BucketSnapshot>> snapshots;
             if (partitionId != null) {
-                snapshots = zkClient.getPartitionLatestBucketSnapshot(partitionId);
+                snapshots = zkClient.getPartitionLatestBucketSnapshot(partitionId, sync);
             } else {
-                snapshots = zkClient.getTableLatestBucketSnapshot(tableId);
+                snapshots = zkClient.getTableLatestBucketSnapshot(tableId, sync);
             }
             return CompletableFuture.completedFuture(
-                    makeGetLatestKvSnapshotsResponse(tableId, partitionId, snapshots, numBuckets));
+                    makeGetLatestKvSnapshotsResponse(
+                            tableId, partitionId, snapshots, numBuckets, sync));
         } catch (Exception e) {
             throw new RuntimeException(e);
         }

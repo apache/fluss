@@ -30,6 +30,7 @@ import org.apache.fluss.metadata.{TableBucket, TableInfo, TablePath}
 import org.apache.fluss.predicate.Predicate
 import org.apache.fluss.record.{ChangeType, LogRecord}
 import org.apache.fluss.row.{GenericRow, InternalRow}
+import org.apache.fluss.rpc.protocol.ReadMode
 import org.apache.fluss.utils.CloseableIterator
 
 import org.assertj.core.api.Assertions.assertThat
@@ -200,6 +201,8 @@ class TieringTaskTest extends AnyFunSuite {
       require(logScanner != null, "No log scanner configured")
       logScanner
     }
+
+    override def createLogScanner(readMode: ReadMode): LogScanner = createLogScanner()
 
     override def createBatchScanner(bucket: TableBucket, snapshotId: Long): BatchScanner = {
       require(batchScanner != null, "No batch scanner configured")

@@ -29,12 +29,15 @@ public interface CompletedKvSnapshotCommitter {
      * @param coordinatorEpoch the coordinator epoch when the snapshot is triggered
      * @param bucketLeaderEpoch the bucket leader epoch when the snapshot is triggered
      * @param previousRecoverySnapshotId recovery snapshot this commit expects to replace
+     * @param syncOffset SYNC coverage, or -1 for tables without synchronous indexes
+     * @return the minimum snapshot offset to retain
      * @throws Exception if report completed snapshot failed
      */
-    void commitKvSnapshot(
+    long commitKvSnapshot(
             CompletedSnapshot snapshot,
             int coordinatorEpoch,
             int bucketLeaderEpoch,
-            @Nullable Long previousRecoverySnapshotId)
+            @Nullable Long previousRecoverySnapshotId,
+            long syncOffset)
             throws Exception;
 }

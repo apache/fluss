@@ -45,6 +45,7 @@ import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.connector.source.SourceEvent;
@@ -104,6 +105,7 @@ public class FlinkSourceReader<OUT>
             boolean commitOffsetOnCheckpoint,
             boolean batchExecution,
             TablePath tablePath,
+            ReadMode readMode,
             RowType sourceOutputType,
             SourceReaderContext context,
             @Nullable int[] projectedFields,
@@ -123,6 +125,7 @@ public class FlinkSourceReader<OUT>
                                                 commitOffsetOnCheckpoint,
                                                 batchExecution),
                                         tablePath,
+                                        readMode,
                                         sourceOutputType,
                                         projectedFields,
                                         variantProjections,

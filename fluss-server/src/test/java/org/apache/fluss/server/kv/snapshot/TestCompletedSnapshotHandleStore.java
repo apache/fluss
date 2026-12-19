@@ -18,6 +18,8 @@
 package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.function.SupplierWithException;
 
@@ -41,7 +43,8 @@ public class TestCompletedSnapshotHandleStore implements CompletedSnapshotHandle
     }
 
     @Override
-    public Optional<CompletedSnapshotHandle> getRecoverySnapshot(TableBucket bucket) {
+    public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+            TableBucket bucket) {
         return Optional.empty();
     }
 
@@ -53,6 +56,17 @@ public class TestCompletedSnapshotHandleStore implements CompletedSnapshotHandle
     }
 
     @Override
+    public int commitSyncSnapshot(
+            TableBucket bucket,
+            CompletedSnapshotHandle handle,
+            Long syncId,
+            Long previousId,
+            int leaderEpoch)
+            throws Exception {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
@@ -61,6 +75,10 @@ public class TestCompletedSnapshotHandleStore implements CompletedSnapshotHandle
 
     @Override
     public void remove(TableBucket tableBucket, long snapshotId) throws Exception {}
+
+    @Override
+    public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+            throws Exception {}
 
     @Override
     public Optional<CompletedSnapshotHandle> get(TableBucket tableBucket, long snapshotId)

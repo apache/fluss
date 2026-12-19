@@ -29,7 +29,9 @@ import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.testutils.KvTestUtils;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 
@@ -369,7 +371,8 @@ class CompletedSnapshotStoreManagerTest {
                 new HashMap<>();
 
         @Override
-        public Optional<CompletedSnapshotHandle> getRecoverySnapshot(TableBucket bucket) {
+        public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+                TableBucket bucket) {
             return Optional.empty();
         }
 
@@ -385,6 +388,17 @@ class CompletedSnapshotStoreManagerTest {
         }
 
         @Override
+        public int commitSyncSnapshot(
+                TableBucket bucket,
+                CompletedSnapshotHandle handle,
+                Long syncId,
+                Long previousId,
+                int leaderEpoch)
+                throws Exception {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
         public void updateRecoverySnapshot(
                 TableBucket bucket,
                 long snapshotId,
@@ -394,6 +408,12 @@ class CompletedSnapshotStoreManagerTest {
         @Override
         public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
             snapshotHandleMap.computeIfAbsent(tableBucket, k -> new HashMap<>()).remove(snapshotId);
+        }
+
+        @Override
+        public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+                throws Exception {
+            remove(tableBucket, snapshotId);
         }
 
         @Override

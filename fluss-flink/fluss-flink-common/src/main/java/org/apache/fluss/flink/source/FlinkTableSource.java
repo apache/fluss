@@ -54,6 +54,7 @@ import org.apache.fluss.predicate.PartitionPredicateVisitor;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.predicate.PredicateVisitor;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.annotation.VisibleForTesting;
@@ -141,6 +142,7 @@ public class FlinkTableSource
     // will be empty if no partition key
     private final int[] partitionKeyIndexes;
     private final boolean streaming;
+    private final FlinkConnectorOptions.ScanReadMode scanReadMode;
     private final FlinkConnectorOptionsUtils.StartupOptions startupOptions;
     private final FlinkConnectorOptionsUtils.BoundedOptions boundedOptions;
 
@@ -201,6 +203,7 @@ public class FlinkTableSource
             int[] bucketKeyIndexes,
             int[] partitionKeyIndexes,
             boolean streaming,
+            FlinkConnectorOptions.ScanReadMode scanReadMode,
             FlinkConnectorOptionsUtils.StartupOptions startupOptions,
             FlinkConnectorOptionsUtils.BoundedOptions boundedOptions,
             boolean lookupAsync,
@@ -221,6 +224,7 @@ public class FlinkTableSource
         this.bucketKeyIndexes = bucketKeyIndexes;
         this.partitionKeyIndexes = partitionKeyIndexes;
         this.streaming = streaming;
+        this.scanReadMode = checkNotNull(scanReadMode, "scanReadMode must not be null");
         this.startupOptions = checkNotNull(startupOptions, "startupOptions must not be null");
         this.boundedOptions = checkNotNull(boundedOptions, "boundedOptions must not be null");
 
@@ -259,6 +263,7 @@ public class FlinkTableSource
         this.bucketKeyIndexes = source.bucketKeyIndexes.clone();
         this.partitionKeyIndexes = source.partitionKeyIndexes.clone();
         this.streaming = source.streaming;
+        this.scanReadMode = source.scanReadMode;
         this.startupOptions = copyStartupOptions(source.startupOptions);
         this.boundedOptions = source.boundedOptions;
         this.lookupAsync = source.lookupAsync;
@@ -355,11 +360,38 @@ public class FlinkTableSource
         return partitionKeyIndexes.length > 0;
     }
 
+    private boolean isLakeSourceEnabled() {
+        return lakeUnionReadEnabled
+                && startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL;
+    }
+
+    private boolean canPushDownLimit() {
+        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
+        return limit > 0 && variantProjections == null;
+    }
+
+    private boolean hasPushDown() {
+        return singleRowFilter != null || canPushDownLimit() || selectRowCount;
+    }
+
+    /** Resolves the read mode before the scan starts. */
+    @VisibleForTesting
+    public ReadMode resolveScanReadMode() {
+        return FlinkConnectorOptionsUtils.resolveScanReadMode(
+                scanReadMode,
+                streaming && !hasPushDown(),
+                startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL,
+                hasPrimaryKey(),
+                FlinkConversions.getIndexes(tableOptions, tableOutputType, primaryKeyIndexes),
+                isLakeSourceEnabled(),
+                tablePath);
+    }
+
     @Override
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
-        // BatchScanner cannot extract Variant fields. Flink still enforces LIMIT after the scan.
-        boolean pushDownLimit = limit > 0 && variantProjections == null;
-        if (singleRowFilter != null || pushDownLimit || selectRowCount) {
+        boolean enableLakeSource = isLakeSourceEnabled();
+        ReadMode readMode = resolveScanReadMode();
+        if (hasPushDown()) {
             Collection<RowData> results;
             if (singleRowFilter != null) {
                 results =
@@ -371,7 +403,7 @@ public class FlinkTableSource
                                 primaryKeyIndexes,
                                 projectedFields,
                                 lakeUnionReadEnabled);
-            } else if (pushDownLimit) {
+            } else if (canPushDownLimit()) {
                 results =
                         PushdownUtils.limitScan(
                                 tablePath, flussConfig, tableOutputType, projectedFields, limit);
@@ -408,7 +440,6 @@ public class FlinkTableSource
             flussRowType = flussRowType.project(projectedFields);
         }
         OffsetsInitializer offsetsInitializer;
-        boolean enableLakeSource = false;
         switch (startupOptions.startupMode) {
             case EARLIEST:
                 offsetsInitializer = OffsetsInitializer.earliest();
@@ -418,7 +449,6 @@ public class FlinkTableSource
                 break;
             case FULL:
                 offsetsInitializer = OffsetsInitializer.full();
-                enableLakeSource = lakeUnionReadEnabled;
                 if (enableLakeSource) {
                     initializeLakeSource();
                 }
@@ -448,6 +478,7 @@ public class FlinkTableSource
                 new FlinkSource<>(
                         sourceConf,
                         tablePath,
+                        readMode,
                         hasPrimaryKey(),
                         isPartitioned(),
                         flussRowType,

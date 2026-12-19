@@ -23,6 +23,7 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CommitKvSnapshotResponse;
 import org.apache.fluss.server.metadata.ServerMetadataCache;
 
 import org.slf4j.Logger;
@@ -59,16 +60,26 @@ public class DefaultCompletedKvSnapshotCommitter implements CompletedKvSnapshotC
     }
 
     @Override
-    public void commitKvSnapshot(
+    public long commitKvSnapshot(
             CompletedSnapshot snapshot,
             int coordinatorEpoch,
             int bucketLeaderEpoch,
-            @Nullable Long previousRecoverySnapshotId)
+            @Nullable Long previousRecoverySnapshotId,
+            long syncOffset)
             throws Exception {
         CommitKvSnapshotRequest request =
                 makeCommitKvSnapshotRequest(
                         snapshot, coordinatorEpoch, bucketLeaderEpoch, previousRecoverySnapshotId);
-        coordinatorGateway.commitKvSnapshot(request).get();
+        if (syncOffset >= 0) {
+            request.setSyncIndexAckedOffset(syncOffset);
+        }
+        CommitKvSnapshotResponse response = coordinatorGateway.commitKvSnapshot(request).get();
+        if (syncOffset < 0) {
+            return snapshot.getLogOffset();
+        }
+        return response.hasMinRetainedSnapshotLogOffset()
+                ? response.getMinRetainedSnapshotLogOffset()
+                : 0L;
     }
 
     private static class CoordinatorServerSupplier implements Supplier<ServerNode> {

@@ -21,6 +21,7 @@ import org.apache.fluss.client.table.scanner.ScanProjection;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.adapter.VariantAdapter;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.metadata.TablePath;
@@ -174,6 +175,7 @@ abstract class VariantProjectionPushDownTest {
                 new int[0],
                 new int[0],
                 false,
+                ScanReadMode.AUTO,
                 startup,
                 FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                 false,
