@@ -1349,15 +1349,23 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     @Nullable
-    private TablePath activeTombstoneTablePath(Long id) {
+    private TableInfo activePartitionedTable(Long id) {
         TableInfo table = coordinatorContext.getTableInfoById(id);
         if (table != null
+                && table.isPartitioned()
                 && !coordinatorContext.isTableQueuedForDeletion(id)
-                && id.equals(coordinatorContext.getTableIdByPath(table.getTablePath()))
-                && MetadataManager.maintainsPartitionTombstone(table)) {
-            return table.getTablePath();
+                && id.equals(coordinatorContext.getTableIdByPath(table.getTablePath()))) {
+            return table;
         }
         return null;
+    }
+
+    @Nullable
+    private TablePath activeTombstoneTablePath(Long id) {
+        TableInfo table = activePartitionedTable(id);
+        return table != null && MetadataManager.maintainsPartitionTombstone(table)
+                ? table.getTablePath()
+                : null;
     }
 
     private void deferPartitionTombstone(long tableId, Set<Integer> recipients) {
@@ -1396,16 +1404,32 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
     }
 
-    private Map<Long, Set<Integer>> addIndexedPartitionedTableMetadata(Set<Integer> recipients) {
-        Map<Long, Set<Integer>> targets = new HashMap<>();
+    private Map<Long, Set<Integer>> addPartitionedTableMetadata(Set<Integer> recipients) {
+        Map<Long, Set<Integer>> tombstoneTargets = new HashMap<>();
         for (long id : coordinatorContext.allTables().keySet()) {
-            if (activeTombstoneTablePath(id) != null) {
-                coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
-                        recipients, id, null, Collections.emptySet());
-                targets.put(id, recipients);
+            TableInfo table = activePartitionedTable(id);
+            if (table == null) {
+                continue;
             }
+            if (MetadataManager.maintainsPartitionTombstone(table)) {
+                tombstoneTargets.put(id, recipients);
+            } else if (!isKafkaEnabled(table)) {
+                continue;
+            }
+            // Kafka ingress needs the table descriptor even before the first partition exists.
+            coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                    recipients, id, null, Collections.emptySet());
         }
-        return targets;
+        return tombstoneTargets;
+    }
+
+    private static boolean isKafkaEnabled(TableInfo table) {
+        try {
+            return table.getProperties().get(ConfigOptions.TABLE_KAFKA_ENABLED);
+        } catch (IllegalArgumentException e) {
+            // A malformed historical flag must not prevent other tables from bootstrapping.
+            return false;
+        }
     }
 
     private void addPartitionTombstones(Map<Long, Set<Integer>> targets) {
@@ -1924,7 +1948,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 null,
                 coordinatorContext.bucketLeaderAndIsr().keySet());
         Map<Long, Set<Integer>> tombstoneTargets =
-                addIndexedPartitionedTableMetadata(Collections.singleton(tabletServerId));
+                addPartitionedTableMetadata(Collections.singleton(tabletServerId));
         addPartitionTombstones(tombstoneTargets);
         coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
 
@@ -3414,7 +3438,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         });
         coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
                 serverIds, null, null, tableBuckets);
-        Map<Long, Set<Integer>> tombstoneTargets = addIndexedPartitionedTableMetadata(serverIds);
+        Map<Long, Set<Integer>> tombstoneTargets = addPartitionedTableMetadata(serverIds);
         addPartitionTombstones(tombstoneTargets);
         coordinatorRequestBatch.sendUpdateMetadataRequest(this::onPartitionTombstoneSendFailure);
     }

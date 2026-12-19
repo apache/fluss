@@ -23,13 +23,16 @@ import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.ValueDecoder;
@@ -58,7 +61,11 @@ import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 
 import org.junit.jupiter.api.AfterEach;
@@ -74,10 +81,13 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
+import static org.apache.fluss.record.TestData.PARTITION_TABLE_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -107,6 +117,70 @@ class TabletServiceTest extends ReplicaTestBase {
     void closeLakeCatalogLoader() throws Exception {
         if (lakeCatalogLoader != null) {
             lakeCatalogLoader.close();
+        }
+    }
+
+    @Test
+    void testPartitionLookupForWriteUsesOnlyCachedMetadata() throws Exception {
+        TablePath path = TablePath.of("db", "write_leader_refresh");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_SCHEMA)
+                        .partitionedBy("b")
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build();
+        zkClient.registerTable(
+                path, TableRegistration.newTable(PARTITION_TABLE_ID, remoteDataDir, descriptor));
+        zkClient.registerFirstSchema(path, DATA1_SCHEMA);
+        TabletService service = createService();
+        assertThatThrownBy(() -> service.getTableInfoForWrite(path))
+                .isInstanceOf(TableNotExistException.class);
+        serverMetadataCache.updateTableMetadata(
+                new TableMetadata(metadataManager.getTable(path), Collections.emptyList()));
+        assertThat(service.getTableInfoForWrite(path).getTableId()).isEqualTo(PARTITION_TABLE_ID);
+        long partitionId = 101L;
+        zkClient.registerPartitionAssignmentAndMetadata(
+                partitionId,
+                "p1",
+                new PartitionAssignment(
+                        PARTITION_TABLE_ID, Collections.singletonMap(0, BucketAssignment.of(1, 2))),
+                remoteDataDir,
+                path,
+                PARTITION_TABLE_ID,
+                1);
+        TableBucket bucket = new TableBucket(PARTITION_TABLE_ID, partitionId, 0);
+        int version = ZkVersion.MATCH_ANY_VERSION.getVersion();
+        zkClient.registerLeaderAndIsr(
+                bucket, new LeaderAndIsr(1, INITIAL_COORDINATOR_EPOCH), version);
+        List<PhysicalTablePath> paths =
+                Arrays.asList(
+                        PhysicalTablePath.of(path, "missing"), PhysicalTablePath.of(path, "p1"));
+        try {
+            assertThat(service.getPartitionsForWrite(paths)).isEmpty();
+            service.refreshPartitionsAsync(paths);
+            retry(
+                    WAIT_TIMEOUT,
+                    () ->
+                            assertThat(service.getPartitionsForWrite(paths))
+                                    .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                                    .containsExactly(OptionalInt.of(1)));
+
+            zkClient.updateLeaderAndIsr(
+                    bucket, new LeaderAndIsr(2, INITIAL_COORDINATOR_EPOCH), version);
+            assertThat(service.getPartitionsForWrite(paths))
+                    .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                    .containsExactly(OptionalInt.of(1));
+            retry(
+                    WAIT_TIMEOUT,
+                    () -> {
+                        service.refreshPartitionsAsync(paths);
+                        assertThat(service.getPartitionsForWrite(paths))
+                                .extracting(p -> p.getBucketMetadataList().get(0).getLeaderId())
+                                .containsExactly(OptionalInt.of(2));
+                    });
+        } finally {
+            service.shutdown();
         }
     }
 
@@ -435,7 +509,8 @@ class TabletServiceTest extends ReplicaTestBase {
                         scannerManager,
                         testCoordinatorGateway,
                         "CLIENT",
-                        ConsumerOffsetTableConfig.from(conf));
+                        ConsumerOffsetTableConfig.from(conf),
+                        rpcClient);
         service.setCurrentSession(
                 new Session(
                         (short) 0,
