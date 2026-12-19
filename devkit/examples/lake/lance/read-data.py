@@ -18,6 +18,7 @@ import os
 import time
 
 import lance
+import pyarrow as pa
 
 
 for attempt in range(30):
@@ -34,18 +35,22 @@ for attempt in range(30):
         table = dataset.to_table()
         if table.num_rows != 3:
             raise AssertionError("Expected 3 rows, got %s" % table.num_rows)
-        if sorted(table.column("event_id").to_pylist()) != [1001, 1002, 1003]:
-            raise AssertionError("Unexpected event IDs")
-        if table.column("item_id").to_pylist().count(101) != 2:
-            raise AssertionError("Expected two rows for item 101")
-        if str(table.schema.field("embedding").type.value_type).lower() not in (
-            "float",
-            "double",
-        ):
-            raise AssertionError("Expected a float embedding")
-        print(table)
         break
     except Exception:
         if attempt == 29:
             raise
         time.sleep(2)
+
+table = table.sort_by("event_id")
+if table.column("event_id").to_pylist() != [1001, 1002, 1003]:
+    raise AssertionError("Unexpected event IDs")
+if table.column("item_id").to_pylist() != [101, 102, 101]:
+    raise AssertionError("Unexpected item IDs")
+expected = pa.array(
+    [[0.12, 0.34, 0.56], [0.21, 0.43, 0.65], [0.14, 0.36, 0.58]],
+    type=pa.list_(pa.float32()),
+)
+embeddings = table.column("embedding").combine_chunks()
+if not embeddings.equals(expected):
+    raise AssertionError("Unexpected embeddings: %s" % embeddings)
+print(table)

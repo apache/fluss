@@ -24,7 +24,9 @@ import org.apache.fluss.lake.committer.CommitterInitContext;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
+import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
 import org.apache.fluss.lake.lance.LanceConfig;
+import org.apache.fluss.lake.lance.LanceLakeCatalog;
 import org.apache.fluss.lake.lance.utils.LanceArrowUtils;
 import org.apache.fluss.lake.lance.utils.LanceDatasetAdapter;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
@@ -44,8 +46,6 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.types.Tuple2;
 
-import com.lancedb.lance.Dataset;
-import com.lancedb.lance.WriteParams;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VarCharVector;
@@ -53,18 +53,25 @@ import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.complex.FixedSizeListVector;
 import org.apache.arrow.vector.ipc.ArrowReader;
 import org.apache.arrow.vector.types.pojo.ArrowType;
+import org.apache.flink.core.fs.Path;
+import org.apache.flink.util.FileUtils;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.lance.Dataset;
+import org.lance.WriteParams;
+import org.lance.fragment.DataFile;
+import org.lance.ipc.LanceScanner;
 
 import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -94,6 +101,108 @@ class LanceTieringTest {
 
     private static Stream<Arguments> tieringWriteArgs() {
         return Stream.of(Arguments.of(false), Arguments.of(true));
+    }
+
+    @Test
+    void testAppendToLance033Dataset() throws Exception {
+        TablePath path = TablePath.of("lance", "legacy");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("embedding", DataTypes.ARRAY(DataTypes.FLOAT()))
+                                        .build())
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .customProperties(
+                                Collections.singletonMap(
+                                        "embedding" + LanceArrowUtils.FIXED_SIZE_LIST_SIZE_SUFFIX,
+                                        "2"))
+                        .build();
+        TableInfo info = TableInfo.of(path, 0, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+        File legacy = new File(tempWarehouseDir, "lance/legacy.lance");
+        FileUtils.copy(
+                new Path(getClass().getResource("/golden/lance-0.33.0").toURI()),
+                new Path(legacy.toURI()),
+                false);
+
+        try (LanceLakeCatalog catalog = new LanceLakeCatalog(configuration)) {
+            catalog.createTable(
+                    TablePath.of("lance", "fresh"),
+                    descriptor,
+                    new TestingLakeCatalogContext(descriptor));
+        }
+        try (BufferAllocator allocator = new RootAllocator();
+                Dataset fresh =
+                        Dataset.open(
+                                new File(tempWarehouseDir, "lance/fresh.lance").toString(),
+                                allocator);
+                Dataset previous = Dataset.open(legacy.toString(), allocator)) {
+            // A fallback to the new-table default for detached fragments must fail this test.
+            assertThat(previous.getLanceFileFormatVersion()).isEqualTo("2.0");
+            assertThat(fresh.getLanceFileFormatVersion())
+                    .isNotEqualTo(previous.getLanceFileFormatVersion());
+        }
+
+        try (LakeCommitter<LanceWriteResult, LanceCommittable> committer =
+                        createLakeCommitter(path, info);
+                LakeWriter<LanceWriteResult> writer = createLakeWriter(path, 0, null, info)) {
+            CommittedLakeSnapshot missing = committer.getMissingLakeSnapshot(1L);
+            assertThat(missing.getLakeSnapshotId()).isEqualTo(2L);
+            assertThat(missing.getSnapshotProperties())
+                    .containsEntry(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, "offsets-legacy");
+            writer.write(
+                    new GenericRecord(
+                            1L,
+                            0L,
+                            ChangeType.APPEND_ONLY,
+                            GenericRow.of(2, new GenericArray(new float[] {2.0f, -2.0f}))));
+            assertThat(
+                            committer
+                                    .commit(
+                                            committer.toCommittable(
+                                                    Collections.singletonList(writer.complete())),
+                                            new CommitContext(
+                                                    Collections.singletonMap(
+                                                            FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY,
+                                                            "offsets-new"),
+                                                    Collections.emptyMap()))
+                                    .getCommittedSnapshotId())
+                    .isEqualTo(3L);
+        }
+        commitEmpty(path, info, "offsets-empty", 4L);
+        try (LakeCommitter<LanceWriteResult, LanceCommittable> committer =
+                createLakeCommitter(path, info)) {
+            CommittedLakeSnapshot missing = committer.getMissingLakeSnapshot(3L);
+            assertThat(missing.getLakeSnapshotId()).isEqualTo(4L);
+            assertThat(missing.getSnapshotProperties())
+                    .containsEntry(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, "offsets-empty");
+        }
+
+        try (BufferAllocator allocator = new RootAllocator();
+                Dataset dataset = Dataset.open(legacy.toString(), allocator);
+                LanceScanner scanner = dataset.newScan();
+                ArrowReader reader = scanner.scanBatches()) {
+            // The manifest's default alone cannot detect mixed-version data files.
+            assertThat(dataset.getFragments()).hasSize(2);
+            DataFile oldFile = dataset.getFragments().get(0).metadata().getFiles().get(0);
+            DataFile newFile = dataset.getFragments().get(1).metadata().getFiles().get(0);
+            assertThat(newFile.getFileMajorVersion()).isEqualTo(oldFile.getFileMajorVersion());
+            assertThat(newFile.getFileMinorVersion()).isEqualTo(oldFile.getFileMinorVersion());
+            List<Integer> ids = new ArrayList<>();
+            while (reader.loadNextBatch()) {
+                VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                FixedSizeListVector vectors = (FixedSizeListVector) root.getVector("embedding");
+                for (int i = 0; i < root.getRowCount(); i++) {
+                    int id = (Integer) root.getVector("id").getObject(i);
+                    ids.add(id);
+                    assertThat(vectors.getObject(i))
+                            .isEqualTo(Arrays.asList((float) id, (float) -id));
+                }
+            }
+            assertThat(ids).containsExactlyInAnyOrder(1, 2);
+        }
     }
 
     @Test
@@ -496,7 +605,7 @@ class LanceTieringTest {
         columns.add(new Schema.Column("embedding", DataTypes.ARRAY(DataTypes.FLOAT())));
         Schema.Builder schemaBuilder = Schema.newBuilder().fromColumns(columns);
         Schema schema = schemaBuilder.build();
-        WriteParams params = LanceConfig.genWriteParamsFromConfig(config);
+        WriteParams params = LanceConfig.writeParamsBuilder(config).build();
         LanceDatasetAdapter.createDataset(
                 config.getDatasetUri(),
                 LanceArrowUtils.toArrowSchema(schema.getRowType(), customProperties),
@@ -624,7 +733,7 @@ class LanceTieringTest {
                                         DataTypes.FIELD("city", DataTypes.STRING()),
                                         DataTypes.FIELD("zip", DataTypes.INT())));
         Schema schema = schemaBuilder.build();
-        WriteParams params = LanceConfig.genWriteParamsFromConfig(config);
+        WriteParams params = LanceConfig.writeParamsBuilder(config).build();
         LanceDatasetAdapter.createDataset(
                 config.getDatasetUri(), LanceArrowUtils.toArrowSchema(schema.getRowType()), params);
 

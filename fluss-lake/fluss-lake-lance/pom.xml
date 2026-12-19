@@ -33,8 +33,29 @@
     <packaging>jar</packaging>
 
     <properties>
-        <lance.version>0.33.0</lance.version>
+        <lance.version>15.0.0</lance.version>
     </properties>
+
+    <dependencyManagement>
+        <dependencies>
+            <!-- Use Lance's Jackson version in the plugin without changing Fluss's shaded Jackson. -->
+            <dependency>
+                <groupId>com.fasterxml.jackson</groupId>
+                <artifactId>jackson-bom</artifactId>
+                <version>2.18.11</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+            <!-- Arrow's Netty buffer patch and netty-common must not pick different versions via Hadoop. -->
+            <dependency>
+                <groupId>io.netty</groupId>
+                <artifactId>netty-bom</artifactId>
+                <version>4.1.119.Final</version>
+                <type>pom</type>
+                <scope>import</scope>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
 
     <dependencies>
         <dependency>
@@ -45,9 +66,16 @@
         </dependency>
 
         <dependency>
-            <groupId>com.lancedb</groupId>
+            <groupId>org.lance</groupId>
             <artifactId>lance-core</artifactId>
             <version>${lance.version}</version>
+            <exclusions>
+                <!-- Fluss opens datasets by URI; it does not use the namespace client's JAX-RS provider or JAXB. -->
+                <exclusion>
+                    <groupId>com.fasterxml.jackson.jaxrs</groupId>
+                    <artifactId>jackson-jaxrs-json-provider</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <dependency>
@@ -192,6 +220,15 @@
 
     <build>
         <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <configuration>
+                    <!-- The Lance SDK requires Java 11. -->
+                    <skipMain>${skip.on.java8}</skipMain>
+                    <skip>${skip.on.java8}</skip>
+                </configuration>
+            </plugin>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
                 <artifactId>maven-shade-plugin</artifactId>

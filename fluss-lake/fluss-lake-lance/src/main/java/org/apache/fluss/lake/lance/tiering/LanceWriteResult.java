@@ -17,7 +17,7 @@
 
 package org.apache.fluss.lake.lance.tiering;
 
-import com.lancedb.lance.FragmentMetadata;
+import org.lance.FragmentMetadata;
 
 import java.io.Serializable;
 import java.util.List;
