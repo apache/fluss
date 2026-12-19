@@ -567,6 +567,17 @@ impl Cluster {
             .choose(&mut rand::rng())
     }
 
+    pub(crate) fn get_one_available_server_excluding_address(
+        &self,
+        host: &str,
+        port: u32,
+    ) -> Option<&ServerNode> {
+        self.alive_tablet_servers
+            .iter()
+            .filter(|server| server.host() != host || server.port() != port)
+            .choose(&mut rand::rng())
+    }
+
     pub fn bucket_count(&self, table_or_partition: TableOrPartition) -> Option<i32> {
         self.bucket_count_by_table_or_partition
             .get(&table_or_partition)
@@ -983,6 +994,84 @@ mod tests {
         let cluster = Cluster::default();
         let nodes = cluster.get_server_nodes();
         assert!(nodes.is_empty());
+    }
+
+    // Expected from issue 5452 and Java PR 4763: address-based exclusion filters by
+    // (host, port) rather than server_id, and returns None when no other address exists.
+    #[test]
+    fn get_one_available_server_excluding_address_filters_by_host_and_port() {
+        let empty = Cluster::default();
+        assert!(
+            empty
+                .get_one_available_server_excluding_address("ts1-host", 9124)
+                .is_none()
+        );
+
+        let moved_id_1 = ServerNode::new(1, "ts1-host".to_string(), 9999, ServerType::TabletServer);
+        let other_id_same_addr =
+            ServerNode::new(2, "ts1-host".to_string(), 9124, ServerType::TabletServer);
+        let cluster = Cluster::new(
+            None,
+            HashMap::from([
+                (moved_id_1.id(), moved_id_1.clone()),
+                (other_id_same_addr.id(), other_id_same_addr.clone()),
+            ]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert_eq!(
+            cluster.get_one_available_server_excluding_address("ts1-host", 9124),
+            Some(&moved_id_1)
+        );
+        assert_eq!(
+            cluster.get_one_available_server_excluding_address("ts1-host", 9999),
+            Some(&other_id_same_addr)
+        );
+
+        let different_host_same_port =
+            ServerNode::new(3, "ts2-host".to_string(), 9124, ServerType::TabletServer);
+        let host_cluster = Cluster::new(
+            None,
+            HashMap::from([
+                (other_id_same_addr.id(), other_id_same_addr.clone()),
+                (
+                    different_host_same_port.id(),
+                    different_host_same_port.clone(),
+                ),
+            ]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert_eq!(
+            host_cluster.get_one_available_server_excluding_address("ts1-host", 9124),
+            Some(&different_host_same_port)
+        );
+
+        let same_addr_other_id =
+            ServerNode::new(4, "ts1-host".to_string(), 9124, ServerType::TabletServer);
+        let only_excluded_addr = Cluster::new(
+            None,
+            HashMap::from([
+                (other_id_same_addr.id(), other_id_same_addr),
+                (same_addr_other_id.id(), same_addr_other_id),
+            ]),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+            HashMap::new(),
+        );
+        assert!(
+            only_excluded_addr
+                .get_one_available_server_excluding_address("ts1-host", 9124)
+                .is_none()
+        );
     }
 
     fn partitioned_table_info(num_buckets: i32, bucket_count_epoch: i64) -> TableInfo {
