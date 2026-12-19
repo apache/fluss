@@ -1028,16 +1028,11 @@ public final class Replica {
                     lastError);
         }
         try {
-            long syncOffset = -1L;
-            if (kvWatermarks.hasSyncIndex()) {
-                try {
-                    syncOffset =
-                            snapshotContext.getZooKeeperClient().getSyncSnapshotOffset(tableBucket);
-                } catch (Exception e) {
-                    throw new KvStorageException(
-                            "Cannot resolve SYNC snapshot for " + tableBucket, e);
-                }
-            }
+            long syncOffset =
+                    kvWatermarks.hasSyncIndex()
+                            ? KvReplicaWatermarks.resolveSyncSnapshotOffset(
+                                    snapshotContext.getZooKeeperClient(), tableBucket)
+                            : -1L;
             kvWatermarks.onLeaderActivated(restoreStartOffset, syncOffset);
             if (isIndexReplicationEnabled()) {
                 stopIndexReplication();

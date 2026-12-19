@@ -17,9 +17,12 @@
 
 package org.apache.fluss.server.replica;
 
+import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.zk.ZooKeeperClient;
 
 import javax.annotation.concurrent.GuardedBy;
 import javax.annotation.concurrent.ThreadSafe;
@@ -98,6 +101,14 @@ final class KvReplicaWatermarks {
     void publishRecoveryBoundary(long restoreStartOffset) {
         if (!hasIndexes) {
             logTablet.updateMinRetainOffset(restoreStartOffset);
+        }
+    }
+
+    static long resolveSyncSnapshotOffset(ZooKeeperClient zkClient, TableBucket tableBucket) {
+        try {
+            return zkClient.getSyncSnapshotOffset(tableBucket);
+        } catch (Exception e) {
+            throw new KvStorageException("Cannot resolve SYNC snapshot for " + tableBucket, e);
         }
     }
 
