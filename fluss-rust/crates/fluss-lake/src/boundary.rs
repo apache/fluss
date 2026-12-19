@@ -19,7 +19,7 @@
 //!
 //! This module does not open a lake catalog, generate splits or schedule reads.
 
-use crate::error::planning_client_error;
+use crate::error::{is_retriable_client_error, planning_client_error};
 use crate::partition::PartitionScope;
 use crate::{
     FlussLakeError, FlussLakeLogRange, FlussLakePartitionIdentity, FlussLakeReadContext, Result,
@@ -33,6 +33,8 @@ use fluss::predicate::Predicate;
 use fluss::rpc::message::OffsetSpec;
 use futures::StreamExt;
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::time::Duration;
 
 /// Freezes live boundaries after applying the requested partition predicate.
 pub(crate) async fn freeze_read_context(
@@ -388,27 +390,69 @@ pub(crate) fn collect_kv_snapshots(
     Ok(selected)
 }
 
+// Right after a partition is created, its bucket leaders may not serve offsets yet.
+const OFFSETS_ATTEMPTS: usize = 10;
+const OFFSETS_INITIAL_BACKOFF: Duration = Duration::from_millis(100);
+const OFFSETS_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
 async fn load_server_offsets(
     admin: &FlussAdmin,
     table_path: &TablePath,
     partition_name: Option<&str>,
     bucket_ids: &[i32],
 ) -> Result<(HashMap<i32, i64>, HashMap<i32, i64>)> {
-    let earliest = list_server_offsets(
-        admin,
+    retry_retriable(
         table_path,
-        partition_name,
-        bucket_ids,
-        OffsetSpec::Earliest,
-    );
-    let latest = list_server_offsets(
-        admin,
-        table_path,
-        partition_name,
-        bucket_ids,
-        OffsetSpec::Latest,
-    );
-    futures::try_join!(earliest, latest)
+        OFFSETS_ATTEMPTS,
+        OFFSETS_INITIAL_BACKOFF,
+        OFFSETS_MAX_BACKOFF,
+        || async {
+            let earliest = list_server_offsets(
+                admin,
+                table_path,
+                partition_name,
+                bucket_ids,
+                OffsetSpec::Earliest,
+            );
+            let latest = list_server_offsets(
+                admin,
+                table_path,
+                partition_name,
+                bucket_ids,
+                OffsetSpec::Latest,
+            );
+            futures::try_join!(earliest, latest)
+        },
+    )
+    .await
+}
+
+/// Runs `op` again after a retriable client error, with a doubling backoff, up to `attempts`
+/// times in all; then returns its last result.
+async fn retry_retriable<T, F, Fut>(
+    table_path: &TablePath,
+    attempts: usize,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut op: F,
+) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T>>,
+{
+    let mut backoff = initial_backoff;
+    let mut attempt = 1;
+    loop {
+        match op().await {
+            Err(e) if attempt < attempts && is_retriable_client_error(&e) => {
+                log::warn!("Capturing the offsets of {table_path} will retry: {e}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(max_backoff);
+                attempt += 1;
+            }
+            result => return result,
+        }
+    }
 }
 
 pub(crate) async fn list_server_offsets(
@@ -496,6 +540,51 @@ fn freeze_bucket_range(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fluss::error::FlussError;
+    use std::cell::Cell;
+
+    fn client_error(error: FlussError) -> FlussLakeError {
+        planning_client_error("list offsets", error.to_api_error(None).into())
+    }
+
+    #[tokio::test]
+    async fn offsets_are_listed_again_while_a_leader_is_not_ready() {
+        let path = TablePath::new("db", "t");
+        let calls = Cell::new(0);
+        let result = retry_retriable(&path, 3, Duration::ZERO, Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            let call = calls.get();
+            async move {
+                if call < 3 {
+                    Err(client_error(FlussError::NotLeaderOrFollower))
+                } else {
+                    Ok(call)
+                }
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), 3);
+
+        // the last attempt's error is returned
+        calls.set(0);
+        let result: Result<()> = retry_retriable(&path, 3, Duration::ZERO, Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            async { Err(client_error(FlussError::LeaderNotAvailableException)) }
+        })
+        .await;
+        assert!(is_retriable_client_error(&result.unwrap_err()));
+        assert_eq!(calls.get(), 3);
+
+        // other errors are returned at once
+        calls.set(0);
+        let result: Result<()> = retry_retriable(&path, 3, Duration::ZERO, Duration::ZERO, || {
+            calls.set(calls.get() + 1);
+            async { Err(client_error(FlussError::TableNotExist)) }
+        })
+        .await;
+        assert!(!is_retriable_client_error(&result.unwrap_err()));
+        assert_eq!(calls.get(), 1);
+    }
 
     #[test]
     fn kv_selection_requires_matching_identity_and_seam() {

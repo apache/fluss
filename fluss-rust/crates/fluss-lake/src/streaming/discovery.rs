@@ -19,6 +19,7 @@ use crate::boundary::{
     collect_kv_snapshots, list_server_offsets, partition_bucket_count, partition_identity,
     required_offset,
 };
+use crate::error::is_retriable_client_error;
 use crate::partition::PartitionScope;
 use crate::pruning::PartitionPruner;
 use crate::{FlussLakeLogPartition, FlussLakeLogRange, FlussLakePartitionIdentity};
@@ -339,16 +340,12 @@ fn finish_round(
             restored.retain(|b| b.partition_id().is_some_and(|id| round.retry.contains(&id)));
             Ok(round.events)
         }
-        Err(e) if retriable_discovery_error(&e) => {
+        Err(e) if is_retriable_client_error(&e) => {
             log::warn!("Partition discovery for {table} will retry: {e}");
             Ok(stream::empty().boxed())
         }
         Err(e) => Err(e),
     }
-}
-
-fn retriable_discovery_error(error: &FlussLakeError) -> bool {
-    matches!(error, FlussLakeError::Client { source, .. } if source.is_retriable())
 }
 
 fn discovered_ranges(
@@ -364,7 +361,7 @@ fn discovered_ranges(
             continue;
         }
         match result {
-            Err(e) if retriable_discovery_error(&e) => {
+            Err(e) if is_retriable_client_error(&e) => {
                 log::warn!("Will retry discovery for partition {id}: {e}");
                 retry.insert(id);
             }
@@ -435,7 +432,7 @@ mod tests {
             &mut HashSet::new(),
         )
         .unwrap_err();
-        assert!(retriable_discovery_error(&error));
+        assert!(is_retriable_client_error(&error));
     }
 
     #[tokio::test]
