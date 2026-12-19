@@ -26,34 +26,36 @@ import java.util.Objects;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * Either a record or a statistics.
+ * Carries either an input record or global shuffle statistics.
  *
- * @param <InputT>
+ * @param <InputT> input record type
+ * @param <K> shuffle key type
  */
 @Internal
-public class StatisticsOrRecord<InputT> {
+public class StatisticsOrRecord<InputT, K> {
 
-    private DataStatistics statistics;
+    private DataStatistics<K> statistics;
     private InputT record;
 
-    private StatisticsOrRecord(DataStatistics statistics, InputT record) {
+    private StatisticsOrRecord(DataStatistics<K> statistics, InputT record) {
         checkArgument(
                 record != null ^ statistics != null,
-                "DataStatistics or record, not neither or both");
+                "Expected exactly one of a record and statistics.");
         this.statistics = statistics;
         this.record = record;
     }
 
-    public static <InputT> StatisticsOrRecord<InputT> fromRecord(InputT record) {
+    public static <InputT, K> StatisticsOrRecord<InputT, K> fromRecord(InputT record) {
         return new StatisticsOrRecord<>(null, record);
     }
 
-    public static <InputT> StatisticsOrRecord<InputT> fromStatistics(DataStatistics statistics) {
+    public static <InputT, K> StatisticsOrRecord<InputT, K> fromStatistics(
+            DataStatistics<K> statistics) {
         return new StatisticsOrRecord<>(statistics, null);
     }
 
-    public static <InputT> StatisticsOrRecord<InputT> reuseRecord(
-            StatisticsOrRecord<InputT> reuse, TypeSerializer<InputT> recordSerializer) {
+    public static <InputT, K> StatisticsOrRecord<InputT, K> reuseRecord(
+            StatisticsOrRecord<InputT, K> reuse, TypeSerializer<InputT> recordSerializer) {
         if (reuse.isRecord()) {
             return reuse;
         } else {
@@ -62,8 +64,9 @@ public class StatisticsOrRecord<InputT> {
         }
     }
 
-    public static <InputT> StatisticsOrRecord<InputT> reuseStatistics(
-            StatisticsOrRecord<InputT> reuse, TypeSerializer<DataStatistics> statisticsSerializer) {
+    public static <InputT, K> StatisticsOrRecord<InputT, K> reuseStatistics(
+            StatisticsOrRecord<InputT, K> reuse,
+            TypeSerializer<DataStatistics<K>> statisticsSerializer) {
         if (reuse.isStatistics()) {
             return reuse;
         } else {
@@ -80,11 +83,11 @@ public class StatisticsOrRecord<InputT> {
         return record != null;
     }
 
-    public DataStatistics statistics() {
+    public DataStatistics<K> statistics() {
         return statistics;
     }
 
-    public void setStatistics(DataStatistics newStatistics) {
+    public void setStatistics(DataStatistics<K> newStatistics) {
         this.statistics = newStatistics;
     }
 
@@ -106,7 +109,7 @@ public class StatisticsOrRecord<InputT> {
         if (!(o instanceof StatisticsOrRecord)) {
             return false;
         }
-        StatisticsOrRecord<?> that = (StatisticsOrRecord<?>) o;
+        StatisticsOrRecord<?, ?> that = (StatisticsOrRecord<?, ?>) o;
         return Objects.equals(statistics, that.statistics) && Objects.equals(record, that.record);
     }
 

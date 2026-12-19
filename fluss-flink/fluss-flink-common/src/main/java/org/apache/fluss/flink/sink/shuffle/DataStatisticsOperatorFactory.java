@@ -30,59 +30,57 @@ import org.apache.flink.streaming.api.operators.OneInputStreamOperatorFactory;
 import org.apache.flink.streaming.api.operators.StreamOperator;
 import org.apache.flink.streaming.api.operators.StreamOperatorParameters;
 
-import java.util.List;
-
 /**
  * Flink operator factory for DataStatisticsOperator.
  *
- * @param <InputT>
+ * @param <InputT> input record type
+ * @param <K> shuffle key type
  */
 @Internal
-public class DataStatisticsOperatorFactory<InputT>
-        extends AbstractStreamOperatorFactory<StatisticsOrRecord<InputT>>
-        implements CoordinatedOperatorFactory<StatisticsOrRecord<InputT>>,
-                OneInputStreamOperatorFactory<InputT, StatisticsOrRecord<InputT>> {
+public class DataStatisticsOperatorFactory<InputT, K>
+        extends AbstractStreamOperatorFactory<StatisticsOrRecord<InputT, K>>
+        implements CoordinatedOperatorFactory<StatisticsOrRecord<InputT, K>>,
+                OneInputStreamOperatorFactory<InputT, StatisticsOrRecord<InputT, K>> {
 
     private final RowType rowType;
-    private final List<String> partitionKeys;
+    private final ShuffleKeyExtractor<K> keyExtractor;
     private final FlussSerializationSchema<InputT> flussSerializationSchema;
 
     public DataStatisticsOperatorFactory(
             RowType rowType,
-            List<String> partitionKeys,
+            ShuffleKeyExtractor<K> keyExtractor,
             FlussSerializationSchema<InputT> flussSerializationSchema) {
         this.rowType = rowType;
-        this.partitionKeys = partitionKeys;
+        this.keyExtractor = keyExtractor;
         this.flussSerializationSchema = flussSerializationSchema;
     }
 
     @Override
     public OperatorCoordinator.Provider getCoordinatorProvider(
             String operatorName, OperatorID operatorID) {
-        return new DataStatisticsCoordinatorProvider(operatorName, operatorID);
+        return new DataStatisticsCoordinatorProvider<>(
+                operatorName, operatorID, keyExtractor.createSerializer());
     }
 
     @SuppressWarnings("unchecked")
     @Override
-    public <T extends StreamOperator<StatisticsOrRecord<InputT>>> T createStreamOperator(
-            StreamOperatorParameters<StatisticsOrRecord<InputT>> parameters) {
+    public <T extends StreamOperator<StatisticsOrRecord<InputT, K>>> T createStreamOperator(
+            StreamOperatorParameters<StatisticsOrRecord<InputT, K>> parameters) {
         OperatorID operatorId = parameters.getStreamConfig().getOperatorID();
         String operatorName = parameters.getStreamConfig().getOperatorName();
         OperatorEventGateway gateway =
                 parameters.getOperatorEventDispatcher().getOperatorEventGateway(operatorId);
 
-        DataStatisticsOperator<InputT> rangeStatisticsOperator =
+        DataStatisticsOperator<InputT, K> operator =
                 new DataStatisticsOperator<>(
                         parameters,
                         operatorName,
                         rowType,
-                        partitionKeys,
+                        keyExtractor,
                         gateway,
                         flussSerializationSchema);
-        parameters
-                .getOperatorEventDispatcher()
-                .registerEventHandler(operatorId, rangeStatisticsOperator);
-        return (T) rangeStatisticsOperator;
+        parameters.getOperatorEventDispatcher().registerEventHandler(operatorId, operator);
+        return (T) operator;
     }
 
     @Override

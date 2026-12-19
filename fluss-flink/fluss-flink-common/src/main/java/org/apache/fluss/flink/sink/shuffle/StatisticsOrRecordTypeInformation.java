@@ -26,20 +26,22 @@ import org.apache.flink.api.common.typeutils.TypeSerializer;
 import java.util.Objects;
 
 /**
- * The type information for StatisticsOrRecord.
+ * Type information for {@link StatisticsOrRecord}.
  *
- * @param <InputT>
+ * @param <InputT> input record type
+ * @param <K> shuffle key type
  */
 @Internal
-public class StatisticsOrRecordTypeInformation<InputT>
-        extends TypeInformationAdapter<StatisticsOrRecord<InputT>> {
+public class StatisticsOrRecordTypeInformation<InputT, K>
+        extends TypeInformationAdapter<StatisticsOrRecord<InputT, K>> {
 
     private final TypeInformation<InputT> rowTypeInformation;
-    private final DataStatisticsSerializer globalStatisticsSerializer;
+    private final DataStatisticsSerializer<K> globalStatisticsSerializer;
 
-    public StatisticsOrRecordTypeInformation(TypeInformation<InputT> rowTypeInformation) {
+    public StatisticsOrRecordTypeInformation(
+            TypeInformation<InputT> rowTypeInformation, TypeSerializer<K> keySerializer) {
         this.rowTypeInformation = rowTypeInformation;
-        this.globalStatisticsSerializer = new DataStatisticsSerializer();
+        this.globalStatisticsSerializer = new DataStatisticsSerializer<>(keySerializer);
     }
 
     @Override
@@ -64,8 +66,8 @@ public class StatisticsOrRecordTypeInformation<InputT>
 
     @Override
     @SuppressWarnings("unchecked")
-    public Class<StatisticsOrRecord<InputT>> getTypeClass() {
-        return (Class<StatisticsOrRecord<InputT>>) (Class<?>) StatisticsOrRecord.class;
+    public Class<StatisticsOrRecord<InputT, K>> getTypeClass() {
+        return (Class<StatisticsOrRecord<InputT, K>>) (Class<?>) StatisticsOrRecord.class;
     }
 
     @Override
@@ -75,11 +77,12 @@ public class StatisticsOrRecordTypeInformation<InputT>
 
     @Override
     @SuppressWarnings("unchecked")
-    protected TypeSerializer<StatisticsOrRecord<InputT>> createSerializer(
+    protected TypeSerializer<StatisticsOrRecord<InputT, K>> createSerializer(
             TypeInformationAdapter.TypeSerializerCreator typeSerializerCreator) {
         TypeSerializer<InputT> recordSerializer =
                 (TypeSerializer<InputT>) typeSerializerCreator.createSerializer(rowTypeInformation);
-        return new StatisticsOrRecordSerializer<>(globalStatisticsSerializer, recordSerializer);
+        return new StatisticsOrRecordSerializer<>(
+                globalStatisticsSerializer.duplicate(), recordSerializer);
     }
 
     @Override
@@ -88,13 +91,12 @@ public class StatisticsOrRecordTypeInformation<InputT>
     }
 
     @Override
-    @SuppressWarnings("unchecked")
     public boolean equals(Object o) {
         if (this == o) {
             return true;
         } else if (o != null && this.getClass() == o.getClass()) {
-            StatisticsOrRecordTypeInformation<InputT> that =
-                    (StatisticsOrRecordTypeInformation<InputT>) o;
+            StatisticsOrRecordTypeInformation<?, ?> that =
+                    (StatisticsOrRecordTypeInformation<?, ?>) o;
             return that.rowTypeInformation.equals(rowTypeInformation)
                     && that.globalStatisticsSerializer.equals(globalStatisticsSerializer);
         } else {

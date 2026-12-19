@@ -18,23 +18,28 @@
 package org.apache.fluss.flink.sink.shuffle;
 
 import org.apache.flink.annotation.Internal;
+import org.apache.flink.api.common.typeutils.TypeSerializer;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.runtime.operators.coordination.OperatorCoordinator;
 import org.apache.flink.runtime.operators.coordination.RecreateOnResetOperatorCoordinator;
 
 /** Coordinator provider for {@link DataStatisticsCoordinator}. */
 @Internal
-public class DataStatisticsCoordinatorProvider extends RecreateOnResetOperatorCoordinator.Provider {
+public class DataStatisticsCoordinatorProvider<K>
+        extends RecreateOnResetOperatorCoordinator.Provider {
 
     private final String operatorName;
+    private final TypeSerializer<K> keySerializer;
 
-    public DataStatisticsCoordinatorProvider(String operatorName, OperatorID operatorID) {
+    public DataStatisticsCoordinatorProvider(
+            String operatorName, OperatorID operatorID, TypeSerializer<K> keySerializer) {
         super(operatorID);
         this.operatorName = operatorName;
+        this.keySerializer = keySerializer;
     }
 
     @Override
     public OperatorCoordinator getCoordinator(OperatorCoordinator.Context context) {
-        return new DataStatisticsCoordinator(operatorName, context);
+        return new DataStatisticsCoordinator<>(operatorName, context, keySerializer.duplicate());
     }
 }

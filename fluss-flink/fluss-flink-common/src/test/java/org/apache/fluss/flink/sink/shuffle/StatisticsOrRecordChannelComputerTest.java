@@ -69,11 +69,11 @@ class StatisticsOrRecordChannelComputerTest {
         int bucketNum = 3;
         int downstreamParallelism = 8;
         int targetParallelism = Math.min(bucketNum, downstreamParallelism);
-        String partitionName = "partition 1";
-        StatisticsOrRecordChannelComputer<RowData> channelComputer =
+        String key = "partition 1";
+        StatisticsOrRecordChannelComputer<RowData, String> channelComputer =
                 channelComputer(hasBucketKeys, bucketNum, downstreamParallelism);
         Map<Integer, Double> subtaskAssignedCounts =
-                runShuffle(Collections.singletonList(partitionName), channelComputer);
+                runShuffle(Collections.singletonList(key), channelComputer);
         assertThat(subtaskAssignedCounts.size()).isEqualTo(targetParallelism);
         // If no statistics, the rows of a partition should be distributed evenly to
         // min(bucketNum,downstreamParallelism) subtasks.
@@ -84,14 +84,29 @@ class StatisticsOrRecordChannelComputerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
+    void testUnknownPartitionKeepsFallbackAfterStatistics(boolean hasBucketKeys) {
+        StatisticsOrRecordChannelComputer<RowData, String> cold =
+                channelComputer(hasBucketKeys, 3, 8);
+        StatisticsOrRecordChannelComputer<RowData, String> learned =
+                channelComputer(hasBucketKeys, 3, 8);
+        learned.channel(
+                fromStatistics(new DataStatistics<>(Collections.singletonMap("known", 10000L))));
+        for (int i = 0; i < 1000; i++) {
+            GenericRowData row = GenericRowData.of(i, StringData.fromString("unknown"));
+            assertThat(learned.channel(fromRecord(row))).isEqualTo(cold.channel(fromRecord(row)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
     void testShuffleSingleTableWithSingleStatistics(boolean hasBucketKeys) {
         int bucketNum = 3;
         int downstreamParallelism = 8;
-        Map<String, Long> partitionFrequency = new HashMap<>();
-        partitionFrequency.put("partition 1", 10000L);
-        StatisticsOrRecordChannelComputer<RowData> channelComputer =
+        Map<String, Long> keyWeights = new HashMap<>();
+        keyWeights.put("partition 1", 10000L);
+        StatisticsOrRecordChannelComputer<RowData, String> channelComputer =
                 channelComputer(hasBucketKeys, bucketNum, downstreamParallelism);
-        channelComputer.channel(fromStatistics(new DataStatistics(partitionFrequency)));
+        channelComputer.channel(fromStatistics(new DataStatistics<>(keyWeights)));
         Map<Integer, Double> subtaskAssignedCounts =
                 runShuffle(Collections.singletonList("partition 1"), channelComputer);
 
@@ -107,12 +122,12 @@ class StatisticsOrRecordChannelComputerTest {
     void testShuffleSingleTableWithMultipleStatistics(boolean hasBucketKeys) {
         int bucketNum = 3;
         int downstreamParallelism = 8;
-        Map<String, Long> partitionFrequency = new HashMap<>();
-        partitionFrequency.put("partition 1", 10000L);
-        partitionFrequency.put("partition 2", 30000L);
-        StatisticsOrRecordChannelComputer<RowData> channelComputer =
+        Map<String, Long> keyWeights = new HashMap<>();
+        keyWeights.put("partition 1", 10000L);
+        keyWeights.put("partition 2", 30000L);
+        StatisticsOrRecordChannelComputer<RowData, String> channelComputer =
                 channelComputer(hasBucketKeys, bucketNum, downstreamParallelism);
-        channelComputer.channel(fromStatistics(new DataStatistics(partitionFrequency)));
+        channelComputer.channel(fromStatistics(new DataStatistics<>(keyWeights)));
         Map<Integer, Double> subtaskAssignedCounts =
                 runShuffle(Collections.singletonList("partition 1"), channelComputer);
 
@@ -130,14 +145,13 @@ class StatisticsOrRecordChannelComputerTest {
     void testShuffleMultipleTablesWithMultipleStatistics(boolean hasBucketKeys) {
         int bucketNum = 3;
         int downstreamParallelism = 8;
-        Map<String, Long> partitionFrequency = new HashMap<>();
-        partitionFrequency.put("partition 1", 10000L);
-        partitionFrequency.put("partition 2", 30000L);
-        StatisticsOrRecordChannelComputer<RowData> channelComputer =
+        Map<String, Long> keyWeights = new HashMap<>();
+        keyWeights.put("partition 1", 10000L);
+        keyWeights.put("partition 2", 30000L);
+        StatisticsOrRecordChannelComputer<RowData, String> channelComputer =
                 channelComputer(hasBucketKeys, bucketNum, downstreamParallelism);
-        channelComputer.channel(fromStatistics(new DataStatistics(partitionFrequency)));
-        Map<Integer, Double> subtaskAssignedCounts =
-                runShuffle(channelComputer, partitionFrequency);
+        channelComputer.channel(fromStatistics(new DataStatistics<>(keyWeights)));
+        Map<Integer, Double> subtaskAssignedCounts = runShuffle(channelComputer, keyWeights);
 
         assertThat(subtaskAssignedCounts.size()).isEqualTo(downstreamParallelism);
         for (Double percentage : subtaskAssignedCounts.values()) {
@@ -147,20 +161,21 @@ class StatisticsOrRecordChannelComputerTest {
     }
 
     Map<Integer, Double> runShuffle(
-            List<String> partitions, StatisticsOrRecordChannelComputer<RowData> channelComputer) {
+            List<String> partitions,
+            StatisticsOrRecordChannelComputer<RowData, String> channelComputer) {
         return runShuffle(
                 channelComputer, partitions.stream().collect(Collectors.toMap(p -> p, p -> 1L)));
     }
 
     Map<Integer, Double> runShuffle(
-            StatisticsOrRecordChannelComputer<RowData> channelComputer,
-            Map<String, Long> partitionFrequency) {
+            StatisticsOrRecordChannelComputer<RowData, String> channelComputer,
+            Map<String, Long> keyWeights) {
         int totalRowNum = 50000;
         Map<Integer, Double> subtaskAssignedCounts = new HashMap<>();
-        long totalFrequency = partitionFrequency.values().stream().mapToLong(Long::longValue).sum();
-        for (Map.Entry<String, Long> entry : partitionFrequency.entrySet()) {
+        long totalWeight = keyWeights.values().stream().mapToLong(Long::longValue).sum();
+        for (Map.Entry<String, Long> entry : keyWeights.entrySet()) {
             for (int i = 0;
-                    i < Math.ceil(1.0 * entry.getValue() / totalFrequency * totalRowNum);
+                    i < Math.ceil(1.0 * entry.getValue() / totalWeight * totalRowNum);
                     i++) {
                 GenericRowData row = GenericRowData.of(i, StringData.fromString(entry.getKey()));
                 subtaskAssignedCounts.merge(
@@ -171,22 +186,22 @@ class StatisticsOrRecordChannelComputerTest {
         return subtaskAssignedCounts;
     }
 
-    private static @NotNull StatisticsOrRecordChannelComputer<RowData> channelComputer(
+    private static @NotNull StatisticsOrRecordChannelComputer<RowData, String> channelComputer(
             boolean hasBucketKeys, int bucketNum, int downstreamParallelism) {
         return channelComputer(
                 hasBucketKeys, bucketNum, downstreamParallelism, Collections.singletonList("b"));
     }
 
-    private static @NotNull StatisticsOrRecordChannelComputer<RowData> channelComputer(
+    private static @NotNull StatisticsOrRecordChannelComputer<RowData, String> channelComputer(
             boolean hasBucketKeys,
             int bucketNum,
             int downstreamParallelism,
             List<String> partitionKeys) {
-        StatisticsOrRecordChannelComputer<RowData> channelComputer =
+        StatisticsOrRecordChannelComputer<RowData, String> channelComputer =
                 new StatisticsOrRecordChannelComputer<>(
                         DATA1_ROW_TYPE,
                         hasBucketKeys ? Collections.singletonList("a") : Collections.emptyList(),
-                        partitionKeys,
+                        new PartitionShuffleKeyExtractor(DATA1_ROW_TYPE, partitionKeys),
                         bucketNum,
                         null,
                         serializationSchema);

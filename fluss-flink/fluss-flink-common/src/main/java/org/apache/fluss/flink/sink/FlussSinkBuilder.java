@@ -261,6 +261,9 @@ public class FlussSinkBuilder<InputT> {
                             partitionKeys,
                             lakeFormat,
                             distributionMode,
+                            tableInfo.getTableConfig().getStatisticsColumns(),
+                            configOptions.get(
+                                    FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS.key()),
                             serializationSchema);
         }
 

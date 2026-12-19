@@ -28,8 +28,7 @@ import java.util.Random;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
- * Partition assignment strategy that randomly distributes records to subtasks based on configured
- * weights.
+ * Assignment strategy that randomly distributes records to subtasks based on configured weights.
  *
  * <p>This assignment strategy enables weighted random distribution of records to subtasks, allowing
  * for more balanced load distribution across downstream subtasks. The assignment uses a weighted
@@ -81,8 +80,7 @@ public class WeightedRandomAssignment implements PartitionAssignment {
     }
 
     /**
-     * Select a subtask for the key. If bucket key is existed , same key will be assigned to the
-     * same subtask.
+     * Selects a subtask for the shuffle key according to its assigned weights.
      *
      * @return subtask id
      */
@@ -105,6 +103,16 @@ public class WeightedRandomAssignment implements PartitionAssignment {
             }
             return assignedSubtasks.get(position);
         }
+    }
+
+    @Override
+    public int firstSubtask() {
+        return assignedSubtasks.get(0);
+    }
+
+    @Override
+    public int lastSubtask() {
+        return assignedSubtasks.get(assignedSubtasks.size() - 1);
     }
 
     @Override

@@ -30,16 +30,17 @@ import java.util.Objects;
 /**
  * The serializer for {@link StatisticsOrRecord}.
  *
- * @param <InputT>
+ * @param <InputT> input record type
+ * @param <K> shuffle key type
  */
 @Internal
-public class StatisticsOrRecordSerializer<InputT>
-        extends TypeSerializer<StatisticsOrRecord<InputT>> {
-    private final TypeSerializer<DataStatistics> statisticsSerializer;
+public class StatisticsOrRecordSerializer<InputT, K>
+        extends TypeSerializer<StatisticsOrRecord<InputT, K>> {
+    private final TypeSerializer<DataStatistics<K>> statisticsSerializer;
     private final TypeSerializer<InputT> recordSerializer;
 
     StatisticsOrRecordSerializer(
-            TypeSerializer<DataStatistics> statisticsSerializer,
+            TypeSerializer<DataStatistics<K>> statisticsSerializer,
             TypeSerializer<InputT> recordSerializer) {
         this.statisticsSerializer = statisticsSerializer;
         this.recordSerializer = recordSerializer;
@@ -52,8 +53,8 @@ public class StatisticsOrRecordSerializer<InputT>
 
     @SuppressWarnings("ReferenceEquality")
     @Override
-    public TypeSerializer<StatisticsOrRecord<InputT>> duplicate() {
-        TypeSerializer<DataStatistics> duplicateStatisticsSerializer =
+    public TypeSerializer<StatisticsOrRecord<InputT, K>> duplicate() {
+        TypeSerializer<DataStatistics<K>> duplicateStatisticsSerializer =
                 statisticsSerializer.duplicate();
         TypeSerializer<InputT> duplicateRowDataSerializer = recordSerializer.duplicate();
         if ((statisticsSerializer != duplicateStatisticsSerializer)
@@ -66,13 +67,13 @@ public class StatisticsOrRecordSerializer<InputT>
     }
 
     @Override
-    public StatisticsOrRecord<InputT> createInstance() {
+    public StatisticsOrRecord<InputT, K> createInstance() {
         // arbitrarily always create RowData value instance
         return StatisticsOrRecord.fromRecord(recordSerializer.createInstance());
     }
 
     @Override
-    public StatisticsOrRecord<InputT> copy(StatisticsOrRecord<InputT> from) {
+    public StatisticsOrRecord<InputT, K> copy(StatisticsOrRecord<InputT, K> from) {
         if (from.isRecord()) {
             return StatisticsOrRecord.fromRecord(recordSerializer.copy(from.record()));
         } else {
@@ -81,16 +82,16 @@ public class StatisticsOrRecordSerializer<InputT>
     }
 
     @Override
-    public StatisticsOrRecord<InputT> copy(
-            StatisticsOrRecord<InputT> from, StatisticsOrRecord<InputT> reuse) {
-        StatisticsOrRecord<InputT> to;
+    public StatisticsOrRecord<InputT, K> copy(
+            StatisticsOrRecord<InputT, K> from, StatisticsOrRecord<InputT, K> reuse) {
+        StatisticsOrRecord<InputT, K> to;
         if (from.isRecord()) {
             to = StatisticsOrRecord.reuseRecord(reuse, recordSerializer);
             InputT record = recordSerializer.copy(from.record(), to.record());
             to.setRecord(record);
         } else {
             to = StatisticsOrRecord.reuseStatistics(reuse, statisticsSerializer);
-            DataStatistics statistics =
+            DataStatistics<K> statistics =
                     statisticsSerializer.copy(from.statistics(), to.statistics());
             to.setStatistics(statistics);
         }
@@ -104,7 +105,7 @@ public class StatisticsOrRecordSerializer<InputT>
     }
 
     @Override
-    public void serialize(StatisticsOrRecord<InputT> statisticsOrRecord, DataOutputView target)
+    public void serialize(StatisticsOrRecord<InputT, K> statisticsOrRecord, DataOutputView target)
             throws IOException {
         if (statisticsOrRecord.isRecord()) {
             target.writeBoolean(true);
@@ -116,7 +117,7 @@ public class StatisticsOrRecordSerializer<InputT>
     }
 
     @Override
-    public StatisticsOrRecord<InputT> deserialize(DataInputView source) throws IOException {
+    public StatisticsOrRecord<InputT, K> deserialize(DataInputView source) throws IOException {
         boolean isRecord = source.readBoolean();
         if (isRecord) {
             return StatisticsOrRecord.fromRecord(recordSerializer.deserialize(source));
@@ -126,9 +127,9 @@ public class StatisticsOrRecordSerializer<InputT>
     }
 
     @Override
-    public StatisticsOrRecord<InputT> deserialize(
-            StatisticsOrRecord<InputT> reuse, DataInputView source) throws IOException {
-        StatisticsOrRecord<InputT> to;
+    public StatisticsOrRecord<InputT, K> deserialize(
+            StatisticsOrRecord<InputT, K> reuse, DataInputView source) throws IOException {
+        StatisticsOrRecord<InputT, K> to;
         boolean isRecord = source.readBoolean();
         if (isRecord) {
             to = StatisticsOrRecord.reuseRecord(reuse, recordSerializer);
@@ -136,7 +137,8 @@ public class StatisticsOrRecordSerializer<InputT>
             to.setRecord(record);
         } else {
             to = StatisticsOrRecord.reuseStatistics(reuse, statisticsSerializer);
-            DataStatistics statistics = statisticsSerializer.deserialize(to.statistics(), source);
+            DataStatistics<K> statistics =
+                    statisticsSerializer.deserialize(to.statistics(), source);
             to.setStatistics(statistics);
         }
 
@@ -160,7 +162,8 @@ public class StatisticsOrRecordSerializer<InputT>
             return false;
         }
 
-        StatisticsOrRecordSerializer<InputT> other = (StatisticsOrRecordSerializer<InputT>) obj;
+        StatisticsOrRecordSerializer<InputT, K> other =
+                (StatisticsOrRecordSerializer<InputT, K>) obj;
         return Objects.equals(statisticsSerializer, other.statisticsSerializer)
                 && Objects.equals(recordSerializer, other.recordSerializer);
     }
@@ -171,18 +174,19 @@ public class StatisticsOrRecordSerializer<InputT>
     }
 
     @Override
-    public TypeSerializerSnapshot<StatisticsOrRecord<InputT>> snapshotConfiguration() {
-        return new StatisticsOrRecordSerializerSnapshot<InputT>(this);
+    public TypeSerializerSnapshot<StatisticsOrRecord<InputT, K>> snapshotConfiguration() {
+        return new StatisticsOrRecordSerializerSnapshot<>(this);
     }
 
     /**
      * Snapshot implementation for the {@link StatisticsOrRecordSerializer}.
      *
-     * @param <InputT>
+     * @param <InputT> input record type
+     * @param <K> shuffle key type
      */
-    public static class StatisticsOrRecordSerializerSnapshot<InputT>
+    public static class StatisticsOrRecordSerializerSnapshot<InputT, K>
             extends CompositeTypeSerializerSnapshot<
-                    StatisticsOrRecord<InputT>, StatisticsOrRecordSerializer<InputT>> {
+                    StatisticsOrRecord<InputT, K>, StatisticsOrRecordSerializer<InputT, K>> {
         private static final int CURRENT_VERSION = 1;
 
         /** Constructor for read instantiation. */
@@ -191,7 +195,7 @@ public class StatisticsOrRecordSerializer<InputT>
 
         @SuppressWarnings("checkstyle:RedundantModifier")
         public StatisticsOrRecordSerializerSnapshot(
-                StatisticsOrRecordSerializer<InputT> serializer) {
+                StatisticsOrRecordSerializer<InputT, K> serializer) {
             super(serializer);
         }
 
@@ -203,7 +207,7 @@ public class StatisticsOrRecordSerializer<InputT>
 
         @Override
         protected TypeSerializer<?>[] getNestedSerializers(
-                StatisticsOrRecordSerializer outerSerializer) {
+                StatisticsOrRecordSerializer<InputT, K> outerSerializer) {
             return new TypeSerializer<?>[] {
                 outerSerializer.statisticsSerializer, outerSerializer.recordSerializer
             };
@@ -211,10 +215,10 @@ public class StatisticsOrRecordSerializer<InputT>
 
         @SuppressWarnings("unchecked")
         @Override
-        protected StatisticsOrRecordSerializer<InputT> createOuterSerializerWithNestedSerializers(
-                TypeSerializer<?>[] nestedSerializers) {
-            TypeSerializer<DataStatistics> statisticsSerializer =
-                    (TypeSerializer<DataStatistics>) nestedSerializers[0];
+        protected StatisticsOrRecordSerializer<InputT, K>
+                createOuterSerializerWithNestedSerializers(TypeSerializer<?>[] nestedSerializers) {
+            TypeSerializer<DataStatistics<K>> statisticsSerializer =
+                    (TypeSerializer<DataStatistics<K>>) nestedSerializers[0];
             TypeSerializer<InputT> recordSerializer = (TypeSerializer<InputT>) nestedSerializers[1];
             return new StatisticsOrRecordSerializer<>(statisticsSerializer, recordSerializer);
         }
