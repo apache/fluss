@@ -43,6 +43,7 @@ Complete API reference for the Fluss Python client.
 | `security_sasl_mechanism`             | `security.sasl.mechanism`             | Get/set SASL mechanism (only `"PLAIN"` is supported)                                    |
 | `security_sasl_username`              | `security.sasl.username`              | Get/set SASL username (required when protocol is `"sasl"`)                              |
 | `security_sasl_password`              | `security.sasl.password`              | Get/set SASL password (required when protocol is `"sasl"`)                              |
+| `security_sasl_authorization_id`      | `security.sasl.authorization-id`      | Get/set the SASL/PLAIN user to act as; requires a server-side proxy grant. `None` or empty uses the authenticated user |
 
 ## `FlussConnection`
 

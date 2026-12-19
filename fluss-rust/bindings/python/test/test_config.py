@@ -121,6 +121,33 @@ def test_lookup_configuration():
         fluss.Config({"lookup.batch-timeout-ms": "soon"})
 
 
+def test_sasl_authorization_id_configuration():
+    assert fluss.Config().security_sasl_authorization_id is None
+
+    config = fluss.Config({"security.sasl.authorization-id": "alice"})
+    assert config.security_sasl_authorization_id == "alice"
+    config.security_sasl_authorization_id = ""
+    assert config.security_sasl_authorization_id == ""
+    config.security_sasl_authorization_id = None
+    assert config.security_sasl_authorization_id is None
+
+
+async def test_sasl_authorization_id_is_validated_on_connect():
+    config = fluss.Config(
+        {
+            "security.protocol": "sasl",
+            "security.sasl.username": "gateway",
+            "security.sasl.password": "gateway-secret",
+            "security.sasl.authorization-id": "ali\0ce",
+        }
+    )
+    with pytest.raises(
+        fluss.FlussError,
+        match="security_sasl_authorization_id must not contain NUL bytes",
+    ):
+        await fluss.FlussConnection.create(config)
+
+
 def test_storage_backpressure_error_is_retriable():
     assert fluss.ErrorCode.STORAGE_BACKPRESSURE_EXCEPTION == 72
     assert fluss.ErrorCode.INVALID_BUCKET_ROUTING == 74
