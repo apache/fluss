@@ -45,6 +45,8 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
     private final Admin flussAdmin;
     private final TablePath tablePath;
     private final boolean fetchEarliestOffset;
+    private final long resolvedTableId;
+    @Nullable private final Long resolvedPartitionId;
 
     public BucketOffsetsRetrieverImpl(Admin flussAdmin, TablePath tablePath) {
         this(flussAdmin, tablePath, false);
@@ -52,9 +54,31 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
 
     public BucketOffsetsRetrieverImpl(
             Admin flussAdmin, TablePath tablePath, boolean fetchEarliestOffset) {
+        this(flussAdmin, tablePath, fetchEarliestOffset, TableInfo.UNKNOWN_TABLE_ID, null);
+    }
+
+    private BucketOffsetsRetrieverImpl(
+            Admin flussAdmin,
+            TablePath tablePath,
+            boolean fetchEarliestOffset,
+            long resolvedTableId,
+            @Nullable Long resolvedPartitionId) {
         this.flussAdmin = flussAdmin;
         this.tablePath = tablePath;
         this.fetchEarliestOffset = fetchEarliestOffset;
+        this.resolvedTableId = resolvedTableId;
+        this.resolvedPartitionId = resolvedPartitionId;
+    }
+
+    /**
+     * Returns a retriever scoped to the IDs discovered for a split. Committed offsets must use
+     * those IDs even if a partition with the same name is recreated before initialization. Use a
+     * null partition ID for a non-partitioned table.
+     */
+    public OffsetsInitializer.BucketOffsetsRetriever forPartition(
+            long tableId, @Nullable Long partitionId) {
+        return new BucketOffsetsRetrieverImpl(
+                flussAdmin, tablePath, fetchEarliestOffset, tableId, partitionId);
     }
 
     @Override
@@ -92,28 +116,14 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
     private Map<Integer, Long> listConsumerOffsets(
             String groupId, @Nullable String partitionName, Collection<Integer> buckets) {
         try {
-            TableInfo tableInfo = flussAdmin.getTableInfo(tablePath).get();
-            long tableId = tableInfo.getTableId();
-            Long partitionId = null;
-            if (partitionName != null) {
-                ResolvedPartitionSpec partitionSpec =
-                        ResolvedPartitionSpec.fromPartitionName(
-                                tableInfo.getPartitionKeys(), partitionName);
-                partitionId =
-                        flussAdmin
-                                .listPartitionInfos(tablePath, partitionSpec.toPartitionSpec())
-                                .get()
-                                .stream()
-                                .filter(p -> p.getPartitionName().equals(partitionName))
-                                .map(PartitionInfo::getPartitionId)
-                                .findFirst()
-                                .orElseThrow(
-                                        () ->
-                                                new FlussRuntimeException(
-                                                        "Partition not found: "
-                                                                + tablePath
-                                                                + "/"
-                                                                + partitionName));
+            long tableId = resolvedTableId;
+            Long partitionId = resolvedPartitionId;
+            if (tableId == TableInfo.UNKNOWN_TABLE_ID) {
+                TableInfo tableInfo = flussAdmin.getTableInfo(tablePath).get();
+                tableId = tableInfo.getTableId();
+                if (partitionName != null) {
+                    partitionId = resolvePartitionId(tableInfo, partitionName);
+                }
             }
             Set<TableBucket> keys = new HashSet<>(buckets.size());
             for (Integer bucket : buckets) {
@@ -143,6 +153,24 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
                             + " due to",
                     ExceptionUtils.stripExecutionException(e));
         }
+    }
+
+    private long resolvePartitionId(TableInfo tableInfo, String partitionName)
+            throws InterruptedException, ExecutionException {
+        ResolvedPartitionSpec partitionSpec =
+                ResolvedPartitionSpec.fromPartitionName(
+                        tableInfo.getPartitionKeys(), partitionName);
+        return flussAdmin
+                .listPartitionInfos(tablePath, partitionSpec.toPartitionSpec())
+                .get()
+                .stream()
+                .filter(p -> p.getPartitionName().equals(partitionName))
+                .map(PartitionInfo::getPartitionId)
+                .findFirst()
+                .orElseThrow(
+                        () ->
+                                new FlussRuntimeException(
+                                        "Partition not found: " + tablePath + "/" + partitionName));
     }
 
     private Map<Integer, Long> listOffsets(
