@@ -199,7 +199,7 @@ public class ZooKeeperClient implements AutoCloseable {
     private static final Pattern BULK_LOAD_ID = Pattern.compile("[A-Za-z0-9][A-Za-z0-9_.-]{0,127}");
     private static final Logger LOG = LoggerFactory.getLogger(ZooKeeperClient.class);
     public static final int UNKNOWN_VERSION = -2;
-    private static final int MAX_BATCH_SIZE = 1024;
+    public static final int MAX_BATCH_SIZE = 1024;
     private static final int MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS = 3;
     private static final int DEFAULT_SCHEMA_ID = 1;
 
