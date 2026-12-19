@@ -394,7 +394,7 @@ class VariantShreddingAccumulatorTest {
         conf.set(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE, new MemorySize(4 * 1024 * 1024));
         return new RecordAccumulator(
                 conf,
-                new IdempotenceManager(false, 5, null, null),
+                new IdempotenceManager(false, 5, null, null, false),
                 TestingWriterMetricGroup.newInstance(),
                 new ManualClock());
     }

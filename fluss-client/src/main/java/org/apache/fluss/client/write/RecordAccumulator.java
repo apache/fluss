@@ -27,6 +27,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.BucketRescaleException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.memory.MemorySegment;
@@ -608,7 +609,6 @@ public final class RecordAccumulator {
                         writeBatches.get(originalPath),
                         "Write target for %s must exist.",
                         originalPath);
-        long originalPartitionId;
         synchronized (writeTarget) {
             if (writeTarget.isHistoricalWriteTarget()) {
                 writeTarget.partitionId = historicalPartitionId;
@@ -616,24 +616,20 @@ public final class RecordAccumulator {
             }
             // New appends observe the historical route and are marked as historical. Existing
             // queued batches are converted below before the Sender can drain again.
-            originalPartitionId =
-                    writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
+            writeTarget.switchToHistoricalTarget(historicalPath, historicalPartitionId);
         }
         // The caller has confirmed that no request to the original target remains in flight.
         // Convert every queued bucket under its deque lock so append and drain cannot observe a
         // batch between detaching its original idempotence state and marking it as historical.
-        for (Map.Entry<Integer, Deque<WriteBatch>> entry : writeTarget.batches.entrySet()) {
-            Deque<WriteBatch> deque = entry.getValue();
+        for (Deque<WriteBatch> deque : writeTarget.batches.values()) {
             synchronized (deque) {
                 for (WriteBatch batch : deque) {
                     if (idempotenceManager.idempotenceEnabled() && batch.hasBatchSequence()) {
+                        if (batch.hasUncertainDelivery()) {
+                            idempotenceManager.preventWriterIdRecovery();
+                        }
                         idempotenceManager.removeInFlightBatch(
-                                new ReadyWriteBatch(
-                                        new TableBucket(
-                                                batch.tableId(),
-                                                originalPartitionId,
-                                                entry.getKey()),
-                                        batch));
+                                new ReadyWriteBatch(batch.sequencedBucket(), batch));
                         batch.resetWriterState(NO_WRITER_ID, NO_BATCH_SEQUENCE);
                     }
                     batch.rerouteToHistoricalPartition();
@@ -665,6 +661,10 @@ public final class RecordAccumulator {
         synchronized (deque) {
             aborted = batch.trySetAborted();
             if (aborted) {
+                if (idempotenceManager.recoveryEnabled() && batch.hasBatchSequence()) {
+                    // The target can be aborted while its old request is still at the server.
+                    idempotenceManager.preventWriterIdRecovery();
+                }
                 batch.abortRecordAppends();
             }
             deque.remove(batch);
@@ -1442,12 +1442,14 @@ public final class RecordAccumulator {
             final WriteBatch batch;
             List<WriteBatch> staleBatches = null;
             long oldStaleTableId = -1L;
+            TableBucket staleSequenceBucket = null;
             synchronized (deque) {
                 WriteBatch first = deque.peekFirst();
                 if (first == null) {
                     continue;
                 }
 
+                TableBucket sequencedBucket = first.sequencedBucket();
                 if (tableBucket.getTableId() != first.tableId()) {
                     // Table has been dropped and re-created with a new table id. Drain ALL
                     // consecutive head batches that belong to the old table instance in one
@@ -1462,6 +1464,13 @@ public final class RecordAccumulator {
                         first = deque.peekFirst();
                     }
                     batch = null;
+                } else if (sequencedBucket != null
+                        && first.hasBatchSequence()
+                        && !sequencedBucket.equals(tableBucket)) {
+                    // A retry or replay for a re-created partition must not consume request space
+                    // or wait behind the new bucket's in-flight batches.
+                    staleSequenceBucket = sequencedBucket;
+                    batch = deque.pollFirst();
                 } else {
                     // TODO retry back off check.
 
@@ -1475,40 +1484,12 @@ public final class RecordAccumulator {
                         continue;
                     }
 
-                    batch = deque.pollFirst();
-                    long writerId =
-                            idempotenceManager.idempotenceEnabled()
-                                    ? idempotenceManager.writerId()
-                                    : NO_WRITER_ID;
-                    if (writerId != NO_WRITER_ID && !batch.hasBatchSequence()) {
-                        // If writer id of the bucket do not match the latest one of writer,
-                        // we update it and reset the batch sequence. This should be only done when
-                        // all
-                        // its in-flight batches have completed. This is guarantee in
-                        // `shouldSkipBucket`.
-                        idempotenceManager.maybeUpdateWriterId(tableBucket);
-
-                        // If the batch already has an assigned batch sequence, then we should not
-                        // change writer id and batch sequence, since this may introduce
-                        // duplicates. In particular, the previous attempt may actually have been
-                        // accepted, and if we change writer id and sequence here, this attempt
-                        // will also be accepted, causing a duplicate.
-                        //
-                        // Additionally, we update the next batch sequence bound for the table
-                        // bucket,
-                        // and also have the writerStateManager track the batch to ensure
-                        // that sequence ordering is maintained even if we receive out of order
-                        // responses.
-                        batch.setWriterState(
-                                writerId, idempotenceManager.nextSequence(tableBucket));
-                        idempotenceManager.incrementBatchSequence(tableBucket);
-                        LOG.debug(
-                                "Assigner writerId {} to batch with batch sequence {} being sent to table bucket {}",
-                                writerId,
-                                batch.batchSequence(),
-                                tableBucket);
-                        idempotenceManager.addInFlightBatch(batch, tableBucket);
+                    if (idempotenceManager.idempotenceEnabled()
+                            && !first.hasBatchSequence()
+                            && !idempotenceManager.tryAssignSequence(first, tableBucket)) {
+                        continue;
                     }
+                    batch = deque.pollFirst();
                 }
             }
 
@@ -1531,8 +1512,13 @@ public final class RecordAccumulator {
                 continue;
             }
 
-            // the rest of the work by processing outside the lock close() is particularly expensive
             checkNotNull(batch, "batch should not be null");
+            if (staleSequenceBucket != null) {
+                failBatchSequencedForAnotherBucket(batch, staleSequenceBucket, tableBucket);
+                continue;
+            }
+
+            // Keep the potentially expensive close() outside the deque lock.
             batch.close();
             int currentBatchSize = batch.estimatedSizeInBytes();
             size += currentBatchSize;
@@ -1545,13 +1531,40 @@ public final class RecordAccumulator {
         return ready;
     }
 
+    /**
+     * Sending the old bucket's sequence would leave the new bucket's counter unchanged. The server
+     * could then acknowledge the next distinct write as a duplicate without appending it.
+     */
+    private void failBatchSequencedForAnotherBucket(
+            WriteBatch batch, TableBucket sequencedBucket, TableBucket targetBucket) {
+        PartitionNotExistException exception =
+                new PartitionNotExistException(
+                        String.format(
+                                "Cannot send the batch for %s to %s because its writer ID %d and "
+                                        + "sequence %d were assigned for %s, which is no longer "
+                                        + "the write target. The partition may have been "
+                                        + "re-created with a new ID.",
+                                batch.writeTargetPath(),
+                                targetBucket,
+                                batch.writerId(),
+                                batch.batchSequence(),
+                                sequencedBucket));
+        LOG.warn(exception.getMessage());
+        // Only the old bucket owns this sequence. No RPC was sent to the new bucket.
+        idempotenceManager.removeInFlightBatch(new ReadyWriteBatch(sequencedBucket, batch));
+        if (batch.completeExceptionally(exception)) {
+            deallocate(batch);
+        }
+    }
+
     private boolean shouldSkipBucket(WriteBatch first, TableBucket tableBucket) {
         // Skip this bucket while any write-throttling gate still blocks it.
         if (throttle.isGated(tableBucket)) {
             return true;
         }
         if (idempotenceManager.idempotenceEnabled()) {
-            if (!idempotenceManager.isWriterIdValid()) {
+            if (!idempotenceManager.isWriterIdValid()
+                    || idempotenceManager.isRecoveringWriterId()) {
                 // we cannot send the batch until we have refreshed writer id.
                 return true;
             }
@@ -1915,18 +1928,12 @@ public final class RecordAccumulator {
          * Atomically switches the target path and partition ID to the historical partition.
          *
          * <p>This method must be called while the current target is still the original partition.
-         * The returned original partition ID is used to detach queued batches from their original
-         * idempotence state before rerouting them.
          */
-        private synchronized long switchToHistoricalTarget(
+        private synchronized void switchToHistoricalTarget(
                 PhysicalTablePath historicalPath, long historicalPartitionId) {
-            long originalPartitionId =
-                    checkNotNull(
-                            partitionId,
-                            "Original partition ID must be resolved before rerouting.");
+            checkNotNull(partitionId, "Original partition ID must be resolved before rerouting.");
             targetPath = historicalPath;
             partitionId = historicalPartitionId;
-            return originalPartitionId;
         }
     }
 }
