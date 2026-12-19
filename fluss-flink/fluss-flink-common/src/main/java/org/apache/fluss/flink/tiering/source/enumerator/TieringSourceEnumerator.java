@@ -65,8 +65,10 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -128,7 +130,7 @@ public class TieringSourceEnumerator
     private final Map<Long, Integer> tableCoordinatorEpochs;
     private final Map<Long, Long> failedTableEpochs;
     private final Map<Long, TieringFinishInfo> finishedTables;
-    private final Set<Long> tieringReachMaxDurationsTables;
+    private final Set<Long> timedOutTables;
 
     // lazily instantiated
     private RpcClient rpcClient;
@@ -195,7 +197,7 @@ public class TieringSourceEnumerator
         this.tableCoordinatorEpochs = new ConcurrentHashMap<>();
         this.finishedTables = new ConcurrentHashMap<>();
         this.failedTableEpochs = new ConcurrentHashMap<>();
-        this.tieringReachMaxDurationsTables = Collections.synchronizedSet(new TreeSet<>());
+        this.timedOutTables = Collections.synchronizedSet(new HashSet<>());
         this.tieringMetrics =
                 TieringMetrics.registerReadersAwaitingSplitRatio(
                         enumeratorMetricGroup,
@@ -214,7 +216,14 @@ public class TieringSourceEnumerator
         CoordinatorGateway gateway =
                 GatewayClientProxy.createGatewayProxy(
                         metadataUpdater::getCoordinatorServer, rpcClient, CoordinatorGateway.class);
-        start(gateway, admin, new TieringSplitGenerator(admin));
+        start(
+                gateway,
+                admin,
+                new TieringSplitGenerator(
+                        admin,
+                        lakeTieringFactory,
+                        lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_SEGMENTS_PER_SPLIT),
+                        flussConf.get(ConfigOptions.CLIENT_SCANNER_LOG_READ_PREFERENCE)));
     }
 
     @VisibleForTesting
@@ -349,7 +358,7 @@ public class TieringSourceEnumerator
                         "The finished table {} is not in tiering table, won't report it to Fluss to mark as finished.",
                         finishedTableId);
             } else {
-                boolean isForceFinished = tieringReachMaxDurationsTables.remove(finishedTableId);
+                boolean isForceFinished = timedOutTables.remove(finishedTableId);
                 finishedTables.put(
                         finishedTableId,
                         TieringFinishInfo.from(
@@ -371,6 +380,7 @@ public class TieringSourceEnumerator
                         "The failed table {} is not in tiering table, won't report it to Fluss to mark as failed.",
                         failedTableId);
             } else {
+                timedOutTables.remove(failedTableId);
                 failedTableEpochs.put(failedTableId, tieringEpoch);
             }
         }
@@ -389,7 +399,7 @@ public class TieringSourceEnumerator
         // we need to make all as failed
         failedTableEpochs.putAll(new HashMap<>(tieringTableEpochs));
         tieringTableEpochs.clear();
-        tieringReachMaxDurationsTables.clear();
+        timedOutTables.clear();
         // also clean all pending splits since we mark all as failed
         pendingSplits.clear();
         if (!failedTableEpochs.isEmpty()) {
@@ -404,18 +414,7 @@ public class TieringSourceEnumerator
         Long currentEpoch = tieringTableEpochs.get(tableId);
         if (currentEpoch != null && currentEpoch.equals(tieringEpoch)) {
             LOG.info("Table {}-{} reached max duration. Force completing.", tablePath, tableId);
-            tieringReachMaxDurationsTables.add(tableId);
-
-            for (TieringSplit tieringSplit : pendingSplits) {
-                if (tieringSplit.getTableBucket().getTableId() == tableId) {
-                    // mark this tiering split to skip the current round since the tiering for
-                    // this table has timed out, so the tiering source reader can skip them directly
-                    tieringSplit.skipCurrentRound();
-                }
-            }
-
-            // broadcast the tiering reach max duration event to all readers,
-            // we broadcast all for simplicity
+            timedOutTables.add(tableId);
             Set<Integer> readers = new HashSet<>(context.registeredReaders().keySet());
             for (int reader : readers) {
                 TieringReachMaxDurationEvent tieringReachMaxDurationEvent =
@@ -452,6 +451,9 @@ public class TieringSourceEnumerator
                 }
                 TieringSplit tieringSplit = pendingSplits.pollFirst();
                 if (tieringSplit != null) {
+                    if (timedOutTables.contains(tieringSplit.getTableBucket().getTableId())) {
+                        tieringSplit.skipCurrentRound();
+                    }
                     context.assignSplit(new FlinkTieringSplit(tieringSplit), nextAwaitingReader);
                     LOG.info("Assigning split {} to readers {}", tieringSplit, nextAwaitingReader);
                     readersAwaitingSplit.remove(nextAwaitingReader);
@@ -551,9 +553,7 @@ public class TieringSourceEnumerator
                                 1,
                                 true));
             }
-            // shuffle tiering split to avoid splits tiering skew
-            // after introduce tiering max duration
-            Collections.shuffle(tieringSplits);
+            orderSplits(tieringSplits, tieringTable.f1);
             List<TieringSplit> splitsWithMetadata = populateTieringRoundMetadata(tieringSplits);
             LOG.info(
                     "Generate Tiering {} splits for table {} with cost {}ms.",
@@ -616,6 +616,44 @@ public class TieringSourceEnumerator
                                 }),
                 delayMs,
                 TimeUnit.MILLISECONDS);
+    }
+
+    @VisibleForTesting
+    static void orderSplits(List<TieringSplit> splits, long epoch) {
+        if (splits.stream().noneMatch(TieringLogSplit::isRange)) {
+            Collections.shuffle(splits);
+            return;
+        }
+        Map<TableBucket, Deque<TieringSplit>> byBucket = new HashMap<>();
+        for (TieringSplit split : splits) {
+            byBucket.computeIfAbsent(split.getTableBucket(), ignored -> new ArrayDeque<>())
+                    .add(split);
+        }
+        List<Deque<TieringSplit>> buckets = new ArrayList<>(byBucket.values());
+        Comparator<TableBucket> byId =
+                Comparator.comparing(
+                                TableBucket::getPartitionId,
+                                Comparator.nullsFirst(Comparator.naturalOrder()))
+                        .thenComparingInt(TableBucket::getBucket);
+        buckets.sort(Comparator.comparing(ranges -> ranges.getFirst().getTableBucket(), byId));
+        // Rotate the first slot even if deadlines repeatedly interrupt the first pass.
+        Collections.rotate(buckets, -(int) Math.floorMod(epoch, (long) buckets.size()));
+        buckets.subList(1, buckets.size())
+                .sort(Comparator.comparingLong(TieringSourceEnumerator::pendingOffsets).reversed());
+        Deque<Deque<TieringSplit>> pending = new ArrayDeque<>(buckets);
+        splits.clear();
+        while (!pending.isEmpty()) {
+            Deque<TieringSplit> ranges = pending.removeFirst();
+            splits.add(ranges.removeFirst());
+            if (!ranges.isEmpty()) {
+                pending.addLast(ranges);
+            }
+        }
+    }
+
+    private static long pendingOffsets(Deque<TieringSplit> ranges) {
+        long start = ranges.getFirst().asTieringLogSplit().getStartingOffset();
+        return start < 0 ? 0 : ranges.getLast().asTieringLogSplit().getStoppingOffset() - start;
     }
 
     private List<TieringSplit> populateTieringRoundMetadata(List<TieringSplit> tieringSplits) {

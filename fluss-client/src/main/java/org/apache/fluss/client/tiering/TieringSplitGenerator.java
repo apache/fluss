@@ -17,17 +17,23 @@
 
 package org.apache.fluss.client.tiering;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.FlussAdmin;
 import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
 import org.apache.fluss.client.initializer.OffsetsInitializer.BucketOffsetsRetriever;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.lake.writer.LakeTieringFactory;
+import org.apache.fluss.lake.writer.ParallelLogTieringFactory;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
+import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
@@ -36,6 +42,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +51,7 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.utils.ArrayUtils.EMPTY_LONG_ARRAY;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -53,9 +61,25 @@ public class TieringSplitGenerator {
     private static final Logger LOG = LoggerFactory.getLogger(TieringSplitGenerator.class);
 
     private final Admin flussAdmin;
+    @Nullable private final LakeTieringFactory<?, ?> lakeTieringFactory;
+    @Nullable private final Integer segmentsPerSplit;
+    private final FetchLogReadPreference readPreference;
 
+    /** Creates a generator that keeps buckets whole. */
     public TieringSplitGenerator(Admin flussAdmin) {
+        this(flussAdmin, null, null, FetchLogReadPreference.LOCAL_FIRST);
+    }
+
+    /** Groups consecutive WAL segments for tables with a parallel lake writer. */
+    public TieringSplitGenerator(
+            Admin flussAdmin,
+            @Nullable LakeTieringFactory<?, ?> lakeTieringFactory,
+            @Nullable Integer segmentsPerSplit,
+            FetchLogReadPreference readPreference) {
         this.flussAdmin = flussAdmin;
+        this.lakeTieringFactory = lakeTieringFactory;
+        this.segmentsPerSplit = segmentsPerSplit;
+        this.readPreference = readPreference;
     }
 
     public List<TieringSplit> generateTableSplits(TableInfo tableInfo) throws Exception {
@@ -74,145 +98,105 @@ public class TieringSplitGenerator {
     public List<TieringSplit> generateTableSplits(
             TableInfo tableInfo, List<PartitionInfo> partitionInfos) throws Exception {
         TablePath tablePath = tableInfo.getTablePath();
-        final BucketOffsetsRetriever bucketOffsetsRetriever =
+        BucketOffsetsRetriever bucketOffsetsRetriever =
                 new BucketOffsetsRetrieverImpl(flussAdmin, tablePath);
-
-        // Get table lake snapshot info of the given table.
-        LakeSnapshot lakeSnapshotInfo;
+        Map<TableBucket, Long> committedOffsets;
         try {
-            lakeSnapshotInfo = flussAdmin.getLatestLakeSnapshot(tableInfo.getTablePath()).get();
+            LakeSnapshot lakeSnapshotInfo = flussAdmin.getLatestLakeSnapshot(tablePath).get();
+            committedOffsets = lakeSnapshotInfo.getTableBucketsOffset();
             LOG.info(
                     "Last committed lake table snapshot: snapshotId={}, numBucketOffsets={}",
                     lakeSnapshotInfo.getSnapshotId(),
-                    lakeSnapshotInfo.getTableBucketsOffset().size());
+                    committedOffsets.size());
             LOG.debug("Last committed lake table snapshot detail: {}", lakeSnapshotInfo);
         } catch (Exception e) {
             Throwable t = ExceptionUtils.stripExecutionException(e);
             if (t instanceof LakeTableSnapshotNotExistException) {
-                lakeSnapshotInfo = null;
+                committedOffsets = Collections.emptyMap();
             } else {
                 throw new FlussRuntimeException(
-                        String.format(
-                                "Failed to get table snapshot for table %s",
-                                tableInfo.getTablePath()),
-                        ExceptionUtils.stripCompletionException(e));
+                        String.format("Failed to get table snapshot for table %s", tablePath), t);
             }
         }
-        // partitioned table
-        if (tableInfo.isPartitioned()) {
-            Map<Long, String> partitionNameById =
-                    partitionInfos.stream()
-                            .collect(
-                                    Collectors.toMap(
-                                            PartitionInfo::getPartitionId,
-                                            PartitionInfo::getPartitionName));
-            Map<Long, Integer> bucketCountById =
-                    partitionInfos.stream()
-                            .collect(
-                                    Collectors.toMap(
-                                            PartitionInfo::getPartitionId,
-                                            PartitionInfo::getBucketCount));
-
-            return generatePartitionTableSplit(
-                    tableInfo,
-                    partitionNameById,
-                    bucketCountById,
-                    bucketOffsetsRetriever,
-                    lakeSnapshotInfo);
-        } else {
-            // non-partitioned table
-            return generateNonPartitionedTableSplit(
-                    tableInfo, bucketOffsetsRetriever, lakeSnapshotInfo);
+        boolean splitBySegment =
+                segmentsPerSplit != null
+                        && flussAdmin instanceof FlussAdmin
+                        && !tableInfo.hasPrimaryKey()
+                        && !committedOffsets.isEmpty()
+                        && lakeTieringFactory instanceof ParallelLogTieringFactory
+                        && ((ParallelLogTieringFactory<?, ?>) lakeTieringFactory)
+                                .supportsParallelLogSplits(tableInfo);
+        if (!tableInfo.isPartitioned()) {
+            return generateTableSplit(
+                    tableInfo, null, bucketOffsetsRetriever, committedOffsets, splitBySegment);
         }
-    }
-
-    /** Generates all splits for partitioned table. */
-    private List<TieringSplit> generatePartitionTableSplit(
-            TableInfo tableInfo,
-            Map<Long, String> partitionNameById,
-            Map<Long, Integer> bucketCountById,
-            BucketOffsetsRetriever bucketOffsetsRetriever,
-            @Nullable LakeSnapshot lakeSnapshotInfo) {
         List<TieringSplit> splits = new ArrayList<>();
-        for (Map.Entry<Long, String> partitionNameByIdEntry : partitionNameById.entrySet()) {
-            long partitionId = partitionNameByIdEntry.getKey();
-            String partitionName = partitionNameByIdEntry.getValue();
-            int partitionBucketCount = bucketCountById.get(partitionId);
-            Map<Integer, Long> latestBucketsOffset =
-                    bucketOffsetsRetriever.latestOffsets(
-                            partitionName,
-                            IntStream.range(0, partitionBucketCount)
-                                    .boxed()
-                                    .collect(Collectors.toList()));
+        for (PartitionInfo partition : partitionInfos) {
             splits.addAll(
                     generateTableSplit(
                             tableInfo,
-                            partitionId,
-                            partitionName,
-                            partitionBucketCount,
-                            lakeSnapshotInfo,
-                            latestBucketsOffset));
+                            partition,
+                            bucketOffsetsRetriever,
+                            committedOffsets,
+                            splitBySegment));
         }
         return splits;
     }
 
-    /** Generates all splits for Non-partitioned table. */
-    private List<TieringSplit> generateNonPartitionedTableSplit(
-            TableInfo tableInfo,
-            BucketOffsetsRetriever bucketOffsetsRetriever,
-            @Nullable LakeSnapshot lakeSnapshotInfo) {
-        Map<Integer, Long> latestBucketsOffset =
-                bucketOffsetsRetriever.latestOffsets(
-                        null,
-                        IntStream.range(0, tableInfo.getNumBuckets())
-                                .boxed()
-                                .collect(Collectors.toList()));
-        return generateTableSplit(
-                tableInfo,
-                null,
-                null,
-                tableInfo.getNumBuckets(),
-                lakeSnapshotInfo,
-                latestBucketsOffset);
-    }
-
     private List<TieringSplit> generateTableSplit(
             TableInfo tableInfo,
-            @Nullable Long partitionId,
-            @Nullable String partitionName,
-            int numBuckets,
-            @Nullable LakeSnapshot lakeSnapshotInfo,
-            Map<Integer, Long> latestBucketsOffset) {
+            @Nullable PartitionInfo partition,
+            BucketOffsetsRetriever bucketOffsetsRetriever,
+            Map<TableBucket, Long> committedOffsets,
+            boolean splitBySegment)
+            throws Exception {
+        Long partitionId = partition == null ? null : partition.getPartitionId();
+        String partitionName = partition == null ? null : partition.getPartitionName();
+        int numBuckets = PartitionInfo.bucketCountOrDefault(partition, tableInfo.getNumBuckets());
+        boolean historicalPartition = HISTORICAL_PARTITION_VALUE.equals(partitionName);
         List<TieringSplit> splits = new ArrayList<>();
-
-        if (tableInfo.hasPrimaryKey()) {
-            // it's primary key table
-            // Historical partitions have no local KV snapshots and only tier retained WAL.
-            boolean historicalPartition = HISTORICAL_PARTITION_VALUE.equals(partitionName);
-            KvSnapshots latestKvSnapshots =
-                    new KvSnapshots(
-                            tableInfo.getTableId(),
-                            partitionId,
-                            Collections.emptyMap(),
-                            Collections.emptyMap());
-            boolean kvSnapshotsFetched = false;
-            for (int bucket = 0; bucket < numBuckets; bucket++) {
-                TableBucket tableBucket =
-                        new TableBucket(tableInfo.getTableId(), partitionId, bucket);
-                Long lastCommittedBucketOffset =
-                        lakeSnapshotInfo != null
-                                ? lakeSnapshotInfo.getTableBucketsOffset().get(tableBucket)
-                                : null;
-                long latestBucketOffset = latestBucketsOffset.get(bucket);
-                boolean needsKvSnapshot =
-                        !historicalPartition
-                                && latestBucketOffset > 0
-                                && lastCommittedBucketOffset == null;
-                if (needsKvSnapshot && !kvSnapshotsFetched) {
+        List<Integer> buckets = IntStream.range(0, numBuckets).boxed().collect(Collectors.toList());
+        if (splitBySegment && !historicalPartition) {
+            Collection<PbListOffsetsRespForBucket> offsets =
+                    ((FlussAdmin) flussAdmin)
+                            .listOffsetsForTiering(
+                                    tableInfo,
+                                    partitionId,
+                                    buckets,
+                                    committedOffsets,
+                                    readPreference)
+                            .get();
+            for (PbListOffsetsRespForBucket offset : offsets) {
+                TableBucket bucket =
+                        new TableBucket(tableInfo.getTableId(), partitionId, offset.getBucketId());
+                addLogSplits(
+                        splits,
+                        tableInfo.getTablePath(),
+                        partitionName,
+                        bucket,
+                        committedOffsets.getOrDefault(bucket, EARLIEST_OFFSET),
+                        offset.getOffset(),
+                        offset.getSplitOffsets(),
+                        segmentsPerSplit);
+            }
+            return splits;
+        }
+        Map<Integer, Long> latestBucketsOffset =
+                bucketOffsetsRetriever.latestOffsets(partitionName, buckets);
+        KvSnapshots latestKvSnapshots = null;
+        for (int bucket : buckets) {
+            TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucket);
+            Long lastCommittedBucketOffset = committedOffsets.get(tableBucket);
+            long latestBucketOffset = latestBucketsOffset.get(bucket);
+            if (tableInfo.hasPrimaryKey()) {
+                // Historical partitions only tier retained WAL.
+                if (latestKvSnapshots == null
+                        && !historicalPartition
+                        && latestBucketOffset > 0
+                        && lastCommittedBucketOffset == null) {
                     latestKvSnapshots =
                             fetchLatestKvSnapshots(tableInfo.getTablePath(), partitionName);
                     checkState(latestKvSnapshots != null);
-                    kvSnapshotsFetched = true;
                 }
 
                 generateSplitForPrimaryKeyTableBucket(
@@ -223,29 +207,47 @@ public class TieringSplitGenerator {
                                 lastCommittedBucketOffset,
                                 latestBucketOffset)
                         .ifPresent(splits::add);
-            }
-
-        } else {
-            // it's log table
-            for (int bucket = 0; bucket < numBuckets; bucket++) {
-                TableBucket tableBucket =
-                        new TableBucket(tableInfo.getTableId(), partitionId, bucket);
-                Long lastCommittedOffset =
-                        lakeSnapshotInfo != null
-                                ? lakeSnapshotInfo.getTableBucketsOffset().get(tableBucket)
-                                : null;
-                long latestBucketOffset = latestBucketsOffset.get(bucket);
-                generateSplitForLogTableBucket(
-                                tableInfo.getTablePath(),
-                                tableBucket,
-                                partitionName,
-                                lastCommittedOffset,
-                                latestBucketOffset)
-                        .ifPresent(splits::add);
+            } else {
+                addLogSplits(
+                        splits,
+                        tableInfo.getTablePath(),
+                        partitionName,
+                        tableBucket,
+                        lastCommittedBucketOffset == null
+                                ? EARLIEST_OFFSET
+                                : lastCommittedBucketOffset,
+                        latestBucketOffset,
+                        EMPTY_LONG_ARRAY,
+                        null);
             }
         }
-
         return splits;
+    }
+
+    @VisibleForTesting
+    static void addLogSplits(
+            List<TieringSplit> splits,
+            TablePath path,
+            @Nullable String partition,
+            TableBucket bucket,
+            long start,
+            long end,
+            long[] cuts,
+            @Nullable Integer segmentsPerSplit) {
+        if (end <= 0 || end <= start) {
+            return;
+        }
+        if (segmentsPerSplit == null || cuts.length < segmentsPerSplit) {
+            splits.add(new TieringLogSplit(path, bucket, partition, start, end));
+            return;
+        }
+        long from = start;
+        for (int i = 1; i <= cuts.length / segmentsPerSplit; i++) {
+            long cut = cuts[i * segmentsPerSplit - 1];
+            splits.add(TieringLogSplit.range(path, bucket, partition, from, cut, start));
+            from = cut;
+        }
+        splits.add(TieringLogSplit.range(path, bucket, partition, from, end, start));
     }
 
     private KvSnapshots fetchLatestKvSnapshots(
@@ -272,7 +274,7 @@ public class TieringSplitGenerator {
             TablePath tablePath,
             TableBucket tableBucket,
             @Nullable String partitionName,
-            KvSnapshots latestKvSnapshots,
+            @Nullable KvSnapshots latestKvSnapshots,
             @Nullable Long lastCommittedBucketOffset,
             long latestBucketOffset) {
         if (latestBucketOffset <= 0) {
@@ -286,7 +288,7 @@ public class TieringSplitGenerator {
         // the bucket is never been tiered, read kv snapshot is more efficient
         if (lastCommittedBucketOffset == null) {
             int bucket = tableBucket.getBucket();
-            if (!latestKvSnapshots.getSnapshotId(bucket).isPresent()) {
+            if (latestKvSnapshots == null || !latestKvSnapshots.getSnapshotId(bucket).isPresent()) {
                 // bucket with non snapshot, scan log from earliest to latest offset
                 return Optional.of(
                         new TieringLogSplit(
@@ -328,49 +330,5 @@ public class TieringSplitGenerator {
                 return Optional.empty();
             }
         }
-    }
-
-    private Optional<TieringSplit> generateSplitForLogTableBucket(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            @Nullable Long lastCommittedBucketOffset,
-            long latestBucketOffset) {
-        if (latestBucketOffset <= 0) {
-            LOG.debug(
-                    "The latestBucketOffset {} is equals or less than 0, skip generating split for bucket {}",
-                    latestBucketOffset,
-                    tableBucket);
-            return Optional.empty();
-        }
-
-        // the bucket is never been tiered
-        if (lastCommittedBucketOffset == null) {
-            // the bucket is never been tiered, scan fluss log from the earliest offset
-            return Optional.of(
-                    new TieringLogSplit(
-                            tablePath,
-                            tableBucket,
-                            partitionName,
-                            EARLIEST_OFFSET,
-                            latestBucketOffset));
-        } else {
-            // the bucket has been tiered, scan remain fluss log
-            if (lastCommittedBucketOffset < latestBucketOffset) {
-                return Optional.of(
-                        new TieringLogSplit(
-                                tablePath,
-                                tableBucket,
-                                partitionName,
-                                lastCommittedBucketOffset,
-                                latestBucketOffset));
-            }
-        }
-        LOG.debug(
-                "The lastCommittedBucketOffset {} is equals or bigger than latestBucketOffset {}, skip generating split for bucket {}",
-                lastCommittedBucketOffset,
-                latestBucketOffset,
-                tableBucket);
-        return Optional.empty();
     }
 }

@@ -760,10 +760,7 @@ public final class TabletService extends RpcServiceBase
         CompletableFuture<ListOffsetsResponse> response = new CompletableFuture<>();
         Set<TableBucket> tableBuckets = getListOffsetsData(request);
         replicaManager.listOffsets(
-                new ListOffsetsParam(
-                        request.getFollowerServerId(),
-                        request.hasOffsetType() ? request.getOffsetType() : null,
-                        request.hasStartTimestamp() ? request.getStartTimestamp() : null),
+                new ListOffsetsParam(request),
                 tableBuckets,
                 (responseList) -> response.complete(makeListOffsetsResponse(responseList)));
         return response;

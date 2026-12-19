@@ -84,6 +84,7 @@ The following `--lake.tiering.*` options are set when starting the tiering job:
 | `lake.tiering.partition.mark-done.enabled` | Boolean | false | Enable [partition mark-done](#partition-mark-done) using the actual lake table's options |
 | `lake.tiering.io.tmp.dirs` | String | Flink temporary directories | Local directories used for temporary I/O files. If not configured, a `fluss` child directory under each Flink temporary directory is used. Separate multiple directories with commas or the system path separator |
 | `lake.tiering.commit-thread-num` | Integer | 2 | Number of threads used to commit tables concurrently. Must be positive |
+| `lake.tiering.segments-per-split` | Integer | - | Maximum number of [consecutive WAL segments per split](#splitting-a-large-bucket) for eligible tables in the job. Must be at least 1. If unset, each bucket gets one split. |
 
 ### Table-Level Options
 
@@ -95,6 +96,20 @@ The following `table.datalake.*` options are configured per table when creating 
 | `table.datalake.freshness` | Duration | 3min | Maximum lag between Fluss and lake data |
 | `table.datalake.auto-compaction` | Boolean | false | Auto-trigger compaction in the data lake |
 | `table.datalake.auto-expire-snapshot` | Boolean | false | Auto-expire snapshots in the data lake |
+
+## Splitting a large bucket
+
+By default, the Flink tiering job creates one split per bucket with pending data. Set `--lake.tiering.segments-per-split 2` to group up to two consecutive WAL segments from the same bucket into each split. A bucket with seven pending segments produces four splits covering 2, 2, 2 and 1 segments. Set the option to `1` for one split per segment.
+
+The bucket leader returns local and remote segment boundaries with the high watermark. Where both copies exist, the leader follows the job's log read preference (remote first by default). The first and last segments can be partial. For example, if the committed offset is 150, the boundaries are 200, 400 and 430, and the high watermark is 450, a setting of `2` produces `[150, 400)` and `[400, 450)`. A leader that returns no boundaries produces one split.
+
+Segment splits apply to incremental reads on fixed-bucket, append-only Paimon tables with writer compaction, row tracking and data evolution disabled. Historical partitions and buckets without a previously committed offset use one split.
+
+When a round has split buckets, the service offers one split from each pending bucket before offering a second. The first bucket rotates with the table's tiering epoch. The other buckets are ordered by their pending offset count, largest first. Within a bucket, earlier offsets are assigned first.
+
+At the round deadline the service publishes only the contiguous range starting at the previously committed offset. Later completed ranges beyond a gap are discarded and read again in the next round.
+
+When a round includes segment splits, the committer also checks the planned start of each whole bucket that made progress. If its committed offset has changed or a result restored from an older job lacks the start, the service replans the round.
 
 ## Partition Mark-Done
 

@@ -485,6 +485,8 @@ public class LogFetcher implements Closeable {
                                 trc,
                                 fetchResultForBucket.remoteLogFetchInfo(),
                                 fetchOffset,
+                                logScannerStatus.getStoppingOffset(
+                                        tb, fetchRequestContext.assignmentVersion),
                                 fetchResultForBucket.getHighWatermark());
                     } else {
                         LogRecords logRecords = fetchResultForBucket.recordsOrEmpty();
@@ -553,6 +555,7 @@ public class LogFetcher implements Closeable {
             TableReadContext tableReadContext,
             RemoteLogFetchInfo remoteLogFetchInfo,
             long firstFetchOffset,
+            long stoppingOffset,
             long highWatermark) {
         checkNotNull(remoteLogFetchInfo);
         FsPath remoteLogTabletDir = new FsPath(remoteLogFetchInfo.remoteLogTabletDir());
@@ -561,6 +564,10 @@ public class LogFetcher implements Closeable {
         long fetchOffset = firstFetchOffset;
         for (int i = 0; i < remoteLogSegments.size(); i++) {
             RemoteLogSegment segment = remoteLogSegments.get(i);
+            if (stoppingOffset != LogScanner.NO_STOPPING_OFFSET
+                    && segment.remoteLogStartOffset() >= stoppingOffset) {
+                break;
+            }
             if (i > 0) {
                 posInLogSegment = 0;
                 fetchOffset = segment.remoteLogStartOffset();

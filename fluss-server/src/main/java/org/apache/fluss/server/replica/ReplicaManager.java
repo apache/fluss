@@ -1367,9 +1367,7 @@ public class ReplicaManager implements ServerReconfigurable {
         for (TableBucket tb : tableBuckets) {
             try {
                 Replica replica = getReplicaOrException(tb);
-                result.add(
-                        new ListOffsetsResultForBucket(
-                                tb, replica.getOffset(remoteLogManager, listOffsetsParam)));
+                result.add(replica.getOffset(remoteLogManager, listOffsetsParam));
             } catch (Exception e) {
                 LOG.error("Error processing list offsets operation on replica {}", tb, e);
                 result.add(new ListOffsetsResultForBucket(tb, ApiError.fromThrowable(e)));
@@ -2167,9 +2165,12 @@ public class ReplicaManager implements ServerReconfigurable {
                 remoteLogManager.relevantRemoteLogSegmentsForFetchV0(
                         replica.getTableBucket(), fetchOffset);
         if (!remoteLogSegmentList.isEmpty()) {
+            RemoteLogSegment first = remoteLogSegmentList.get(0);
+            // A clipped logical start can still be in the middle of the physical file.
             int firstStartPos =
-                    remoteLogManager.lookupPositionForOffset(
-                            remoteLogSegmentList.get(0), fetchOffset);
+                    fetchOffset == first.remoteLogStartOffset()
+                            ? 0
+                            : remoteLogManager.lookupPositionForOffset(first, fetchOffset);
             PhysicalTablePath physicalTablePath = replica.getPhysicalTablePath();
             return new RemoteLogFetchInfo(
                     replica.getRemoteLogTabletDir().toString(),

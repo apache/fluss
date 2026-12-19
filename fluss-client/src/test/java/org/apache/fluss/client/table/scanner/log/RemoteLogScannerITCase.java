@@ -40,6 +40,8 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
@@ -58,6 +60,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
@@ -127,6 +130,54 @@ public class RemoteLogScannerITCase {
         assertThat(rowList).hasSize(recordSize);
         assertThat(rowList).containsExactlyInAnyOrderElementsOf(expectedRows);
         logScanner.close();
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 2})
+    void testRangeStopsRemotePrefetch(int segmentsPerSplit) throws Exception {
+        conn.getConfiguration()
+                .set(
+                        ConfigOptions.CLIENT_SCANNER_LOG_READ_PREFERENCE,
+                        FetchLogReadPreference.REMOTE_FIRST);
+        TablePath path =
+                tableNames.tablePath(
+                        "test_db_1", "range_stops_remote_prefetch_" + segmentsPerSplit);
+        long tableId =
+                createTable(
+                        path,
+                        TableDescriptor.builder().schema(DATA1_SCHEMA).distributedBy(1).build());
+        TableBucket bucket = new TableBucket(tableId, 0);
+        LogTablet log = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket).getLogTablet();
+        try (Table table = conn.getTable(path);
+                LogScannerImpl scanner = (LogScannerImpl) table.newScan().createLogScanner()) {
+            AppendWriter writer = table.newAppend().createWriter();
+            for (int i = 0; i <= segmentsPerSplit; i++) {
+                writer.append(row(i, "a")).get();
+                log.roll(Optional.empty());
+            }
+            waitUntil(
+                    () -> log.canFetchFromRemoteLog(segmentsPerSplit),
+                    Duration.ofMinutes(1),
+                    "Expected a remote segment beyond the split");
+
+            scanner.subscribeRange(bucket, 0L, segmentsPerSplit);
+            waitUntil(
+                    () ->
+                            Long.valueOf(segmentsPerSplit)
+                                    .equals(
+                                            scanner.poll(Duration.ofSeconds(1))
+                                                    .consumedUpToOffset(bucket)),
+                    Duration.ofSeconds(10),
+                    "Expected to consume the entire split");
+            assertThat(scanner.scannerMetricGroup.remoteFetchRequestCount().getCount())
+                    .isEqualTo(segmentsPerSplit);
+            assertThat(scanner.logFetcher.getCompletedFetchesSize()).isZero();
+            assertThat(scanner.scannerMetricGroup.fetchRequestCount().getCount()).isOne();
+
+            scanner.subscribe(0, segmentsPerSplit);
+            assertThat(scanner.poll(Duration.ofSeconds(10)).consumedUpToOffset(bucket))
+                    .isEqualTo(segmentsPerSplit + 1L);
+        }
     }
 
     @Test

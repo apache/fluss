@@ -33,6 +33,7 @@ class BucketScanStatus {
     }
 
     private final long assignmentVersion;
+    private final long stoppingOffset;
     private FetchState state;
     private long offset;
     private long highWatermark = -1L;
@@ -42,11 +43,13 @@ class BucketScanStatus {
 
     BucketScanStatus(long assignmentVersion) {
         this.assignmentVersion = assignmentVersion;
+        stoppingOffset = LogScanner.NO_STOPPING_OFFSET;
         state = FetchState.AWAITING_COMMITTED_OFFSET;
     }
 
-    BucketScanStatus(long assignmentVersion, long offset) {
-        this(assignmentVersion);
+    BucketScanStatus(long assignmentVersion, long offset, long stoppingOffset) {
+        this.assignmentVersion = assignmentVersion;
+        this.stoppingOffset = stoppingOffset;
         setOffset(offset);
     }
 
@@ -60,6 +63,15 @@ class BucketScanStatus {
 
     long getOffset() {
         return offset;
+    }
+
+    long stoppingOffset() {
+        return stoppingOffset;
+    }
+
+    boolean canFetch() {
+        return state == FetchState.FETCHING
+                && (stoppingOffset == LogScanner.NO_STOPPING_OFFSET || offset < stoppingOffset);
     }
 
     void setOffset(long offset) {

@@ -594,7 +594,7 @@ pub struct AdjustIsrResponse {
     pub tables_resp: ::prost::alloc::vec::Vec<PbAdjustIsrRespForTable>,
 }
 /// list offsets request and response
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListOffsetsRequest {
     /// value -1 indicate the request from client.
     #[prost(int32, required, tag = "1")]
@@ -613,6 +613,11 @@ pub struct ListOffsetsRequest {
     pub start_timestamp: ::core::option::Option<i64>,
     #[prost(int32, optional, tag = "7")]
     pub routing_bucket_count: ::core::option::Option<i32>,
+    /// Client LATEST only. For these buckets also return cuts after the committed offset.
+    #[prost(message, repeated, tag = "8")]
+    pub committed_offset: ::prost::alloc::vec::Vec<PbBucketOffset>,
+    #[prost(int32, optional, tag = "9")]
+    pub read_preference: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListOffsetsResponse {
@@ -1962,6 +1967,8 @@ pub struct PbListOffsetsRespForBucket {
     pub error_message: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(int64, optional, tag = "4")]
     pub offset: ::core::option::Option<i64>,
+    #[prost(int64, repeated, tag = "5")]
+    pub split_offset: ::prost::alloc::vec::Vec<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbNotifyLeaderAndIsrReqForBucket {

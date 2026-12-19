@@ -276,6 +276,26 @@ public class RemoteLogTablet {
         return contiguousPrefix;
     }
 
+    /** Includes the segment containing start, even when its logical base precedes start. */
+    List<RemoteLogSegment> segmentsInRange(long start, long end) {
+        return inReadLock(
+                lock,
+                () -> {
+                    Long floor = offsetToRemoteLogSegmentId.floorKey(start);
+                    List<RemoteLogSegment> result = new ArrayList<>();
+                    for (UUID id :
+                            offsetToRemoteLogSegmentId
+                                    .subMap(floor == null ? start : floor, true, end, false)
+                                    .values()) {
+                        RemoteLogSegment segment = idToRemoteLogSegment.get(id);
+                        if (segment.logicalEndOffset() > start) {
+                            result.add(segment);
+                        }
+                    }
+                    return result;
+                });
+    }
+
     public long getRemoteLogStartOffset() {
         return remoteLogStartOffset;
     }
