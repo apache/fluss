@@ -72,6 +72,8 @@ import static org.apache.fluss.lake.paimon.utils.PaimonConversions.PARTITION_GEN
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.catchThrowable;
+import static org.assertj.core.api.SoftAssertions.assertSoftly;
 
 /** Unit test for {@link PaimonLakeCatalog}. */
 class PaimonLakeCatalogTest {
@@ -291,6 +293,44 @@ class PaimonLakeCatalogTest {
         assertThatThrownBy(() -> flussPaimonCatalog.createTable(tablePath, descriptor, context))
                 .isInstanceOf(TableAlreadyExistException.class)
                 .hasMessageContaining("schema is not compatible");
+    }
+
+    @Test
+    void testReenableMissingMainTableWithRegisteredSnapshot() throws Exception {
+        TablePath tablePath = TablePath.of("test_db", "reenable_missing_main");
+        TableDescriptor enabled =
+                getTableDescriptor(Schema.newBuilder().column("id", DataTypes.BIGINT()).build());
+        TableDescriptor disabled =
+                TableDescriptor.builder(enabled).property(TABLE_DATALAKE_ENABLED, false).build();
+        flussPaimonCatalog.createTable(tablePath, enabled, new TestingLakeCatalogContext(enabled));
+        long snapshotId = writeSingleRow(tablePath);
+        assertThat(flussPaimonCatalog.getLatestSnapshotId(tablePath)).contains(snapshotId);
+
+        Catalog catalog = flussPaimonCatalog.getPaimonCatalog();
+        Identifier identifier = toPaimon(tablePath);
+        catalog.dropTable(identifier, false);
+        assertThat(catalog.listTables(tablePath.getDatabaseName())).isEmpty();
+        TestingLakeCatalogContext context =
+                new TestingLakeCatalogContext(disabled, enabled) {
+                    @Override
+                    public TablePath getCurrentLakeTablePath() {
+                        return tablePath;
+                    }
+
+                    @Override
+                    public Optional<Long> getCurrentLakeSnapshotId() {
+                        return Optional.of(snapshotId);
+                    }
+                };
+
+        Throwable failure =
+                catchThrowable(() -> flussPaimonCatalog.createTable(tablePath, enabled, context));
+        List<String> tables = catalog.listTables(tablePath.getDatabaseName());
+        assertSoftly(
+                softly -> {
+                    softly.assertThat(failure).isInstanceOf(InvalidAlterTableException.class);
+                    softly.assertThat(tables).as("tables after rejected re-enablement").isEmpty();
+                });
     }
 
     @Test
