@@ -111,7 +111,10 @@ public interface RowMerger {
                                         "'%s' must be set for versioned merge engine.",
                                         ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN.key()));
                     }
-                    return new VersionedRowMerger(versionColumn.get(), deleteBehavior);
+                    return new VersionedRowMerger(
+                            versionColumn.get(),
+                            tableConf.isMergeEngineVersionUpdateOnEqual(),
+                            deleteBehavior);
                 case AGGREGATION:
                     return new AggregateRowMerger(tableConf, kvFormat, schemaGetter);
                 default:

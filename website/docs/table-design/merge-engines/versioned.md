@@ -8,7 +8,7 @@ sidebar_position: 4
 
 The **Versioned Merge Engine** enables data updates based on version numbers or event timestamps. It ensures that only the row with the highest version number (or event timestamp) for a given primary key is retained. This mechanism is particularly useful for deduplicating or merging out-of-order data while guaranteeing eventual consistency with the upstream source.
 
-By setting `'table.merge-engine' = 'versioned'`, users can update data based on a configured version column. Updates are performed when the latest value of the specified field is greater than or equal to the stored value. If the incoming value is less than the stored value or is null, no update will occur.
+With `'table.merge-engine' = 'versioned'`, the server inserts the first row for a key, replaces it when a higher version arrives, and ignores lower versions. A `NULL` version compares as the minimum value of the version column's type.
 
 This feature is especially valuable as a replacement for [Deduplication](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/table/sql/queries/deduplication/) transformations in streaming computations. It simplifies workflows, reduces complexity, and improves overall efficiency.
 
@@ -39,7 +39,14 @@ The version column can be of the following data types:
 - `TIMESTAMP_LTZ(p)` (timestamp with local time zone and precision)
 
 
-## Example:
+### Equal versions
+
+Set `table.merge-engine.versioned.update-on-equal` when creating a `versioned` table to choose how to handle equal versions, including two `NULL` versions:
+
+- `true` (default): The incoming row replaces the existing row.
+- `false`: The server keeps the row it already stores for the key and emits no change for the incoming row. Only a strictly higher version replaces the stored row.
+
+## Example
 
 ```sql title="Flink SQL"
 CREATE TABLE VERSIONED (
@@ -48,10 +55,14 @@ CREATE TABLE VERSIONED (
     ts BIGINT
  ) WITH (
     'table.merge-engine' = 'versioned',
-    'table.merge-engine.versioned.ver-column' = 'ts'
+    'table.merge-engine.versioned.ver-column' = 'ts',
+    'table.merge-engine.versioned.update-on-equal' = 'false'
 );
 
 INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'v1', 1000);
+
+-- The stored value remains 'v1'. With the default setting, it would become 'retry'.
+INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'retry', 1000);
 
 -- insert data with ts < 1000, no update will be made
 INSERT INTO VERSIONED (a, b, ts) VALUES (1, 'v2', 999);
