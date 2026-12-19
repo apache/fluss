@@ -34,11 +34,13 @@ import javax.annotation.Nullable;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 
 /** The default implementation for offsets retriever. */
 public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffsetsRetriever {
@@ -96,14 +98,21 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
             long tableId = tableInfo.getTableId();
             Long partitionId = null;
             if (partitionName != null) {
-                ResolvedPartitionSpec partitionSpec =
-                        ResolvedPartitionSpec.fromPartitionName(
-                                tableInfo.getPartitionKeys(), partitionName);
+                final List<PartitionInfo> partitions;
+                if (HISTORICAL_PARTITION_VALUE.equals(partitionName)) {
+                    // Listing by partition spec excludes system partitions.
+                    partitions = flussAdmin.listPartitionInfos(tablePath, true).get();
+                } else {
+                    ResolvedPartitionSpec partitionSpec =
+                            ResolvedPartitionSpec.fromPartitionName(
+                                    tableInfo.getPartitionKeys(), partitionName);
+                    partitions =
+                            flussAdmin
+                                    .listPartitionInfos(tablePath, partitionSpec.toPartitionSpec())
+                                    .get();
+                }
                 partitionId =
-                        flussAdmin
-                                .listPartitionInfos(tablePath, partitionSpec.toPartitionSpec())
-                                .get()
-                                .stream()
+                        partitions.stream()
                                 .filter(p -> p.getPartitionName().equals(partitionName))
                                 .map(PartitionInfo::getPartitionId)
                                 .findFirst()
