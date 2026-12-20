@@ -19,10 +19,15 @@ package org.apache.fluss.server.replica;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.metadata.IndexVisibility;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
+import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
 import org.apache.fluss.server.testutils.ServerTestTags;
 
@@ -110,15 +115,31 @@ final class HighWatermarkPersistenceTest extends ReplicaTestBase {
 
     @Test
     void testRecoveryCapsStaleIndexCheckpointAtRestoredHighWatermark() throws Exception {
-        Replica leader = makeIndexedLeader();
-        TableBucket bucket = leader.getTableBucket();
-        addMultiSegmentsToLogTablet(leader.getLogTablet(), 1);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(indexedSchema(IndexVisibility.ASYNC))
+                        .distributedBy(3, "a")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .build();
+        TableInfo tableInfo =
+                TableInfo.of(
+                        INDEXED_PATH,
+                        INDEXED_ID,
+                        1,
+                        descriptor,
+                        conf.get(ConfigOptions.REMOTE_DATA_DIR),
+                        0L,
+                        0L);
+        TableBucket bucket = new TableBucket(INDEXED_ID, 0);
+        PhysicalTablePath path = PhysicalTablePath.of(INDEXED_PATH);
+        LogTablet logTablet =
+                logManager.getOrCreateLog(tempDir, path, bucket, tableInfo.getTableConfig(), true);
+        addMultiSegmentsToLogTablet(logTablet, 1);
         new OffsetCheckpointFile(indexCheckpointFile()).write(Collections.singletonMap(bucket, 9L));
         new OffsetCheckpointFile(new File(tempDir, HIGH_WATERMARK_CHECKPOINT_FILE_NAME))
                 .write(Collections.singletonMap(bucket, 6L));
-        Replica restored =
-                makeReplica(
-                        leader.getPhysicalTablePath(), bucket, true, null, leader.getTableInfo());
+
+        Replica restored = makeReplica(path, bucket, true, null, tableInfo);
         assertThat(restored.getLogHighWatermark()).isEqualTo(6L);
         assertThat(restored.getAllIndexAckedOffset()).isEqualTo(6L);
     }
