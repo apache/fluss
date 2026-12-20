@@ -1317,6 +1317,63 @@ These metrics provide a server-wide view of RocksDB resource usage. In [managed 
   </tbody>
 </table>
 
+### Index Replication
+
+The `indexReplication` group aggregates local source bucket leaders for each index on a TabletServer.
+The `index` and `index_visibility` labels identify the index and its visibility mode.
+
+<table class="table table-bordered">
+  <thead>
+    <tr>
+      <th class="text-left" style={{width: '30pt'}}>Scope</th>
+      <th class="text-left" style={{width: '150pt'}}>Infix</th>
+      <th class="text-left" style={{width: '80pt'}}>Metrics</th>
+      <th class="text-left" style={{width: '300pt'}}>Description</th>
+      <th class="text-left" style={{width: '40pt'}}>Type</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan="7"><strong>tabletserver</strong></th>
+      <td rowspan="4">table.indexReplication</td>
+      <td>completedBytesPerSecond</td>
+      <td>Bytes per second credited as replication advances for this index.</td>
+      <td>Meter</td>
+    </tr>
+    <tr>
+      <td>requestLatencyMs</td>
+      <td>Latency of PutIndex requests in milliseconds, including failures and timeouts.</td>
+      <td>Histogram</td>
+    </tr>
+    <tr>
+      <td>maxLagOffsets</td>
+      <td>Largest gap between a source bucket's WAL high watermark and the acknowledged index offset.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>maxNoProgressTimeMs</td>
+      <td>Longest time in milliseconds that a lagging source has gone without progress. The timer resets on progress and clears when caught up.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td rowspan="3"></td>
+      <td>indexReplicationBufferUsageRatio</td>
+      <td>Fraction of the TabletServer's index replication buffer budget in use.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
+      <td>indexReplicationRetriesTotal</td>
+      <td>Total number of index replication retries on this TabletServer.</td>
+      <td>Counter</td>
+    </tr>
+    <tr>
+      <td>indexReplicationMaxSyncLagOffsets</td>
+      <td>Maximum lag in WAL offsets across synchronous indexes on this TabletServer.</td>
+      <td>Gauge</td>
+    </tr>
+  </tbody>
+</table>
+
 ### KV Backpressure
 
 KV backpressure metrics report the cooperative backpressure signal computed by primary-key tables on top of RocksDB. These metrics are aggregated from all buckets of a table and expose two core signals: peak intensity and cumulative hard rejections.
