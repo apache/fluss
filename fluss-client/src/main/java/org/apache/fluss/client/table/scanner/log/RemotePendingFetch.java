@@ -33,7 +33,6 @@ class RemotePendingFetch implements PendingFetch {
     private final RemoteLogDownloadFuture downloadFuture;
     private final TablePath tablePath;
 
-    private final int posInLogSegment;
     private final long fetchOffset;
     private final long highWatermark;
     private final LogRecordReadContext readContext;
@@ -44,7 +43,6 @@ class RemotePendingFetch implements PendingFetch {
             RemoteLogSegment remoteLogSegment,
             RemoteLogDownloadFuture downloadFuture,
             TablePath tablePath,
-            int posInLogSegment,
             long fetchOffset,
             long highWatermark,
             LogRecordReadContext readContext,
@@ -53,7 +51,6 @@ class RemotePendingFetch implements PendingFetch {
         this.remoteLogSegment = remoteLogSegment;
         this.downloadFuture = downloadFuture;
         this.tablePath = tablePath;
-        this.posInLogSegment = posInLogSegment;
         this.fetchOffset = fetchOffset;
         this.highWatermark = highWatermark;
         this.readContext = readContext;
@@ -73,7 +70,7 @@ class RemotePendingFetch implements PendingFetch {
 
     @Override
     public CompletedFetch toCompletedFetch() {
-        FileLogRecords fileLogRecords = downloadFuture.getFileLogRecords(posInLogSegment);
+        FileLogRecords fileLogRecords = downloadFuture.getFileLogRecords();
         return new RemoteCompletedFetch(
                 remoteLogSegment.tableBucket(),
                 tablePath,
@@ -98,8 +95,6 @@ class RemotePendingFetch implements PendingFetch {
                 + remoteLogSegment
                 + ", fetchOffset="
                 + fetchOffset
-                + ", posInLogSegment="
-                + posInLogSegment
                 + ", highWatermark="
                 + highWatermark
                 + '}';
