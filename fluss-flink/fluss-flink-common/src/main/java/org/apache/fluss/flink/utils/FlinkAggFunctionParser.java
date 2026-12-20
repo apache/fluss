@@ -29,7 +29,6 @@ import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.HashMap;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -59,6 +58,11 @@ public class FlinkAggFunctionParser {
     private static final String AGG_SUFFIX = ".agg";
     private static final String IGNORE_RETRACT_SUFFIX = ".ignore-retract";
 
+    /** Returns the option key configuring the aggregation function for {@code columnName}. */
+    public static String aggFunctionKey(String columnName) {
+        return AGG_PREFIX + columnName + AGG_SUFFIX;
+    }
+
     /** Whether an option configures a column aggregation function ({@code fields.<col>.agg}). */
     public static boolean isAggFunctionOption(String key) {
         return key.startsWith(AGG_PREFIX)
@@ -75,7 +79,8 @@ public class FlinkAggFunctionParser {
     public static boolean isIgnoreRetractOption(String key) {
         return key.startsWith(AGG_PREFIX)
                 && key.endsWith(IGNORE_RETRACT_SUFFIX)
-                && key.length() > AGG_PREFIX.length() + IGNORE_RETRACT_SUFFIX.length();
+                && key.length() > AGG_PREFIX.length() + IGNORE_RETRACT_SUFFIX.length()
+                && parseAggParameterOption(key) == null;
     }
 
     /** Returns the field named by an ignore-retract option. */
@@ -152,7 +157,7 @@ public class FlinkAggFunctionParser {
 
     @Nullable
     private static AggParameterOption parseAggParameterOption(String key) {
-        if (!key.startsWith(AGG_PREFIX) || isAggFunctionOption(key) || isIgnoreRetractOption(key)) {
+        if (!key.startsWith(AGG_PREFIX) || isAggFunctionOption(key)) {
             return null;
         }
         String rest = key.substring(AGG_PREFIX.length());
@@ -164,12 +169,14 @@ public class FlinkAggFunctionParser {
             }
             if (secondDot < rest.length() - 1) {
                 String funcSegment = rest.substring(firstDot + 1, secondDot);
-                AggFunctionType functionType = AggFunctionType.fromString(funcSegment);
-                if (functionType != null) {
-                    return new AggParameterOption(
-                            rest.substring(0, firstDot),
-                            functionType,
-                            rest.substring(secondDot + 1));
+                if (funcSegment.equals(funcSegment.trim())) {
+                    AggFunctionType functionType = AggFunctionType.fromString(funcSegment);
+                    if (functionType != null) {
+                        return new AggParameterOption(
+                                rest.substring(0, firstDot),
+                                functionType,
+                                rest.substring(secondDot + 1));
+                    }
                 }
             }
             firstDot = rest.indexOf('.', firstDot + 1);
@@ -199,7 +206,7 @@ public class FlinkAggFunctionParser {
             String columnName, DataType dataType, Configuration options) {
 
         // Check column-level configuration: fields.<column>.agg
-        String columnFuncKey = AGG_PREFIX + columnName + AGG_SUFFIX;
+        String columnFuncKey = aggFunctionKey(columnName);
         String ignoreRetractKey = AGG_PREFIX + columnName + IGNORE_RETRACT_SUFFIX;
         boolean hasIgnoreRetract = options.containsKey(ignoreRetractKey);
         if (!options.containsKey(columnFuncKey) && !hasIgnoreRetract) {
@@ -224,28 +231,9 @@ public class FlinkAggFunctionParser {
 
         String rawFuncName = options.getString(columnFuncKey, null);
         AggFunctionType type = parseAggFunctionType(rawFuncName, columnName);
-        String canonicalFuncName = type.toString();
-        String normalizedFuncName = rawFuncName.trim().toLowerCase(Locale.ROOT);
 
         // Collect column-level parameters: fields.<column>.<function_name>.*
-        Map<String, String> params =
-                collectParameters(AGG_PREFIX + columnName + "." + canonicalFuncName + ".", options);
-        if (!normalizedFuncName.equals(canonicalFuncName)) {
-            for (Map.Entry<String, String> entry :
-                    collectParameters(
-                                    AGG_PREFIX + columnName + "." + normalizedFuncName + ".",
-                                    options)
-                            .entrySet()) {
-                if (params.putIfAbsent(entry.getKey(), entry.getValue()) != null) {
-                    throw new IllegalArgumentException(
-                            "Duplicate parameter '"
-                                    + entry.getKey()
-                                    + "' for aggregation function on column '"
-                                    + columnName
-                                    + "'.");
-                }
-            }
-        }
+        Map<String, String> params = collectParameters(columnName, type, options);
         if (params.containsKey(AggFunctions.PARAM_IGNORE_RETRACT)) {
             throw new IllegalArgumentException(
                     "Use '" + ignoreRetractKey + "' for the field retract rule.");
@@ -272,7 +260,7 @@ public class FlinkAggFunctionParser {
     public static void formatAggFunctionToOptions(
             String columnName, AggFunction aggFunction, Map<String, String> options) {
         // Set function name
-        String funcKey = AGG_PREFIX + columnName + AGG_SUFFIX;
+        String funcKey = aggFunctionKey(columnName);
         // funcName has already in lower case
         String funcName = aggFunction.getType().toString();
         options.put(funcKey, funcName);
@@ -328,26 +316,30 @@ public class FlinkAggFunctionParser {
     }
 
     /**
-     * Collect parameters with given prefix.
-     *
-     * <p>For prefix "fields.tags.listagg.", collects:
-     *
-     * <ul>
-     *   <li>fields.tags.listagg.delimiter → delimiter
-     *   <li>fields.tags.listagg.xxx → xxx
-     * </ul>
+     * Collect parameters matching {@code columnName} and {@code functionType} using the same option
+     * key parsing rules as validation and custom-property stripping.
      */
     @VisibleForTesting
-    static Map<String, String> collectParameters(String prefix, Configuration options) {
+    static Map<String, String> collectParameters(
+            String columnName, AggFunctionType functionType, Configuration options) {
         Map<String, String> params = new HashMap<>();
 
         for (String key : options.keySet()) {
-            if (key.startsWith(prefix)) {
-                String paramName = key.substring(prefix.length());
-                String paramValue = options.getString(key, null);
-                if (paramValue != null) {
-                    params.put(paramName, paramValue);
-                }
+            AggParameterOption paramOption = parseAggParameterOption(key);
+            if (paramOption == null
+                    || !columnName.equals(paramOption.columnName)
+                    || functionType != paramOption.functionType) {
+                continue;
+            }
+            String paramValue = options.getString(key, null);
+            if (paramValue != null
+                    && params.putIfAbsent(paramOption.paramName, paramValue) != null) {
+                throw new IllegalArgumentException(
+                        "Duplicate parameter '"
+                                + paramOption.paramName
+                                + "' for aggregation function on column '"
+                                + columnName
+                                + "'.");
             }
         }
 

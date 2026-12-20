@@ -634,6 +634,7 @@ public class FlinkConversionsTest {
         options.put("fields.sum_val.ignore-retract", "true");
         options.put("fields.tags.agg", "listagg");
         options.put("fields.tags.listagg.delimiter", "|");
+        options.put("fields.tags. listagg .delimiter", ";");
 
         CatalogTable flinkTable =
                 CatalogTable.of(
@@ -651,7 +652,8 @@ public class FlinkConversionsTest {
                 .doesNotContainKey("fields.sum_val.ignore-retract")
                 .doesNotContainKey("fields.sum_val.agg")
                 .doesNotContainKey("fields.tags.agg")
-                .doesNotContainKey("fields.tags.listagg.delimiter");
+                .doesNotContainKey("fields.tags.listagg.delimiter")
+                .containsEntry("fields.tags. listagg .delimiter", ";");
 
         // Fluss → Flink
         TablePath tablePath = TablePath.of("db", "table");

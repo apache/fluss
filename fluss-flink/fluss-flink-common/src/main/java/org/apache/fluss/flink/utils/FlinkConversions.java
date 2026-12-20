@@ -815,7 +815,7 @@ public class FlinkConversions {
                     FlinkAggFunctionParser.parseAggFunction(columnName, flussDataType, tableConf);
             if (aggFunction.isPresent()) {
                 schemaBuilder.column(columnName, flussDataType, aggFunction.get());
-                if (tableConf.containsKey("fields." + columnName + ".agg")) {
+                if (tableConf.containsKey(FlinkAggFunctionParser.aggFunctionKey(columnName))) {
                     configuredAggFunctions.put(columnName, aggFunction.get().getType());
                 }
             } else {
