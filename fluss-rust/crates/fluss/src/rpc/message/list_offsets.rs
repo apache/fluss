@@ -86,7 +86,7 @@ impl ListOffsetsRequest {
                 partition_id,
                 bucket_id: bucket_ids,
                 start_timestamp: offset_spec.start_timestamp(),
-                routing_bucket_count: None,
+                ..Default::default()
             },
         }
     }
@@ -151,7 +151,7 @@ mod tests {
                 bucket_id: 1,
                 error_code: Some(FlussError::TableNotExist.code()),
                 error_message: Some("missing".to_string()),
-                offset: None,
+                ..Default::default()
             }],
         };
 

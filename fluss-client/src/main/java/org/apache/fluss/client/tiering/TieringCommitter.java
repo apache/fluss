@@ -38,12 +38,14 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
+import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -96,20 +98,21 @@ public class TieringCommitter<WriteResult, Committable> {
     public TieringCommitResult<Committable> commitWriteResults(
             long tableId,
             TablePath tablePath,
-            List<TableBucketWriteResult<WriteResult>> committableWriteResults)
+            List<TableBucketWriteResult<WriteResult>> plannedResults)
             throws Exception {
-        // filter down to buckets that actually produced data
-        List<TableBucketWriteResult<WriteResult>> nonEmptyResults =
-                committableWriteResults.stream()
-                        .filter(r -> r.writeResult() != null)
-                        .collect(Collectors.toList());
+        boolean hasRanges = plannedResults.stream().anyMatch(result -> result.range() != null);
+        List<WriteResult> unpublished = hasRanges ? new ArrayList<>() : Collections.emptyList();
+        List<TableBucketWriteResult<WriteResult>> accepted =
+                hasRanges ? selectContiguousRanges(plannedResults, unpublished) : plannedResults;
 
-        // collect tiered offsets from all buckets, including those finished without writing
-        // data, otherwise their splits would be regenerated forever; buckets with unknown
-        // progress (e.g. splits skipped in this round) are excluded
+        // Empty WAL batches can advance a bucket's offset without producing a lake file.
+        List<WriteResult> writeResults = new ArrayList<>();
         Map<TableBucket, Long> logEndOffsets = new HashMap<>();
         Map<TableBucket, Long> logMaxTieredTimestamps = new HashMap<>();
-        for (TableBucketWriteResult<WriteResult> writeResult : committableWriteResults) {
+        for (TableBucketWriteResult<WriteResult> writeResult : accepted) {
+            if (writeResult.writeResult() != null) {
+                writeResults.add(writeResult.writeResult());
+            }
             if (writeResult.logEndOffset() < 0) {
                 continue;
             }
@@ -120,13 +123,13 @@ public class TieringCommitter<WriteResult, Committable> {
             }
         }
 
-        boolean hasTieringProgress = !nonEmptyResults.isEmpty() || !logEndOffsets.isEmpty();
+        boolean hasTieringProgress = !writeResults.isEmpty() || !logEndOffsets.isEmpty();
         if (!hasTieringProgress) {
             LOG.info(
                     "Commit tiering write results is empty for table {}, table path {}",
                     tableId,
                     tablePath);
-        } else if (nonEmptyResults.isEmpty()) {
+        } else if (writeResults.isEmpty()) {
             LOG.info(
                     "No data was written for table {} (table path {}) but buckets {} advanced "
                             + "their tiered offsets, committing an empty lake snapshot to "
@@ -141,11 +144,6 @@ public class TieringCommitter<WriteResult, Committable> {
                 lakeTieringFactory.createLakeCommitter(
                         new TieringCommitterInitContext(
                                 tablePath, currentTableInfo, lakeTieringConfig, flussConf))) {
-            List<WriteResult> writeResults =
-                    nonEmptyResults.stream()
-                            .map(TableBucketWriteResult::writeResult)
-                            .collect(Collectors.toList());
-            // to committable
             Committable committable = lakeCommitter.toCommittable(writeResults);
             // before commit to lake, check fluss not missing any lake snapshot committed by fluss
             LakeSnapshot flussCurrentLakeSnapshot = getLatestLakeSnapshot(tablePath);
@@ -160,7 +158,31 @@ public class TieringCommitter<WriteResult, Committable> {
                             lakeCommitter,
                             committable,
                             knownSnapshotId,
-                            hasTieringProgress);
+                            hasTieringProgress,
+                            hasRanges);
+            if (hasRanges) {
+                // Replayed results can reference files already published in a lake snapshot.
+                // Establish ownership of the offset interval before deleting any staged files.
+                Map<TableBucket, Long> committedOffsets =
+                        flussCurrentLakeSnapshot == null
+                                ? Collections.emptyMap()
+                                : flussCurrentLakeSnapshot.getTableBucketsOffset();
+                for (TableBucketWriteResult<WriteResult> result : plannedResults) {
+                    if (result.range() != null
+                            || result.logEndOffset() >= 0
+                            || result.writeResult() != null) {
+                        checkState(
+                                committedOffsets
+                                        .getOrDefault(result.tableBucket(), EARLIEST_OFFSET)
+                                        .equals(result.plannedBucketStartOffset()),
+                                "Stale or unknown tiering start for %s",
+                                result.tableBucket());
+                    }
+                }
+                if (!unpublished.isEmpty()) {
+                    lakeCommitter.abort(lakeCommitter.toCommittable(unpublished));
+                }
+            }
             boolean hasLakeSnapshot = knownSnapshotId != null || recoveredSnapshot != null;
             boolean markDoneSupported =
                     lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_PARTITION_MARK_DONE_ENABLED)
@@ -210,6 +232,51 @@ public class TieringCommitter<WriteResult, Committable> {
                     hasTieringProgress ? committable : null,
                     hasTieringProgress ? lakeCommitResult.getTieringStats() : null);
         }
+    }
+
+    /** Only files before the first hole can be made visible with a single bucket offset. */
+    static <T> List<TableBucketWriteResult<T>> selectContiguousRanges(
+            List<TableBucketWriteResult<T>> results, List<T> unpublished) {
+        List<TableBucketWriteResult<T>> accepted = new ArrayList<>();
+        Map<TableBucket, List<TableBucketWriteResult<T>>> byBucket = new HashMap<>();
+        for (TableBucketWriteResult<T> result : results) {
+            if (result.range() == null) {
+                accepted.add(result);
+            } else {
+                byBucket.computeIfAbsent(result.tableBucket(), ignored -> new ArrayList<>())
+                        .add(result);
+            }
+        }
+        for (List<TableBucketWriteResult<T>> children : byBucket.values()) {
+            children.sort(Comparator.comparingLong(result -> result.range().getStartingOffset()));
+            long bucketStart = children.get(0).range().getBucketStartOffset();
+            long nextPlanned = bucketStart;
+            long nextCommitted = bucketStart;
+            for (TableBucketWriteResult<T> child : children) {
+                TieringLogSplit range = child.range();
+                long end = child.logEndOffset();
+                checkState(
+                        range.getBucketStartOffset() == bucketStart
+                                && range.getStartingOffset() == nextPlanned
+                                && range.getStoppingOffset() > nextPlanned,
+                        "Invalid planned tiering range for %s",
+                        child.tableBucket());
+                checkState(
+                        (end == -1 && child.writeResult() == null)
+                                || (end >= nextPlanned && end <= range.getStoppingOffset()),
+                        "Invalid tiering progress %s for %s",
+                        end,
+                        child.tableBucket());
+                if (nextPlanned == nextCommitted && end > nextPlanned) {
+                    accepted.add(child);
+                    nextCommitted = end;
+                } else if (child.writeResult() != null) {
+                    unpublished.add(child.writeResult());
+                }
+                nextPlanned = range.getStoppingOffset();
+            }
+        }
+        return accepted;
     }
 
     private TableInfo getAndValidateTableInfo(TablePath tablePath, long tableId) throws Exception {
@@ -264,7 +331,8 @@ public class TieringCommitter<WriteResult, Committable> {
             LakeCommitter<WriteResult, Committable> lakeCommitter,
             Committable committable,
             @Nullable Long knownSnapshotId,
-            boolean hasTieringProgress)
+            boolean hasTieringProgress,
+            boolean hasRanges)
             throws Exception {
         // get Fluss missing lake snapshot in Lake
         CommittedLakeSnapshot missingCommittedSnapshot =
@@ -331,13 +399,13 @@ public class TieringCommitter<WriteResult, Committable> {
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 LakeCommitResult.KEEP_ALL_PREVIOUS);
-        if (hasTieringProgress) {
+        if (hasTieringProgress || hasRanges) {
             // Fluss's known snapshot is older than the lake snapshot committed by Fluss.
             // This round read from stale offsets, so its data has already been committed to
             // the lake. Fail the commit to avoid writing duplicate data.
-            // Abort this committable to delete the written files before retrying from the
-            // recovered snapshot.
-            lakeCommitter.abort(committable);
+            if (!hasRanges) {
+                lakeCommitter.abort(committable);
+            }
             throw new IllegalStateException(
                     String.format(
                             "The current Fluss's lake snapshot %d is less than"

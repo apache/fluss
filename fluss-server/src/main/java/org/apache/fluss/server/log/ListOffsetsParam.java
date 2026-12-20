@@ -17,8 +17,15 @@
 
 package org.apache.fluss.server.log;
 
+import org.apache.fluss.rpc.messages.ListOffsetsRequest;
+import org.apache.fluss.rpc.messages.PbBucketOffset;
+import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+
 import javax.annotation.Nullable;
 
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.OptionalLong;
 
 /** List offsets param. */
@@ -48,12 +55,47 @@ public class ListOffsetsParam {
     private final int followerServerId;
     private final Integer offsetType;
     private @Nullable final Long startTimestamp;
+    private final Map<Integer, Long> splitStarts;
+    private final boolean remoteFirst;
+
+    /** Decodes the optional segment boundary hints for client high watermark requests. */
+    public ListOffsetsParam(ListOffsetsRequest request) {
+        this.followerServerId = request.getFollowerServerId();
+        this.offsetType = request.hasOffsetType() ? request.getOffsetType() : null;
+        this.startTimestamp = request.hasStartTimestamp() ? request.getStartTimestamp() : null;
+        this.remoteFirst =
+                request.hasReadPreference()
+                        && request.getReadPreference()
+                                == FetchLogReadPreference.REMOTE_FIRST.value();
+        if (request.getCommittedOffsetsCount() == 0) {
+            this.splitStarts = Collections.emptyMap();
+        } else {
+            this.splitStarts = new HashMap<>();
+            for (PbBucketOffset offset : request.getCommittedOffsetsList()) {
+                if (offset.hasLogEndOffset()) {
+                    splitStarts.put(offset.getBucketId(), offset.getLogEndOffset());
+                }
+            }
+        }
+    }
 
     public ListOffsetsParam(
             int followerServerId, Integer offsetType, @Nullable Long startTimestamp) {
         this.followerServerId = followerServerId;
         this.offsetType = offsetType;
         this.startTimestamp = startTimestamp;
+        this.splitStarts = Collections.emptyMap();
+        this.remoteFirst = false;
+    }
+
+    /** Returns the start of the planning interval, or -1 for an ordinary offset lookup. */
+    public long splitStart(int bucket) {
+        return splitStarts.getOrDefault(bucket, -1L);
+    }
+
+    /** Whether the scanner prefers remote WAL where both copies are available. */
+    public boolean remoteFirst() {
+        return remoteFirst;
     }
 
     public int getFollowerServerId() {

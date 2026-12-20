@@ -78,6 +78,7 @@ CREATE TABLE my_table (
 | `lake.tiering.partition.mark-done.enabled` | Boolean | false | Enable [partition mark-done](../../streaming-lakehouse/tiering-service.md#partition-mark-done) using the actual lake table's options |
 | `lake.tiering.io.tmp.dirs` | String | Flink temporary directories | Local directories used for temporary I/O files. If not configured, a `fluss` child directory under each Flink temporary directory is used. Separate multiple directories with commas or the system path separator |
 | `lake.tiering.commit-thread-num` | Integer | 2 | Number of threads used to commit tables concurrently. Must be positive |
+| `lake.tiering.segments-per-split` | Integer | - | Maximum number of [consecutive WAL segments per split](../../streaming-lakehouse/tiering-service.md#splitting-a-large-bucket) for eligible tables in the job. Must be at least 1. If unset, each bucket gets one split. |
 
 ## Data Retention
 

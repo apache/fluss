@@ -470,6 +470,9 @@ message ListOffsetsRequest {
   repeated int32 bucket_id = 5 [packed = true]; // it is recommended to use packed for repeated numerics to get more efficient encoding
   optional int64 startTimestamp = 6;
   optional int32 routing_bucket_count = 7;
+  // Client LATEST only. For these buckets also return cuts after the committed offset.
+  repeated PbBucketOffset committed_offset = 8;
+  optional int32 read_preference = 9;
 }
 message ListOffsetsResponse {
   repeated PbListOffsetsRespForBucket buckets_resp = 1;
@@ -1433,6 +1436,7 @@ message PbListOffsetsRespForBucket {
   optional int32 error_code = 2;
   optional string error_message = 3;
   optional int64 offset = 4;
+  repeated int64 split_offset = 5 [packed = true];
 }
 
 message PbNotifyLeaderAndIsrReqForBucket {

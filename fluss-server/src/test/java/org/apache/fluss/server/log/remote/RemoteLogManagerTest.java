@@ -457,31 +457,13 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
     @ValueSource(booleans = {true, false})
     void testFetchRecordsFromRemote(boolean partitionTable) throws Exception {
         TableBucket tb = makeTableBucket(partitionTable);
-        // Need to make leader by ReplicaManager.
         makeLogTableAsLeader(tb, partitionTable);
         LogTablet logTablet = replicaManager.getReplicaOrException(tb).getLogTablet();
         addMultiSegmentsToLogTablet(logTablet, 5);
-        // trigger RLMTask copy local log segment to remote and update metadata.
         remoteLogTaskScheduler.triggerPeriodicScheduledTasks();
-        List<RemoteLogSegment> remoteLogSegmentList =
-                remoteLogManager.relevantRemoteLogSegments(tb, 0L);
-        assertThat(remoteLogSegmentList.size()).isEqualTo(4);
-        assertThat(remoteLogManager.lookupPositionForOffset(remoteLogSegmentList.get(0), 2L))
-                .isGreaterThan(10);
-
-        // 1. first, fetch records from remote.
-        // mock to update remote log end offset and delete local log segments.
         logTablet.updateRemoteLogOffsets(0L, 40L, 40L);
-        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
-                new CompletableFuture<>();
-        replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
-                Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 0L, 1024 * 1024)),
-                null,
-                future::complete);
-        Map<TableBucket, FetchLogResultForBucket> result = future.get();
-        assertThat(result.size()).isEqualTo(1);
-        FetchLogResultForBucket resultForBucket = result.get(tb);
+
+        FetchLogResultForBucket resultForBucket = fetch(tb, 10L, -1);
         assertThat(resultForBucket.getError()).isEqualTo(ApiError.NONE);
         assertThat(resultForBucket.getTableBucket()).isEqualTo(tb);
         assertThat(resultForBucket.fetchFromRemote()).isTrue();
@@ -489,19 +471,14 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         assertThat(resultForBucket.getHighWatermark()).isEqualTo(50L);
 
         RemoteLogFetchInfo remoteLogFetchInfo = resultForBucket.remoteLogFetchInfo();
-        assertThat(remoteLogFetchInfo).isNotNull();
-        assertThat(remoteLogFetchInfo.remoteLogSegmentList().size()).isEqualTo(4);
+        assertThat(remoteLogFetchInfo.remoteLogSegmentList()).hasSize(3);
+        assertThat(remoteLogFetchInfo.firstStartPos()).isZero();
+        RemoteLogIndexCache indexCache =
+                remoteLogManager.getRemoteLogIndexCache(logTablet.getDataDir());
+        assertThat(indexCache.getInternalCache().asMap()).isEmpty();
+        assertThat(fetch(tb, 12L, -1).remoteLogFetchInfo().firstStartPos()).isPositive();
 
-        // 2. then, fetch records from active segments, result rhe local records in server.
-        future = new CompletableFuture<>();
-        replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
-                Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 47, 1024 * 1024)),
-                null,
-                future::complete);
-        result = future.get();
-        assertThat(result.size()).isEqualTo(1);
-        resultForBucket = result.get(tb);
+        resultForBucket = fetch(tb, 47L, -1);
         assertThat(resultForBucket.getTableBucket()).isEqualTo(tb);
         assertThat(resultForBucket.getHighWatermark()).isEqualTo(50L);
         assertThat(resultForBucket.records()).isNotNull();

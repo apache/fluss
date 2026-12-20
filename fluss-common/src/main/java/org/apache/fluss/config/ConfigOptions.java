@@ -3454,6 +3454,15 @@ public class ConfigOptions {
     //  ConfigOptions for tiering service
     // ------------------------------------------------------------------------
 
+    public static final ConfigOption<Integer> LAKE_TIERING_SEGMENTS_PER_SPLIT =
+            key("lake.tiering.segments-per-split")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Maximum number of consecutive local or remote WAL segments per split "
+                                    + "for tables that support parallel incremental writes. Must be at least 1. "
+                                    + "If unset, the tiering job creates one split per bucket.");
+
     public static final ConfigOption<Boolean> LAKE_TIERING_AUTO_EXPIRE_SNAPSHOT =
             key("lake.tiering.auto-expire-snapshot")
                     .booleanType()

@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
@@ -127,6 +128,7 @@ import org.apache.fluss.rpc.messages.RemoveServerTagRequest;
 import org.apache.fluss.rpc.messages.TableExistsRequest;
 import org.apache.fluss.rpc.messages.TableExistsResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.AclBindingFilter;
@@ -148,9 +150,9 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.function.Function;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterDatabaseRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterTableRequest;
@@ -1096,12 +1098,40 @@ public class FlussAdmin implements Admin {
                         offsetSpec,
                         tableInfo.getTablePath());
 
-        Map<Integer, CompletableFuture<Long>> resultMap = new ConcurrentHashMap<>();
-        for (int bucket : buckets) {
-            resultMap.put(bucket, new CompletableFuture<>());
+        return new ListOffsetsResult(
+                sendListOffsetsRequest(
+                        metadataUpdater, requestMap, PbListOffsetsRespForBucket::getOffset));
+    }
+
+    /** Lists high watermarks and optional segment boundaries in the same request to each leader. */
+    @Internal
+    public CompletableFuture<Collection<PbListOffsetsRespForBucket>> listOffsetsForTiering(
+            TableInfo table,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            Map<TableBucket, Long> committedOffsets,
+            FetchLogReadPreference preference) {
+        metadataUpdater.updateTableOrPartitionMetadata(table.getTablePath(), partitionId);
+        long tableId = table.getTableId();
+        Map<Integer, ListOffsetsRequest> requests =
+                prepareListOffsetsRequests(
+                        metadataUpdater,
+                        tableId,
+                        partitionId,
+                        buckets,
+                        new OffsetSpec.LatestSpec(),
+                        table.getTablePath());
+        for (ListOffsetsRequest request : requests.values()) {
+            request.setReadPreference(preference.value());
+            for (int bucket : request.getBucketIds()) {
+                Long start = committedOffsets.get(new TableBucket(tableId, partitionId, bucket));
+                if (start != null && start >= 0) {
+                    request.addCommittedOffset().setBucketId(bucket).setLogEndOffset(start);
+                }
+            }
         }
-        sendListOffsetsRequest(metadataUpdater, requestMap, resultMap);
-        return new ListOffsetsResult(resultMap);
+        return FutureUtils.combineAll(
+                sendListOffsetsRequest(metadataUpdater, requests, Function.identity()).values());
     }
 
     @Override
@@ -1408,10 +1438,16 @@ public class FlussAdmin implements Admin {
     }
 
     @VisibleForTesting
-    static void sendListOffsetsRequest(
+    static <T> Map<Integer, CompletableFuture<T>> sendListOffsetsRequest(
             MetadataUpdater metadataUpdater,
             Map<Integer, ListOffsetsRequest> leaderToRequestMap,
-            Map<Integer, CompletableFuture<Long>> bucketToOffsetMap) {
+            Function<PbListOffsetsRespForBucket, T> extract) {
+        Map<Integer, CompletableFuture<T>> bucketToOffsetMap = new HashMap<>();
+        for (ListOffsetsRequest request : leaderToRequestMap.values()) {
+            for (int bucket : request.getBucketIds()) {
+                bucketToOffsetMap.put(bucket, new CompletableFuture<>());
+            }
+        }
         leaderToRequestMap.forEach(
                 (leader, request) -> {
                     TabletServerGateway gateway =
@@ -1424,15 +1460,17 @@ public class FlussAdmin implements Admin {
                                 .whenComplete(
                                         (response, t) ->
                                                 handleListOffsetsResponse(
-                                                        bucketToOffsetMap, response, t));
+                                                        bucketToOffsetMap, response, t, extract));
                     }
                 });
+        return bucketToOffsetMap;
     }
 
-    private static void handleListOffsetsResponse(
-            Map<Integer, CompletableFuture<Long>> bucketToOffsetMap,
+    private static <T> void handleListOffsetsResponse(
+            Map<Integer, CompletableFuture<T>> bucketToOffsetMap,
             ListOffsetsResponse response,
-            Throwable t) {
+            Throwable t,
+            Function<PbListOffsetsRespForBucket, T> extract) {
         // fail all futures to fail fast
         if (t != null) {
             bucketToOffsetMap.values().forEach(f -> f.completeExceptionally(t));
@@ -1444,7 +1482,7 @@ public class FlussAdmin implements Admin {
                         .get(resp.getBucketId())
                         .completeExceptionally(ApiError.fromErrorMessage(resp).exception());
             } else {
-                bucketToOffsetMap.get(resp.getBucketId()).complete(resp.getOffset());
+                bucketToOffsetMap.get(resp.getBucketId()).complete(extract.apply(resp));
             }
         }
     }
