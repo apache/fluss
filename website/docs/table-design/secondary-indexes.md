@@ -1,11 +1,12 @@
 ---
 title: Secondary Indexes
-sidebar_position: 8
+sidebar_position: 4
 ---
 
 A global secondary index lets you look up rows in a [primary key table](./table-types/pk-table.md)
 without knowing their primary keys. For example, you can find all orders for a given user and
-amount across all buckets and partitions.
+amount across all buckets and partitions, or power [Flink Delta Joins](../engine-flink/delta-joins.mdx#understanding-index-keys)
+on non-primary-key join columns without redesigning your table's primary key or bucket key.
 
 The lookup takes two hops. Fluss first reads candidate primary keys from the index, then fetches
 the corresponding rows from the main table. It returns only rows that still match the lookup key.
