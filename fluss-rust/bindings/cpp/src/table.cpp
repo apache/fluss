@@ -257,20 +257,14 @@ Predicate ColumnRef::NotIn(std::vector<PredicateLiteral> values) const {
 
 namespace {
 
-ffi::ArrayWriterInner* make_array_writer_arrow(size_t size,
-                                               std::shared_ptr<arrow::DataType> element,
-                                               bool nullable) {
-    auto schema = arrow::schema({arrow::field("element", std::move(element), nullable)});
+ffi::ArrayWriterInner* make_array_writer_arrow(size_t size, std::shared_ptr<arrow::Field> element) {
+    auto schema = arrow::schema({std::move(element)});
     return ffi::new_array_writer_arrow(size, detail::export_arrow_schema(*schema)).into_raw();
 }
 
-ffi::MapWriterInner* make_map_writer_arrow(size_t capacity, std::shared_ptr<arrow::DataType> key,
-                                           std::shared_ptr<arrow::DataType> value,
-                                           bool value_nullable) {
-    auto schema = arrow::schema({
-        arrow::field("key", std::move(key), /*nullable=*/false),
-        arrow::field("value", std::move(value), value_nullable),
-    });
+ffi::MapWriterInner* make_map_writer_arrow(size_t capacity, std::shared_ptr<arrow::Field> key,
+                                           std::shared_ptr<arrow::Field> value) {
+    auto schema = arrow::schema({std::move(key), std::move(value)});
     return ffi::new_map_writer_arrow(capacity, detail::export_arrow_schema(*schema)).into_raw();
 }
 
@@ -282,8 +276,7 @@ ffi::MapWriterInner* make_map_writer_arrow(size_t capacity, std::shared_ptr<arro
 
 ArrayWriter::ArrayWriter(size_t size, DataType element_type) : element_type_(std::move(element_type)) {
     if (detail::is_compound(element_type_)) {
-        inner_ = make_array_writer_arrow(size, detail::to_arrow_type(element_type_),
-                                         element_type_.nullable());
+        inner_ = make_array_writer_arrow(size, detail::to_arrow_field("element", element_type_));
         return;
     }
 
@@ -300,7 +293,7 @@ ArrayWriter::ArrayWriter(size_t size, DataType element_type) : element_type_(std
 
 ArrayWriter::ArrayWriter(size_t size, std::shared_ptr<arrow::DataType> element_type)
     : element_type_(DataType::Int()) {  // placeholder; Rust holds the real element type
-    inner_ = make_array_writer_arrow(size, std::move(element_type), /*nullable=*/true);
+    inner_ = make_array_writer_arrow(size, arrow::field("element", std::move(element_type)));
 }
 
 ArrayWriter::~ArrayWriter() noexcept { Destroy(); }
@@ -382,6 +375,11 @@ std::string VariantView::ToJson() const {
     return std::string(ffi::variant_to_json(ffi_variant(*this)));
 }
 
+void ArrayWriter::SetVariant(size_t idx, VariantView v) {
+    CHECK_AW("ArrayWriter");
+    inner_->aw_set_variant(idx, ffi_variant(v));
+}
+
 void ArrayWriter::SetBytes(size_t idx, const std::vector<uint8_t>& v) {
     CHECK_AW("ArrayWriter");
     inner_->aw_set_bytes(idx, rust::Slice<const uint8_t>(v.data(), v.size()));
@@ -445,8 +443,8 @@ void ArrayWriter::SetMap(size_t idx, MapWriter&& map) {
 MapWriter::MapWriter(size_t capacity, DataType key_type, DataType value_type)
     : key_type_(std::move(key_type)), value_type_(std::move(value_type)) {
     if (detail::is_compound(key_type_) || detail::is_compound(value_type_)) {
-        inner_ = make_map_writer_arrow(capacity, detail::to_arrow_type(key_type_),
-                                       detail::to_arrow_type(value_type_), value_type_.nullable());
+        inner_ = make_map_writer_arrow(capacity, detail::to_arrow_field("key", key_type_.NotNull()),
+                                       detail::to_arrow_field("value", value_type_));
         return;
     }
 
@@ -472,8 +470,8 @@ MapWriter::MapWriter(size_t capacity, std::shared_ptr<arrow::DataType> key_type,
                      std::shared_ptr<arrow::DataType> value_type)
     : key_type_(DataType::Int()), value_type_(DataType::Int()) {
     // Placeholders above; Rust holds the real key/value types.
-    inner_ = make_map_writer_arrow(capacity, std::move(key_type), std::move(value_type),
-                                   /*nullable=*/true);
+    inner_ = make_map_writer_arrow(capacity, arrow::field("key", std::move(key_type), false),
+                                   arrow::field("value", std::move(value_type)));
 }
 
 MapWriter::~MapWriter() noexcept { Destroy(); }
@@ -511,6 +509,16 @@ void MapWriter::SetKeyInt64(int64_t k) { CHECK_AW("MapWriter"); inner_->mw_key_i
 void MapWriter::SetKeyFloat32(float k) { CHECK_AW("MapWriter"); inner_->mw_key_f32(k); }
 void MapWriter::SetKeyFloat64(double k) { CHECK_AW("MapWriter"); inner_->mw_key_f64(k); }
 void MapWriter::SetKeyString(const std::string& k) { CHECK_AW("MapWriter"); inner_->mw_key_str(k); }
+void MapWriter::SetKeyVariant(VariantView v) {
+    CHECK_AW("MapWriter");
+    inner_->mw_key_variant(ffi_variant(v));
+}
+
+void MapWriter::SetValueVariant(VariantView v) {
+    CHECK_AW("MapWriter");
+    inner_->mw_value_variant(ffi_variant(v));
+}
+
 void MapWriter::SetKeyBytes(const std::vector<uint8_t>& k) {
     CHECK_AW("MapWriter");
     inner_->mw_key_bytes(rust::Slice<const uint8_t>(k.data(), k.size()));
@@ -751,6 +759,11 @@ void GenericRow::SetFloat64(size_t idx, double v) {
 void GenericRow::SetString(size_t idx, std::string v) {
     CHECK_INNER("GenericRow");
     inner_->gr_set_str(idx, v);
+}
+
+void GenericRow::SetVariant(size_t idx, VariantView v) {
+    CHECK_INNER("GenericRow");
+    inner_->gr_set_variant(idx, ffi_variant(v));
 }
 
 void GenericRow::SetBytes(size_t idx, std::vector<uint8_t> v) {

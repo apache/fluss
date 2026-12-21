@@ -22,6 +22,23 @@ use strum_macros::{Display, EnumString};
 const DEFAULT_BOOTSTRAP_SERVER: &str = "127.0.0.1:9123";
 const DEFAULT_REQUEST_MAX_SIZE: i32 = 10 * 1024 * 1024;
 const DEFAULT_WRITER_BATCH_SIZE: i32 = 2 * 1024 * 1024;
+
+const fn default_variant_presence() -> f64 {
+    0.5
+}
+
+const fn default_variant_consistency() -> f64 {
+    0.9
+}
+
+const fn default_variant_max_fields() -> i32 {
+    100
+}
+
+const fn default_variant_min_sample_size() -> i32 {
+    1000
+}
+
 // Mirrors Java's `2 * pageSize` floor with default pageSize = 128 KB.
 const DEFAULT_WRITER_DYNAMIC_BATCH_SIZE_MIN: i32 = 256 * 1024;
 const DEFAULT_WRITER_DYNAMIC_BATCH_SIZE_ENABLED: bool = true;
@@ -329,6 +346,32 @@ pub struct Config {
     /// Default: 1000 (matching Java CLIENT_LOOKUP_RETRY_BACKOFF_MAX)
     #[arg(long, default_value_t = DEFAULT_LOOKUP_RETRY_MAX_BACKOFF_MS)]
     pub lookup_retry_max_backoff_ms: u64,
+
+    /// Infer typed fields for top-level VARIANT columns in Arrow log batches.
+    /// Enable only when every server and reader supports shredded batches.
+    #[arg(long, default_value_t = false)]
+    #[serde(default)]
+    pub writer_variant_shredding_enabled: bool,
+
+    /// Minimum fraction of all sampled rows containing a field, including JSON nulls.
+    #[arg(long, default_value_t = default_variant_presence())]
+    #[serde(default = "default_variant_presence")]
+    pub writer_variant_shredding_presence_threshold: f64,
+
+    /// Minimum fraction of present, non-null values sharing one encoding type.
+    #[arg(long, default_value_t = default_variant_consistency())]
+    #[serde(default = "default_variant_consistency")]
+    pub writer_variant_shredding_type_consistency_threshold: f64,
+
+    /// Maximum typed fields per VARIANT column; zero disables shredding.
+    #[arg(long, default_value_t = default_variant_max_fields())]
+    #[serde(default = "default_variant_max_fields")]
+    pub writer_variant_shredding_max_fields: i32,
+
+    /// Minimum number of closed-batch rows per sample window.
+    #[arg(long, default_value_t = default_variant_min_sample_size())]
+    #[serde(default = "default_variant_min_sample_size")]
+    pub writer_variant_shredding_min_sample_size: i32,
 }
 
 impl std::fmt::Debug for Config {
@@ -344,6 +387,26 @@ impl std::fmt::Debug for Config {
                 &self.writer_retry_max_backoff_ms,
             )
             .field("writer_batch_size", &self.writer_batch_size)
+            .field(
+                "writer_variant_shredding_enabled",
+                &self.writer_variant_shredding_enabled,
+            )
+            .field(
+                "writer_variant_shredding_presence_threshold",
+                &self.writer_variant_shredding_presence_threshold,
+            )
+            .field(
+                "writer_variant_shredding_type_consistency_threshold",
+                &self.writer_variant_shredding_type_consistency_threshold,
+            )
+            .field(
+                "writer_variant_shredding_max_fields",
+                &self.writer_variant_shredding_max_fields,
+            )
+            .field(
+                "writer_variant_shredding_min_sample_size",
+                &self.writer_variant_shredding_min_sample_size,
+            )
             .field(
                 "writer_dynamic_batch_size_enabled",
                 &self.writer_dynamic_batch_size_enabled,
@@ -457,6 +520,11 @@ impl Default for Config {
             writer_retry_backoff_ms: DEFAULT_WRITER_RETRY_BACKOFF_MS,
             writer_retry_max_backoff_ms: DEFAULT_WRITER_RETRY_MAX_BACKOFF_MS,
             writer_batch_size: DEFAULT_WRITER_BATCH_SIZE,
+            writer_variant_shredding_enabled: false,
+            writer_variant_shredding_presence_threshold: default_variant_presence(),
+            writer_variant_shredding_type_consistency_threshold: default_variant_consistency(),
+            writer_variant_shredding_max_fields: default_variant_max_fields(),
+            writer_variant_shredding_min_sample_size: default_variant_min_sample_size(),
             writer_dynamic_batch_size_enabled: DEFAULT_WRITER_DYNAMIC_BATCH_SIZE_ENABLED,
             writer_dynamic_batch_size_min: DEFAULT_WRITER_DYNAMIC_BATCH_SIZE_MIN,
             writer_bucket_no_key_assigner: NoKeyAssigner::Sticky,
@@ -725,6 +793,20 @@ impl Config {
     }
 
     pub fn validate_writer(&self) -> Result<(), String> {
+        if !(0.0..=1.0).contains(&self.writer_variant_shredding_presence_threshold) {
+            return Err("writer_variant_shredding_presence_threshold must be in [0, 1]".into());
+        }
+        if !(0.0..=1.0).contains(&self.writer_variant_shredding_type_consistency_threshold) {
+            return Err(
+                "writer_variant_shredding_type_consistency_threshold must be in [0, 1]".into(),
+            );
+        }
+        if self.writer_variant_shredding_max_fields < 0 {
+            return Err("writer_variant_shredding_max_fields must be non-negative".into());
+        }
+        if self.writer_variant_shredding_min_sample_size <= 0 {
+            return Err("writer_variant_shredding_min_sample_size must be positive".into());
+        }
         if self.writer_request_max_size <= 0 {
             return Err("writer_request_max_size must be > 0".to_string());
         }

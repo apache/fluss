@@ -197,6 +197,7 @@ type BucketBatches = Vec<(BucketId, Arc<Mutex<VecDeque<WriteBatch>>>)>;
 
 #[allow(dead_code)]
 pub struct RecordAccumulator {
+    shredding: crate::record::shredding::ShreddingManager,
     config: Config,
     write_batches: DashMap<Arc<PhysicalTablePath>, BucketAndWriteBatches>,
     // batch_id -> (complete callback, memory permit)
@@ -234,6 +235,7 @@ impl RecordAccumulator {
             Duration::from_millis(config.writer_buffer_wait_timeout_ms),
         ));
         RecordAccumulator {
+            shredding: Default::default(),
             config,
             write_batches: Default::default(),
             incomplete_batches: Default::default(),
@@ -326,6 +328,14 @@ impl RecordAccumulator {
         };
 
         let mut batch: WriteBatch = match record.record() {
+            Record::Log(_) if record.compacted.is_some() => {
+                WriteBatch::CompactedLog(super::batch::CompactedLogWriteBatch::new(
+                    self.batch_id.fetch_add(1, Ordering::Relaxed),
+                    record,
+                    alloc_size,
+                    current_time_ms(),
+                )?)
+            }
             Record::Log(_) => ArrowLog(ArrowLogWriteBatch::new(
                 self.batch_id.fetch_add(1, Ordering::Relaxed),
                 Arc::clone(physical_table_path),
@@ -353,6 +363,9 @@ impl RecordAccumulator {
             )),
         };
 
+        if let ArrowLog(arrow) = &mut batch {
+            arrow.arrow_builder.shredding = self.shredding.start(&self.config, table_info);
+        }
         batch.set_routing_bucket_count(bucket_count);
         let batch_id = batch.batch_id();
 

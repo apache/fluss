@@ -70,7 +70,6 @@ class VariantInterop {
             writer.append(GenericRow.of(2, Variant.fromJson("{\"x\":22,\"a\":[10,null]}"))).get();
             writer.append(GenericRow.of(3, null)).get();
             writer.append(GenericRow.of(4, Variant.ofNull())).get();
-            writer.append(GenericRow.of(5, Variant.fromJson("{\"x\":\"42\"}"))).get();
         }
     }
 }

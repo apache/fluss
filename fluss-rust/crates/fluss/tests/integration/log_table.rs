@@ -1920,6 +1920,13 @@ mod table_test {
         .await
         .unwrap();
         let table = conn.get_table(&path).await.unwrap();
+        let writer = table.new_append().unwrap().create_writer().unwrap();
+        let mut row = GenericRow::new(2);
+        row.set_field(0, 5);
+        row.set_field(1, fluss::row::Variant::from_json(r#"{"x":"42"}"#).unwrap());
+        let ack = writer.append(&row).unwrap();
+        writer.flush().await.unwrap();
+        ack.await.unwrap();
         let scanner = table.new_scan().create_log_scanner().unwrap();
         scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
         let rows = poll_until_count(6, DEFAULT_POLL_TIMEOUT, Duration::from_secs(2), async |d| {

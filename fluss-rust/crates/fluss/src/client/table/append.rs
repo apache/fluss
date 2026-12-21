@@ -20,7 +20,8 @@ use crate::client::table::partition_getter::{PartitionGetter, get_physical_path}
 use crate::client::{ResultHandle, WriteRecord, WriteResultFuture, WriterClient};
 use crate::error::Error::{IllegalArgument, UnexpectedError};
 use crate::error::Result;
-use crate::metadata::{PhysicalTablePath, TableInfo, TablePath};
+use crate::metadata::{LogFormat, PhysicalTablePath, TableInfo, TablePath};
+use crate::record::CompactedLogEncoder;
 use crate::record::prepare_append_record_batch;
 use crate::row::encode::{KeyEncoder, KeyEncoderFactory};
 use crate::row::{ColumnarRow, InternalRow};
@@ -78,6 +79,15 @@ impl TableAppend {
         };
 
         Ok(AppendWriter {
+            compacted: match self.table_info.get_table_config().get_log_format()? {
+                LogFormat::COMPACTED => Some(CompactedLogEncoder::new(self.table_info.row_type())?),
+                LogFormat::ARROW => None,
+                LogFormat::INDEXED => {
+                    return Err(crate::error::Error::UnsupportedOperation {
+                        message: "INDEXED log writes are not supported".into(),
+                    });
+                }
+            },
             table_path: Arc::clone(&self.table_path),
             partition_getter,
             writer_client: self.writer_client.clone(),
@@ -105,6 +115,7 @@ impl BucketRouter {
 }
 
 pub struct AppendWriter {
+    compacted: Option<CompactedLogEncoder>,
     table_path: Arc<TablePath>,
     partition_getter: Option<PartitionGetter>,
     writer_client: Arc<WriterClient>,
@@ -169,6 +180,7 @@ impl AppendWriter {
             self.table_info.schema_id,
             row,
         )
+        .encode_log(self.compacted.as_ref())?
         .with_bucket_key(bucket_key)
         .with_submit_deadline(deadline);
         let result_handle = self.writer_client.send(&record)?;
@@ -370,6 +382,7 @@ impl AppendWriter {
             self.table_info.schema_id,
             batch,
         )
+        .encode_log(self.compacted.as_ref())?
         .with_bucket_key(bucket_key)
         .with_submit_deadline(deadline);
         match bucket_count {

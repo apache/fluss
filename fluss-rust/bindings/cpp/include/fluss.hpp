@@ -966,6 +966,8 @@ class ArrayWriter {
     void SetFloat64(size_t idx, double v);
     void SetString(size_t idx, const std::string& v);
     void SetBytes(size_t idx, const std::vector<uint8_t>& v);
+    /// Copies the encoded Variant; the caller may release both buffers after returning.
+    void SetVariant(size_t idx, VariantView v);
     void SetDate(size_t idx, fluss::Date d);
     void SetTime(size_t idx, fluss::Time t);
     void SetTimestampNtz(size_t idx, fluss::Timestamp ts);
@@ -1011,6 +1013,7 @@ class MapWriter {
     void SetKeyFloat64(double k);
     void SetKeyString(const std::string& k);
     void SetKeyBytes(const std::vector<uint8_t>& k);
+    void SetKeyVariant(VariantView k);
     void SetKeyDate(fluss::Date k);
     void SetKeyTime(fluss::Time k);
     /// NTZ vs LTZ is chosen from the map's declared key type.
@@ -1026,6 +1029,7 @@ class MapWriter {
     void SetValueFloat64(double v);
     void SetValueString(const std::string& v);
     void SetValueBytes(const std::vector<uint8_t>& v);
+    void SetValueVariant(VariantView v);
     void SetValueDate(fluss::Date v);
     void SetValueTime(fluss::Time v);
     /// NTZ vs LTZ is chosen from the map's declared value type.
@@ -1070,6 +1074,8 @@ class GenericRow {
     void SetFloat64(size_t idx, double v);
     void SetString(size_t idx, std::string v);
     void SetBytes(size_t idx, std::vector<uint8_t> v);
+    /// Copies the encoded Variant; the caller may release both buffers after returning.
+    void SetVariant(size_t idx, VariantView v);
     void SetDate(size_t idx, fluss::Date d);
     void SetTime(size_t idx, fluss::Time t);
     void SetTimestampNtz(size_t idx, fluss::Timestamp ts);
@@ -1114,6 +1120,7 @@ class GenericRow {
     void Set(const std::string& name, std::vector<uint8_t> v) {
         SetBytes(Resolve(name), std::move(v));
     }
+    void Set(const std::string& name, VariantView v) { SetVariant(Resolve(name), v); }
     void Set(const std::string& name, fluss::Date d) { SetDate(Resolve(name), d); }
     void Set(const std::string& name, fluss::Time t) { SetTime(Resolve(name), t); }
     void Set(const std::string& name, fluss::Timestamp ts) {
@@ -1844,6 +1851,14 @@ struct Configuration {
     // Cap (ms) for the delays of lookup_retry_backoff_ms after exponential growth, before +/-20%
     // jitter; must be >= lookup_retry_backoff_ms
     uint64_t lookup_retry_max_backoff_ms{1000};
+    // Enable only when all servers and readers support shredded VARIANT Arrow logs.
+    bool writer_variant_shredding_enabled{false};
+    // Presence among all rows and dominant-type ratio among non-null occurrences.
+    double writer_variant_shredding_presence_threshold{0.5};
+    double writer_variant_shredding_type_consistency_threshold{0.9};
+    // Maximum selected fields per column (zero disables) and rows per sample window.
+    int32_t writer_variant_shredding_max_fields{100};
+    int32_t writer_variant_shredding_min_sample_size{1000};
 };
 
 class Connection {

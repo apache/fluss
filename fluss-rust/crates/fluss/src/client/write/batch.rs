@@ -133,6 +133,7 @@ impl InnerWriteBatch {
 
 pub enum WriteBatch {
     ArrowLog(ArrowLogWriteBatch),
+    CompactedLog(CompactedLogWriteBatch),
     Kv(KvWriteBatch),
 }
 
@@ -140,6 +141,7 @@ impl WriteBatch {
     pub fn inner_batch(&self) -> &InnerWriteBatch {
         match self {
             WriteBatch::ArrowLog(batch) => &batch.write_batch,
+            WriteBatch::CompactedLog(batch) => &batch.write_batch,
             WriteBatch::Kv(batch) => &batch.write_batch,
         }
     }
@@ -147,6 +149,7 @@ impl WriteBatch {
     pub fn inner_batch_mut(&mut self) -> &mut InnerWriteBatch {
         match self {
             WriteBatch::ArrowLog(batch) => &mut batch.write_batch,
+            WriteBatch::CompactedLog(batch) => &mut batch.write_batch,
             WriteBatch::Kv(batch) => &mut batch.write_batch,
         }
     }
@@ -154,6 +157,7 @@ impl WriteBatch {
     pub fn try_append(&mut self, write_record: &WriteRecord) -> Result<Option<ResultHandle>> {
         match self {
             WriteBatch::ArrowLog(batch) => batch.try_append(write_record),
+            WriteBatch::CompactedLog(batch) => batch.try_append(write_record),
             WriteBatch::Kv(batch) => batch.try_append(write_record),
         }
     }
@@ -172,6 +176,7 @@ impl WriteBatch {
     pub(crate) fn record_count(&self) -> i32 {
         match self {
             WriteBatch::ArrowLog(batch) => batch.arrow_builder.records_count(),
+            WriteBatch::CompactedLog(batch) => batch.count,
             WriteBatch::Kv(batch) => batch.record_count(),
         }
     }
@@ -182,6 +187,10 @@ impl WriteBatch {
                 batch.close();
                 Ok(())
             }
+            WriteBatch::CompactedLog(batch) => {
+                batch.closed = true;
+                Ok(())
+            }
             WriteBatch::Kv(batch) => batch.close(),
         }
     }
@@ -189,6 +198,7 @@ impl WriteBatch {
     pub fn estimated_size_in_bytes(&self) -> usize {
         match self {
             WriteBatch::ArrowLog(batch) => batch.estimated_size_in_bytes(),
+            WriteBatch::CompactedLog(batch) => batch.data.len(),
             WriteBatch::Kv(batch) => batch.estimated_size_in_bytes(),
         }
     }
@@ -196,6 +206,7 @@ impl WriteBatch {
     pub fn is_closed(&self) -> bool {
         match self {
             WriteBatch::ArrowLog(batch) => batch.is_closed(),
+            WriteBatch::CompactedLog(batch) => batch.closed,
             WriteBatch::Kv(batch) => batch.is_closed(),
         }
     }
@@ -207,6 +218,7 @@ impl WriteBatch {
     pub fn build(&mut self) -> Result<Bytes> {
         match self {
             WriteBatch::ArrowLog(batch) => batch.build(),
+            WriteBatch::CompactedLog(batch) => batch.build(),
             WriteBatch::Kv(batch) => batch.build(),
         }
     }
@@ -280,8 +292,82 @@ impl WriteBatch {
     pub fn set_writer_state(&mut self, writer_id: i64, batch_base_sequence: i32) {
         match self {
             WriteBatch::ArrowLog(batch) => batch.set_writer_state(writer_id, batch_base_sequence),
+            WriteBatch::CompactedLog(batch) => {
+                batch.write_batch.writer_id = writer_id;
+                batch.write_batch.batch_sequence = batch_base_sequence;
+            }
             WriteBatch::Kv(batch) => batch.set_writer_state(writer_id, batch_base_sequence),
         }
+    }
+}
+
+pub struct CompactedLogWriteBatch {
+    write_batch: InnerWriteBatch,
+    schema_id: i32,
+    limit: usize,
+    data: Vec<u8>,
+    count: i32,
+    closed: bool,
+}
+
+impl CompactedLogWriteBatch {
+    pub(super) fn new(batch_id: i64, record: &WriteRecord, limit: usize, now: i64) -> Result<Self> {
+        use crate::record::{MAX_BATCH_SIZE, RECORD_BATCH_HEADER_SIZE};
+        if !(0..=i16::MAX as i32).contains(&record.schema_id)
+            || record.estimated_record_size() > MAX_BATCH_SIZE
+        {
+            return Err(Error::IllegalArgument {
+                message: "COMPACTED log batch exceeds the wire format limits".into(),
+            });
+        }
+        Ok(Self {
+            write_batch: InnerWriteBatch::new(
+                batch_id,
+                record.physical_table_path.clone(),
+                record.table_info.table_id,
+                now,
+            ),
+            schema_id: record.schema_id,
+            limit: limit.min(MAX_BATCH_SIZE),
+            data: vec![0; RECORD_BATCH_HEADER_SIZE],
+            count: 0,
+            closed: false,
+        })
+    }
+
+    fn try_append(&mut self, record: &WriteRecord) -> Result<Option<ResultHandle>> {
+        let Some(rows) = &record.compacted else {
+            return Ok(None);
+        };
+        if self.closed
+            || self.schema_id != record.schema_id
+            || rows.data.len() > self.limit - self.data.len()
+        {
+            self.closed = true;
+            return Ok(None);
+        }
+        self.data.extend_from_slice(&rows.data);
+        self.count += rows.count;
+        self.closed = self.data.len() == self.limit;
+        Ok(Some(ResultHandle::new(self.write_batch.results.receiver())))
+    }
+
+    fn build(&mut self) -> Result<Bytes> {
+        use crate::record::{BatchHeaderFields, LOG_MAGIC_VALUE_V0, write_batch_header_fields};
+        write_batch_header_fields(
+            &mut self.data,
+            BatchHeaderFields {
+                base_log_offset: 0,
+                magic: LOG_MAGIC_VALUE_V0,
+                schema_id: self.schema_id,
+                writer_id: self.write_batch.writer_id,
+                batch_sequence: self.write_batch.batch_sequence,
+                record_count: self.count,
+                statistics_length: 0,
+            },
+        )?;
+        crate::record::update_log_crc(&mut self.data);
+        Ok(Bytes::copy_from_slice(&self.data))
     }
 }
 
@@ -331,7 +417,23 @@ impl ArrowLogWriteBatch {
             .set_writer_state(writer_id, batch_base_sequence);
         self.write_batch.batch_sequence = batch_base_sequence;
         self.write_batch.writer_id = writer_id;
-        self.built_records = None;
+        if self.arrow_builder.shredding.is_none() {
+            self.built_records = None;
+            return;
+        }
+        // Retrying a sampled batch must not sample it twice or change its layout.
+        if let Some(built) = self.built_records.take() {
+            use crate::record::{
+                BATCH_SEQUENCE_OFFSET, RECORDS_COUNT_OFFSET, WRITE_CLIENT_ID_OFFSET,
+            };
+            let mut bytes = bytes::BytesMut::from(built);
+            bytes[WRITE_CLIENT_ID_OFFSET..BATCH_SEQUENCE_OFFSET]
+                .copy_from_slice(&writer_id.to_le_bytes());
+            bytes[BATCH_SEQUENCE_OFFSET..RECORDS_COUNT_OFFSET]
+                .copy_from_slice(&batch_base_sequence.to_le_bytes());
+            crate::record::update_log_crc(&mut bytes);
+            self.built_records = Some(bytes.freeze());
+        }
     }
 
     pub fn build(&mut self) -> Result<Bytes> {
@@ -489,6 +591,114 @@ mod tests {
     }
 
     #[test]
+    fn variant_shredding_preserves_fallbacks_and_resequenced_batches() -> Result<()> {
+        use crate::config::Config;
+        use crate::metadata::{DataField, DataTypes};
+        use crate::record::{
+            LogRecordBatch, RECORDS_OFFSET, ReadContext, shredding::ShreddingManager,
+            to_arrow_schema,
+        };
+        use crate::row::{Datum, GenericRow, Variant};
+        use arrow::array::{Array, AsArray};
+        use arrow::ipc::reader::StreamReader;
+
+        let path = TablePath::new("db".to_string(), "tbl".to_string());
+        let table = Arc::new(crate::test_utils::build_table_info_with_columns(
+            path.clone(),
+            1,
+            1,
+            vec![
+                DataField::new("v", DataTypes::variant(), None),
+                DataField::new("events", DataTypes::array(DataTypes::timestamp_ltz()), None),
+            ],
+        ));
+        let physical = Arc::new(PhysicalTablePath::of(Arc::new(path)));
+        let manager = ShreddingManager::default();
+        let config = Config {
+            writer_variant_shredding_enabled: true,
+            writer_variant_shredding_min_sample_size: 2,
+            ..Default::default()
+        };
+        let write = |inputs: &[&str]| -> Result<_> {
+            let mut batch = ArrowLogWriteBatch::new(
+                1,
+                physical.clone(),
+                1,
+                uncompressed_config(table.row_type(), 65536),
+                0,
+                false,
+            )?;
+            batch.arrow_builder.shredding = manager.start(&config, &table);
+            for input in inputs {
+                let mut row = GenericRow::new(2);
+                if !input.is_empty() {
+                    row.set_field(0, Datum::Variant(Variant::from_json(input)?));
+                }
+                let record = WriteRecord::for_append(table.clone(), physical.clone(), 1, &row);
+                assert!(batch.try_append(&record)?.is_some());
+            }
+            batch.close();
+            batch.build()?;
+            Ok(batch)
+        };
+        let sample = r#"{"a":1}"#;
+        write(&[sample])?;
+        write(&[sample])?;
+        let inputs = [
+            r#"{"a":2,"b":{"k":3}}"#,
+            r#"{"a":null}"#,
+            r#"{"a":256}"#,
+            "{}",
+            "null",
+            "",
+        ];
+        let mut batch = write(&inputs)?;
+        let bytes = batch.build()?;
+        let ipc = &bytes[RECORDS_OFFSET..];
+        let shredded = StreamReader::try_new(ipc, None)?.next().unwrap()?;
+        let arrow_schema::DataType::List(item) = shredded.column(1).data_type() else {
+            panic!("expected a list")
+        };
+        assert_eq!(item.name(), "element");
+        assert!(matches!(
+            item.data_type(),
+            arrow_schema::DataType::Timestamp(_, None)
+        ));
+        let typed = shredded.column(0).as_struct().column(2).as_struct();
+        let a = typed.column_by_name("a").unwrap().as_struct();
+        assert!(a.column(1).is_valid(0));
+        assert!(a.column(0).is_valid(1) && a.column(0).is_valid(2));
+        assert!(typed.is_valid(3) && typed.is_null(4));
+
+        batch.set_writer_state(12, 3);
+        let retry = batch.build()?;
+        assert_eq!(&retry[RECORDS_OFFSET..], ipc);
+        let log = LogRecordBatch::new(retry);
+        log.ensure_valid()?;
+        assert_eq!((log.writer_id(), log.batch_sequence()), (12, 3));
+        let context = ReadContext::new(
+            to_arrow_schema(table.row_type())?,
+            Arc::new(table.row_type().clone()),
+            false,
+        );
+        let result = log.record_batch(&context)?;
+        let column = result.column(0).as_struct();
+        for (row, json) in inputs[..5].iter().enumerate() {
+            let v = Variant::from_json(json)?;
+            assert_eq!(
+                column.column(0).as_binary::<i32>().value(row),
+                v.metadata.as_ref()
+            );
+            assert_eq!(
+                column.column(1).as_binary::<i32>().value(row),
+                v.value.as_ref()
+            );
+        }
+        assert!(column.is_null(5));
+        Ok(())
+    }
+
+    #[test]
     fn complete_only_once() {
         let table_path = TablePath::new("db".to_string(), "tbl".to_string());
         let physical_path = PhysicalTablePath::of(Arc::new(table_path));
@@ -560,6 +770,38 @@ mod tests {
             batch.try_append(&record).unwrap();
         }
         assert_eq!(batch.record_count(), 5);
+    }
+
+    #[test]
+    fn compacted_log_retry_updates_header_and_preserves_framed_rows() -> Result<()> {
+        use crate::metadata::DataTypes;
+        use crate::record::{CompactedLogEncoder, LogRecordBatch, RECORD_BATCH_HEADER_SIZE};
+        use crate::row::GenericRow;
+
+        let path = TablePath::new("db", "tbl");
+        let info = Arc::new(build_table_info(path.clone(), 1, 1));
+        let physical = Arc::new(PhysicalTablePath::of(Arc::new(path)));
+        let encoder = CompactedLogEncoder::new(&RowType::with_data_types(vec![DataTypes::int()]))?;
+        let mut row = GenericRow::new(1);
+        row.set_field(0, 10_i32);
+        let record = WriteRecord::for_append(info, physical, 1, &row).encode_log(Some(&encoder))?;
+        let mut batch = WriteBatch::CompactedLog(CompactedLogWriteBatch::new(1, &record, 1024, 0)?);
+        assert!(batch.try_append(&record)?.is_some());
+        let initial = batch.build()?;
+        assert_eq!(
+            &initial[RECORD_BATCH_HEADER_SIZE..],
+            &[3, 0, 0, 0, 0, 0, 10]
+        );
+        batch.set_writer_state(42, 17);
+        let retry = batch.build()?;
+        assert_eq!(
+            &retry[RECORD_BATCH_HEADER_SIZE..],
+            &initial[RECORD_BATCH_HEADER_SIZE..]
+        );
+        let log = LogRecordBatch::new(retry);
+        log.ensure_valid()?;
+        assert_eq!((log.writer_id(), log.batch_sequence()), (42, 17));
+        Ok(())
     }
 
     #[test]

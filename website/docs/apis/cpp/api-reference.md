@@ -379,6 +379,8 @@ row, lookup result or owning `Value` alive while using them. `GetField` and
 JSON null is a present value whose `ToJson()` returns `"null"`.
 
 ```cpp
+auto value = fluss::Variant::FromJson(R"({"x":42})");
+row.SetVariant(1, value.View());  // copies both buffers
 auto scan = table.NewScan();
 scan.ProjectByName({"id", "v:x", "v:x::INT"});
 ```
@@ -396,10 +398,11 @@ scan.ProjectFields({ScanProjection::Column("id"),
 Use `CreateLogScanner` for top-level field projections. Literal column names
 take precedence. Missing fields and failed casts yield SQL NULL. Batch and
 limit scans select whole columns. Arrow batches expose `arrow.parquet.variant`
-structs, reconstructing complete values from shredded Arrow logs.
-Read VARIANT columns in ARROW and COMPACTED logs and primary-key table values.
+structs, reconstructing complete values from shredded Arrow logs. VARIANT is
+also supported in COMPACTED logs and primary-key table values.
 COMPACTED logs use client-side projection and do not support filter pushdown.
-Appending to COMPACTED logs and writing VARIANT columns are not supported.
+Enable `writer_variant_shredding_enabled` only when every server and reader
+supports shredded batches. It defaults to `false`.
 
 Read-only row view for scan results. Provides zero-copy access to string and bytes data. `RowView` shares ownership of the underlying scan data via reference counting, so it can safely outlive the `ScanRecords` that produced it.
 

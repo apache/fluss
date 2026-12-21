@@ -114,6 +114,11 @@ mod ffi {
         lookup_max_retries: i32,
         lookup_retry_backoff_ms: u64,
         lookup_retry_max_backoff_ms: u64,
+        writer_variant_shredding_enabled: bool,
+        writer_variant_shredding_presence_threshold: f64,
+        writer_variant_shredding_type_consistency_threshold: f64,
+        writer_variant_shredding_max_fields: i32,
+        writer_variant_shredding_min_sample_size: i32,
     }
 
     struct FfiResult {
@@ -725,6 +730,18 @@ mod ffi {
         fn variant_field(val: FfiVariantView<'_>, name: &str) -> Result<FfiVariant>;
         fn variant_element(val: FfiVariantView<'_>, index: usize) -> Result<FfiVariant>;
         fn variant_to_json(val: FfiVariantView<'_>) -> Result<String>;
+        fn gr_set_variant(
+            self: &mut GenericRowInner,
+            idx: usize,
+            val: FfiVariantView<'_>,
+        ) -> Result<()>;
+        fn aw_set_variant(
+            self: &mut ArrayWriterInner,
+            idx: usize,
+            val: FfiVariantView<'_>,
+        ) -> Result<()>;
+        fn mw_key_variant(self: &mut MapWriterInner, val: FfiVariantView<'_>) -> Result<()>;
+        fn mw_value_variant(self: &mut MapWriterInner, val: FfiVariantView<'_>) -> Result<()>;
         fn gr_set_date(self: &mut GenericRowInner, idx: usize, days: i32);
         fn gr_set_time(self: &mut GenericRowInner, idx: usize, millis: i32);
         fn gr_set_ts_ntz(self: &mut GenericRowInner, idx: usize, millis: i64, nanos: i32);
@@ -1494,6 +1511,13 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         lookup_max_retries: config.lookup_max_retries,
         lookup_retry_backoff_ms: config.lookup_retry_backoff_ms,
         lookup_retry_max_backoff_ms: config.lookup_retry_max_backoff_ms,
+        writer_variant_shredding_enabled: config.writer_variant_shredding_enabled,
+        writer_variant_shredding_presence_threshold: config
+            .writer_variant_shredding_presence_threshold,
+        writer_variant_shredding_type_consistency_threshold: config
+            .writer_variant_shredding_type_consistency_threshold,
+        writer_variant_shredding_max_fields: config.writer_variant_shredding_max_fields,
+        writer_variant_shredding_min_sample_size: config.writer_variant_shredding_min_sample_size,
     };
 
     let conn = RUNTIME.block_on(async { fcore::client::FlussConnection::new(config_core).await });
@@ -3198,6 +3222,11 @@ fn variant_element(v: ffi::FfiVariantView<'_>, index: usize) -> Result<ffi::FfiV
         .map_err(|e| e.to_string())
 }
 
+fn variant_datum(v: ffi::FfiVariantView<'_>) -> Result<Datum<'static>, String> {
+    let v = fcore::row::Variant::new(v.metadata, v.value).map_err(|e| e.to_string())?;
+    Ok(Datum::Variant(v).into_owned())
+}
+
 fn variant_view(
     row: &dyn fcore::row::InternalRow,
     field: usize,
@@ -3264,6 +3293,13 @@ impl GenericRowInner {
             idx,
             fcore::row::Datum::Blob(std::borrow::Cow::Owned(val.to_vec())),
         );
+    }
+
+    fn gr_set_variant(&mut self, idx: usize, val: ffi::FfiVariantView<'_>) -> Result<(), String> {
+        let value = variant_datum(val)?;
+        self.ensure_size(idx);
+        self.row.set_field(idx, value);
+        Ok(())
     }
 
     fn gr_set_date(&mut self, idx: usize, days: i32) {
@@ -4493,6 +4529,14 @@ impl MapWriterInner {
         )));
         Ok(())
     }
+    fn mw_key_variant(&mut self, val: ffi::FfiVariantView<'_>) -> Result<(), String> {
+        self.pending_key = Some(variant_datum(val)?);
+        Ok(())
+    }
+    fn mw_value_variant(&mut self, val: ffi::FfiVariantView<'_>) -> Result<(), String> {
+        self.pending_value = Some(variant_datum(val)?);
+        Ok(())
+    }
     fn mw_key_date(&mut self, days: i32) -> Result<(), String> {
         self.pending_key = Some(fcore::row::Datum::Date(fcore::row::Date::new(days)));
         Ok(())
@@ -4804,6 +4848,19 @@ impl ArrayWriterInner {
         Ok(())
     }
 
+    fn aw_set_variant(&mut self, idx: usize, val: ffi::FfiVariantView<'_>) -> Result<(), String> {
+        self.ensure_writable(idx)?;
+        if !matches!(self.element_type, DataType::Variant(_)) {
+            return Err(format!(
+                "Expected VARIANT element, got {}",
+                self.element_type
+            ));
+        }
+        let v = fcore::row::Variant::new(val.metadata, val.value).map_err(|e| e.to_string())?;
+        self.writer_mut()?
+            .write_binary_bytes(idx, &v.to_bytes().map_err(|e| e.to_string())?);
+        Ok(())
+    }
     fn aw_set_date(&mut self, idx: usize, days: i32) -> Result<(), String> {
         self.ensure_writable(idx)?;
         if !matches!(self.element_type, fcore::metadata::DataType::Date(_)) {

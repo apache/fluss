@@ -665,6 +665,8 @@ and `value` bytes. `get_field("x")?` and `get_element(0)?` return `None` for a
 missing child; an explicit JSON null returns `Some` with `is_null() == true`.
 
 ```rust
+let value = fluss::row::Variant::from_json(r#"{"x":42}"#)?;
+row.set_field(1, value);
 let scan = table.new_scan().project_by_name(&["id", "v:x", "v:x::INT"])?;
 let scanner = scan.create_log_scanner()?;
 ```
@@ -690,10 +692,12 @@ For external objects with UTF-16 field indexes or narrow high-scale decimals,
 use `get_field` or `get_element` before calling `as_parquet()` on a scalar.
 This preserves the stored bytes even when Arrow cannot borrow the whole object.
 Use `Variant::new(metadata, value)` for borrowed buffers, `to_json()` for JSON
-text, and `from_bytes` / `to_bytes` for the COMPACTED field payload.
-Read VARIANT columns in ARROW and COMPACTED logs and primary-key table values.
+text, and `from_bytes` / `to_bytes` for the COMPACTED field payload. Both
+ARROW and COMPACTED logs support VARIANT values, as do primary-key table values.
 COMPACTED logs use client-side projection and do not support filter pushdown.
-Appending to COMPACTED logs and writing VARIANT columns are not supported.
+Set `Config::writer_variant_shredding_enabled` to `true` to infer typed fields
+for Arrow log batches after sampling. Leave it disabled (the default) until
+all servers and readers support shredded batches.
 
 The nested getters return borrowed views — `ArrayView`, `MapView`, `RowView`. Read elements directly through the `DataGetters` accessors, or call `try_into_binary()` (`try_into_generic()` for rows) for the owned binary form.
 

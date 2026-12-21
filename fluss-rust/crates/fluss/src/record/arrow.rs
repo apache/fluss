@@ -25,7 +25,7 @@ use crate::record::ScanRecord;
 use crate::row::column_vector::TypedBatch;
 use crate::row::column_writer::{ColumnWriter, round_up_to_8};
 use crate::row::{ColumnarRow, InternalRow};
-use arrow::array::{Array, ArrayBuilder, ArrayRef, new_null_array};
+use arrow::array::{Array, ArrayBuilder, ArrayRef, AsArray, new_null_array};
 use arrow::{
     array::RecordBatch,
     buffer::Buffer,
@@ -67,6 +67,8 @@ const INITIAL_ROW_CAPACITY: usize = 1024;
 const BUFFER_USAGE_RATIO: f32 = 0.95;
 
 pub(crate) struct MemoryLogRecordsArrowBuilder {
+    logical_schema: SchemaRef,
+    pub(crate) shredding: Option<super::shredding::BatchShredding>,
     base_log_offset: i64,
     schema_id: i32,
     magic: u8,
@@ -360,6 +362,8 @@ impl MemoryLogRecordsArrowBuilder {
         let statistics = stats_index_mapping.map(|mapping| (row_type, mapping));
 
         Ok(MemoryLogRecordsArrowBuilder {
+            logical_schema: schema,
+            shredding: None,
             base_log_offset: BUILDER_DEFAULT_OFFSET,
             schema_id,
             magic,
@@ -466,7 +470,18 @@ impl MemoryLogRecordsArrowBuilder {
 
         // serialize arrow batch
         let mut arrow_batch_bytes = vec![];
-        let table_schema = self.arrow_record_batch_builder.schema();
+        let record_batch = self.arrow_record_batch_builder.build_arrow_record_batch()?;
+        let shredded = self
+            .shredding
+            .as_ref()
+            .map(|s| s.apply(&record_batch))
+            .transpose()?
+            .flatten();
+        let physical = shredded.as_ref().unwrap_or(record_batch.as_ref());
+        let table_schema = match &shredded {
+            Some(batch) => Arc::new(super::shredding::wire_schema(&self.logical_schema, batch)),
+            None => self.arrow_record_batch_builder.schema(),
+        };
         let compression_type = self.arrow_compression_info.get_compression_type();
         let write_option =
             IpcWriteOptions::try_with_compression(IpcWriteOptions::default(), compression_type);
@@ -476,10 +491,13 @@ impl MemoryLogRecordsArrowBuilder {
             write_option?,
         )?;
 
-        // get header len
-        let header = writer.get_ref().len();
-        let record_batch = self.arrow_record_batch_builder.build_arrow_record_batch()?;
-        writer.write(record_batch.as_ref())?;
+        // Only a shredded batch carries its physical schema before the IPC body.
+        let header = if shredded.is_some() {
+            0
+        } else {
+            writer.get_ref().len()
+        };
+        writer.write(physical)?;
         // get real arrow batch bytes (metadata + body, potentially compressed)
         let real_arrow_batch_bytes = &arrow_batch_bytes[header..];
 
@@ -914,8 +932,9 @@ fn convert_lossless_columns(batch: &RecordBatch, row_type: &RowType) -> Result<R
     }
     let needs_convert = |i: usize, want: &ArrowDataType| {
         let have = batch.column(i).data_type();
-        erase_read_irrelevant(have) != erase_read_irrelevant(want)
-            && is_lossless_encoding_difference(have, want)
+        (expected.field(i).extension_type_name() == Some(VARIANT_EXTENSION) && have != want)
+            || (erase_read_irrelevant(have) != erase_read_irrelevant(want)
+                && is_lossless_encoding_difference(have, want))
     };
     if !expected
         .fields()
@@ -929,7 +948,18 @@ fn convert_lossless_columns(batch: &RecordBatch, row_type: &RowType) -> Result<R
     let mut columns = Vec::with_capacity(batch.num_columns());
     for (i, field) in expected.fields().iter().enumerate() {
         let column = batch.column(i);
-        if needs_convert(i, field.data_type()) {
+        if field.extension_type_name() == Some(VARIANT_EXTENSION)
+            && column.data_type() != field.data_type()
+        {
+            super::variant::validate_storage(batch.schema_ref().field(i))?;
+            let ArrowDataType::Struct(children) = field.data_type() else {
+                unreachable!()
+            };
+            columns.push(super::variant::restore_column(
+                column.as_struct(),
+                children,
+            )?);
+        } else if needs_convert(i, field.data_type()) {
             // Cast to a nullable version of the target: casting straight to a
             // NOT NULL nested type fails inside Arrow, and `check_not_null`
             // gives a better message for the same mistake a moment later.
@@ -953,6 +983,13 @@ fn convert_lossless_columns(batch: &RecordBatch, row_type: &RowType) -> Result<R
         )),
         columns,
     )?)
+}
+
+/// Locally built V0/V1 batches do not carry the server's V2 leader epoch.
+pub(crate) fn update_log_crc(bytes: &mut [u8]) {
+    debug_assert!(bytes[MAGIC_OFFSET] < LOG_MAGIC_VALUE_V2);
+    let crc = crc32c(&bytes[SCHEMA_ID_OFFSET..]);
+    bytes[CRC_OFFSET..SCHEMA_ID_OFFSET].copy_from_slice(&crc.to_le_bytes());
 }
 
 /// The fixed fields of a log record batch header.
@@ -2008,6 +2045,101 @@ mod tests {
             Arc::new(arrow::array::Int64Array::from(vec![1_i64, 2_i64])),
         );
         assert_rejects_null_in_not_null(&row_type, &poison, &ok_batch);
+    }
+
+    #[test]
+    fn invalid_variant_does_not_advance_sibling_builders() -> Result<()> {
+        use crate::row::{GenericRow, Variant};
+        use arrow::array::Int32Array;
+        let row_type = RowType::with_data_types(vec![DataTypes::int(), DataTypes::variant()]);
+        let mut builder = RowAppendRecordBatchBuilder::new(&row_type)?;
+        let mut row = GenericRow::new(2);
+        row.set_field(0, 1);
+        row.set_field(1, Variant::from_json("null")?);
+        builder.append(&row)?;
+
+        let dict: &[u8] = &[17, 0, 0];
+        let trailing: &[u8] = &[0, 0];
+        assert!(Variant::new(dict, trailing).is_err());
+        row.set_field(0, 2);
+        row.set_field(
+            1,
+            Variant {
+                metadata: dict.into(),
+                value: trailing.into(),
+            },
+        );
+        assert!(builder.append(&row).is_err());
+        row.set_field(0, 3);
+        row.set_field(1, Variant::from_json("42")?);
+        builder.append(&row)?;
+        let batch = builder.build_arrow_record_batch()?;
+        assert_eq!(batch.column(0).as_ref(), &Int32Array::from(vec![1, 3]));
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_variant_accepts_named_children_in_either_order() -> Result<()> {
+        use arrow::array::{BinaryArray, StructArray};
+        let ty = DataTypes::variant();
+        let row = RowType::new(vec![DataTypes::field("v", ty.clone())]);
+        let schema = to_arrow_schema(&row)?;
+        let ArrowDataType::Struct(fields) = schema.field(0).data_type() else {
+            unreachable!()
+        };
+        let children = vec![fields[1].clone(), fields[0].clone()].into();
+        let storage = StructArray::new(
+            children,
+            vec![
+                Arc::new(BinaryArray::from(vec![&[12, 42][..]])),
+                Arc::new(BinaryArray::from(vec![&[17, 0, 0][..]])),
+            ],
+            None,
+        );
+        let field = schema
+            .field(0)
+            .clone()
+            .with_data_type(storage.data_type().clone());
+        assert_eq!(from_arrow_field(&field)?, ty);
+        let batch = RecordBatch::try_new(
+            Arc::new(arrow_schema::Schema::new(vec![field])),
+            vec![Arc::new(storage)],
+        )?;
+        let batch = prepare_append_record_batch(&batch, &row)?;
+        assert_eq!(
+            batch
+                .column(0)
+                .as_struct()
+                .column(1)
+                .as_binary::<i32>()
+                .value(0),
+            &[12, 42]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn prebuilt_variant_rejects_incomplete_or_invalid_values_before_append() -> Result<()> {
+        use arrow::array::BinaryArray;
+        let row = RowType::new(vec![DataField::new("v", DataTypes::variant(), None)]);
+        let mut builder = PrebuiltRecordBatchBuilder::new(row);
+        let batch = |dict: &[u8], value: Option<&[u8]>| {
+            let column = StructArray::from(vec![
+                (
+                    Arc::new(Field::new("metadata", ArrowDataType::Binary, false)),
+                    Arc::new(BinaryArray::from(vec![dict])) as ArrayRef,
+                ),
+                (
+                    Arc::new(Field::new("value", ArrowDataType::Binary, true)),
+                    Arc::new(BinaryArray::from(vec![value])) as ArrayRef,
+                ),
+            ]);
+            Arc::new(single_col_batch("v", Arc::new(column)))
+        };
+        assert!(builder.append_batch(batch(&[17, 0, 0], None)).is_err());
+        assert!(builder.append_batch(batch(&[17, 1], Some(&[0]))).is_err());
+        assert!(builder.append_batch(batch(&[17, 0, 0], Some(&[0])))?);
+        Ok(())
     }
 
     #[test]

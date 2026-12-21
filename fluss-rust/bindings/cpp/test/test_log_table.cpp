@@ -2013,10 +2013,13 @@ TEST(VariantViewTest, DistinguishesInvalidInputFromMissingField) {
     EXPECT_FALSE(valid.View().GetField("missing"));
 }
 
-TEST_F(LogTableTest, NestedVariantAllowsScansButRejectsWrites) {
-    fluss::TablePath path("fluss", "test_nested_variant_read_only");
+TEST_F(LogTableTest, VariantProjectionRetainsEncodedValues) {
+    fluss::TablePath path("fluss", "test_variant_projection_cpp");
+    auto item = DataType::Map(DataType::Int(), DataType::Variant());
     auto schema = fluss::Schema::NewBuilder()
-                      .AddColumn("items", DataType::Array(DataType::Variant()))
+                      .AddColumn("payload", DataType::Variant())
+                      .AddColumn("items", DataType::Array(item))
+                      .AddColumn("payload:x", DataType::Int())
                       .Build();
     auto descriptor = fluss::TableDescriptor::NewBuilder()
                           .SetSchema(schema)
@@ -2028,19 +2031,82 @@ TEST_F(LogTableTest, NestedVariantAllowsScansButRejectsWrites) {
     ASSERT_OK(connection().GetTable(path, table));
     fluss::TableInfo info;
     ASSERT_OK(admin().GetTableInfo(path, info));
-    const auto& items = info.schema.columns.at(0).data_type;
+    const auto& items = info.schema.columns.at(1).data_type;
     ASSERT_NE(items.element_type(), nullptr);
-    EXPECT_EQ(items.element_type()->id(), fluss::TypeId::Variant);
-    fluss::LogScanner scanner;
-    ASSERT_OK(table.NewScan().CreateLogScanner(scanner));
+    ASSERT_NE(items.element_type()->value_type(), nullptr);
+    EXPECT_EQ(items.element_type()->value_type()->id(), fluss::TypeId::Variant);
     fluss::AppendWriter writer;
-    auto result = table.NewAppend().CreateWriter(writer);
-    EXPECT_FALSE(result.Ok());
-    EXPECT_NE(result.error_message.find("VARIANT"), std::string::npos);
+    ASSERT_OK(table.NewAppend().CreateWriter(writer));
+    auto row = table.NewRow();
+    {
+        auto payload = fluss::Variant::FromJson(
+            R"({"x":"42","list":[null,{"id":7}],"ts":"9999-12-31 00:00:00.123456789"})");
+        row.SetInt32(2, 99);
+        row.Set("payload", payload.View());
+        fluss::MapWriter map(1, DataType::Int(), DataType::Variant());
+        map.SetKeyInt32(7);
+        map.SetValueVariant(payload.View());
+        map.Commit();
+        fluss::ArrayWriter array(1, item);
+        array.SetMap(0, std::move(map));
+        row.SetArray(1, std::move(array));
+    }
+    fluss::WriteResult ack;
+    ASSERT_OK(writer.Append(row, ack));
+    ASSERT_OK(writer.Flush());
+    ASSERT_OK(ack.Wait());
+
+    std::vector<fluss::RowView> rows;
+    {
+        auto scan = table.NewScan();
+        scan.ProjectByName({"items", "payload:x"});
+        fluss::LogScanner scanner;
+        ASSERT_OK(scan.CreateLogScanner(scanner));
+        ASSERT_OK(scanner.Subscribe(0, 0));
+        fluss_test::PollRecords(scanner, 1, [](const fluss::ScanRecord& r) { return r.row; }, rows);
+    }
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows[0].GetInt32("payload:x"), 99);
+    using fluss::ScanProjection;
+    {
+        auto scan = table.NewScan();
+        scan.ProjectFields(
+            {ScanProjection::Column("payload:x"), ScanProjection::VariantField("payload", "x"),
+             ScanProjection::VariantField("payload", "ts", DataType::TimestampLtz(9)),
+             ScanProjection::VariantField("payload", "x", DataType::Int())});
+        fluss::LogScanner scanner;
+        ASSERT_OK(scan.CreateLogScanner(scanner));
+        ASSERT_OK(scanner.Subscribe(0, 0));
+        std::vector<fluss::RowView> projected;
+        fluss_test::PollRecords(
+            scanner, 1, [](const fluss::ScanRecord& r) { return r.row; }, projected);
+        ASSERT_EQ(projected.size(), 1u);
+        EXPECT_EQ(projected[0].GetInt32(0), 99);
+        EXPECT_EQ(projected[0].GetVariant(1).ToJson(), R"("42")");
+        auto ts = projected[0].GetTimestamp(2);
+        EXPECT_EQ(ts.epoch_millis, 253402214400123LL);
+        EXPECT_EQ(ts.nano_of_millisecond, 456789);
+        EXPECT_EQ(projected[0].GetInt32(3), 42);
+    }
+    std::optional<fluss::Variant> list;
+    {
+        auto nested = rows[0].GetValue("items").At(0).ValueAt(0);
+        rows.clear();
+        EXPECT_FALSE(nested.GetVariant().GetField("missing"));
+        list = nested.GetVariant().GetField("list");
+    }
+    ASSERT_TRUE(list);
+    auto first = list->View().GetElement(0);
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->ToJson(), "null");
+    auto second = list->View().GetElement(1);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->ToJson(), R"({"id":7})");
+    EXPECT_FALSE(list->View().GetElement(2));
     ASSERT_OK(admin().DropTable(path, false));
 }
 
-TEST_F(LogTableTest, CompactedLogScanRejectsWrites) {
+TEST_F(LogTableTest, CompactedLogScanReadsAppendedRows) {
     fluss::TablePath path("fluss", "test_compacted_log_scan");
     auto schema = fluss::Schema::NewBuilder().AddColumn("id", DataType::Int()).Build();
     auto descriptor = fluss::TableDescriptor::NewBuilder()
@@ -2055,9 +2121,18 @@ TEST_F(LogTableTest, CompactedLogScanRejectsWrites) {
     fluss::LogScanner scanner;
     ASSERT_OK(table.NewScan().CreateLogScanner(scanner));
     fluss::AppendWriter writer;
-    auto result = table.NewAppend().CreateWriter(writer);
-    EXPECT_FALSE(result.Ok());
-    EXPECT_NE(result.error_message.find("COMPACTED"), std::string::npos);
+    ASSERT_OK(table.NewAppend().CreateWriter(writer));
+    auto row = table.NewRow();
+    row.SetInt32(0, 42);
+    fluss::WriteResult ack;
+    ASSERT_OK(writer.Append(row, ack));
+    ASSERT_OK(writer.Flush());
+    ASSERT_OK(ack.Wait());
+    ASSERT_OK(scanner.Subscribe(0, 0));
+    std::vector<int32_t> ids;
+    fluss_test::PollRecords(
+        scanner, 1, [](const fluss::ScanRecord& r) { return r.row.GetInt32(0); }, ids);
+    ASSERT_EQ(ids, std::vector<int32_t>{42});
     ASSERT_OK(admin().DropTable(path, false));
 }
 

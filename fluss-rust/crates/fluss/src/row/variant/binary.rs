@@ -117,6 +117,12 @@ impl<'a> Container<'a> {
         Ok(result)
     }
 
+    pub(crate) fn is_canonical(&self, tag: u8, entries: &[(&str, u32, &[u8])]) -> bool {
+        self.ends.is_none()
+            && entries.windows(2).all(|w| w[0].0 < w[1].0)
+            && tag == object_header(entries, self.payload.len())
+    }
+
     fn offset(&self, i: usize) -> usize {
         uint(&self.offsets[i * self.width..(i + 1) * self.width])
     }

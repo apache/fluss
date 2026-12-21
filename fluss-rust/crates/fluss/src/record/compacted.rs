@@ -16,15 +16,82 @@
 // under the License.
 
 use super::{BatchChangeTypes, ChangeType, RowAppendRecordBatchBuilder};
+use crate::client::LogWriteRecord;
 use crate::error::{Error, Result};
-use crate::metadata::RowType;
+use crate::metadata::{KvFormat, RowType};
 use crate::row::compacted::calculate_bit_set_width_in_bytes;
-use crate::row::{CompactedRowDecoder, ProjectedRow, RowDecoder};
+use crate::row::encode::{RowEncoder, RowEncoderFactory};
+use crate::row::field_getter::FieldGetter;
+use crate::row::{ColumnarRow, CompactedRowDecoder, InternalRow, ProjectedRow, RowDecoder};
 use arrow::array::RecordBatch;
-use bytes::Buf;
+use bytes::{Buf, BufMut};
+use parking_lot::Mutex;
 use std::sync::Arc;
 
 /// Each Java CompactedLogRecord stores [size after length: i32 LE][change type: u8][row].
+/// Encode before enqueueing so memory admission includes every row in a routed Arrow batch.
+pub(crate) struct CompactedLogEncoder {
+    source: Arc<RowType>,
+    getters: Box<[FieldGetter]>,
+    encoder: Mutex<Box<dyn RowEncoder>>,
+}
+
+pub(crate) struct CompactedLogRows {
+    pub data: Vec<u8>,
+    pub count: i32,
+}
+
+impl CompactedLogEncoder {
+    pub fn new(source: &RowType) -> Result<Self> {
+        Ok(Self {
+            source: Arc::new(source.clone()),
+            getters: FieldGetter::create_field_getters(source),
+            encoder: Mutex::new(Box::new(RowEncoderFactory::create(
+                KvFormat::COMPACTED,
+                source.clone(),
+            )?)),
+        })
+    }
+
+    pub fn encode(&self, record: &LogWriteRecord) -> Result<CompactedLogRows> {
+        let mut data = Vec::new();
+        let mut encoder = self.encoder.lock();
+        let mut append = |row: &dyn InternalRow| -> Result<()> {
+            encoder.start_new_row()?;
+            for (pos, getter) in self.getters.iter().enumerate() {
+                encoder.encode_field(pos, getter.get_field(row)?)?;
+            }
+            let row = encoder.finish_row()?;
+            let size = i32::try_from(row.len() + 1).map_err(|_| Error::IllegalArgument {
+                message: "COMPACTED log record is too large".into(),
+            })?;
+            data.put_i32_le(size);
+            data.put_u8(ChangeType::AppendOnly.to_byte_value());
+            data.extend_from_slice(&row);
+            Ok(())
+        };
+        let count = match record {
+            LogWriteRecord::InternalRow(row) => {
+                append(*row)?;
+                1
+            }
+            LogWriteRecord::RecordBatch(batch) => {
+                let count =
+                    i32::try_from(batch.num_rows()).map_err(|_| Error::IllegalArgument {
+                        message: "Too many rows in COMPACTED log batch".into(),
+                    })?;
+                let mut row = ColumnarRow::new(batch.clone(), self.source.clone(), 0, None)?;
+                for i in 0..batch.num_rows() {
+                    row.set_row_id(i);
+                    append(&row)?;
+                }
+                count
+            }
+        };
+        Ok(CompactedLogRows { data, count })
+    }
+}
+
 pub(crate) struct CompactedLogDecoder {
     decoder: CompactedRowDecoder,
     bitmap_len: usize,

@@ -52,6 +52,7 @@ pub struct WriteRecord<'a> {
     bucket_key: Option<Bytes>,
     schema_id: i32,
     write_format: WriteFormat,
+    compacted: Option<crate::record::CompactedLogRows>,
     table_info: Arc<TableInfo>,
     /// Optional deadline bounding the buffer-memory wait during append. `None`
     /// falls back to the writer's configured buffer wait timeout.
@@ -59,6 +60,17 @@ pub struct WriteRecord<'a> {
 }
 
 impl<'a> WriteRecord<'a> {
+    pub(crate) fn encode_log(
+        mut self,
+        encoder: Option<&crate::record::CompactedLogEncoder>,
+    ) -> crate::error::Result<Self> {
+        if let (Some(encoder), Record::Log(log)) = (encoder, &self.record) {
+            self.compacted = Some(encoder.encode(log)?);
+            self.write_format = WriteFormat::CompactedLog;
+        }
+        Ok(self)
+    }
+
     pub fn record(&self) -> &Record<'a> {
         &self.record
     }
@@ -79,7 +91,9 @@ impl<'a> WriteRecord<'a> {
                 );
                 crate::record::kv::RECORD_BATCH_HEADER_SIZE + record_size
             }
-            Record::Log(_) => 0, // Arrow batches use record count, not byte size
+            Record::Log(_) => self.compacted.as_ref().map_or(0, |rows| {
+                crate::record::RECORD_BATCH_HEADER_SIZE + rows.data.len()
+            }),
         }
     }
 }
@@ -143,6 +157,7 @@ impl<'a> WriteRecord<'a> {
         Self {
             table_info,
             record: Record::Log(LogWriteRecord::InternalRow(row)),
+            compacted: None,
             physical_table_path,
             bucket_key: None,
             schema_id,
@@ -160,6 +175,7 @@ impl<'a> WriteRecord<'a> {
         Self {
             table_info,
             record: Record::Log(LogWriteRecord::RecordBatch(Arc::new(row))),
+            compacted: None,
             physical_table_path,
             bucket_key: None,
             schema_id,
@@ -196,6 +212,7 @@ impl<'a> WriteRecord<'a> {
         Self {
             table_info,
             record: Record::Kv(KvWriteRecord::new(key, target_columns, row_bytes)),
+            compacted: None,
             physical_table_path,
             bucket_key,
             schema_id,
