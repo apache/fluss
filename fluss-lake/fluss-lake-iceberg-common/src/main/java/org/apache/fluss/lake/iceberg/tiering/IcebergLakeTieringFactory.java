@@ -17,6 +17,7 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.lake.committer.CommitterInitContext;
 import org.apache.fluss.lake.committer.LakeCommitter;
@@ -77,8 +78,26 @@ public class IcebergLakeTieringFactory
     @Override
     public LakeCommitter<IcebergWriteResult, IcebergCommittable> createLakeCommitter(
             CommitterInitContext committerInitContext) throws IOException {
-        return new IcebergLakeCommitter(
-                icebergCatalogProvider, committerInitContext.tableInfo().getLakeTablePath());
+        TableInfo info = committerInitContext.tableInfo();
+        boolean deletionVectors =
+                info.getProperties().get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
+        boolean autoExpire =
+                deletionVectors
+                        && (info.getTableConfig().isDataLakeAutoExpireSnapshot()
+                                || committerInitContext
+                                        .lakeTieringConfig()
+                                        .get(ConfigOptions.LAKE_TIERING_AUTO_EXPIRE_SNAPSHOT));
+        Catalog catalog = icebergCatalogProvider.get();
+        try {
+            Table table = catalog.loadTable(toIceberg(info.getLakeTablePath()));
+            return new IcebergLakeCommitter(catalog, table, deletionVectors, autoExpire);
+        } catch (RuntimeException e) {
+            if (catalog instanceof AutoCloseable) {
+                IOUtils.closeQuietly((AutoCloseable) catalog, "iceberg-catalog-committer");
+            }
+            throw new IOException(
+                    "Failed to get table " + info.getLakeTablePath() + " in Iceberg.", e);
+        }
     }
 
     @Override

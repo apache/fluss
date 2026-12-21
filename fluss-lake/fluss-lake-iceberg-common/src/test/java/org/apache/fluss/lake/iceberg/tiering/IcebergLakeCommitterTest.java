@@ -34,23 +34,16 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
-import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
-import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
-import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
-import org.apache.iceberg.hadoop.HadoopCatalog;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.io.FileIO;
-import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,6 +58,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Set;
 
+import static org.apache.fluss.lake.iceberg.testutils.IcebergTestUtils.interceptCommit;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.metadata.TableDescriptor.BUCKET_COLUMN_NAME;
 import static org.apache.fluss.metadata.TableDescriptor.OFFSET_COLUMN_NAME;
@@ -78,12 +72,11 @@ class IcebergLakeCommitterTest {
     private static final int BUCKET = 0;
 
     private @TempDir File tempWarehouseDir;
-    private Configuration configuration;
     private Catalog icebergCatalog;
 
     @BeforeEach
     void beforeEach() {
-        configuration = new Configuration();
+        Configuration configuration = new Configuration();
         configuration.setString("warehouse", "file://" + tempWarehouseDir);
         configuration.setString("type", "hadoop");
         configuration.setString("name", "test");
@@ -92,16 +85,22 @@ class IcebergLakeCommitterTest {
 
     @Test
     void testRewriteKeepsAddedFilesWhenCommitStateUnknown() throws Exception {
-        // The commit reaches the catalog, but its response is lost, as with a REST 5xx/timeout.
-        CommitFailureInjectingCatalog failingCatalog =
-                newFailingCatalog(
-                        new CommitStateUnknownException(new IOException("response lost")), true);
         Table table = createTableWithSmallFiles();
+        Table lostResponse =
+                interceptCommit(
+                        table,
+                        (snapshot, commit) -> {
+                            commit.run();
+                            if (DataOperations.REPLACE.equals(snapshot.operation())) {
+                                throw new CommitStateUnknownException(
+                                        new IOException("response lost"));
+                            }
+                        });
         long rowsBefore = countRows(table);
         long snapshotBefore = table.currentSnapshot().snapshotId();
         RewriteDataFileResult rewrite = planRewrite(table);
 
-        LakeCommitResult result = commitRewrites(failingCatalog, rewrite);
+        LakeCommitResult result = commitRewrites(lostResponse, rewrite);
 
         // The rewrite snapshot is live, so the files it added must survive.
         Set<String> added = locationsOf(rewrite.addedDataFiles());
@@ -114,15 +113,22 @@ class IcebergLakeCommitterTest {
 
     @Test
     void testRewriteDeletesAddedFilesWhenCommitFailed() throws Exception {
-        CommitFailureInjectingCatalog failingCatalog =
-                newFailingCatalog(new CommitFailedException("conflicting commit"), false);
         Table table = createTableWithSmallFiles();
+        Table rejected =
+                interceptCommit(
+                        table,
+                        (snapshot, commit) -> {
+                            if (DataOperations.REPLACE.equals(snapshot.operation())) {
+                                throw new CommitFailedException("conflicting commit");
+                            }
+                            commit.run();
+                        });
         long rowsBefore = countRows(table);
         long snapshotBefore = table.currentSnapshot().snapshotId();
         Set<String> filesBefore = currentDataFiles(table);
         RewriteDataFileResult rewrite = planRewrite(table);
 
-        LakeCommitResult result = commitRewrites(failingCatalog, rewrite);
+        LakeCommitResult result = commitRewrites(rejected, rewrite);
 
         // The commit definitely failed, so the added files are orphans and are removed.
         Set<String> added = locationsOf(rewrite.addedDataFiles());
@@ -146,7 +152,7 @@ class IcebergLakeCommitterTest {
         long snapshotBefore = table.currentSnapshot().snapshotId();
         Set<String> filesBefore = currentDataFiles(table);
 
-        LakeCommitResult result = commitRewrites(icebergCatalog, rewrite);
+        LakeCommitResult result = commitRewrites(table, rewrite);
 
         Set<String> added = locationsOf(rewrite.addedDataFiles());
         assertThat(added).isNotEmpty().noneMatch(location -> exists(table, location));
@@ -168,7 +174,7 @@ class IcebergLakeCommitterTest {
         Set<String> filesBefore = currentDataFiles(table);
 
         // Rewrites planned from different snapshots are rejected before the commit is sent.
-        LakeCommitResult result = commitRewrites(icebergCatalog, first, second);
+        LakeCommitResult result = commitRewrites(table, first, second);
 
         Set<String> added = locationsOf(first.addedDataFiles());
         added.addAll(locationsOf(second.addedDataFiles()));
@@ -180,20 +186,14 @@ class IcebergLakeCommitterTest {
     }
 
     /** Commits a tiering round that carries no new data but the given rewrites. */
-    private LakeCommitResult commitRewrites(Catalog catalog, RewriteDataFileResult... rewrites)
+    private LakeCommitResult commitRewrites(Table table, RewriteDataFileResult... rewrites)
             throws Exception {
-        IcebergCatalogProvider provider =
-                new IcebergCatalogProvider(configuration) {
-                    @Override
-                    public Catalog get() {
-                        return catalog;
-                    }
-                };
         IcebergCommittable.Builder committable = IcebergCommittable.builder();
         for (RewriteDataFileResult rewrite : rewrites) {
             committable.addRewriteDataFileResult(rewrite);
         }
-        try (IcebergLakeCommitter committer = new IcebergLakeCommitter(provider, TABLE_PATH)) {
+        try (IcebergLakeCommitter committer =
+                new IcebergLakeCommitter(icebergCatalog, table, false, false)) {
             return committer.commit(
                     committable.build(),
                     new CommitContext(Collections.emptyMap(), Collections.emptyMap()));
@@ -210,15 +210,6 @@ class IcebergLakeCommitterTest {
         Snapshot dataCommit = table.snapshot(result.getCommittedSnapshotId());
         assertThat(dataCommit.operation()).isEqualTo(DataOperations.APPEND);
         assertThat(dataCommit.parentId()).isEqualTo(parentSnapshotId);
-    }
-
-    private CommitFailureInjectingCatalog newFailingCatalog(
-            RuntimeException failure, boolean applyCommitBeforeFailing) {
-        CommitFailureInjectingCatalog catalog =
-                new CommitFailureInjectingCatalog(failure, applyCommitBeforeFailing);
-        catalog.setConf(new org.apache.hadoop.conf.Configuration());
-        catalog.initialize("test", configuration.toMap());
-        return catalog;
     }
 
     private Table createTableWithSmallFiles() throws Exception {
@@ -302,93 +293,5 @@ class IcebergLakeCommitterTest {
             }
         }
         return count;
-    }
-
-    /**
-     * A Hadoop catalog whose tables fail every rewrite (replace) commit with the given exception,
-     * optionally after the commit was applied, as when the catalog commits but the client never
-     * sees the response. Other commits succeed.
-     */
-    private static class CommitFailureInjectingCatalog extends HadoopCatalog {
-
-        private final RuntimeException failure;
-        private final boolean applyCommitBeforeFailing;
-
-        CommitFailureInjectingCatalog(RuntimeException failure, boolean applyCommitBeforeFailing) {
-            this.failure = failure;
-            this.applyCommitBeforeFailing = applyCommitBeforeFailing;
-        }
-
-        @Override
-        protected TableOperations newTableOps(TableIdentifier identifier) {
-            return new FailingCommitTableOperations(super.newTableOps(identifier));
-        }
-
-        private class FailingCommitTableOperations implements TableOperations {
-
-            private final TableOperations delegate;
-
-            FailingCommitTableOperations(TableOperations delegate) {
-                this.delegate = delegate;
-            }
-
-            @Override
-            public void commit(TableMetadata base, TableMetadata metadata) {
-                Snapshot snapshot = metadata.currentSnapshot();
-                if (snapshot == null || !DataOperations.REPLACE.equals(snapshot.operation())) {
-                    delegate.commit(base, metadata);
-                    return;
-                }
-                if (applyCommitBeforeFailing) {
-                    delegate.commit(base, metadata);
-                }
-                throw failure;
-            }
-
-            @Override
-            public TableMetadata current() {
-                return delegate.current();
-            }
-
-            @Override
-            public TableMetadata refresh() {
-                return delegate.refresh();
-            }
-
-            @Override
-            public FileIO io() {
-                return delegate.io();
-            }
-
-            @Override
-            public EncryptionManager encryption() {
-                return delegate.encryption();
-            }
-
-            @Override
-            public String metadataFileLocation(String fileName) {
-                return delegate.metadataFileLocation(fileName);
-            }
-
-            @Override
-            public LocationProvider locationProvider() {
-                return delegate.locationProvider();
-            }
-
-            @Override
-            public TableOperations temp(TableMetadata uncommittedMetadata) {
-                return delegate.temp(uncommittedMetadata);
-            }
-
-            @Override
-            public long newSnapshotId() {
-                return delegate.newSnapshotId();
-            }
-
-            @Override
-            public boolean requireStrictCleanup() {
-                return delegate.requireStrictCleanup();
-            }
-        }
     }
 }

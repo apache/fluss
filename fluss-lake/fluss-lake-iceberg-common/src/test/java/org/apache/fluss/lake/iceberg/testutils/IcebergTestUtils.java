@@ -19,10 +19,18 @@ package org.apache.fluss.lake.iceberg.testutils;
 
 import org.apache.fluss.lake.iceberg.utils.IcebergPartitionSpecUtils;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.types.Types;
+
+import java.util.function.BiConsumer;
 
 import static org.apache.fluss.metadata.TableDescriptor.BUCKET_COLUMN_NAME;
 import static org.apache.fluss.metadata.TableDescriptor.OFFSET_COLUMN_NAME;
@@ -83,5 +91,34 @@ public class IcebergTestUtils {
         table.refresh();
         table.replaceSortOrder().asc(OFFSET_COLUMN_NAME).commit();
         table.refresh();
+    }
+
+    /** Intercepts a catalog commit with the pending snapshot and the actual commit action. */
+    public static Table interceptCommit(Table table, BiConsumer<Snapshot, Runnable> interceptor) {
+        TableOperations ops = ((HasTableOperations) table).operations();
+        TableOperations intercepting =
+                new StaticTableOperations(ops.current(), ops.io()) {
+                    @Override
+                    public TableMetadata refresh() {
+                        return ops.refresh();
+                    }
+
+                    @Override
+                    public TableMetadata current() {
+                        return ops.current();
+                    }
+
+                    @Override
+                    public TableOperations temp(TableMetadata metadata) {
+                        return ops.temp(metadata);
+                    }
+
+                    @Override
+                    public void commit(TableMetadata base, TableMetadata update) {
+                        interceptor.accept(
+                                update.currentSnapshot(), () -> ops.commit(base, update));
+                    }
+                };
+        return new BaseTable(intercepting, table.name());
     }
 }
