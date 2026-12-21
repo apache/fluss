@@ -161,7 +161,9 @@ public final class Schema implements Serializable {
     }
 
     /** Returns a copy of this schema without the named indexes. */
+    @Internal
     public Schema withoutIndexes(Collection<String> indexNames) {
+        checkNotNull(indexNames, "indexNames");
         Builder builder = Schema.newBuilder().fromSchema(this);
         builder.indexes.removeIf(index -> indexNames.contains(index.getIndexName()));
         return builder.build();
