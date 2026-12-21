@@ -37,11 +37,8 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.TooManyPartitionsException;
 import org.apache.fluss.exception.UnknownWriterIdException;
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
@@ -60,7 +57,6 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
-import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.ManualClock;
@@ -96,6 +92,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.apache.fluss.client.write.PartitionedTableTestUtils.createHistoricalTableInfo;
+import static org.apache.fluss.client.write.PartitionedTableTestUtils.createPartitionedTableInfo;
+import static org.apache.fluss.client.write.PartitionedTableTestUtils.partitionedCluster;
 import static org.apache.fluss.record.LogRecordBatchFormat.NO_WRITER_ID;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
@@ -173,12 +172,12 @@ final class SenderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testReroutesWriteAfterExplicitMissingPartitionResponse(boolean historicalCountKnown)
-            throws Exception {
+    @CsvSource({"false, false", "true, false", "true, true"})
+    void testReroutesWriteAfterExplicitMissingPartitionResponse(
+            boolean historicalCountKnown, boolean partitionRecreated) throws Exception {
         sender.destroyResources();
         TableInfo tableInfo = createHistoricalTableInfo();
-        PhysicalTablePath originalPath = PhysicalTablePath.of(tableInfo.getTablePath(), "20990101");
+        PhysicalTablePath originalPath = PhysicalTablePath.of(tableInfo.getTablePath(), "20000101");
         PhysicalTablePath historicalPath =
                 PhysicalTablePath.of(tableInfo.getTablePath(), HISTORICAL_PARTITION_VALUE);
         TableBucket originalBucket = new TableBucket(tableInfo.getTableId(), 21L, 0);
@@ -208,6 +207,12 @@ final class SenderTest {
                 appendKvRecord(tableInfo, originalPath, 1, metadataUpdater.getCluster());
         // Send the first attempt to the original partition.
         sender.runOnce();
+        assertThat(idempotenceManager.inflightBatchSize(originalBucket)).isOne();
+
+        if (partitionRecreated) {
+            // A later append sees a re-created partition while the first request is in flight.
+            accumulator.routeWritesTo(tableInfo, originalPath, originalPath, 23L);
+        }
 
         TestTabletServerGateway gateway = node1Gateway();
         // The explicit rejection re-enqueues the batch and invalidates the original metadata.
@@ -351,14 +356,7 @@ final class SenderTest {
             if (kv) {
                 results.add(appendKvRecord(info, original, 1, metadataUpdater.getCluster()));
             } else {
-                CompletableFuture<Exception> result = new CompletableFuture<>();
-                results.add(result);
-                bucketAssigner.setBucketId(0);
-                accumulator.append(
-                        WriteRecord.forArrowAppend(
-                                info, original, row(1, original.getPartitionName()), null),
-                        (tb, offset, error) -> result.complete(error),
-                        metadataUpdater.getCluster());
+                results.add(appendHistoricalLogRecord(info, original));
             }
         }
         sender.runOnce();
@@ -907,7 +905,8 @@ final class SenderTest {
                                 false,
                                 MAX_INFLIGHT_REQUEST_PER_BUCKET,
                                 metadataUpdater.newRandomTabletServerClient(),
-                                metadataUpdater),
+                                metadataUpdater,
+                                false),
                         maxRetries,
                         0);
         // do a successful retry.
@@ -1359,156 +1358,189 @@ final class SenderTest {
         assertThat(sender1.numOfInFlightBatches(tb1)).isEqualTo(0);
     }
 
+    private long acknowledgeFirstRecord(IdempotenceManager manager) throws Exception {
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 0);
+        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0, 1));
+        assertThat(first).isCompletedWithValue(null);
+        return manager.writerId();
+    }
+
+    private void rejectSequence(int sequence, int requestIndex) {
+        finishIdempotentProduceLogRequest(
+                sequence,
+                tb1,
+                requestIndex,
+                createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
+    }
+
+    private long writerIdInRequest() {
+        ProduceLogRequest request = (ProduceLogRequest) getRequest(tb1, 0);
+        return getProduceLogRecords(request, tb1).batchIterator().next().writerId();
+    }
+
+    private IdempotenceManager startIdempotentSender(boolean recover) {
+        sender.destroyResources();
+        IdempotenceManager manager = createIdempotenceManager(true, recover);
+        sender = setupWithIdempotenceState(manager);
+        return manager;
+    }
+
+    private CompletableFuture<Exception> sendLogRecord(TableBucket bucket, int value)
+            throws Exception {
+        CompletableFuture<Exception> result = new CompletableFuture<>();
+        appendToAccumulator(bucket, row(value, "a"), (tb, offset, error) -> result.complete(error));
+        sender.runOnce();
+        return result;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "true, true", "true, false"})
+    void testSequenceRejectionAfterAcknowledgedSuccessor(boolean recover, boolean retry)
+            throws Exception {
+        IdempotenceManager manager = startIdempotentSender(recover);
+        long oldWriterId = acknowledgeFirstRecord(manager);
+        CompletableFuture<Exception> pending = sendLogRecord(tb1, 1);
+        // Five subsequent writes evict seq1 from the server's duplicate history.
+        for (int sequence = 2; sequence <= 6; sequence++) {
+            CompletableFuture<Exception> later = sendLogRecord(tb1, sequence);
+            finishIdempotentProduceLogRequest(
+                    sequence, tb1, 1, createProduceLogResponse(tb1, sequence, sequence + 1));
+            assertThat(later).isCompletedWithValue(null);
+        }
+        if (retry) {
+            finishIdempotentProduceLogRequest(
+                    1, tb1, 0, createProduceLogResponse(tb1, Errors.REQUEST_TIME_OUT));
+            sender.runOnce();
+        }
+        rejectSequence(1, 0);
+        if (recover) {
+            assertThat(pending.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
+            assertThat(sender.getFatalError()).isInstanceOf(OutOfOrderSequenceException.class);
+        } else {
+            assertThat(pending).isCompletedWithValue(null);
+        }
+        assertThat(sender.numOfInFlightBatches(tb1)).isZero();
+        assertThat(manager.writerId()).isEqualTo(oldWriterId);
+        assertThat(manager.lastAckedBatchSequence(tb1)).contains(6);
+        assertThat(accumulator.hasIncomplete()).isFalse();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, true", "true, true", "true, false"})
+    void testRetryReorderedBatchesUnderOriginalWriter(boolean recover, boolean ackFirst)
+            throws Exception {
+        IdempotenceManager manager = startIdempotentSender(recover);
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 0);
+        CompletableFuture<Exception> second = sendLogRecord(tb1, 1);
+        long oldWriterId = manager.writerId();
+        if (!ackFirst) {
+            rejectSequence(1, 1);
+            assertThat(second).isNotDone();
+        }
+        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0, 1));
+        assertThat(first).isCompletedWithValue(null);
+        if (ackFirst) {
+            rejectSequence(1, 0);
+        }
+        sender.runOnce();
+        assertThat(writerIdInRequest()).isEqualTo(oldWriterId);
+        assertThat(second).isNotDone();
+        finishIdempotentProduceLogRequest(1, tb1, 0, createProduceLogResponse(tb1, 1, 2));
+        assertThat(second).isCompletedWithValue(null);
+        assertThat(manager.lastAckedBatchSequence(tb1)).contains(1);
+    }
+
     @Test
     void testRetryAfterResettingInFlightBatchSequence() throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-        assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(0);
-
-        // Send the first ProduceLogRequest.
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
-        // Send the second ProduceLogRequest.
-        CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
-        sender1.runOnce();
-
-        // response 0 with retrievable error which will reEnqueue the batch.
+        IdempotenceManager manager = startIdempotentSender(false);
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
+        CompletableFuture<Exception> second = sendLogRecord(tb1, 2);
         finishIdempotentProduceLogRequest(
                 0, tb1, 0, createProduceLogResponse(tb1, Errors.REQUEST_TIME_OUT));
-        // response 1 with UnknownWriterIdException which will reset writer
         finishIdempotentProduceLogRequest(
                 1, tb1, 0, createProduceLogResponse(tb1, Errors.UNKNOWN_WRITER_ID_EXCEPTION));
-        retry(
-                Duration.ofMinutes(1),
-                () -> { // after response 1 is received, the writer will be reset
-                    assertThat(idempotenceManager.hasInflightBatches(tb1)).isFalse();
-                    assertThat(
-                                    accumulator.getReadyDeque(
-                                            PhysicalTablePath.of(DATA1_TABLE_PATH),
-                                            tb1.getBucket()))
-                            .hasSize(1);
-                    assertThat(
-                                    accumulator
-                                            .getReadyDeque(
-                                                    PhysicalTablePath.of(DATA1_TABLE_PATH),
-                                                    tb1.getBucket())
-                                            .peek()
-                                            .batchSequence())
-                            .isEqualTo(0);
-                });
-        assertThat(future1.isDone()).isFalse();
-        assertThat(future2.isDone()).isTrue();
+        assertThat(manager.isWriterIdValid()).isFalse();
+        assertThat(manager.hasInflightBatches(tb1)).isFalse();
+        assertThat(first).isNotDone();
+        assertThat(second.getNow(null)).isInstanceOf(UnknownWriterIdException.class);
 
-        // resend the first ProduceLogRequest.
-        sender1.runOnce();
-        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
-        sender1.runOnce();
-        assertThat(sender1.numOfInFlightBatches(tb1)).isEqualTo(0);
-        assertThat(future1.isDone()).isTrue();
+        sender.runOnce();
+        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0, 1));
+        assertThat(first).isCompletedWithValue(null);
+        assertThat(sender.numOfInFlightBatches(tb1)).isZero();
     }
 
     @Test
     void testCorrectHandlingOfOutOfOrderResponses() throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
+        IdempotenceManager idempotenceManager = startIdempotentSender(false);
+        sender.runOnce();
         assertThat(idempotenceManager.isWriterIdValid()).isTrue();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(0);
 
-        // Send first ProduceLogRequest.
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
+        CompletableFuture<Exception> future1 = sendLogRecord(tb1, 1);
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
-        // Send second ProduceLogRequest.
-        CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
-        sender1.runOnce();
+        CompletableFuture<Exception> future2 = sendLogRecord(tb1, 1);
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(2);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
         assertThat(future1.isDone()).isFalse();
         assertThat(future2.isDone()).isFalse();
 
-        // first finish second ProduceLogRequest with the out-of-order exception.
         finishIdempotentProduceLogRequest(
                 1, tb1, 1, createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
 
-        sender1.runOnce(); // receive response 1.
+        sender.runOnce(); // receive response 1.
         Deque<WriteBatch> queuedBatches =
                 accumulator.getReadyDeque(PhysicalTablePath.of(DATA1_TABLE_PATH), tb1.getBucket());
 
-        // Make sure that we are queueing the second batch first.
         assertThat(queuedBatches.size()).isEqualTo(1);
         assertThat(queuedBatches.peek().batchSequence()).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
-        // receive response 0
         finishIdempotentProduceLogRequest(
                 0, tb1, 0, createProduceLogResponse(tb1, Errors.REQUEST_TIME_OUT));
-        // Make sure we requeued both batches in the correct order.
         assertThat(queuedBatches.size()).isEqualTo(2);
         assertThat(queuedBatches.peek().batchSequence()).isEqualTo(0);
         assertThat(queuedBatches.peekLast().batchSequence()).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
         assertThat(future1.isDone()).isFalse();
         assertThat(future2.isDone()).isFalse();
-        sender1.runOnce(); // send request 0
-        sender1.runOnce(); // don't do anything, only one inflight allowed once we are retrying.
+        sender.runOnce(); // send request 0
+        sender.runOnce(); // don't do anything, only one inflight allowed once we are retrying.
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
-        // Make sure that the requests are sent in order, even though the previous responses were
-        // not in order.
         finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
-        sender1.runOnce(); // receive response 0.
+        sender.runOnce(); // receive response 0.
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(0));
-        assertThat(future1.isDone()).isTrue();
-        assertThat(future1.get()).isNull();
+        assertThat(future1).isCompletedWithValue(null);
 
-        // send request 1.
         finishIdempotentProduceLogRequest(1, tb1, 0, createProduceLogResponse(tb1, 1L, 2L));
-        sender1.runOnce(); // receive response 1.
+        sender.runOnce(); // receive response 1.
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
-        assertThat(future2.isDone()).isTrue();
-        assertThat(future2.get()).isNull();
+        assertThat(future2).isCompletedWithValue(null);
     }
 
     @Test
     void testCorrectHandlingOfOutOfOrderResponsesWhenSecondSucceeds() throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
+        IdempotenceManager idempotenceManager = startIdempotentSender(false);
+        sender.runOnce();
         assertThat(idempotenceManager.isWriterIdValid()).isTrue();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(0);
 
-        assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(0);
-
-        // Send first ProduceLogRequest.
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
+        CompletableFuture<Exception> future1 = sendLogRecord(tb1, 1);
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
-        // Send second ProduceLogRequest.
-        CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
-        sender1.runOnce();
+        CompletableFuture<Exception> future2 = sendLogRecord(tb1, 1);
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(2);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
         assertThat(future1.isDone()).isFalse();
         assertThat(future2.isDone()).isFalse();
 
-        // first finish second ProduceLogRequest with success.
         finishIdempotentProduceLogRequest(1, tb1, 1, createProduceLogResponse(tb1, 1L, 2L));
-        sender1.runOnce(); // receive response 1
-        assertThat(future2.isDone()).isTrue();
-        assertThat(future2.get()).isNull();
+        sender.runOnce(); // receive response 1
+        assertThat(future2).isCompletedWithValue(null);
         assertThat(future1.isDone()).isFalse();
         Deque<WriteBatch> queuedBatches =
                 accumulator.getReadyDeque(PhysicalTablePath.of(DATA1_TABLE_PATH), tb1.getBucket());
@@ -1516,255 +1548,48 @@ final class SenderTest {
         assertThat(queuedBatches.size()).isEqualTo(0);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
 
-        // then finish second ProduceLogRequest with error.
         finishIdempotentProduceLogRequest(
                 0, tb1, 0, createProduceLogResponse(tb1, Errors.REQUEST_TIME_OUT));
-        // Make sure we requeued both batches in the correct order.
         assertThat(queuedBatches.size()).isEqualTo(1);
         assertThat(queuedBatches.peek().batchSequence()).isEqualTo(0);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
-        sender1.runOnce(); // resend request 1.
+        sender.runOnce(); // resend request 1.
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
 
-        // Make sure we handle the out of order successful responses correctly.
         finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
-        sender1.runOnce(); // receive response 0.
+        sender.runOnce(); // receive response 0.
         assertThat(queuedBatches.size()).isEqualTo(0);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
-        assertThat(future1.isDone()).isTrue();
-        assertThat(future1.get()).isNull();
+        assertThat(future1).isCompletedWithValue(null);
     }
 
-    /**
-     * Tests that when a batch's response is lost (e.g., due to request timeout) but the batch was
-     * successfully written on the server, and subsequent batches with higher sequence numbers are
-     * acknowledged, the client should treat the retried batch as already committed instead of
-     * entering an infinite retry loop with {@link
-     * org.apache.fluss.exception.OutOfOrderSequenceException}.
-     *
-     * <p>Detailed scenario:
-     *
-     * <ol>
-     *   <li>Send batch1(seq=0) ~ batch5(seq=4). All 5 batches are successfully written on the
-     *       server (server {@code lastBatchSeq=4}).
-     *   <li>batch2~5 (seq=1~4) responses return normally. Client {@code lastAckedBatchSequence=4}.
-     *   <li>Send batch6(seq=5) and ack successfully. Server {@code lastBatchSeq=5}.
-     *   <li>batch1(seq=0) response is lost due to {@code REQUEST_TIME_OUT}. batch1 is re-enqueued
-     *       for retry.
-     *   <li>Client retries batch1(seq=0). Since server {@code lastBatchSeq=5} and {@code 0 != 5+1},
-     *       server returns {@code OUT_OF_ORDER_SEQUENCE_EXCEPTION}.
-     *   <li>Client detects {@code batch1.seq(0) <= lastAckedBatchSequence(5)}: batch1 is already
-     *       committed. Client completes batch1 successfully without further retries.
-     * </ol>
-     */
-    @Test
-    void testCorrectHandlingOfOutOfOrderResponsesWhenResponseLostButSubsequentBatchesSucceeded()
-            throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-        assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(0);
-
-        // Send batch1 (seq=0): its response will be lost later.
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
-        assertThat(future1.isDone()).isFalse();
-        assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(1);
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
-
-        // Send batch2~5 (seq=1~4) and collect their futures.
-        int numFollowingBatches = 4;
-        List<CompletableFuture<Exception>> followingFutures = new ArrayList<>();
-        for (int i = 0; i < numFollowingBatches; i++) {
-            CompletableFuture<Exception> future = new CompletableFuture<>();
-            followingFutures.add(future);
-            appendToAccumulator(tb1, row(i + 2, "b"), (tb, leo, e) -> future.complete(e));
-            sender1.runOnce();
-            assertThat(future.isDone()).isFalse();
-        }
-        assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(5);
-
-        // batch2~5 (seq=1~4) responses return normally.
-        for (int seq = 1; seq <= numFollowingBatches; seq++) {
-            finishIdempotentProduceLogRequest(
-                    seq, tb1, 1, createProduceLogResponse(tb1, seq, seq + 1L));
-            assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(seq));
-            assertThat(followingFutures.get(seq - 1).isDone()).isTrue();
-            assertThat(followingFutures.get(seq - 1).get()).isNull();
-        }
-
-        // Send batch6 (seq=5) and ack successfully.
-        // Now server lastBatchSeq=5. batch1 (seq=0) is still waiting response.
-        CompletableFuture<Exception> future6 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(6, "f"), (tb, leo, e) -> future6.complete(e));
-        sender1.runOnce(); // drain and send batch6 (seq=5)
-        finishIdempotentProduceLogRequest(5, tb1, 1, createProduceLogResponse(tb1, 5L, 6L));
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(5));
-        assertThat(future6.isDone()).isTrue();
-        assertThat(future6.get()).isNull();
-
-        // All 6 batches are written successfully on the server (server lastBatchSeq=5).
-        // batch1 (seq=0) response is lost, simulated by REQUEST_TIME_OUT.
-        finishIdempotentProduceLogRequest(
-                0, tb1, 0, createProduceLogResponse(tb1, Errors.REQUEST_TIME_OUT));
-        assertThat(future1.isDone()).isFalse();
-
-        // Now retry batch1 (seq=0). Server lastBatchSeq=5, so 0 != 5+1,
-        // server returns OUT_OF_ORDER_SEQUENCE_EXCEPTION.
-        sender1.runOnce(); // send retried batch1
-        finishIdempotentProduceLogRequest(
-                0, tb1, 0, createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
-
-        // The client should detect that batch1.seq(0) <= lastAckedBatchSequence(5),
-        // meaning batch1 was already committed on the server (its response was just lost).
-        // It should complete batch1 successfully instead of entering an infinite retry loop.
-        assertThat(future1.isDone()).isTrue();
-        assertThat(future1.get()).isNull();
-        // lastAckedBatchSequence should remain at 5 (not changed by completing already-committed
-        // batch1)
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(5));
-        // No more inflight batches
-        assertThat(sender1.numOfInFlightBatches(tb1)).isEqualTo(0);
-    }
-
-    /**
-     * A late (reordered) out-of-order response must be retried, not treated as fatal, when the
-     * acked sequence has advanced while the batch was in flight.
-     *
-     * <p>Scenario: seq0 and seq1 are both in flight (each sent when {@code lastAcked=-1}). Response
-     * reordering delivers seq0's success first, advancing {@code lastAcked} to 0. seq1's
-     * out-of-order response then arrives late; it reflects a superseded server state. Since seq1
-     * was sent when {@code lastAcked=-1}, which is now behind the current {@code lastAcked=0}, the
-     * writer must retry seq1 instead of resetting.
-     */
-    @Test
-    void testStaleOutOfOrderResponseIsRetriedInsteadOfResettingWriter() throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-        long writerId = idempotenceManager.writerId();
-
-        // Send seq0 and seq1; both are sent while lastAcked is not present (-1).
-        CompletableFuture<Exception> future0 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future0.complete(e));
-        sender1.runOnce();
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(2, "b"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
-        assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(2);
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
-
-        // Reordered responses: seq0 succeeds first, advancing lastAcked to 0.
-        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
-        sender1.runOnce();
-        assertThat(future0.get()).isNull();
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(0));
-
-        // seq1's out-of-order response arrives late. It is stale (seq1 was sent at lastAcked=-1,
-        // now behind lastAcked=0), so the writer must retry it, not reset.
-        finishIdempotentProduceLogRequest(
-                1, tb1, 0, createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-        assertThat(idempotenceManager.writerId()).isEqualTo(writerId);
-        assertThat(future1.isDone()).isFalse();
-
-        // The retried seq1 succeeds once the server observes the advanced state.
-        sender1.runOnce();
-        finishIdempotentProduceLogRequest(1, tb1, 0, createProduceLogResponse(tb1, 1L, 2L));
-        sender1.runOnce();
-        assertThat(future1.get()).isNull();
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(1));
-    }
-
-    /**
-     * A genuine out-of-order response (no progress since the batch was sent) must still reset the
-     * writer.
-     *
-     * <p>Scenario: seq0 is acknowledged so {@code lastAcked=0}. seq1 is then sent while {@code
-     * lastAcked=0} (no in-flight predecessor). seq1 gets an out-of-order response with no
-     * advancement since it was sent, indicating an unrecoverable regression, so the writer resets.
-     */
     @Test
     void testGenuineOutOfOrderResponseResetsWriter() throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-
-        // Establish lastAcked = 0.
-        CompletableFuture<Exception> future0 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future0.complete(e));
-        sender1.runOnce();
-        finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
-        sender1.runOnce();
-        assertThat(future0.get()).isNull();
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(0));
-
-        // Send seq1 while lastAcked is already 0 (no in-flight predecessor).
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(2, "b"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
-
-        // seq1 gets an out-of-order response with no progress since it was sent: genuine
-        // regression -> the writer is reset. Do not run the sender again before asserting, since
-        // the next iteration would re-initialize a fresh writer id.
-        finishIdempotentProduceLogRequest(
-                1, tb1, 0, createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
-        assertThat(future1.get()).isInstanceOf(OutOfOrderSequenceException.class);
-        assertThat(idempotenceManager.isWriterIdValid()).isFalse();
+        IdempotenceManager manager = startIdempotentSender(false);
+        acknowledgeFirstRecord(manager);
+        CompletableFuture<Exception> pending = sendLogRecord(tb1, 1);
+        rejectSequence(1, 0);
+        assertThat(pending.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
+        assertThat(manager.isWriterIdValid()).isFalse();
     }
 
-    /**
-     * The send-time acked-sequence snapshot must be refreshed on every send attempt: after a stale
-     * out-of-order response is retried, a subsequent out-of-order response with no new
-     * acknowledgement in between must reset the writer (it is no longer stale). This guards against
-     * regressing the snapshot to a capture-once semantic.
-     *
-     * <p>Scenario: seq0 and seq1 are in flight (each sent at {@code lastAcked=-1}). seq0 succeeds
-     * ({@code lastAcked=0}). seq1's first (stale) out-of-order response is retried and the resend
-     * refreshes seq1's snapshot to 0. A second out-of-order response for seq1, with no new ack,
-     * then finds {@code 0 > 0} false and resets the writer.
-     */
     @Test
     void testSendTimeSnapshotIsRefreshedOnRetrySoRepeatedOutOfOrderResets() throws Exception {
-        IdempotenceManager idempotenceManager = createIdempotenceManager(true);
-        Sender sender1 = setupWithIdempotenceState(idempotenceManager);
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-        long writerId = idempotenceManager.writerId();
-
-        // Send seq0 and seq1; both are sent while lastAcked is not present (-1).
-        CompletableFuture<Exception> future0 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future0.complete(e));
-        sender1.runOnce();
-        CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(2, "b"), (tb, leo, e) -> future1.complete(e));
-        sender1.runOnce();
-
-        // seq0 succeeds first, advancing lastAcked to 0.
+        IdempotenceManager manager = startIdempotentSender(false);
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
+        CompletableFuture<Exception> second = sendLogRecord(tb1, 2);
+        long oldWriterId = manager.writerId();
         finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
-        sender1.runOnce();
-        assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isEqualTo(Optional.of(0));
+        assertThat(first).isCompletedWithValue(null);
+        assertThat(manager.lastAckedBatchSequence(tb1)).contains(0);
+        rejectSequence(1, 0);
+        sender.runOnce();
+        assertThat(writerIdInRequest()).isEqualTo(oldWriterId);
+        assertThat(second).isNotDone();
 
-        // First (stale) seq1 out-of-order: sent at lastAcked=-1 < current 0 -> retried, writer
-        // kept. The following runOnce resends seq1, refreshing its send-time snapshot to 0.
-        finishIdempotentProduceLogRequest(
-                1, tb1, 0, createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
-        sender1.runOnce();
-        assertThat(idempotenceManager.isWriterIdValid()).isTrue();
-        assertThat(idempotenceManager.writerId()).isEqualTo(writerId);
-        assertThat(future1.isDone()).isFalse();
-
-        // Second seq1 out-of-order with no new ack: the refreshed snapshot is now 0, so the
-        // response is no longer stale (0 > 0 is false) and the writer is reset.
-        finishIdempotentProduceLogRequest(
-                1, tb1, 0, createProduceLogResponse(tb1, Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION));
-        assertThat(future1.get()).isInstanceOf(OutOfOrderSequenceException.class);
-        assertThat(idempotenceManager.isWriterIdValid()).isFalse();
+        rejectSequence(1, 0);
+        assertThat(second.getNow(null)).isInstanceOf(OutOfOrderSequenceException.class);
+        assertThat(manager.isWriterIdValid()).isFalse();
     }
 
     @Test
@@ -2330,61 +2155,6 @@ final class SenderTest {
         metadataUpdater.updateTableInfos(tableInfos);
     }
 
-    private static TableInfo createHistoricalTableInfo() {
-        return createPartitionedTableInfo(AutoPartitionTimeUnit.DAY, 7, true);
-    }
-
-    private static TableInfo createHistoricalTableInfo(
-            AutoPartitionTimeUnit timeUnit, int numToRetain) {
-        return createHistoricalTableInfo(timeUnit, numToRetain, true);
-    }
-
-    private static TableInfo createHistoricalTableInfo(
-            AutoPartitionTimeUnit timeUnit, int numToRetain, boolean primaryKey) {
-        return createPartitionedTableInfo(timeUnit, numToRetain, true, primaryKey);
-    }
-
-    private static TableInfo createPartitionedTableInfo(
-            AutoPartitionTimeUnit timeUnit, int numToRetain, boolean historicalPartitionEnabled) {
-        return createPartitionedTableInfo(timeUnit, numToRetain, historicalPartitionEnabled, true);
-    }
-
-    private static TableInfo createPartitionedTableInfo(
-            AutoPartitionTimeUnit timeUnit,
-            int numToRetain,
-            boolean historicalPartitionEnabled,
-            boolean primaryKey) {
-        Schema.Builder schemaBuilder =
-                Schema.newBuilder().column("id", DataTypes.INT()).column("dt", DataTypes.STRING());
-        if (primaryKey) {
-            schemaBuilder.primaryKey("id", "dt");
-        }
-        Schema schema = schemaBuilder.build();
-        TableDescriptor descriptor =
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .partitionedBy("dt")
-                        .distributedBy(1)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT, timeUnit)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION, numToRetain)
-                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE, "UTC")
-                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
-                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
-                        .property(
-                                ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED,
-                                historicalPartitionEnabled)
-                        .build();
-        return TableInfo.of(
-                DATA1_TABLE_PATH_PK,
-                DATA1_TABLE_ID_PK,
-                1,
-                descriptor,
-                DEFAULT_REMOTE_DATA_DIR,
-                1L,
-                1L);
-    }
-
     private static TestingMetadataUpdater missingPartitionMetadataUpdater(
             TableInfo tableInfo, PhysicalTablePath missingPath) {
         return new TestingMetadataUpdater(
@@ -2406,47 +2176,6 @@ final class SenderTest {
                 return getCluster().getPartitionId(physicalTablePath).isPresent();
             }
         };
-    }
-
-    private static Cluster partitionedCluster(
-            TableInfo tableInfo, Map<PhysicalTablePath, TableBucket> tableBucketsByPath) {
-        Map<TableOrPartition, Integer> bucketCounts = new HashMap<>();
-        for (TableBucket bucket : tableBucketsByPath.values()) {
-            bucketCounts.put(
-                    TableOrPartition.ofPartition(bucket.getPartitionId()),
-                    tableInfo.getNumBuckets());
-        }
-        return partitionedCluster(tableInfo, tableBucketsByPath, bucketCounts);
-    }
-
-    private static Cluster partitionedCluster(
-            TableInfo tableInfo,
-            Map<PhysicalTablePath, TableBucket> tableBucketsByPath,
-            Map<TableOrPartition, Integer> bucketCountByTableOrPartition) {
-        int[] replicas = new int[] {TestingMetadataUpdater.NODE1.id()};
-        Map<PhysicalTablePath, List<BucketLocation>> bucketLocationsByPath = new HashMap<>();
-        Map<PhysicalTablePath, Long> partitionIdsByPath = new HashMap<>();
-        tableBucketsByPath.forEach(
-                (physicalTablePath, tableBucket) -> {
-                    bucketLocationsByPath.put(
-                            physicalTablePath,
-                            Collections.singletonList(
-                                    new BucketLocation(
-                                            physicalTablePath,
-                                            tableBucket,
-                                            TestingMetadataUpdater.NODE1.id(),
-                                            replicas)));
-                    partitionIdsByPath.put(physicalTablePath, tableBucket.getPartitionId());
-                });
-        return new Cluster(
-                Collections.singletonMap(
-                        TestingMetadataUpdater.NODE1.id(), TestingMetadataUpdater.NODE1),
-                TestingMetadataUpdater.COORDINATOR,
-                bucketLocationsByPath,
-                Collections.singletonMap(tableInfo.getTablePath(), tableInfo.getTableId()),
-                partitionIdsByPath,
-                bucketCountByTableOrPartition,
-                Collections.emptyMap());
     }
 
     private CompletableFuture<Exception> appendKvRecord(
@@ -2857,12 +2586,7 @@ final class SenderTest {
         sender = setupWithIdempotenceState();
         accumulator.checkAndCacheHistoricalPartitionEnabled(info);
         accumulator.routeWritesTo(info, original, historical, bucket.getPartitionId());
-        CompletableFuture<Exception> result = new CompletableFuture<>();
-        bucketAssigner.setBucketId(bucket.getBucket());
-        accumulator.append(
-                WriteRecord.forArrowAppend(info, original, row(1, "20000101"), null),
-                (tb, offset, error) -> result.complete(error),
-                metadataUpdater.getCluster());
+        CompletableFuture<Exception> result = appendHistoricalLogRecord(info, original);
         sender.runOnce();
         TestTabletServerGateway gateway = node1Gateway();
         if (rpcFailure) {
@@ -2893,6 +2617,116 @@ final class SenderTest {
                                 ProduceLogResultForBucket.historicalSuccess(
                                         bucket, 0L, 1L, original.getPartitionName()))));
         assertThat(result.get()).isNull();
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "0, OUT_OF_ORDER_SEQUENCE_EXCEPTION",
+        "1, DISK_WRITE_LOCKED",
+        "2, OUT_OF_ORDER_SEQUENCE_EXCEPTION"
+    })
+    void testRecoveryAfterHistoricalLogDiskLock(int acknowledgedRetries, Errors nextError)
+            throws Exception {
+        sender.destroyResources();
+        ManualClock manualClock = new ManualClock();
+        clock = manualClock;
+        TableInfo info = createHistoricalTableInfo(AutoPartitionTimeUnit.DAY, 7, false);
+        PhysicalTablePath first = PhysicalTablePath.of(info.getTablePath(), "20000101");
+        PhysicalTablePath second = PhysicalTablePath.of(info.getTablePath(), "20000102");
+        PhysicalTablePath historical =
+                PhysicalTablePath.of(info.getTablePath(), HISTORICAL_PARTITION_VALUE);
+        TableBucket bucket = new TableBucket(info.getTableId(), 22L, 0);
+        metadataUpdater =
+                new TestingMetadataUpdater(Collections.singletonMap(info.getTablePath(), info));
+        metadataUpdater.updateCluster(
+                partitionedCluster(info, Collections.singletonMap(historical, bucket)));
+        IdempotenceManager manager = createIdempotenceManager(true, true);
+        sender =
+                setupWithIdempotenceState(
+                        manager, nextError == Errors.DISK_WRITE_LOCKED ? 1 : 3, 0);
+        accumulator.checkAndCacheHistoricalPartitionEnabled(info);
+        accumulator.routeWritesTo(info, first, historical, bucket.getPartitionId());
+        accumulator.routeWritesTo(info, second, historical, bucket.getPartitionId());
+        TestTabletServerGateway gateway = node1Gateway();
+        CompletableFuture<Exception> seed = appendHistoricalLogRecord(info, first);
+        sender.runOnce();
+        long writerId = manager.writerId();
+        respondToHistoricalLogRequest(bucket, 0, writerId, Errors.NONE);
+        assertThat(seed).isCompletedWithValue(null);
+
+        CompletableFuture<Exception> firstResult = appendHistoricalLogRecord(info, first);
+        CompletableFuture<Exception> secondResult = appendHistoricalLogRecord(info, second);
+        sender.runOnce();
+        ProduceLogRequest combined = (ProduceLogRequest) gateway.getRequest(0);
+        assertThat(combined.getBucketsReqsCount()).isEqualTo(2);
+        // The server may have appended sequence 1 before hitting the disk lock on sequence 2.
+        gateway.failRequest(0, new DiskWriteLockedException("disk full"));
+
+        manualClock.advanceTime(Duration.ofSeconds(1));
+        for (int sequence = 1; sequence <= acknowledgedRetries; sequence++) {
+            sender.runOnce();
+            respondToHistoricalLogRequest(bucket, sequence, writerId, Errors.NONE);
+        }
+        if (acknowledgedRetries == 2) {
+            assertThat(firstResult).isCompletedWithValue(null);
+            assertThat(secondResult).isCompletedWithValue(null);
+            // Once both original batches are confirmed, a later cold write can safely switch IDs.
+            CompletableFuture<Exception> cold = appendHistoricalLogRecord(info, first);
+            sender.runOnce();
+            respondToHistoricalLogRequest(bucket, 3, writerId, nextError);
+            sender.runOnce();
+            assertThat(manager.writerId()).isNotEqualTo(writerId);
+            respondToHistoricalLogRequest(bucket, 0, manager.writerId(), Errors.NONE);
+            assertThat(cold).isCompletedWithValue(null);
+        } else {
+            sender.runOnce();
+            respondToHistoricalLogRequest(bucket, acknowledgedRetries + 1, writerId, nextError);
+            sender.runOnce();
+            assertThat(sender.getFatalError()).isInstanceOf(nextError.exception().getClass());
+            assertThat(manager.writerId()).isEqualTo(writerId);
+            assertThat(gateway.pendingRequestSize()).isZero();
+            assertThat(firstResult).isDone();
+            assertThat(secondResult).isDone();
+            assertThat(Arrays.asList(firstResult.join(), secondResult.join()))
+                    .filteredOn(error -> error != null)
+                    .hasSize(2 - acknowledgedRetries)
+                    .extracting(Errors::forException)
+                    .containsOnly(nextError);
+        }
+    }
+
+    private void respondToHistoricalLogRequest(
+            TableBucket bucket, int sequence, long writerId, Errors error) {
+        TestTabletServerGateway gateway = node1Gateway();
+        ProduceLogRequest request = (ProduceLogRequest) gateway.getRequest(0);
+        assertThat(request.getBucketsReqsCount()).isOne();
+        assertBatchSequenceEquals(bucket, request, sequence);
+        assertThat(getProduceLogRecords(request, bucket).batchIterator().next().writerId())
+                .isEqualTo(writerId);
+        if (error == Errors.DISK_WRITE_LOCKED) {
+            gateway.failRequest(0, error.exception());
+        } else {
+            String partition = request.getBucketsReqAt(0).getOriginalPartitionName();
+            ProduceLogResultForBucket result =
+                    error == Errors.NONE
+                            ? ProduceLogResultForBucket.historicalSuccess(
+                                    bucket, sequence, sequence + 1, partition)
+                            : ProduceLogResultForBucket.historicalFailure(
+                                    bucket, error.toApiError(), partition);
+            gateway.response(0, makeProduceLogResponse(Collections.singletonList(result)));
+        }
+    }
+
+    private CompletableFuture<Exception> appendHistoricalLogRecord(
+            TableInfo info, PhysicalTablePath original) throws Exception {
+        CompletableFuture<Exception> result = new CompletableFuture<>();
+        bucketAssigner.setBucketId(0);
+        accumulator.append(
+                WriteRecord.forArrowAppend(
+                        info, original, row(1, original.getPartitionName()), null),
+                (tb, offset, error) -> result.complete(error),
+                metadataUpdater.getCluster());
+        return result;
     }
 
     private CompletableFuture<Exception> appendDiskTestRecord(
@@ -2965,15 +2799,22 @@ final class SenderTest {
                 reties,
                 metadataUpdater,
                 idempotenceManager,
-                writerMetricGroup);
+                writerMetricGroup,
+                clock);
     }
 
     private IdempotenceManager createIdempotenceManager(boolean idempotenceEnabled) {
+        return createIdempotenceManager(idempotenceEnabled, false);
+    }
+
+    private IdempotenceManager createIdempotenceManager(
+            boolean idempotenceEnabled, boolean recoverOutOfOrder) {
         return new IdempotenceManager(
                 idempotenceEnabled,
                 MAX_INFLIGHT_REQUEST_PER_BUCKET,
                 metadataUpdater.newRandomTabletServerClient(),
-                metadataUpdater);
+                metadataUpdater,
+                recoverOutOfOrder);
     }
 
     private static boolean hasIdempotentRecords(TableBucket tb, ProduceLogRequest request) {

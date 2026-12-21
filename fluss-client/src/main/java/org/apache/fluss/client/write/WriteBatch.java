@@ -73,6 +73,12 @@ public abstract class WriteBatch {
     // from a genuine one (no progress since send).
     private int lastAckedSequenceAtSend = IdempotenceBucketEntry.NO_LAST_ACKED_BATCH_SEQUENCE;
 
+    private volatile boolean deliveryUncertain;
+
+    // The bucket whose idempotence state assigned this batch's current sequence. Routing can map
+    // the same physical path to another bucket later, e.g. after a partition is re-created.
+    @Nullable private volatile TableBucket sequencedBucket;
+
     public WriteBatch(
             long tableId,
             int bucketId,
@@ -326,6 +332,27 @@ public abstract class WriteBatch {
     /** Returns whether the current thread is running the write callbacks of a batch. */
     static boolean isInCallback() {
         return IN_CALLBACK.get();
+    }
+
+    void markDeliveryUncertain() {
+        deliveryUncertain = true;
+    }
+
+    boolean hasUncertainDelivery() {
+        return deliveryUncertain;
+    }
+
+    void setSequencedBucket(TableBucket sequencedBucket) {
+        this.sequencedBucket = sequencedBucket;
+    }
+
+    /**
+     * Returns the bucket whose idempotence state assigned the current batch sequence, or null if no
+     * sequence has been assigned through the idempotence manager.
+     */
+    @Nullable
+    TableBucket sequencedBucket() {
+        return sequencedBucket;
     }
 
     int attempts() {
