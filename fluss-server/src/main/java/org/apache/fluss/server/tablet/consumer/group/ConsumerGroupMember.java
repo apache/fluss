@@ -19,6 +19,7 @@ package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroupMember;
 import org.apache.fluss.rpc.messages.PbTablePath;
 
 import javax.annotation.Nullable;
@@ -32,6 +33,7 @@ import java.util.Map;
 import java.util.Set;
 
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.NON_PARTITIONED_PARTITION_ID;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.fromTablePath;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -59,6 +61,7 @@ final class ConsumerGroupMember {
     }
 
     final String id;
+    @Nullable String instanceId;
     @Nullable String clientId;
     @Nullable String clientHost;
     @Nullable Long boundTableId;
@@ -85,6 +88,7 @@ final class ConsumerGroupMember {
             Map<Long, TablePath> paths,
             Map<Long, String> partitionNames) {
         ConsumerGroupMember member = new ConsumerGroupMember(persisted.getMemberId());
+        member.instanceId = persisted.getInstanceId();
         member.clientId = persisted.getClientId();
         member.clientHost = persisted.getClientHost();
         member.boundTableId = persisted.getBoundTableId();
@@ -137,6 +141,7 @@ final class ConsumerGroupMember {
     PersistedMember snapshot(Map<Long, TablePath> paths, Map<Long, String> partitionNames) {
         return new PersistedMember(
                 id,
+                instanceId,
                 clientId,
                 clientHost,
                 memberEpoch,
@@ -168,6 +173,24 @@ final class ConsumerGroupMember {
         bucketsPendingRevocation.forEach(assignmentEpoch::remove);
         bucketsPendingRevocation.clear();
         cancelRebalance();
+    }
+
+    void describe(PbDescribedConsumerGroupMember pb, Map<Long, TablePath> paths) {
+        pb.setMemberId(id).setMemberEpoch(memberEpoch).setMemberState(state.code);
+        if (instanceId != null) {
+            pb.setInstanceId(instanceId);
+        }
+        if (clientId != null) {
+            pb.setClientId(clientId);
+        }
+        if (clientHost != null) {
+            pb.setClientHost(clientHost);
+        }
+        for (TablePath path : subscriptions) {
+            pb.addSubscribedTable().copyFrom(fromTablePath(path));
+        }
+        ConsumerGroupBuckets.encode(assignedBuckets, paths, pb.setCurrentAssignment()::addTable);
+        ConsumerGroupBuckets.encode(targetBuckets, paths, pb.setTargetAssignment()::addTable);
     }
 
     void cancelTimers() {

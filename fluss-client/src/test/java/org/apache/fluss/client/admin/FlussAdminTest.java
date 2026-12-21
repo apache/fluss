@@ -27,11 +27,14 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
+import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.NotConsumerGroupOwnerException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
+import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -45,6 +48,9 @@ import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupResponse;
+import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
@@ -476,6 +482,72 @@ class FlussAdminTest {
                     .rootCause()
                     .isInstanceOf(InvalidRequestException.class)
                     .hasMessage("bucket deletion blocked by server");
+        }
+    }
+
+    @Test
+    void testDescribeValidatesBeforeDiscoveryAndBatchesByOwner() throws Exception {
+        ServerNode extra = new ServerNode(2, "extra", 9125, ServerType.TABLET_SERVER);
+        AtomicInteger discoveries = new AtomicInteger();
+        List<ServerNode> targets = new ArrayList<>();
+        TestingRpcClient client =
+                new TestingRpcClient((node, api) -> failed(new AssertionError(api))) {
+                    /** {@inheritDoc} */
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys apiKey, ApiMessage request) {
+                        if (apiKey == ApiKeys.FIND_CONSUMER_GROUP_OWNER) {
+                            discoveries.incrementAndGet();
+                            String group = ((FindConsumerGroupOwnerRequest) request).getGroupId();
+                            if ("denied".equals(group)) {
+                                return failed(new AuthorizationException("denied"));
+                            }
+                            return foundOwner("moved".equals(group) ? extra : TABLET_SERVER);
+                        }
+                        assertThat(apiKey).isEqualTo(ApiKeys.DESCRIBE_CONSUMER_GROUP);
+                        targets.add(node);
+                        List<String> ids =
+                                ((DescribeConsumerGroupRequest) request).getGroupIdsList();
+                        if (node.equals(extra)) {
+                            assertThat(ids).containsExactly("moved");
+                            return failed(new NotConsumerGroupOwnerException("moved"));
+                        }
+                        assertThat(ids).containsExactlyInAnyOrder("g1", "g2", "omitted");
+                        DescribeConsumerGroupResponse response =
+                                new DescribeConsumerGroupResponse();
+                        response.addGroup()
+                                .setGroupId("g2")
+                                .setErrorCode(Errors.AUTHORIZATION_EXCEPTION.code());
+                        response.addGroup()
+                                .setGroupId("g1")
+                                .setGroupEpoch(1)
+                                .setTargetAssignmentEpoch(1)
+                                .setGroupState(ConsumerGroupState.STABLE.getCode());
+                        return CompletableFuture.completedFuture(response);
+                    }
+                };
+        try (FlussAdmin admin = createAdmin(client, TABLET_SERVER)) {
+            assertThatThrownBy(() -> admin.describeConsumerGroups(Arrays.asList("g1", "bad group")))
+                    .isInstanceOf(InvalidConsumerGroupIdException.class);
+            assertThat(admin.describeConsumerGroups(Collections.emptyList()).all().join())
+                    .isEmpty();
+            assertThat(discoveries).hasValue(0);
+            DescribeConsumerGroupsResult result =
+                    admin.describeConsumerGroups(
+                            Arrays.asList("g1", "g2", "g1", "denied", "moved", "omitted"));
+            assertThat(result.describedGroup("g1").get(10, TimeUnit.SECONDS).getGroupEpoch())
+                    .isEqualTo(1);
+            assertThatThrownBy(() -> result.describedGroup("g2").join())
+                    .hasCauseInstanceOf(AuthorizationException.class);
+            assertThatThrownBy(() -> result.describedGroup("denied").join())
+                    .hasRootCauseInstanceOf(AuthorizationException.class);
+            assertThatThrownBy(() -> result.describedGroup("moved").join())
+                    .hasRootCauseInstanceOf(NotConsumerGroupOwnerException.class);
+            assertThatThrownBy(() -> result.describedGroup("omitted").join())
+                    .hasCauseInstanceOf(FlussRuntimeException.class)
+                    .hasMessageContaining("omitted");
+            assertThat(discoveries).hasValue(5);
+            assertThat(targets).containsExactlyInAnyOrder(TABLET_SERVER, extra);
         }
     }
 

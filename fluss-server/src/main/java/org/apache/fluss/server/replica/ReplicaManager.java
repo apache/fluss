@@ -818,12 +818,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 .thenAccept(results -> responseCallback.accept(new ArrayList<>(results)));
     }
 
-    /**
-     * Fetch records from a replica. Currently, we will return the fetched records immediately.
-     *
-     * <p>The callback function will be triggered when required fetch info is satisfied. Both client
-     * scanner and followers can only fetch from leader replica.
-     */
+    /** Fetches from leaders and invokes the callback when the fetch conditions are met. */
     public void fetchLogRecords(
             FetchParams params,
             Map<TableBucket, FetchReqInfo> bucketFetchInfo,
@@ -838,17 +833,11 @@ public class ReplicaManager implements ServerReconfigurable {
                     System.currentTimeMillis() - startTime);
         }
 
-        // maybe do delay fetch log operation.
         maybeAddDelayedFetchLog(
                 params, bucketFetchInfo, logReadResults, userContext, responseCallback);
     }
 
-    /**
-     * Put kv records to leader replicas of the buckets, the kv data will write to kv tablet and the
-     * response callback need to wait for the cdc log to be replicated to other replicas if needed.
-     *
-     * @param apiVersion the client API version for backward compatibility validation
-     */
+    /** Validates the client version, writes to KV leaders and waits for CDC log acks. */
     public void putRecordsToKv(
             int timeoutMs,
             int requiredAcks,
@@ -876,6 +865,16 @@ public class ReplicaManager implements ServerReconfigurable {
                 kvPutResult.f0,
                 kvPutResult.f1,
                 responseCallback);
+    }
+
+    /** Waits for a KV log offset to be replicated and visible to local reads. */
+    public CompletableFuture<Errors> awaitKvFlush(
+            TableBucket bucket, long logEndOffset, int timeoutMs) {
+        CompletableFuture<List<PutKvResultForBucket>> result = new CompletableFuture<>();
+        Map<TableBucket, PutKvResultForBucket> writes =
+                Collections.singletonMap(bucket, new PutKvResultForBucket(bucket, logEndOffset));
+        maybeAddDelayedWrite(timeoutMs, -1, 1, writes, false, result::complete);
+        return result.thenApply(results -> results.get(0).getError().error());
     }
 
     /** Puts records to historical partition leaders. */

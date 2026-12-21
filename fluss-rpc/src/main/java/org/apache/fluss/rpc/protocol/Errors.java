@@ -44,6 +44,7 @@ import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.FencedMemberEpochException;
 import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.exception.GroupMaxSizeReachedException;
+import org.apache.fluss.exception.GroupNotEmptyException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.IneligibleReplicaException;
 import org.apache.fluss.exception.InsufficientKvLeaderReplicaCapacityException;
@@ -98,6 +99,7 @@ import org.apache.fluss.exception.SecurityTokenException;
 import org.apache.fluss.exception.ServerNotExistException;
 import org.apache.fluss.exception.ServerTagAlreadyExistException;
 import org.apache.fluss.exception.ServerTagNotExistException;
+import org.apache.fluss.exception.StaleMemberEpochException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
@@ -372,7 +374,12 @@ public enum Errors {
             93, "The group has reached its maximum size.", GroupMaxSizeReachedException::new),
     FENCED_MEMBER_EPOCH(
             94, "The member epoch is stale or invalid.", FencedMemberEpochException::new),
-    UNKNOWN_MEMBER_ID(95, "The group does not contain this member.", UnknownMemberIdException::new);
+    UNKNOWN_MEMBER_ID(95, "The group does not contain this member.", UnknownMemberIdException::new),
+    STALE_MEMBER_EPOCH(
+            96,
+            "The member epoch is invalid for the committed buckets.",
+            StaleMemberEpochException::new),
+    NON_EMPTY_GROUP(97, "The consumer group has active members.", GroupNotEmptyException::new);
 
     private static final Logger LOG = LoggerFactory.getLogger(Errors.class);
 

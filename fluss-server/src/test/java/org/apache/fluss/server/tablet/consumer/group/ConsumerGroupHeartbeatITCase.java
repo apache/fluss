@@ -21,6 +21,9 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.GroupNotEmptyException;
+import org.apache.fluss.exception.StaleMemberEpochException;
+import org.apache.fluss.exception.UnknownMemberIdException;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
@@ -30,11 +33,14 @@ import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
 import org.apache.fluss.rpc.messages.CreateAclsRequest;
 import org.apache.fluss.rpc.messages.DropAclsRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
+import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.PbAssignedPartitionBuckets;
 import org.apache.fluss.rpc.messages.PbAssignedTableBuckets;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
@@ -54,6 +60,9 @@ import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.clock.ManualClock;
+import org.apache.fluss.utils.clock.SystemClock;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -94,8 +103,13 @@ class ConsumerGroupHeartbeatITCase {
     private TableBucket offsetsBucket;
 
     private void startCluster(int servers, Configuration conf) throws Exception {
+        startCluster(servers, conf, SystemClock.getInstance());
+    }
+
+    private void startCluster(int servers, Configuration conf, Clock clock) throws Exception {
         cluster =
                 FlussClusterExtension.builder()
+                        .setClock(clock)
                         .setNumOfTabletServers(servers)
                         .setCoordinatorServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
                         .setTabletServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
@@ -150,6 +164,83 @@ class ConsumerGroupHeartbeatITCase {
     }
 
     @Test
+    void testHeartbeatRenewsOnlyTheIdleOffsetAndGroupMetadata() throws Exception {
+        ManualClock clock = new ManualClock(1700000000000L);
+        Configuration conf =
+                new Configuration()
+                        .set(ConfigOptions.OFFSETS_RETENTION, Duration.ofDays(1))
+                        .set(ConfigOptions.CONSUMER_GROUP_SESSION_TIMEOUT, Duration.ofDays(1));
+        startCluster(1, conf, clock);
+        TabletServerGateway owner = cluster.newTabletServerClientForNode(0);
+        String member = UUID.randomUUID().toString();
+        int epoch = heartbeat(owner, request(member, 0)).getMemberEpoch();
+        commit(owner, member, epoch, 0, 20L);
+        clock.advanceTime(Duration.ofHours(11));
+        commit(owner, member, epoch, 1, 30L);
+        Replica replica = cluster.waitAndGetLeaderReplica(offsetsBucket);
+        long before = replica.getLocalLogEndOffset();
+        clock.advanceTime(Duration.ofHours(1));
+        heartbeat(owner, request(member, epoch));
+        // One metadata row and one idle offset. The other two buckets have never committed.
+        retry(WAIT_TIMEOUT, () -> assertThat(replica.getLogHighWatermark()).isEqualTo(before + 2));
+        assertThat(readGroup(replica, GROUP).getGroupStateTimestamp())
+                .isEqualTo(clock.milliseconds());
+        assertCommittedOffset(owner, 0, 20L);
+        assertCommittedOffset(owner, 1, 30L);
+    }
+
+    @Test
+    void testManagedCommitDuringRevocationAndAfterEpochAdvance() throws Exception {
+        startCluster(1, new Configuration());
+        TabletServerGateway owner = cluster.newTabletServerClientForNode(0);
+        String first = UUID.randomUUID().toString();
+        String second = UUID.randomUUID().toString();
+        ConsumerGroupHeartbeatResponse joined = heartbeat(owner, request(first, 0));
+        int epoch = joined.getMemberEpoch();
+        assertThatThrownBy(() -> commit(owner, second, epoch, 0, 10L))
+                .rootCause()
+                .isInstanceOf(UnknownMemberIdException.class);
+        assertThatThrownBy(() -> commit(owner, first, -1, 0, 10L))
+                .rootCause()
+                .isInstanceOf(GroupNotEmptyException.class);
+
+        ConsumerGroupHeartbeatResponse waiting = heartbeat(owner, request(second, 0));
+        ConsumerGroupHeartbeatResponse revoke = heartbeat(owner, request(first, epoch));
+        assertThat(revoke.getMemberEpoch()).isEqualTo(epoch);
+        int[] retained = buckets(revoke);
+        int revoked =
+                IntStream.of(buckets(joined))
+                        .filter(id -> IntStream.of(retained).noneMatch(owned -> owned == id))
+                        .findFirst()
+                        .getAsInt();
+        // The old epoch is valid for a final commit until the revocation is acknowledged.
+        commit(owner, first, epoch, revoked, 20L);
+        assertThatThrownBy(() -> commit(owner, second, waiting.getMemberEpoch(), revoked, 30L))
+                .rootCause()
+                .isInstanceOf(StaleMemberEpochException.class);
+        ConsumerGroupHeartbeatResponse acknowledged =
+                heartbeat(
+                        owner,
+                        request(first, epoch)
+                                .setHasOwnedBuckets(true)
+                                .addAllOwnedBuckets(revoke.getAssignment().getTablesList()));
+        assertThat(acknowledged.getMemberEpoch()).isGreaterThan(epoch);
+        commit(owner, first, epoch, retained[0], 25L);
+        assertThatThrownBy(() -> commit(owner, first, epoch, revoked, 30L))
+                .rootCause()
+                .isInstanceOf(StaleMemberEpochException.class);
+        assertThatThrownBy(() -> commit(owner, first, acknowledged.getMemberEpoch(), revoked, 30L))
+                .rootCause()
+                .isInstanceOf(StaleMemberEpochException.class);
+        heartbeat(owner, request(first, -1));
+        assertThatThrownBy(() -> commit(owner, first, acknowledged.getMemberEpoch(), revoked, 40L))
+                .rootCause()
+                .isInstanceOf(UnknownMemberIdException.class);
+        assertCommittedOffset(owner, revoked, 20L);
+        assertCommittedOffset(owner, retained[0], 25L);
+    }
+
+    @Test
     void testScaleUpFailoverAndScaleDown() throws Exception {
         startCluster(3, new Configuration());
         long partitionId = createPartitionedSource();
@@ -201,6 +292,11 @@ class ConsumerGroupHeartbeatITCase {
         assertThat(kept.getPartitionId()).isEqualTo(partitionId);
         assertThat(kept.getBucketIds()).hasSize(1);
 
+        Replica original = cluster.waitAndGetLeaderReplica(offsetsBucket);
+        long beforeCommit = original.getLocalLogEndOffset();
+        commit(owner, first, acknowledged.getMemberEpoch(), retained[0], 42L);
+        // A managed commit appends only the offset. Recovery below needs the previous snapshot.
+        assertThat(original.getLocalLogEndOffset()).isEqualTo(beforeCommit + 1);
         cluster.stopTabletServer(oldLeader);
         int newLeader = cluster.waitAndGetLeader(offsetsBucket);
         assertThat(newLeader).isNotEqualTo(oldLeader);
@@ -219,6 +315,7 @@ class ConsumerGroupHeartbeatITCase {
             assertThat(stable.hasAssignment()).isFalse();
         }
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(before);
+        assertCommittedOffset(recovered, retained[0], 42L);
         ConsumerGroupMetadataRecord stableGroup = readGroup(replica, GROUP);
         assertThat(stableGroup.getAssignorName()).isEqualTo("uniform");
         List<PersistedMember> stableMembers = stableGroup.getMembers();
@@ -248,6 +345,15 @@ class ConsumerGroupHeartbeatITCase {
         for (int bucket : buckets(acquired)) {
             assertThat(epochs).containsEntry(bucket, 3);
         }
+        // After recovery and reassignment, only continuously owned buckets still accept epoch 1.
+        int reassigned = buckets(acquired)[0];
+        commit(recovered, first, 1, retained[0], 43L);
+        commit(recovered, first, 3, reassigned, 44L);
+        assertThatThrownBy(() -> commit(recovered, first, 1, reassigned, 45L))
+                .rootCause()
+                .isInstanceOf(StaleMemberEpochException.class);
+        assertCommittedOffset(recovered, retained[0], 43L);
+        assertCommittedOffset(recovered, reassigned, 44L);
     }
 
     private static void verifyPartitionHandoff(
@@ -415,7 +521,38 @@ class ConsumerGroupHeartbeatITCase {
                     .get(30, TimeUnit.SECONDS);
             cluster.waitUntilAuthenticationSync(readTable, false);
             assertDenied(gateway, request(member, 1), table.getName());
+            assertThatThrownBy(() -> commit(gateway, member, joined.getMemberEpoch(), 0, 10L))
+                    .rootCause()
+                    .isInstanceOf(AuthorizationException.class)
+                    .hasMessageContaining(table.getName());
         }
+    }
+
+    private void commit(
+            TabletServerGateway owner, String memberId, int epoch, int bucket, long offset)
+            throws Exception {
+        CommitConsumerOffsetsRequest request =
+                new CommitConsumerOffsetsRequest()
+                        .setGroupId(GROUP)
+                        .setMemberId(memberId)
+                        .setMemberEpoch(epoch);
+        request.addTable().setTableId(sourceId).addBucket().setBucketId(bucket).setOffset(offset);
+        CommitConsumerOffsetsResponse response =
+                owner.commitConsumerOffsets(request).get(30, TimeUnit.SECONDS);
+        assertThat(response.getTableAt(0).getBucketAt(0).hasErrorCode()).isFalse();
+    }
+
+    private void assertCommittedOffset(TabletServerGateway owner, int bucket, long offset)
+            throws Exception {
+        GetConsumerOffsetsRequest request = new GetConsumerOffsetsRequest().setGroupId(GROUP);
+        request.addTable().setTableId(sourceId).addBucket().setBucketId(bucket);
+        assertThat(
+                        owner.getConsumerOffsets(request)
+                                .get(30, TimeUnit.SECONDS)
+                                .getTableAt(0)
+                                .getBucketAt(0)
+                                .getOffset())
+                .isEqualTo(offset);
     }
 
     private List<AclBinding> grant(OperationType operation, Resource resource) throws Exception {

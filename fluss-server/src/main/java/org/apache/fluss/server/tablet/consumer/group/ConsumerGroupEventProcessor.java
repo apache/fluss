@@ -21,16 +21,22 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupCoordinator.Bucket;
 import org.apache.fluss.shaded.guava32.com.google.common.util.concurrent.Uninterruptibles;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Function;
 
 /** Serializes events for each offsets bucket on a fixed set of single-threaded FIFO queues. */
 final class ConsumerGroupEventProcessor implements AutoCloseable {
@@ -64,6 +70,17 @@ final class ConsumerGroupEventProcessor implements AutoCloseable {
     /** Only the event thread for this key may access the returned map. */
     Map<TableBucket, Bucket> buckets(TableBucket key) {
         return shard(key).buckets;
+    }
+
+    /** Takes a detached snapshot on each shard, in order with leadership and membership events. */
+    <T> CompletableFuture<Collection<T>> mapShards(Function<Collection<Bucket>, T> snapshot) {
+        List<CompletableFuture<T>> results = new ArrayList<>(shards.length);
+        for (Shard shard : shards) {
+            results.add(
+                    CompletableFuture.supplyAsync(
+                            () -> snapshot.apply(shard.buckets.values()), shard.executor));
+        }
+        return FutureUtils.combineAll(results);
     }
 
     /** Drains admitted events and unloads every bucket on its own thread before returning. */

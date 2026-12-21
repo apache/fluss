@@ -32,6 +32,7 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 @Internal
 public final class PersistedMember {
     private final String memberId;
+    @Nullable private final String instanceId;
     @Nullable private final String clientId;
     @Nullable private final String clientHost;
     private final int memberEpoch;
@@ -45,6 +46,7 @@ public final class PersistedMember {
     /** Captures the member's subscription and one assignment per table ID and path. */
     public PersistedMember(
             String memberId,
+            @Nullable String instanceId,
             @Nullable String clientId,
             @Nullable String clientHost,
             int memberEpoch,
@@ -55,6 +57,7 @@ public final class PersistedMember {
             @Nullable Long boundTableId,
             List<PersistedTableAssignment> assignments) {
         this.memberId = checkNotNull(memberId);
+        this.instanceId = instanceId;
         this.clientId = clientId;
         this.clientHost = clientHost;
         this.memberEpoch = memberEpoch;
@@ -69,6 +72,12 @@ public final class PersistedMember {
     /** Returns the member ID within the group. */
     public String getMemberId() {
         return memberId;
+    }
+
+    /** Returns the instance ID reported by the member, if supplied. */
+    @Nullable
+    public String getInstanceId() {
+        return instanceId;
     }
 
     /** Returns the client ID, if supplied. */
@@ -127,6 +136,7 @@ public final class PersistedMember {
         }
         PersistedMember other = (PersistedMember) obj;
         return memberId.equals(other.memberId)
+                && Objects.equals(instanceId, other.instanceId)
                 && Objects.equals(clientId, other.clientId)
                 && Objects.equals(clientHost, other.clientHost)
                 && memberEpoch == other.memberEpoch
@@ -143,6 +153,7 @@ public final class PersistedMember {
     public int hashCode() {
         return Objects.hash(
                 memberId,
+                instanceId,
                 clientId,
                 clientHost,
                 memberEpoch,
@@ -159,6 +170,8 @@ public final class PersistedMember {
     public String toString() {
         return "PersistedMember{memberId="
                 + memberId
+                + ", instanceId="
+                + instanceId
                 + ", clientId="
                 + clientId
                 + ", clientHost="

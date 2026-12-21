@@ -37,6 +37,7 @@ import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.GroupNotEmptyException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidDatabaseException;
@@ -737,7 +738,8 @@ public interface Admin extends AutoCloseable {
      *
      * <p>This method is useful for resetting offsets, e.g. re-playing or skipping records. The
      * first successful offset commit for a new group ID also creates its group metadata. If the
-     * group owner is unavailable, the returned futures can complete exceptionally.
+     * group owner is unavailable, the returned futures can complete exceptionally. The futures fail
+     * with {@link GroupNotEmptyException} if the group has active managed members.
      *
      * @param groupId the consumer group id
      * @param newOffsets the non-negative offsets (and optional metadata) to commit, keyed by table
@@ -778,10 +780,35 @@ public interface Admin extends AutoCloseable {
     CompletableFuture<Collection<String>> listConsumerGroups();
 
     /**
+     * Lists visible consumer groups on all live tablet servers, merging duplicate group IDs. A
+     * nonempty state filter requires servers supporting version 1 of ListConsumerGroups.
+     *
+     * @param options the states to include
+     * @return a future with the matching groups, failing if any server request fails
+     */
+    default CompletableFuture<Collection<ConsumerGroupListing>> listConsumerGroups(
+            ListConsumerGroupsOptions options) {
+        throw new UnsupportedOperationException("Listing consumer group states is unsupported.");
+    }
+
+    /**
+     * Describes each distinct consumer group on its owner. The caller needs DESCRIBE permission on
+     * each group. A missing or unauthorized group fails only its own future.
+     *
+     * @param groupIds the consumer group IDs
+     * @return individual group futures and an aggregate result
+     * @throws InvalidConsumerGroupIdException if any group ID is null or invalid
+     */
+    default DescribeConsumerGroupsResult describeConsumerGroups(Collection<String> groupIds) {
+        throw new UnsupportedOperationException("Describing consumer groups is unsupported.");
+    }
+
+    /**
      * Deletes the given consumer groups.
      *
      * <p>All group IDs are validated before any deletion starts. Deleting a group removes its
-     * committed offsets. Each distinct group ID is deleted once and has its own result future.
+     * committed offsets. Each distinct group ID is deleted once and has its own result future. The
+     * future fails with {@link GroupNotEmptyException} for a group with active members.
      *
      * @param groupIds the consumer group ids to delete
      * @return a result exposing per-group futures and an aggregate future

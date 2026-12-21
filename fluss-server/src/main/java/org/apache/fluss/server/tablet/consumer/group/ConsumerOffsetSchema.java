@@ -324,7 +324,7 @@ public final class ConsumerOffsetSchema {
     private static GenericRow encodeMember(PersistedMember member) {
         return GenericRow.of(
                 BinaryString.fromString(member.getMemberId()),
-                null, // instance_id is reserved for static membership
+                BinaryString.fromString(member.getInstanceId()),
                 BinaryString.fromString(member.getClientId()),
                 BinaryString.fromString(member.getClientHost()),
                 member.getMemberEpoch(),
@@ -347,6 +347,7 @@ public final class ConsumerOffsetSchema {
         }
         return new PersistedMember(
                 row.getString(0).toString(),
+                nullableString(row, 1),
                 nullableString(row, 2),
                 nullableString(row, 3),
                 row.getInt(4),

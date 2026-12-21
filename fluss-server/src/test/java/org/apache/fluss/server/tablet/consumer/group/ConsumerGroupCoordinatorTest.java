@@ -19,8 +19,12 @@ package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.ConsumerGroupIdNotFoundException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
+import org.apache.fluss.exception.GroupNotEmptyException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
+import org.apache.fluss.exception.StaleMemberEpochException;
+import org.apache.fluss.exception.UnknownMemberIdException;
 import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
@@ -34,8 +38,12 @@ import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.groups.AbstractMetricGroup;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroupMember;
+import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.metadata.ClusterMetadata;
@@ -58,6 +66,7 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -77,13 +86,16 @@ import static org.apache.fluss.record.TestData.PARTITION_TABLE_ID;
 import static org.apache.fluss.record.TestData.PARTITION_TABLE_INFO;
 import static org.apache.fluss.record.TestData.PARTITION_TABLE_PATH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.fromTablePath;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Deterministic tests of cooperative reconciliation, durability and ownership transitions. */
 class ConsumerGroupCoordinatorTest {
     private static final GroupId GROUP = GroupId.of("managed");
+    private static final GroupId SIMPLE = GroupId.of("simple");
     private static final TableBucket OFFSETS = new TableBucket(100, 0);
+    private static final TableBucket SOURCE = new TableBucket(DATA1_TABLE_ID, 0);
     private static final String C1 = "00000000-0000-4000-8000-000000000001";
     private static final String C2 = "00000000-0000-4000-8000-000000000002";
     private static final String C3 = "00000000-0000-4000-8000-000000000003";
@@ -172,6 +184,504 @@ class ConsumerGroupCoordinatorTest {
         reload();
         withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.EMPTY));
         assertThat(success(join(C1, DATA1_TABLE_PATH)).getMemberEpoch()).isEqualTo(5);
+    }
+
+    @Test
+    void testCommitEpochMustFallWithinContinuousBucketOwnership() {
+        Set<TableBucket> original = buckets(success(join(C1, DATA1_TABLE_PATH)));
+        success(join(C2, DATA1_TABLE_PATH));
+        ConsumerGroupHeartbeatResponse revoked = success(request(C1, 1));
+        withGroup(
+                group ->
+                        assertThat(group.members.get(C1).state)
+                                .isEqualTo(ConsumerGroupMember.State.UNREVOKED_BUCKETS));
+        Set<TableBucket> retained = buckets(revoked);
+        original.removeAll(retained);
+        assertThat(original).hasSize(1);
+        TableBucket moving = original.iterator().next();
+        TableBucket kept = retained.iterator().next();
+        commitSuccessfully(commit(C1, 1), moving, 10);
+        assertFailure(submitCommit(commit(C2, 2), moving, 20), StaleMemberEpochException.class);
+        assertFailure(submitCommit(commit(C1, 2)), StaleMemberEpochException.class);
+
+        assertThat(success(ack(C1, 1, revoked)).getMemberEpoch()).isEqualTo(2);
+        commitSuccessfully(commit(C1, 1), kept, 11);
+        assertFailure(submitCommit(commit(C1, 1), moving, 12), StaleMemberEpochException.class);
+        assertFailure(submitCommit(commit(C1, 0), kept, 12), StaleMemberEpochException.class);
+        ConsumerOffsetAndMetadata invalid = new ConsumerOffsetAndMetadata(13L, "");
+        assertFailure(
+                coordinator.commitOffsets(
+                        GROUP, commit(C1, 2), ImmutableMap.of(kept, invalid, moving, invalid)),
+                StaleMemberEpochException.class);
+        assertThat(store.offsets).containsEntry(kept, new ConsumerOffsetAndMetadata(11L, ""));
+        success(request(C2, 2));
+        commitSuccessfully(commit(C2, 2), moving, 20);
+        success(request(C2, -1));
+        assertThat(success(request(C1, 2)).getMemberEpoch()).isEqualTo(3);
+        reload();
+        commitSuccessfully(commit(C1, 1), kept, 14);
+        assertFailure(submitCommit(commit(C1, 1), moving, 15), StaleMemberEpochException.class);
+        assertThat(store.offsets).containsEntry(moving, new ConsumerOffsetAndMetadata(20L, ""));
+        commitSuccessfully(commit(C1, 3), moving, 30);
+        success(request(C1, -1));
+        assertFailure(submitCommit(commit(C1, 2)), UnknownMemberIdException.class);
+    }
+
+    @Test
+    void testUnmanagedCommitsAndDeletionRequireAnInactiveGroup() {
+        CommitConsumerOffsetsRequest legacy =
+                new CommitConsumerOffsetsRequest().setGroupId(GROUP.getGroupId());
+        assertFailure(submitCommit(commit(C1, 1)), UnknownMemberIdException.class);
+        commitSuccessfully(legacy);
+        assertThat(describeGroup(GROUP).isIsSimpleConsumerGroup()).isTrue();
+        success(join(C1, DATA1_TABLE_PATH));
+        assertFailure(submitCommit(commit(C1, 1).clearMemberId()), UnknownMemberIdException.class);
+        assertFailure(submitCommit(legacy), GroupNotEmptyException.class);
+        assertFailure(submitCommit(commit(C1, -1)), GroupNotEmptyException.class);
+        assertFailure(coordinator.deleteGroup(GROUP), GroupNotEmptyException.class);
+        success(request(C1, -1));
+        commitSuccessfully(commit(C1, -1));
+        commitSuccessfully(legacy);
+        assertThat(store.managedCommits).containsExactly(false, false, false);
+        assertThat(describeGroup(GROUP).isIsSimpleConsumerGroup()).isFalse();
+        assertThat(describeGroup(GROUP).getGroupEpoch()).isEqualTo(2);
+    }
+
+    @Test
+    void testManagedCommitRenewsOnlyAtHalfRetentionWithoutExtendingSession() {
+        addPartition(42, 2);
+        success(join(C1, DATA1_TABLE_PATH, PARTITION_TABLE_PATH));
+        ConsumerGroupMetadataRecord initial = store.last();
+        advance(29999);
+        commitSuccessfully(commit(C1, 1));
+        assertThat(store.writes).containsExactly(initial);
+        advance(1);
+        commitSuccessfully(commit(C1, 1));
+        commitSuccessfully(commit(C1, 1));
+        assertThat(store.writes).hasSize(2);
+        assertThat(store.last().getGroupStateTimestamp()).isEqualTo(30000L);
+        assertThat(ConsumerOffsetSchema.decodeGroupMetadataRow(store.lastRow()).getMembers())
+                .isEqualTo(initial.getMembers());
+        assertThat(store.last().getGroupEpoch()).isEqualTo(initial.getGroupEpoch());
+        advance(15000);
+        assertFailure(submitCommit(commit(C1, 1)), UnknownMemberIdException.class);
+    }
+
+    @Test
+    void testOnlyIdleActiveOffsetsAreRenewedAtHalfRetention() {
+        addPartition(42, 1);
+        TableBucket idle = new TableBucket(PARTITION_TABLE_ID, 42L, 0);
+        success(join(C1, DATA1_TABLE_PATH, PARTITION_TABLE_PATH));
+        commitSuccessfully(commit(C1, 1), idle, 42);
+        advance(29999);
+        commitSuccessfully(commit(C1, 1));
+        success(request(C1, 1));
+        assertThat(store.lookups).isEmpty();
+        advance(1);
+        success(request(C1, 1));
+        assertThat(store.lookups)
+                .containsExactlyInAnyOrder(
+                        idle,
+                        new TableBucket(DATA1_TABLE_ID, 1),
+                        new TableBucket(DATA1_TABLE_ID, 2));
+        assertThat(store.renewed).containsExactly(idle);
+        assertThat(store.offsets.get(idle)).isEqualTo(new ConsumerOffsetAndMetadata(42L, ""));
+        store.lookups.clear();
+        advance(30000);
+        commitSuccessfully(commit(C1, 1));
+        assertThat(store.lookups).contains(idle).doesNotContain(SOURCE);
+        assertThat(store.renewed).containsExactly(idle, idle);
+    }
+
+    @Test
+    void testRenewalExcludesDroppedAndUnsubscribedBucketsEvenBeforeRelease() {
+        addPartition(42, 1);
+        addPartition(43, 1);
+        TableBucket live = new TableBucket(PARTITION_TABLE_ID, 43L, 0);
+        success(join(C1, DATA1_TABLE_PATH, DATA2_TABLE_PATH, PARTITION_TABLE_PATH));
+        commitSuccessfully(commit(C1, 1), live, 43);
+        updateMetadata(
+                Collections.singletonList(
+                        new TableMetadata(DATA1_TABLE_INFO, Collections.emptyList(), true)),
+                Collections.singletonList(
+                        new PartitionMetadata(
+                                PARTITION_TABLE_ID,
+                                PartitionMetadata.DELETED_PARTITION_NAME,
+                                42L,
+                                Collections.emptyList(),
+                                null)));
+        ConsumerGroupHeartbeatRequest update = request(C1, 1).setHasSubscribedTables(true);
+        update.addSubscribedTable().copyFrom(fromTablePath(PARTITION_TABLE_PATH));
+        success(update);
+        withGroup(
+                group ->
+                        assertThat(group.members.get(C1).bucketsPendingRevocation)
+                                .contains(SOURCE));
+        advance(30000);
+        success(request(C1, 1));
+        assertThat(store.lookups).containsExactly(live);
+        success(request(C1, -1));
+        advance(30000);
+        commitSuccessfully(commit(C1, -1));
+        assertThat(store.lookups).containsExactly(live);
+    }
+
+    @Test
+    void testMembershipUpdatesDoNotPostponeIdleOffsetRenewal() {
+        success(join(C1, DATA1_TABLE_PATH));
+        commitSuccessfully(commit(C1, 1));
+        advance(20000);
+        success(request(C1, 1).setClientId("changed"));
+        advance(20000);
+        success(request(C1, 1).setClientId("changed-again"));
+        assertThat(store.renewed).containsExactly(SOURCE);
+    }
+
+    @Test
+    void testMetadataRenewalChecksBucketsSkippedByEarlierIdleSweep() {
+        success(join(C1, DATA1_TABLE_PATH));
+        advance(10000);
+        commitSuccessfully(commit(C1, 1));
+        advance(10000);
+        success(request(C1, 1).setClientId("updated"));
+        advance(10000);
+        success(request(C1, 1));
+        assertThat(store.lookups).doesNotContain(SOURCE);
+        advance(20000);
+        success(request(C1, 1));
+        assertThat(store.renewed).containsExactly(SOURCE);
+    }
+
+    @Test
+    void testFailedRenewalIsRetriedWithoutRollingBackACommit() {
+        success(join(C1, DATA1_TABLE_PATH));
+        commitSuccessfully(commit(C1, 1));
+        advance(30000);
+        store.renewal = new CompletableFuture<>();
+        store.renewal.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
+        success(request(C1, 1));
+        assertThat(store.renewed).isEmpty();
+        store.renewal = CompletableFuture.completedFuture(null);
+        TableBucket recent = new TableBucket(DATA1_TABLE_ID, 1);
+        commitSuccessfully(commit(C1, 1), recent, 21);
+        assertThat(store.renewed).containsExactly(SOURCE);
+        assertThat(store.offsets.get(recent)).isEqualTo(new ConsumerOffsetAndMetadata(21L, ""));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testNewerCommitOrDeletionWaitsForInFlightIdleRewrite(boolean delete) {
+        success(join(C1, DATA1_TABLE_PATH));
+        commitSuccessfully(commit(C1, 1));
+        advance(30000);
+        store.renewal = new CompletableFuture<>();
+        CompletableFuture<ConsumerGroupHeartbeatResponse> heartbeat = send(request(C1, 1));
+        drainEventsAndIo();
+        assertThat(store.lookups).contains(SOURCE);
+        CompletableFuture<Map<TableBucket, Errors>> newer =
+                delete
+                        ? coordinator.deleteOffsets(GROUP, Collections.singletonList(SOURCE))
+                        : submitCommit(commit(C1, 1), SOURCE, 99);
+        drainEventsAndIo();
+        assertThat(newer).isNotDone();
+        store.renewal.complete(null);
+        drainEventsAndIo();
+        assertThat(heartbeat).isCompleted();
+        assertThat(newer).isCompletedWithValue(Collections.singletonMap(SOURCE, Errors.NONE));
+        if (delete) {
+            assertThat(store.offsets).doesNotContainKey(SOURCE);
+        } else {
+            assertThat(store.offsets.get(SOURCE)).isEqualTo(new ConsumerOffsetAndMetadata(99L, ""));
+        }
+    }
+
+    @Test
+    void testFailedOffsetBatchDoesNotSuppressNextRenewal() {
+        success(join(C1, DATA1_TABLE_PATH));
+        advance(30000);
+        store.commitError = Errors.STORAGE_BACKPRESSURE_EXCEPTION;
+        CompletableFuture<Map<TableBucket, Errors>> rejected = submitCommit(commit(C1, 1));
+        drainEventsAndIo();
+        assertThat(rejected.join()).containsEntry(SOURCE, Errors.STORAGE_BACKPRESSURE_EXCEPTION);
+        assertThat(store.writes).hasSize(1);
+        store.commitError = Errors.NONE;
+        commitSuccessfully(commit(C1, 1));
+        assertThat(store.writes).hasSize(2);
+        assertThat(store.last().getGroupStateTimestamp()).isEqualTo(30000L);
+    }
+
+    @Test
+    void testUnmanagedCommitWaitsForDurableLeave() {
+        success(join(C1, DATA1_TABLE_PATH));
+        CompletableFuture<Void> leave = new CompletableFuture<>();
+        store.nextWrite = leave;
+        send(request(C1, -1));
+        drainEventsAndIo();
+        CompletableFuture<Map<TableBucket, Errors>> reset = submitCommit(commit(C1, -1));
+        drainEventsAndIo();
+        assertThat(reset).isNotDone();
+        leave.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
+        drainEventsAndIo();
+        assertThatThrownBy(reset::join)
+                .hasRootCauseInstanceOf(ConsumerGroupOwnerLoadingException.class);
+        assertThat(store.managedCommits).isEmpty();
+        commitSuccessfully(commit(C1, -1));
+        assertThat(store.last().getMembers()).isEmpty();
+    }
+
+    @Test
+    void testDeleteWaitsForLeaveAndDiscardsTheEmptyEpoch() {
+        success(join(C1, DATA1_TABLE_PATH));
+        CompletableFuture<Void> leave = new CompletableFuture<>();
+        store.nextWrite = leave;
+        send(request(C1, -1));
+        drainEventsAndIo();
+        CompletableFuture<Void> deletion = coordinator.deleteGroup(GROUP);
+        drainEventsAndIo();
+        assertThat(deletion).isNotDone();
+        assertThat(store.writes).hasSize(2);
+        assertError(join(C2, DATA1_TABLE_PATH), Errors.CONSUMER_GROUP_OWNER_LOADING);
+
+        leave.complete(null);
+        drainEventsAndIo();
+        assertThat(deletion).isCompleted();
+        withGroup(group -> assertThat(group).isNull());
+        advance(60000);
+        assertFailure(coordinator.describeGroup(GROUP), ConsumerGroupIdNotFoundException.class);
+        assertThat(success(join(C2, DATA1_TABLE_PATH)).getMemberEpoch()).isEqualTo(1);
+    }
+
+    @Test
+    void testFailedDeletionRestoresRetryForFailedLeave() {
+        success(join(C1, DATA1_TABLE_PATH));
+        store.nextWrite = new CompletableFuture<>();
+        store.nextWrite.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
+        assertError(request(C1, -1), Errors.CONSUMER_GROUP_OWNER_LOADING);
+        store.deletion = new CompletableFuture<>();
+        CompletableFuture<Void> deletion = coordinator.deleteGroup(GROUP);
+        advance(1000);
+        assertThat(store.writes).hasSize(2);
+        store.deletion.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
+        drainEventsAndIo();
+        assertThat(deletion).isCompletedExceptionally();
+        advance(1000);
+        assertThat(store.writes).hasSize(3);
+        assertThat(describeGroup(GROUP).getGroupEpoch()).isEqualTo(2);
+        assertThat(success(join(C2, DATA1_TABLE_PATH)).getMemberEpoch()).isEqualTo(3);
+    }
+
+    @Test
+    void testSimpleGroupDeletePrecedesFirstManagedSnapshot() {
+        commitSuccessfully(commit(C1, -1));
+        store.deletion = new CompletableFuture<>();
+        CompletableFuture<Void> deletion = coordinator.deleteGroup(GROUP);
+        CompletableFuture<ConsumerGroupHeartbeatResponse> joining =
+                send(join(C1, DATA1_TABLE_PATH));
+        drainEventsAndIo();
+        assertThat(joining).isNotDone();
+        assertThat(store.writes).isEmpty();
+        store.deletion.complete(null);
+        drainEventsAndIo();
+        assertThat(deletion).isCompleted();
+        assertThat(joining).isCompleted();
+        reload();
+        assertThat(describeGroup(GROUP).getGroupEpoch()).isEqualTo(1);
+    }
+
+    @Test
+    void testCommitCannotOutliveAFailedMembershipSnapshot() {
+        CompletableFuture<Void> write = new CompletableFuture<>();
+        store.nextWrite = write;
+        send(join(C1, DATA1_TABLE_PATH));
+        drainEventsAndIo();
+        CompletableFuture<Map<TableBucket, Errors>> queued = submitCommit(commit(C1, 1));
+        drainEventsAndIo();
+        write.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
+        drainEventsAndIo();
+        assertThatThrownBy(queued::join)
+                .hasRootCauseInstanceOf(ConsumerGroupOwnerLoadingException.class);
+        assertThat(store.managedCommits).isEmpty();
+        advance(1000);
+        commitSuccessfully(commit(C1, 1));
+    }
+
+    @Test
+    void testCommitFreezesCoalescedSnapshotBeforeLeave() {
+        CompletableFuture<Void> joining = new CompletableFuture<>();
+        store.nextWrite = joining;
+        send(join(C1, DATA1_TABLE_PATH));
+        send(request(C1, 1).setClientId("at-commit"));
+        CompletableFuture<Map<TableBucket, Errors>> commit = submitCommit(commit(C1, 1));
+        CompletableFuture<ConsumerGroupHeartbeatResponse> leaving = send(request(C1, -1));
+        drainEventsAndIo();
+        assertThat(store.writes).hasSize(1);
+
+        CompletableFuture<Void> snapshot = new CompletableFuture<>();
+        store.nextWrite = snapshot;
+        joining.complete(null);
+        drainEventsAndIo();
+        assertThat(store.last().getMembers())
+                .singleElement()
+                .satisfies(member -> assertThat(member.getClientId()).isEqualTo("at-commit"));
+        assertThat(store.managedCommits).isEmpty();
+        assertThat(commit).isNotDone();
+        assertThat(leaving).isNotDone();
+
+        snapshot.complete(null);
+        drainEventsAndIo();
+        assertThat(commit).isCompletedWithValue(Collections.singletonMap(SOURCE, Errors.NONE));
+        assertThat(leaving).isCompleted();
+        assertThat(store.last().getMembers()).isEmpty();
+    }
+
+    @Test
+    void testLeadershipLossFencesUnacknowledgedOffsetAppends() {
+        success(join(C1, DATA1_TABLE_PATH));
+        store.commitAck = new CompletableFuture<>();
+        CompletableFuture<Map<TableBucket, Errors>> first = submitCommit(commit(C1, 1));
+        CompletableFuture<Map<TableBucket, Errors>> second =
+                submitCommit(commit(C1, 1), SOURCE, 20);
+        drainEventsAndIo();
+        assertThat(store.managedCommits).containsExactly(true, true);
+        assertThat(first).isNotDone();
+        assertThat(second).isNotDone();
+
+        loseLeadership();
+        assertFailure(first, NotConsumerGroupOwnerException.class);
+        assertFailure(second, NotConsumerGroupOwnerException.class);
+        store.commitAck.complete(null);
+        coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        drainEventsAndIo();
+        commitSuccessfully(commit(C1, 1));
+    }
+
+    @Test
+    void testOwnershipChecksFenceQueuedCommitsAndLoadingGroups() {
+        CompletableFuture<Void> write = new CompletableFuture<>();
+        store.nextWrite = write;
+        send(join(C1, DATA1_TABLE_PATH));
+        drainEventsAndIo();
+        CompletableFuture<Map<TableBucket, Errors>> queued = submitCommit(commit(C1, 1));
+        drainEventsAndIo();
+        coordinator.onStopReplica(OFFSETS);
+        store.epoch = -1;
+        write.complete(null);
+        drainEventsAndIo();
+        assertThat(queued).isCompletedExceptionally();
+        assertThatThrownBy(queued::join)
+                .hasRootCauseInstanceOf(NotConsumerGroupOwnerException.class);
+        assertThatThrownBy(() -> describeGroup(GROUP))
+                .isInstanceOf(NotConsumerGroupOwnerException.class);
+        store.epoch = 2;
+        coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        assertFailure(submitCommit(commit(C1, 1)), ConsumerGroupOwnerLoadingException.class);
+        assertFailure(submitCommit(commit(C1, -1)), ConsumerGroupOwnerLoadingException.class);
+        assertFailure(coordinator.deleteGroup(GROUP), ConsumerGroupOwnerLoadingException.class);
+        assertFailure(coordinator.describeGroup(GROUP), ConsumerGroupOwnerLoadingException.class);
+        assertFailure(
+                coordinator.listGroups(
+                        Collections::emptyList, new int[] {ConsumerGroupState.STABLE.getCode()}),
+                ConsumerGroupOwnerLoadingException.class);
+        assertThat(store.managedCommits).isEmpty();
+        drainEventsAndIo();
+        commitSuccessfully(commit(C1, 1));
+    }
+
+    @Test
+    void testDescribeSimpleAndRecoveredManagedGroups() {
+        PbDescribedConsumerGroup simple = describeGroup(SIMPLE);
+        assertThat(simple.getGroupState()).isEqualTo(ConsumerGroupState.EMPTY.getCode());
+        assertThat(simple.getGroupEpoch()).isEqualTo(-1);
+        assertThat(simple.getTargetAssignmentEpoch()).isEqualTo(-1);
+        assertThat(simple.isIsSimpleConsumerGroup()).isTrue();
+        assertThat(simple.hasAssignorName()).isFalse();
+        assertThat(simple.getMembersList()).isEmpty();
+
+        ConsumerGroupHeartbeatResponse joined =
+                success(join(C1, DATA1_TABLE_PATH).setClientId("client").setInstanceId("instance"));
+        reload();
+        PbDescribedConsumerGroup stable = describeGroup(GROUP);
+        assertThat(stable.getGroupState()).isEqualTo(ConsumerGroupState.STABLE.getCode());
+        assertThat(stable.getGroupEpoch()).isEqualTo(1);
+        assertThat(stable.getTargetAssignmentEpoch()).isEqualTo(1);
+        assertThat(stable.getAssignorName()).isEqualTo("uniform");
+        assertThat(stable.isIsSimpleConsumerGroup()).isFalse();
+        assertThat(stable.getMembersList()).hasSize(1);
+        PbDescribedConsumerGroupMember member = stable.getMemberAt(0);
+        assertThat(member.getMemberId()).isEqualTo(C1);
+        assertThat(member.getInstanceId()).isEqualTo("instance");
+        assertThat(member.getClientId()).isEqualTo("client");
+        assertThat(member.getClientHost()).isEqualTo("local");
+        assertThat(member.getMemberEpoch()).isEqualTo(1);
+        assertThat(member.getMemberState()).isEqualTo(ConsumerGroupMember.State.STABLE.code);
+        assertThat(toTablePath(member.getSubscribedTableAt(0))).isEqualTo(DATA1_TABLE_PATH);
+        assertThat(ConsumerGroupBuckets.decode(member.getCurrentAssignment().getTablesList()))
+                .isEqualTo(buckets(joined));
+        assertThat(ConsumerGroupBuckets.decode(member.getTargetAssignment().getTablesList()))
+                .isEqualTo(buckets(joined));
+    }
+
+    @Test
+    void testListStateFiltersAndDescribeDuringReconciliationAndAfterLeave() {
+        success(join(C1, DATA1_TABLE_PATH));
+        assertThat(listGroups())
+                .extracting(PbListedGroup::getGroupId)
+                .containsExactlyInAnyOrder(GROUP.getGroupId(), SIMPLE.getGroupId());
+        assertThat(
+                        coordinator
+                                .listGroups(
+                                        () -> {
+                                            throw new AssertionError(
+                                                    "STABLE does not require a KV scan");
+                                        },
+                                        new int[] {ConsumerGroupState.STABLE.getCode()})
+                                .join())
+                .singleElement()
+                .satisfies(
+                        group -> {
+                            assertThat(group.getGroupId()).isEqualTo(GROUP.getGroupId());
+                            assertThat(group.isIsSimpleConsumerGroup()).isFalse();
+                            assertThat(group.getGroupState())
+                                    .isEqualTo(ConsumerGroupState.STABLE.getCode());
+                        });
+        assertThat(listGroups(ConsumerGroupState.EMPTY.getCode()))
+                .singleElement()
+                .satisfies(group -> assertThat(group.isIsSimpleConsumerGroup()).isTrue());
+
+        success(join(C2, DATA1_TABLE_PATH));
+        PbDescribedConsumerGroup reconciling = describeGroup(GROUP);
+        assertThat(reconciling.getGroupState()).isEqualTo(ConsumerGroupState.RECONCILING.getCode());
+        assertThat(reconciling.getMembersList())
+                .hasSize(2)
+                .filteredOn(m -> C2.equals(m.getMemberId()))
+                .singleElement()
+                .satisfies(
+                        waiting -> {
+                            assertThat(waiting.getCurrentAssignment().getTablesList()).isEmpty();
+                            assertThat(
+                                            ConsumerGroupBuckets.decode(
+                                                    waiting.getTargetAssignment().getTablesList()))
+                                    .hasSize(1);
+                        });
+        assertThat(listGroups(ConsumerGroupState.STABLE.getCode())).isEmpty();
+        assertThat(listGroups(ConsumerGroupState.RECONCILING.getCode()))
+                .extracting(PbListedGroup::getGroupId)
+                .containsExactly(GROUP.getGroupId());
+        assertThat(
+                        listGroups(
+                                ConsumerGroupState.RECONCILING.getCode(),
+                                ConsumerGroupState.EMPTY.getCode()))
+                .hasSize(2);
+        success(request(C1, -1));
+        success(request(C2, -1));
+        PbDescribedConsumerGroup empty = describeGroup(GROUP);
+        assertThat(empty.getGroupState()).isEqualTo(ConsumerGroupState.EMPTY.getCode());
+        assertThat(empty.getGroupEpoch()).isEqualTo(4);
+        assertThat(empty.getMembersList()).isEmpty();
+        assertThat(empty.isIsSimpleConsumerGroup()).isFalse();
+        assertThat(listGroups(ConsumerGroupState.EMPTY.getCode()))
+                .extracting(PbListedGroup::isIsSimpleConsumerGroup)
+                .containsExactlyInAnyOrder(true, false);
     }
 
     @Test
@@ -536,7 +1046,7 @@ class ConsumerGroupCoordinatorTest {
                                 DATA1_TABLE_PATH,
                                 Collections.singletonList(expected)));
         InternalRow encoded = store.lastRow().getArray(11).getRow(0, 12);
-        assertThat(encoded.isNullAt(1)).as("reserved instance_id").isTrue();
+        assertThat(encoded.getString(1).toString()).isEqualTo("static");
         assertThat(encoded.isNullAt(11)).as("reserved extra").isTrue();
         InternalRow assignment = encoded.getArray(10).getRow(0, 3);
         assertThat(assignment.getArray(2).getRow(0, 6).isNullAt(4)).as("target_ids").isTrue();
@@ -675,6 +1185,16 @@ class ConsumerGroupCoordinatorTest {
     }
 
     @Test
+    void testResetDuringExpiryCheckRetainsManagedEpoch() {
+        success(join(C1, DATA1_TABLE_PATH));
+        success(request(C1, -1));
+        store.writes.clear();
+        store.duringLookup = () -> commitSuccessfully(commit(C1, -1));
+        advance(60000);
+        assertThat(success(join(C2, DATA1_TABLE_PATH)).getMemberEpoch()).isEqualTo(3);
+    }
+
+    @Test
     void testEmptyEpochIsRetainedUntilTheMetadataRowExpires() {
         success(join(C1, DATA1_TABLE_PATH));
         success(request(C1, -1));
@@ -792,7 +1312,7 @@ class ConsumerGroupCoordinatorTest {
     }
 
     @Test
-    void testHeartbeatDetachesRequestBeforeShardExecution() {
+    void testHeartbeatAndCommitDetachRequestsBeforeShardExecution() {
         addPartition(42, 2);
         ConsumerGroupHeartbeatRequest first =
                 join(C1, PARTITION_TABLE_PATH)
@@ -806,7 +1326,9 @@ class ConsumerGroupCoordinatorTest {
                 .setPartitionId(42L)
                 .addBucketId(0);
 
-        // Hold this shard until both RPC buffers have been recycled.
+        CommitConsumerOffsetsRequest offsets = commit(C1, 1);
+        TableBucket source = new TableBucket(PARTITION_TABLE_ID, 42L, 0);
+        // Hold this shard until the RPC buffers have been recycled.
         CompletableFuture<Void> release = new CompletableFuture<>();
         CompletableFuture<Void> paused =
                 coordinator.withGroup(
@@ -815,11 +1337,14 @@ class ConsumerGroupCoordinatorTest {
                         ignored -> assertThat(release).succeedsWithin(Duration.ofSeconds(30)));
         CompletableFuture<ConsumerGroupHeartbeatResponse> joined;
         CompletableFuture<ConsumerGroupHeartbeatResponse> replay;
+        CompletableFuture<Map<TableBucket, Errors>> committed;
         try {
             joined = send(first);
             first.clear();
             replay = send(partial);
             partial.clear();
+            committed = submitCommit(offsets, source, 10);
+            offsets.clear();
             TableBucket other = new TableBucket(OFFSETS.getTableId(), 1);
             assertThat(coordinator.withGroup(other, GROUP.getGroupId(), ignored -> {}))
                     .succeedsWithin(Duration.ofSeconds(10));
@@ -831,6 +1356,7 @@ class ConsumerGroupCoordinatorTest {
         drainEventsAndIo();
         assertThat(joined).isCompleted();
         assertThat(replay).isCompleted();
+        assertThat(committed).isCompletedWithValue(Collections.singletonMap(source, Errors.NONE));
         assertThat(buckets(joined.join())).hasSize(2);
         assertThat(buckets(replay.join())).isEqualTo(buckets(joined.join()));
         PersistedMember member = store.last().getMembers().get(0);
@@ -1019,6 +1545,60 @@ class ConsumerGroupCoordinatorTest {
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
+    private static CommitConsumerOffsetsRequest commit(String id, int epoch) {
+        return new CommitConsumerOffsetsRequest()
+                .setGroupId(GROUP.getGroupId())
+                .setMemberId(id)
+                .setMemberEpoch(epoch);
+    }
+
+    private CompletableFuture<Map<TableBucket, Errors>> submitCommit(
+            CommitConsumerOffsetsRequest request) {
+        return submitCommit(request, SOURCE, 10);
+    }
+
+    private CompletableFuture<Map<TableBucket, Errors>> submitCommit(
+            CommitConsumerOffsetsRequest request, TableBucket bucket, long offset) {
+        return coordinator.commitOffsets(
+                GROUP,
+                request,
+                Collections.singletonMap(bucket, new ConsumerOffsetAndMetadata(offset, "")));
+    }
+
+    private void commitSuccessfully(CommitConsumerOffsetsRequest request) {
+        commitSuccessfully(request, SOURCE, 10);
+    }
+
+    private void commitSuccessfully(
+            CommitConsumerOffsetsRequest request, TableBucket bucket, long offset) {
+        CompletableFuture<Map<TableBucket, Errors>> result = submitCommit(request, bucket, offset);
+        drainEventsAndIo();
+        assertThat(result).isCompleted();
+        assertThat(result.join()).containsEntry(bucket, Errors.NONE);
+    }
+
+    private void assertFailure(CompletableFuture<?> result, Class<? extends Throwable> failure) {
+        withGroup(ignored -> {});
+        if (!result.isDone()) {
+            drainEventsAndIo();
+        }
+        assertThat(result).isCompletedExceptionally();
+        assertThatThrownBy(result::join).hasRootCauseInstanceOf(failure);
+    }
+
+    private PbDescribedConsumerGroup describeGroup(GroupId id) {
+        CompletableFuture<PbDescribedConsumerGroup> description = coordinator.describeGroup(id);
+        drainEventsAndIo();
+        assertThat(description).isCompleted();
+        return description.join();
+    }
+
+    private List<PbListedGroup> listGroups(int... filter) {
+        return coordinator
+                .listGroups(() -> Arrays.asList(GROUP.getGroupId(), SIMPLE.getGroupId()), filter)
+                .join();
+    }
+
     private void register(TableInfo table) {
         updateMetadata(
                 Collections.singletonList(new TableMetadata(table, Collections.emptyList())),
@@ -1134,8 +1714,18 @@ class ConsumerGroupCoordinatorTest {
     private static final class TestingStore implements ConsumerGroupMetadataStore {
         private final List<ConsumerGroupMetadataRecord> writes = new ArrayList<>();
         private final ConsumerOffsetSchema schema = new ConsumerOffsetSchema();
+        private final List<Boolean> managedCommits = new ArrayList<>();
+        private final Map<TableBucket, ConsumerOffsetAndMetadata> offsets = new HashMap<>();
+        private final List<TableBucket> lookups = new ArrayList<>();
+        private final List<TableBucket> renewed = new ArrayList<>();
+        private CompletableFuture<Void> renewal = CompletableFuture.completedFuture(null);
+        private final Set<GroupId> markers = new HashSet<>(Collections.singleton(SIMPLE));
+        private Errors commitError = Errors.NONE;
+        private CompletableFuture<Void> commitAck = CompletableFuture.completedFuture(null);
+        private CompletableFuture<Void> deletion = CompletableFuture.completedFuture(null);
         private volatile int epoch = 1;
         private Runnable duringScan = () -> {};
+        private Runnable duringLookup = () -> {};
         private CompletableFuture<Void> nextWrite = CompletableFuture.completedFuture(null);
 
         @Override
@@ -1168,7 +1758,7 @@ class ConsumerGroupCoordinatorTest {
                 public List<ConsumerGroupMetadataRecord> scanGroupMetadata() {
                     duringScan.run();
                     List<ConsumerGroupMetadataRecord> result = new ArrayList<>();
-                    result.add(ConsumerGroupMetadataRecord.simple(GroupId.of("simple")));
+                    markers.forEach(id -> result.add(ConsumerGroupMetadataRecord.simple(id)));
                     if (!writes.isEmpty()) {
                         result.add(ConsumerOffsetSchema.decodeGroupMetadataRow(lastRow()));
                     }
@@ -1177,16 +1767,86 @@ class ConsumerGroupCoordinatorTest {
 
                 @Override
                 public boolean hasGroupMetadata(GroupId id) {
-                    return !writes.isEmpty();
+                    boolean present =
+                            markers.contains(id)
+                                    || (!writes.isEmpty() && last().getGroupId().equals(id));
+                    duringLookup.run();
+                    return present;
                 }
 
                 @Override
                 public CompletableFuture<Void> persistGroupMetadata(
                         ConsumerGroupMetadataRecord record) {
+                    markers.remove(record.getGroupId());
                     writes.add(record);
                     CompletableFuture<Void> write = nextWrite;
                     nextWrite = CompletableFuture.completedFuture(null);
                     return write;
+                }
+
+                /** {@inheritDoc} */
+                @Override
+                public CompletableFuture<Map<TableBucket, Errors>> commitOffsets(
+                        GroupId id,
+                        Map<TableBucket, ConsumerOffsetAndMetadata> offsets,
+                        ConsumerGroupMetadataRecord metadata) {
+                    boolean managed =
+                            metadata == null
+                                    || (metadata.getMembers() != null
+                                            && !metadata.getMembers().isEmpty());
+                    managedCommits.add(managed);
+                    Map<TableBucket, Errors> results = new HashMap<>();
+                    offsets.keySet().forEach(bucket -> results.put(bucket, commitError));
+                    if (commitError == Errors.NONE) {
+                        TestingStore.this.offsets.putAll(offsets);
+                        if (metadata != null && metadata.getGroupEpoch() != null) {
+                            writes.add(metadata);
+                        } else if (!managed) {
+                            markers.add(id);
+                        }
+                    }
+                    return commitAck.thenApply(ignored -> results);
+                }
+
+                /** {@inheritDoc} */
+                @Override
+                public CompletableFuture<Set<TableBucket>> renewOffsets(
+                        GroupId id, List<TableBucket> buckets) {
+                    lookups.addAll(buckets);
+                    Map<TableBucket, ConsumerOffsetAndMetadata> existing = new HashMap<>();
+                    for (TableBucket bucket : buckets) {
+                        if (offsets.containsKey(bucket)) {
+                            existing.put(bucket, offsets.get(bucket));
+                        }
+                    }
+                    return renewal.thenApply(
+                            ignored -> {
+                                renewed.addAll(existing.keySet());
+                                offsets.putAll(existing);
+                                return existing.keySet();
+                            });
+                }
+
+                /** {@inheritDoc} */
+                @Override
+                public CompletableFuture<Map<TableBucket, Errors>> deleteOffsets(
+                        GroupId id, List<TableBucket> buckets) {
+                    Map<TableBucket, Errors> results = new HashMap<>();
+                    for (TableBucket bucket : buckets) {
+                        offsets.remove(bucket);
+                        results.put(bucket, Errors.NONE);
+                    }
+                    return CompletableFuture.completedFuture(results);
+                }
+
+                /** {@inheritDoc} */
+                @Override
+                public CompletableFuture<Void> deleteGroup(GroupId id) {
+                    return deletion.thenRun(
+                            () -> {
+                                markers.remove(id);
+                                writes.removeIf(record -> record.getGroupId().equals(id));
+                            });
                 }
             };
         }

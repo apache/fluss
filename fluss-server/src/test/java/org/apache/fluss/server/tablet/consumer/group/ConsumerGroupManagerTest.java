@@ -129,7 +129,7 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
                             task.run();
                         });
 
-        assertThatThrownBy(uninitializedManager::handleListConsumerGroups)
+        assertThatThrownBy(() -> uninitializedManager.handleListConsumerGroups(false))
                 .isInstanceOf(ConsumerGroupOwnerNotAvailableException.class);
         assertThat(initializationTasks).hasValue(0);
     }
@@ -246,6 +246,11 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
         ConsumerGroupMetadataRecord marker =
                 ConsumerGroupMetadataRecord.simple(GroupId.of(GROUP_ID));
         assertThat(oldOwner.isCurrent()).isFalse();
+        assertThatThrownBy(
+                        () ->
+                                oldOwner.commitOffsets(
+                                        GroupId.of(GROUP_ID), Collections.emptyMap(), null))
+                .isInstanceOf(NotConsumerGroupOwnerException.class);
         assertThatThrownBy(() -> oldOwner.persistGroupMetadata(marker))
                 .isInstanceOf(FencedLeaderEpochException.class);
         assertThatThrownBy(() -> groupManager.persistGroupMetadata(marker).join())
@@ -313,7 +318,8 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
                         GroupId.of(GROUP_ID),
                         groupManager.validateGroupId(GroupId.of(GROUP_ID)),
                         Collections.singletonMap(
-                                SOURCE_BUCKET, new ConsumerOffsetAndMetadata(10L, "")));
+                                SOURCE_BUCKET, new ConsumerOffsetAndMetadata(10L, "")),
+                        ConsumerGroupMetadataRecord.simple(GroupId.of(GROUP_ID)));
         assertThat(result)
                 .succeedsWithin(Duration.ofSeconds(10))
                 .isEqualTo(Collections.singletonMap(SOURCE_BUCKET, expectedError));

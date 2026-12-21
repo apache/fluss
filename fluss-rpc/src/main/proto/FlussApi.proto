@@ -495,6 +495,13 @@ message CommitConsumerOffsetsRequest {
   required string group_id = 1;
   // Once the group and ownership are validated, a request with no buckets succeeds.
   repeated PbCommitConsumerOffsetsRequestTable tables = 2;
+  // An absent or negative epoch denotes an unmanaged commit, valid only for inactive groups.
+  // Otherwise every bucket must have been continuously owned since this epoch, including
+  // buckets awaiting revocation. A future epoch or any stale bucket rejects the entire request.
+  optional int32 member_epoch = 3;
+  optional string member_id = 4;
+  // Reserved for static membership.
+  optional string instance_id = 5;
 }
 
 // Group validation, owner availability, authorization, and malformed requests (including
@@ -541,7 +548,10 @@ message DeleteConsumerOffsetsResponse {
 // DESCRIBE grants visibility to all locally owned groups; otherwise only groups with Group
 // DESCRIBE are returned. This is not a cluster-wide listing; callers that need a cluster-wide
 // view must query every tablet server and merge the responses.
-message ListConsumerGroupsRequest {}
+message ListConsumerGroupsRequest {
+  // An empty filter includes all states.
+  repeated int32 states_filter = 1;
+}
 
 // All failures are returned through the RPC ErrorResponse envelope.
 message ListConsumerGroupsResponse {
@@ -1873,6 +1883,42 @@ message PbAssignedPartitionBuckets {
 
 message PbListedGroup {
   required string group_id = 1;
+  optional int32 group_state = 2;
+  optional bool is_simple_consumer_group = 3;
+}
+
+// ---- DescribeConsumerGroup ----
+
+message DescribeConsumerGroupRequest {
+  repeated string group_ids = 1;
+}
+
+message DescribeConsumerGroupResponse {
+  repeated PbDescribedConsumerGroup groups = 1;
+}
+
+message PbDescribedConsumerGroup {
+  required string group_id = 1;
+  optional int32 error_code = 2;
+  optional string error_message = 3;
+  required int32 group_state = 4;
+  required int32 group_epoch = 5;
+  required int32 target_assignment_epoch = 6;
+  optional string assignor_name = 7;
+  optional bool is_simple_consumer_group = 8;
+  repeated PbDescribedConsumerGroupMember members = 9;
+}
+
+message PbDescribedConsumerGroupMember {
+  required string member_id = 1;
+  optional string instance_id = 2;
+  optional string client_id = 3;
+  optional string client_host = 4;
+  required int32 member_epoch = 5;
+  required int32 member_state = 6;
+  repeated PbTablePath subscribed_tables = 7;
+  optional PbConsumerGroupAssignment current_assignment = 8;
+  optional PbConsumerGroupAssignment target_assignment = 9;
 }
 
 // ---- DeleteConsumerGroups ----

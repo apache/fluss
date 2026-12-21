@@ -125,6 +125,7 @@ final class ConsumerOffsetTestUtils {
         PersistedMember first =
                 new PersistedMember(
                         "m1",
+                        "instance-1",
                         "c1",
                         "host",
                         4,
@@ -149,7 +150,7 @@ final class ConsumerOffsetTestUtils {
     static PersistedMember member(
             String id, TablePath path, List<PersistedTableAssignment> assignments) {
         return new PersistedMember(
-                id, null, null, 5, 4, 2, 10000, singletonList(path), null, assignments);
+                id, null, null, null, 5, 4, 2, 10000, singletonList(path), null, assignments);
     }
 
     static PersistedTableAssignment assignment(

@@ -25,7 +25,9 @@ import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
+import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DatabaseDescriptor;
@@ -41,6 +43,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.DefaultKvRecordBatch;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordBatchBuilder;
+import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.ValueDecoder;
@@ -80,16 +83,19 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.GROUP_METADATA_PREFIX;
@@ -231,21 +237,101 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
             @Override
             public boolean hasGroupMetadata(GroupId groupId) {
                 byte[] key = offsetSchema.encodeGroupMetadataKey(groupId);
-                return replica.lookups(Collections.singletonList(key)).get(0) != null;
+                try {
+                    return replica.lookups(Collections.singletonList(key)).get(0) != null;
+                } catch (NotLeaderOrFollowerException e) {
+                    throw new NotConsumerGroupOwnerException("Lost ownership of " + bucket, e);
+                }
             }
 
             /** {@inheritDoc} */
             @Override
             public CompletableFuture<Void> persistGroupMetadata(
                     ConsumerGroupMetadataRecord record) {
+                return onLeader(
+                        record.getGroupId(),
+                        () -> ConsumerGroupManager.this.persistGroupMetadata(record, replica));
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public CompletableFuture<Map<TableBucket, Errors>> commitOffsets(
+                    GroupId groupId,
+                    Map<TableBucket, ConsumerOffsetAndMetadata> offsets,
+                    @Nullable ConsumerGroupMetadataRecord metadata) {
+                try {
+                    return onLeader(
+                            groupId,
+                            () -> handleCommitConsumerOffsets(groupId, replica, offsets, metadata));
+                } catch (FencedLeaderEpochException e) {
+                    throw new NotConsumerGroupOwnerException("Lost ownership of " + bucket, e);
+                }
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public CompletableFuture<Set<TableBucket>> renewOffsets(
+                    GroupId groupId, List<TableBucket> buckets) {
+                // The preceding commit may have appended without flushing to RocksDB yet.
+                List<byte[]> keys = encodeOffsetKeys(groupId, buckets);
+                List<ByteArraySlice> values = replica.lookupsFromBufferOrKv(keys);
+                return onLeader(
+                        groupId, () -> rewriteOffsets(replica, groupId, buckets, keys, values));
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public CompletableFuture<Map<TableBucket, Errors>> deleteOffsets(
+                    GroupId groupId, List<TableBucket> buckets) {
+                return onLeader(
+                        groupId, () -> handleDeleteConsumerOffsets(groupId, replica, buckets));
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public CompletableFuture<Void> deleteGroup(GroupId groupId) {
+                // Pipelined commits have appended by now, but prefix lookup only sees flushed
+                // keys. Capture one boundary so later writes to other groups cannot delay deletion.
+                long endOffset = replica.getLocalLogEndOffset();
+                if (replica.getLogHighWatermark() >= endOffset) {
+                    return deleteFlushedGroup(groupId);
+                }
+                return replicaManager
+                        .awaitKvFlush(bucket, endOffset, offsetsConfig.getOffsetCommitTimeoutMs())
+                        .thenComposeAsync(
+                                error -> {
+                                    if (error != Errors.NONE) {
+                                        throw mapCommitError(error).exception();
+                                    }
+                                    return deleteFlushedGroup(groupId);
+                                },
+                                ioExecutor);
+            }
+
+            private CompletableFuture<Void> deleteFlushedGroup(GroupId groupId) {
+                try {
+                    List<byte[]> keys =
+                            encodeOffsetRowKeys(
+                                    groupId,
+                                    replica.prefixLookup(
+                                            offsetSchema.encodeOffsetCommitPrefix(groupId)),
+                                    getValueDecoder(replica.getSchemaGetter()));
+                    keys.add(offsetSchema.encodeGroupMetadataKey(groupId));
+                    return onLeader(groupId, () -> deleteKeys(replica, keys));
+                } catch (FencedLeaderEpochException | NotLeaderOrFollowerException e) {
+                    throw new NotConsumerGroupOwnerException("Lost ownership of " + bucket, e);
+                }
+            }
+
+            private <T> T onLeader(GroupId id, Supplier<T> action) {
                 return replica.inLeaderEpoch(
                         epoch,
                         () -> {
-                            if (validateGroupId(record.getGroupId()) != replica) {
+                            if (validateGroupId(id) != replica) {
                                 throw new NotConsumerGroupOwnerException(
                                         "Replaced offsets replica " + bucket);
                             }
-                            return ConsumerGroupManager.this.persistGroupMetadata(record, replica);
+                            return action.get();
                         });
             }
         };
@@ -525,14 +611,12 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
         return updated;
     }
 
-    /**
-     * Appends the group marker and offsets in one batch on the calling worker and completes the
-     * result when the write is acknowledged.
-     */
-    public CompletableFuture<Map<TableBucket, Errors>> handleCommitConsumerOffsets(
+    @VisibleForTesting
+    CompletableFuture<Map<TableBucket, Errors>> handleCommitConsumerOffsets(
             GroupId groupId,
             Replica offsetsReplica,
-            Map<TableBucket, ConsumerOffsetAndMetadata> offsets) {
+            Map<TableBucket, ConsumerOffsetAndMetadata> offsets,
+            @Nullable ConsumerGroupMetadataRecord metadata) {
         long maxMetadataBytes = offsetsConfig.getMaxMetadataSize().getBytes();
         Map<TableBucket, ConsumerOffsetAndMetadata> validOffsets = new HashMap<>();
         Map<TableBucket, Errors> results = new HashMap<>();
@@ -550,7 +634,7 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
         }
 
         try {
-            KvRecordBatch batch = buildUpsertBatch(groupId, validOffsets, offsetsReplica);
+            KvRecordBatch batch = buildUpsertBatch(groupId, validOffsets, offsetsReplica, metadata);
             return writeBatch(offsetsReplica, batch)
                     .thenApply(
                             writeResults -> handleWriteCompletion(groupId, results, writeResults));
@@ -565,15 +649,9 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
      */
     public CompletableFuture<Map<TableBucket, Errors>> handleDeleteConsumerOffsets(
             GroupId groupId, Replica offsetsReplica, List<TableBucket> requestedBuckets) {
-        List<byte[]> keys = new ArrayList<>(requestedBuckets.size());
+        List<byte[]> keys = encodeOffsetKeys(groupId, requestedBuckets);
         Map<TableBucket, Errors> results = new HashMap<>();
         for (TableBucket tableBucket : requestedBuckets) {
-            keys.add(
-                    offsetSchema.encodeOffsetKey(
-                            groupId,
-                            tableBucket.getTableId(),
-                            tableBucket.getPartitionId(),
-                            tableBucket.getBucket()));
             results.put(tableBucket, Errors.NONE);
         }
 
@@ -606,15 +684,7 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
                         decoder,
                         offsets);
             } else {
-                List<byte[]> keys = new ArrayList<>(requestedBuckets.size());
-                for (TableBucket tableBucket : requestedBuckets) {
-                    keys.add(
-                            offsetSchema.encodeOffsetKey(
-                                    groupId,
-                                    tableBucket.getTableId(),
-                                    tableBucket.getPartitionId(),
-                                    tableBucket.getBucket()));
-                }
+                List<byte[]> keys = encodeOffsetKeys(groupId, requestedBuckets);
                 populateSelectedOffsets(
                         requestedBuckets, offsetsReplica.lookups(keys), decoder, offsets);
             }
@@ -674,7 +744,7 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
      * Lists distinct consumer groups from consumer-offset buckets led by this server. Listing does
      * not initialize the offsets table; prefix reads run on the RPC worker thread.
      */
-    public List<String> handleListConsumerGroups() {
+    public List<String> handleListConsumerGroups(boolean simpleOnly) {
         // Listing may be the first request after restart, before owner discovery upgrades a
         // legacy table. It only needs the published routing layout, not the write schema.
         ServerMetadataSnapshot snapshot = metadataCache.getSnapshot();
@@ -693,7 +763,15 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
             if (replica == null) {
                 continue;
             }
-            forEachGroupMetadataRow(replica, row -> groupIds.add(row.getString(1).toString()));
+            forEachGroupMetadataRow(
+                    replica,
+                    row -> {
+                        // A managed group lost between the KV scan and the live snapshot must never
+                        // appear as a simple group. Legacy seven-column rows have no group epoch.
+                        if (!simpleOnly || row.getFieldCount() <= 7 || row.isNullAt(7)) {
+                            groupIds.add(row.getString(1).toString());
+                        }
+                    });
         }
         return groupIds;
     }
@@ -744,53 +822,6 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
         }
     }
 
-    /**
-     * Deletes consumer-group metadata and all committed offsets owned by this server. Callers are
-     * expected to route each group to its owner. Reads run on the calling thread and tombstone
-     * writes are asynchronous. A later offset commit recreates the group; deletion is not fenced
-     * against concurrent commits.
-     */
-    public CompletableFuture<Map<String, Errors>> handleDeleteConsumerGroups(
-            Map<GroupId, Replica> offsetsReplicasByGroup) {
-        List<CompletableFuture<Errors>> deletions = new ArrayList<>(offsetsReplicasByGroup.size());
-        for (Map.Entry<GroupId, Replica> entry : offsetsReplicasByGroup.entrySet()) {
-            GroupId groupId = entry.getKey();
-            Replica replica = entry.getValue();
-            try {
-                ValueDecoder valueDecoder = getValueDecoder(replica.getSchemaGetter());
-                byte[] metadataKey = offsetSchema.encodeGroupMetadataKey(groupId);
-                List<byte[]> offsetKeys =
-                        encodeOffsetRowKeys(
-                                groupId,
-                                replica.prefixLookup(
-                                        offsetSchema.encodeOffsetCommitPrefix(groupId)),
-                                valueDecoder);
-                List<byte[]> keys = new ArrayList<>(offsetKeys.size() + 1);
-                keys.add(metadataKey);
-                keys.addAll(offsetKeys);
-                deletions.add(
-                        deleteKeys(replica, keys)
-                                .handle(
-                                        (ignored, error) ->
-                                                error == null
-                                                        ? Errors.NONE
-                                                        : Errors.forException(error)));
-            } catch (Exception e) {
-                deletions.add(CompletableFuture.completedFuture(Errors.forException(e)));
-            }
-        }
-        return CompletableFuture.allOf(deletions.toArray(new CompletableFuture[0]))
-                .thenApply(
-                        allDone -> {
-                            Map<String, Errors> results = new HashMap<>();
-                            int i = 0;
-                            for (GroupId groupId : offsetsReplicasByGroup.keySet()) {
-                                results.put(groupId.getGroupId(), deletions.get(i++).join());
-                            }
-                            return results;
-                        });
-    }
-
     @VisibleForTesting
     List<byte[]> encodeOffsetRowKeys(
             GroupId groupId, List<ByteArraySlice> values, ValueDecoder valueDecoder) {
@@ -809,6 +840,57 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
                             tableBucket.getBucket()));
         }
         return keys;
+    }
+
+    private List<byte[]> encodeOffsetKeys(GroupId groupId, List<TableBucket> buckets) {
+        List<byte[]> keys = new ArrayList<>(buckets.size());
+        for (TableBucket bucket : buckets) {
+            keys.add(
+                    offsetSchema.encodeOffsetKey(
+                            groupId,
+                            bucket.getTableId(),
+                            bucket.getPartitionId(),
+                            bucket.getBucket()));
+        }
+        return keys;
+    }
+
+    private CompletableFuture<Set<TableBucket>> rewriteOffsets(
+            Replica replica,
+            GroupId groupId,
+            List<TableBucket> buckets,
+            List<byte[]> keys,
+            List<ByteArraySlice> values) {
+        ValueDecoder decoder = getValueDecoder(replica.getSchemaGetter());
+        Set<TableBucket> renewed = new HashSet<>();
+        try (KvRecordBatchBuilder builder = createBatchBuilder(replica)) {
+            for (int i = 0; i < values.size(); i++) {
+                ByteArraySlice value = values.get(i);
+                if (value == null) {
+                    continue;
+                }
+                TableBucket bucket = buckets.get(i);
+                BinaryRow row = decoder.decodeValue(value.toByteArray()).row;
+                // Legacy rows need the nullable group columns before writing with today's schema.
+                if (row.getFieldCount()
+                        < ConsumerOffsetSchema.getTableSchema().getColumns().size()) {
+                    row =
+                            offsetSchema.encodeOffsetRow(
+                                    groupId,
+                                    bucket.getTableId(),
+                                    bucket.getPartitionId(),
+                                    bucket.getBucket(),
+                                    ConsumerOffsetSchema.toOffsetAndMetadata(row));
+                }
+                builder.append(keys.get(i), row);
+                renewed.add(bucket);
+            }
+            return renewed.isEmpty()
+                    ? CompletableFuture.completedFuture(renewed)
+                    : writeFullBatch(replica, builder).thenApply(ignored -> renewed);
+        } catch (IOException e) {
+            return FutureUtils.completedExceptionally(e);
+        }
     }
 
     private CompletableFuture<Void> deleteKeys(Replica replica, List<byte[]> keys) {
@@ -887,15 +969,18 @@ public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
     }
 
     private KvRecordBatch buildUpsertBatch(
-            GroupId groupId, Map<TableBucket, ConsumerOffsetAndMetadata> offsets, Replica replica)
+            GroupId groupId,
+            Map<TableBucket, ConsumerOffsetAndMetadata> offsets,
+            Replica replica,
+            @Nullable ConsumerGroupMetadataRecord metadata)
             throws IOException {
         try (KvRecordBatchBuilder builder = createBatchBuilder(replica)) {
 
-            // Listing and deletion rely on this marker. Ordinary commits write a full row
-            // with null assignment fields for both the marker and the offsets.
-            builder.append(
-                    offsetSchema.encodeGroupMetadataKey(groupId),
-                    offsetSchema.encodeGroupMetadataRow(groupId));
+            if (metadata != null) {
+                builder.append(
+                        offsetSchema.encodeGroupMetadataKey(groupId),
+                        offsetSchema.encodeGroupMetadataRow(metadata));
+            }
 
             for (Map.Entry<TableBucket, ConsumerOffsetAndMetadata> entry : offsets.entrySet()) {
                 TableBucket tableBucket = entry.getKey();

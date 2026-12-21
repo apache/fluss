@@ -19,10 +19,13 @@ package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.rpc.protocol.Errors;
 
 import javax.annotation.Nullable;
 
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 
 /** Local offsets-table operations used by the coordinator. */
@@ -44,5 +47,21 @@ interface ConsumerGroupMetadataStore {
         boolean hasGroupMetadata(GroupId groupId);
 
         CompletableFuture<Void> persistGroupMetadata(ConsumerGroupMetadataRecord record);
+
+        /** Appends offsets with a simple marker, a full TTL renewal, or no metadata row. */
+        CompletableFuture<Map<TableBucket, Errors>> commitOffsets(
+                GroupId groupId,
+                Map<TableBucket, ConsumerOffsetAndMetadata> offsets,
+                @Nullable ConsumerGroupMetadataRecord metadata);
+
+        /** Refreshes existing offset rows for the selected keys and returns the rewritten keys. */
+        CompletableFuture<Set<TableBucket>> renewOffsets(
+                GroupId groupId, List<TableBucket> buckets);
+
+        /** Deletes only the supplied offset keys, preserving group metadata. */
+        CompletableFuture<Map<TableBucket, Errors>> deleteOffsets(
+                GroupId groupId, List<TableBucket> buckets);
+
+        CompletableFuture<Void> deleteGroup(GroupId groupId);
     }
 }

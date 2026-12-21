@@ -20,6 +20,9 @@ package org.apache.fluss.client.utils;
 import org.apache.fluss.client.admin.ClusterDescription;
 import org.apache.fluss.client.admin.ClusterHealth;
 import org.apache.fluss.client.admin.ClusterHealthStatus;
+import org.apache.fluss.client.admin.ConsumerGroupDescription;
+import org.apache.fluss.client.admin.ConsumerGroupListing;
+import org.apache.fluss.client.admin.MemberDescription;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
@@ -53,6 +56,7 @@ import org.apache.fluss.fs.FsPathAndFileName;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
 import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.BucketInfo;
+import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseSummary;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -88,6 +92,7 @@ import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsResponse;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsResponse;
 import org.apache.fluss.rpc.messages.GetTableStatsRequest;
+import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.ListDatabasesResponse;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsResponse;
 import org.apache.fluss.rpc.messages.ListOffsetsRequest;
@@ -98,6 +103,8 @@ import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PbAlterConfig;
+import org.apache.fluss.rpc.messages.PbAssignedPartitionBuckets;
+import org.apache.fluss.rpc.messages.PbAssignedTableBuckets;
 import org.apache.fluss.rpc.messages.PbBucketInfo;
 import org.apache.fluss.rpc.messages.PbBucketOffset;
 import org.apache.fluss.rpc.messages.PbBulkLoadHandle;
@@ -112,6 +119,8 @@ import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbDeleteConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbDeletedGroup;
 import org.apache.fluss.rpc.messages.PbDescribeConfig;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroupMember;
 import org.apache.fluss.rpc.messages.PbDropColumn;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsRequestTable;
@@ -123,6 +132,7 @@ import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForTable;
 import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 import org.apache.fluss.rpc.messages.PbLakeSnapshotForBucket;
+import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbModifyBucketCount;
 import org.apache.fluss.rpc.messages.PbModifyColumn;
@@ -140,6 +150,7 @@ import org.apache.fluss.rpc.messages.PbRenameColumn;
 import org.apache.fluss.rpc.messages.PbServerNode;
 import org.apache.fluss.rpc.messages.PbTableBucket;
 import org.apache.fluss.rpc.messages.PbTableInfo;
+import org.apache.fluss.rpc.messages.PbTablePath;
 import org.apache.fluss.rpc.messages.PbTableStatsReqForBucket;
 import org.apache.fluss.rpc.messages.PbTabletServerLoad;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
@@ -1338,6 +1349,75 @@ public class ClientRpcMessageUtils {
             }
         }
         return Collections.unmodifiableMap(errors);
+    }
+
+    /** Decodes listings, preserving IDs even when a legacy owner omits state information. */
+    public static List<ConsumerGroupListing> toConsumerGroupListings(
+            ListConsumerGroupsResponse response) {
+        List<ConsumerGroupListing> groups = new ArrayList<>();
+        for (PbListedGroup group : response.getGroupsList()) {
+            groups.add(
+                    new ConsumerGroupListing(
+                            group.getGroupId(),
+                            group.hasGroupState()
+                                    ? ConsumerGroupState.fromCode(group.getGroupState())
+                                    : ConsumerGroupState.UNKNOWN,
+                            group.hasIsSimpleConsumerGroup() && group.isIsSimpleConsumerGroup()));
+        }
+        return groups;
+    }
+
+    /** Decodes the complete description of a successfully resolved group. */
+    public static ConsumerGroupDescription toConsumerGroupDescription(
+            PbDescribedConsumerGroup group) {
+        List<MemberDescription> members = new ArrayList<>();
+        for (PbDescribedConsumerGroupMember member : group.getMembersList()) {
+            Set<TablePath> tables = new HashSet<>();
+            for (PbTablePath path : member.getSubscribedTablesList()) {
+                tables.add(TablePath.of(path.getDatabaseName(), path.getTableName()));
+            }
+            members.add(
+                    new MemberDescription(
+                            member.getMemberId(),
+                            member.hasInstanceId() ? member.getInstanceId() : null,
+                            member.hasClientId() ? member.getClientId() : null,
+                            member.hasClientHost() ? member.getClientHost() : null,
+                            member.getMemberEpoch(),
+                            tables,
+                            member.hasCurrentAssignment()
+                                    ? toAssignedBuckets(
+                                            member.getCurrentAssignment().getTablesList())
+                                    : Collections.emptySet(),
+                            member.hasTargetAssignment()
+                                    ? toAssignedBuckets(
+                                            member.getTargetAssignment().getTablesList())
+                                    : Collections.emptySet()));
+        }
+        return new ConsumerGroupDescription(
+                group.getGroupId(),
+                ConsumerGroupState.fromCode(group.getGroupState()),
+                group.getGroupEpoch(),
+                group.getTargetAssignmentEpoch(),
+                group.hasAssignorName() ? group.getAssignorName() : null,
+                members,
+                group.hasIsSimpleConsumerGroup() && group.isIsSimpleConsumerGroup());
+    }
+
+    private static Set<TableBucket> toAssignedBuckets(List<PbAssignedTableBuckets> tables) {
+        Set<TableBucket> buckets = new HashSet<>();
+        for (PbAssignedTableBuckets table : tables) {
+            for (int bucket : table.getBucketIds()) {
+                buckets.add(new TableBucket(table.getTableId(), bucket));
+            }
+            for (PbAssignedPartitionBuckets partition : table.getPartitionsList()) {
+                for (int bucket : partition.getBucketIds()) {
+                    buckets.add(
+                            new TableBucket(
+                                    table.getTableId(), partition.getPartitionId(), bucket));
+                }
+            }
+        }
+        return buckets;
     }
 
     /**

@@ -48,15 +48,21 @@ final class ConsumerGroup {
     final GroupId id;
     final Map<String, ConsumerGroupMember> members = new HashMap<>();
     final Map<TableBucket, String> currentBucketOwner = new HashMap<>();
+    // Targets cover all live assignments, including both sides of a cooperative handoff.
+    // A dropped or unsubscribed bucket may still have an owner for its final commit only.
+    private Map<TableBucket, Long> lastCommitTs = new HashMap<>();
     // Keep old generations until revocation completes, even after the path leaves the cache.
     final Map<Long, TablePath> paths = new HashMap<>();
     int groupEpoch;
     int targetAssignmentEpoch;
     long groupStateTimestamp;
+    // Metadata changes alone do not refresh the TTL of idle offset rows.
+    long lastOffsetRenewal;
     ConsumerGroupState state = ConsumerGroupState.DEAD;
     CompletableFuture<Void> currentWrite = CompletableFuture.completedFuture(null);
     @Nullable CompletableFuture<Void> pendingWrite;
     @Nullable CompletableFuture<Void> recoveryWrite;
+    boolean deleting;
     @Nullable ConsumerGroupTimeout writeRetry;
     @Nullable ConsumerGroupTimeout emptyTimer;
 
@@ -75,6 +81,7 @@ final class ConsumerGroup {
         group.groupEpoch = record.getGroupEpoch();
         group.targetAssignmentEpoch = record.getTargetAssignmentEpoch();
         group.groupStateTimestamp = record.getGroupStateTimestamp();
+        group.lastOffsetRenewal = group.groupStateTimestamp;
         List<PersistedMember> members = record.getMembers();
         checkState(members != null, "Missing members for managed group %s", group.id);
         for (PersistedMember persisted : members) {
@@ -88,6 +95,7 @@ final class ConsumerGroup {
             for (TableBucket bucket : member.bucketsPendingRevocation) {
                 group.restoreOwner(member, bucket);
             }
+            member.targetBuckets.forEach(bucket -> group.lastCommitTs.put(bucket, 0L));
             if (member.memberEpoch == group.targetAssignmentEpoch
                     && member.state == ConsumerGroupMember.State.STABLE) {
                 group.reconciled++;
@@ -102,13 +110,18 @@ final class ConsumerGroup {
     }
 
     void unload() {
-        cancelEmptyTimer();
-        if (writeRetry != null) {
-            writeRetry.cancel();
-        }
+        cancelMaintenance();
         members.values().forEach(ConsumerGroupMember::cancelTimers);
         metrics.addMembers(-members.size());
         transition(ConsumerGroupState.DEAD);
+    }
+
+    void cancelMaintenance() {
+        cancelEmptyTimer();
+        if (writeRetry != null) {
+            writeRetry.cancel();
+            writeRetry = null;
+        }
     }
 
     void add(ConsumerGroupMember member) {
@@ -198,6 +211,26 @@ final class ConsumerGroup {
         return changed;
     }
 
+    void recordCommit(TableBucket bucket, long timestamp) {
+        // A delayed acknowledgement must not reintroduce a bucket removed by a rebalance.
+        lastCommitTs.replace(bucket, timestamp);
+    }
+
+    List<TableBucket> idleBuckets(long now, long interval, ServerMetadataSnapshot snapshot) {
+        List<TableBucket> idle = new ArrayList<>();
+        lastCommitTs.forEach(
+                (bucket, timestamp) -> {
+                    if (now - timestamp >= interval
+                            && snapshot.getTablePath(bucket.getTableId()).isPresent()
+                            && (bucket.getPartitionId() == null
+                                    || snapshot.getPhysicalTablePath(bucket.getPartitionId())
+                                            .isPresent())) {
+                        idle.add(bucket);
+                    }
+                });
+        return idle;
+    }
+
     ConsumerGroupMetadataRecord snapshot(String assignor, long now) {
         List<PersistedMember> persisted = new ArrayList<>(members.size());
         for (ConsumerGroupMember member : members.values()) {
@@ -269,9 +302,11 @@ final class ConsumerGroup {
                 names.put(partitionId, partitionNames.get(partitionId));
             }
         }
+        Map<TableBucket, Long> active = new HashMap<>();
         for (ConsumerGroupMember member : members.values()) {
             member.targetBuckets = target.get(member.id);
             for (TableBucket bucket : member.targetBuckets) {
+                active.put(bucket, lastCommitTs.getOrDefault(bucket, 0L));
                 if (bucket.getPartitionId() != null) {
                     names.computeIfAbsent(
                             bucket.getPartitionId(),
@@ -279,6 +314,7 @@ final class ConsumerGroup {
                 }
             }
         }
+        lastCommitTs = active;
         partitionNames = names;
         paths.keySet().retainAll(tables);
         targetAssignmentEpoch = groupEpoch;
@@ -287,7 +323,7 @@ final class ConsumerGroup {
         updateState();
     }
 
-    private void cancelEmptyTimer() {
+    void cancelEmptyTimer() {
         if (emptyTimer != null) {
             emptyTimer.cancel();
             emptyTimer = null;

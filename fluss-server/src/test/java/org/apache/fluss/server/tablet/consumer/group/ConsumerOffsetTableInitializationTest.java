@@ -220,7 +220,7 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
                 .hasCauseInstanceOf(ConsumerGroupOwnerLoadingException.class);
         Map<TableBucket, ConsumerOffsetAndMetadata> offsets =
                 singletonMap(SOURCE, new ConsumerOffsetAndMetadata(10L, null));
-        assertThat(tableManager.handleCommitConsumerOffsets(groupId, replica, offsets))
+        assertThat(tableManager.handleCommitConsumerOffsets(groupId, replica, offsets, record))
                 .isCompletedWithValue(LOADING);
         assertThat(
                         tableManager.handleDeleteConsumerOffsets(

@@ -26,6 +26,8 @@ import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
@@ -216,6 +218,11 @@ public interface TabletServerGateway extends RpcGateway, AdminReadOnlyGateway {
     @RPC(api = ApiKeys.CONSUMER_GROUP_HEARTBEAT)
     CompletableFuture<ConsumerGroupHeartbeatResponse> consumerGroupHeartbeat(
             ConsumerGroupHeartbeatRequest request);
+
+    /** Describes each requested group owned by this tablet server. */
+    @RPC(api = ApiKeys.DESCRIBE_CONSUMER_GROUP)
+    CompletableFuture<DescribeConsumerGroupResponse> describeConsumerGroup(
+            DescribeConsumerGroupRequest request);
 
     /** Commit offsets for a consumer group. */
     @RPC(api = ApiKeys.COMMIT_CONSUMER_OFFSETS)

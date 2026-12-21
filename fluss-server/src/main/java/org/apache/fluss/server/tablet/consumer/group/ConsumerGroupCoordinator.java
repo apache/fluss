@@ -22,19 +22,27 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.ConsumerGroupIdNotFoundException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.FencedMemberEpochException;
 import org.apache.fluss.exception.GroupMaxSizeReachedException;
+import org.apache.fluss.exception.GroupNotEmptyException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
+import org.apache.fluss.exception.StaleMemberEpochException;
 import org.apache.fluss.exception.UnknownMemberIdException;
+import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
+import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.ConsumerGroupMetricGroup;
@@ -52,6 +60,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,8 +74,10 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -160,6 +171,369 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             return result;
         } catch (ApiException e) {
             return CompletableFuture.completedFuture(errorResponse(e));
+        }
+    }
+
+    /** Validates the member and orders its commit before any subsequent membership change. */
+    public CompletableFuture<Map<TableBucket, Errors>> commitOffsets(
+            GroupId id,
+            CommitConsumerOffsetsRequest request,
+            Map<TableBucket, ConsumerOffsetAndMetadata> offsets) {
+        // The RPC buffer can be recycled before the event runs.
+        int epoch = request.hasMemberEpoch() ? request.getMemberEpoch() : -1;
+        String memberId = request.hasMemberId() ? request.getMemberId() : null;
+        return submit(
+                id,
+                (bucket, group) -> {
+                    if (epoch >= 0) {
+                        validateCommit(id, group, memberId, epoch, offsets.keySet());
+                    } else {
+                        requireEmpty(group);
+                    }
+                    if (offsets.isEmpty()) {
+                        return CompletableFuture.completedFuture(Collections.emptyMap());
+                    }
+                    if (group == null) {
+                        return appendOffsets(
+                                bucket,
+                                id,
+                                offsets,
+                                ConsumerGroupMetadataRecord.simple(id),
+                                CompletableFuture.completedFuture(null));
+                    }
+
+                    // Freeze any coalesced snapshot before a later membership change can replace
+                    // the epoch we validated. Its failure must also fail this commit.
+                    if (group.currentWrite.isCompletedExceptionally()) {
+                        persist(bucket, group);
+                    }
+                    flushPending(bucket, group);
+                    if (epoch < 0) {
+                        // Keep the empty managed epoch and invalidate any in-flight expiry check.
+                        scheduleEmptyCheck(bucket, group);
+                        return appendOffsets(
+                                bucket,
+                                id,
+                                offsets,
+                                group.snapshot(ASSIGNOR.name(), clock.milliseconds()),
+                                group.currentWrite);
+                    }
+                    return commitManagedOffsets(bucket, group, offsets);
+                });
+    }
+
+    private static void validateCommit(
+            GroupId id,
+            @Nullable ConsumerGroup group,
+            @Nullable String memberId,
+            int epoch,
+            Set<TableBucket> sources) {
+        ConsumerGroupMember member =
+                group == null || memberId == null ? null : group.members.get(memberId);
+        if (member == null) {
+            throw new UnknownMemberIdException("Unknown member of " + id);
+        }
+        if (epoch > member.memberEpoch) {
+            throw new StaleMemberEpochException(
+                    "Commit epoch " + epoch + " exceeds member epoch " + member.memberEpoch);
+        }
+        // Assignment epochs survive unrelated rebalances and pending revocation, and are
+        // removed at release. Validate the entire request before appending any of its rows.
+        for (TableBucket source : sources) {
+            Integer assigned = member.assignmentEpoch(source);
+            if (assigned == null
+                    || epoch < assigned
+                    || !member.id.equals(group.currentBucketOwner.get(source))) {
+                throw new StaleMemberEpochException(
+                        "Member " + member.id + " does not own " + source + " at epoch " + epoch);
+            }
+        }
+    }
+
+    private CompletableFuture<Map<TableBucket, Errors>> commitManagedOffsets(
+            Bucket bucket,
+            ConsumerGroup group,
+            Map<TableBucket, ConsumerOffsetAndMetadata> offsets) {
+        long now = clock.milliseconds();
+        long previous = group.groupStateTimestamp;
+        CompletableFuture<Void> snapshot = group.currentWrite;
+        ConsumerGroupMetadataRecord renewal =
+                now - previous >= config.renewalIntervalMs
+                        ? group.snapshot(ASSIGNOR.name(), now)
+                        : null;
+        CompletableFuture<Map<TableBucket, Errors>> result =
+                appendOffsets(bucket, group.id, offsets, renewal, snapshot)
+                        .whenComplete(
+                                (results, failure) -> {
+                                    if (failure == null) {
+                                        long committed = clock.milliseconds();
+                                        results.forEach(
+                                                (source, error) -> {
+                                                    if (error == Errors.NONE) {
+                                                        group.recordCommit(source, committed);
+                                                    }
+                                                });
+                                    }
+                                    if (renewal != null
+                                            && (failure != null
+                                                    || !results.containsValue(Errors.NONE))
+                                            && group.currentWrite == snapshot
+                                            && group.groupStateTimestamp == now) {
+                                        group.groupStateTimestamp = previous;
+                                    }
+                                });
+        if (renewal != null || now - group.lastOffsetRenewal >= config.renewalIntervalMs) {
+            // Select idle rows only after recording which offsets this commit refreshed.
+            trackWrite(bucket, group.id, result);
+            scheduleOffsetRenewal(bucket, group, now);
+        }
+        return result;
+    }
+
+    private CompletableFuture<Map<TableBucket, Errors>> appendOffsets(
+            Bucket bucket,
+            GroupId id,
+            Map<TableBucket, ConsumerOffsetAndMetadata> offsets,
+            @Nullable ConsumerGroupMetadataRecord marker,
+            CompletableFuture<Void> snapshot) {
+        // Order local appends, but allow the next one to proceed while the ISR ack is pending.
+        Function<ConsumerGroupMetadataStore.Leader, CompletableFuture<Map<TableBucket, Errors>>>
+                append = leader -> leader.commitOffsets(id, offsets, marker);
+        CompletableFuture<CompletableFuture<Map<TableBucket, Errors>>> appended =
+                ordered(
+                        bucket,
+                        id,
+                        () -> snapshot.thenCompose(ignored -> supplyIo(bucket, append)));
+        return appended.thenCompose(ack -> awaitAck(bucket, ack));
+    }
+
+    /** Orders tombstones with renewals so an earlier lookup cannot resurrect a deleted offset. */
+    public CompletableFuture<Map<TableBucket, Errors>> deleteOffsets(
+            GroupId id, List<TableBucket> requestedBuckets) {
+        return submit(
+                id,
+                (bucket, group) ->
+                        orderedIo(
+                                bucket, id, leader -> leader.deleteOffsets(id, requestedBuckets)));
+    }
+
+    /** Deletes one inactive group after its outstanding snapshots and commits have finished. */
+    public CompletableFuture<Void> deleteGroup(GroupId id) {
+        return submit(
+                id,
+                (bucket, group) -> {
+                    requireEmpty(group);
+                    if (group != null) {
+                        flushPending(bucket, group);
+                        group.deleting = true;
+                        group.cancelMaintenance();
+                    }
+                    CompletableFuture<Void> deletion =
+                            orderedIo(bucket, id, leader -> leader.deleteGroup(id));
+                    if (group == null) {
+                        return deletion;
+                    }
+                    return deletion.whenComplete(
+                            (ignored, failure) -> {
+                                if (bucket.unloaded) {
+                                    return;
+                                }
+                                group.deleting = false;
+                                if (failure == null) {
+                                    bucket.groups.remove(id.getGroupId(), group);
+                                    group.unload();
+                                } else if (group.currentWrite.isCompletedExceptionally()) {
+                                    retryWrite(bucket, group);
+                                } else {
+                                    scheduleEmptyCheck(bucket, group);
+                                }
+                            });
+                });
+    }
+
+    /** Returns a detached snapshot, looking up a simple group's marker only on a cache miss. */
+    public CompletableFuture<PbDescribedConsumerGroup> describeGroup(GroupId id) {
+        return submit(
+                id,
+                (bucket, group) -> {
+                    if (group != null) {
+                        return CompletableFuture.completedFuture(describe(group));
+                    }
+                    return supplyIo(bucket, leader -> leader.hasGroupMetadata(id))
+                            .thenApply(
+                                    present -> {
+                                        ConsumerGroup joined = bucket.groups.get(id.getGroupId());
+                                        if (joined != null) {
+                                            ensureAvailable(joined);
+                                            return describe(joined);
+                                        }
+                                        if (!present) {
+                                            throw new ConsumerGroupIdNotFoundException(
+                                                    "Unknown consumer group " + id);
+                                        }
+                                        return new PbDescribedConsumerGroup()
+                                                .setGroupId(id.getGroupId())
+                                                .setGroupState(ConsumerGroupState.EMPTY.getCode())
+                                                .setGroupEpoch(-1)
+                                                .setTargetAssignmentEpoch(-1)
+                                                .setIsSimpleConsumerGroup(true);
+                                    });
+                });
+    }
+
+    private static PbDescribedConsumerGroup describe(ConsumerGroup group) {
+        PbDescribedConsumerGroup result =
+                new PbDescribedConsumerGroup()
+                        .setGroupId(group.id.getGroupId())
+                        .setGroupState(group.state.getCode())
+                        .setGroupEpoch(group.groupEpoch)
+                        .setTargetAssignmentEpoch(group.targetAssignmentEpoch)
+                        .setAssignorName(ASSIGNOR.name())
+                        .setIsSimpleConsumerGroup(false);
+        for (ConsumerGroupMember member : group.members.values()) {
+            member.describe(result.addMember(), group.paths);
+        }
+        return result;
+    }
+
+    /** Lists live managed states, scanning simple markers only when EMPTY can match. */
+    public CompletableFuture<List<PbListedGroup>> listGroups(
+            Supplier<List<String>> simpleGroupIds, int[] statesFilter) {
+        Set<Integer> filter = new HashSet<>();
+        for (int state : statesFilter) {
+            filter.add(state);
+        }
+        Set<String> simple =
+                filter.isEmpty() || filter.contains(ConsumerGroupState.EMPTY.getCode())
+                        ? new HashSet<>(simpleGroupIds.get())
+                        : Collections.emptySet();
+        return events.mapShards(this::managedStates)
+                .thenApply(shards -> mergeListings(shards, simple, filter));
+    }
+
+    private static List<PbListedGroup> mergeListings(
+            Collection<Map<String, ConsumerGroupState>> shards,
+            Set<String> simple,
+            Set<Integer> filter) {
+        List<PbListedGroup> results = new ArrayList<>();
+        for (Map<String, ConsumerGroupState> shard : shards) {
+            // The first managed join may race with the earlier scan of simple markers.
+            simple.removeAll(shard.keySet());
+            shard.forEach(
+                    (id, state) -> {
+                        if (filter.isEmpty() || filter.contains(state.getCode())) {
+                            results.add(
+                                    new PbListedGroup()
+                                            .setGroupId(id)
+                                            .setGroupState(state.getCode())
+                                            .setIsSimpleConsumerGroup(false));
+                        }
+                    });
+        }
+        for (String id : simple) {
+            results.add(
+                    new PbListedGroup()
+                            .setGroupId(id)
+                            .setGroupState(ConsumerGroupState.EMPTY.getCode())
+                            .setIsSimpleConsumerGroup(true));
+        }
+        return results;
+    }
+
+    private Map<String, ConsumerGroupState> managedStates(Collection<Bucket> buckets) {
+        Map<String, ConsumerGroupState> states = new HashMap<>();
+        for (Bucket bucket : buckets) {
+            if (!isCurrent(bucket)) {
+                throw notOwner(bucket.key);
+            }
+            if (!bucket.ready) {
+                throw new ConsumerGroupOwnerLoadingException(
+                        "Loading consumer groups for " + bucket.key);
+            }
+            bucket.groups.forEach((id, group) -> states.put(id, group.state));
+        }
+        return states;
+    }
+
+    private void scheduleOffsetRenewal(Bucket bucket, ConsumerGroup group, long now) {
+        long previous = group.lastOffsetRenewal;
+        group.lastOffsetRenewal = now;
+        // The queue covers lookup through rewrite. A newer commit or tombstone cannot land
+        // between them, and failed maintenance does not fail the triggering RPC.
+        ordered(bucket, group.id, () -> renewIdleOffsets(bucket, group))
+                .whenComplete(
+                        (ignored, failure) -> {
+                            if (failure != null && !bucket.unloaded) {
+                                if (group.lastOffsetRenewal == now) {
+                                    group.lastOffsetRenewal = previous;
+                                }
+                                LOG.warn(
+                                        "Failed renewing idle offsets for group {}.",
+                                        group.id,
+                                        failure);
+                            }
+                        });
+    }
+
+    private CompletableFuture<Void> renewIdleOffsets(Bucket bucket, ConsumerGroup group) {
+        List<TableBucket> idle =
+                group.idleBuckets(
+                        clock.milliseconds(), config.renewalIntervalMs, cache.getSnapshot());
+        if (idle.isEmpty()) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return submitIo(bucket, leader -> leader.renewOffsets(group.id, idle))
+                .thenAccept(
+                        renewed -> {
+                            long now = clock.milliseconds();
+                            renewed.forEach(source -> group.recordCommit(source, now));
+                        });
+    }
+
+    private <T> CompletableFuture<T> submit(
+            GroupId id, BiFunction<Bucket, ConsumerGroup, CompletableFuture<T>> action) {
+        TableBucket key = store.ownerBucket(id);
+        CompletableFuture<T> result = new CompletableFuture<>();
+        Runnable event =
+                () -> {
+                    try {
+                        Bucket bucket = readyBucket(key);
+                        ConsumerGroup group = bucket.groups.get(id.getGroupId());
+                        ensureAvailable(group);
+                        action.apply(bucket, group)
+                                .whenComplete(
+                                        (value, failure) ->
+                                                FutureUtils.doForward(value, failure, result));
+                    } catch (Exception e) {
+                        result.completeExceptionally(e);
+                    }
+                };
+        if (closed.get() || !events.enqueue(key, event)) {
+            result.completeExceptionally(notOwner(key));
+        }
+        return result;
+    }
+
+    private Bucket readyBucket(TableBucket key) {
+        Bucket bucket = events.buckets(key).get(key);
+        if (bucket == null || !bucket.ready || !isCurrent(bucket)) {
+            if (closed.get() || store.localLeader(key) == null) {
+                throw notOwner(key);
+            }
+            throw new ConsumerGroupOwnerLoadingException("Loading consumer groups for " + key);
+        }
+        return bucket;
+    }
+
+    private static void ensureAvailable(@Nullable ConsumerGroup group) {
+        if (group != null && group.deleting) {
+            throw new ConsumerGroupOwnerLoadingException("Group is being removed " + group.id);
+        }
+    }
+
+    private static void requireEmpty(@Nullable ConsumerGroup group) {
+        if (group != null && !group.members.isEmpty()) {
+            throw new GroupNotEmptyException("Consumer group " + group.id + " has active members.");
         }
     }
 
@@ -263,18 +637,13 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             @Nullable Consumer<TablePath> authorize,
             CompletableFuture<ConsumerGroupHeartbeatResponse> result) {
         try {
-            Bucket bucket = events.buckets(key).get(key);
-            if (bucket == null || !bucket.ready || !isCurrent(bucket)) {
-                if (closed.get() || store.localLeader(key) == null) {
-                    throw notOwner(key);
-                }
-                throw new ConsumerGroupOwnerLoadingException("Loading consumer groups for " + key);
-            }
+            Bucket bucket = readyBucket(key);
             if (authorize != null && request.subscriptions != null) {
                 request.subscriptions.forEach(authorize);
             }
             String id = request.groupId.getGroupId();
             ConsumerGroup group = bucket.groups.get(id);
+            ensureAvailable(group);
             if (group == null) {
                 if (request.memberEpoch != 0) {
                     throw unknownMember(request);
@@ -374,6 +743,10 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             group.add(member);
         }
         if (!retry) {
+            if (request.instanceId != null && !request.instanceId.equals(member.instanceId)) {
+                member.instanceId = request.instanceId;
+                changed = true;
+            }
             if (request.clientId != null && !request.clientId.equals(member.clientId)) {
                 member.clientId = request.clientId;
                 changed = true;
@@ -405,10 +778,13 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             ConsumerGroupBuckets.encode(
                     member.assignedBuckets, group.paths, response.setAssignment()::addTable);
         }
+        long now = clock.milliseconds();
         if (changed
                 || group.currentWrite.isCompletedExceptionally()
-                || clock.milliseconds() - group.groupStateTimestamp >= config.renewalIntervalMs) {
+                || now - group.groupStateTimestamp >= config.renewalIntervalMs) {
             persist(bucket, group);
+        } else if (now - group.lastOffsetRenewal >= config.renewalIntervalMs) {
+            scheduleOffsetRenewal(bucket, group, now);
         }
         return afterWrite(bucket, group, member, response);
     }
@@ -499,6 +875,65 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                                 }
                             });
         }
+    }
+
+    // The same per-group queue orders writes across simple/managed transitions. Only the
+    // owning shard advances it. An offset failure must not poison later metadata snapshots.
+    private <T> CompletableFuture<T> ordered(
+            Bucket bucket, GroupId id, Supplier<CompletableFuture<T>> action) {
+        CompletableFuture<?> previous = bucket.pendingWrites.get(id);
+        if (previous == null) {
+            previous = CompletableFuture.completedFuture(null);
+        }
+        CompletableFuture<T> next =
+                previous.handle(
+                                (ignored, failure) -> {
+                                    if (!isCurrent(bucket)) {
+                                        throw notOwner(bucket.key);
+                                    }
+                                    return action.get();
+                                })
+                        .thenCompose(Function.identity());
+        trackWrite(bucket, id, next);
+        return next;
+    }
+
+    private static void trackWrite(Bucket bucket, GroupId id, CompletableFuture<?> next) {
+        bucket.pendingWrites.put(id, next);
+        next.whenComplete((ignored, failure) -> bucket.pendingWrites.remove(id, next));
+    }
+
+    private <T> CompletableFuture<T> orderedIo(
+            Bucket bucket,
+            GroupId id,
+            Function<ConsumerGroupMetadataStore.Leader, CompletableFuture<T>> operation) {
+        return ordered(bucket, id, () -> submitIo(bucket, operation));
+    }
+
+    private <T> CompletableFuture<T> supplyIo(
+            Bucket bucket, Function<ConsumerGroupMetadataStore.Leader, T> operation) {
+        return submitIo(
+                bucket, leader -> CompletableFuture.completedFuture(operation.apply(leader)));
+    }
+
+    private <T> CompletableFuture<T> submitIo(
+            Bucket bucket,
+            Function<ConsumerGroupMetadataStore.Leader, CompletableFuture<T>> operation) {
+        CompletableFuture<T> result = bucket.trackIo();
+        runIo(bucket, operation, (value, failure) -> FutureUtils.doForward(value, failure, result));
+        return result;
+    }
+
+    private <T> CompletableFuture<T> awaitAck(Bucket bucket, CompletableFuture<T> ack) {
+        if (ack.isDone()) {
+            return ack;
+        }
+        CompletableFuture<T> result = bucket.trackIo();
+        ack.whenComplete(
+                (value, failure) ->
+                        enqueueIfCurrent(
+                                bucket, () -> FutureUtils.doForward(value, failure, result)));
+        return result;
     }
 
     /** Check the replica both when queued I/O starts and when its result reaches the shard. */
@@ -609,33 +1044,44 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         startWrite(bucket, group, new CompletableFuture<>());
     }
 
-    private void startWrite(Bucket bucket, ConsumerGroup group, CompletableFuture<Void> write) {
-        ConsumerGroupMetadataRecord record = group.snapshot(ASSIGNOR.name(), clock.milliseconds());
-        group.currentWrite = write;
-        runIo(
-                bucket,
-                leader -> leader.persistGroupMetadata(record),
-                (ignored, failure) -> finishWrite(bucket, group, failure));
-    }
-
-    private void finishWrite(Bucket bucket, ConsumerGroup group, @Nullable Throwable failure) {
-        FutureUtils.doForward(null, failure, group.currentWrite);
+    private void flushPending(Bucket bucket, ConsumerGroup group) {
         if (group.pendingWrite != null) {
-            // A complete snapshot supersedes even a failed write, but must never overtake it.
             CompletableFuture<Void> next = group.pendingWrite;
             group.pendingWrite = null;
             startWrite(bucket, group, next);
+        }
+    }
+
+    private void startWrite(Bucket bucket, ConsumerGroup group, CompletableFuture<Void> write) {
+        long now = clock.milliseconds();
+        boolean renew =
+                !group.members.isEmpty()
+                        && now - Math.min(group.groupStateTimestamp, group.lastOffsetRenewal)
+                                >= config.renewalIntervalMs;
+        ConsumerGroupMetadataRecord record = group.snapshot(ASSIGNOR.name(), now);
+        group.currentWrite = write;
+        orderedIo(bucket, group.id, leader -> leader.persistGroupMetadata(record))
+                .whenComplete(
+                        (ignored, failure) -> {
+                            FutureUtils.doForward(null, failure, write);
+                            if (!bucket.unloaded
+                                    && group.currentWrite == write
+                                    && !group.deleting) {
+                                finishWrite(bucket, group, failure);
+                            }
+                        });
+        if (renew) {
+            scheduleOffsetRenewal(bucket, group, now);
+        }
+    }
+
+    private void finishWrite(Bucket bucket, ConsumerGroup group, @Nullable Throwable failure) {
+        if (group.pendingWrite != null) {
+            // A complete snapshot supersedes even a failed write, but must never overtake it.
+            flushPending(bucket, group);
         } else if (failure != null) {
             LOG.warn("Failed persisting consumer group {}, retrying.", group.id, failure);
-            group.writeRetry =
-                    scheduleTimeout(
-                            bucket,
-                            RETRY_DELAY_MS,
-                            timer -> {
-                                if (group.writeRetry == timer) {
-                                    persist(bucket, group);
-                                }
-                            });
+            retryWrite(bucket, group);
         } else {
             if (group.recoveryWrite != null) {
                 group.recoveryWrite.complete(null);
@@ -647,8 +1093,21 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         }
     }
 
+    private void retryWrite(Bucket bucket, ConsumerGroup group) {
+        group.writeRetry =
+                scheduleTimeout(
+                        bucket,
+                        RETRY_DELAY_MS,
+                        timer -> {
+                            if (group.writeRetry == timer) {
+                                persist(bucket, group);
+                            }
+                        });
+    }
+
     private void scheduleEmptyCheck(Bucket bucket, ConsumerGroup group) {
         if (config.retentionMs > 0) {
+            group.cancelEmptyTimer();
             group.emptyTimer =
                     scheduleTimeout(
                             bucket,
@@ -783,6 +1242,8 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         final TableBucket key;
         final ConsumerGroupMetadataStore.Leader leader;
         final Map<String, ConsumerGroup> groups = new HashMap<>();
+        final Map<GroupId, CompletableFuture<?>> pendingWrites = new HashMap<>();
+        final Set<CompletableFuture<?>> inFlight = new HashSet<>();
         boolean ready;
         // The I/O executor checks this fence before starting queued work.
         volatile boolean unloaded;
@@ -793,8 +1254,18 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             this.leader = leader;
         }
 
+        <T> CompletableFuture<T> trackIo() {
+            CompletableFuture<T> result = new CompletableFuture<>();
+            inFlight.add(result);
+            result.whenComplete((ignored, failure) -> inFlight.remove(result));
+            return result;
+        }
+
         void unload() {
             unloaded = true;
+            for (CompletableFuture<?> result : new ArrayList<>(inFlight)) {
+                result.completeExceptionally(notOwner(key));
+            }
             if (loadRetry != null) {
                 loadRetry.cancel();
             }

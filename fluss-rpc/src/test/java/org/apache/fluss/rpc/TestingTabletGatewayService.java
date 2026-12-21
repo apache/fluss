@@ -33,6 +33,8 @@ import org.apache.fluss.rpc.messages.DescribeBucketsRequest;
 import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsResponse;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
@@ -215,6 +217,14 @@ public class TestingTabletGatewayService extends TestingGatewayService
             ConsumerGroupHeartbeatRequest request) {
         return completedExceptionally(
                 new UnsupportedOperationException("consumerGroupHeartbeat is not supported"));
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<DescribeConsumerGroupResponse> describeConsumerGroup(
+            DescribeConsumerGroupRequest request) {
+        return completedExceptionally(
+                new UnsupportedOperationException("describeConsumerGroup is not supported"));
     }
 
     @Override

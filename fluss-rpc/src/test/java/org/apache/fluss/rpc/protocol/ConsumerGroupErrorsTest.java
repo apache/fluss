@@ -23,10 +23,12 @@ import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
 import org.apache.fluss.exception.FencedMemberEpochException;
 import org.apache.fluss.exception.GroupMaxSizeReachedException;
+import org.apache.fluss.exception.GroupNotEmptyException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.StaleMemberEpochException;
 import org.apache.fluss.exception.UnknownMemberIdException;
 
 import org.junit.jupiter.api.Test;
@@ -49,6 +51,9 @@ class ConsumerGroupErrorsTest {
         assertThat(Errors.GROUP_MAX_SIZE_REACHED.code()).isEqualTo(93);
         assertThat(Errors.FENCED_MEMBER_EPOCH.code()).isEqualTo(94);
         assertThat(Errors.UNKNOWN_MEMBER_ID.code()).isEqualTo(95);
+        assertThat(ApiKeys.forId(1086)).isEqualTo(ApiKeys.DESCRIBE_CONSUMER_GROUP);
+        assertThat(Errors.STALE_MEMBER_EPOCH.code()).isEqualTo(96);
+        assertThat(Errors.NON_EMPTY_GROUP.code()).isEqualTo(97);
     }
 
     @Test
@@ -74,6 +79,10 @@ class ConsumerGroupErrorsTest {
                 .isEqualTo(Errors.UNKNOWN_MEMBER_ID);
         assertThat(Errors.forException(new GroupMaxSizeReachedException("invalid")))
                 .isEqualTo(Errors.GROUP_MAX_SIZE_REACHED);
+        assertThat(Errors.forException(new StaleMemberEpochException("stale")))
+                .isEqualTo(Errors.STALE_MEMBER_EPOCH);
+        assertThat(Errors.forException(new GroupNotEmptyException("active")))
+                .isEqualTo(Errors.NON_EMPTY_GROUP);
     }
 
     @Test

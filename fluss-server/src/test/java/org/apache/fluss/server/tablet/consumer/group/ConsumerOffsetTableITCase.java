@@ -49,6 +49,7 @@ import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import org.junit.jupiter.api.AfterEach;
@@ -57,10 +58,10 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ExecutionException;
 
+import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
@@ -175,6 +176,15 @@ class ConsumerOffsetTableITCase {
         assertThat(manager.scanGroupMetadata(replica)).containsExactly(marker);
         assertThat(manager.handleGetConsumerOffsets(simple, replica, null).get(30, SECONDS))
                 .containsEntry(source, new ConsumerOffsetAndMetadata(15L, "old"));
+        assertThat(
+                        manager.localLeader(bucket)
+                                .renewOffsets(simple, singletonList(source))
+                                .get(30, SECONDS))
+                .containsExactly(source);
+        assertThat(
+                        manager.handleGetConsumerOffsets(simple, replica, singletonList(source))
+                                .get(30, SECONDS))
+                .containsEntry(source, new ConsumerOffsetAndMetadata(15L, "old"));
 
         GroupId managed = GroupId.of("managed-group");
         ConsumerGroupMetadataRecord record = managedGroup(managed);
@@ -184,25 +194,94 @@ class ConsumerOffsetTableITCase {
         flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
         assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, record);
 
-        // An ordinary commit writes a full simple-group marker alongside its offset.
+        // Only a simple group needs a marker on every commit.
         ConsumerOffsetAndMetadata offset = new ConsumerOffsetAndMetadata(25L, "new");
         Map<TableBucket, ConsumerOffsetAndMetadata> offsets = singletonMap(source, offset);
-        List<GroupId> groups = Arrays.asList(simple, managed);
-        for (GroupId group : groups) {
-            assertThat(
-                            manager.handleCommitConsumerOffsets(group, replica, offsets)
-                                    .get(30, SECONDS))
-                    .containsEntry(source, Errors.NONE);
-        }
+        assertThat(
+                        manager.handleCommitConsumerOffsets(simple, replica, offsets, marker)
+                                .get(30, SECONDS))
+                .containsEntry(source, Errors.NONE);
+        assertThat(
+                        manager.handleCommitConsumerOffsets(managed, replica, offsets, null)
+                                .get(30, SECONDS))
+                .containsEntry(source, Errors.NONE);
         flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
-        for (GroupId group : groups) {
+        for (GroupId group : Arrays.asList(simple, managed)) {
             assertThat(manager.handleGetConsumerOffsets(group, replica, null).get(30, SECONDS))
                     .containsEntry(source, offset);
         }
-        assertThat(manager.scanGroupMetadata(replica))
-                .containsExactlyInAnyOrder(marker, ConsumerGroupMetadataRecord.simple(managed));
-        assertThat(manager.handleListConsumerGroups())
+        assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, record);
+        assertThat(manager.handleListConsumerGroups(true)).containsExactly(simple.getGroupId());
+        assertThat(manager.handleListConsumerGroups(false))
                 .containsExactlyInAnyOrder(simple.getGroupId(), managed.getGroupId());
+
+        ConsumerGroupMetadataRecord renewed =
+                ConsumerGroupMetadataRecord.of(
+                        managed,
+                        record.getGroupEpoch(),
+                        record.getTargetAssignmentEpoch(),
+                        record.getAssignorName(),
+                        record.getGroupStateTimestamp() + 1,
+                        record.getMembers());
+        ConsumerOffsetAndMetadata advanced = new ConsumerOffsetAndMetadata(26L, "renewed");
+        long priorEnd = replica.getLogTablet().localLogEndOffset();
+        assertThat(
+                        manager.handleCommitConsumerOffsets(
+                                        managed, replica, singletonMap(source, advanced), renewed)
+                                .get(30, SECONDS))
+                .containsEntry(source, Errors.NONE);
+        assertThat(replica.getLogTablet().localLogEndOffset()).isEqualTo(priorEnd + 2);
+        flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+        assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, renewed);
+        assertThat(manager.handleGetConsumerOffsets(managed, replica, null).get(30, SECONDS))
+                .containsEntry(source, advanced);
+    }
+
+    @Test
+    void testRenewOnlyExistingOffsetsForSelectedBuckets() throws Exception {
+        GroupId groupId = GroupId.of("idle-buckets");
+        ensureConsumerOffsetTable(groupId);
+        TabletServer server =
+                cluster.getTabletServerById(cluster.getTabletServerNodes().iterator().next().id());
+        ConsumerGroupManager manager = newGroupManager(server);
+        manager.ensureTableAsync().get(30, SECONDS);
+        TableBucket owner = manager.ownerBucket(groupId);
+        Replica replica = cluster.waitAndGetLeaderReplica(owner);
+        ConsumerGroupMetadataStore.Leader leader = manager.localLeader(owner);
+        assertThat(leader).isNotNull();
+        TableBucket idle = new TableBucket(43L, 99L, 1);
+        TableBucket unpartitioned = new TableBucket(42L, 0);
+        TableBucket recent = new TableBucket(43L, 99L, 2);
+        TableBucket missing = new TableBucket(43L, 100L, 1);
+        Map<TableBucket, ConsumerOffsetAndMetadata> offsets =
+                ImmutableMap.of(
+                        idle, new ConsumerOffsetAndMetadata(88L, "watermark=12"),
+                        unpartitioned, new ConsumerOffsetAndMetadata(38L, null),
+                        recent, new ConsumerOffsetAndMetadata(42L, ""));
+        ConsumerGroupMetadataRecord group = managedGroup(groupId);
+        assertThat(leader.commitOffsets(groupId, offsets, group).get(30, SECONDS))
+                .isEqualTo(
+                        ImmutableMap.of(
+                                idle,
+                                Errors.NONE,
+                                unpartitioned,
+                                Errors.NONE,
+                                recent,
+                                Errors.NONE));
+        flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+
+        // WAL mode appends one row per upsert, including a verbatim rewrite for TTL.
+        long before = replica.getLogTablet().localLogEndOffset();
+        assertThat(
+                        leader.renewOffsets(groupId, Arrays.asList(idle, missing, unpartitioned))
+                                .get(30, SECONDS))
+                .containsExactlyInAnyOrder(idle, unpartitioned);
+        assertThat(leader.renewOffsets(groupId, singletonList(missing)).get(30, SECONDS)).isEmpty();
+        assertThat(replica.getLogTablet().localLogEndOffset()).isEqualTo(before + 2);
+        flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+        assertThat(manager.handleGetConsumerOffsets(groupId, replica, null).get(30, SECONDS))
+                .isEqualTo(offsets);
+        assertThat(manager.scanGroupMetadata(replica)).containsExactly(group);
     }
 
     @Test

@@ -173,7 +173,9 @@ class ConsumerOffsetSchemaTest {
         GenericArray targets = GenericArray.of(row(43L, "db.events", GenericArray.of(waiting)));
         String[] tables = {"db.orders", "db.events"};
         String[] events = {"db.events"};
-        Object[] first = {"m1", null, "c1", "host", 4, 3, 1, 30000, tables, 42L, assignments, null};
+        Object[] first = {
+            "m1", "instance-1", "c1", "host", 4, 3, 1, 30000, tables, 42L, assignments, null
+        };
         Object[] second = {"m2", null, null, null, 5, 4, 2, 10000, events, null, targets, null};
         GenericArray members = GenericArray.of(row(first), row(second));
         Object[] expected = {
