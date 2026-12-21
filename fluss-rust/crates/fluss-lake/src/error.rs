@@ -79,6 +79,11 @@ pub enum FlussLakeError {
     InvalidReadContext(String),
 }
 
+/// Whether a client failure is transient, like a bucket whose leader isn't ready yet.
+pub(crate) fn is_retriable_client_error(error: &FlussLakeError) -> bool {
+    matches!(error, FlussLakeError::Client { source, .. } if source.is_retriable())
+}
+
 pub(crate) fn planning_client_error(action: &str, error: ClientError) -> FlussLakeError {
     FlussLakeError::Client {
         action: action.to_string(),
