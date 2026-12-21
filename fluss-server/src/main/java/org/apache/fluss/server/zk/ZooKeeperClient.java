@@ -152,7 +152,6 @@ import static java.util.stream.Collectors.toMap;
 import static org.apache.fluss.metadata.ResolvedPartitionSpec.fromPartitionName;
 import static org.apache.fluss.server.zk.ZooKeeperOp.multiRequest;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * This class includes methods for write/read various metadata (leader address, tablet server
@@ -201,7 +200,6 @@ public class ZooKeeperClient implements AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ZooKeeperClient.class);
     public static final int UNKNOWN_VERSION = -2;
     private static final int MAX_BATCH_SIZE = 1024;
-    private static final int MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS = 3;
     private static final int DEFAULT_SCHEMA_ID = 1;
 
     private final CuratorFrameworkWithUnhandledErrorListener curatorFrameworkWrapper;
@@ -1411,77 +1409,19 @@ public class ZooKeeperClient implements AutoCloseable {
 
     /** Reads baselines in a single pipeline. Failed reads are omitted from the result. */
     public Map<Long, PartitionTombstone> getPartitionTombstones(Map<Long, TablePath> tables) {
-        Map<String, Long> idsByPath = new HashMap<>();
-        tables.forEach((id, path) -> idsByPath.put(PartitionTombstoneZNode.path(path, id), id));
-        Map<Long, PartitionTombstone> result = new HashMap<>();
-        try {
-            for (ZkGetDataResponse response : getDataInBackground(idsByPath.keySet())) {
-                try {
-                    response.maybeThrow();
-                    PartitionTombstone baseline =
-                            PartitionTombstoneZNode.decode(response.getData());
-                    result.put(idsByPath.get(response.getPath()), baseline);
-                } catch (KeeperException | RuntimeException e) {
-                    LOG.warn("Failed to read partition tombstone {}.", response.getPath(), e);
-                }
-            }
-        } catch (Exception e) {
-            LOG.warn("Failed to read partition tombstones.", e);
-        }
-        return result;
+        return ZkIndexOperations.getPartitionTombstones(this, tables);
     }
 
     VersionedData<PartitionTombstone> readTombstone(String path) throws Exception {
-        Stat stat = new Stat();
-        byte[] data = zkClient.getData().storingStatIn(stat).forPath(path);
-        return new VersionedData<>(PartitionTombstoneZNode.decode(data), stat.getVersion());
+        return ZkIndexOperations.readTombstone(zkClient, path);
     }
 
     /** Updates the tombstone and deletes the partition atomically. False means it was absent. */
     public boolean deletePartitionWithTombstone(
             TablePath tablePath, long tableId, String partitionName, long partitionId)
             throws Exception {
-        String tombstonePath = PartitionTombstoneZNode.path(tablePath, tableId);
-        String partitionPath = PartitionZNode.path(tablePath, partitionName);
-        for (int attempt = 1; ; attempt++) {
-            VersionedData<PartitionRegistration> partition =
-                    getPartitionWithVersion(tablePath, partitionName).orElse(null);
-            if (partition == null) {
-                return false;
-            }
-            checkState(
-                    partition.data().getTableId() == tableId
-                            && partition.data().getPartitionId() == partitionId,
-                    "Table or partition identity changed during deletion.");
-            VersionedData<PartitionTombstone> tombstone = readTombstone(tombstonePath);
-            // A completed deletion must not remove a new partition that reuses the path.
-            if (tombstone.data().isTombstoned(partitionId)) {
-                return true;
-            }
-            CuratorOp updateTombstone =
-                    zkOp.updateOp(
-                            tombstonePath,
-                            PartitionTombstoneZNode.encode(
-                                    tombstone.data().withDeletedPartition(partitionId)),
-                            tombstone.zkVersion());
-            try {
-                CuratorOp deletePartition =
-                        zkClient.transactionOp()
-                                .delete()
-                                .withVersion(partition.zkVersion())
-                                .forPath(partitionPath);
-                zkClient.transaction().forOperations(updateTombstone, deletePartition);
-                return true;
-            } catch (KeeperException e) {
-                if (e.code() == KeeperException.Code.NONODE && failedMultiOperation(e, 1)) {
-                    return false;
-                }
-                if (e.code() != KeeperException.Code.BADVERSION
-                        || attempt == MAX_PARTITION_TOMBSTONE_DELETE_ATTEMPTS) {
-                    throw e;
-                }
-            }
-        }
+        return ZkIndexOperations.deletePartitionWithTombstone(
+                this, zkOp, tablePath, tableId, partitionName, partitionId);
     }
 
     /** Register partition assignment and metadata in transaction. */
