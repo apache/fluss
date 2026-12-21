@@ -1880,6 +1880,12 @@ mod table_test {
     #[tokio::test]
     #[ignore = "requires FLUSS_JAVA_CLASSPATH with a VARIANT-capable Java client"]
     async fn read_java_variant_across_column_addition() {
+        for format in ["ARROW", "COMPACTED"] {
+            check_java_variant_across_column_addition(format).await;
+        }
+    }
+
+    async fn check_java_variant_across_column_addition(format: &str) {
         let bootstrap = std::env::var("FLUSS_BOOTSTRAP_SERVERS").unwrap_or_else(|_| {
             get_shared_cluster()
                 .plaintext_bootstrap_servers()
@@ -1901,6 +1907,7 @@ mod table_test {
                 &bootstrap,
                 path.database(),
                 path.table(),
+                format,
             ])
             .status()
             .unwrap();
@@ -1941,7 +1948,7 @@ mod table_test {
             .unwrap()
             .create_record_batch_log_scanner()
             .unwrap();
-        // Exercise server projection only on batches written with the VARIANT column.
+        // Start after the schema change: older Arrow batches may omit the projected column.
         scanner.subscribe(0, 1).await.unwrap();
         let batches = collect_batches(&scanner, 5).await;
         let batch = arrow::compute::concat_batches(

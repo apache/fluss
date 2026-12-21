@@ -2040,6 +2040,27 @@ TEST_F(LogTableTest, NestedVariantAllowsScansButRejectsWrites) {
     ASSERT_OK(admin().DropTable(path, false));
 }
 
+TEST_F(LogTableTest, CompactedLogScanRejectsWrites) {
+    fluss::TablePath path("fluss", "test_compacted_log_scan");
+    auto schema = fluss::Schema::NewBuilder().AddColumn("id", DataType::Int()).Build();
+    auto descriptor = fluss::TableDescriptor::NewBuilder()
+                          .SetSchema(schema)
+                          .SetBucketCount(1)
+                          .SetProperty("table.replication.factor", "1")
+                          .SetProperty("table.log.format", "COMPACTED")
+                          .Build();
+    fluss_test::CreateTable(admin(), path, descriptor);
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    fluss::LogScanner scanner;
+    ASSERT_OK(table.NewScan().CreateLogScanner(scanner));
+    fluss::AppendWriter writer;
+    auto result = table.NewAppend().CreateWriter(writer);
+    EXPECT_FALSE(result.Ok());
+    EXPECT_NE(result.error_message.find("COMPACTED"), std::string::npos);
+    ASSERT_OK(admin().DropTable(path, false));
+}
+
 TEST_F(LogTableTest, AppendAndScanWithNestedArray) {
     auto& adm = admin();
     auto& conn = connection();

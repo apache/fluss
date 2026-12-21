@@ -271,14 +271,26 @@ fn create_log_read_context_resolver(
     arrow_schema: SchemaRef,
 ) -> Result<ReadContextResolver> {
     let row_type = Arc::new(table_info.get_row_type().clone());
-    let local_context = Arc::new(
-        ArrowReadContext::new(arrow_schema.clone(), Arc::clone(&row_type), false)
-            .with_fluss_row_type(Arc::clone(&row_type)),
-    );
-    let remote_context = Arc::new(
-        ArrowReadContext::new(arrow_schema, Arc::clone(&row_type), true)
-            .with_fluss_row_type(row_type),
-    );
+    let (local_context, remote_context) =
+        if table_info.table_config.get_log_format()? == crate::metadata::LogFormat::COMPACTED {
+            let context = Arc::new(ArrowReadContext::compacted(
+                table_info.get_row_type(),
+                row_type,
+                None,
+            )?);
+            (context.clone(), context)
+        } else {
+            let local_context = Arc::new(
+                ArrowReadContext::new(arrow_schema.clone(), Arc::clone(&row_type), false)
+                    .with_fluss_row_type(Arc::clone(&row_type)),
+            );
+            let remote_context = Arc::new(
+                ArrowReadContext::new(arrow_schema, Arc::clone(&row_type), true)
+                    .with_fluss_row_type(row_type),
+            );
+
+            (local_context, remote_context)
+        };
     let schema_id =
         i16::try_from(table_info.get_schema_id()).map_err(|_| Error::UnexpectedError {
             message: format!(

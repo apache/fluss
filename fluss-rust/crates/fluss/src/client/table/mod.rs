@@ -109,6 +109,14 @@ impl<'a> FlussTable<'a> {
                 message: "Writing tables with VARIANT columns is not supported".into(),
             });
         }
+        if !self.has_primary_key
+            && self.table_info.get_table_config().get_log_format()?
+                == crate::metadata::LogFormat::COMPACTED
+        {
+            return Err(Error::UnsupportedOperation {
+                message: "COMPACTED log writes are not supported".into(),
+            });
+        }
         Ok(())
     }
 

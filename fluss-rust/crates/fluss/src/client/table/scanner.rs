@@ -233,8 +233,7 @@ impl<'a> TableScan<'a> {
                 ),
             });
         }
-        // Log tables decode as Arrow IPC, so only ARROW format is supported (KV
-        // tables use the value-record path and are exempt).
+        // KV tables use the value-record path rather than the log decoder.
         if !self.table_info.has_primary_key() {
             validate_scan_support(&self.table_info.table_path, &self.table_info)?;
         }
@@ -495,7 +494,7 @@ impl<'a> TableScan<'a> {
     /// table this subscribes to its CDC changelog: each [`ScanRecord`] carries a
     /// [`ChangeType`](crate::record::ChangeType) — `+I` (insert), `-U`
     /// (update-before), `+U` (update-after) or `-D` (delete). A log table yields
-    /// `+A` (append-only) for every record. Requires the ARROW log format.
+    /// `+A` (append-only) for every record. Supports ARROW and COMPACTED logs.
     pub fn create_log_scanner(self) -> Result<LogScanner> {
         self.reject_limit("LogScanner")?;
         validate_scan_support_inner(&self.table_info.table_path, &self.table_info, true)?;
@@ -529,7 +528,7 @@ impl<'a> TableScan<'a> {
     /// Creates a batch-mode log scanner that yields Arrow `RecordBatch`es.
     ///
     /// Log tables only. To preserve primary-key change types when consuming a bounded
-    /// range, use [`Self::create_bounded_log_reader`]. Requires the ARROW log format.
+    /// range, use [`Self::create_bounded_log_reader`]. Supports ARROW and COMPACTED logs.
     pub fn create_record_batch_log_scanner(self) -> Result<RecordBatchLogScanner> {
         self.batch_log_scanner(false)
     }
@@ -1688,7 +1687,6 @@ impl LogFetcher {
         schema_getter: Arc<ClientSchemaGetter>,
     ) -> Result<Self> {
         let full_row_type = table_info.get_row_type();
-        let full_arrow_schema = to_arrow_schema(full_row_type)?;
         let (projected_fields, variant_projection) = match projection {
             None => (None, None),
             Some(plan) => (Some(plan.indices), plan.variant),
@@ -1702,24 +1700,45 @@ impl LogFetcher {
                     .collect(),
             )),
         };
-        let read_context = Arc::new(
-            Self::create_read_context(
-                full_arrow_schema.clone(),
-                projected_row_type.clone(),
-                projected_fields.clone(),
-                false,
-            )?
-            .with_fluss_row_type(projected_row_type.clone()),
-        );
-        let remote_read_context = Arc::new(
-            Self::create_read_context(
-                full_arrow_schema,
-                projected_row_type.clone(),
-                projected_fields.clone(),
-                true,
-            )?
-            .with_fluss_row_type(projected_row_type),
-        );
+        let (read_context, remote_read_context) =
+            if table_info.table_config.get_log_format()? == LogFormat::COMPACTED {
+                if filter.is_some() {
+                    return Err(UnsupportedOperation {
+                        message: "Filter pushdown requires ARROW logs".into(),
+                    });
+                }
+                let mapping = projected_fields
+                    .as_ref()
+                    .map(|fields| fields.iter().map(|&i| i as i32).collect());
+                let context = Arc::new(ReadContext::compacted(
+                    full_row_type,
+                    projected_row_type,
+                    mapping,
+                )?);
+                (context.clone(), context)
+            } else {
+                let full_arrow_schema = to_arrow_schema(full_row_type)?;
+                let read_context = Arc::new(
+                    Self::create_read_context(
+                        full_arrow_schema.clone(),
+                        projected_row_type.clone(),
+                        projected_fields.clone(),
+                        false,
+                    )?
+                    .with_fluss_row_type(projected_row_type.clone()),
+                );
+                let remote_read_context = Arc::new(
+                    Self::create_read_context(
+                        full_arrow_schema,
+                        projected_row_type.clone(),
+                        projected_fields.clone(),
+                        true,
+                    )?
+                    .with_fluss_row_type(projected_row_type),
+                );
+
+                (read_context, remote_read_context)
+            };
 
         let initial_schema_id = table_info.get_schema_id() as i16;
         let mut resolver = ReadContextResolver::new(
@@ -3042,8 +3061,7 @@ fn validate_limit_scan_fixed_schema(table_info: &TableInfo, fixed_schema: bool) 
     Ok(())
 }
 
-/// Validates that `table_info` can be scanned as a log. ARROW log format is
-/// required; INDEXED is not supported by the client decoder.
+/// Validates that `table_info` can be scanned as an ARROW or COMPACTED log.
 ///
 /// When `allow_primary_key` is set, a primary-key table is accepted and its
 /// changelog is read as a CDC stream (each record carries a `ChangeType`). It is
@@ -3062,10 +3080,10 @@ fn validate_scan_support_inner(
     }
 
     let log_format = table_info.table_config.get_log_format()?;
-    if LogFormat::ARROW != log_format {
+    if log_format == LogFormat::INDEXED {
         return Err(UnsupportedOperation {
             message: format!(
-                "Log scan is only supported for ARROW log format, but table {table_path} uses {log_format} format"
+                "Log scan requires COMPACTED or ARROW log format, but table {table_path} uses {log_format} format"
             ),
         });
     }

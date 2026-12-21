@@ -22,6 +22,7 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -43,6 +44,7 @@ class VariantInterop {
                             path,
                             TableDescriptor.builder()
                                     .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                                    .logFormat(LogFormat.valueOf(args[3]))
                                     .distributedBy(1)
                                     .build(),
                             false)

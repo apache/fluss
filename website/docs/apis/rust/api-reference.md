@@ -691,8 +691,9 @@ use `get_field` or `get_element` before calling `as_parquet()` on a scalar.
 This preserves the stored bytes even when Arrow cannot borrow the whole object.
 Use `Variant::new(metadata, value)` for borrowed buffers, `to_json()` for JSON
 text, and `from_bytes` / `to_bytes` for the COMPACTED field payload.
-Read VARIANT columns in ARROW logs and primary-key table values.
-Writing tables with VARIANT columns is not supported.
+Read VARIANT columns in ARROW and COMPACTED logs and primary-key table values.
+COMPACTED logs use client-side projection and do not support filter pushdown.
+Appending to COMPACTED logs and writing VARIANT columns are not supported.
 
 The nested getters return borrowed views — `ArrayView`, `MapView`, `RowView`. Read elements directly through the `DataGetters` accessors, or call `try_into_binary()` (`try_into_generic()` for rows) for the owned binary form.
 

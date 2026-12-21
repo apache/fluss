@@ -7,7 +7,7 @@ sidebar_position: 6
 ## Changes since `fluss-rs` 1.0.0
 
 VARIANT support adds `DataType::Variant`, `Datum::Variant`,
-`InnerFieldGetter::Variant` and `InnerValueWriter::Variant`.
+`InnerFieldGetter::Variant` and `InnerValueWriter::Variant`. COMPACTED log reads add `LogFormat::COMPACTED`.
 Update exhaustive matches before recompiling.
 Upgrade readers before adding a VARIANT column, even if a reader projects
 only older columns.

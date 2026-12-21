@@ -1272,6 +1272,7 @@ pub(crate) fn from_arrow_type(arrow_type: &ArrowDataType) -> Result<DataType> {
 
 #[derive(Clone)]
 pub struct ReadContext {
+    pub(crate) compacted: Option<Arc<super::CompactedLogDecoder>>,
     target_schema: SchemaRef,
     row_type: Arc<RowType>,
     projection: Option<Projection>,
@@ -1301,6 +1302,7 @@ impl ReadContext {
     ) -> ReadContext {
         // Keep the public constructor signature; unprojected IPC has the same layout for either source.
         ReadContext {
+            compacted: None,
             target_schema: arrow_schema.clone(),
             row_type,
             projection: None,
@@ -1312,6 +1314,19 @@ impl ReadContext {
                 alignment: None,
             },
         }
+    }
+
+    pub(crate) fn compacted(
+        source: &RowType,
+        output: Arc<RowType>,
+        mapping: Option<Arc<[i32]>>,
+    ) -> Result<Self> {
+        let mut context = Self::new(to_arrow_schema(&output)?, output, false);
+        context.compacted = Some(Arc::new(super::CompactedLogDecoder::new(
+            source.clone(),
+            mapping,
+        )));
+        Ok(context)
     }
 
     pub fn with_fluss_row_type(mut self, fluss_row_type: Arc<RowType>) -> ReadContext {
@@ -1454,6 +1469,7 @@ impl ReadContext {
             (schema, None, alignment)
         };
         Ok(ReadContext {
+            compacted: None,
             target_schema,
             row_type,
             projection: Some(Projection {
