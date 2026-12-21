@@ -24,6 +24,7 @@ import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.RecoverySnapshot;
+import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -96,6 +97,8 @@ public class CompletedSnapshotStore {
      * SST files.
      */
     @VisibleForTesting final Map<Long, CompletedSnapshot> stillInUseSnapshots = new HashMap<>();
+
+    private final Set<Long> rejectedSnapshotIds = new HashSet<>();
 
     public CompletedSnapshotStore(
             int maxNumberOfSnapshotsToRetain,
@@ -224,6 +227,10 @@ public class CompletedSnapshotStore {
                                     Stream.concat(
                                             completedSnapshots.stream(),
                                             stillInUseSnapshots.values().stream()))
+                            .filter(
+                                    candidate ->
+                                            !rejectedSnapshotIds.contains(
+                                                    candidate.getSnapshotID()))
                             .filter(candidate -> candidate.getLogOffset() <= threshold)
                             .max(
                                     Comparator.comparingLong(CompletedSnapshot::getLogOffset)
@@ -261,6 +268,9 @@ public class CompletedSnapshotStore {
                     && (recoverySnapshotId == null
                             || recoverySnapshotId != snapshot.getSnapshotID())) {
                 selectionFailure = updateFailure;
+                completedSnapshots.removeLast();
+                rejectedSnapshotIds.add(snapshot.getSnapshotID());
+                stillInUseSnapshots.put(snapshot.getSnapshotID(), snapshot);
             }
             LOG.warn(
                     "Recovery selection update failed after snapshot registration.", updateFailure);
@@ -269,7 +279,11 @@ public class CompletedSnapshotStore {
         if (selectionFailure != null) {
             throw selectionFailure;
         }
-        return selected == null ? 0L : Math.min(snapshot.getLogOffset(), selected.getLogOffset());
+        CompletedSnapshot committedSiw =
+                snapshotIdForSIWReads == null ? null : findSnapshot(snapshotIdForSIWReads);
+        return committedSiw == null
+                ? 0L
+                : Math.min(snapshot.getLogOffset(), committedSiw.getLogOffset());
     }
 
     @Nullable
@@ -296,7 +310,11 @@ public class CompletedSnapshotStore {
     private void retainSnapshots(
             long cleanupBeforeSnapshotId, @Nullable Exception selectionFailure) {
         try {
-            subsumeOldSnapshots(cleanupBeforeSnapshotId);
+            try {
+                subsumeOldSnapshots();
+            } finally {
+                cleanSubsumedSnapshots(cleanupBeforeSnapshotId);
+            }
         } catch (Exception cleanupFailure) {
             if (selectionFailure != null) {
                 selectionFailure.addSuppressed(cleanupFailure);
@@ -306,7 +324,7 @@ public class CompletedSnapshotStore {
         }
     }
 
-    private void subsumeOldSnapshots(long cleanupBeforeSnapshotId) throws Exception {
+    private void subsumeOldSnapshots() throws Exception {
 
         CompletedSnapshot latest = completedSnapshots.peekLast();
         Iterator<CompletedSnapshot> iterator = completedSnapshots.iterator();
@@ -328,7 +346,9 @@ public class CompletedSnapshotStore {
         }
 
         removeUnusedSnapshots();
+    }
 
+    private void cleanSubsumedSnapshots(long cleanupBeforeSnapshotId) {
         // SST file cleanup: compute effective lowest from retained (non-leased)
         // snapshots only, and protect files referenced by still-in-use snapshots.
         Set<Long> stillInUseIds = new HashSet<>(stillInUseSnapshots.keySet());
@@ -353,8 +373,9 @@ public class CompletedSnapshotStore {
         while (stillInUseIter.hasNext()) {
             Map.Entry<Long, CompletedSnapshot> entry = stillInUseIter.next();
             CompletedSnapshot snapshot = entry.getValue();
-            if (!isInUse(snapshot)) {
+            if (!isInUse(snapshot) && !entry.getKey().equals(recoverySnapshotId)) {
                 remove(snapshot.getTableBucket(), snapshot.getSnapshotID());
+                rejectedSnapshotIds.remove(entry.getKey());
                 stillInUseIter.remove();
                 snapshotsCleaner.addSubsumedSnapshot(snapshot);
                 LOG.debug(
@@ -386,7 +407,16 @@ public class CompletedSnapshotStore {
      */
     private void remove(TableBucket tableBucket, long snapshotId) throws Exception {
         if (selectionVersion >= 0) {
-            completedSnapshotHandleStore.remove(tableBucket, snapshotId, selectionVersion);
+            try {
+                completedSnapshotHandleStore.remove(tableBucket, snapshotId, selectionVersion);
+            } catch (KeeperException.BadVersionException conflict) {
+                try {
+                    restoreSelection(tableBucket);
+                } catch (Exception readFailure) {
+                    conflict.addSuppressed(readFailure);
+                }
+                throw conflict;
+            }
         } else {
             completedSnapshotHandleStore.remove(tableBucket, snapshotId);
         }

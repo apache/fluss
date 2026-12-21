@@ -405,9 +405,16 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         if (!options.containsKey(key)) {
             return context;
         }
-        if (org.apache.flink.configuration.Configuration.fromMap(options)
-                        .get(FlinkConnectorOptions.SCAN_READ_MODE)
-                == FlinkConnectorOptions.ScanReadMode.SYNC_INDEX_WATERMARK) {
+        FlinkConnectorOptions.ScanReadMode mode;
+        try {
+            mode =
+                    org.apache.flink.configuration.Configuration.fromMap(options)
+                            .get(FlinkConnectorOptions.SCAN_READ_MODE);
+        } catch (IllegalArgumentException invalidMode) {
+            throw new ValidationException(
+                    "Invalid value for " + key + ": " + options.get(key), invalidMode);
+        }
+        if (mode == FlinkConnectorOptions.ScanReadMode.SYNC_INDEX_WATERMARK) {
             throw new ValidationException(
                     "scan.read-mode='sync-index-watermark' does not support $lake tables: "
                             + tableIdentifier);
@@ -496,6 +503,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                 tableOutputType,
                 partitionKeyIndexes,
                 isStreamingMode,
+                tableOptions.get(FlinkConnectorOptions.INTERNAL_CHANGELOG_HAS_PRIMARY_KEY),
                 tableOptions.get(FlinkConnectorOptions.SCAN_READ_MODE),
                 startupOptions,
                 boundedOptions,

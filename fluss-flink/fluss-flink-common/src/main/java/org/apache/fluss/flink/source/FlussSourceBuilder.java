@@ -526,7 +526,7 @@ public class FlussSourceBuilder<OUT> {
                         !isBatch,
                         fullStartup,
                         hasPrimaryKey,
-                        tableInfo.getSchema().getIndexes(),
+                        tableInfo.getSchema().hasSyncIndex(),
                         lakeSource != null,
                         tablePath);
         LOG.info("Creating Fluss Source with Configuration: {}", flussConf);

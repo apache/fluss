@@ -64,6 +64,7 @@ import org.apache.flink.api.connector.source.Boundedness;
 import org.apache.flink.api.connector.source.Source;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
+import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.ProviderContext;
 import org.apache.flink.table.connector.RowLevelModificationScanContext;
@@ -377,12 +378,20 @@ public class FlinkTableSource
     /** Resolves the read mode before the scan starts. */
     @VisibleForTesting
     public ReadMode resolveScanReadMode() {
+        boolean pushDown = streaming && hasPushDown();
+        if (pushDown && scanReadMode == FlinkConnectorOptions.ScanReadMode.SYNC_INDEX_WATERMARK) {
+            throw new ValidationException(
+                    "scan.read-mode='sync-index-watermark' does not support pushdown on "
+                            + tablePath);
+        }
         return FlinkConnectorOptionsUtils.resolveScanReadMode(
                 scanReadMode,
-                streaming && !hasPushDown(),
+                streaming && !pushDown,
                 startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL,
                 hasPrimaryKey(),
-                FlinkConversions.getIndexes(tableOptions, tableOutputType, primaryKeyIndexes),
+                Schema.hasSyncIndex(
+                        FlinkConversions.getIndexes(
+                                tableOptions, tableOutputType, primaryKeyIndexes)),
                 isLakeSourceEnabled(),
                 tablePath);
     }

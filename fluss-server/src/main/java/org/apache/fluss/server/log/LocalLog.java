@@ -495,7 +495,10 @@ public final class LocalLog {
                     return FetchDataInfo.createFilteredEmptyResponse(
                             maxOffsetMetadata, maxOffsetMetadata.getMessageOffset());
                 } else {
-                    return new FetchDataInfo(nextOffsetMetadata, MemoryLogRecords.EMPTY);
+                    return emptyFetchDataInfo(
+                            maxOffsetMetadata.getMessageOffset() < endOffset
+                                    ? maxOffsetMetadata
+                                    : endOffsetMetadata);
                 }
             }
         }

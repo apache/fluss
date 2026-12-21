@@ -29,10 +29,7 @@ import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.GroupId;
-import org.apache.fluss.metadata.IndexType;
-import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.MergeEngineType;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.ReadMode;
 
@@ -76,20 +73,11 @@ public class FlinkConnectorOptionsUtils {
             boolean streaming,
             boolean fullStartup,
             boolean hasPrimaryKey,
-            List<Schema.Index> indexes,
+            boolean hasSyncIndex,
             boolean enableLakeSource,
             TablePath tablePath) {
         if (requestedMode == ScanReadMode.AUTO) {
-            return streaming
-                            && fullStartup
-                            && hasPrimaryKey
-                            && !enableLakeSource
-                            && indexes.stream()
-                                    .anyMatch(
-                                            index ->
-                                                    index.getIndexType() == IndexType.SECONDARY
-                                                            && index.getVisibility()
-                                                                    == IndexVisibility.SYNC)
+            return streaming && fullStartup && hasPrimaryKey && !enableLakeSource && hasSyncIndex
                     ? ReadMode.SYNC_INDEX_WATERMARK
                     : ReadMode.HIGH_WATERMARK;
         }

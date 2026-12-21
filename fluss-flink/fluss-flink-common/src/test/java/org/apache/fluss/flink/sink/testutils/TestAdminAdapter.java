@@ -236,6 +236,11 @@ public class TestAdminAdapter implements Admin {
     @Override
     public CompletableFuture<KvSnapshots> getLatestKvSnapshots(
             TablePath tablePath, @Nullable String partitionName, ReadMode readMode) {
+        if (readMode == ReadMode.HIGH_WATERMARK) {
+            return partitionName == null
+                    ? getLatestKvSnapshots(tablePath)
+                    : getLatestKvSnapshots(tablePath, partitionName);
+        }
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
     }
 

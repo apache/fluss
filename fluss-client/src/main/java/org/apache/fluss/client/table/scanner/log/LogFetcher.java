@@ -611,10 +611,11 @@ public class LogFetcher implements Closeable {
                             posInLogSegment,
                             fetchOffset,
                             highWatermark,
-                            readBoundary,
-                            tableReadContext.remoteReadContext,
                             readMode == ReadMode.SYNC_INDEX_WATERMARK
-                                    && segment.remoteLogEndOffset() > readBoundary,
+                                            && segment.remoteLogEndOffset() > readBoundary
+                                    ? readBoundary
+                                    : null,
+                            tableReadContext.remoteReadContext,
                             logScannerStatus,
                             isCheckCrcs);
             logFetchBuffer.pend(pendingFetch);

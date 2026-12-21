@@ -147,6 +147,11 @@ public final class Schema implements Serializable {
 
     /** Returns whether the schema declares a synchronous secondary index. */
     public boolean hasSyncIndex() {
+        return hasSyncIndex(indexes);
+    }
+
+    /** Returns whether any secondary index uses synchronous visibility. */
+    public static boolean hasSyncIndex(List<Schema.Index> indexes) {
         return indexes.stream()
                 .anyMatch(
                         index ->

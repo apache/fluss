@@ -2972,7 +2972,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
         boolean hasIndexes = tableInfo != null && !tableInfo.getSchema().getIndexes().isEmpty();
-        boolean sync = hasIndexes && tableInfo.getSchema().hasSyncIndex();
+        boolean sync = tableInfo.getSchema().hasSyncIndex();
         ioExecutor.execute(
                 () -> {
                     try {

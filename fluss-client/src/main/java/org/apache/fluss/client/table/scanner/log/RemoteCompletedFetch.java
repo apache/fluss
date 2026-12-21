@@ -26,6 +26,8 @@ import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.utils.AbstractIterator;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Iterator;
 
@@ -46,8 +48,7 @@ class RemoteCompletedFetch extends CompletedFetch {
             TablePath tablePath,
             FileLogRecords fileLogRecords,
             long highWatermark,
-            long readBoundary,
-            boolean boundedRead,
+            @Nullable Long readBoundary,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
             boolean isCheckCrc,
@@ -59,7 +60,7 @@ class RemoteCompletedFetch extends CompletedFetch {
                 ApiError.NONE,
                 fileLogRecords.sizeInBytes(),
                 highWatermark,
-                boundedRead
+                readBoundary != null
                         ? visibleBatches(fileLogRecords, readBoundary)
                         : fileLogRecords.batches().iterator(),
                 readContext,

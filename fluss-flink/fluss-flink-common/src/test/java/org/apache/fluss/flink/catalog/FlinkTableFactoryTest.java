@@ -108,6 +108,34 @@ abstract class FlinkTableFactoryTest {
         assertThat(auto.resolveScanReadMode()).isEqualTo(ReadMode.HIGH_WATERMARK);
 
         options.put("scan.read-mode", "sync-index-watermark");
+        FlinkTableSource explicit =
+                (FlinkTableSource)
+                        createTableSource(
+                                OBJECT_IDENTIFIER,
+                                createBasicSchema(),
+                                options,
+                                Collections.emptyMap(),
+                                streaming);
+        explicit.applyLimit(1);
+        assertThatThrownBy(explicit::resolveScanReadMode)
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("pushdown");
+        options.put(FlinkConnectorOptions.INTERNAL_CHANGELOG_HAS_PRIMARY_KEY.key(), "false");
+        assertThatThrownBy(
+                        () ->
+                                ((ScanTableSource)
+                                                createTableSource(
+                                                                CHANGELOG_TABLE_IDENTIFIER,
+                                                                createChangelogSchema(),
+                                                                options,
+                                                                Collections.emptyMap(),
+                                                                streaming)
+                                                        .copy())
+                                        .getScanRuntimeProvider(null))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining(
+                        "scan.read-mode='sync-index-watermark' requires a primary key on ");
+        options.put(FlinkConnectorOptions.INTERNAL_CHANGELOG_HAS_PRIMARY_KEY.key(), "true");
         for (ObjectIdentifier id :
                 Arrays.asList(
                         STREAM_TABLE_IDENTIFIER,
@@ -136,6 +164,17 @@ abstract class FlinkTableFactoryTest {
                                         streaming))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("$lake");
+        options.put("scan.read-mode", "unknown");
+        assertThatThrownBy(
+                        () ->
+                                createTableSource(
+                                        ObjectIdentifier.of("default", "default", "t1$lake"),
+                                        createBasicSchema(),
+                                        options,
+                                        Collections.emptyMap(),
+                                        streaming))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("scan.read-mode");
     }
 
     public static final ObjectIdentifier OBJECT_IDENTIFIER =

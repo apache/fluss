@@ -23,6 +23,8 @@ import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.remote.RemoteLogSegment;
 
+import javax.annotation.Nullable;
+
 /**
  * {@link RemotePendingFetch} is a {@link PendingFetch} that represents a pending fetch that waiting
  * for the remote log file fetched to local disk.
@@ -36,9 +38,8 @@ class RemotePendingFetch implements PendingFetch {
     private final int posInLogSegment;
     private final long fetchOffset;
     private final long highWatermark;
-    private final long readBoundary;
+    @Nullable private final Long readBoundary;
     private final LogRecordReadContext readContext;
-    private final boolean boundedRead;
     private final LogScannerStatus logScannerStatus;
     private final boolean isCheckCrc;
 
@@ -49,9 +50,8 @@ class RemotePendingFetch implements PendingFetch {
             int posInLogSegment,
             long fetchOffset,
             long highWatermark,
-            long readBoundary,
+            @Nullable Long readBoundary,
             LogRecordReadContext readContext,
-            boolean boundedRead,
             LogScannerStatus logScannerStatus,
             boolean isCheckCrc) {
         this.remoteLogSegment = remoteLogSegment;
@@ -62,7 +62,6 @@ class RemotePendingFetch implements PendingFetch {
         this.highWatermark = highWatermark;
         this.readBoundary = readBoundary;
         this.readContext = readContext;
-        this.boundedRead = boundedRead;
         this.logScannerStatus = logScannerStatus;
         this.isCheckCrc = isCheckCrc;
     }
@@ -86,7 +85,6 @@ class RemotePendingFetch implements PendingFetch {
                 fileLogRecords,
                 highWatermark,
                 readBoundary,
-                boundedRead,
                 readContext,
                 logScannerStatus,
                 isCheckCrc,

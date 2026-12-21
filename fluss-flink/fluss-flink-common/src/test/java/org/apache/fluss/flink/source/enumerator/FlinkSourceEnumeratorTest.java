@@ -234,24 +234,8 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
         }
 
         @Override
-        public CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath path) {
-            return snapshots(null, ReadMode.HIGH_WATERMARK);
-        }
-
-        @Override
-        public CompletableFuture<KvSnapshots> getLatestKvSnapshots(TablePath path, String name) {
-            assertThat(name).isNotNull();
-            return snapshots(name, ReadMode.HIGH_WATERMARK);
-        }
-
-        @Override
         public CompletableFuture<KvSnapshots> getLatestKvSnapshots(
                 TablePath path, @Nullable String name, ReadMode mode) {
-            assertThat(mode).isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
-            return snapshots(name, mode);
-        }
-
-        private CompletableFuture<KvSnapshots> snapshots(@Nullable String name, ReadMode mode) {
             assertThat(mode).isEqualTo(expectedMode);
             assertThat(name).isEqualTo(partitionName());
             return CompletableFuture.completedFuture(

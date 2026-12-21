@@ -1103,7 +1103,8 @@ public class FlinkSourceEnumerator
 
         // Get the latest kv snapshots and acquire kvSnapshot lease.
         try {
-            KvSnapshots kvSnapshots = getLatestKvSnapshots(partitionName);
+            KvSnapshots kvSnapshots =
+                    flussAdmin.getLatestKvSnapshots(tablePath, partitionName, readMode).get();
 
             tableId = kvSnapshots.getTableId();
             partitionId = kvSnapshots.getPartitionId();
@@ -1165,17 +1166,6 @@ public class FlinkSourceEnumerator
         }
 
         return new KvSnapshots(tableId, partitionId, snapshotIds, logOffsets);
-    }
-
-    private KvSnapshots getLatestKvSnapshots(@Nullable String partitionName) throws Exception {
-        if (readMode != ReadMode.HIGH_WATERMARK) {
-            return flussAdmin.getLatestKvSnapshots(tablePath, partitionName, readMode).get();
-        }
-        if (partitionName == null) {
-            return flussAdmin.getLatestKvSnapshots(tablePath).get();
-        } else {
-            return flussAdmin.getLatestKvSnapshots(tablePath, partitionName).get();
-        }
     }
 
     private List<SourceSplitBase> getSnapshotAndLogSplits(

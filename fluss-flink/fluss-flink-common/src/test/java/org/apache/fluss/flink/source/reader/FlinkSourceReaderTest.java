@@ -101,6 +101,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link FlinkSourceReader}. */
 class FlinkSourceReaderTest extends FlinkTestBase {
+
     @Test
     void testCommitOffsetOnCheckpointRequiresConsumerGroup() throws Exception {
         Configuration sourceConf = new Configuration(clientConf);

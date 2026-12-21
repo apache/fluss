@@ -444,6 +444,12 @@ public class FlinkConnectorOptions {
                     .withDescription(
                             "The serialized base64 bytes of refresh handler of materialized table.");
 
+    /** The $changelog schema omits the primary key of the base table. */
+    public static final ConfigOption<Boolean> INTERNAL_CHANGELOG_HAS_PRIMARY_KEY =
+            ConfigOptions.key("_internal.changelog.has-primary-key")
+                    .booleanType()
+                    .defaultValue(false);
+
     /** Internal option to indicate whether the base table is partitioned for $binlog sources. */
     public static final ConfigOption<Boolean> INTERNAL_BINLOG_IS_PARTITIONED =
             ConfigOptions.key("_internal.binlog.is-partitioned")

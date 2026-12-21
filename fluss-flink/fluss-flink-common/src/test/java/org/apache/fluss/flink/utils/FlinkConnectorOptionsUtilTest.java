@@ -40,7 +40,6 @@ import java.io.File;
 import java.time.ZoneId;
 import java.util.Collections;
 import java.util.HashSet;
-import java.util.List;
 import java.util.Set;
 import java.util.TimeZone;
 
@@ -64,9 +63,8 @@ class FlinkConnectorOptionsUtilTest {
     @Test
     void testResolveScanReadMode() {
         TablePath path = TablePath.of("db", "orders");
-        List<Schema.Index> none = Collections.emptyList();
         for (IndexVisibility visibility : IndexVisibility.values()) {
-            List<Schema.Index> indexes =
+            boolean hasSyncIndex =
                     Schema.newBuilder()
                             .column("id", DataTypes.INT())
                             .column("uid", DataTypes.INT())
@@ -78,17 +76,23 @@ class FlinkConnectorOptionsUtilTest {
                                     visibility,
                                     null)
                             .build()
-                            .getIndexes();
+                            .hasSyncIndex();
             assertThat(
                             resolveScanReadMode(
-                                    ScanReadMode.AUTO, true, true, true, indexes, false, path))
+                                    ScanReadMode.AUTO, true, true, true, hasSyncIndex, false, path))
                     .isEqualTo(
                             visibility == IndexVisibility.SYNC
                                     ? ReadMode.SYNC_INDEX_WATERMARK
                                     : ReadMode.HIGH_WATERMARK);
             assertThat(
                             resolveScanReadMode(
-                                    ScanReadMode.AUTO, true, false, true, indexes, false, path))
+                                    ScanReadMode.AUTO,
+                                    true,
+                                    false,
+                                    true,
+                                    hasSyncIndex,
+                                    false,
+                                    path))
                     .isEqualTo(ReadMode.HIGH_WATERMARK);
             assertThat(
                             resolveScanReadMode(
@@ -96,33 +100,39 @@ class FlinkConnectorOptionsUtilTest {
                                     true,
                                     true,
                                     true,
-                                    indexes,
+                                    hasSyncIndex,
                                     false,
                                     path))
                     .isEqualTo(ReadMode.HIGH_WATERMARK);
             assertThat(
                             resolveScanReadMode(
-                                    ScanReadMode.AUTO, false, true, true, indexes, false, path))
+                                    ScanReadMode.AUTO,
+                                    false,
+                                    true,
+                                    true,
+                                    hasSyncIndex,
+                                    false,
+                                    path))
                     .isEqualTo(ReadMode.HIGH_WATERMARK);
             assertThat(
                             resolveScanReadMode(
-                                    ScanReadMode.AUTO, true, true, true, indexes, true, path))
+                                    ScanReadMode.AUTO, true, true, true, hasSyncIndex, true, path))
                     .isEqualTo(ReadMode.HIGH_WATERMARK);
         }
         ScanReadMode sync = ScanReadMode.SYNC_INDEX_WATERMARK;
-        assertThat(resolveScanReadMode(ScanReadMode.AUTO, true, true, true, none, false, path))
+        assertThat(resolveScanReadMode(ScanReadMode.AUTO, true, true, true, false, false, path))
                 .isEqualTo(ReadMode.HIGH_WATERMARK);
-        assertThat(resolveScanReadMode(ScanReadMode.AUTO, true, true, false, none, false, path))
+        assertThat(resolveScanReadMode(ScanReadMode.AUTO, true, true, false, false, false, path))
                 .isEqualTo(ReadMode.HIGH_WATERMARK);
-        assertThat(resolveScanReadMode(sync, true, false, true, none, false, path))
+        assertThat(resolveScanReadMode(sync, true, false, true, false, false, path))
                 .isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
-        assertThatThrownBy(() -> resolveScanReadMode(sync, false, true, true, none, false, path))
+        assertThatThrownBy(() -> resolveScanReadMode(sync, false, true, true, false, false, path))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("batch");
-        assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, false, none, false, path))
+        assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, false, false, false, path))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("primary key");
-        assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, true, none, true, path))
+        assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, true, false, true, path))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("$stream");
         assertThat(resolveLogReadMode(ScanReadMode.AUTO, true, path))
