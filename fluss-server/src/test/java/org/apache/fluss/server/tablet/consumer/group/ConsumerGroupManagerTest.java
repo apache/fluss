@@ -18,6 +18,7 @@
 package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
+import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
@@ -220,6 +221,8 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
                 OFFSETS_TABLE_ID, SystemTables.CONSUMER_OFFSETS, offsetsTableBucket.getBucket());
         cacheLeader(TABLET_SERVER_ID);
         Replica replica = replicaManager.getReplicaOrException(offsetsTableBucket);
+        ConsumerGroupMetadataStore.Leader oldOwner = groupManager.localLeader(offsetsTableBucket);
+        assertThat(oldOwner.isCurrent()).isTrue();
         replica.makeFollower(
                 new NotifyLeaderAndIsrData(
                         PhysicalTablePath.of(SystemTables.CONSUMER_OFFSETS),
@@ -242,6 +245,9 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
         assertCommitResult(Errors.NOT_CONSUMER_GROUP_OWNER);
         ConsumerGroupMetadataRecord marker =
                 ConsumerGroupMetadataRecord.simple(GroupId.of(GROUP_ID));
+        assertThat(oldOwner.isCurrent()).isFalse();
+        assertThatThrownBy(() -> oldOwner.persistGroupMetadata(marker))
+                .isInstanceOf(FencedLeaderEpochException.class);
         assertThatThrownBy(() -> groupManager.persistGroupMetadata(marker).join())
                 .hasCauseInstanceOf(NotConsumerGroupOwnerException.class);
         assertThatThrownBy(() -> groupManager.scanGroupMetadata(replica))

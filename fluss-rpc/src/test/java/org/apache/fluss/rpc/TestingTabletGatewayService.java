@@ -21,6 +21,8 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
 import org.apache.fluss.rpc.messages.DatabaseExistsRequest;
 import org.apache.fluss.rpc.messages.DatabaseExistsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
@@ -205,6 +207,14 @@ public class TestingTabletGatewayService extends TestingGatewayService
             FindConsumerGroupOwnerRequest request) {
         return completedExceptionally(
                 new UnsupportedOperationException("findConsumerGroupOwner is not supported"));
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<ConsumerGroupHeartbeatResponse> consumerGroupHeartbeat(
+            ConsumerGroupHeartbeatRequest request) {
+        return completedExceptionally(
+                new UnsupportedOperationException("consumerGroupHeartbeat is not supported"));
     }
 
     @Override

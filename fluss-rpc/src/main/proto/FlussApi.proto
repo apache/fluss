@@ -1823,6 +1823,52 @@ message PbDeleteConsumerOffsetsResponseBucket {
   optional string error_message = 4;
 }
 
+// ---- ConsumerGroupHeartbeat ----
+
+message ConsumerGroupHeartbeatRequest {
+  required string group_id = 1;
+  // Client-generated UUID v4. Reuse it when retrying a join.
+  required string member_id = 2;
+  // Zero joins, a positive epoch reconciles, and -1 leaves.
+  required int32 member_epoch = 3;
+  optional string instance_id = 4;
+  optional int32 rebalance_timeout_ms = 5;
+  optional string client_id = 6;
+  repeated PbTablePath subscribed_tables = 7;
+  // True replaces the subscription, including an explicitly empty list.
+  optional bool has_subscribed_tables = 8;
+  // Pins a single-table subscription to one table generation.
+  optional int64 bound_table_id = 9;
+  repeated PbAssignedTableBuckets owned_buckets = 10;
+  // True reports ownership. Revocation completes only when all pending buckets are absent.
+  optional bool has_owned_buckets = 11;
+}
+
+message ConsumerGroupHeartbeatResponse {
+  optional int32 error_code = 1;
+  optional string error_message = 2;
+  optional string member_id = 3;
+  optional int32 member_epoch = 4;
+  optional int32 heartbeat_interval_ms = 5;
+  // Absent retains the previous assignment. An empty assignment revokes everything.
+  optional PbConsumerGroupAssignment assignment = 6;
+}
+
+message PbConsumerGroupAssignment {
+  repeated PbAssignedTableBuckets tables = 1;
+}
+
+message PbAssignedTableBuckets {
+  required int64 table_id = 1;
+  required PbTablePath table_path = 2;
+  repeated int32 bucket_ids = 3;
+  repeated PbAssignedPartitionBuckets partitions = 4;
+}
+
+message PbAssignedPartitionBuckets {
+  required int64 partition_id = 1;
+  repeated int32 bucket_ids = 2;
+}
 // ---- ListConsumerGroups ----
 
 message PbListedGroup {

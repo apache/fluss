@@ -104,7 +104,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 /** Discovers consumer group owners and reads and commits their offsets on local leaders. */
 @ThreadSafe
 @Internal
-public final class ConsumerGroupManager {
+public final class ConsumerGroupManager implements ConsumerGroupMetadataStore {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConsumerGroupManager.class);
     private static final int OFFSET_COMMIT_PAGE_SIZE = 4 * 1024;
@@ -190,12 +190,70 @@ public final class ConsumerGroupManager {
         }
     }
 
+    /** Resolves the offsets bucket independently of the cached leader address. */
+    @Override
+    public TableBucket ownerBucket(GroupId groupId) {
+        TableInfo info = getInitializedTableOrThrow();
+        return new TableBucket(
+                info.getTableId(), offsetSchema.bucketFor(groupId, info.getNumBuckets()));
+    }
+
+    /** Captures an offsets leader, fencing both epoch changes and replica replacement. */
+    @Nullable
+    @Override
+    public Leader localLeader(TableBucket bucket) {
+        Replica replica = localLeaderReplica(bucket);
+        if (replica == null
+                || !SystemTables.CONSUMER_OFFSETS.equals(replica.getTableInfo().getTablePath())) {
+            return null;
+        }
+        int epoch = replica.getLeaderEpoch();
+        return new Leader() {
+            /** {@inheritDoc} */
+            @Override
+            public int epoch() {
+                return epoch;
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public boolean isCurrent() {
+                return localLeaderReplica(bucket) == replica && replica.getLeaderEpoch() == epoch;
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public List<ConsumerGroupMetadataRecord> scanGroupMetadata() {
+                return ConsumerGroupManager.this.scanGroupMetadata(replica);
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public boolean hasGroupMetadata(GroupId groupId) {
+                byte[] key = offsetSchema.encodeGroupMetadataKey(groupId);
+                return replica.lookups(Collections.singletonList(key)).get(0) != null;
+            }
+
+            /** {@inheritDoc} */
+            @Override
+            public CompletableFuture<Void> persistGroupMetadata(
+                    ConsumerGroupMetadataRecord record) {
+                return replica.inLeaderEpoch(
+                        epoch,
+                        () -> {
+                            if (validateGroupId(record.getGroupId()) != replica) {
+                                throw new NotConsumerGroupOwnerException(
+                                        "Replaced offsets replica " + bucket);
+                            }
+                            return ConsumerGroupManager.this.persistGroupMetadata(record, replica);
+                        });
+            }
+        };
+    }
+
     /** Returns the local leader replica or throws a request-level group error. */
     public Replica validateGroupId(GroupId groupId) {
-        TableInfo info = getInitializedTableOrThrow();
-        return checkOwnership(
-                new TableBucket(
-                        info.getTableId(), offsetSchema.bucketFor(groupId, info.getNumBuckets())));
+        return checkOwnership(ownerBucket(groupId));
     }
 
     @Nullable
@@ -646,13 +704,19 @@ public final class ConsumerGroupManager {
      */
     public CompletableFuture<Void> persistGroupMetadata(ConsumerGroupMetadataRecord group) {
         try {
-            Replica replica = validateGroupId(group.getGroupId());
-            try (KvRecordBatchBuilder builder = createBatchBuilder(replica)) {
-                builder.append(
-                        offsetSchema.encodeGroupMetadataKey(group.getGroupId()),
-                        offsetSchema.encodeGroupMetadataRow(group));
-                return writeFullBatch(replica, builder);
-            }
+            return persistGroupMetadata(group, validateGroupId(group.getGroupId()));
+        } catch (Exception e) {
+            return FutureUtils.completedExceptionally(e);
+        }
+    }
+
+    private CompletableFuture<Void> persistGroupMetadata(
+            ConsumerGroupMetadataRecord group, Replica replica) {
+        try (KvRecordBatchBuilder builder = createBatchBuilder(replica)) {
+            builder.append(
+                    offsetSchema.encodeGroupMetadataKey(group.getGroupId()),
+                    offsetSchema.encodeGroupMetadataRow(group));
+            return writeFullBatch(replica, builder);
         } catch (Exception e) {
             return FutureUtils.completedExceptionally(e);
         }

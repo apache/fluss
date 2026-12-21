@@ -104,6 +104,16 @@ public class MetricNames {
 
     // --------------------------------------------------------------------------------------------
     // metrics for tablet server
+    public static final String CONSUMER_GROUP_COUNT_EMPTY = "consumerGroupCountEmpty";
+    public static final String CONSUMER_GROUP_COUNT_ASSIGNING = "consumerGroupCountAssigning";
+    public static final String CONSUMER_GROUP_COUNT_RECONCILING = "consumerGroupCountReconciling";
+    public static final String CONSUMER_GROUP_COUNT_STABLE = "consumerGroupCountStable";
+    public static final String CONSUMER_GROUP_MEMBER_COUNT = "consumerGroupMemberCount";
+    public static final String GROUP_EPOCH_TRANSITIONS_PER_SECOND =
+            "groupEpochTransitionsPerSecond";
+    public static final String ASSIGNMENT_COMPUTE_LATENCY_MS = "assignmentComputeLatencyMs";
+    public static final String GROUP_LOAD_TIME_MS = "groupLoadTimeMs";
+
     // --------------------------------------------------------------------------------------------
     public static final String REPLICATION_IN_RATE = "replicationBytesInPerSecond";
     public static final String REPLICATION_OUT_RATE = "replicationBytesOutPerSecond";

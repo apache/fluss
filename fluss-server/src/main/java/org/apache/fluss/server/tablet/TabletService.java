@@ -18,6 +18,7 @@
 package org.apache.fluss.server.tablet;
 
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -48,6 +49,8 @@ import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
@@ -132,15 +135,18 @@ import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.MetadataViewProvider;
+import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupCoordinator;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupManager;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.utils.clock.Clock;
 
 import javax.annotation.Nullable;
 
@@ -218,6 +224,7 @@ public final class TabletService extends RpcServiceBase
     private final String interListenerName;
     private final ExecutorService replicaStateChangeExecutor;
     private final ConsumerGroupManager groupManager;
+    private ConsumerGroupCoordinator groupCoordinator;
 
     public TabletService(
             int serverId,
@@ -279,8 +286,26 @@ public final class TabletService extends RpcServiceBase
         return serviceName;
     }
 
+    void startConsumerGroups(
+            int serverId, Configuration conf, Clock clock, ExecutorService ioExecutor) {
+        groupCoordinator =
+                ConsumerGroupCoordinator.start(
+                        serverId,
+                        conf,
+                        groupManager,
+                        replicaManager,
+                        metadataCache,
+                        clock,
+                        ioExecutor);
+    }
+
+    /** {@inheritDoc} */
     @Override
-    public void shutdown() {}
+    public void shutdown() {
+        if (groupCoordinator != null) {
+            groupCoordinator.close();
+        }
+    }
 
     @Override
     public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
@@ -724,8 +749,12 @@ public final class TabletService extends RpcServiceBase
         return submitReplicaStateChange(
                 response,
                 result -> {
+                    ServerMetadataSnapshot previous = metadataCache.getSnapshot();
                     replicaManager.maybeUpdateMetadataCache(coordinatorEpoch, clusterMetadata);
                     groupManager.onTableMetadataUpdate(clusterMetadata.getTableMetadataList());
+                    if (groupCoordinator != null) {
+                        groupCoordinator.onMetadataChanged(clusterMetadata, previous);
+                    }
                     result.complete(new UpdateMetadataResponse());
                 });
     }
@@ -860,6 +889,26 @@ public final class TabletService extends RpcServiceBase
         return groupManager
                 .findOwner(groupId, listenerName)
                 .thenApply(ServerRpcMessageUtils::makeFindConsumerGroupOwnerResponse);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<ConsumerGroupHeartbeatResponse> consumerGroupHeartbeat(
+            ConsumerGroupHeartbeatRequest request) {
+        GroupId groupId = GroupId.of(request.getGroupId());
+        if (authorizer != null) {
+            authorizer.authorize(currentSession(), READ, Resource.group(groupId));
+        }
+        return groupCoordinator.heartbeat(
+                groupId,
+                request,
+                currentSession().getInetAddress().getHostAddress(),
+                authorizer == null
+                        ? null
+                        : path -> {
+                            authorizeTable(DESCRIBE, path);
+                            authorizeTable(READ, path);
+                        });
     }
 
     @Override
