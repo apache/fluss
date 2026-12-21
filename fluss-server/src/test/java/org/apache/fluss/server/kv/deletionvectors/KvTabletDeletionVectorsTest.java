@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -65,6 +66,7 @@ import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.File;
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -76,21 +78,25 @@ import java.util.Map;
 import java.util.Random;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * Tests the write path of a {@link KvTablet} of a table with deletion vectors: each value keeps its
- * version offset, and each change hands over the version it supersedes.
+ * version offset, and each KV flush writes the updates and deletes it flushes, with the versions
+ * they supersede, to the pending deletes.
  */
 class KvTabletDeletionVectorsTest {
 
@@ -124,25 +130,27 @@ class KvTabletDeletionVectorsTest {
     }
 
     /**
-     * Random batches of upserts and deletes. Each change names the version that a model of the live
-     * versions predicts, and the pending deletes hold the superseded versions as dead. RocksDB
-     * keeps each live key's version offset.
+     * Random batches of upserts and deletes. Each KV flush writes the updates and deletes it
+     * flushes, at the offsets and with the superseded versions that a model of the live versions
+     * predicts, and applying them puts every superseded version into the log deletion vector.
+     * RocksDB keeps each live key's version offset.
      */
     @ParameterizedTest
     @EnumSource(ChangelogImage.class)
-    void testChangesNameTheVersionsTheySupersede(ChangelogImage image) throws Exception {
+    void testFlushesWriteTheVersionsTheChangesSupersede(ChangelogImage image) throws Exception {
         KvTablet kv = open(tableConf(image), DATA1_SCHEMA_PK);
         LogTablet log = logs.get(0);
         PendingDeletes pendingDeletes = kv.getDeletionVectorManager().pendingDeletes();
         Random random = new Random(42); // fixed seed for reproducible tests
         // key to the offset of its live version
         Map<Integer, Long> versions = new TreeMap<>();
+        // the pending deletes the model predicts, in log order
+        List<String> expected = new ArrayList<>();
         TreeSet<Long> superseded = new TreeSet<>();
         for (int step = 0; step < 300; step++) {
             List<KvRecord> batch = new ArrayList<>();
-            // the key of each record, and whether it is a delete
-            List<Integer> writtenKeys = new ArrayList<>();
-            List<Boolean> deletes = new ArrayList<>();
+            long batchStart = log.localLogEndOffset();
+            long offset = batchStart;
             int size = 1 + random.nextInt(20);
             for (int i = 0; i < size; i++) {
                 int k = random.nextInt(KEYS);
@@ -152,53 +160,42 @@ class KvTabletDeletionVectorsTest {
                         records.ofRecord(
                                 key(k),
                                 delete ? null : new Object[] {k, "v" + random.nextInt(1000)}));
-                writtenKeys.add(k);
-                deletes.add(delete);
-            }
-            kv.putAsLeader(batches.ofRecords(batch), null);
-
-            List<KeyChange> changes = drain(kv, log.localLogEndOffset());
-            int next = 0;
-            for (int i = 0; i < writtenKeys.size(); i++) {
-                int k = writtenKeys.get(i);
-                boolean delete = deletes.get(i);
                 Long previous = versions.get(k);
-                if (delete && previous == null) {
-                    // deleting an absent key changes nothing
+                if (previous == null) {
+                    // deleting an absent key changes nothing; an upsert inserts the key with +I
+                    if (!delete) {
+                        versions.put(k, offset++);
+                    }
                     continue;
                 }
-                KeyChange change = changes.get(next++);
-                assertThat(keyOf(change.getKey())).isEqualTo(k);
-                assertThat(change.getSupersededVersionOffset())
-                        .isEqualTo(previous == null ? -1 : previous);
-                assertThat(change.isInsert()).isEqualTo(previous == null);
-                if (previous != null) {
-                    superseded.add(previous);
-                }
+                // a -D, or the +U of an update, after its -U unless only the after image is logged
+                long changeOffset = delete || image == ChangelogImage.WAL ? offset : offset + 1;
+                offset = changeOffset + 1;
+                expected.add(
+                        DeletionVectorsTestUtils.describe(name(key(k)), changeOffset, previous));
+                superseded.add(previous);
                 if (delete) {
                     versions.remove(k);
                 } else {
-                    versions.put(k, change.getRecordOffset());
+                    versions.put(k, changeOffset);
                 }
             }
-            assertThat(next).isEqualTo(changes.size());
-            pendingDeletes.enqueue(changes);
+            kv.putAsLeader(batches.ofRecords(batch), null);
+            // a batch that changes nothing still takes one offset
+            assertThat(log.localLogEndOffset()).isEqualTo(Math.max(offset, batchStart + 1));
             if (random.nextInt(10) < 4) {
-                // the high watermark passes the batch and the KV flushes it to RocksDB
-                log.updateHighWatermark(log.localLogEndOffset());
-                flushAndWait(kv, log.localLogEndOffset());
+                // the high watermark passes the batch and the KV flushes it
+                assertThat(flushedPendingDeletes(kv)).isEqualTo(expected);
             }
         }
 
-        long logEnd = log.localLogEndOffset();
-        log.updateHighWatermark(logEnd);
-        flushAndWait(kv, logEnd);
-        List<ByteBuffer> lakeKeys = new ArrayList<>();
-        pendingDeletes.applyUpTo(logEnd, 0, lakeKeys);
-        assertThat(pendingDeletes.deadVersions())
+        assertThat(flushedPendingDeletes(kv)).isEqualTo(expected);
+        List<ByteBuffer> keysToDeleteFromLake = new ArrayList<>();
+        pendingDeletes.applyUpTo(log.localLogEndOffset(), 0, keysToDeleteFromLake);
+        assertThat(pendingDeletes.logDeletionVector())
                 .containsExactly(superseded.stream().mapToLong(Long::longValue).toArray());
-        // every superseded version is in the log, so no key is looked up in the lake
-        assertThat(lakeKeys).isEmpty();
+        // every superseded version is in the log, so no key is deleted from the lake
+        assertThat(keysToDeleteFromLake).isEmpty();
 
         for (int k = 0; k < KEYS; k++) {
             byte[] raw = kv.getRocksDBKv().get(key(k));
@@ -264,11 +261,11 @@ class KvTabletDeletionVectorsTest {
     }
 
     /**
-     * A RETRACT names the version it supersedes, like an upsert: it inserts on a key without a
+     * A RETRACT records the version it supersedes, like an upsert: it inserts on a key without a
      * value and updates a key with one.
      */
     @Test
-    void testRetractNamesTheSupersededVersion() throws Exception {
+    void testRetractRecordsTheVersionItSupersedes() throws Exception {
         Configuration tableConf = tableConf(ChangelogImage.FULL);
         tableConf.set(ConfigOptions.TABLE_MERGE_ENGINE, MergeEngineType.AGGREGATION);
         KvTablet kv = open(tableConf, SUM_SCHEMA);
@@ -293,69 +290,102 @@ class KvTabletDeletionVectorsTest {
                                         sums.ofRecord(key(1), new Object[] {1, 2L})))),
                 null);
 
-        assertThat(describe(drain(kv, 6)))
-                .containsExactly(
-                        "k001@0 insert",
-                        "k001@2 supersedes 0",
-                        "k002@3 insert",
-                        "k001@5 supersedes 2");
+        assertThat(flushedPendingDeletes(kv))
+                .containsExactly("k001@2 supersedes 0", "k001@5 supersedes 2");
     }
 
     /**
-     * If the hand-off fails after the batch is in the log, the write and its KV state stay; the
-     * failure is handed over instead.
+     * A flush writes a segment's pending deletes before the segment's KV, so if writing them fails,
+     * the flush fails, like a failed KV write, and nothing of the segment is in RocksDB.
      */
     @Test
-    void testFailedHandOffKeepsTheAppendedBatch() throws Exception {
+    void testFailedPendingDeletesWriteFailsTheFlush() throws Exception {
         KvTablet kv = open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK);
-        ChangeHandOff handOff = kv.getDeletionVectorManager().handOff();
-        AtomicBoolean failed = new AtomicBoolean();
-        handOff.setBeforeAdd(
-                () -> {
-                    if (failed.compareAndSet(false, true)) {
-                        throw new IllegalStateException("hand-off failed");
-                    }
-                });
-
-        assertThatCode(
-                        () ->
-                                kv.putAsLeader(
-                                        batches.ofRecords(
-                                                records.ofRecord(key(1), new Object[] {1, "v1"})),
-                                        null))
-                .doesNotThrowAnyException();
-        assertThat(logs.get(0).localLogEndOffset()).isEqualTo(1L);
-        assertThat(kv.multiGetFromBufferOrKv(Collections.singletonList(key(1))))
-                .doesNotContainNull();
-        List<ChangeHandOff.Batch> drained = new ArrayList<>();
-        handOff.drain(drained::add);
-        assertThat(drained).singleElement().satisfies(b -> assertThat(b.changes).isEmpty());
-        assertThat(drained.get(0).failure).hasMessage("hand-off failed");
-
-        // the next write of the key updates the appended row
+        kv.putAsLeader(batches.ofRecords(records.ofRecord(key(1), new Object[] {1, "v1"})), null);
         kv.putAsLeader(batches.ofRecords(records.ofRecord(key(1), new Object[] {1, "v2"})), null);
-        assertThat(describe(drain(kv, 3))).containsExactly("k001@2 supersedes 0");
+        // a closed store fails every write
+        kv.getDeletionVectorManager().pendingDeletesStore().close();
+
+        LogTablet log = logs.get(0);
+        long logEnd = log.localLogEndOffset();
+        log.updateHighWatermark(logEnd);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        kv.requestFlush(logEnd, failure::set);
+        waitUntil(() -> failure.get() != null, Duration.ofMinutes(1), "The flush did not fail.");
+
+        assertThat(failure.get()).hasRootCauseInstanceOf(IOException.class);
+        assertThat(kv.getFlushedLogOffset()).isLessThan(logEnd);
+        assertThat(kv.getRocksDBKv().get(key(1))).isNull();
     }
 
     /**
-     * A batch an idempotent writer sends again is a duplicate: it writes nothing, so it hands
-     * nothing over.
+     * A flush holds the KV lock, so if the RocksDB of the pending deletes stalls, the flush is
+     * rejected and retried instead of waiting for it, and the bucket reports pressure meanwhile.
      */
     @Test
-    void testDuplicateBatchHandsOverNothing() throws Exception {
+    void testStalledPendingDeletesDelayTheFlush() throws Exception {
+        KvTablet kv = open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK);
+        kv.putAsLeader(batches.ofRecords(records.ofRecord(key(1), new Object[] {1, "v1"})), null);
+        kv.putAsLeader(batches.ofRecords(records.ofRecord(key(1), new Object[] {1, "v2"})), null);
+        LogTablet log = logs.get(0);
+        long logEnd = log.localLogEndOffset();
+        log.updateHighWatermark(logEnd);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        DeletionVectorManager deletionVectors = kv.getDeletionVectorManager();
+        PendingDeletesStore store = deletionVectors.pendingDeletesStore();
+
+        store.db().pauseBackgroundWork();
+        try {
+            assertThat(CompletableFuture.runAsync(() -> fillMemtables(store, logEnd)))
+                    .failsWithin(Duration.ofMinutes(1))
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(StorageBackpressureException.class);
+            assertThat(kv.currentPressure()).isZero();
+
+            kv.requestFlush(logEnd, failure::set);
+            waitUntil(
+                    () -> kv.currentPressure() > 0,
+                    Duration.ofMinutes(1),
+                    "The flush was not rejected.");
+            assertThat(kv.getFlushedLogOffset()).isLessThan(logEnd);
+        } finally {
+            store.db().continueBackgroundWork();
+        }
+
+        waitUntil(
+                () -> kv.getFlushedLogOffset() == logEnd,
+                Duration.ofMinutes(1),
+                "The flush was not retried.");
+        assertThat(failure.get()).isNull();
+        assertThat(kv.currentPressure()).isZero();
+        deletionVectors.pendingDeletes().applyUpTo(logEnd, 0, null);
+        assertThat(deletionVectors.pendingDeletes().logDeletionVector()).containsExactly(0L);
+    }
+
+    /**
+     * A batch an idempotent writer sends again is a duplicate and writes nothing, so its update
+     * writes its pending delete once.
+     */
+    @Test
+    void testDuplicateBatchWritesNoPendingDelete() throws Exception {
         KvTablet kv = open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK);
         long writerId = 100L;
-        KvRecordBatch batch =
+        kv.putAsLeader(
                 batches.ofRecords(
                         Collections.singletonList(records.ofRecord(key(1), new Object[] {1, "v1"})),
                         writerId,
-                        0);
-        kv.putAsLeader(batch, null);
-        assertThat(describe(drain(kv, 1))).containsExactly("k001@0 insert");
-
+                        0),
+                null);
+        KvRecordBatch update =
+                batches.ofRecords(
+                        Collections.singletonList(records.ofRecord(key(1), new Object[] {1, "v2"})),
+                        writerId,
+                        1);
+        kv.putAsLeader(update, null);
         // the same batch again, with the same writer id and batch sequence
-        kv.putAsLeader(batch, null);
-        assertThat(drain(kv, 1)).isEmpty();
+        kv.putAsLeader(update, null);
+
+        assertThat(flushedPendingDeletes(kv)).containsExactly("k001@2 supersedes 0");
     }
 
     /**
@@ -372,7 +402,7 @@ class KvTabletDeletionVectorsTest {
         // deletes column b only, so c stays: -U at 1, +U at 2
         kv.putAsLeader(batches.ofRecords(rows.ofRecord(key(1), null)), new int[] {0, 1});
 
-        assertThat(describe(drain(kv, 3))).containsExactly("k001@0 insert", "k001@2 supersedes 0");
+        assertThat(flushedPendingDeletes(kv)).containsExactly("k001@2 supersedes 0");
     }
 
     /** A historical partition can't keep deletion vectors, so its tablet refuses to open. */
@@ -443,35 +473,35 @@ class KvTabletDeletionVectorsTest {
         KvTablet kv = open(tableConf, DATA1_SCHEMA_PK, kvDir);
         kv.putAsLeader(batches.ofRecords(records.ofRecord(key(1), new Object[] {1, "v1"})), null);
         kv.close();
-        DeletionVectorManager.open(kvDir, logs.get(0).getTableBucket(), null, null).close();
+        DeletionVectorManager.open(kvDir, null, null).close();
     }
 
     /**
-     * Drains the changes handed over by the tablet's write path, as the bucket's consumer does, and
-     * checks that they end at {@code logEnd}.
+     * Flushes the KV up to the log end, as the high watermark passing it does, and returns the
+     * pending deletes the flushes wrote.
      */
-    private static List<KeyChange> drain(KvTablet kv, long logEnd) {
-        List<KeyChange> changes = new ArrayList<>();
-        long end =
-                kv.getDeletionVectorManager()
-                        .handOff()
-                        .drain(
-                                batch -> {
-                                    assertThat(batch.failure).isNull();
-                                    changes.addAll(batch.changes);
-                                });
-        assertThat(end).isEqualTo(logEnd);
-        return changes;
+    private List<String> flushedPendingDeletes(KvTablet kv) throws IOException {
+        LogTablet log = logs.get(0);
+        long logEnd = log.localLogEndOffset();
+        log.updateHighWatermark(logEnd);
+        flushAndWait(kv, logEnd);
+        return DeletionVectorsTestUtils.stored(
+                kv.getDeletionVectorManager().pendingDeletesStore(),
+                KvTabletDeletionVectorsTest::name);
     }
 
-    private static List<String> describe(List<KeyChange> changes) {
-        List<String> described = new ArrayList<>();
-        for (KeyChange change : changes) {
-            described.add(
-                    DeletionVectorsTestUtils.describe(
-                            new String(change.getKey(), StandardCharsets.UTF_8), change));
+    /** Writes large pending deletes from {@code offset} on, more than the memtables hold. */
+    private static void fillMemtables(PendingDeletesStore store, long offset) {
+        byte[] largeKey = new byte[128 * 1024];
+        for (int i = 0; i < 1000; i++) {
+            try {
+                store.write(
+                        Collections.singletonList(
+                                new PendingDeletes.PendingDelete(offset + i, 0, largeKey)));
+            } catch (IOException e) {
+                throw new UncheckedIOException(e);
+            }
         }
-        return described;
     }
 
     /** The options of a table with deletion vectors in the tagged layout. */
@@ -564,7 +594,7 @@ class KvTabletDeletionVectorsTest {
         return String.format("k%03d", k).getBytes(StandardCharsets.UTF_8);
     }
 
-    private static int keyOf(byte[] key) {
-        return Integer.parseInt(new String(key, StandardCharsets.UTF_8).substring(1));
+    private static String name(byte[] key) {
+        return new String(key, StandardCharsets.UTF_8);
     }
 }

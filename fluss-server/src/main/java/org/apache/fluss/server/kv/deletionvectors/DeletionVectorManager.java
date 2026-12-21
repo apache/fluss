@@ -18,7 +18,8 @@
 package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.exception.StorageBackpressureException;
+import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
 
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
@@ -31,10 +32,9 @@ import java.io.IOException;
 import java.util.List;
 
 /**
- * The deletion vector state of a primary key bucket on its leader: the key changes handed over by
- * its write path, and its one list of pending deletes, kept in a local RocksDB. The RocksDB lives
- * in the KV tablet's directory, shares the KV tablet's block cache and write buffer manager, and
- * closes with the tablet.
+ * The deletion vector state of a primary key bucket on its leader: the pending deletes that each KV
+ * flush writes to a local RocksDB. The RocksDB lives in the KV tablet's directory, shares the KV
+ * tablet's block cache and write buffer manager, and closes with the tablet.
  */
 @Internal
 public final class DeletionVectorManager implements Closeable {
@@ -42,56 +42,40 @@ public final class DeletionVectorManager implements Closeable {
     // the directory of the bucket's deletion vector state in its KV tablet's directory
     private static final String DIR_NAME = "deletion-vectors";
 
-    private final ChangeHandOff handOff;
     private final PendingDeletesStore pendingDeletesStore;
     private final PendingDeletes pendingDeletes;
 
-    private DeletionVectorManager(ChangeHandOff handOff, PendingDeletesStore pendingDeletesStore) {
-        this.handOff = handOff;
+    private DeletionVectorManager(PendingDeletesStore pendingDeletesStore) {
         this.pendingDeletesStore = pendingDeletesStore;
         this.pendingDeletes = new PendingDeletes(pendingDeletesStore);
     }
 
     /**
-     * Opens the deletion vector state of {@code tableBucket} in its KV tablet's directory, using
-     * the KV tablet's block cache and write buffer manager if given.
+     * Opens the deletion vector state of a bucket in its KV tablet's directory, using the KV
+     * tablet's block cache and write buffer manager if given.
      */
     public static DeletionVectorManager open(
             File kvTabletDir,
-            TableBucket tableBucket,
             @Nullable Cache blockCache,
             @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
         File dir = new File(kvTabletDir, DIR_NAME);
-        PendingDeletesStore pendingDeletesStore =
-                PendingDeletesStore.open(
-                        new File(dir, "pending-deletes"), blockCache, writeBufferManager);
         return new DeletionVectorManager(
-                new ChangeHandOff(tableBucket, ChangeHandOff.OVERFLOW_THRESHOLD),
-                pendingDeletesStore);
+                PendingDeletesStore.open(
+                        new File(dir, "pending-deletes"), blockCache, writeBufferManager));
     }
 
     /**
-     * Hands over the key changes of a KV batch appended to the log, which moved the log end to
-     * {@code logEnd}. {@code changes} may be empty. Never waits.
+     * Writes the updates and deletes among {@code entries}, which a KV flush is about to write, to
+     * the pending deletes, with the versions they supersede. Entries whose superseded version is
+     * not tracked, such as inserts, are left out. Writing the same entries again, as a retried
+     * flush does, changes nothing.
      *
-     * @param changes the batch's changes in log order; the caller must not change the list
-     *     afterwards
+     * @throws StorageBackpressureException if RocksDB would delay or stall the write; nothing is
+     *     written, and the flush is retried
      */
-    public void handOver(List<KeyChange> changes, long logEnd) {
-        handOff.add(changes, logEnd);
-    }
-
-    /**
-     * Reports that the changes of a batch appended to the log could not be handed over. They are
-     * read from the log instead.
-     */
-    public void handOffFailed(Throwable cause) {
-        handOff.fail(cause);
-    }
-
-    ChangeHandOff handOff() {
-        return handOff;
+    public void writePendingDeletes(List<KvEntry> entries) throws IOException {
+        pendingDeletes.write(entries);
     }
 
     PendingDeletes pendingDeletes() {

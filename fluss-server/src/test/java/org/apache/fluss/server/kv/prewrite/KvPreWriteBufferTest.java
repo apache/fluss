@@ -370,12 +370,13 @@ class KvPreWriteBufferTest {
 
     private static void bufferUpdate(
             KvPreWriteBuffer kvPreWriteBuffer, String key, String value, int elementCount) {
-        kvPreWriteBuffer.update(toKey(key), value.getBytes(), elementCount);
+        kvPreWriteBuffer.update(
+                toKey(key), value.getBytes(), elementCount, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
     }
 
     private static void bufferDelete(
             KvPreWriteBuffer kvPreWriteBuffer, String key, int elementCount) {
-        kvPreWriteBuffer.delete(toKey(key), elementCount);
+        kvPreWriteBuffer.delete(toKey(key), elementCount, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
     }
 
     @Test

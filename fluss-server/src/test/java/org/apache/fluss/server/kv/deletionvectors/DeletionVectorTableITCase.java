@@ -46,8 +46,8 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -64,7 +64,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /**
  * Tests the leaders of a table with deletion vectors. Values keep their version offsets through a
- * KV snapshot and a leader change, a new leader's changes name the superseded versions taken from
+ * KV snapshot and a leader change, a new leader's changes record the versions they supersede from
  * the restored values, and lookups return the plain values.
  */
 class DeletionVectorTableITCase {
@@ -112,13 +112,7 @@ class DeletionVectorTableITCase {
         KvTablet kv = replica.getKvTablet();
         assertThat(kv.getKvValueLayout()).isSameAs(KvValueLayout.TAGGED);
         assertVersions(replica, 4L, null, 2L);
-        assertThat(changes(kv))
-                .containsExactly(
-                        "k1@0 insert",
-                        "k2@1 insert",
-                        "k3@2 insert",
-                        "k1@4 supersedes 0",
-                        "k2@5 supersedes 1");
+        assertThat(pendingDeletes(kv)).containsExactly("k1@4 supersedes 0", "k2@5 supersedes 1");
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
 
         // only in the log after the snapshot: k3 updated (-U at 6, +U at 7), k4 inserted at 8
@@ -143,9 +137,9 @@ class DeletionVectorTableITCase {
             // k1's update (-U at 9, +U at 10) supersedes its version 4 from the KV snapshot.
             // k4's update (-U at 11, +U at 12) supersedes its version 8 from the replayed log.
             put(newGateway, tableId, upsert(1, "a3"), upsert(4, "d2"));
-            assertThat(changes(restored))
-                    .containsExactly("k1@10 supersedes 4", "k4@12 supersedes 8");
             assertVersions(newReplica, 10L, null, 7L, 12L);
+            assertThat(pendingDeletes(restored))
+                    .containsExactly("k1@10 supersedes 4", "k4@12 supersedes 8");
             assertLookups(newGateway, tableId, "a3", null, "c2", "d2");
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(leader);
@@ -217,22 +211,13 @@ class DeletionVectorTableITCase {
     }
 
     /**
-     * Returns the changes handed over by the write path since the last call, as {@link
-     * DeletionVectorsTestUtils#describe(String, KeyChange)} describes them.
+     * Returns the pending deletes the KV flushes of {@code kv} wrote, as {@link
+     * DeletionVectorsTestUtils#describe} describes them. {@link #assertVersions} waits for the
+     * flushes first.
      */
-    private List<String> changes(KvTablet kv) {
-        List<String> changes = new ArrayList<>();
-        kv.getDeletionVectorManager()
-                .handOff()
-                .drain(
-                        batch -> {
-                            for (KeyChange change : batch.changes) {
-                                changes.add(
-                                        DeletionVectorsTestUtils.describe(
-                                                "k" + keyIndex(change.getKey()), change));
-                            }
-                        });
-        return changes;
+    private List<String> pendingDeletes(KvTablet kv) throws IOException {
+        return DeletionVectorsTestUtils.stored(
+                kv.getDeletionVectorManager().pendingDeletesStore(), key -> "k" + keyIndex(key));
     }
 
     /** Asserts that a lookup of each key returns its plain value, or nothing. */

@@ -148,18 +148,25 @@ public final class KvStateAccessor {
         preWriteBuffer.insert(key, value, logOffset);
     }
 
-    /** Adds an update mutation to the prewrite buffer. */
-    public void update(Key key, @Nullable byte[] value, long logOffset) {
+    /**
+     * Adds an update mutation to the prewrite buffer, with the version offset of the value it
+     * replaces, or {@link KvPreWriteBuffer#NO_SUPERSEDED_VERSION} if it is not tracked.
+     */
+    public void update(
+            Key key, @Nullable byte[] value, long logOffset, long supersededVersionOffset) {
         if (historicalPartition) {
             checkNotNull(value, "Historical KV update value must not be null");
             checkArgument(value.length > 0, "Historical KV update value must not be empty");
         }
-        preWriteBuffer.update(key, value, logOffset);
+        preWriteBuffer.update(key, value, logOffset, supersededVersionOffset);
     }
 
-    /** Adds a delete mutation to the prewrite buffer. */
-    public void delete(Key key, long logOffset) {
-        preWriteBuffer.delete(key, logOffset);
+    /**
+     * Adds a delete mutation to the prewrite buffer, with the version offset of the value it
+     * removes, or {@link KvPreWriteBuffer#NO_SUPERSEDED_VERSION} if it is not tracked.
+     */
+    public void delete(Key key, long logOffset, long supersededVersionOffset) {
+        preWriteBuffer.delete(key, logOffset, supersededVersionOffset);
     }
 
     /** Writes or deletes (when value is null) system state without changing business rowCount. */

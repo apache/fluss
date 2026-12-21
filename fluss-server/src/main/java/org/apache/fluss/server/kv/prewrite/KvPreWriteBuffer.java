@@ -89,6 +89,12 @@ import static org.apache.fluss.utils.UnsafeUtils.BYTE_ARRAY_BASE_OFFSET;
 @NotThreadSafe
 public class KvPreWriteBuffer {
 
+    /**
+     * The superseded version offset of an entry whose superseded version is not tracked: an insert,
+     * a write to a table without deletion vectors, or an entry replayed by recovery.
+     */
+    public static final long NO_SUPERSEDED_VERSION = -1L;
+
     // a mapping from the key to the kv-entry
     private final Map<Key, KvEntry> kvEntryMap = new HashMap<>();
 
@@ -131,9 +137,11 @@ public class KvPreWriteBuffer {
      * Delete a key-value pair with the given key.
      *
      * @param logSequenceNumber the log sequence number for the delete operation
+     * @param supersededVersionOffset the version offset of the value the delete removes, or {@link
+     *     #NO_SUPERSEDED_VERSION} if it is not tracked
      */
-    public void delete(Key key, long logSequenceNumber) {
-        doPut(ChangeType.DELETE, key, Value.of(null), logSequenceNumber);
+    public void delete(Key key, long logSequenceNumber, long supersededVersionOffset) {
+        doPut(ChangeType.DELETE, key, Value.of(null), logSequenceNumber, supersededVersionOffset);
     }
 
     /**
@@ -142,16 +150,24 @@ public class KvPreWriteBuffer {
      * @param logSequenceNumber the log sequence number for the put operation
      */
     public void insert(Key key, byte[] value, long logSequenceNumber) {
-        doPut(ChangeType.INSERT, key, Value.of(value), logSequenceNumber);
+        doPut(ChangeType.INSERT, key, Value.of(value), logSequenceNumber, NO_SUPERSEDED_VERSION);
     }
 
     /**
      * Put a key-value pair.
      *
      * @param logSequenceNumber the log sequence number for the put operation
+     * @param supersededVersionOffset the version offset of the value the update replaces, or {@link
+     *     #NO_SUPERSEDED_VERSION} if it is not tracked
      */
-    public void update(Key key, @Nullable byte[] value, long logSequenceNumber) {
-        doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), logSequenceNumber);
+    public void update(
+            Key key, @Nullable byte[] value, long logSequenceNumber, long supersededVersionOffset) {
+        doPut(
+                ChangeType.UPDATE_AFTER,
+                key,
+                Value.of(value),
+                logSequenceNumber,
+                supersededVersionOffset);
     }
 
     /**
@@ -159,10 +175,11 @@ public class KvPreWriteBuffer {
      */
     public void putSystemRecord(Key key, @Nullable byte[] value, long lsn) {
         // System records never affect business row count, matching UPDATE_AFTER's zero delta.
-        doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), lsn);
+        doPut(ChangeType.UPDATE_AFTER, key, Value.of(value), lsn, NO_SUPERSEDED_VERSION);
     }
 
-    private void doPut(ChangeType changeType, Key key, Value value, long lsn) {
+    private void doPut(
+            ChangeType changeType, Key key, Value value, long lsn, long supersededVersionOffset) {
         if (maxLogSequenceNumber >= lsn) {
             throw new IllegalArgumentException(
                     "The log sequence number must be non-decreasing. "
@@ -177,9 +194,8 @@ public class KvPreWriteBuffer {
                 kvEntryMap.compute(
                         key,
                         (k, v) ->
-                                v == null
-                                        ? KvEntry.of(changeType, key, value, lsn)
-                                        : KvEntry.of(changeType, key, value, lsn, v));
+                                new KvEntry(
+                                        changeType, key, value, lsn, supersededVersionOffset, v));
         // link the previous version forward to the new entry, so each version knows its
         // successor and completeFlush can detach it in constant time
         if (kvEntry.previousEntry != null) {
@@ -388,6 +404,8 @@ public class KvPreWriteBuffer {
         private final Key key;
         private final Value value;
         private final long logSequenceNumber;
+        // the version offset of the value this entry replaces or removes, if it is tracked
+        private final long supersededVersionOffset;
         private boolean endOfWalBatch;
 
         // the previous mapped value in the buffer before this key-value put; null once the
@@ -401,7 +419,7 @@ public class KvPreWriteBuffer {
         private EntryState state = EntryState.ACTIVE;
 
         public static KvEntry of(ChangeType changeType, Key key, Value value, long sequenceNumber) {
-            return new KvEntry(changeType, key, value, sequenceNumber, null);
+            return new KvEntry(changeType, key, value, sequenceNumber, NO_SUPERSEDED_VERSION, null);
         }
 
         public static KvEntry of(
@@ -410,7 +428,8 @@ public class KvPreWriteBuffer {
                 Value value,
                 long sequenceNumber,
                 KvEntry previousEntry) {
-            return new KvEntry(changeType, key, value, sequenceNumber, previousEntry);
+            return new KvEntry(
+                    changeType, key, value, sequenceNumber, NO_SUPERSEDED_VERSION, previousEntry);
         }
 
         private KvEntry(
@@ -418,11 +437,13 @@ public class KvPreWriteBuffer {
                 Key key,
                 Value value,
                 long logSequenceNumber,
+                long supersededVersionOffset,
                 @Nullable KvEntry previousEntry) {
             this.changeType = changeType;
             this.key = key;
             this.value = value;
             this.logSequenceNumber = logSequenceNumber;
+            this.supersededVersionOffset = supersededVersionOffset;
             this.previousEntry = previousEntry;
         }
 
@@ -441,6 +462,14 @@ public class KvPreWriteBuffer {
         /** Returns the WAL offset that produced this mutation. */
         public long getLogSequenceNumber() {
             return logSequenceNumber;
+        }
+
+        /**
+         * Returns the version offset of the value this entry replaces or removes, or {@link
+         * #NO_SUPERSEDED_VERSION} if it is not tracked.
+         */
+        public long getSupersededVersionOffset() {
+            return supersededVersionOffset;
         }
 
         @VisibleForTesting

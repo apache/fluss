@@ -17,30 +17,45 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.function.Function;
+
 /** Helpers for tests of the deletion vector state of primary key buckets. */
 final class DeletionVectorsTestUtils {
 
     private DeletionVectorsTestUtils() {}
 
     /**
-     * Describes a change as {@code key@offset insert}, or as {@code key@offset supersedes v}, where
-     * v is the offset of the version it supersedes, or {@code unknown}.
+     * Returns the pending deletes in {@code store} in offset order, as {@link #describe} describes
+     * them, with each key named by {@code keyName}. It reads them a few at a time.
      */
-    static String describe(String key, KeyChange change) {
-        return change.isInsert()
-                ? key + "@" + change.getRecordOffset() + " insert"
-                : describe(key, change.getRecordOffset(), change.getSupersededVersionOffset());
+    static List<String> stored(PendingDeletesStore store, Function<byte[], String> keyName)
+            throws IOException {
+        List<String> stored = new ArrayList<>();
+        try (PendingDeletesStore.Cursor cursor = store.cursor(0, Long.MAX_VALUE)) {
+            boolean more;
+            do {
+                more =
+                        cursor.next(
+                                3,
+                                (offset, supersededVersionOffset, key) ->
+                                        stored.add(
+                                                describe(
+                                                        keyName.apply(key),
+                                                        offset,
+                                                        supersededVersionOffset)));
+            } while (more);
+        }
+        return stored;
     }
 
     /**
-     * Describes an update or delete of {@code key} at {@code offset} that supersedes the version at
-     * {@code supersededOffset}, which is negative if the version is unknown.
+     * Describes an update or delete of {@code key} at {@code offset} as {@code key@offset
+     * supersedes v}, where v is the version offset of the value it supersedes.
      */
-    static String describe(String key, long offset, long supersededOffset) {
-        return key
-                + "@"
-                + offset
-                + " supersedes "
-                + (supersededOffset < 0 ? "unknown" : String.valueOf(supersededOffset));
+    static String describe(String key, long offset, long supersededVersionOffset) {
+        return key + "@" + offset + " supersedes " + supersededVersionOffset;
     }
 }

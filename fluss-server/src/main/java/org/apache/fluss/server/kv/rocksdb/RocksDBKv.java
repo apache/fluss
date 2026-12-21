@@ -640,10 +640,9 @@ public class RocksDBKv implements AutoCloseable {
 
     /**
      * Latches the no-slowdown rejection state after RocksDB rejects a flush. Invoked by the
-     * rejection callback of {@link #newNoSlowdownWriteBatch}; public visibility is for tests in
-     * other packages.
+     * rejection callback of {@link #newNoSlowdownWriteBatch}, and when the RocksDB of the bucket's
+     * pending deletes rejects its part of the flush.
      */
-    @VisibleForTesting
     public void recordWriteRejected() {
         writeRejected = true;
     }

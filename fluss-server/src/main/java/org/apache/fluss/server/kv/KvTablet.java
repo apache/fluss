@@ -328,7 +328,7 @@ public final class KvTablet {
                         skipUnchangedUpsert,
                         keyLayout,
                         kvValueLayout,
-                        deletionVectorManager);
+                        deletionVectorManager != null);
         this.rocksDBStatistics = rocksDBStatistics;
         this.deletionVectorManager = deletionVectorManager;
         this.autoIncrementManager = autoIncrementManager;
@@ -650,13 +650,10 @@ public final class KvTablet {
         DeletionVectorManager deletionVectorManager = null;
         if (deletionVectors) {
             try {
-                // the KV's cache and write buffer manager, the managed ones under managed memory
+                // shares the KV's block cache and write buffer manager
                 deletionVectorManager =
                         DeletionVectorManager.open(
-                                kvTabletDir,
-                                tableBucket,
-                                kv.getBlockCache(),
-                                kv.getWriteBufferManager());
+                                kvTabletDir, kv.getBlockCache(), kv.getWriteBufferManager());
             } catch (Throwable t) {
                 // the tablet wasn't created, so its RocksDB must not keep the directory locked
                 IOUtils.closeQuietly(kv);
@@ -1297,6 +1294,16 @@ public final class KvTablet {
                 KvBatchWriter kvBatchWriter = createNoSlowdownKvBatchWriter()) {
             while (nextSegment < segments.size()) {
                 PreparedFlush segment = segments.get(nextSegment);
+                if (deletionVectorManager != null) {
+                    // before the KV write, so they are in place before the high watermark moves
+                    // past them
+                    try {
+                        deletionVectorManager.writePendingDeletes(segment.entries());
+                    } catch (StorageBackpressureException e) {
+                        rocksDBKv.recordWriteRejected();
+                        throw e;
+                    }
+                }
                 for (KvPreWriteBuffer.KvEntry entry : segment.entries()) {
                     KvPreWriteBuffer.Value value = entry.getValue();
                     if (value.get() == null) {
@@ -1452,14 +1459,16 @@ public final class KvTablet {
             @Nullable byte[] value,
             long logOffset) {
         KvPreWriteBuffer.Key stateKey = KvPreWriteBuffer.Key.of(key);
+        // a replayed entry's superseded version is not tracked, so it writes no pending delete
+        long superseded = KvPreWriteBuffer.NO_SUPERSEDED_VERSION;
         if (namespace != KvNamespace.DATA) {
             kvStateAccessor.putSystemRecord(stateKey, value, logOffset);
         } else if (changeType == ChangeType.DELETE && value == null) {
-            kvStateAccessor.delete(stateKey, logOffset);
+            kvStateAccessor.delete(stateKey, logOffset, superseded);
         } else if (changeType == ChangeType.INSERT && value != null) {
             kvStateAccessor.insert(stateKey, value, logOffset);
         } else if (changeType == ChangeType.UPDATE_AFTER && value != null) {
-            kvStateAccessor.update(stateKey, value, logOffset);
+            kvStateAccessor.update(stateKey, value, logOffset, superseded);
         } else {
             throw new IllegalArgumentException(
                     "Unsupported change type for putToPreWriteBuffer: " + changeType);
