@@ -47,6 +47,16 @@ public interface OffsetsInitializer extends Serializable {
             BucketOffsetsRetriever bucketOffsetsRetriever);
 
     /**
+     * Initializes buckets with the identity discovered by the source. Initializers that only need
+     * the partition name keep their existing lookup.
+     */
+    default Map<Integer, Long> getBucketOffsets(
+            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
+        return getBucketOffsets(
+                context.getPartitionName(), context.getBuckets(), bucketOffsetsRetriever);
+    }
+
+    /**
      * An interface that provides necessary information to the {@link OffsetsInitializer} to get the
      * initial offsets of the fluss buckets.
      */
@@ -74,6 +84,12 @@ public interface OffsetsInitializer extends Serializable {
          */
         Map<Integer, Long> committedOffsets(
                 String groupId, @Nullable String partitionName, Collection<Integer> buckets);
+
+        /** Fetches committed offsets for the discovered buckets, using their IDs if supported. */
+        default Map<Integer, Long> committedOffsets(
+                String groupId, OffsetInitializationContext context) {
+            return committedOffsets(groupId, context.getPartitionName(), context.getBuckets());
+        }
     }
 
     // --------------- factory methods ---------------

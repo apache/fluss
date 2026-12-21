@@ -18,6 +18,7 @@
 package org.apache.fluss.client.admin;
 
 import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
@@ -28,6 +29,7 @@ import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -41,6 +43,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -180,6 +183,32 @@ class ConsumerGroupAdminITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testCommittedOffsetsByPartitionName() throws Exception {
+        TablePath path = new TestTableNames().tablePath("test_db", "offsets_by_name");
+        long tableId = createTable(path, DATA1_PARTITIONED_TABLE_DESCRIPTOR, true);
+        Map.Entry<String, Long> partition =
+                FLUSS_CLUSTER_EXTENSION
+                        .waitUntilPartitionAllReady(path)
+                        .entrySet()
+                        .iterator()
+                        .next();
+        String groupId = uniqueGroupId("by-name");
+        TableBucket bucket = new TableBucket(tableId, partition.getValue(), 0);
+        admin.alterConsumerGroupOffsets(
+                        groupId, Collections.singletonMap(bucket, new OffsetMetadata(13L)))
+                .all()
+                .get();
+
+        OffsetsInitializer initializer = OffsetsInitializer.committed(groupId);
+        OffsetsInitializer.BucketOffsetsRetriever retriever =
+                new BucketOffsetsRetrieverImpl(admin, path);
+        assertThat(
+                        initializer.getBucketOffsets(
+                                partition.getKey(), Collections.singleton(0), retriever))
+                .containsEntry(0, 13L);
+    }
+
+    @Test
     void testCommittedOffsetsUseDiscoveredIdsWithoutTableLookup() throws Exception {
         String groupId = uniqueGroupId("discovered-ids");
         Map<TableBucket, OffsetMetadata> offsets = new HashMap<>();
@@ -190,19 +219,20 @@ class ConsumerGroupAdminITCase extends ClientToServerITCaseBase {
 
         // No table exists at this path. Each lookup must use its own discovery result, even
         // if a later discovery sees the same partition name with a different ID.
-        BucketOffsetsRetrieverImpl retriever =
+        OffsetsInitializer.BucketOffsetsRetriever retriever =
                 new BucketOffsetsRetrieverImpl(admin, TablePath.of("db", "missing_table"));
-        OffsetsInitializer.BucketOffsetsRetriever first = retriever.forPartition(2L, 10L);
-        OffsetsInitializer.BucketOffsetsRetriever second = retriever.forPartition(2L, 20L);
-        assertThat(first.committedOffsets(groupId, "pt", Collections.singleton(0)))
-                .containsEntry(0, 42L);
-        assertThat(second.committedOffsets(groupId, "pt", Collections.singleton(0)))
-                .containsEntry(0, 7L);
-        assertThat(
-                        retriever
-                                .forPartition(3L, null)
-                                .committedOffsets(groupId, null, Collections.singleton(0)))
-                .containsEntry(0, 15L);
+        OffsetsInitializer initializer = OffsetsInitializer.committed(groupId);
+        OffsetInitializationContext first =
+                new OffsetInitializationContext(2L, 10L, "pt", Collections.singleton(0));
+        OffsetInitializationContext second =
+                new OffsetInitializationContext(2L, 20L, "pt", Collections.singleton(0));
+        OffsetInitializationContext nonPartitioned =
+                new OffsetInitializationContext(3L, null, null, Collections.singleton(0));
+
+        assertThat(initializer.getBucketOffsets(first, retriever)).containsEntry(0, 42L);
+        assertThat(initializer.getBucketOffsets(second, retriever)).containsEntry(0, 7L);
+        assertThat(initializer.getBucketOffsets(nonPartitioned, retriever)).containsEntry(0, 15L);
+        assertThat(initializer.getBucketOffsets(first, retriever)).containsEntry(0, 42L);
     }
 
     @Test

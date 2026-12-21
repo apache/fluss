@@ -22,6 +22,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer.BucketOffsetsRetriever;
 import org.apache.fluss.client.initializer.SnapshotOffsetsInitializer;
@@ -207,7 +208,7 @@ public class FlinkSourceEnumerator
     // Lazily instantiated or mutable fields.
     private Connection connection;
     private Admin flussAdmin;
-    private BucketOffsetsRetrieverImpl bucketOffsetsRetriever;
+    private BucketOffsetsRetriever bucketOffsetsRetriever;
     private TableInfo tableInfo;
 
     // This flag will be marked as true if periodically partition discovery is disabled AND the
@@ -1227,14 +1228,18 @@ public class FlinkSourceEnumerator
         }
 
         if (!bucketsNeedInitOffset.isEmpty()) {
-            BucketOffsetsRetriever retriever =
-                    bucketOffsetsRetriever.forPartition(tableInfo.getTableId(), partitionId);
+            OffsetInitializationContext offsetContext =
+                    new OffsetInitializationContext(
+                            tableInfo.getTableId(),
+                            partitionId,
+                            partitionName,
+                            bucketsNeedInitOffset);
             Map<Integer, Long> startingOffsets =
                     effectiveStartingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, retriever);
+                            offsetContext, bucketOffsetsRetriever);
             Map<Integer, Long> stoppingOffsets =
                     stoppingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, retriever);
+                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
             for (Integer bucketId : bucketsNeedInitOffset) {
                 Long startingOffset = startingOffsets.get(bucketId);
                 Long stoppingOffset = stoppingOffsets.get(bucketId);
@@ -1252,7 +1257,7 @@ public class FlinkSourceEnumerator
                         stoppingOffset);
                 splits.add(
                         new LogSplit(
-                                new TableBucket(tableInfo.getTableId(), partitionId, bucketId),
+                                offsetContext.getTableBucket(bucketId),
                                 partitionName,
                                 startingOffset,
                                 stoppingOffset));
