@@ -19,12 +19,20 @@ package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
+import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.rpc.gateway.CoordinatorGateway;
+import org.apache.fluss.rpc.messages.AlterTableRequest;
+import org.apache.fluss.rpc.messages.AlterTableResponse;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
+import org.apache.fluss.server.coordinator.SchemaUpdate;
+import org.apache.fluss.server.coordinator.TestCoordinatorGateway;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -32,6 +40,7 @@ import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -42,11 +51,14 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeUpdateMetadataRequest;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableSchemaChanges;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -78,18 +90,20 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
                         TABLE_ID, conf.get(ConfigOptions.REMOTE_DATA_DIR), descriptor));
         lakeCatalogLoader = new LakeCatalogDynamicLoader(conf, null, true);
         metadataManager = new MetadataManager(zkClient, conf, lakeCatalogLoader);
-        tableManager =
-                new ConsumerGroupManager(
-                        TABLET_SERVER_ID,
-                        replicaManager,
-                        ConsumerOffsetTableConfig.from(conf),
-                        zkClient,
-                        metadataManager,
-                        serverMetadataCache,
-                        new TabletServerMetadataProvider(
-                                zkClient, metadataManager, serverMetadataCache),
-                        testCoordinatorGateway,
-                        executor);
+        tableManager = newTableManager(testCoordinatorGateway);
+    }
+
+    private ConsumerGroupManager newTableManager(CoordinatorGateway gateway) {
+        return new ConsumerGroupManager(
+                TABLET_SERVER_ID,
+                replicaManager,
+                ConsumerOffsetTableConfig.from(conf),
+                zkClient,
+                metadataManager,
+                serverMetadataCache,
+                new TabletServerMetadataProvider(zkClient, metadataManager, serverMetadataCache),
+                gateway,
+                executor);
     }
 
     @AfterEach
@@ -134,6 +148,79 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
         publishUpdates(
                 new TableMetadata(withTableId(table, DELETED_TABLE_ID), Collections.emptyList()));
         assertThat(tableManager.ensureTableAsync()).isNotDone();
+    }
+
+    @Test
+    void testLegacyReplacementInvalidatesInitializedGeneration() throws Exception {
+        zkClient.registerFirstSchema(
+                SystemTables.CONSUMER_OFFSETS, ConsumerOffsetSchemaTest.legacySchema());
+        TableInfo replacement = metadataManager.getTable(SystemTables.CONSUMER_OFFSETS);
+        TableInfo previous =
+                TableInfo.of(
+                        SystemTables.CONSUMER_OFFSETS,
+                        TABLE_ID - 1,
+                        2,
+                        TableDescriptor.builder(replacement.toTableDescriptor())
+                                .schema(ConsumerOffsetSchema.getTableSchema())
+                                .build(),
+                        replacement.getRemoteDataDir(),
+                        0L,
+                        0L);
+        publishUpdates(new TableMetadata(previous, Collections.emptyList()));
+        assertThat(tableManager.ensureTableAsync()).isCompletedWithValue(previous);
+        publishUpdates(new TableMetadata(replacement, Collections.emptyList()));
+        assertThat(tableManager.ensureTableAsync()).isNotDone();
+    }
+
+    @Test
+    void testConcurrentAlterRequiresPublishedSchemaAndCanRetry() throws Exception {
+        Schema legacy = ConsumerOffsetSchemaTest.legacySchema();
+        int schemaId = zkClient.registerFirstSchema(SystemTables.CONSUMER_OFFSETS, legacy);
+        TableMetadata old =
+                new TableMetadata(
+                        metadataManager.getTable(SystemTables.CONSUMER_OFFSETS),
+                        Collections.emptyList());
+        AtomicBoolean publishWinner = new AtomicBoolean();
+        tableManager =
+                newTableManager(
+                        new TestCoordinatorGateway() {
+                            /** {@inheritDoc} */
+                            @Override
+                            public CompletableFuture<AlterTableResponse> alterTable(
+                                    AlterTableRequest request) {
+                                if (publishWinner.get()) {
+                                    // Another server applies the same append between our read and
+                                    // the RPC error.
+                                    Schema evolved = applyLegacyUpgrade(legacy, request);
+                                    try {
+                                        ConsumerOffsetTableInitializationTest.this.zkClient
+                                                .registerSchema(
+                                                        SystemTables.CONSUMER_OFFSETS,
+                                                        evolved,
+                                                        schemaId + 1);
+                                    } catch (Exception e) {
+                                        throw new AssertionError(e);
+                                    }
+                                }
+                                return FutureUtils.completedExceptionally(
+                                        new InvalidAlterTableException("Duplicate column"));
+                            }
+                        });
+        publishUpdates(old);
+        CompletableFuture<TableInfo> failed = tableManager.ensureTableAsync();
+        executor.triggerAll();
+        assertThatThrownBy(failed::join).hasRootCauseInstanceOf(InvalidAlterTableException.class);
+
+        publishWinner.set(true);
+        CompletableFuture<TableInfo> retried = tableManager.ensureTableAsync();
+        assertThat(tableManager.ensureTableAsync()).isSameAs(retried);
+        executor.triggerAll();
+        assertThat(retried)
+                .succeedsWithin(Duration.ofSeconds(10))
+                .extracting(TableInfo::getSchema)
+                .isEqualTo(ConsumerOffsetSchema.getTableSchema());
+        publishUpdates(old);
+        assertThat(tableManager.ensureTableAsync()).isSameAs(retried);
     }
 
     @Test
@@ -195,6 +282,15 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
         assertThat(retried)
                 .succeedsWithin(Duration.ofSeconds(10))
                 .isEqualTo(metadataManager.getTable(SystemTables.CONSUMER_OFFSETS));
+    }
+
+    private static Schema applyLegacyUpgrade(Schema legacy, AlterTableRequest request) {
+        List<TableChange> changes = toAlterTableSchemaChanges(request);
+        assertThat(changes).hasSize(5);
+        TableChange.AddColumn members = (TableChange.AddColumn) changes.get(4);
+        assertThat(members.getName()).isEqualTo("members");
+        assertThat(members.getDataType()).isEqualTo(ConsumerOffsetSchemaTest.MEMBERS_TYPE);
+        return SchemaUpdate.applySchemaChanges(legacy, changes);
     }
 
     private static TableInfo withTableId(TableInfo info, long tableId) {

@@ -24,21 +24,37 @@ import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericArray;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
+import org.apache.fluss.shaded.guava32.com.google.common.primitives.Ints;
 import org.apache.fluss.types.DataType;
-import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+
+import javax.annotation.Nullable;
 
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.function.Function;
+
+import static org.apache.fluss.types.DataTypes.ARRAY;
+import static org.apache.fluss.types.DataTypes.BIGINT;
+import static org.apache.fluss.types.DataTypes.FIELD;
+import static org.apache.fluss.types.DataTypes.INT;
+import static org.apache.fluss.types.DataTypes.MAP;
+import static org.apache.fluss.types.DataTypes.ROW;
+import static org.apache.fluss.types.DataTypes.STRING;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Schema and encoding helpers for the {@code sys.consumer_offsets} system table. */
 @Internal
@@ -55,7 +71,7 @@ public final class ConsumerOffsetSchema {
     /** Record type for consumer offset commits. */
     public static final int OFFSET_COMMIT_RECORD_TYPE = 1;
 
-    /** Record type reserved for consumer group metadata. */
+    /** Record type for consumer group metadata. */
     public static final int GROUP_METADATA_RECORD_TYPE = 2;
 
     /** Sentinel used for non-partitioned tables because primary-key columns cannot be null. */
@@ -78,6 +94,36 @@ public final class ConsumerOffsetSchema {
 
     private static final List<String> GROUP_LOOKUP_PREFIX_KEYS =
             Collections.unmodifiableList(Arrays.asList(RECORD_TYPE_COLUMN, GROUP_ID_COLUMN));
+
+    private static final RowType BUCKET_SET_TYPE =
+            ROW(
+                    FIELD(PARTITION_ID_COLUMN, BIGINT()),
+                    FIELD("partition_name", STRING()),
+                    FIELD("assigned", ARRAY(INT())),
+                    FIELD("pending_revocation", ARRAY(INT())),
+                    FIELD("target_ids", ARRAY(INT())));
+
+    private static final RowType ASSIGNMENT_TYPE =
+            ROW(
+                    FIELD(TABLE_ID_COLUMN, BIGINT()),
+                    FIELD("table_path", STRING()),
+                    FIELD("bucket_sets", ARRAY(BUCKET_SET_TYPE)));
+
+    private static final RowType MEMBER_TYPE =
+            ROW(
+                    FIELD("member_id", STRING()),
+                    FIELD("instance_id", STRING()),
+                    FIELD("client_id", STRING()),
+                    FIELD("client_host", STRING()),
+                    FIELD("member_epoch", INT()),
+                    FIELD("previous_member_epoch", INT()),
+                    FIELD("member_state", INT()),
+                    FIELD("rebalance_timeout_ms", INT()),
+                    FIELD("server_assignor", STRING()),
+                    FIELD("subscribed_tables", ARRAY(STRING())),
+                    FIELD("bound_table_id", BIGINT()),
+                    FIELD("assignments", ARRAY(ASSIGNMENT_TYPE)),
+                    FIELD("extra", MAP(STRING(), STRING())));
 
     private static final Schema TABLE_SCHEMA = createTableSchema();
     private static final RowType ROW_TYPE = TABLE_SCHEMA.getRowType();
@@ -186,15 +232,48 @@ public final class ConsumerOffsetSchema {
                                 GROUP_METADATA_BUCKET_ID));
     }
 
-    /** Encodes a group metadata row. */
+    /** Encodes the marker for a simple group without assignment state. */
     public CompactedRow encodeGroupMetadataRow(GroupId groupId) {
-        return encodeOffsetRow(
-                GROUP_METADATA_RECORD_TYPE,
-                groupId,
-                GROUP_METADATA_TABLE_ID,
-                null,
-                GROUP_METADATA_BUCKET_ID,
-                new ConsumerOffsetAndMetadata(-1L, null));
+        return encodeGroupMetadataRow(ConsumerGroupMetadataRecord.simple(groupId));
+    }
+
+    /** Encodes one group snapshot in the thread-local row buffer. */
+    public CompactedRow encodeGroupMetadataRow(ConsumerGroupMetadataRecord group) {
+        CompactedRowEncoder encoder =
+                startRow(
+                        GROUP_METADATA_RECORD_TYPE,
+                        group.getGroupId(),
+                        GROUP_METADATA_TABLE_ID,
+                        null,
+                        GROUP_METADATA_BUCKET_ID);
+        encoder.encodeField(5, -1L);
+        encoder.encodeField(6, null);
+        encoder.encodeField(7, group.getGroupEpoch());
+        encoder.encodeField(8, group.getTargetAssignmentEpoch());
+        encoder.encodeField(9, BinaryString.fromString(group.getAssignorName()));
+        encoder.encodeField(10, group.getGroupStateTimestamp());
+        List<PersistedMember> members = group.getMembers();
+        encoder.encodeField(
+                11,
+                members == null ? null : encodeArray(members, ConsumerOffsetSchema::encodeMember));
+        return encoder.finishRow();
+    }
+
+    /** Decodes both legacy seven-column markers and evolved group snapshots. */
+    public static ConsumerGroupMetadataRecord decodeGroupMetadataRow(InternalRow row) {
+        checkArgument(
+                row.getInt(0) == GROUP_METADATA_RECORD_TYPE, "Expected a group metadata row.");
+        int fields = row.getFieldCount();
+        return new ConsumerGroupMetadataRecord(
+                GroupId.of(row.getString(1).toString()),
+                fields <= 7 || row.isNullAt(7) ? null : row.getInt(7),
+                fields <= 8 || row.isNullAt(8) ? null : row.getInt(8),
+                fields <= 9 ? null : nullableString(row, 9),
+                fields <= 10 || row.isNullAt(10) ? null : row.getLong(10),
+                fields <= 11 || row.isNullAt(11)
+                        ? null
+                        : decodeRows(
+                                row.getArray(11), MEMBER_TYPE, ConsumerOffsetSchema::decodeMember));
     }
 
     /** Encodes the complete primary key of an already materialized offset row. */
@@ -208,12 +287,23 @@ public final class ConsumerOffsetSchema {
 
     /** The returned row uses this thread's buffer until its next call to this method. */
     CompactedRow encodeOffsetRow(
-            int recordType,
             GroupId groupId,
             long tableId,
             Long partitionId,
             int bucketId,
             ConsumerOffsetAndMetadata offsetAndMetadata) {
+        CompactedRowEncoder encoder =
+                startRow(OFFSET_COMMIT_RECORD_TYPE, groupId, tableId, partitionId, bucketId);
+        encoder.encodeField(5, offsetAndMetadata.getOffset());
+        encoder.encodeField(6, offsetAndMetadata.getMetadata());
+        for (int i = 7; i < DATA_TYPES.length; i++) {
+            encoder.encodeField(i, null);
+        }
+        return encoder.finishRow();
+    }
+
+    private CompactedRowEncoder startRow(
+            int recordType, GroupId groupId, long tableId, Long partitionId, int bucketId) {
         CompactedRowEncoder encoder = rowEncoder.get();
         encoder.startNewRow();
         encoder.encodeField(0, recordType);
@@ -221,20 +311,132 @@ public final class ConsumerOffsetSchema {
         encoder.encodeField(2, tableId);
         encoder.encodeField(3, partitionId == null ? NON_PARTITIONED_PARTITION_ID : partitionId);
         encoder.encodeField(4, bucketId);
-        encoder.encodeField(5, offsetAndMetadata.getOffset());
-        encoder.encodeField(6, offsetAndMetadata.getMetadata());
-        return encoder.finishRow();
+        return encoder;
+    }
+
+    private static GenericRow encodeMember(PersistedMember member) {
+        return GenericRow.of(
+                BinaryString.fromString(member.getMemberId()),
+                null, // instance_id is reserved for static membership
+                BinaryString.fromString(member.getClientId()),
+                BinaryString.fromString(member.getClientHost()),
+                member.getMemberEpoch(),
+                member.getPreviousMemberEpoch(),
+                member.getMemberState(),
+                member.getRebalanceTimeoutMs(),
+                BinaryString.fromString(member.getServerAssignor()),
+                encodeArray(
+                        member.getSubscribedTables(),
+                        path -> BinaryString.fromString(path.toString())),
+                member.getBoundTableId(),
+                encodeArray(member.getAssignments(), ConsumerOffsetSchema::encodeAssignment),
+                null); // extra is reserved
+    }
+
+    private static PersistedMember decodeMember(InternalRow row) {
+        InternalArray subscriptions = row.getArray(9);
+        ImmutableList.Builder<TablePath> tables = ImmutableList.builder();
+        for (int i = 0; i < subscriptions.size(); i++) {
+            tables.add(decodeTablePath(subscriptions.getString(i)));
+        }
+        return new PersistedMember(
+                row.getString(0).toString(),
+                nullableString(row, 2),
+                nullableString(row, 3),
+                row.getInt(4),
+                row.getInt(5),
+                row.getInt(6),
+                row.getInt(7),
+                nullableString(row, 8),
+                tables.build(),
+                row.isNullAt(10) ? null : row.getLong(10),
+                decodeRows(
+                        row.getArray(11), ASSIGNMENT_TYPE, ConsumerOffsetSchema::decodeAssignment));
+    }
+
+    private static GenericRow encodeAssignment(PersistedTableAssignment assignment) {
+        return GenericRow.of(
+                assignment.getTableId(),
+                BinaryString.fromString(assignment.getTablePath().toString()),
+                encodeArray(assignment.getBucketSets(), ConsumerOffsetSchema::encodeBucketSet));
+    }
+
+    private static PersistedTableAssignment decodeAssignment(InternalRow row) {
+        return new PersistedTableAssignment(
+                row.getLong(0),
+                decodeTablePath(row.getString(1)),
+                decodeRows(
+                        row.getArray(2), BUCKET_SET_TYPE, ConsumerOffsetSchema::decodeBucketSet));
+    }
+
+    private static GenericRow encodeBucketSet(PersistedBucketSet buckets) {
+        return GenericRow.of(
+                buckets.getPartitionId(),
+                BinaryString.fromString(buckets.getPartitionName()),
+                new GenericArray(Ints.toArray(buckets.getAssigned())),
+                new GenericArray(Ints.toArray(buckets.getPendingRevocation())),
+                buckets.getTargetIds().equals(buckets.getAssigned())
+                        ? null
+                        : new GenericArray(Ints.toArray(buckets.getTargetIds())));
+    }
+
+    private static PersistedBucketSet decodeBucketSet(InternalRow row) {
+        List<Integer> assigned = Ints.asList(row.getArray(2).toIntArray());
+        // A null target shares the current assignment. An empty array revokes all buckets.
+        return new PersistedBucketSet(
+                row.getLong(0),
+                nullableString(row, 1),
+                assigned,
+                Ints.asList(row.getArray(3).toIntArray()),
+                row.isNullAt(4) ? assigned : Ints.asList(row.getArray(4).toIntArray()));
+    }
+
+    private static <T> GenericArray encodeArray(List<T> values, Function<T, ?> encoder) {
+        Object[] elements = new Object[values.size()];
+        for (int i = 0; i < elements.length; i++) {
+            elements[i] = encoder.apply(values.get(i));
+        }
+        return new GenericArray(elements);
+    }
+
+    private static <T> List<T> decodeRows(
+            InternalArray array, RowType type, Function<InternalRow, T> decoder) {
+        ImmutableList.Builder<T> values = ImmutableList.builder();
+        for (int i = 0; i < array.size(); i++) {
+            values.add(decoder.apply(array.getRow(i, type.getFieldCount())));
+        }
+        return values.build();
+    }
+
+    private static TablePath decodeTablePath(BinaryString value) {
+        String path = value.toString();
+        int dot = path.indexOf('.');
+        checkArgument(
+                dot > 0 && dot < path.length() - 1 && dot == path.lastIndexOf('.'),
+                "Expected a fully qualified table path, got %s",
+                path);
+        return TablePath.of(path.substring(0, dot), path.substring(dot + 1));
+    }
+
+    @Nullable
+    private static String nullableString(InternalRow row, int pos) {
+        return row.isNullAt(pos) ? null : row.getString(pos).toString();
     }
 
     private static Schema createTableSchema() {
         return Schema.newBuilder()
-                .column(RECORD_TYPE_COLUMN, DataTypes.INT())
-                .column(GROUP_ID_COLUMN, DataTypes.STRING())
-                .column(TABLE_ID_COLUMN, DataTypes.BIGINT())
-                .column(PARTITION_ID_COLUMN, DataTypes.BIGINT())
-                .column(BUCKET_ID_COLUMN, DataTypes.INT())
-                .column(OFFSET_COLUMN, DataTypes.BIGINT())
-                .column(METADATA_COLUMN, DataTypes.STRING())
+                .column(RECORD_TYPE_COLUMN, INT())
+                .column(GROUP_ID_COLUMN, STRING())
+                .column(TABLE_ID_COLUMN, BIGINT())
+                .column(PARTITION_ID_COLUMN, BIGINT())
+                .column(BUCKET_ID_COLUMN, INT())
+                .column(OFFSET_COLUMN, BIGINT())
+                .column(METADATA_COLUMN, STRING())
+                .column("group_epoch", INT())
+                .column("target_assignment_epoch", INT())
+                .column("assignor_name", STRING())
+                .column("group_state_timestamp", BIGINT())
+                .column("members", ARRAY(MEMBER_TYPE))
                 .primaryKey(PRIMARY_KEYS)
                 .build();
     }

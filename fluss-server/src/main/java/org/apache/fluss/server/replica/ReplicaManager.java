@@ -126,6 +126,7 @@ import org.apache.fluss.server.replica.fetcher.ReplicaFetcherManager;
 import org.apache.fluss.server.replica.historical.HistoricalPartitionManager;
 import org.apache.fluss.server.storage.DiskUsageMonitor;
 import org.apache.fluss.server.storage.LocalDiskManager;
+import org.apache.fluss.server.utils.AsyncListenerRegistry;
 import org.apache.fluss.server.utils.FatalErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
@@ -213,6 +214,8 @@ public class ReplicaManager implements ServerReconfigurable {
     private final ExecutorService ioExecutor;
     private final ProjectionPushdownCache projectionsCache = new ProjectionPushdownCache();
     private final Lock replicaStateChangeLock = new ReentrantLock();
+    private final AsyncListenerRegistry<ReplicaLeadershipListener> leadershipListeners =
+            new AsyncListenerRegistry<>(replicaStateChangeLock);
 
     /**
      * delayed write operation manager is used to manage the delayed write operation, which is
@@ -613,10 +616,17 @@ public class ReplicaManager implements ServerReconfigurable {
         return remoteLogManager.getRemoteLogSize();
     }
 
-    /**
-     * Receive a request to make these replicas to become leader or follower, if the replica doesn't
-     * exist, we will create it.
-     */
+    /** Registers a listener for subsequent local replica transitions. */
+    public void registerReplicaLeadershipListener(ReplicaLeadershipListener listener) {
+        leadershipListeners.register(listener);
+    }
+
+    /** Stops new notifications to the listener. Queued callbacks may still run. */
+    public void unregisterReplicaLeadershipListener(ReplicaLeadershipListener listener) {
+        leadershipListeners.unregister(listener);
+    }
+
+    /** Creates missing replicas and applies the requested leader and follower transitions. */
     public void becomeLeaderOrFollower(
             int requestCoordinatorEpoch,
             List<NotifyLeaderAndIsrData> notifyLeaderAndIsrDataList,
@@ -1455,6 +1465,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                                     data.isDeleteRemote(),
                                                     deletedTableIds,
                                                     deletedPartitionIds));
+                                    leadershipListeners.enqueue(
+                                            listener -> listener.onStopReplica(tb));
                                     if (deletingHistoricalPartition) {
                                         deletedHistoricalPartitionTableIds.add(tb.getTableId());
                                     }
@@ -1577,14 +1589,6 @@ public class ReplicaManager implements ServerReconfigurable {
         lakeBucketOffset.getMaxTimestamp().ifPresent(logTablet::updateLakeMaxTimestamp);
     }
 
-    /**
-     * Make the current server to become leader for a given set of replicas by:
-     *
-     * <pre>
-     *     1. Stop fetchers for these replicas
-     *     2. Make these replicas to the leader
-     * </pre>
-     */
     private void makeLeaders(
             List<NotifyLeaderAndIsrData> replicasToBeLeader,
             Map<TableBucket, NotifyLeaderAndIsrResultForBucket> result) {
@@ -1612,10 +1616,11 @@ public class ReplicaManager implements ServerReconfigurable {
                 }
                 // An import always advances the leader epoch. Observe that publication before
                 // reading its recovery snapshot on this ZooKeeper session.
+                boolean activate = replica.requiresLeaderActivation(data.getLeaderEpoch());
                 if (replica.isKvTable()
                         && !replica.isHistoricalPartition()
                         && data.getLeaderEpoch() > LeaderAndIsr.INITIAL_LEADER_EPOCH
-                        && replica.requiresLeaderActivation(data.getLeaderEpoch())
+                        && activate
                         && !zkClient.getLeaderAndIsr(tb)
                                 .filter(role -> role.leaderEpoch() >= data.getLeaderEpoch())
                                 .isPresent()) {
@@ -1626,11 +1631,13 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + tb);
                 }
                 Map<String, IndexTableInfo> indexes = Collections.emptyMap();
-                if (replica.hasIndexes()
-                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
+                if (replica.hasIndexes() && activate) {
                     indexes = activationTables.getOrLoadIndexes(replica.getTableInfo());
                 }
                 replica.makeLeader(data, indexes);
+                if (activate) {
+                    leadershipListeners.enqueue(listener -> listener.onBecomeLeader(tb));
+                }
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
@@ -1701,6 +1708,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 Replica replica = getReplicaOrException(data.getTableBucket());
                 if (replica.makeFollower(data)) {
                     replicasBecomeFollower.add(replica);
+                    leadershipListeners.enqueue(listener -> listener.onBecomeFollower(tb));
                     scannerManager.closeScannersForBucket(tb);
                 }
                 // stop the remote log tiering tasks for followers
