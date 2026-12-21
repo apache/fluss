@@ -18,17 +18,12 @@
 package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.metadata.GroupId;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.TestingSchemaGetter;
-import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.compacted.CompactedRow;
-import org.apache.fluss.row.encode.CompactedRowEncoder;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
-import org.apache.fluss.types.DataType;
-import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.ByteArraySlice;
 
 import org.junit.jupiter.api.Test;
@@ -38,6 +33,7 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for the consumer-offset fetch path. */
@@ -93,9 +89,16 @@ class ConsumerGroupManagerFetchTest {
         Map<TableBucket, ConsumerOffsetAndMetadata> offsets = new LinkedHashMap<>();
         ConsumerGroupManager.populateAllOffsets(
                 Arrays.asList(
-                        ByteArraySlice.wrap(encodedOffset(groupId, oldBucket, 10L, "old")),
                         ByteArraySlice.wrap(
-                                encodedEvolvedOffset(groupId, newBucket, 20L, "new", "extra"))),
+                                ValueEncoder.encodeValue(
+                                        OLD_SCHEMA_ID,
+                                        compactedRow(
+                                                ConsumerOffsetSchemaTest.legacySchema()
+                                                        .getRowType(),
+                                                new Object[] {
+                                                    1, groupId, 10L, -1L, 0, 10L, "old"
+                                                }))),
+                        ByteArraySlice.wrap(encodedOffset(groupId, newBucket, 20L, "new"))),
                 valueDecoder(),
                 offsets);
 
@@ -108,16 +111,10 @@ class ConsumerGroupManagerFetchTest {
 
     private static ValueDecoder valueDecoder() {
         TestingSchemaGetter schemaGetter =
-                new TestingSchemaGetter(OLD_SCHEMA_ID, ConsumerOffsetSchema.getTableSchema());
-        schemaGetter.updateLatestSchemaInfo(new SchemaInfo(evolvedSchema(), NEW_SCHEMA_ID));
+                new TestingSchemaGetter(OLD_SCHEMA_ID, ConsumerOffsetSchemaTest.legacySchema());
+        schemaGetter.updateLatestSchemaInfo(
+                new SchemaInfo(ConsumerOffsetSchema.getTableSchema(), NEW_SCHEMA_ID));
         return ConsumerOffsetSchema.createValueDecoder(schemaGetter);
-    }
-
-    private static Schema evolvedSchema() {
-        return Schema.newBuilder()
-                .fromSchema(ConsumerOffsetSchema.getTableSchema())
-                .column("extra", DataTypes.STRING())
-                .build();
     }
 
     private static byte[] encodedOffset(
@@ -125,34 +122,11 @@ class ConsumerGroupManagerFetchTest {
         CompactedRow row =
                 new ConsumerOffsetSchema()
                         .encodeOffsetRow(
-                                ConsumerOffsetSchema.OFFSET_COMMIT_RECORD_TYPE,
                                 GroupId.of(groupId),
                                 tableBucket.getTableId(),
                                 tableBucket.getPartitionId(),
                                 tableBucket.getBucket(),
                                 new ConsumerOffsetAndMetadata(offset, metadata));
-        return ValueEncoder.encodeValue(OLD_SCHEMA_ID, row);
-    }
-
-    private static byte[] encodedEvolvedOffset(
-            String groupId, TableBucket tableBucket, long offset, String metadata, String extra) {
-        Schema schema = evolvedSchema();
-        DataType[] fieldTypes = schema.getRowType().getChildren().toArray(new DataType[0]);
-        CompactedRowEncoder encoder = new CompactedRowEncoder(fieldTypes);
-        encoder.startNewRow();
-        encoder.encodeField(0, ConsumerOffsetSchema.OFFSET_COMMIT_RECORD_TYPE);
-        encoder.encodeField(1, BinaryString.fromString(groupId));
-        encoder.encodeField(2, tableBucket.getTableId());
-        encoder.encodeField(
-                3,
-                tableBucket.getPartitionId() == null
-                        ? ConsumerOffsetSchema.NON_PARTITIONED_PARTITION_ID
-                        : tableBucket.getPartitionId());
-        encoder.encodeField(4, tableBucket.getBucket());
-        encoder.encodeField(5, offset);
-        encoder.encodeField(6, BinaryString.fromString(metadata));
-        encoder.encodeField(7, BinaryString.fromString(extra));
-        CompactedRow row = encoder.finishRow();
         return ValueEncoder.encodeValue(NEW_SCHEMA_ID, row);
     }
 }

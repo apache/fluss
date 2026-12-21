@@ -39,6 +39,7 @@ import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFrameworkFactory;
 import org.apache.fluss.shaded.curator5.org.apache.curator.retry.RetryOneTime;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -55,10 +56,14 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
@@ -226,6 +231,158 @@ public class TabletServerMetadataCacheTest {
                                 partitionId2,
                                 initialBucketMetadata,
                                 initialBucketMetadata.size()));
+    }
+
+    @Test
+    void testTableTopologyChanges() throws Exception {
+        BlockingQueue<Tuple2<Set<TablePath>, Set<Long>>> changes = new LinkedBlockingQueue<>();
+        serverMetadataCache.registerMetadataChangeListener(
+                (paths, ids) -> changes.add(Tuple2.of(paths, ids)));
+
+        updateMetadata(tableMetadataList, Collections.emptyList());
+        Tuple2<Set<TablePath>, Set<Long>> created = changes.poll(10, TimeUnit.SECONDS);
+        assertThat(created).isNotNull();
+        assertThat(created.f0).containsExactlyInAnyOrder(DATA1_TABLE_PATH, partitionedTablePath);
+        assertThat(created.f1).containsExactlyInAnyOrder(DATA1_TABLE_ID, partitionTableId);
+        assertThatThrownBy(created.f0::clear).isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(created.f1::clear).isInstanceOf(UnsupportedOperationException.class);
+        Map<Long, TableTopologyMeta> original =
+                serverMetadataCache.getSnapshot().getTableTopologyByTableId();
+        assertThat(original.get(DATA1_TABLE_ID).isPartitioned()).isFalse();
+        assertThat(original.get(partitionTableId).isPartitioned()).isTrue();
+        assertThatThrownBy(original::clear).isInstanceOf(UnsupportedOperationException.class);
+
+        TableInfo expanded =
+                TableInfo.of(
+                        partitionedTablePath,
+                        partitionTableId,
+                        0,
+                        DATA1_PARTITIONED_TABLE_DESCRIPTOR.withBucketCount(6),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        100L,
+                        101L,
+                        1L);
+        pushTable(new TableMetadata(expanded, Collections.emptyList()));
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId);
+        TableTopologyMeta topology =
+                serverMetadataCache.getSnapshot().getTableTopologyByTableId().get(partitionTableId);
+        assertThat(topology.getNumBuckets()).isEqualTo(6);
+        assertThat(topology.getBucketCountEpoch()).isEqualTo(1L);
+        assertThat(original.get(partitionTableId).getNumBuckets()).isEqualTo(3);
+        assertThat(original.get(partitionTableId).getBucketCountEpoch()).isZero();
+
+        // The next event must be the recreation, even after a replay, stale epoch and leader
+        // change.
+        pushTable(new TableMetadata(expanded, Collections.emptyList()));
+        pushTable(tableMetadataList.get(1));
+        pushTable(new TableMetadata(DATA1_TABLE_INFO, changedBucket1BucketMetadata));
+        long replacementId = partitionTableId + 1;
+        TableInfo replacement = partitionTableInfo(replacementId, 0);
+        pushTable(new TableMetadata(replacement, Collections.emptyList()));
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId, replacementId);
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsOnlyKeys(DATA1_TABLE_ID, replacementId);
+
+        pushTable(new TableMetadata(partitionTableInfo, Collections.emptyList(), true));
+        pushTable(new TableMetadata(replacement, Collections.emptyList(), true));
+        assertTopologyChange(changes, partitionedTablePath, replacementId);
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsOnlyKeys(DATA1_TABLE_ID);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPartitionTopologyChanges(boolean deleteById) throws Exception {
+        pushTable(tableMetadataList.get(1));
+        BlockingQueue<Tuple2<Set<TablePath>, Set<Long>>> changes = new LinkedBlockingQueue<>();
+        serverMetadataCache.registerMetadataChangeListener(
+                (paths, ids) -> changes.add(Tuple2.of(paths, ids)));
+        updateMetadata(Collections.emptyList(), partitionMetadataList);
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId);
+
+        PartitionMetadata deletion =
+                new PartitionMetadata(
+                        partitionTableId,
+                        deleteById ? DELETED_PARTITION_NAME : partitionName1,
+                        deleteById ? partitionId1 : DELETED_PARTITION_ID,
+                        Collections.emptyList(),
+                        null);
+        updateMetadata(Collections.emptyList(), Collections.singletonList(deletion));
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId);
+
+        updateMetadata(Collections.emptyList(), Collections.singletonList(deletion));
+        updateMetadata(
+                Collections.emptyList(), Collections.singletonList(partitionMetadataList.get(1)));
+        pushTable(tableMetadataList.get(0));
+        assertTopologyChange(changes, DATA1_TABLE_PATH, DATA1_TABLE_ID);
+    }
+
+    private static void assertTopologyChange(
+            BlockingQueue<Tuple2<Set<TablePath>, Set<Long>>> changes,
+            TablePath path,
+            Long... tableIds)
+            throws InterruptedException {
+        Tuple2<Set<TablePath>, Set<Long>> change = changes.poll(10, TimeUnit.SECONDS);
+        assertThat(change).isNotNull();
+        assertThat(change.f0).containsExactly(path);
+        assertThat(change.f1).containsExactlyInAnyOrder(tableIds);
+    }
+
+    @Test
+    void testCacheAsideTopologyChangesPrecedeCoordinatorUpdates() throws Exception {
+        BlockingQueue<Tuple2<Set<TablePath>, Set<Long>>> changes = new LinkedBlockingQueue<>();
+        serverMetadataCache.registerMetadataChangeListener(
+                (paths, ids) -> changes.add(Tuple2.of(paths, ids)));
+        serverMetadataCache.updateTableMetadata(tableMetadataList.get(1));
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId);
+        serverMetadataCache.updatePartitionMetadata(partitionMetadataList.get(0));
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId);
+        updateMetadata(
+                Collections.singletonList(tableMetadataList.get(1)),
+                Collections.singletonList(partitionMetadataList.get(0)));
+        pushTable(tableMetadataList.get(0));
+        assertTopologyChange(changes, DATA1_TABLE_PATH, DATA1_TABLE_ID);
+
+        PartitionMetadata expanded =
+                new PartitionMetadata(
+                        partitionTableId, partitionName1, partitionId1, Collections.emptyList(), 6);
+        updateMetadata(Collections.emptyList(), Collections.singletonList(expanded));
+        assertTopologyChange(changes, partitionedTablePath, partitionTableId);
+    }
+
+    @Test
+    void testSlowAndFailingListenerDoesNotBlockMetadataUpdates() throws Exception {
+        BlockingQueue<Set<Long>> received = new LinkedBlockingQueue<>();
+        BlockingQueue<Set<Long>> slowListenerCalls = new LinkedBlockingQueue<>();
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        MetadataChangeListener slowListener =
+                (paths, ids) -> {
+                    slowListenerCalls.add(ids);
+                    release.join();
+                    throw new IllegalStateException("Listener failed");
+                };
+        serverMetadataCache.registerMetadataChangeListener(slowListener);
+        serverMetadataCache.registerMetadataChangeListener((paths, ids) -> received.add(ids));
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        try {
+            writer.submit(() -> pushTable(tableMetadataList.get(0))).get(10, TimeUnit.SECONDS);
+            assertThat(slowListenerCalls.poll(10, TimeUnit.SECONDS))
+                    .containsExactly(DATA1_TABLE_ID);
+            writer.submit(
+                            () -> {
+                                serverMetadataCache.unregisterMetadataChangeListener(slowListener);
+                                pushTable(tableMetadataList.get(1));
+                            })
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(serverMetadataCache.getTableId(partitionedTablePath))
+                    .hasValue(partitionTableId);
+        } finally {
+            release.complete(null);
+            writer.shutdownNow();
+        }
+        assertThat(received.poll(10, TimeUnit.SECONDS)).containsExactly(DATA1_TABLE_ID);
+        assertThat(received.poll(10, TimeUnit.SECONDS)).containsExactly(partitionTableId);
+        assertThat(slowListenerCalls).isEmpty();
     }
 
     @Test

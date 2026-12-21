@@ -19,6 +19,8 @@ package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
+import org.apache.fluss.exception.NotConsumerGroupOwnerException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -255,6 +257,12 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
         assertCommitResult(Errors.CONSUMER_GROUP_OWNER_LOADING);
         cacheLeader(OTHER_SERVER_ID);
         assertCommitResult(Errors.NOT_CONSUMER_GROUP_OWNER);
+        ConsumerGroupMetadataRecord marker =
+                ConsumerGroupMetadataRecord.simple(GroupId.of(GROUP_ID));
+        assertThatThrownBy(() -> groupManager.persistGroupMetadata(marker).join())
+                .hasCauseInstanceOf(NotConsumerGroupOwnerException.class);
+        assertThatThrownBy(() -> groupManager.scanGroupMetadata(replica))
+                .isInstanceOf(NotLeaderOrFollowerException.class);
         assertThat(replica.getLogTablet().localLogEndOffset()).isEqualTo(logEndOffset);
     }
 
@@ -313,20 +321,14 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
     }
 
     private static ByteArraySlice encodedGroupMetadata(GroupId groupId) {
-        return encodedRecord(
-                groupId, ConsumerOffsetSchema.GROUP_METADATA_RECORD_TYPE, new TableBucket(-1L, -1));
+        CompactedRow row = new ConsumerOffsetSchema().encodeGroupMetadataRow(groupId);
+        return ByteArraySlice.wrap(ValueEncoder.encodeValue(SCHEMA_ID, row));
     }
 
     private static ByteArraySlice encodedOffset(GroupId groupId, TableBucket tableBucket) {
-        return encodedRecord(groupId, ConsumerOffsetSchema.OFFSET_COMMIT_RECORD_TYPE, tableBucket);
-    }
-
-    private static ByteArraySlice encodedRecord(
-            GroupId groupId, int recordType, TableBucket tableBucket) {
         CompactedRow row =
                 new ConsumerOffsetSchema()
                         .encodeOffsetRow(
-                                recordType,
                                 groupId,
                                 tableBucket.getTableId(),
                                 tableBucket.getPartitionId(),
