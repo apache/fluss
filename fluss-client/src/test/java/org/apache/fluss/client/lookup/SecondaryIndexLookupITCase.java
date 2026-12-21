@@ -77,25 +77,28 @@ class SecondaryIndexLookupITCase {
     private Replica replica;
 
     private void createTable(boolean partitioned) throws Exception {
-        createTable(partitioned, false);
+        createTable(partitioned, indexedSchema());
     }
 
-    private void createTable(boolean partitioned, boolean secondIndex) throws Exception {
-        Schema.Builder builder =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("v", DataTypes.INT().copy(false))
-                        .column("n", DataTypes.INT());
+    private void createTableWithTwoIndexes(boolean partitioned) throws Exception {
+        createTable(partitioned, indexedSchema().index("by_n", "n"));
+    }
+
+    private static Schema.Builder indexedSchema() {
+        return Schema.newBuilder()
+                .column("id", DataTypes.INT())
+                .column("v", DataTypes.INT().copy(false))
+                .column("n", DataTypes.INT())
+                .index("idx", "v", "n");
+    }
+
+    private void createTable(boolean partitioned, Schema.Builder builder) throws Exception {
         TableDescriptor.Builder descriptor = TableDescriptor.builder().distributedBy(2);
         if (partitioned) {
             builder.column("pt", DataTypes.STRING()).primaryKey("id", "pt");
             descriptor.partitionedBy("pt");
         } else {
             builder.primaryKey("id");
-        }
-        builder.index("idx", "v", "n");
-        if (secondIndex) {
-            builder.index("by_n", "n");
         }
         Schema schema = builder.build();
         long index = createIndexedTable(descriptor.schema(schema).build());
@@ -154,7 +157,7 @@ class SecondaryIndexLookupITCase {
 
     @Test
     void testBoundLookupAfterIndexDrop() throws Exception {
-        createTable(false, true);
+        createTableWithTwoIndexes(false);
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 Table table = connection.getTable(path)) {
             table.newUpsert().createWriter().upsert(row(1, 7, 8)).get();
@@ -185,7 +188,7 @@ class SecondaryIndexLookupITCase {
 
     @Test
     void testDropIndexesOnPartitionedTable() throws Exception {
-        createTable(true, true);
+        createTableWithTwoIndexes(true);
         try (Connection connection =
                 ConnectionFactory.createConnection(CLUSTER.getClientConfig())) {
             Admin admin = connection.getAdmin();
