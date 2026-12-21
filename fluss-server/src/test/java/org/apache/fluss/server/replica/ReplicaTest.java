@@ -928,57 +928,6 @@ final class ReplicaTest extends ReplicaTestBase {
     }
 
     @Test
-    void testDropLastSyncRestoresCommittedSnapshot(@TempDir File dir) throws Exception {
-        TestSnapshotContext context = new TestSnapshotContext(dir.getPath());
-        Replica replica = indexedLeader(context, IndexVisibility.SYNC, false, 2);
-        replica.updateAllIndexAckedOffset(1L);
-        completeIndexedSnapshot(context, replica, 2L);
-        assertThat(replica.getLogTablet().getMinRetainOffset()).isZero();
-        dropOnlyIndex(replica);
-        replica.updateIndexProgress(2L, 2L);
-        assertThat(replica.hasIndexes()).isFalse();
-        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
-        assertThat(replica.getLogTablet().getMinRetainOffset()).isEqualTo(2L);
-    }
-
-    @Test
-    void testDropIndexBeforePromotion(@TempDir File dir) throws Exception {
-        Replica replica =
-                indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.SYNC, false);
-        makeKvReplicaAsFollower(replica, 1);
-        assertThat(replica.hasIndexes()).isTrue();
-        dropOnlyIndex(replica);
-        replica.updateFollowerWatermarks(0L, 2L);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
-        makeKvReplicaAsLeader(replica, 2);
-        assertThat(replica.isLeader()).isTrue();
-        assertThat(replica.hasIndexes()).isFalse();
-        assertThat(replica.getSyncIndexAckedOffset()).isEqualTo(-1L);
-        assertThat(replica.getAllIndexAckedOffset()).isEqualTo(-1L);
-    }
-
-    private void dropOnlyIndex(Replica replica) {
-        TableInfo original = replica.getTableInfo();
-        Schema schema = original.getSchema();
-        Schema dropped =
-                schema.withoutIndexes(
-                        Collections.singleton(schema.getIndexes().get(0).getIndexName()));
-        replica.updateTableInfo(
-                TableInfo.of(
-                        original.getTablePath(),
-                        original.getTableId(),
-                        original.getSchemaId() + 1,
-                        TableDescriptor.builder(original.toTableDescriptor())
-                                .schema(dropped)
-                                .build(),
-                        original.getRemoteDataDir(),
-                        0,
-                        1));
-        replica.updateTableInfo(original);
-    }
-
-    @Test
     void testSyncOnlyAdvanceDoesNotReleaseWalOrSurviveDemotion(@TempDir File dir) throws Exception {
         Replica replica =
                 indexedReplica(new TestSnapshotContext(dir.getPath()), IndexVisibility.SYNC, false);

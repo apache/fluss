@@ -52,6 +52,7 @@ import org.junit.jupiter.api.extension.RegisterExtension;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
@@ -73,26 +74,21 @@ class SecondaryIndexLookupITCase {
 
     private final TablePath path = new TestTableNames().tablePath("test_db", "orders");
     private final GenericRow key = row(8, 7);
+    private final Schema.Builder builder =
+            Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("v", DataTypes.INT().copy(false))
+                    .column("n", DataTypes.INT())
+                    .index("idx", "v", "n");
     private long tableId;
     private Replica replica;
 
-    private void createTable(boolean partitioned) throws Exception {
-        createTable(partitioned, indexedSchema());
-    }
-
     private void createTableWithTwoIndexes(boolean partitioned) throws Exception {
-        createTable(partitioned, indexedSchema().index("by_n", "n"));
+        builder.index("by_n", "n");
+        createTable(partitioned);
     }
 
-    private static Schema.Builder indexedSchema() {
-        return Schema.newBuilder()
-                .column("id", DataTypes.INT())
-                .column("v", DataTypes.INT().copy(false))
-                .column("n", DataTypes.INT())
-                .index("idx", "v", "n");
-    }
-
-    private void createTable(boolean partitioned, Schema.Builder builder) throws Exception {
+    private void createTable(boolean partitioned) throws Exception {
         TableDescriptor.Builder descriptor = TableDescriptor.builder().distributedBy(2);
         if (partitioned) {
             builder.column("pt", DataTypes.STRING()).primaryKey("id", "pt");
@@ -162,26 +158,14 @@ class SecondaryIndexLookupITCase {
                 Table table = connection.getTable(path)) {
             table.newUpsert().createWriter().upsert(row(1, 7, 8)).get();
             Lookuper bound = table.newLookup().lookupBy("n", "v").createLookuper();
-            retry(
-                    Duration.ofSeconds(30),
-                    () ->
-                            assertThat(bound.lookup(key).get().getRowList())
-                                    .extracting(result -> result.getInt(0))
-                                    .containsExactly(1));
-            connection
-                    .getAdmin()
-                    .alterTable(
-                            path, Collections.singletonList(TableChange.dropIndex("idx")), false)
+            awaitIds(bound, key, 1);
+            Admin admin = connection.getAdmin();
+            admin.alterTable(path, Collections.singletonList(TableChange.dropIndex("idx")), false)
                     .get();
             retry(Duration.ofSeconds(30), () -> assertRetired(bound));
             try (Table updated = connection.getTable(path)) {
                 Lookuper remaining = updated.newLookup().lookupBy("n").createLookuper();
-                retry(
-                        Duration.ofSeconds(30),
-                        () ->
-                                assertThat(remaining.lookup(row(8)).get().getRowList())
-                                        .extracting(result -> result.getInt(0))
-                                        .containsExactly(1));
+                awaitIds(remaining, row(8), 1);
             }
         }
     }
@@ -189,18 +173,12 @@ class SecondaryIndexLookupITCase {
     @Test
     void testDropIndexesOnPartitionedTable() throws Exception {
         createTableWithTwoIndexes(true);
-        try (Connection connection =
-                ConnectionFactory.createConnection(CLUSTER.getClientConfig())) {
-            Admin admin = connection.getAdmin();
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Admin admin = connection.getAdmin()) {
             admin.createPartition(path, spec("before"), false).get();
             TableChange drop = TableChange.dropIndex("idx");
-            assertThatThrownBy(
-                            () ->
-                                    admin.alterTable(
-                                                    path,
-                                                    Arrays.asList(drop, TableChange.set("x", "y")),
-                                                    false)
-                                            .get())
+            List<TableChange> mixed = Arrays.asList(drop, TableChange.set("x", "y"));
+            assertThatThrownBy(() -> admin.alterTable(path, mixed, false).get())
                     .hasCauseInstanceOf(InvalidAlterTableException.class)
                     .hasMessageContaining("only be applied to one of the following");
             admin.alterTable(path, Arrays.asList(drop, TableChange.dropIndex("by_n")), false).get();
@@ -222,12 +200,7 @@ class SecondaryIndexLookupITCase {
             }
             Lookup lookup = table.newLookup().lookupBy("n", "v");
             Lookuper reader = lookup.createLookuper();
-            retry(
-                    Duration.ofSeconds(30),
-                    () ->
-                            assertThat(reader.lookup(key).get().getRowList())
-                                    .extracting(r -> r.getInt(0))
-                                    .containsExactlyInAnyOrder(1, 2));
+            awaitIds(reader, key, 1, 2);
             assertThat(reader.lookup(row(8, null)).get().getRowList()).isEmpty();
             writer.upsert(row(1, 9, 8)).get();
             TypedLookuper<IndexKey> typed = lookup.createTypedLookuper(IndexKey.class);
@@ -238,6 +211,15 @@ class SecondaryIndexLookupITCase {
             retry(Duration.ofSeconds(30), () -> assertRetired(reader));
             assertRetired(reader);
         }
+    }
+
+    private static void awaitIds(Lookuper reader, GenericRow key, Integer... ids) {
+        retry(
+                Duration.ofSeconds(30),
+                () ->
+                        assertThat(reader.lookup(key).get().getRowList())
+                                .extracting(result -> result.getInt(0))
+                                .containsExactlyInAnyOrder(ids));
     }
 
     private void assertRetired(Lookuper reader) {
