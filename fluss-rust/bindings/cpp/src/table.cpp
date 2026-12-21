@@ -352,6 +352,36 @@ void ArrayWriter::SetString(size_t idx, const std::string& v) {
     inner_->aw_set_str(idx, v);
 }
 
+static ffi::FfiVariantView ffi_variant(VariantView v) {
+    return {{reinterpret_cast<const uint8_t*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const uint8_t*>(v.value.data()), v.value.size()}};
+}
+
+static Variant owned_variant(const ffi::FfiVariant& v) {
+    return {{reinterpret_cast<const char*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const char*>(v.value.data()), v.value.size()}};
+}
+
+Variant Variant::FromJson(std::string_view json) {
+    return owned_variant(ffi::variant_from_json(rust::Str(json.data(), json.size())));
+}
+
+std::optional<Variant> VariantView::GetField(std::string_view name) const {
+    auto child = ffi::variant_field(ffi_variant(*this), rust::Str(name.data(), name.size()));
+    if (child.value.empty()) return std::nullopt;
+    return owned_variant(child);
+}
+
+std::optional<Variant> VariantView::GetElement(size_t index) const {
+    auto child = ffi::variant_element(ffi_variant(*this), index);
+    if (child.value.empty()) return std::nullopt;
+    return owned_variant(child);
+}
+
+std::string VariantView::ToJson() const {
+    return std::string(ffi::variant_to_json(ffi_variant(*this)));
+}
+
 void ArrayWriter::SetBytes(size_t idx, const std::vector<uint8_t>& v) {
     CHECK_AW("ArrayWriter");
     inner_->aw_set_bytes(idx, rust::Slice<const uint8_t>(v.data(), v.size()));
@@ -576,6 +606,11 @@ Value& Value::operator=(Value&& other) noexcept {
         if (!inner_) throw std::logic_error("Value: not available (moved-from)");      \
     } while (0)
 
+static VariantView variant_view(const ffi::FfiVariantView& v) {
+    return {{reinterpret_cast<const char*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const char*>(v.value.data()), v.value.size()}};
+}
+
 TypeId Value::Type() const noexcept {
     assert(inner_ && "Value::Type called on moved-from instance");
     return static_cast<TypeId>(inner_->v_type());
@@ -594,6 +629,10 @@ std::vector<uint8_t> Value::GetBytes() const {
     CHECK_VALUE();
     auto rv = inner_->v_get_bytes();
     return {rv.data(), rv.data() + rv.size()};
+}
+VariantView Value::GetVariant() const& {
+    CHECK_VALUE();
+    return variant_view(inner_->v_get_variant());
 }
 fluss::Date Value::GetDate() const { CHECK_VALUE(); return fluss::Date{inner_->v_get_date_days()}; }
 fluss::Time Value::GetTime() const {
@@ -842,6 +881,11 @@ std::pair<const uint8_t*, size_t> RowView::GetBytes(size_t idx) const {
     return {bytes.data(), bytes.size()};
 }
 
+VariantView RowView::GetVariant(size_t idx) const {
+    CHECK_DATA("RowView");
+    return variant_view(data_->raw->sv_get_variant(bucket_idx_, rec_idx_, idx));
+}
+
 Date RowView::GetDate(size_t idx) const {
     CHECK_DATA("RowView");
     return Date{data_->raw->sv_get_date_days(bucket_idx_, rec_idx_, idx)};
@@ -919,6 +963,10 @@ std::pair<const uint8_t*, size_t> PrefixRowView::GetBytes(size_t idx) const {
     CHECK_DATA("PrefixRowView");
     auto bytes = data_->raw->plv_get_bytes(rec_idx_, idx);
     return {bytes.data(), bytes.size()};
+}
+VariantView PrefixRowView::GetVariant(size_t idx) const {
+    CHECK_DATA("PrefixRowView");
+    return variant_view(data_->raw->plv_get_variant(rec_idx_, idx));
 }
 Date PrefixRowView::GetDate(size_t idx) const {
     CHECK_DATA("PrefixRowView");
@@ -1139,6 +1187,11 @@ std::pair<const uint8_t*, size_t> LookupResult::GetBytes(size_t idx) const {
     CHECK_INNER("LookupResult");
     auto bytes = inner_->lv_get_bytes(idx);
     return {bytes.data(), bytes.size()};
+}
+
+VariantView LookupResult::GetVariant(size_t idx) const {
+    CHECK_INNER("LookupResult");
+    return variant_view(inner_->lv_get_variant(idx));
 }
 
 Date LookupResult::GetDate(size_t idx) const {
@@ -1430,12 +1483,17 @@ Result TableLookup::CreateLookuper(Lookuper& out) {
 TableScan::TableScan(ffi::Table* table) noexcept : table_(table) {}
 
 TableScan& TableScan::ProjectByIndex(std::vector<size_t> column_indices) {
-    projection_ = Projection{std::move(column_indices), {}};
+    projection_ = std::move(column_indices);
     return *this;
 }
 
 TableScan& TableScan::ProjectByName(std::vector<std::string> column_names) {
-    projection_ = Projection{{}, std::move(column_names)};
+    projection_ = std::move(column_names);
+    return *this;
+}
+
+TableScan& TableScan::ProjectFields(std::vector<ScanProjection> selections) {
+    projection_ = std::move(selections);
     return *this;
 }
 
@@ -1444,30 +1502,39 @@ TableScan& TableScan::Filter(Predicate predicate) {
     return *this;
 }
 
-std::vector<size_t> TableScan::ResolveProjection() const {
-    if (!projection_) return {};
-    if (projection_->names.empty()) {
-        if (projection_->indices.empty()) {
-            throw std::invalid_argument("Scanner projection cannot be empty");
+// Limit and UnionRead accept only whole columns, including literal names with colons.
+std::vector<std::string_view> TableScan::ProjectionNames() const {
+    std::vector<std::string_view> names;
+    if (auto columns = std::get_if<std::vector<std::string>>(&projection_)) {
+        names.assign(columns->begin(), columns->end());
+    } else if (auto fields = std::get_if<std::vector<ScanProjection>>(&projection_)) {
+        for (const auto& selection : *fields) {
+            if (selection.field_)
+                throw std::invalid_argument("VARIANT field projection requires CreateLogScanner");
+            names.push_back(selection.column_);
         }
-        return projection_->indices;
     }
-    auto ffi_info = table_->get_table_info_from_table();
-    const auto& columns = ffi_info.schema.columns;
+    return names;
+}
 
+std::vector<size_t> TableScan::ResolveProjection() const {
+    if (std::holds_alternative<std::monostate>(projection_)) return {};
+    if (auto indices = std::get_if<std::vector<size_t>>(&projection_)) {
+        if (indices->empty()) throw std::invalid_argument("Scanner projection cannot be empty");
+        return *indices;
+    }
+    auto names = ProjectionNames();
+    if (names.empty()) throw std::invalid_argument("Scanner projection cannot be empty");
+    auto info = table_->get_table_info_from_table();
+    const auto& columns = info.schema.columns;
     std::vector<size_t> indices;
-    for (const auto& name : projection_->names) {
-        bool found = false;
-        for (size_t i = 0; i < columns.size(); ++i) {
-            if (std::string(columns[i].name) == name) {
-                indices.push_back(i);
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            throw std::runtime_error("Column '" + name + "' not found");
-        }
+    for (auto name : names) {
+        auto it = std::find_if(columns.begin(), columns.end(), [name](const auto& col) {
+            return std::string_view(col.name.data(), col.name.size()) == name;
+        });
+        if (it == columns.end())
+            throw std::runtime_error("Column '" + std::string(name) + "' not found");
+        indices.push_back(it - columns.begin());
     }
     return indices;
 }
@@ -1568,15 +1635,34 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
     }
 
     try {
-        auto resolved_indices = ResolveProjection();
         rust::Vec<size_t> rust_indices;
-        for (size_t idx : resolved_indices) {
-            rust_indices.push_back(idx);
+        rust::Vec<rust::String> names;
+        rust::Vec<ffi::FfiScanProjection> fields;
+        if (auto selections = std::get_if<std::vector<ScanProjection>>(&projection_)) {
+            if (selections->empty())
+                throw std::invalid_argument("Scanner projection cannot be empty");
+            for (const auto& selection : *selections) {
+                ffi::FfiScanProjection f{};
+                f.column = rust::String(selection.column_);
+                f.is_field = selection.field_.has_value();
+                if (selection.field_) f.field = rust::String(*selection.field_);
+                if (selection.target_) utils::data_type_to_nodes(*selection.target_, "", f.target);
+                fields.push_back(std::move(f));
+            }
+        } else if (auto columns = std::get_if<std::vector<std::string>>(&projection_)) {
+            if (columns->empty()) throw std::invalid_argument("Scanner projection cannot be empty");
+            for (const auto& name : *columns) {
+                names.push_back(rust::String(name));
+            }
+        } else {
+            for (size_t idx : ResolveProjection()) {
+                rust_indices.push_back(idx);
+            }
         }
 
-        auto ffi_result =
-            table_->create_scanner(std::move(rust_indices), EncodePredicate().nodes,
-                                   is_record_batch, utils::to_ffi_group_options(group, options));
+        auto ffi_result = table_->create_scanner(
+            std::move(rust_indices), std::move(names), std::move(fields), EncodePredicate().nodes,
+            is_record_batch, utils::to_ffi_group_options(group, options));
         auto result = utils::from_ffi_result(ffi_result.result);
         if (result.Ok()) {
             out.scanner_ = utils::ptr_from_ffi<ffi::LogScanner>(ffi_result);
@@ -2710,14 +2796,16 @@ Result TableScan::OpenUnionReader(const std::vector<uint8_t>& ctx, bool streamin
             "Bootstrap concurrency and discovery interval must be positive");
     opts.bootstrap_concurrency = options.bootstrap_concurrency.value_or(0);
     opts.discovery_interval_ms = options.partition_discovery_interval_ms.value_or(0);
-    opts.has_projection = projection_.has_value();
+    opts.has_projection = !std::holds_alternative<std::monostate>(projection_);
     try {
         for (const auto& token : completed_tasks)
             opts.completed_tasks.push_back(rust::String(token));
         opts.predicate = EncodePredicate().nodes;
-        if (projection_) {
-            for (auto index : projection_->indices) opts.projection.push_back(index);
-            for (const auto& name : projection_->names) opts.names.push_back(rust::String(name));
+        if (auto indices = std::get_if<std::vector<size_t>>(&projection_)) {
+            for (auto index : *indices) opts.projection.push_back(index);
+        } else {
+            for (auto name : ProjectionNames())
+                opts.names.push_back(rust::String(name.data(), name.size()));
         }
         for (const auto& [k, v] : options.catalog_properties)
             opts.properties.push_back({rust::String(k), rust::String(v)});

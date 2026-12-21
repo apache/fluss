@@ -41,8 +41,10 @@ use crate::proto::{
     ErrorResponse, FetchLogRequest, FetchLogResponse, PbFetchLogReqForBucket,
     PbFetchLogReqForTable, PbPredicate,
 };
+pub use crate::record::variant_projection::ScanProjection;
 use crate::record::{
-    LogRecordsBatches, ReadContext, ScanBatch, ScanRecord, ScanRecords, to_arrow_schema,
+    LogRecordsBatches, ReadContext, ScanBatch, ScanColumns, ScanRecord, ScanRecords,
+    VariantProjection, to_arrow_schema,
 };
 use crate::rpc::{RpcClient, RpcError, message};
 use crate::util::FairBucketStatusMap;
@@ -77,7 +79,7 @@ pub struct TableScan<'a> {
     table_info: TableInfo,
     metadata: Arc<Metadata>,
     /// Column indices to project. None means all columns, Some(vec) means only the specified columns (non-empty).
-    projected_fields: Option<Vec<usize>>,
+    projected_fields: Option<ScanColumns>,
     /// Whether to align evolved schemas back to the scanner creation schema.
     fixed_schema: bool,
     /// Optional row limit. When set, callers may construct a [`BatchScanner`] for a one-shot bounded scan.
@@ -198,6 +200,7 @@ impl<'a> TableScan<'a> {
             });
         }
         self.reject_filter("BatchScanner")?;
+        self.reject_variant_fields()?;
         let limit = self.limit.ok_or_else(|| Error::IllegalArgument {
             message: "create_bucket_batch_scanner requires a limit configured via .limit(n)"
                 .to_string(),
@@ -251,7 +254,7 @@ impl<'a> TableScan<'a> {
             self.metadata.clone(),
             self.table_info,
             schema_getter,
-            self.projected_fields,
+            self.projected_fields.map(|p| p.indices),
             table_bucket,
             limit,
         ))
@@ -335,17 +338,76 @@ impl<'a> TableScan<'a> {
                 });
             }
         }
-        self.projected_fields = Some(column_indices.to_vec());
+        self.projected_fields = Some(ScanColumns {
+            indices: column_indices.to_vec(),
+            variant: None,
+        });
         Ok(self)
     }
 
-    /// Projects the scan to only include specified columns by their names.
+    /// Select literal columns and VARIANT fields separately, in output order.
+    /// Field selections require a record-mode log scan. Use positional access
+    /// when multiple selections produce the same name.
+    pub fn project_fields(mut self, fields: &[ScanProjection<'_>]) -> Result<Self> {
+        let row = self.table_info.row_type();
+        if fields.iter().all(|f| f.field.is_none()) {
+            let indices = fields
+                .iter()
+                .map(|f| {
+                    row.get_field_index(f.column)
+                        .ok_or_else(|| Error::IllegalArgument {
+                            message: format!("Column '{}' not found", f.column),
+                        })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return self.project(&indices);
+        }
+        self.projected_fields = Some(VariantProjection::plan(row, fields, None)?);
+        Ok(self)
+    }
+
+    fn reject_variant_fields(&self) -> Result<()> {
+        if self
+            .projected_fields
+            .as_ref()
+            .is_some_and(|p| p.variant.is_some())
+        {
+            return Err(UnsupportedOperation {
+                message: "VARIANT field projection requires a record-mode log scanner".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Output columns for bindings that resolve names before polling.
+    #[doc(hidden)]
+    pub fn projected_columns(&self) -> Vec<crate::metadata::Column> {
+        let columns = self.table_info.get_schema().columns();
+        match &self.projected_fields {
+            None => columns.to_vec(),
+            Some(ScanColumns {
+                variant: Some(plan),
+                ..
+            }) => plan
+                .output
+                .fields()
+                .iter()
+                .map(|f| crate::metadata::Column::new(f.name(), f.data_type().clone()))
+                .collect(),
+            Some(plan) => plan.indices.iter().map(|&i| columns[i].clone()).collect(),
+        }
+    }
+
+    /// Projects columns by name. Record-mode log scans also accept a top-level
+    /// VARIANT field (`v:key`) or a nullable cast (`v:key::INT`). Exact column names
+    /// take precedence. Missing fields and failed casts yield SQL NULL.
     ///
     /// # Arguments
     /// * `column_names` - Names of columns to include in the scan
     ///
     /// # Errors
-    /// Returns an error if `column_names` is empty, contains duplicates, or includes unknown names.
+    /// Returns an error for an empty selection, unknown names or invalid fields.
+    /// Whole-column-only scans reject duplicates. Mixed projections preserve repeats.
     ///
     /// # Example
     /// ```
@@ -390,7 +452,7 @@ impl<'a> TableScan<'a> {
     ///     # Ok(())
     /// # }
     /// ```
-    pub fn project_by_name(self, column_names: &[&str]) -> Result<Self> {
+    pub fn project_by_name(mut self, column_names: &[&str]) -> Result<Self> {
         if column_names.is_empty() {
             return Err(Error::IllegalArgument {
                 message: "Column names cannot be empty".to_string(),
@@ -400,13 +462,19 @@ impl<'a> TableScan<'a> {
         let mut indices = Vec::new();
 
         for name in column_names {
-            let idx = row_type
-                .fields()
-                .iter()
-                .position(|f| f.name() == *name)
-                .ok_or_else(|| Error::IllegalArgument {
-                    message: format!("Column '{name}' not found"),
-                })?;
+            let Some(idx) = row_type.get_field_index(name) else {
+                if !name.contains(':')
+                    || !row_type
+                        .field_types()
+                        .any(|ty| matches!(ty, crate::metadata::DataType::Variant(_)))
+                {
+                    return Err(Error::IllegalArgument {
+                        message: format!("Column '{name}' not found"),
+                    });
+                }
+                self.projected_fields = Some(VariantProjection::parse(row_type, column_names)?);
+                return Ok(self);
+            };
             indices.push(idx);
         }
 
@@ -487,6 +555,7 @@ impl<'a> TableScan<'a> {
 
     fn batch_log_scanner(self, allow_primary_key: bool) -> Result<RecordBatchLogScanner> {
         self.reject_limit("RecordBatchLogScanner")?;
+        self.reject_variant_fields()?;
         validate_scan_support_inner(
             &self.table_info.table_path,
             &self.table_info,
@@ -720,7 +789,7 @@ impl LogScannerInner {
         metadata: Arc<Metadata>,
         connections: Arc<RpcClient>,
         config: &Config,
-        projected_fields: Option<Vec<usize>>,
+        projection: Option<ScanColumns>,
         fixed_schema: bool,
         filter: Option<PbPredicate>,
         admin: Arc<crate::client::admin::FlussAdmin>,
@@ -728,7 +797,7 @@ impl LogScannerInner {
         let log_scanner_status = Arc::new(LogScannerStatus::new());
 
         let full_row_type = table_info.get_row_type();
-        let arrow_schema = match &projected_fields {
+        let arrow_schema = match projection.as_ref().map(|p| &p.indices) {
             Some(indices) => {
                 let projected_fields_vec: Vec<_> = indices
                     .iter()
@@ -772,7 +841,7 @@ impl LogScannerInner {
                 metadata,
                 log_scanner_status.clone(),
                 config,
-                projected_fields,
+                projection,
                 fixed_schema,
                 filter,
                 Arc::clone(&metrics),
@@ -1612,7 +1681,7 @@ impl LogFetcher {
         metadata: Arc<Metadata>,
         log_scanner_status: Arc<LogScannerStatus>,
         config: &Config,
-        projected_fields: Option<Vec<usize>>,
+        projection: Option<ScanColumns>,
         fixed_schema: bool,
         filter: Option<PbPredicate>,
         metrics: Arc<ScannerMetrics>,
@@ -1620,6 +1689,10 @@ impl LogFetcher {
     ) -> Result<Self> {
         let full_row_type = table_info.get_row_type();
         let full_arrow_schema = to_arrow_schema(full_row_type)?;
+        let (projected_fields, variant_projection) = match projection {
+            None => (None, None),
+            Some(plan) => (Some(plan.indices), plan.variant),
+        };
         let projected_row_type = match &projected_fields {
             None => Arc::new(full_row_type.clone()),
             Some(fields) => Arc::new(RowType::new(
@@ -1657,6 +1730,7 @@ impl LogFetcher {
         )
         .with_schema_getter(Arc::clone(&schema_getter))
         .with_check_crc(config.scanner_log_check_crc);
+        resolver.variant_projection = variant_projection;
         if fixed_schema || resolver.projected_fields().is_some() {
             resolver = resolver.with_fixed_schema(table_info.get_schema());
         }
@@ -2771,7 +2845,13 @@ impl LogFetcher {
                         // The proto requires both filter fields to be set together.
                         filter_predicate: self.filter.as_ref().map(|(p, _)| p.clone()),
                         filter_schema_id: self.filter.as_ref().map(|&(_, id)| id),
-                        variant_field_projections: Vec::new(),
+                        variant_field_projections: self
+                            .resolver
+                            .variant_projection
+                            .as_ref()
+                            .filter(|_| projection_enabled)
+                            .map(|plan| plan.hints.clone())
+                            .unwrap_or_default(),
                     };
 
                     let fetch_log_request = FetchLogRequest {
@@ -3132,11 +3212,26 @@ mod tests {
             scan().project(&[1, 0])?,
             scan().project_by_name(&["name", "id"])?,
         ] {
-            assert_eq!(projected.projected_fields, Some(vec![1, 0]));
-            let projected = projected.project(&[0])?;
-            assert_eq!(projected.projected_fields, Some(vec![0]));
             assert_eq!(
-                projected.project_by_name(&["name", "id"])?.projected_fields,
+                projected
+                    .projected_fields
+                    .as_ref()
+                    .map(|p| p.indices.clone()),
+                Some(vec![1, 0])
+            );
+            let projected = projected.project(&[0])?;
+            assert_eq!(
+                projected
+                    .projected_fields
+                    .as_ref()
+                    .map(|p| p.indices.clone()),
+                Some(vec![0])
+            );
+            assert_eq!(
+                projected
+                    .project_by_name(&["name", "id"])?
+                    .projected_fields
+                    .map(|p| p.indices),
                 Some(vec![1, 0])
             );
         }
@@ -3306,7 +3401,10 @@ mod tests {
                     scanner_log_check_crc: check_crc,
                     ..Config::default()
                 },
-                Some(fields.to_vec()),
+                Some(super::ScanColumns {
+                    indices: fields.to_vec(),
+                    variant: None,
+                }),
                 fixed_schema,
                 None,
                 test_scanner_metrics(&table_path),
@@ -3668,7 +3766,10 @@ mod tests {
                         scanner_log_check_crc: false,
                         ..Config::default()
                     },
-                    fields.clone(),
+                    fields.clone().map(|indices| super::ScanColumns {
+                        indices,
+                        variant: None,
+                    }),
                     false,
                     None,
                     test_admin(&metadata),

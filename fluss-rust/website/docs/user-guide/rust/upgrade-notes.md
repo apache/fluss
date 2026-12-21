@@ -6,6 +6,12 @@ sidebar_position: 6
 
 ## Changes since `fluss-rs` 1.0.0
 
+VARIANT support adds `DataType::Variant`, `Datum::Variant`,
+`InnerFieldGetter::Variant` and `InnerValueWriter::Variant`.
+Update exhaustive matches before recompiling.
+Upgrade readers before adding a VARIANT column, even if a reader projects
+only older columns.
+
 The public `fluss::error::Error` enum has gained variants since `fluss-rs` 1.0.0.
 The new variants break exhaustive matches, a compatibility change that requires a major
 version bump under Semantic Versioning.

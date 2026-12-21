@@ -607,7 +607,10 @@ impl DefaultCompletedFetch {
                     .take()
                     .expect("pending batch must still be present after schema resolution");
                 let records = batch
-                    .records(&read_context)
+                    .records_with_projection(
+                        &read_context,
+                        self.resolver.variant_projection.as_ref(),
+                    )
                     .map_err(|error| self.batch_decode_failure(&batch, error))?;
                 self.current_record_iterator = Some(records);
                 self.last_decoded_batch_end_offset = Some(batch.next_log_offset());

@@ -24,7 +24,7 @@ use arrow::array::{
 };
 use arrow::buffer::{NullBuffer, OffsetBuffer};
 use arrow::compute::{CastOptions, cast_with_options};
-use arrow::datatypes::{DataType, SchemaRef, TimeUnit};
+use arrow::datatypes::{DataType, Field, SchemaRef, TimeUnit};
 use arrow::error::ArrowError;
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
 use std::sync::Arc;
@@ -54,7 +54,7 @@ pub(super) fn normalize_batch(batch: RecordBatch, schema: SchemaRef) -> Result<R
                     expected.name()
                 )));
             }
-            normalize_array(array, expected.data_type()).map_err(|error| {
+            normalize_array(array, expected).map_err(|error| {
                 incompatible(format!(
                     "cannot adapt Paimon column {} from {} to {}: {error}",
                     expected.name(),
@@ -72,24 +72,45 @@ pub(super) fn normalize_batch(batch: RecordBatch, schema: SchemaRef) -> Result<R
     .map_err(|error| incompatible(format!("invalid Paimon result batch: {error}")))
 }
 
-fn normalize_array(array: &ArrayRef, expected: &DataType) -> arrow::error::Result<ArrayRef> {
+fn normalize_array(array: &ArrayRef, field: &Field) -> arrow::error::Result<ArrayRef> {
+    let expected = field.data_type();
     if array.data_type() == expected {
         return Ok(array.clone());
     }
     match (array.data_type(), expected) {
         (DataType::List(_), DataType::List(field)) => {
             let list = array.as_list::<i32>();
-            let (offsets, values) = normalize_children(
-                list.values(),
-                list.offsets(),
-                list.nulls(),
-                field.data_type(),
-            )?;
+            let (offsets, values) =
+                normalize_children(list.values(), list.offsets(), list.nulls(), field)?;
             Ok(Arc::new(ListArray::try_new(
                 field.clone(),
                 offsets,
                 values,
                 list.nulls().cloned(),
+            )?))
+        }
+        // Paimon reconstructs shredded VARIANTs as (value, metadata). Only
+        // reorder the two buffers for a VARIANT target, never for an ordinary ROW.
+        (DataType::Struct(actual), DataType::Struct(fields))
+            if field.extension_type_name() == Some("arrow.parquet.variant")
+                && actual.len() == 2 =>
+        {
+            let structure = array.as_struct();
+            let children = fields
+                .iter()
+                .map(|child| {
+                    structure
+                        .column_by_name(child.name())
+                        .cloned()
+                        .ok_or_else(|| {
+                            ArrowError::CastError(format!("missing VARIANT child {}", child.name()))
+                        })
+                })
+                .collect::<arrow::error::Result<Vec<_>>>()?;
+            Ok(Arc::new(StructArray::try_new(
+                fields.clone(),
+                children,
+                structure.nulls().cloned(),
             )?))
         }
         (DataType::Struct(actual), DataType::Struct(fields))
@@ -103,7 +124,7 @@ fn normalize_array(array: &ArrayRef, expected: &DataType) -> arrow::error::Resul
                 .zip(fields)
                 .map(|(child, field)| {
                     if structure.null_count() == 0 || child.data_type() == field.data_type() {
-                        return normalize_array(child, field.data_type());
+                        return normalize_array(child, field);
                     }
                     // A null struct can contain arbitrary child placeholders.
                     // They are not logical values and must not fail a strict
@@ -115,7 +136,7 @@ fn normalize_array(array: &ArrayRef, expected: &DataType) -> arrow::error::Resul
                             .nulls(NullBuffer::union(child.nulls(), structure.nulls()))
                             .build()?,
                     );
-                    normalize_array(&child, field.data_type())
+                    normalize_array(&child, field)
                 })
                 .collect::<arrow::error::Result<Vec<_>>>()?;
             Ok(Arc::new(StructArray::try_new_with_length(
@@ -131,7 +152,7 @@ fn normalize_array(array: &ArrayRef, expected: &DataType) -> arrow::error::Resul
             let map = array.as_map();
             let entries: ArrayRef = Arc::new(map.entries().clone());
             let (offsets, entries) =
-                normalize_children(&entries, map.offsets(), map.nulls(), field.data_type())?;
+                normalize_children(&entries, map.offsets(), map.nulls(), field)?;
             Ok(Arc::new(MapArray::try_new(
                 field.clone(),
                 offsets,
@@ -167,9 +188,9 @@ fn normalize_children(
     values: &ArrayRef,
     offsets: &OffsetBuffer<i32>,
     nulls: Option<&NullBuffer>,
-    expected: &DataType,
+    expected: &Field,
 ) -> arrow::error::Result<(OffsetBuffer<i32>, ArrayRef)> {
-    if values.data_type() == expected {
+    if values.data_type() == expected.data_type() {
         return Ok((offsets.clone(), values.clone()));
     }
     let (offsets, values) =
@@ -250,6 +271,28 @@ mod tests {
     fn convert(array: ArrayRef, data_type: fluss::metadata::DataType) -> Result<RecordBatch> {
         let batch = RecordBatch::try_from_iter([("value", array)]).unwrap();
         normalize_batch(batch, schema(data_type))
+    }
+
+    #[test]
+    fn ordinary_row_named_like_variant_still_requires_matching_field_order() {
+        let source = StructArray::from(vec![
+            (
+                Arc::new(Field::new("value", DataType::Binary, false)),
+                Arc::new(BinaryArray::from(vec![b"x".as_slice()])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("metadata", DataType::Binary, false)),
+                Arc::new(BinaryArray::from(vec![b"y".as_slice()])) as ArrayRef,
+            ),
+        ]);
+        let target = DataTypes::row(vec![
+            DataField::new("metadata", DataTypes::bytes(), None),
+            DataField::new("value", DataTypes::bytes(), None),
+        ]);
+        assert!(matches!(
+            convert(Arc::new(source), target),
+            Err(FlussLakeError::SchemaIncompatible(_))
+        ));
     }
 
     #[test]
@@ -478,7 +521,8 @@ mod tests {
             DataType::Struct(vec![Field::new("bytes", DataType::FixedSizeBinary(4), false)].into());
         for array in [row.clone(), row.slice(1, 1)] {
             let array: ArrayRef = Arc::new(array);
-            let result = normalize_array(&array, &expected).unwrap();
+            let result =
+                normalize_array(&array, &Field::new("row", expected.clone(), true)).unwrap();
             assert_eq!(result.len(), array.len());
             assert_eq!(result.nulls(), array.nulls());
             let values = result.as_struct().column(0).as_fixed_size_binary();

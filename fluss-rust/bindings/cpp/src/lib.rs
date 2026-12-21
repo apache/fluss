@@ -253,6 +253,23 @@ mod ffi {
         child_count: u32,
     }
 
+    struct FfiScanProjection {
+        column: String,
+        is_field: bool,
+        field: String,
+        target: Vec<FfiTypeNode>,
+    }
+
+    struct FfiVariantView<'a> {
+        metadata: &'a [u8],
+        value: &'a [u8],
+    }
+
+    struct FfiVariant {
+        metadata: Vec<u8>,
+        value: Vec<u8>,
+    }
+
     struct FfiColumn {
         name: String,
         comment: String,
@@ -667,6 +684,8 @@ mod ffi {
         fn create_scanner(
             self: &Table,
             column_indices: Vec<usize>,
+            column_names: Vec<String>,
+            fields: Vec<FfiScanProjection>,
             predicate_nodes: Vec<FfiPredicateNode>,
             batch: bool,
             group: FfiConsumerGroupOptions,
@@ -702,6 +721,10 @@ mod ffi {
         fn gr_set_f64(self: &mut GenericRowInner, idx: usize, val: f64);
         fn gr_set_str(self: &mut GenericRowInner, idx: usize, val: &str);
         fn gr_set_bytes(self: &mut GenericRowInner, idx: usize, val: &[u8]);
+        fn variant_from_json(json: &str) -> Result<FfiVariant>;
+        fn variant_field(val: FfiVariantView<'_>, name: &str) -> Result<FfiVariant>;
+        fn variant_element(val: FfiVariantView<'_>, index: usize) -> Result<FfiVariant>;
+        fn variant_to_json(val: FfiVariantView<'_>) -> Result<String>;
         fn gr_set_date(self: &mut GenericRowInner, idx: usize, days: i32);
         fn gr_set_time(self: &mut GenericRowInner, idx: usize, millis: i32);
         fn gr_set_ts_ntz(self: &mut GenericRowInner, idx: usize, millis: i64, nanos: i32);
@@ -887,6 +910,15 @@ mod ffi {
         fn lv_get_f64(self: &LookupResultInner, field: usize) -> Result<f64>;
         fn lv_get_str(self: &LookupResultInner, field: usize) -> Result<&str>;
         fn lv_get_bytes(self: &LookupResultInner, field: usize) -> Result<&[u8]>;
+        unsafe fn lv_get_variant<'a>(
+            self: &'a LookupResultInner,
+            field: usize,
+        ) -> Result<FfiVariantView<'a>>;
+        unsafe fn plv_get_variant<'a>(
+            self: &'a PrefixLookupResultInner,
+            rec: usize,
+            field: usize,
+        ) -> Result<FfiVariantView<'a>>;
         fn lv_get_date_days(self: &LookupResultInner, field: usize) -> Result<i32>;
         fn lv_get_time_millis(self: &LookupResultInner, field: usize) -> Result<i32>;
         fn lv_get_ts_millis(self: &LookupResultInner, field: usize) -> Result<i64>;
@@ -911,6 +943,8 @@ mod ffi {
         fn v_get_f64(self: &ValueInner) -> Result<f64>;
         fn v_get_str(self: &ValueInner) -> Result<String>;
         fn v_get_bytes(self: &ValueInner) -> Result<Vec<u8>>;
+        // The C++ view must not outlive the owning Value.
+        unsafe fn v_get_variant<'a>(self: &'a ValueInner) -> Result<FfiVariantView<'a>>;
         fn v_get_date_days(self: &ValueInner) -> Result<i32>;
         fn v_get_time_millis(self: &ValueInner) -> Result<i32>;
         fn v_get_ts_millis(self: &ValueInner) -> Result<i64>;
@@ -1156,6 +1190,13 @@ mod ffi {
             rec: usize,
             field: usize,
         ) -> Result<&[u8]>;
+        // The C++ view borrows the buffers retained by ScanResultInner.
+        unsafe fn sv_get_variant<'a>(
+            self: &'a ScanResultInner,
+            bucket: usize,
+            rec: usize,
+            field: usize,
+        ) -> Result<FfiVariantView<'a>>;
         fn sv_get_date_days(
             self: &ScanResultInner,
             bucket: usize,
@@ -2201,24 +2242,6 @@ impl Table {
         )
     }
 
-    fn resolve_projected_columns(
-        &self,
-        indices: &[usize],
-    ) -> Result<Vec<fcore::metadata::Column>, String> {
-        let all_columns = self.table_info.get_schema().columns();
-        indices
-            .iter()
-            .map(|&i| {
-                all_columns.get(i).cloned().ok_or_else(|| {
-                    format!(
-                        "Invalid column index {i}: schema has {} columns",
-                        all_columns.len()
-                    )
-                })
-            })
-            .collect()
-    }
-
     fn new_append_writer(&self) -> ffi::FfiPtrResult {
         let _enter = RUNTIME.enter();
 
@@ -2242,6 +2265,8 @@ impl Table {
     fn create_scanner(
         &self,
         column_indices: Vec<usize>,
+        column_names: Vec<String>,
+        fields: Vec<ffi::FfiScanProjection>,
         predicate_nodes: Vec<ffi::FfiPredicateNode>,
         batch: bool,
         group: ffi::FfiConsumerGroupOptions,
@@ -2270,19 +2295,27 @@ impl Table {
                     Err(e) => return client_err_ptr(e),
                 };
 
-            let (projected_columns, scan) = if column_indices.is_empty() {
-                (self.table_info.get_schema().columns().to_vec(), scan)
+            let scan = if !fields.is_empty() {
+                let fields = fields
+                    .iter()
+                    .map(types::scan_projection)
+                    .collect::<anyhow::Result<Vec<_>>>();
+                match fields {
+                    Ok(fields) => scan.project_fields(&fields),
+                    Err(e) => return client_err_ptr(e.to_string()),
+                }
+            } else if !column_names.is_empty() {
+                scan.project_by_name(&column_names.iter().map(String::as_str).collect::<Vec<_>>())
+            } else if !column_indices.is_empty() {
+                scan.project(&column_indices)
             } else {
-                let cols = match self.resolve_projected_columns(&column_indices) {
-                    Ok(c) => c,
-                    Err(e) => return client_err_ptr(e),
-                };
-                let scan = match scan.project(&column_indices) {
-                    Ok(s) => s,
-                    Err(e) => return err_ptr_from_core(&e),
-                };
-                (cols, scan)
+                Ok(scan)
             };
+            let scan = match scan {
+                Ok(scan) => scan,
+                Err(e) => return err_ptr_from_core(&e),
+            };
+            let projected_columns = scan.projected_columns();
 
             let scanner = if batch {
                 match scan.create_record_batch_log_scanner() {
@@ -3113,6 +3146,72 @@ fn new_generic_row(field_count: usize) -> Box<GenericRowInner> {
     })
 }
 
+impl From<fcore::row::Variant<'_>> for ffi::FfiVariant {
+    fn from(v: fcore::row::Variant<'_>) -> Self {
+        Self {
+            metadata: v.metadata.into_owned(),
+            value: v.value.into_owned(),
+        }
+    }
+}
+
+impl<'a> From<ffi::FfiVariantView<'a>> for fcore::row::Variant<'a> {
+    fn from(v: ffi::FfiVariantView<'a>) -> Self {
+        Self {
+            metadata: v.metadata.into(),
+            value: v.value.into(),
+        }
+    }
+}
+
+fn variant_from_json(json: &str) -> Result<ffi::FfiVariant, String> {
+    fcore::row::Variant::from_json(json)
+        .map(Into::into)
+        .map_err(|e| e.to_string())
+}
+
+fn variant_to_json(v: ffi::FfiVariantView<'_>) -> Result<String, String> {
+    fcore::row::Variant::from(v)
+        .to_json()
+        .map_err(|e| e.to_string())
+}
+
+// Every encoded value has at least one byte, including JSON null.
+fn optional_variant(child: Option<fcore::row::Variant<'_>>) -> ffi::FfiVariant {
+    child.map(Into::into).unwrap_or_else(|| ffi::FfiVariant {
+        metadata: vec![],
+        value: vec![],
+    })
+}
+
+fn variant_field(v: ffi::FfiVariantView<'_>, name: &str) -> Result<ffi::FfiVariant, String> {
+    fcore::row::Variant::from(v)
+        .get_field(name)
+        .map(optional_variant)
+        .map_err(|e| e.to_string())
+}
+
+fn variant_element(v: ffi::FfiVariantView<'_>, index: usize) -> Result<ffi::FfiVariant, String> {
+    fcore::row::Variant::from(v)
+        .get_element(index)
+        .map(optional_variant)
+        .map_err(|e| e.to_string())
+}
+
+fn variant_view(
+    row: &dyn fcore::row::InternalRow,
+    field: usize,
+) -> Result<ffi::FfiVariantView<'_>, String> {
+    use std::borrow::Cow;
+    let v = row.get_variant(field).map_err(|e| e.to_string())?;
+    match (v.metadata, v.value) {
+        (Cow::Borrowed(metadata), Cow::Borrowed(value)) => {
+            Ok(ffi::FfiVariantView { metadata, value })
+        }
+        _ => Err("Expected borrowed VARIANT buffers".into()),
+    }
+}
+
 impl GenericRowInner {
     fn gr_reset(&mut self) {
         let len = self.row.values.len();
@@ -3560,6 +3659,10 @@ mod array_reader {
         }
         let map_err = |e: fcore::error::Error| e.to_string();
         Ok(match elem_type {
+            DT::Variant(_) => {
+                Datum::Variant(fcore::row::DataGetters::get_variant(arr, element).map_err(map_err)?)
+                    .into_owned()
+            }
             DT::Boolean(_) => Datum::Bool(arr.get_boolean(element).map_err(map_err)?),
             DT::TinyInt(_) => Datum::Int8(arr.get_byte(element).map_err(map_err)?),
             DT::SmallInt(_) => Datum::Int16(arr.get_short(element).map_err(map_err)?),
@@ -3698,6 +3801,14 @@ impl ScanResultInner {
     }
     fn sv_get_bytes(&self, bucket: usize, rec: usize, field: usize) -> Result<&[u8], String> {
         row_reader::get_bytes(self.resolve(bucket, rec).row(), &self.columns, field)
+    }
+    fn sv_get_variant(
+        &self,
+        bucket: usize,
+        rec: usize,
+        field: usize,
+    ) -> Result<ffi::FfiVariantView<'_>, String> {
+        variant_view(self.resolve(bucket, rec).row(), field)
     }
     fn sv_get_date_days(&self, bucket: usize, rec: usize, field: usize) -> Result<i32, String> {
         row_reader::get_date_days(self.resolve(bucket, rec).row(), &self.columns, field)
@@ -3840,6 +3951,9 @@ impl LookupResultInner {
         let r = self.lv_row()?;
         row_reader::get_bytes(r, &self.columns, field)
     }
+    fn lv_get_variant(&self, field: usize) -> Result<ffi::FfiVariantView<'_>, String> {
+        variant_view(self.lv_row()?, field)
+    }
     fn lv_get_date_days(&self, field: usize) -> Result<i32, String> {
         let r = self.lv_row()?;
         row_reader::get_date_days(r, &self.columns, field)
@@ -3948,6 +4062,9 @@ impl PrefixLookupResultInner {
     fn plv_get_bytes(&self, rec: usize, field: usize) -> Result<&[u8], String> {
         row_reader::get_bytes(self.plv_row(rec)?, &self.columns, field)
     }
+    fn plv_get_variant(&self, rec: usize, field: usize) -> Result<ffi::FfiVariantView<'_>, String> {
+        variant_view(self.plv_row(rec)?, field)
+    }
     fn plv_get_date_days(&self, rec: usize, field: usize) -> Result<i32, String> {
         row_reader::get_date_days(self.plv_row(rec)?, &self.columns, field)
     }
@@ -4055,6 +4172,15 @@ impl ValueInner {
         match &self.datum {
             fcore::row::Datum::Blob(v) => Ok(v.to_vec()),
             _ => Err(self.type_err("BYTES")),
+        }
+    }
+    fn v_get_variant(&self) -> Result<ffi::FfiVariantView<'_>, String> {
+        match &self.datum {
+            Datum::Variant(v) => Ok(ffi::FfiVariantView {
+                metadata: &v.metadata,
+                value: &v.value,
+            }),
+            _ => Err(self.type_err("VARIANT")),
         }
     }
     fn v_get_date_days(&self) -> Result<i32, String> {
