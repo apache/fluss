@@ -202,7 +202,7 @@ class SecondaryIndexLookupITCase {
                                                     false)
                                             .get())
                     .hasCauseInstanceOf(InvalidAlterTableException.class)
-                    .hasMessageContaining("cannot be combined");
+                    .hasMessageContaining("only be applied to one of the following");
             admin.alterTable(path, Arrays.asList(drop, TableChange.dropIndex("by_n")), false).get();
             assertThat(admin.getTableInfo(path).get().getSchema().getIndexes()).isEmpty();
             admin.dropPartition(path, spec("before"), false).get();
