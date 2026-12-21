@@ -35,11 +35,9 @@ import java.io.IOException;
  * <ul>
  *   <li><b>Version 1:</b> Initial version. The version of the lake write result serializer was not
  *       persisted; the write result was deserialized with this serializer's version instead.
- *   <li><b>Version 2:</b> Persists the version of the lake write result serializer before the write
- *       result bytes and passes it to the lake serializer on deserialization, so that lake formats
- *       can evolve their write result format independently.
- *   <li><b>Version 3 (Current):</b> Adds the reason the bucket's round failed before its commit, if
- *       it did, after the number of write results.
+ *   <li><b>Version 2 (Current):</b> Persists the version of the lake write result serializer before
+ *       the write result bytes and passes it to the lake serializer on deserialization, so that
+ *       lake formats can evolve their write result format independently.
  * </ul>
  */
 public class TableBucketWriteResultSerializer<WriteResult>
@@ -50,9 +48,8 @@ public class TableBucketWriteResultSerializer<WriteResult>
 
     private static final int VERSION_1 = 1;
     private static final int VERSION_2 = 2;
-    private static final int VERSION_3 = 3;
 
-    private static final int CURRENT_VERSION = VERSION_3;
+    private static final int CURRENT_VERSION = VERSION_2;
 
     private final org.apache.fluss.lake.serializer.SimpleVersionedSerializer<WriteResult>
             writeResultSerializer;
@@ -112,7 +109,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
         // serialize number of write results
         out.writeInt(tableBucketWriteResult.numberOfWriteResults());
 
-        // since VERSION_3
+        // write why the bucket's split failed, if it did
         String failureReason = tableBucketWriteResult.failureReason();
         out.writeBoolean(failureReason != null);
         if (failureReason != null) {
@@ -127,7 +124,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
     @Override
     public TableBucketWriteResult<WriteResult> deserialize(int version, byte[] serialized)
             throws IOException {
-        if (version != VERSION_1 && version != VERSION_2 && version != VERSION_3) {
+        if (version != VERSION_1 && version != VERSION_2) {
             throw new IOException("Unknown version " + version);
         }
         final DataInputDeserializer in = new DataInputDeserializer(serialized);
@@ -167,7 +164,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
         long maxTimestamp = in.readLong();
         // deserialize number of write results
         int numberOfWriteResults = in.readInt();
-        String failureReason = version >= VERSION_3 && in.readBoolean() ? in.readUTF() : null;
+        String failureReason = version >= VERSION_2 && in.readBoolean() ? in.readUTF() : null;
         return new TableBucketWriteResult<>(
                 tablePath,
                 tableBucket,

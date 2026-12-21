@@ -51,7 +51,6 @@ import org.apache.fluss.rpc.messages.LakeTieringHeartbeatRequest;
 import org.apache.fluss.rpc.messages.LakeTieringHeartbeatResponse;
 import org.apache.fluss.rpc.messages.PbLakeTableOffsetForBucket;
 import org.apache.fluss.rpc.messages.PbLakeTableSnapshotInfo;
-import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import org.apache.flink.api.connector.source.SourceEvent;
@@ -252,74 +251,6 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             assertThatThrownBy(() -> generator.generateTableSplits(tableInfo, partitions))
                     .isInstanceOf(IllegalStateException.class);
         }
-    }
-
-    /**
-     * The rounds of a table with deletion vectors are planned on the latest lake snapshot, starting
-     * at the bucket's offset in it or at 0, whatever the bucket's backlog. A bucket without a
-     * backlog gets no round.
-     */
-    @Test
-    void testRoundsOfDeletionVectorTablesArePlannedOnTheLatestSnapshot() throws Exception {
-        TableInfo tableInfo =
-                TableInfo.of(
-                        defaultTablePath,
-                        1L,
-                        1,
-                        TableDescriptor.builder()
-                                .schema(DEFAULT_PK_TABLE_SCHEMA)
-                                .distributedBy(DEFAULT_BUCKET_NUM, "id")
-                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
-                                .property(
-                                        ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
-                                .build(),
-                        "/remote",
-                        1L,
-                        1L);
-        Map<Integer, CompletableFuture<Long>> offsets = new HashMap<>();
-        AtomicReference<LakeSnapshot> lakeSnapshot = new AtomicReference<>();
-        Admin tieringAdmin =
-                new TestAdminAdapter() {
-                    @Override
-                    public CompletableFuture<LakeSnapshot> getLatestLakeSnapshot(TablePath path) {
-                        return lakeSnapshot.get() == null
-                                ? FutureUtils.completedExceptionally(
-                                        new LakeTableSnapshotNotExistException("No lake snapshot"))
-                                : CompletableFuture.completedFuture(lakeSnapshot.get());
-                    }
-
-                    @Override
-                    public ListOffsetsResult listOffsets(
-                            TablePath path, Collection<Integer> buckets, OffsetSpec spec) {
-                        return new ListOffsetsResult(offsets);
-                    }
-                };
-        TieringSplitGenerator generator = new TieringSplitGenerator(tieringAdmin);
-        TableBucket bucket0 = new TableBucket(1L, 0);
-        TableBucket bucket1 = new TableBucket(1L, 1);
-        TableBucket bucket2 = new TableBucket(1L, 2);
-
-        // nothing tiered yet, on the empty lake: bucket 1 is empty
-        offsets.put(0, CompletableFuture.completedFuture(5_000_000L));
-        offsets.put(1, CompletableFuture.completedFuture(0L));
-        offsets.put(2, CompletableFuture.completedFuture(15L));
-        assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
-                .containsExactly(
-                        TieringLogSplit.plannedRound(
-                                defaultTablePath, bucket0, null, 0, 5_000_000L, -1),
-                        TieringLogSplit.plannedRound(defaultTablePath, bucket2, null, 0, 15, -1));
-
-        // bucket 0 tiered up to 20, bucket 1 up to its latest offset, bucket 2 not in the snapshot
-        Map<TableBucket, Long> tiered = new HashMap<>();
-        tiered.put(bucket0, 20L);
-        tiered.put(bucket1, 30L);
-        lakeSnapshot.set(new LakeSnapshot(7, tiered));
-        offsets.put(0, CompletableFuture.completedFuture(40L));
-        offsets.put(1, CompletableFuture.completedFuture(30L));
-        assertThat(generator.generateTableSplits(tableInfo, Collections.emptyList()))
-                .containsExactly(
-                        TieringLogSplit.plannedRound(defaultTablePath, bucket0, null, 20, 40, 7),
-                        TieringLogSplit.plannedRound(defaultTablePath, bucket2, null, 0, 15, 7));
     }
 
     @ParameterizedTest
@@ -968,96 +899,6 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                     .forEach(a -> a.assignment().values().forEach(actualAssignment1::addAll));
             assertTieringSplitsMatch(actualAssignment1, expectedAssignment);
         }
-    }
-
-    /**
-     * The round after a table's second failed round in a row waits, the table kept by this service
-     * meanwhile, so a round that fails at once does not run again in a loop.
-     */
-    @Test
-    void testTableWhoseRoundsKeepFailingWaitsBeforeItsNextRound() throws Throwable {
-        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "tiering-failing-rounds");
-        long tableId = createTable(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR);
-        int numSubtasks = 4;
-        appendRow(tablePath, DEFAULT_LOG_TABLE_DESCRIPTOR, 0, 10);
-        ManuallyTriggeredScheduledExecutorService timer =
-                new ManuallyTriggeredScheduledExecutorService();
-        try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
-                        new FlussMockSplitEnumeratorContext<>(numSubtasks);
-                TieringSourceEnumerator enumerator =
-                        new TieringSourceEnumerator(
-                                flussConf,
-                                new Configuration(),
-                                context,
-                                new TestingLakeTieringFactory(),
-                                500,
-                                timer)) {
-            enumerator.start();
-            registerReaderAndHandleSplitRequests(context, enumerator, numSubtasks, 0);
-            waitUntilTieringTableSplitAssignmentReady(context, DEFAULT_BUCKET_NUM, 200L);
-
-            // the first failed round is retried at once
-            enumerator.handleSourceEvent(1, new FailedTieringEvent(tableId, "test_reason"));
-            assertThat(enumerator.getConsecutiveFailedRounds(tableId)).isEqualTo(1);
-            context.getSplitsAssignmentSequence().clear();
-            retry(
-                    Duration.ofMinutes(1),
-                    () -> {
-                        requestSplits(enumerator, numSubtasks);
-                        assertThat(assignedSplitsOf(context, tableId)).hasSize(DEFAULT_BUCKET_NUM);
-                    });
-
-            enumerator.handleSourceEvent(1, new FailedTieringEvent(tableId, "test_reason"));
-            assertThat(enumerator.getConsecutiveFailedRounds(tableId)).isEqualTo(2);
-            context.getSplitsAssignmentSequence().clear();
-            requestSplits(enumerator, numSubtasks);
-            assertThat(assignedSplitsOf(context, tableId)).isEmpty();
-
-            timer.triggerNonPeriodicScheduledTasks();
-            retry(
-                    Duration.ofMinutes(1),
-                    () -> {
-                        requestSplits(enumerator, numSubtasks);
-                        timer.triggerNonPeriodicScheduledTasks();
-                        assertThat(assignedSplitsOf(context, tableId)).hasSize(DEFAULT_BUCKET_NUM);
-                    });
-
-            enumerator.handleSourceEvent(1, new FinishedTieringEvent(tableId, null));
-            assertThat(enumerator.getConsecutiveFailedRounds(tableId)).isZero();
-        }
-    }
-
-    @Test
-    void testRetryDelayDoublesUpToItsMaximum() {
-        assertThat(TieringSourceEnumerator.retryDelayMs(1)).isZero();
-        assertThat(TieringSourceEnumerator.retryDelayMs(2))
-                .isEqualTo(TieringSourceEnumerator.FIRST_RETRY_DELAY_MS);
-        assertThat(TieringSourceEnumerator.retryDelayMs(4))
-                .isEqualTo(4 * TieringSourceEnumerator.FIRST_RETRY_DELAY_MS);
-        assertThat(TieringSourceEnumerator.retryDelayMs(1000))
-                .isEqualTo(TieringSourceEnumerator.MAX_RETRY_DELAY_MS);
-    }
-
-    private static void requestSplits(TieringSourceEnumerator enumerator, int numSubtasks) {
-        for (int subtaskId = 0; subtaskId < numSubtasks; subtaskId++) {
-            enumerator.handleSplitRequest(subtaskId, "localhost-" + subtaskId);
-        }
-    }
-
-    private static List<TieringSplit> assignedSplitsOf(
-            FlussMockSplitEnumeratorContext<FlinkTieringSplit> context, long tableId) {
-        List<TieringSplit> splits = new ArrayList<>();
-        for (SplitsAssignment<FlinkTieringSplit> assignment :
-                context.getSplitsAssignmentSequence()) {
-            for (List<FlinkTieringSplit> assigned : assignment.assignment().values()) {
-                for (FlinkTieringSplit split : assigned) {
-                    if (split.unwrap().getTableBucket().getTableId() == tableId) {
-                        splits.add(split.unwrap());
-                    }
-                }
-            }
-        }
-        return splits;
     }
 
     @Test

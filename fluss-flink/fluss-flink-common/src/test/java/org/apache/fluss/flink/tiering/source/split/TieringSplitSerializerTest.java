@@ -101,16 +101,18 @@ class TieringSplitSerializerTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testPlannedRoundSerde(Boolean isPartitionedTable) throws Exception {
+    void testDeletionVectorSplitSerde(Boolean isPartitionedTable) throws Exception {
         TableBucket bucket = isPartitionedTable ? partitionedTableBucket : tableBucket;
         TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
         String partitionName = isPartitionedTable ? "1024" : null;
         for (long snapshotId : new long[] {-1L, 7L}) {
-            TieringLogSplit plannedRound =
-                    TieringLogSplit.plannedRound(path, bucket, partitionName, 100, 200, snapshotId)
+            TieringLogSplit deletionVectorSplit =
+                    TieringLogSplit.forDeletionVectors(
+                                    path, bucket, partitionName, 100, 200, snapshotId)
                             .copy(40, 2, 2000L);
             for (TieringLogSplit split :
-                    Arrays.asList(plannedRound, plannedRound.withStoppingOffset(300))) {
+                    Arrays.asList(
+                            deletionVectorSplit, deletionVectorSplit.withStoppingOffset(300))) {
                 TieringLogSplit deserialized =
                         serializer
                                 .deserialize(
@@ -119,41 +121,25 @@ class TieringSplitSerializerTest {
                                 .unwrap()
                                 .asTieringLogSplit();
                 assertThat(deserialized).isEqualTo(split);
-                assertThat(deserialized.getRoundSnapshotId()).isEqualTo(snapshotId);
+                assertThat(deserialized.getBaseLakeSnapshotId()).isEqualTo(snapshotId);
             }
         }
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testPlannedRoundStringExpression(Boolean isPartitionedTable) throws Exception {
+    void testDeletionVectorSplitStringExpression(Boolean isPartitionedTable) throws Exception {
         TableBucket bucket = isPartitionedTable ? partitionedTableBucket : tableBucket;
         TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
         String partitionName = isPartitionedTable ? "1024" : null;
         String expectedSplitString =
                 isPartitionedTable
-                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, roundSnapshotId=7}"
-                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, roundSnapshotId=7}";
+                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=7}"
+                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=7}";
         assertThat(
-                        TieringLogSplit.plannedRound(path, bucket, partitionName, 100, 200, 7)
+                        TieringLogSplit.forDeletionVectors(path, bucket, partitionName, 100, 200, 7)
                                 .toString())
                 .isEqualTo(expectedSplitString);
-    }
-
-    /** A version 0 split has no planned round; version 1 adds it at the end. */
-    @Test
-    void testVersion0LogSplitIsRead() throws Exception {
-        TieringLogSplit split = new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40);
-        byte[] serialized = serializer.serialize(new FlinkTieringSplit(split));
-        byte[] version0 = Arrays.copyOf(serialized, serialized.length - 1);
-
-        TieringLogSplit deserialized =
-                serializer.deserialize(0, version0).unwrap().asTieringLogSplit();
-        assertThat(deserialized).isEqualTo(split);
-        assertThat(deserialized.isPlannedRound()).isFalse();
-        assertThatThrownBy(() -> serializer.deserialize(2, serialized))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("Unknown version 2");
     }
 
     @Test

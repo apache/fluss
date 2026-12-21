@@ -140,6 +140,23 @@ class TieringTaskTest extends AnyFunSuite {
     assertThat(scanner.closed).isTrue()
   }
 
+  test("a split that requires deletion vectors is rejected") {
+    val scanner = new TestingLogScanner(Seq.empty)
+    val table = new TestingTable(new TestingScan(logScanner = scanner))
+    val split = TieringLogSplit
+      .forDeletionVectors(TablePath.of("db", "table"), new TableBucket(1L, 0), null, 0L, 5L, -1L)
+
+    val error = intercept[UnsupportedOperationException](
+      TieringTask.processLogSplit(
+        table,
+        () => throw new AssertionError("The split must not create a writer"),
+        split,
+        1L))
+
+    assertThat(error.getMessage).contains("requires deletion vectors")
+    assertThat(scanner.pollCount).isZero()
+  }
+
   test("empty snapshot preserves its offset without creating a writer") {
     val scanner = new TestingBatchScanner(Seq.empty)
     val table = new TestingTable(new TestingScan(batchScanner = scanner))

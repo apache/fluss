@@ -18,6 +18,7 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
@@ -48,7 +49,6 @@ import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
-import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
@@ -522,22 +522,17 @@ class FlussAdminTest {
         }
     }
 
-    /**
-     * A deletion vector request goes to the bucket's leader. A leader error drops the cached
-     * leaders, so the next request looks them up again. An unknown leader fails the request as
-     * retriable.
-     */
     @Test
-    void testGetDeletionVectorsGoesToTheBucketsLeader() throws Exception {
+    void testGetDeletionVectorsFromBucketLeader() throws Exception {
         TablePath tablePath = TablePath.of("db", "t");
         List<ServerNode> contacted = new ArrayList<>();
-        AtomicReference<CompletableFuture<ApiMessage>> answer = new AtomicReference<>();
+        AtomicReference<CompletableFuture<ApiMessage>> response = new AtomicReference<>();
         TestingRpcClient client =
                 new TestingRpcClient(
                         (node, api) -> {
                             assertThat(api).isEqualTo(ApiKeys.GET_DELETION_VECTORS);
                             contacted.add(node);
-                            return answer.get();
+                            return response.get();
                         });
         AtomicReference<Integer> leader = new AtomicReference<>(TABLET_SERVER.id());
         List<Set<PhysicalTablePath>> invalidated = new ArrayList<>();
@@ -563,27 +558,24 @@ class FlussAdminTest {
                         invalidated.add(paths);
                     }
                 };
-        GetDeletionVectorsRequest request =
-                new GetDeletionVectorsRequest()
-                        .setTableId(1L)
-                        .setBucketId(0)
-                        .setRequestedSnapshotId(7L);
+        TableBucket bucket = new TableBucket(1L, 0);
         try (FlussAdmin admin = new FlussAdmin(client, updater)) {
-            GetDeletionVectorsResponse response =
-                    new GetDeletionVectorsResponse()
-                            .setReadableSnapshotId(7L)
-                            .setLogStartOffset(0L)
-                            .setLogEndOffset(10L);
-            answer.set(CompletableFuture.completedFuture(response));
-            assertThat(admin.getDeletionVectors(tablePath, request).get(10, TimeUnit.SECONDS))
-                    .isSameAs(response);
+            response.set(
+                    CompletableFuture.completedFuture(
+                            new GetDeletionVectorsResponse()
+                                    .setReadableSnapshotId(7L)
+                                    .setLogStartOffset(0L)
+                                    .setLogEndOffset(10L)));
+            assertThat(admin.getDeletionVectors(tablePath, bucket, 7L).get(10, TimeUnit.SECONDS))
+                    .isEqualTo(new DeletionVectors(7L, 0L, 10L, null, Collections.emptyMap()));
             assertThat(contacted).containsExactly(TABLET_SERVER);
             assertThat(invalidated).isEmpty();
 
-            answer.set(failed(new NotLeaderOrFollowerException("moved")));
+            // a stale leader drops the cached bucket metadata
+            response.set(failed(new NotLeaderOrFollowerException("moved")));
             assertThatThrownBy(
                             () ->
-                                    admin.getDeletionVectors(tablePath, request)
+                                    admin.getDeletionVectors(tablePath, bucket, 7L)
                                             .get(10, TimeUnit.SECONDS))
                     .rootCause()
                     .isInstanceOf(NotLeaderOrFollowerException.class);
@@ -594,7 +586,7 @@ class FlussAdminTest {
             leader.set(5);
             assertThatThrownBy(
                             () ->
-                                    admin.getDeletionVectors(tablePath, request)
+                                    admin.getDeletionVectors(tablePath, bucket, 7L)
                                             .get(10, TimeUnit.SECONDS))
                     .rootCause()
                     .isInstanceOf(LeaderNotAvailableException.class);
@@ -604,7 +596,7 @@ class FlussAdminTest {
             leader.set(null);
             assertThatThrownBy(
                             () ->
-                                    admin.getDeletionVectors(tablePath, request)
+                                    admin.getDeletionVectors(tablePath, bucket, 7L)
                                             .get(10, TimeUnit.SECONDS))
                     .cause()
                     .isInstanceOf(LeaderNotAvailableException.class)

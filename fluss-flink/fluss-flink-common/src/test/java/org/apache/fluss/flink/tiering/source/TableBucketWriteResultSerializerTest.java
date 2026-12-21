@@ -31,7 +31,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -94,39 +93,24 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(30);
         assertThat(deserialized.failureReason()).isNull();
 
-        // verify a result of a round that failed
+        // verify a failed result
         tableBucketWriteResult =
                 new TableBucketWriteResult<>(
-                        tablePath, tableBucket, partitionName, null, -1, -1L, 30, "stale base");
+                        tablePath,
+                        tableBucket,
+                        partitionName,
+                        null,
+                        -1,
+                        -1L,
+                        30,
+                        "failed to fetch deletion vectors");
         serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         deserialized =
                 tableBucketWriteResultSerializer.deserialize(
                         tableBucketWriteResultSerializer.getVersion(), serialized);
         assertThat(deserialized.tableBucket()).isEqualTo(tableBucket);
         assertThat(deserialized.logEndOffset()).isEqualTo(-1);
-        assertThat(deserialized.failureReason()).isEqualTo("stale base");
-    }
-
-    /** A version 2 result has no failure reason; version 3 adds it at the end. */
-    @Test
-    void testDeserializeVersionTwo() throws Exception {
-        byte[] serialized =
-                tableBucketWriteResultSerializer.serialize(
-                        new TableBucketWriteResult<>(
-                                TablePath.of("db1", "tb1"),
-                                new TableBucket(1, 2),
-                                null,
-                                new TestingWriteResult(5),
-                                10,
-                                30L,
-                                1,
-                                null));
-        TableBucketWriteResult<TestingWriteResult> deserialized =
-                tableBucketWriteResultSerializer.deserialize(
-                        2, Arrays.copyOf(serialized, serialized.length - 1));
-        assertThat(deserialized.writeResult().getWriteResult()).isEqualTo(5);
-        assertThat(deserialized.numberOfWriteResults()).isEqualTo(1);
-        assertThat(deserialized.failureReason()).isNull();
+        assertThat(deserialized.failureReason()).isEqualTo("failed to fetch deletion vectors");
     }
 
     @Test
@@ -204,7 +188,7 @@ class TableBucketWriteResultSerializerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {0, 4})
+    @ValueSource(ints = {0, 3})
     void testDeserializeUnknownVersion(int version) {
         assertThatThrownBy(() -> tableBucketWriteResultSerializer.deserialize(version, new byte[0]))
                 .isInstanceOf(IOException.class)

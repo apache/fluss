@@ -38,11 +38,11 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.stream.Collectors;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
@@ -94,36 +94,29 @@ public class TieringCommitter<WriteResult, Committable> {
      * <p>Always returns a non-null {@link TieringCommitResult}. When nothing needs to be committed,
      * {@link TieringCommitResult#getCommittable()} is {@code null} and stats are {@code null}.
      *
-     * <p>If a bucket's round failed before its commit ({@link
-     * TableBucketWriteResult#failureReason()}), the table's round fails: the other buckets' files
-     * are aborted and nothing is committed.
+     * <p>If a bucket's split failed ({@link TableBucketWriteResult#failureReason()}), the round of
+     * tiering fails: the files of the other buckets are aborted and nothing is committed.
      */
     public TieringCommitResult<Committable> commitWriteResults(
             long tableId,
             TablePath tablePath,
             List<TableBucketWriteResult<WriteResult>> committableWriteResults)
             throws Exception {
-        // filter down to buckets that actually produced data
-        List<TableBucketWriteResult<WriteResult>> nonEmptyResults =
-                committableWriteResults.stream()
-                        .filter(r -> r.writeResult() != null)
-                        .collect(Collectors.toList());
-        for (TableBucketWriteResult<WriteResult> writeResult : committableWriteResults) {
-            if (writeResult.failureReason() != null) {
-                abortRound(tableId, tablePath, nonEmptyResults);
-                throw new IllegalStateException(
-                        String.format(
-                                "The round of bucket %s of table %s failed: %s",
-                                writeResult.tableBucket(), tablePath, writeResult.failureReason()));
-            }
-        }
-
-        // collect tiered offsets from all buckets, including those finished without writing
-        // data, otherwise their splits would be regenerated forever; buckets with unknown
-        // progress (e.g. splits skipped in this round) are excluded
+        // In one pass: the write results of the buckets that produced data; the tiered offsets of
+        // all buckets, including those finished without writing data, otherwise their splits
+        // would be regenerated forever (buckets with unknown progress, e.g. splits skipped in this
+        // round, are excluded); and the first failed split.
+        List<WriteResult> writeResults = new ArrayList<>();
         Map<TableBucket, Long> logEndOffsets = new HashMap<>();
         Map<TableBucket, Long> logMaxTieredTimestamps = new HashMap<>();
+        TableBucketWriteResult<WriteResult> failed = null;
         for (TableBucketWriteResult<WriteResult> writeResult : committableWriteResults) {
+            if (writeResult.writeResult() != null) {
+                writeResults.add(writeResult.writeResult());
+            }
+            if (failed == null && writeResult.failureReason() != null) {
+                failed = writeResult;
+            }
             if (writeResult.logEndOffset() < 0) {
                 continue;
             }
@@ -133,34 +126,39 @@ public class TieringCommitter<WriteResult, Committable> {
                 logMaxTieredTimestamps.put(tableBucket, writeResult.maxTimestamp());
             }
         }
-
-        boolean hasTieringProgress = !nonEmptyResults.isEmpty() || !logEndOffsets.isEmpty();
-        if (!hasTieringProgress) {
-            LOG.info(
-                    "Commit tiering write results is empty for table {}, table path {}",
-                    tableId,
-                    tablePath);
-        } else if (nonEmptyResults.isEmpty()) {
-            LOG.info(
-                    "No data was written for table {} (table path {}) but buckets {} advanced "
-                            + "their tiered offsets, committing an empty lake snapshot to "
-                            + "persist the tiering progress.",
-                    tableId,
-                    tablePath,
-                    logEndOffsets.keySet());
-        }
+        boolean hasTieringProgress = !writeResults.isEmpty() || !logEndOffsets.isEmpty();
 
         TableInfo currentTableInfo = getAndValidateTableInfo(tablePath, tableId);
         try (LakeCommitter<WriteResult, Committable> lakeCommitter =
                 lakeTieringFactory.createLakeCommitter(
                         new TieringCommitterInitContext(
                                 tablePath, currentTableInfo, lakeTieringConfig, flussConf))) {
-            List<WriteResult> writeResults =
-                    nonEmptyResults.stream()
-                            .map(TableBucketWriteResult::writeResult)
-                            .collect(Collectors.toList());
             // to committable
             Committable committable = lakeCommitter.toCommittable(writeResults);
+            if (failed != null) {
+                // the round of tiering fails: nothing is committed
+                if (!writeResults.isEmpty()) {
+                    abortQuietly(lakeCommitter, committable, tablePath);
+                }
+                throw new IllegalStateException(
+                        String.format(
+                                "The split of bucket %s of table %s failed: %s",
+                                failed.tableBucket(), tablePath, failed.failureReason()));
+            }
+            if (!hasTieringProgress) {
+                LOG.info(
+                        "Commit tiering write results is empty for table {}, table path {}",
+                        tableId,
+                        tablePath);
+            } else if (writeResults.isEmpty()) {
+                LOG.info(
+                        "No data was written for table {} (table path {}) but buckets {} advanced "
+                                + "their tiered offsets, committing an empty lake snapshot to "
+                                + "persist the tiering progress.",
+                        tableId,
+                        tablePath,
+                        logEndOffsets.keySet());
+            }
             // before commit to lake, check fluss not missing any lake snapshot committed by fluss
             LakeSnapshot flussCurrentLakeSnapshot = getLatestLakeSnapshot(tablePath);
             Long knownSnapshotId =
@@ -230,30 +228,17 @@ public class TieringCommitter<WriteResult, Committable> {
         }
     }
 
-    /** Deletes, on a best-effort basis, the files of a round that fails before its commit. */
-    private void abortRound(
-            long tableId,
-            TablePath tablePath,
-            List<TableBucketWriteResult<WriteResult>> nonEmptyResults) {
-        if (nonEmptyResults.isEmpty()) {
-            return;
-        }
+    /** Deletes, on a best-effort basis, the files written in a failed round of tiering. */
+    private void abortQuietly(
+            LakeCommitter<WriteResult, Committable> lakeCommitter,
+            Committable committable,
+            TablePath tablePath) {
         try {
-            TableInfo tableInfo = getAndValidateTableInfo(tablePath, tableId);
-            try (LakeCommitter<WriteResult, Committable> lakeCommitter =
-                    lakeTieringFactory.createLakeCommitter(
-                            new TieringCommitterInitContext(
-                                    tablePath, tableInfo, lakeTieringConfig, flussConf))) {
-                lakeCommitter.abort(
-                        lakeCommitter.toCommittable(
-                                nonEmptyResults.stream()
-                                        .map(TableBucketWriteResult::writeResult)
-                                        .collect(Collectors.toList())));
-            }
+            lakeCommitter.abort(committable);
         } catch (Exception e) {
             LOG.warn(
-                    "Failed to delete the files of the failed round of table {}; they are left"
-                            + " for the orphan files cleanup.",
+                    "Failed to delete the files of the failed round of tiering of table {}; they"
+                            + " are left for the orphan files cleanup.",
                     tablePath,
                     e);
         }

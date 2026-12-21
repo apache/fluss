@@ -52,9 +52,8 @@ public class TestingLakeTieringFactory
 
     private final List<TestingLakeWriter> createdLakeWriters = new ArrayList<>();
 
-    // the failures of write() and writePositionDeletes() of lake writers created from then on
+    // the failure of write() of lake writers created from then on
     @Nullable private IOException writeFailure;
-    @Nullable private RuntimeException positionDeletesFailure;
 
     public TestingLakeTieringFactory(@Nullable TestingLakeCommitter testingLakeCommitter) {
         this(testingLakeCommitter, null);
@@ -76,11 +75,6 @@ public class TestingLakeTieringFactory
         this.writeFailure = failure;
     }
 
-    /** Makes the position deletes of the lake writers created from now on fail with it. */
-    public void setPositionDeletesFailure(@Nullable RuntimeException failure) {
-        this.positionDeletesFailure = failure;
-    }
-
     @Override
     public void validateTable(TableInfo tableInfo) throws IOException {}
 
@@ -90,7 +84,6 @@ public class TestingLakeTieringFactory
         TestingLakeWriter lakeWriter =
                 new TestingLakeWriter(writerInitContext, writerCompleteException);
         lakeWriter.writeFailure = writeFailure;
-        lakeWriter.positionDeletesFailure = positionDeletesFailure;
         createdLakeWriters.add(lakeWriter);
         return lakeWriter;
     }
@@ -136,8 +129,6 @@ public class TestingLakeTieringFactory
 
         @Nullable private IOException writeFailure;
 
-        @Nullable private RuntimeException positionDeletesFailure;
-
         // the offset and change type of each written record, like "3+U"
         private final List<String> writtenRecords = new ArrayList<>();
 
@@ -163,9 +154,6 @@ public class TestingLakeTieringFactory
 
         @Override
         public void writePositionDeletes(String dataFile, PrimitiveIterator.OfLong positions) {
-            if (positionDeletesFailure != null) {
-                throw positionDeletesFailure;
-            }
             List<Long> deleted = positionDeletes.computeIfAbsent(dataFile, f -> new ArrayList<>());
             positions.forEachRemaining((long position) -> deleted.add(position));
         }

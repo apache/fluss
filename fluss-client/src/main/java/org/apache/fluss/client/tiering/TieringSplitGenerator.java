@@ -184,7 +184,7 @@ public class TieringSplitGenerator {
             @Nullable LakeSnapshot lakeSnapshotInfo,
             Map<Integer, Long> latestBucketsOffset) {
         if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
-            return plannedRoundSplits(
+            return generateDeletionVectorSplits(
                     tableInfo,
                     partitionId,
                     partitionName,
@@ -258,12 +258,12 @@ public class TieringSplitGenerator {
     }
 
     /**
-     * Returns the planned rounds of a table with deletion vectors, based on the latest lake
-     * snapshot. Such a table is tiered from its log only, because each round derives its deletes
-     * from the log's changes. A round starts at the bucket's offset in the snapshot, or at 0 if the
-     * snapshot doesn't have the bucket. A bucket with no changes after that start gets no split.
+     * Returns the splits of a table with deletion vectors, which require the deletion vectors of
+     * their bucket on the latest lake snapshot. For now, such a table is tiered from its log only:
+     * a split starts at the bucket's offset in the snapshot, or at 0 if the snapshot doesn't have
+     * the bucket. A bucket with no changes after that start gets no split.
      */
-    private List<TieringSplit> plannedRoundSplits(
+    private List<TieringSplit> generateDeletionVectorSplits(
             TableInfo tableInfo,
             @Nullable Long partitionId,
             @Nullable String partitionName,
@@ -282,7 +282,7 @@ public class TieringSplitGenerator {
             long latestBucketOffset = latestBucketsOffset.get(bucket);
             if (latestBucketOffset > startingOffset) {
                 splits.add(
-                        TieringLogSplit.plannedRound(
+                        TieringLogSplit.forDeletionVectors(
                                 tableInfo.getTablePath(),
                                 tableBucket,
                                 partitionName,

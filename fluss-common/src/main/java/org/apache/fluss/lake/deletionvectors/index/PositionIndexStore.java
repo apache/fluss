@@ -19,13 +19,10 @@
 package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.utils.FileUtils;
-import org.apache.fluss.utils.FlussPaths;
 
 import javax.annotation.Nullable;
 
@@ -39,7 +36,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Supplier;
 
 /**
  * The remote copy of a primary key table's position index. The index maps each key to the data file
@@ -55,25 +51,6 @@ import java.util.function.Supplier;
  */
 @Internal
 public interface PositionIndexStore {
-
-    /**
-     * Returns the remote data directory that holds a table's position index: the table's own
-     * directory, which is deleted with the table, or else the default one. Tiering and the tablet
-     * servers must resolve the same directory, so the result does not depend on the order of a
-     * process's remote data directories.
-     */
-    static String remoteDataDirOf(TableInfo tableInfo, Supplier<String> defaultRemoteDataDir) {
-        String own = tableInfo.getRemoteDataDir();
-        return own != null ? own : defaultRemoteDataDir.get();
-    }
-
-    /** Returns the remote lake directory of a table, which holds its position index. */
-    static FsPath lakeTableDirOf(TableInfo tableInfo, Supplier<String> defaultRemoteDataDir) {
-        return FlussPaths.remoteLakeTableSnapshotDir(
-                remoteDataDirOf(tableInfo, defaultRemoteDataDir),
-                tableInfo.getTablePath(),
-                tableInfo.getTableId());
-    }
 
     /**
      * Opens a writer that stages one bucket's part of a delta on {@code baseSnapshotId}. The part

@@ -57,12 +57,12 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     // for the round of tiering is finished
     private final int numberOfWriteResults;
 
-    // why the bucket's round failed before its commit, or null; a failure fails the table's round
+    // why the bucket's split failed, or null; a failed split fails the table's round of tiering
     @Nullable private final String failureReason;
 
     /**
-     * Creates the write result of a bucket's round. A non-null {@code failureReason} means the
-     * round failed before its commit.
+     * Creates the write result of a bucket. A non-null {@code failureReason} means the bucket's
+     * split failed.
      */
     public TableBucketWriteResult(
             TablePath tablePath,
@@ -114,8 +114,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     }
 
     /**
-     * Returns why the bucket's round failed before its commit, or null. For example, the bucket
-     * leader's deletion vectors could not be read. A failure fails the table's round.
+     * Returns why the bucket's split failed, or null; for example, the deletion vectors of the
+     * bucket could not be fetched. A failed split fails the table's round of tiering.
      */
     @Nullable
     public String failureReason() {

@@ -352,44 +352,6 @@ public class LogFetchCollectorTest {
                 .hasMessageContaining("INVALID_BUCKET_ROUTING");
     }
 
-    /**
-     * A fetch left behind by a seek is drained without reporting the bucket's progress. Its next
-     * offset belongs to the subscription before the seek, so reporting it would tell a reader the
-     * bucket was consumed past records it never got.
-     */
-    @Test
-    void testFetchLeftBehindBySeekReportsNoProgress() throws Exception {
-        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 0);
-        logFetchCollector = collectorPolling(3);
-        CompletedFetch fetch =
-                makeCompletedFetch(
-                        tb,
-                        FetchLogResultForBucket.records(
-                                tb, genMemoryLogRecordsByObject(DATA1), 10L, -1L, -1L),
-                        0L);
-        logFetchBuffer.add(fetch);
-        ScanRecords first = logFetchCollector.collectFetch(logFetchBuffer);
-        assertThat(first.records(tb)).extracting(ScanRecord::logOffset).containsExactly(0L, 1L, 2L);
-        assertThat(first.consumedUpToOffset(tb)).isEqualTo(3L);
-
-        // the bucket is read again from its start, while the rest of the fetch is in the buffer
-        logScannerStatus.assignScanBuckets(Collections.singletonMap(tb, 0L));
-        ScanRecords second = logFetchCollector.collectFetch(logFetchBuffer);
-
-        assertThat(second.buckets()).doesNotContain(tb);
-        assertThat(fetch.isConsumed()).isTrue();
-        assertThat(logScannerStatus.getBucketOffset(tb)).isZero();
-    }
-
-    private LogFetchCollector collectorPolling(int maxPollRecords) {
-        return new LogFetchCollector(
-                logScannerStatus,
-                new Configuration()
-                        .set(ConfigOptions.CLIENT_SCANNER_LOG_MAX_POLL_RECORDS, maxPollRecords),
-                new TestingMetadataUpdater(
-                        Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_INFO)));
-    }
-
     private DefaultCompletedFetch makeCompletedFetch(
             TableBucket tableBucket, FetchLogResultForBucket resultForBucket, long offset) {
         return new DefaultCompletedFetch(

@@ -32,6 +32,7 @@ import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.admin.RegisterResult;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
@@ -370,6 +371,12 @@ public class TestAdminAdapter implements Admin {
 
     @Override
     public CompletableFuture<LakeSnapshot> getReadableLakeSnapshot(TablePath tablePath) {
+        throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
+    }
+
+    @Override
+    public CompletableFuture<DeletionVectors> getDeletionVectors(
+            TablePath tablePath, TableBucket tableBucket, @Nullable Long snapshotId) {
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
     }
 

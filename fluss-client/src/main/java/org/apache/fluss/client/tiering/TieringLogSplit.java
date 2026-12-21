@@ -29,9 +29,9 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 /**
  * The table split for tiering service. It's used to describe the log data of a table bucket.
  *
- * <p>For a table with deletion vectors, a split is a planned round on a lake snapshot. It ends
- * where the bucket leader's deletion vectors for that snapshot end, not at the planned stopping
- * offset.
+ * <p>For a table with deletion vectors, a split requires the deletion vectors of its bucket on a
+ * lake snapshot, its base. It ends where the bucket leader's deletion vectors end, not at the
+ * planned stopping offset.
  */
 public class TieringLogSplit extends TieringSplit {
 
@@ -41,8 +41,9 @@ public class TieringLogSplit extends TieringSplit {
 
     private final long startingOffset;
     private final long stoppingOffset;
-    // the lake snapshot a planned round is based on, -1 for the empty lake; null for other splits
-    @Nullable private final Long roundSnapshotId;
+    // the lake snapshot whose deletion vectors the split requires, -1 for the empty lake; null for
+    // a split that requires none
+    @Nullable private final Long baseLakeSnapshotId;
 
     public TieringLogSplit(
             TablePath tablePath,
@@ -129,7 +130,7 @@ public class TieringLogSplit extends TieringSplit {
             boolean skipCurrentRound,
             int splitIndex,
             long tieringRoundTimestamp,
-            @Nullable Long roundSnapshotId) {
+            @Nullable Long baseLakeSnapshotId) {
         super(
                 tablePath,
                 tableBucket,
@@ -140,21 +141,21 @@ public class TieringLogSplit extends TieringSplit {
                 tieringRoundTimestamp);
         this.startingOffset = startingOffset;
         this.stoppingOffset = stoppingOffset;
-        this.roundSnapshotId = roundSnapshotId;
+        this.baseLakeSnapshotId = baseLakeSnapshotId;
     }
 
     /**
-     * Returns the split of a planned round of a table with deletion vectors, based on lake snapshot
-     * {@code roundSnapshotId} (-1 for the empty lake). The bucket's log ended at {@code
-     * stoppingOffset} when the round was planned.
+     * Returns a split of a table with deletion vectors, which requires the deletion vectors of its
+     * bucket on lake snapshot {@code baseLakeSnapshotId} (-1 for the empty lake). The bucket's log
+     * ended at {@code stoppingOffset} when the split was generated.
      */
-    public static TieringLogSplit plannedRound(
+    public static TieringLogSplit forDeletionVectors(
             TablePath tablePath,
             TableBucket tableBucket,
             @Nullable String partitionName,
             long startingOffset,
             long stoppingOffset,
-            long roundSnapshotId) {
+            long baseLakeSnapshotId) {
         return new TieringLogSplit(
                 tablePath,
                 tableBucket,
@@ -165,7 +166,7 @@ public class TieringLogSplit extends TieringSplit {
                 false,
                 UNKNOWN_SPLIT_INDEX,
                 UNKNOWN_TIERING_ROUND_TIMESTAMP,
-                roundSnapshotId);
+                baseLakeSnapshotId);
     }
 
     @Override
@@ -181,20 +182,29 @@ public class TieringLogSplit extends TieringSplit {
         return stoppingOffset;
     }
 
-    /** Returns whether the split is a planned round of a table with deletion vectors. */
-    public boolean isPlannedRound() {
-        return roundSnapshotId != null;
+    /** Returns whether the split requires the deletion vectors of its bucket. */
+    public boolean requiresDeletionVectors() {
+        return baseLakeSnapshotId != null;
     }
 
-    /** Returns the lake snapshot the planned round is based on, or -1 for the empty lake. */
-    public long getRoundSnapshotId() {
-        checkState(roundSnapshotId != null, "Split %s is not a planned round.", splitId());
-        return roundSnapshotId;
+    /**
+     * Returns the lake snapshot whose deletion vectors the split requires, or -1 for the empty
+     * lake.
+     */
+    public long getBaseLakeSnapshotId() {
+        checkState(
+                baseLakeSnapshotId != null,
+                "Split %s does not require deletion vectors.",
+                splitId());
+        return baseLakeSnapshotId;
     }
 
-    /** Returns a copy of this planned round that ends at {@code stoppingOffset}. */
+    /** Returns a copy of this split that ends at {@code stoppingOffset}. */
     public TieringLogSplit withStoppingOffset(long stoppingOffset) {
-        checkState(roundSnapshotId != null, "Split %s is not a planned round.", splitId());
+        checkState(
+                baseLakeSnapshotId != null,
+                "Split %s does not require deletion vectors.",
+                splitId());
         return new TieringLogSplit(
                 tablePath,
                 tableBucket,
@@ -205,7 +215,7 @@ public class TieringLogSplit extends TieringSplit {
                 skipCurrentRound,
                 splitIndex,
                 tieringRoundTimestamp,
-                roundSnapshotId);
+                baseLakeSnapshotId);
     }
 
     @Override
@@ -230,7 +240,7 @@ public class TieringLogSplit extends TieringSplit {
                 + splitIndex
                 + ", tieringRoundTimestamp="
                 + tieringRoundTimestamp
-                + (roundSnapshotId == null ? "" : ", roundSnapshotId=" + roundSnapshotId)
+                + (baseLakeSnapshotId == null ? "" : ", baseLakeSnapshotId=" + baseLakeSnapshotId)
                 + '}';
     }
 
@@ -246,7 +256,7 @@ public class TieringLogSplit extends TieringSplit {
                 skipCurrentRound,
                 splitIndex,
                 tieringRoundTimestamp,
-                roundSnapshotId);
+                baseLakeSnapshotId);
     }
 
     @Override
@@ -260,11 +270,11 @@ public class TieringLogSplit extends TieringSplit {
         TieringLogSplit that = (TieringLogSplit) object;
         return startingOffset == that.startingOffset
                 && stoppingOffset == that.stoppingOffset
-                && Objects.equals(roundSnapshotId, that.roundSnapshotId);
+                && Objects.equals(baseLakeSnapshotId, that.baseLakeSnapshotId);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), startingOffset, stoppingOffset, roundSnapshotId);
+        return Objects.hash(super.hashCode(), startingOffset, stoppingOffset, baseLakeSnapshotId);
     }
 }
