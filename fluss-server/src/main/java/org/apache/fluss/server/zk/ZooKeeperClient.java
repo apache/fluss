@@ -894,6 +894,32 @@ public class ZooKeeperClient implements AutoCloseable {
         return getOrEmpty(ZkData.IndexZNode.path(path, name)).map(ZkData.IndexZNode::decode);
     }
 
+    /** Reads an index registration and its version together. */
+    public Optional<VersionedData<IndexRegistration>> getIndexRegistrationWithVersion(
+            TablePath path, String name) throws Exception {
+        return getVersionedData(ZkData.IndexZNode.path(path, name), ZkData.IndexZNode::decode);
+    }
+
+    /** Publishes a schema and removes its dropped index registrations atomically. */
+    public void dropIndexes(
+            TablePath tablePath,
+            int expectedTableZkVersion,
+            int nextSchemaId,
+            Schema nextSchema,
+            Map<String, Integer> indexZkVersions,
+            int coordinatorEpochVersion)
+            throws Exception {
+        ZkIndexOperations.dropIndexes(
+                this,
+                zkOp,
+                tablePath,
+                expectedTableZkVersion,
+                nextSchemaId,
+                nextSchema,
+                indexZkVersions,
+                coordinatorEpochVersion);
+    }
+
     /** Reads existing registrations for the indexes declared in the schema. */
     public Map<String, IndexRegistration> getIndexRegistrations(TablePath tablePath, Schema schema)
             throws Exception {

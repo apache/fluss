@@ -289,6 +289,7 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableCo
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableDistributionChanges;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableSchemaChanges;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toDatabaseChanges;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toDropIndexNames;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTableBucketOffsets;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
 import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignment;
@@ -1093,6 +1094,30 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         TablePath tablePath = toTablePath(request.getTablePath());
         tablePath.validate();
         authorizeTable(OperationType.ALTER, tablePath);
+
+        if (request.getDropIndexesCount() > 0) {
+            if (currentApiVersion() < ApiKeys.ALTER_TABLE_DROP_INDEXES_MIN_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Dropping indexes requires ALTER_TABLE version "
+                                + ApiKeys.ALTER_TABLE_DROP_INDEXES_MIN_VERSION
+                                + " or newer.");
+            }
+            if (request.getConfigChangesCount() > 0
+                    || request.getAddColumnsCount() > 0
+                    || request.getDropColumnsCount() > 0
+                    || request.getRenameColumnsCount() > 0
+                    || request.getModifyColumnsCount() > 0
+                    || request.hasModifyBucketCount()) {
+                throw new InvalidAlterTableException(
+                        "Dropping indexes cannot be combined with other table changes.");
+            }
+            metadataManager.dropIndexes(
+                    tablePath,
+                    toDropIndexNames(request),
+                    request.isIgnoreIfNotExists(),
+                    coordinatorZkVersionSupplier.get());
+            return CompletableFuture.completedFuture(new AlterTableResponse());
+        }
 
         List<TableChange> alterTableConfigChanges =
                 toAlterTableConfigChanges(request.getConfigChangesList());

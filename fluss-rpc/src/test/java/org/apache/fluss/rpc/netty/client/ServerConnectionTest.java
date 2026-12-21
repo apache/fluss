@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbApiVersion;
+import org.apache.fluss.rpc.messages.PbDropIndex;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
@@ -106,6 +107,7 @@ import java.net.Socket;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -508,7 +510,7 @@ public class ServerConnectionTest {
     }
 
     @Test
-    void testRejectBucketCountChangeForOldServer() throws Exception {
+    void testAlterTableVersionCompatibility() throws Exception {
         ServerConnection connection =
                 new ServerConnection(
                         bootstrap,
@@ -532,6 +534,19 @@ public class ServerConnectionTest {
                     .isInstanceOf(UnsupportedVersionException.class)
                     .hasMessageContaining("requires ALTER_TABLE version 1 or newer")
                     .hasMessageContaining("negotiated version 0");
+            connection.validateVersionCompatibility(
+                    ApiKeys.ALTER_TABLE, (short) 1, bucketCountRequest);
+            AlterTableRequest drop =
+                    new AlterTableRequest()
+                            .addAllDropIndexes(
+                                    Collections.singletonList(
+                                            new PbDropIndex().setIndexName("by_a")));
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.ALTER_TABLE, (short) 1, drop))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(ApiKeys.ALTER_TABLE, (short) 2, drop);
         } finally {
             connection.close().get();
         }

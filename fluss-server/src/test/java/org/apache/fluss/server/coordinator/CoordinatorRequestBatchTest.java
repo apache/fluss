@@ -287,8 +287,9 @@ class CoordinatorRequestBatchTest {
         assertThat(update.getTableMetadataList()).isEmpty();
     }
 
-    @Test
-    void testIndexUpdatesAndDeletionAreNestedUnderMainTable() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testIndexUpdatesAndDeletionAreNestedUnderMainTable(boolean queued) throws Exception {
         TablePath path = TablePath.of("db", "indexed_orders");
         Schema schema =
                 Schema.newBuilder()
@@ -321,8 +322,21 @@ class CoordinatorRequestBatchTest {
         coordinatorContext.registerTable(main);
         coordinatorContext.registerTable(index);
         for (boolean deleted : Arrays.asList(false, true)) {
-            if (deleted) {
+            if (deleted && queued) {
                 coordinatorContext.queueTableDeletion(Collections.singleton(101L));
+            } else if (deleted) {
+                Schema next = schema.withoutIndexes(Collections.singleton("by_value"));
+                coordinatorContext.updateTableInfo(
+                        TableInfo.of(
+                                path,
+                                100,
+                                2,
+                                TableDescriptor.builder(main.toTableDescriptor())
+                                        .schema(next)
+                                        .build(),
+                                DEFAULT_REMOTE_DATA_DIR,
+                                0,
+                                0));
             }
             UpdateMetadataRequest request = roundTrip(sendMetadataUpdate(101, null));
             assertThat(request.getTableMetadatasCount()).isEqualTo(1);

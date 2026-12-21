@@ -1473,11 +1473,24 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         System.currentTimeMillis(),
                         oldTableInfo.getBucketCountEpoch()));
 
-        updateTabletServerMetadataCache(
-                new HashSet<>(coordinatorContext.getLiveTabletServers().values()),
-                tableId,
-                null,
-                null);
+        coordinatorRequestBatch.newBatch();
+        Set<Integer> serverIds = coordinatorContext.getLiveTabletServers().keySet();
+        coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                serverIds, tableId, null, Collections.emptySet());
+        Set<String> removed = new HashSet<>();
+        oldTableInfo.getSchema().getIndexes().forEach(index -> removed.add(index.getIndexName()));
+        schemaInfo.getSchema().getIndexes().forEach(index -> removed.remove(index.getIndexName()));
+        if (!removed.isEmpty()) {
+            for (long indexId : coordinatorContext.getIndexTableIds(tableId)) {
+                TableInfo indexTable = coordinatorContext.getTableInfoById(indexId);
+                if (indexTable instanceof IndexTableInfo
+                        && removed.contains(((IndexTableInfo) indexTable).getIndexName())) {
+                    coordinatorRequestBatch.addUpdateMetadataRequestForTabletServers(
+                            serverIds, indexId, null, Collections.emptySet());
+                }
+            }
+        }
+        coordinatorRequestBatch.sendUpdateMetadataRequest();
     }
 
     private void processTableRegistrationChange(TableRegistrationChangeEvent event) {

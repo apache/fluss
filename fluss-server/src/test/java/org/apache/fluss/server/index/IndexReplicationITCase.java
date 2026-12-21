@@ -46,12 +46,17 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
+import org.apache.fluss.rpc.messages.AlterTableRequest;
+import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.GetTableInfoResponse;
 import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.rpc.util.CommonRpcMessageUtils;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
@@ -470,6 +475,62 @@ class IndexReplicationITCase {
                 Duration.ofSeconds(20),
                 "sync index caught up");
         verify("by_w", 3, valueFor(0), true);
+    }
+
+    @Test
+    void testDropUnavailableSyncIndex() throws Exception {
+        start(false, 1, IndexVisibility.SYNC);
+        cluster.stopTabletServer(1);
+        CompletableFuture<Errors> writer = putKv(1, -1, 60000);
+        TabletServerMetricGroup node = source.tableMetrics().getServerMetricGroup();
+        Gauge<?> writes = (Gauge<?>) node.getMetrics().get(MetricNames.DELAYED_WRITE_COUNT);
+        Gauge<?> reads = (Gauge<?>) node.getMetrics().get(MetricNames.DELAYED_FETCH_COUNT);
+        FetchLogRequest fetch =
+                new FetchLogRequest()
+                        .setFollowerServerId(-1)
+                        .setMaxBytes(4096)
+                        .setMaxWaitMs(60000)
+                        .setMinBytes(1)
+                        .setReadMode(ReadMode.SYNC_INDEX_WATERMARK.value());
+        fetch.addTablesReq()
+                .setTableId(main.getTableId())
+                .setProjectionPushdownEnabled(false)
+                .addBucketsReq()
+                .setBucketId(0)
+                .setFetchOffset(0)
+                .setMaxFetchBytes(4096);
+        CompletableFuture<FetchLogResultForBucket> reader =
+                cluster.newTabletServerClientForNode(0)
+                        .fetchLog(fetch)
+                        .thenApply(
+                                response ->
+                                        CommonRpcMessageUtils.getFetchLogResultForBucket(
+                                                bucket,
+                                                main.getTablePath(),
+                                                response.getTablesRespAt(0).getBucketsRespAt(0)));
+        waitUntil(
+                () ->
+                        source.getLogHighWatermark() == 1
+                                && writes.getValue().equals(1)
+                                && reads.getValue().equals(1)
+                                && node.indexReplicationRetries().getCount() > 0,
+                Duration.ofSeconds(20),
+                "SYNC writer and reader waiting for unavailable index");
+        assertThat(source.getSyncIndexAckedOffset()).isZero();
+        assertThat(writer).isNotDone();
+        assertThat(reader).isNotDone();
+
+        AlterTableRequest request = new AlterTableRequest().setIgnoreIfNotExists(false);
+        request.setTablePath()
+                .setDatabaseName(main.getTablePath().getDatabaseName())
+                .setTableName(main.getTablePath().getTableName());
+        request.addDropIndexe().setIndexName("by_v");
+        cluster.newCoordinatorClient().alterTable(request).get();
+        assertThat(writer.get(10, TimeUnit.SECONDS)).isEqualTo(Errors.NONE);
+        assertThat(reader.get(10, TimeUnit.SECONDS).recordsOrEmpty().sizeInBytes()).isPositive();
+        main = cluster.getMetadataManager().getTable(main.getTablePath());
+        awaitReplication(1);
+        verify("by_w", 1, valueFor(0), true);
     }
 
     @Test

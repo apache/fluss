@@ -25,12 +25,14 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -75,6 +77,10 @@ class SecondaryIndexLookupITCase {
     private Replica replica;
 
     private void createTable(boolean partitioned) throws Exception {
+        createTable(partitioned, false);
+    }
+
+    private void createTable(boolean partitioned, boolean secondIndex) throws Exception {
         Schema.Builder builder =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
@@ -87,7 +93,11 @@ class SecondaryIndexLookupITCase {
         } else {
             builder.primaryKey("id");
         }
-        Schema schema = builder.index("idx", "v", "n").build();
+        builder.index("idx", "v", "n");
+        if (secondIndex) {
+            builder.index("by_n", "n");
+        }
+        Schema schema = builder.build();
         long index = createIndexedTable(descriptor.schema(schema).build());
         if (!partitioned) {
             CLUSTER.waitUntilTableReady(path);
@@ -139,6 +149,62 @@ class SecondaryIndexLookupITCase {
                     .isInstanceOf(PrefixKeyLookuper.class);
             assertThat(lookup.lookupBy("b", "pt", "a").createLookuper())
                     .isInstanceOf(SecondaryIndexLookuper.class);
+        }
+    }
+
+    @Test
+    void testBoundLookupAfterIndexDrop() throws Exception {
+        createTable(false, true);
+        try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
+                Table table = connection.getTable(path)) {
+            table.newUpsert().createWriter().upsert(row(1, 7, 8)).get();
+            Lookuper bound = table.newLookup().lookupBy("n", "v").createLookuper();
+            retry(
+                    Duration.ofSeconds(30),
+                    () ->
+                            assertThat(bound.lookup(key).get().getRowList())
+                                    .extracting(result -> result.getInt(0))
+                                    .containsExactly(1));
+            connection
+                    .getAdmin()
+                    .alterTable(
+                            path, Collections.singletonList(TableChange.dropIndex("idx")), false)
+                    .get();
+            retry(Duration.ofSeconds(30), () -> assertRetired(bound));
+            try (Table updated = connection.getTable(path)) {
+                Lookuper remaining = updated.newLookup().lookupBy("n").createLookuper();
+                retry(
+                        Duration.ofSeconds(30),
+                        () ->
+                                assertThat(remaining.lookup(row(8)).get().getRowList())
+                                        .extracting(result -> result.getInt(0))
+                                        .containsExactly(1));
+            }
+        }
+    }
+
+    @Test
+    void testDropIndexesOnPartitionedTable() throws Exception {
+        createTable(true, true);
+        try (Connection connection =
+                ConnectionFactory.createConnection(CLUSTER.getClientConfig())) {
+            Admin admin = connection.getAdmin();
+            admin.createPartition(path, spec("before"), false).get();
+            TableChange drop = TableChange.dropIndex("idx");
+            assertThatThrownBy(
+                            () ->
+                                    admin.alterTable(
+                                                    path,
+                                                    Arrays.asList(drop, TableChange.set("x", "y")),
+                                                    false)
+                                            .get())
+                    .hasCauseInstanceOf(InvalidAlterTableException.class)
+                    .hasMessageContaining("cannot be combined");
+            admin.alterTable(path, Arrays.asList(drop, TableChange.dropIndex("by_n")), false).get();
+            assertThat(admin.getTableInfo(path).get().getSchema().getIndexes()).isEmpty();
+            admin.dropPartition(path, spec("before"), false).get();
+            admin.createPartition(path, spec("after"), false).get();
+            admin.dropPartition(path, spec("after"), false).get();
         }
     }
 
