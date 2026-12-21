@@ -39,6 +39,7 @@ import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
 import org.apache.kafka.clients.producer.KafkaProducer;
@@ -97,15 +98,24 @@ class KafkaProduceAppendITCase {
                     .build();
 
     @ParameterizedTest
-    @CsvSource({"binary,0", "binary,1", "binary,all", "string,all"})
-    void testValuesAndTombstonesRoundTrip(String format, String acks) throws Exception {
+    @CsvSource({
+        "binary,0,STRING",
+        "binary,1,STRING",
+        "binary,all,STRING",
+        "binary,all,VARIANT",
+        "string,all,STRING",
+        "string,all,VARIANT"
+    })
+    void testValuesAndTombstonesRoundTrip(String format, String acks, String rescueType)
+            throws Exception {
         List<byte[]> values = Arrays.asList(null, new byte[0], VALUE, null);
         List<byte[]> keys = Arrays.asList(new byte[] {(byte) 0xff}, null, null, KEY);
-        TablePath path = TablePath.of(DATABASE, "produce_null_" + format + "_" + acks);
+        TablePath path =
+                TablePath.of(DATABASE, "produce_null_" + format + "_" + acks + "_" + rescueType);
         try (Connection connection = ConnectionFactory.createConnection(CLUSTER.getClientConfig());
                 org.apache.fluss.client.admin.Admin admin = connection.getAdmin()) {
             admin.createDatabase(DATABASE, DatabaseDescriptor.EMPTY, true).get();
-            admin.createTable(path, descriptor(format), false).get();
+            admin.createTable(path, descriptor(format, DataTypes.parse(rescueType)), false).get();
             CLUSTER.waitUntilAllGatewayHasSameMetadata();
             // acks=0 has no broker response, so wait before submitting an unretried write.
             CLUSTER.waitUntilAllReplicaReady(
@@ -562,6 +572,10 @@ class KafkaProduceAppendITCase {
     }
 
     private static TableDescriptor descriptor(String format) {
+        return descriptor(format, DataTypes.STRING());
+    }
+
+    private static TableDescriptor descriptor(String format, DataType rescueType) {
         boolean binary = format.equals("binary");
         return TableDescriptor.builder()
                 .schema(
@@ -572,7 +586,7 @@ class KafkaProduceAppendITCase {
                                 .column(
                                         "_kafka_headers",
                                         DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()))
-                                .column("_kafka_rescue", DataTypes.STRING())
+                                .column("_kafka_rescue", rescueType)
                                 .column("_kafka_key", DataTypes.BYTES())
                                 .column(
                                         "_kafka_metadata",

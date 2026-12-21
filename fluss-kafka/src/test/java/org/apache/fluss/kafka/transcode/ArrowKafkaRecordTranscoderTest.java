@@ -121,14 +121,13 @@ class ArrowKafkaRecordTranscoderTest {
                                 new RecordHeader("duplicate", bytes("last")),
                                 new RecordHeader("nullable", null),
                                 new RecordHeader("", new byte[0])));
-        for (boolean systemFields : new boolean[] {false, true}) {
-            // Each distinct schema has its own schema ID, as required by native Fluss writes.
+        // Each distinct schema has its own schema ID, as required by native Fluss writes.
+        int schemaId = 0;
+        for (DataType rescueType : Arrays.asList(null, DataTypes.STRING(), DataTypes.VARIANT())) {
             TableInfo table =
-                    table(
-                            42L,
-                            systemFields ? 1 : 0,
-                            envelope(string, systemFields).toTableDescriptor());
+                    table(42L, schemaId++, envelope(string, rescueType).toTableDescriptor());
             KafkaTableSchema contract = KafkaTableSchema.resolve(table.toTableDescriptor());
+            assertThat(contract.rescueType()).isEqualTo(rescueType);
             read(
                     transcoder.transcode(7, Collections.singletonList(record), table),
                     table,
@@ -196,7 +195,7 @@ class ArrowKafkaRecordTranscoderTest {
 
     @Test
     void testSchemaChangeRebuildsFieldMapping() throws Exception {
-        TableInfo original = envelope(false, true);
+        TableInfo original = envelope(false, DataTypes.STRING());
         List<Record> records =
                 Collections.singletonList(
                         record(
@@ -253,7 +252,7 @@ class ArrowKafkaRecordTranscoderTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testNullAndEmptyPayloadsRemainDistinct(boolean string) throws Exception {
-        TableInfo table = envelope(string, true);
+        TableInfo table = envelope(string, DataTypes.STRING());
         List<Record> records =
                 Arrays.asList(
                         record(Record.NO_TIMESTAMP, null, null, Collections.emptyList()),
@@ -294,7 +293,7 @@ class ArrowKafkaRecordTranscoderTest {
                 records.add(record(timestamp, type, null, bytes("v"), Collections.emptyList()));
             }
         }
-        TableInfo table = envelope(false, true);
+        TableInfo table = envelope(false, DataTypes.STRING());
         for (int partition : new int[] {7, 3}) {
             AtomicInteger next = new AtomicInteger();
             read(
@@ -630,17 +629,17 @@ class ArrowKafkaRecordTranscoderTest {
     }
 
     private static TableInfo valueTable() {
-        return envelope(true, false);
+        return envelope(true, null);
     }
 
-    private static TableInfo envelope(boolean string, boolean systemFields) {
+    private static TableInfo envelope(boolean string, @Nullable DataType rescueType) {
         Schema.Builder schema = Schema.newBuilder();
-        if (systemFields) {
+        if (rescueType != null) {
             schema.column("_kafka_headers", DataTypes.MAP(DataTypes.STRING(), DataTypes.BYTES()));
-            schema.column("_kafka_rescue", DataTypes.STRING());
+            schema.column("_kafka_rescue", rescueType);
         }
         schema.column("_kafka_value", valueType(string));
-        if (systemFields) {
+        if (rescueType != null) {
             schema.column("_kafka_key", DataTypes.BYTES());
             schema.column("_kafka_metadata", metadataType());
         }
