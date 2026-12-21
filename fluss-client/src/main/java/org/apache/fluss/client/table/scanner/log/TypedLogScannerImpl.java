@@ -26,11 +26,15 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.RowType;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * Adapter that converts {@link InternalRow} records from a {@link LogScanner} into POJOs of type T.
@@ -47,6 +51,59 @@ public class TypedLogScannerImpl<T> implements TypedLogScanner<T> {
         RowType projection =
                 projectedColumns == null ? tableSchema : tableSchema.project(projectedColumns);
         this.converter = RowToPojoConverter.of(pojoClass, tableSchema, projection);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void consume() {
+        delegate.consume();
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void consume(@Nullable ConsumerRebalanceListener listener) {
+        delegate.consume(listener);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void stopConsume() {
+        delegate.stopConsume();
+    }
+
+    @Override
+    public Set<TableBucket> assignment() {
+        return delegate.assignment();
+    }
+
+    @Override
+    public long position(TableBucket bucket) {
+        return delegate.position(bucket);
+    }
+
+    @Override
+    public Map<TableBucket, OffsetMetadata> committed(Set<TableBucket> buckets) {
+        return delegate.committed(buckets);
+    }
+
+    @Override
+    public Map<TableBucket, OffsetMetadata> committed(Set<TableBucket> buckets, Duration timeout) {
+        return delegate.committed(buckets, timeout);
+    }
+
+    @Override
+    public void seek(TableBucket bucket, long offset) {
+        delegate.seek(bucket, offset);
+    }
+
+    @Override
+    public void seekToBeginning(Collection<TableBucket> buckets) {
+        delegate.seekToBeginning(buckets);
+    }
+
+    @Override
+    public void seekToEnd(Collection<TableBucket> buckets) {
+        delegate.seekToEnd(buckets);
     }
 
     @Override
@@ -133,6 +190,12 @@ public class TypedLogScannerImpl<T> implements TypedLogScanner<T> {
     @Override
     public void subscribe(long partitionId, int bucket, long offset) {
         delegate.subscribe(partitionId, bucket, offset);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void unsubscribe(int bucket) {
+        delegate.unsubscribe(bucket);
     }
 
     @Override

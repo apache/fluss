@@ -436,6 +436,11 @@ public class MetricNames {
     public static final String SCANNER_FETCH_RATE = "fetchRequestsPerSecond";
     public static final String SCANNER_BYTES_PER_REQUEST = "bytesPerRequest";
     public static final String SCANNER_RECORDS_LAG = "recordsLag";
+    public static final String SCANNER_RECONCILE_TOTAL = "reconcileTotal";
+    public static final String SCANNER_RECONCILE_LATENCY_AVG_MS = "reconcileLatencyAvgMs";
+    public static final String SCANNER_ASSIGNED_BUCKETS_COUNT = "assignedBucketsCount";
+    public static final String SCANNER_HEARTBEATS_PER_SECOND = "heartbeatsPerSecond";
+    public static final String SCANNER_LAST_HEARTBEAT_SECONDS_AGO = "lastHeartbeatSecondsAgo";
     public static final String SCANNER_REMOTE_FETCH_BYTES_RATE = "remoteFetchBytesPerSecond";
     public static final String SCANNER_REMOTE_FETCH_RATE = "remoteFetchRequestsPerSecond";
     public static final String SCANNER_REMOTE_FETCH_ERROR_RATE = "remoteFetchErrorPerSecond";

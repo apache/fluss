@@ -19,6 +19,7 @@ package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.ScannerMetricGroup;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
@@ -30,6 +31,7 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -73,6 +75,7 @@ import javax.annotation.concurrent.GuardedBy;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -81,6 +84,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.Set;
 import java.util.function.BiPredicate;
 
@@ -120,6 +124,10 @@ public class LogFetcher implements Closeable {
 
     @GuardedBy("this")
     private boolean isClosed = false;
+
+    @GuardedBy("this")
+    @Nullable
+    private Queue<Runnable> managedCompletions;
 
     private final MetadataUpdater metadataUpdater;
     private final ScannerMetricGroup scannerMetricGroup;
@@ -178,6 +186,7 @@ public class LogFetcher implements Closeable {
                         logScannerStatus,
                         metadataUpdater,
                         this::checkAndUpdateMetadata,
+                        this::onCompletion,
                         logFetchBuffer);
         this.nodesWithPendingFetchRequests = new HashSet<>();
         this.metadataUpdater = metadataUpdater;
@@ -286,6 +295,56 @@ public class LogFetcher implements Closeable {
         logFetchBuffer.wakeup();
     }
 
+    void signalRebalance() {
+        logFetchBuffer.signalRebalance();
+    }
+
+    synchronized void enableManagedSubscription() {
+        managedCompletions = new ArrayDeque<>();
+    }
+
+    synchronized void disableManagedSubscription() {
+        // Drain under the same lock as onCompletion so no response is stranded between modes.
+        drainCompletions();
+        managedCompletions = null;
+    }
+
+    // A managed scanner applies completions after processing ownership changes. This prevents
+    // late fetches from repopulating revoked buckets during a listener callback. Once closed,
+    // response handlers only release resources (including any retained network buffer).
+    private synchronized void onCompletion(Runnable completion) {
+        if (managedCompletions == null || isClosed) {
+            completion.run();
+        } else {
+            managedCompletions.add(completion);
+            logFetchBuffer.signalRebalance();
+        }
+    }
+
+    synchronized void drainCompletions() {
+        if (managedCompletions != null) {
+            Runnable completion;
+            while ((completion = managedCompletions.poll()) != null) {
+                completion.run();
+            }
+        }
+    }
+
+    synchronized void seek(Map<TableBucket, Long> positions) {
+        logScannerStatus.assignScanBuckets(positions);
+        discardFetches(positions.keySet());
+    }
+
+    Map<TableBucket, Long> listOffsets(Set<TableBucket> buckets, OffsetSpec spec, long timeoutMs) {
+        return offsetFetcher.listOffsets(buckets, spec, timeoutMs);
+    }
+
+    synchronized void discardFetches(Collection<TableBucket> buckets) {
+        Set<TableBucket> retained = logScannerStatus.assignment();
+        retained.removeAll(buckets);
+        logFetchBuffer.retainAll(retained);
+    }
+
     void resetPositionsIfNeeded() {
         offsetFetcher.resetPositionsIfNeeded();
     }
@@ -324,7 +383,10 @@ public class LogFetcher implements Closeable {
                     metadataUpdater.updateTableOrPartitionMetadata(tablePath, null);
                 }
             } catch (Exception e) {
-                if (e instanceof PartitionNotExistException) {
+                if (e instanceof TableNotExistException && managedCompletions != null) {
+                    // The group owner will invalidate the binding or revoke the old generation.
+                    LOG.debug("Awaiting group metadata for dropped table {}", tablePath);
+                } else if (e instanceof PartitionNotExistException) {
                     LOG.warn(
                             "Receive PartitionNotExistException when update metadata, ignore it",
                             e);
@@ -352,7 +414,7 @@ public class LogFetcher implements Closeable {
 
             try {
                 gateway.fetchLog(fetchLogRequest)
-                        .whenComplete(
+                        .whenCompleteAsync(
                                 (fetchLogResponse, e) -> {
                                     if (e != null) {
                                         handleFetchLogException(
@@ -364,7 +426,8 @@ public class LogFetcher implements Closeable {
                                                 fetchLogResponse,
                                                 fetchRequestContext);
                                     }
-                                });
+                                },
+                                this::onCompletion);
             } catch (Throwable t) {
                 handleFetchLogException(destination, fetchRequestContext, t);
             }
@@ -620,7 +683,13 @@ public class LogFetcher implements Closeable {
                             isCheckCrcs);
             logFetchBuffer.pend(pendingFetch);
             downloadFuture.whenComplete(
-                    (throwable) -> logFetchBuffer.tryComplete(segment.tableBucket(), throwable));
+                    throwable ->
+                            onCompletion(
+                                    () -> {
+                                        if (!isClosed) {
+                                            logFetchBuffer.tryComplete(pendingFetch, throwable);
+                                        }
+                                    }));
         }
     }
 
@@ -753,6 +822,7 @@ public class LogFetcher implements Closeable {
         if (!isClosed) {
             isClosed = true;
             offsetFetcher.close();
+            drainCompletions();
             IOUtils.closeQuietly(logFetchBuffer, "logFetchBuffer");
             IOUtils.closeQuietly(remoteLogDownloader, "remoteLogDownloader");
             for (TableReadContext tableReadContext : tableReadContexts.values()) {

@@ -30,6 +30,8 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.StaleMemberEpochException;
+import org.apache.fluss.exception.UnknownMemberIdException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
@@ -92,6 +94,12 @@ public final class ConsumerGroupClient implements AutoCloseable {
 
     private volatile boolean closed;
 
+    // Null means manual mode. Publish both fields together so commits never mix two generations.
+    @Nullable private volatile Membership membership;
+
+    // Ordered by submission on the scanner thread, including final commits before revocation.
+    private CompletableFuture<Void> managedCommitTail = CompletableFuture.completedFuture(null);
+
     /** Submitted commits whose result has yet to be queued. */
     private final AtomicInteger pendingAsyncCommits = new AtomicInteger();
 
@@ -100,6 +108,8 @@ public final class ConsumerGroupClient implements AutoCloseable {
 
     /** Accessed only by scanner operations (including close), never by RPC callbacks. */
     private PendingOffsetFetchRequest pendingOffsetFetch;
+
+    @Nullable private Runnable offsetFetchSignal;
 
     /** Deadline (in milliseconds) for the next auto-commit; 0 when auto-commit is disabled. */
     private long nextAutoCommitDeadlineMs;
@@ -151,6 +161,45 @@ public final class ConsumerGroupClient implements AutoCloseable {
                 autoCommitEnabled ? clock.milliseconds() + autoCommitIntervalMs : 0L;
     }
 
+    /** Records a successful heartbeat for subsequent managed commits. */
+    public void updateMembership(String memberId, int memberEpoch) {
+        membership = new Membership(memberId, memberEpoch);
+    }
+
+    /** Prevents an unjoined or fenced member from falling back to an unfenced manual commit. */
+    public void resetMembership() {
+        membership = Membership.UNJOINED;
+    }
+
+    /** Restores unmanaged commits after the scanner has stopped managed consumption. */
+    public void clearMembership() {
+        membership = null;
+        managedCommitTail = CompletableFuture.completedFuture(null);
+    }
+
+    /** Whether a previously managed scanner currently lacks a valid commit epoch. */
+    public boolean isUnjoined() {
+        return membership == Membership.UNJOINED;
+    }
+
+    /** Wakes a managed poll when an asynchronous lookup for newly assigned buckets completes. */
+    public void setOffsetFetchSignal(@Nullable Runnable signal) {
+        offsetFetchSignal = signal;
+    }
+
+    /** Whether the scanner can wait for a lookup completion instead of scheduling a retry. */
+    public boolean hasPendingOffsetFetch() {
+        return pendingOffsetFetch != null;
+    }
+
+    /** Drops a lookup started under an earlier assignment, even if the same buckets return. */
+    public void discardPendingOffsetFetch() {
+        if (pendingOffsetFetch != null) {
+            pendingOffsetFetch.response.cancel(false);
+            pendingOffsetFetch = null;
+        }
+    }
+
     /** Returns the cached owner gateway or shares the single in-flight discovery request. */
     public CompletableFuture<TabletServerGateway> getOrDiscoverOwner() {
         final CompletableFuture<TabletServerGateway> discovery;
@@ -170,7 +219,11 @@ public final class ConsumerGroupClient implements AutoCloseable {
         }
 
         try {
-            discoverOwner()
+            FutureUtils.orTimeout(
+                            discoverOwner(),
+                            requestTimeoutMs,
+                            TimeUnit.MILLISECONDS,
+                            "Timed out discovering owner of group " + groupId)
                     .thenApply(metadataUpdater::newTabletServerClientForNode)
                     .whenComplete(
                             (gateway, error) -> completeOwnerDiscovery(discovery, gateway, error));
@@ -341,7 +394,12 @@ public final class ConsumerGroupClient implements AutoCloseable {
             String failureMessage,
             String interruptionMessage) {
         Throwable cause = stripFutureException(error);
-        if (!(cause instanceof RetriableException)) {
+        if (cause instanceof StaleMemberEpochException
+                || cause instanceof UnknownMemberIdException) {
+            // Only a heartbeat can establish a new epoch. Never replay this commit after fencing.
+            throw (RuntimeException) cause;
+        }
+        if (!(cause instanceof RetriableException) && !(cause instanceof TimeoutException)) {
             if (cause instanceof RuntimeException) {
                 throw (RuntimeException) cause;
             }
@@ -396,6 +454,10 @@ public final class ConsumerGroupClient implements AutoCloseable {
             current.response.cancel(false);
         }
         pendingOffsetFetch = created;
+        Runnable signal = offsetFetchSignal;
+        if (signal != null) {
+            created.response.whenComplete((ignored, error) -> signal.run());
+        }
         return created;
     }
 
@@ -403,12 +465,19 @@ public final class ConsumerGroupClient implements AutoCloseable {
             Set<TableBucket> tableBuckets) {
         GetConsumerOffsetsRequest request =
                 ClientRpcMessageUtils.makeGetConsumerOffsetsRequest(groupId, tableBuckets);
-        return getOrDiscoverOwner()
-                .thenCompose(gateway -> gateway.getConsumerOffsets(request))
-                .thenApply(ClientRpcMessageUtils::toConsumerOffsets)
+        CompletableFuture<Map<TableBucket, OffsetMetadata>> lookup =
+                getOrDiscoverOwner()
+                        .thenCompose(gateway -> gateway.getConsumerOffsets(request))
+                        .thenApply(ClientRpcMessageUtils::toConsumerOffsets);
+        return FutureUtils.orTimeout(
+                        lookup,
+                        requestTimeoutMs,
+                        TimeUnit.MILLISECONDS,
+                        "Timed out fetching offsets for " + groupId)
                 .whenComplete(
                         (ignored, error) -> {
-                            if (shouldForgetOwner(stripFutureException(error))) {
+                            Throwable cause = stripFutureException(error);
+                            if (cause instanceof TimeoutException || shouldForgetOwner(cause)) {
                                 markOwnerUnknown();
                             }
                         });
@@ -419,6 +488,30 @@ public final class ConsumerGroupClient implements AutoCloseable {
             return CompletableFuture.completedFuture(null);
         }
         CommitConsumerOffsetsRequest request = makeCommitConsumerOffsetsRequest(groupId, offsets);
+        Membership member = membership;
+        if (member == Membership.UNJOINED) {
+            throw new UnknownMemberIdException("No active membership for group " + groupId);
+        }
+        if (member != null) {
+            request.setMemberId(member.id).setMemberEpoch(member.epoch);
+            // Dependent stages of a shared owner lookup have no FIFO guarantee. A delayed
+            // periodic commit must not overwrite the final offsets acknowledged at handoff.
+            CompletableFuture<Void> commit =
+                    managedCommitTail
+                            .handle((ignored, error) -> null)
+                            .thenCompose(ignored -> sendCommitRequest(request));
+            managedCommitTail =
+                    FutureUtils.orTimeout(
+                            commit,
+                            requestTimeoutMs,
+                            TimeUnit.MILLISECONDS,
+                            "Timed out committing offsets for " + groupId);
+            return managedCommitTail;
+        }
+        return sendCommitRequest(request);
+    }
+
+    private CompletableFuture<Void> sendCommitRequest(CommitConsumerOffsetsRequest request) {
         return getOrDiscoverOwner()
                 .thenCompose(gateway -> gateway.commitConsumerOffsets(request))
                 .thenApply(ClientRpcMessageUtils::checkCommitConsumerOffsetsResponse)
@@ -525,10 +618,18 @@ public final class ConsumerGroupClient implements AutoCloseable {
             // because CompletableFuture cannot interrupt the underlying RPC.
             discovery.cancel(false);
         }
-        PendingOffsetFetchRequest pendingFetch = pendingOffsetFetch;
-        pendingOffsetFetch = null;
-        if (pendingFetch != null) {
-            pendingFetch.response.cancel(false);
+        discardPendingOffsetFetch();
+    }
+
+    private static final class Membership {
+        private static final Membership UNJOINED = new Membership("", -1);
+
+        private final String id;
+        private final int epoch;
+
+        private Membership(String id, int epoch) {
+            this.id = id;
+            this.epoch = epoch;
         }
     }
 

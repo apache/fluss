@@ -1419,6 +1419,18 @@ KV backpressure metrics report the cooperative backpressure signal computed by p
   </tbody>
 </table>
 
+### Managed log scanners
+
+The `client.scanner` scope reports these metrics for managed subscriptions.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| reconcileTotal | Counter | Number of assignment changes reconciled by the scanner. |
+| reconcileLatencyAvgMs | Gauge | Mean time in milliseconds spent reconciling an assignment, including callbacks. |
+| assignedBucketsCount | Gauge | Number of buckets currently assigned to the scanner. |
+| heartbeatsPerSecond | Meter | Group heartbeats sent per second. |
+| lastHeartbeatSecondsAgo | Gauge | Seconds since the last successful heartbeat, or -1 before the first success. |
+
 ### Flink connector standard metrics
 
 When using Flink to read and write, Fluss has implemented some key standard Flink connector metrics 

@@ -27,6 +27,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -99,6 +100,10 @@ public class LogScannerStatus {
 
     synchronized void assignFromCommittedOffset(TableBucket tableBucket) {
         bucketStatusMap.update(tableBucket, new BucketScanStatus(++assignmentVersion));
+    }
+
+    synchronized boolean awaitingCommittedOffset(TableBucket bucket) {
+        return bucketStatus(bucket).state() == AWAITING_COMMITTED_OFFSET;
     }
 
     synchronized Set<TableBucket> missingCommittedOffsets() {
@@ -211,8 +216,23 @@ public class LogScannerStatus {
                 });
     }
 
-    synchronized void unassignScanBuckets(List<TableBucket> buckets) {
+    synchronized Set<TableBucket> assignment() {
+        return new HashSet<>(bucketStatusMap.bucketSet());
+    }
+
+    synchronized boolean isAssigned(TableBucket bucket) {
+        return bucketStatusMap.contains(bucket);
+    }
+
+    int assignedBucketCount() {
+        return bucketStatusMap.size();
+    }
+
+    synchronized void unassignScanBuckets(Collection<TableBucket> buckets) {
         buckets.forEach(bucketStatusMap::remove);
+        if (bucketStatusMap.size() == 0) {
+            nextResetTimeMs = Long.MAX_VALUE;
+        }
     }
 
     synchronized List<TableBucket> fetchableBuckets(Predicate<TableBucket> isAvailable) {

@@ -65,7 +65,7 @@ public class LogFetchBuffer implements AutoCloseable {
     private final Condition notEmptyCondition = lock.newCondition();
 
     @GuardedBy("lock")
-    private boolean offsetResetCompleted;
+    private boolean pollRequested;
 
     private final AtomicBoolean wokenup = new AtomicBoolean(false);
 
@@ -79,7 +79,11 @@ public class LogFetchBuffer implements AutoCloseable {
     private @Nullable CompletedFetch nextInLineFetch;
 
     @GuardedBy("lock")
-    private @Nullable Throwable throwable;
+    private final Map<TableBucket, Throwable> bucketFailures = new HashMap<>();
+
+    // A failure such as an unsupported read mode applies across assignment changes.
+    @GuardedBy("lock")
+    private @Nullable Throwable scannerFailure;
 
     public LogFetchBuffer() {
         this.completedFetches = new LinkedList<>();
@@ -90,7 +94,12 @@ public class LogFetchBuffer implements AutoCloseable {
      *     error has been recorded, {@code false} otherwise
      */
     boolean isEmpty() {
-        return inLock(lock, () -> completedFetches.isEmpty() && throwable == null);
+        return inLock(
+                lock,
+                () ->
+                        completedFetches.isEmpty()
+                                && bucketFailures.isEmpty()
+                                && scannerFailure == null);
     }
 
     void pend(PendingFetch pendingFetch) {
@@ -107,17 +116,27 @@ public class LogFetchBuffer implements AutoCloseable {
      * Tries to complete the pending fetches in order, convert them into completed fetches in the
      * buffer.
      */
-    void tryComplete(TableBucket tableBucket, Throwable t) {
-        if (t != null) {
-            recordException(t);
-            return;
-        }
+    void tryComplete(PendingFetch source, Throwable t) {
+        TableBucket tableBucket = source.tableBucket();
         inLock(
                 lock,
                 () -> {
+                    LinkedList<PendingFetch> pendings = pendingFetches.get(tableBucket);
+                    if (pendings == null) {
+                        return;
+                    }
+                    if (t != null) {
+                        // A late download can fail after a seek or reassignment of the same bucket.
+                        if (!pendings.contains(source)) {
+                            return;
+                        }
+                        bucketFailures.put(tableBucket, t);
+                        notEmptyCondition.signalAll();
+                        return;
+                    }
+
                     boolean hasCompleted = false;
-                    LinkedList<PendingFetch> pendings = this.pendingFetches.get(tableBucket);
-                    while (pendings != null && !pendings.isEmpty()) {
+                    while (!pendings.isEmpty()) {
                         PendingFetch pendingFetch = pendings.peek();
                         if (pendingFetch.isCompleted()) {
                             CompletedFetch completedFetch = pendingFetch.toCompletedFetch();
@@ -142,7 +161,7 @@ public class LogFetchBuffer implements AutoCloseable {
         inLock(
                 lock,
                 () -> {
-                    throwable = failure;
+                    scannerFailure = failure;
                     notEmptyCondition.signalAll();
                 });
     }
@@ -217,8 +236,8 @@ public class LogFetchBuffer implements AutoCloseable {
                         if (wokenup.compareAndSet(true, false)) {
                             throw new WakeupException("The await is wakeup.");
                         }
-                        if (offsetResetCompleted) {
-                            offsetResetCompleted = false;
+                        if (pollRequested) {
+                            pollRequested = false;
                             return true;
                         }
                         long remainingNanos = deadlineNanos - System.nanoTime();
@@ -237,10 +256,15 @@ public class LogFetchBuffer implements AutoCloseable {
 
     /** Let poll prepare new fetches even if the reset completed just before it began waiting. */
     void signalOffsetReset() {
+        signalRebalance();
+    }
+
+    /** Re-enter the poll loop even if the signal arrives just before the application waits. */
+    void signalRebalance() {
         inLock(
                 lock,
                 () -> {
-                    offsetResetCompleted = true;
+                    pollRequested = true;
                     notEmptyCondition.signalAll();
                 });
     }
@@ -262,6 +286,7 @@ public class LogFetchBuffer implements AutoCloseable {
                 lock,
                 () -> {
                     completedFetches.removeIf(cf -> maybeDrain(buckets, cf));
+                    bucketFailures.keySet().retainAll(buckets);
 
                     if (maybeDrain(buckets, nextInLineFetch)) {
                         nextInLineFetch = null;
@@ -324,8 +349,13 @@ public class LogFetchBuffer implements AutoCloseable {
     }
 
     void checkException() throws FetchException {
-        if (throwable != null) {
-            throw new FetchException(ExceptionUtils.stripCompletionException(throwable));
+        if (scannerFailure != null) {
+            throw new FetchException(ExceptionUtils.stripCompletionException(scannerFailure));
+        }
+        if (!bucketFailures.isEmpty()) {
+            throw new FetchException(
+                    ExceptionUtils.stripCompletionException(
+                            bucketFailures.values().iterator().next()));
         }
     }
 

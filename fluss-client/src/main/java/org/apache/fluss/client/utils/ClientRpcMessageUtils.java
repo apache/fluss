@@ -1403,7 +1403,8 @@ public class ClientRpcMessageUtils {
                 group.hasIsSimpleConsumerGroup() && group.isIsSimpleConsumerGroup());
     }
 
-    private static Set<TableBucket> toAssignedBuckets(List<PbAssignedTableBuckets> tables) {
+    /** Decodes the assigned buckets shared by group descriptions and heartbeat responses. */
+    public static Set<TableBucket> toAssignedBuckets(List<PbAssignedTableBuckets> tables) {
         Set<TableBucket> buckets = new HashSet<>();
         for (PbAssignedTableBuckets table : tables) {
             for (int bucket : table.getBucketIds()) {

@@ -451,14 +451,17 @@ of the JVM temporary directory when neither key is set.
 ## Client consumer groups
 
 Set these options on the client `Configuration` passed to `ConnectionFactory.createConnection`.
-They apply to both `LogScanner` and `MultiTableLogScanner`.
+They apply to `LogScanner`, `TypedLogScanner`, and `MultiTableLogScanner`.
 
 | Key | Default | Type | Description |
 | :--- | :--- | :--- | :--- |
-| `client.consumer.group.id` | (None) | String | Identifies the consumer group whose offsets the scanner reads and commits. Required to commit offsets or call `subscribeFromCommittedOffset`. Without a group ID, automatic commits are disabled. |
+| `client.consumer.group.id` | (None) | String | Identifies the group for managed consumption with `consume(...)` and for offset operations. Without a group ID, automatic commits are disabled. |
+| `client.consumer.max-poll-interval` | `5min` | Duration | Maximum interval between managed scanner polls. The scanner reports this as its rebalance timeout, leaves the group on expiry, and rejoins when polling resumes. |
 | `client.consumer.auto-commit.enabled` | `true` | Boolean | Enables asynchronous commits of consumed offsets when the configured interval has elapsed. Explicitly setting this to `true` requires a group ID. |
 | `client.consumer.auto-commit.interval` | `5s` | Duration | Interval between automatic commits. The scanner checks the interval during polling and once more on close. It must be at least 1 ms when automatic commits are enabled. |
-| `client.consumer.auto-offset-reset` | `earliest` | Enum | Determines where to start when `subscribeFromCommittedOffset` finds no committed offset for a bucket. `earliest` reads from the earliest available offset, `latest` starts at the end of the log, and `none` causes the poll to fail. |
+| `client.consumer.auto-offset-reset` | `earliest` | Enum | Determines where `consume(...)` and `subscribeFromCommittedOffset(...)` start when a bucket has no committed offset. `earliest` reads from the earliest available offset, `latest` starts at the end of the log, and `none` causes the poll to fail. |
+
+With automatic commits enabled, managed scanners also commit the final positions of buckets they release during a rebalance or when you call `stopConsume()` or `close()`.
 
 ## Client writer retry backoff
 

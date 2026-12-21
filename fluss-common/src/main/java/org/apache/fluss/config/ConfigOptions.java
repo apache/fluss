@@ -2195,7 +2195,16 @@ public class ConfigOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "A unique identifier for the consumer group used to store offsets.");
+                            "Identifies the consumer group for offset storage and managed consumption "
+                                    + "with consume(...).");
+
+    public static final ConfigOption<Duration> CLIENT_CONSUMER_MAX_POLL_INTERVAL =
+            key("client.consumer.max-poll-interval")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(5))
+                    .withDescription(
+                            "Maximum interval between managed scanner polls. Also reported to the "
+                                    + "group owner as the rebalance timeout.");
 
     public static final ConfigOption<Boolean> CLIENT_CONSUMER_AUTO_COMMIT_ENABLED =
             key("client.consumer.auto-commit.enabled")
@@ -2215,7 +2224,8 @@ public class ConfigOptions {
                     .enumType(ConsumerOffsetReset.class)
                     .defaultValue(ConsumerOffsetReset.EARLIEST)
                     .withDescription(
-                            "Controls the starting position when no committed offset exists. "
+                            "Controls the starting position for consume(...) and "
+                                    + "subscribeFromCommittedOffset(...) when no committed offset exists. "
                                     + "Supported values are earliest, latest, and none.");
 
     public static final ConfigOption<Integer> REMOTE_FILE_DOWNLOAD_THREAD_NUM =
