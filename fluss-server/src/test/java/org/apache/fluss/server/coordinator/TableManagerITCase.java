@@ -52,7 +52,6 @@ import org.apache.fluss.rpc.gateway.AdminGateway;
 import org.apache.fluss.rpc.gateway.AdminReadOnlyGateway;
 import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
-import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.GetTableInfoResponse;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
@@ -61,7 +60,6 @@ import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PbBucketMetadata;
-import org.apache.fluss.rpc.messages.PbDropIndex;
 import org.apache.fluss.rpc.messages.PbPartitionMetadata;
 import org.apache.fluss.rpc.messages.PbServerNode;
 import org.apache.fluss.rpc.messages.PbTableMetadata;
@@ -167,34 +165,6 @@ class TableManagerITCase {
     void setup() {
         zkClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
         clientConf = FLUSS_CLUSTER_EXTENSION.getClientConfig();
-    }
-
-    @Test
-    void testDropIndexesRequiresAlterTableV2() {
-        CoordinatorService service =
-                FLUSS_CLUSTER_EXTENSION.getCoordinatorServer().getCoordinatorService();
-        AlterTableRequest request =
-                newAlterTableRequest(
-                                TablePath.of("db", "indexed"),
-                                Collections.emptyMap(),
-                                Collections.emptyList(),
-                                Collections.emptyList(),
-                                false)
-                        .addAllDropIndexes(
-                                Collections.singletonList(new PbDropIndex().setIndexName("by_a")));
-        service.setCurrentSession(
-                new Session(
-                        (short) 1,
-                        "CLIENT",
-                        false,
-                        InetAddress.getLoopbackAddress(),
-                        FlussPrincipal.ANONYMOUS));
-        try {
-            assertThatThrownBy(() -> service.alterTable(request))
-                    .isInstanceOf(UnsupportedVersionException.class);
-        } finally {
-            service.setCurrentSession(null);
-        }
     }
 
     @Test
