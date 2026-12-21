@@ -682,11 +682,10 @@ public class MetadataManager {
                                             () ->
                                                     new KeeperException.NoNodeException(
                                                             "Index " + name + " on " + tablePath));
-                    // The lock prevents local drop/recreate between reads. Reject stale
-                    // registrations from another coordinator epoch as well.
+                    // Another coordinator may have recreated the table between reads.
                     if (index.data().getMainTableId() != table.data().tableId) {
-                        throw new InvalidAlterTableException(
-                                "Index '" + name + "' does not belong to table " + tablePath + ".");
+                        throw new KeeperException.BadVersionException(
+                                "Index " + name + " on " + tablePath);
                     }
                     versions.put(name, index.zkVersion());
                 }

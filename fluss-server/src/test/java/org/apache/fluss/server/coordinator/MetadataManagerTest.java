@@ -30,6 +30,7 @@ import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -70,6 +71,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.indexedPartitionedTable;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
@@ -144,6 +146,39 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartition(TABLE_PATH, "p1")).contains(partition);
         assertThatThrownBy(() -> createPartition(metadataManager, tableId, "p1", false))
                 .isInstanceOf(PartitionAlreadyExistsException.class);
+    }
+
+    @Test
+    void testDropIndexesRetriesRecreatedTableBeforeFencing() throws Exception {
+        createIndexedTableWithPartition();
+        zookeeperClient.ensureEpochZnodeExists();
+        int stale = zookeeperClient.getCurrentEpoch().getCoordinatorEpochZkVersion();
+        zookeeperClient.fenceBecomeCoordinatorLeader("next");
+        AtomicInteger schemaReads = new AtomicInteger();
+        MetadataManager staleManager =
+                new MetadataManager(
+                        zookeeperClient,
+                        new Configuration(),
+                        new LakeCatalogDynamicLoader(new Configuration(), null, true)) {
+                    @Override
+                    public SchemaInfo getLatestSchema(TablePath path) {
+                        if (schemaReads.incrementAndGet() == 1) {
+                            createIndexedTableWithPartition();
+                        }
+                        return super.getLatestSchema(path);
+                    }
+                };
+
+        assertThatThrownBy(
+                        () ->
+                                staleManager.dropIndexes(
+                                        TABLE_PATH,
+                                        Collections.singletonList("by_id"),
+                                        false,
+                                        stale))
+                .isInstanceOf(CoordinatorEpochFencedException.class);
+        assertThat(schemaReads.get()).isGreaterThan(1);
+        assertThat(zookeeperClient.getIndexRegistration(TABLE_PATH, "by_id")).isPresent();
     }
 
     @Test
