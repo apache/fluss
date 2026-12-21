@@ -138,10 +138,18 @@ impl ReadContextResolver {
     }
 
     /// Resolve the ReadContext for the given schema_id.
-    /// Returns None if the schema_id is not yet cached.
+    /// Returns None when the batch requires a schema that is not yet cached.
     pub fn resolve(&self, schema_id: i16, is_remote: bool) -> Option<Arc<ReadContext>> {
+        // New nullable columns are appended at the end. A server projection still has
+        // the initial layout even if the full schema now contains an unknown type.
+        let effective_id = if self.is_server_projected(is_remote) {
+            schema_id.min(self.initial_schema_id)
+        } else {
+            schema_id
+        };
+
         let guard = self.contexts.read();
-        guard.get(&schema_id).map(|ctx| {
+        guard.get(&effective_id).map(|ctx| {
             if is_remote {
                 Arc::clone(&ctx.remote)
             } else {
@@ -289,6 +297,8 @@ mod tests {
                 .with_fixed_schema(&schema);
 
         assert!(resolver.fixed_target.is_some());
+        assert!(resolver.resolve(2, false).is_some());
+        assert!(resolver.resolve(2, true).is_none());
         assert!(resolver.resolve(0, false).is_none());
         assert!(resolver.resolve(0, true).is_none());
         // A failed lookup must not install a context or prevent a later retry.
