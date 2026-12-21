@@ -1768,6 +1768,9 @@ pub struct PbFetchLogRespForBucket {
     /// The exclusive offset acknowledged by all secondary indexes. Only returned to followers of indexed main tables.
     #[prost(int64, optional, tag = "11")]
     pub all_index_acked_offset: ::core::option::Option<i64>,
+    /// The exclusive offset visible to SYNC_INDEX_WATERMARK readers. Only set when read_mode is SYNC_INDEX_WATERMARK.
+    #[prost(int64, optional, tag = "12")]
+    pub sync_index_watermark: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbPutKvReqForBucket {

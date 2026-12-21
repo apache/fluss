@@ -50,19 +50,11 @@ public interface CompletedSnapshotHandleStore {
             CompletedSnapshotHandle completedSnapshotHandle)
             throws Exception;
 
-    /** Publishes a SYNC table snapshot and returns the version fencing subsequent cleanup. */
-    int commitSyncSnapshot(
-            TableBucket bucket,
-            CompletedSnapshotHandle handle,
-            @Nullable Long syncId,
-            @Nullable Long previousId,
-            int leaderEpoch)
-            throws Exception;
-
-    /** Advances recovery selection independently of ordinary reference registration. */
-    void updateRecoverySnapshot(
+    /** Advances recovery and SIW selections and returns the version fencing subsequent cleanup. */
+    int updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
+            @Nullable Long snapshotIdForSIWReads,
             @Nullable Long previousSnapshotId,
             int expectedLeaderEpoch)
             throws Exception;

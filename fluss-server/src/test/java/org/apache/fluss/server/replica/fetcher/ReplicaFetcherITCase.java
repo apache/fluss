@@ -35,7 +35,7 @@ import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.server.entity.FetchReqInfo;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
@@ -299,7 +299,9 @@ public class ReplicaFetcherITCase {
                     new CompletableFuture<>();
             // mock client fetch from follower.
             replicaManager.fetchLogRecords(
-                    new FetchParams(-1, false, Integer.MAX_VALUE, -1, -1, null),
+                    new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                            .withFetchOnlyLeader(false)
+                            .build(),
                     Collections.singletonMap(tb, new FetchReqInfo(tableId, 0L, 1024 * 1024)),
                     null,
                     future::complete);
@@ -375,7 +377,9 @@ public class ReplicaFetcherITCase {
                     new CompletableFuture<>();
             // mock client fetch from follower.
             replicaManager.fetchLogRecords(
-                    new FetchParams(-1, false, Integer.MAX_VALUE, -1, -1, null),
+                    new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                            .withFetchOnlyLeader(false)
+                            .build(),
                     Collections.singletonMap(tb, new FetchReqInfo(tableId, 0L, 1024 * 1024)),
                     null,
                     future::complete);

@@ -140,6 +140,7 @@ class RemoteCompletedFetchTest {
                         bucket,
                         DATA2_TABLE_PATH,
                         FileLogRecords.open(path, false),
+                        2L * DATA2.size(),
                         DATA2.size(),
                         true,
                         remoteReadContext,
@@ -147,6 +148,7 @@ class RemoteCompletedFetchTest {
                         true,
                         0L,
                         () -> {});
+        assertThat(fetch.highWatermark).isEqualTo(2L * DATA2.size());
         assertThat(fetch.fetchRecords(100)).hasSize(DATA2.size());
         assertThat(fetch.nextFetchOffset()).isEqualTo(DATA2.size());
     }
@@ -214,6 +216,7 @@ class RemoteCompletedFetchTest {
                             tableBucket,
                             DATA2_TABLE_PATH,
                             file,
+                            10L,
                             10L,
                             false,
                             context,
@@ -500,6 +503,7 @@ class RemoteCompletedFetchTest {
                 tableBucket,
                 DATA2_TABLE_PATH,
                 fileLogRecords,
+                10L,
                 10L,
                 false,
                 LogRecordReadContext.createReadContext(

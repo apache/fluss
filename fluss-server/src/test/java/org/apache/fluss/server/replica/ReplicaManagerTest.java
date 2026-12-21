@@ -74,6 +74,7 @@ import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.checkpoint.OffsetCheckpointFile;
@@ -2621,7 +2622,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
     }
 
     private FetchParams buildFetchParams(int replicaId, int fetchMaxSize) {
-        return new FetchParams(replicaId, fetchMaxSize);
+        return new FetchParamsBuilder(replicaId, fetchMaxSize).build();
     }
 
     private void verifyLookup(TableBucket tb, byte[] keyBytes, @Nullable byte[] expectValues)

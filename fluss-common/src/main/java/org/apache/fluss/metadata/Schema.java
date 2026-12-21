@@ -145,6 +145,15 @@ public final class Schema implements Serializable {
         return indexes;
     }
 
+    /** Returns whether the schema declares a synchronous secondary index. */
+    public boolean hasSyncIndex() {
+        return indexes.stream()
+                .anyMatch(
+                        index ->
+                                index.getIndexType() == IndexType.SECONDARY
+                                        && index.getVisibility() == IndexVisibility.SYNC);
+    }
+
     public RowType getRowType() {
         return rowType;
     }

@@ -34,7 +34,6 @@ import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
 import org.apache.fluss.metadata.DatabaseInfo;
-import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.SchemaInfo;
@@ -512,8 +511,7 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
         boolean sync =
                 request.hasReadMode()
                         && ReadMode.from(request.getReadMode()) == ReadMode.SYNC_INDEX_WATERMARK
-                        && tableInfo.getSchema().getIndexes().stream()
-                                .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
+                        && tableInfo.getSchema().hasSyncIndex();
         boolean hasPrimaryKey = tableInfo.hasPrimaryKey();
         boolean hasPartitionName = request.hasPartitionName();
         boolean isPartitioned = tableInfo.isPartitioned();

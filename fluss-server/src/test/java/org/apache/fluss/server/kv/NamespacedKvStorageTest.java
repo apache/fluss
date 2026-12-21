@@ -75,6 +75,7 @@ import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.wal.CompactedWalBuilder;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogTablet;
@@ -1043,8 +1044,9 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
         for (FetchLogReadPreference preference : FetchLogReadPreference.values()) {
             for (int replicaId : new int[] {-1, 2}) {
                 FetchParams params =
-                        new FetchParams(
-                                replicaId, true, Integer.MAX_VALUE, -1, -1L, null, preference);
+                        new FetchParamsBuilder(replicaId, Integer.MAX_VALUE)
+                                .withReadPreference(preference)
+                                .build();
                 Errors error =
                         replicaManager
                                 .readFromLog(

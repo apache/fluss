@@ -19,12 +19,15 @@ package org.apache.fluss.server.log;
 
 import org.apache.fluss.annotation.Internal;
 
+import javax.annotation.Nullable;
+
 /** Structure used for lower level reads. */
 @Internal
 public class LogReadInfo {
 
     private final FetchDataInfo fetchedData;
     private final long highWatermark;
+    @Nullable private final Long syncIndexWatermark;
     private final long logEndOffset;
     private final long minRetainOffset;
     private final long allIndexAckedOffset;
@@ -35,9 +38,11 @@ public class LogReadInfo {
             long highWatermark,
             long logEndOffset,
             long minRetainOffset,
-            long allIndexAckedOffset) {
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
         this.fetchedData = fetchedData;
         this.highWatermark = highWatermark;
+        this.syncIndexWatermark = syncIndexWatermark;
         this.logEndOffset = logEndOffset;
         this.minRetainOffset = minRetainOffset;
         this.allIndexAckedOffset = allIndexAckedOffset;
@@ -49,6 +54,12 @@ public class LogReadInfo {
 
     public long getHighWatermark() {
         return highWatermark;
+    }
+
+    /** Returns the exclusive read limit for SYNC requests, otherwise null. */
+    @Nullable
+    public Long getSyncIndexWatermark() {
+        return syncIndexWatermark;
     }
 
     public long getLogEndOffset() {
@@ -75,6 +86,8 @@ public class LogReadInfo {
                 + fetchedData
                 + ", highWatermark="
                 + highWatermark
+                + ", syncIndexWatermark="
+                + syncIndexWatermark
                 + ", logEndOffset="
                 + logEndOffset
                 + ", minRetainOffset="

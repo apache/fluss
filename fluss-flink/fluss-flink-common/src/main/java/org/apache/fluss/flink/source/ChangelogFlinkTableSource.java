@@ -244,7 +244,7 @@ public class ChangelogFlinkTableSource
                 new FlinkSource<>(
                         sourceConf,
                         tablePath,
-                        FlinkConnectorOptionsUtils.resolveVirtualLogScanReadMode(
+                        FlinkConnectorOptionsUtils.resolveLogReadMode(
                                 scanReadMode, streaming, tablePath),
                         // Changelog/binlog virtual tables are purely log-based and don't have a
                         // primary key, setting hasPrimaryKey "false" to ensure the enumerator

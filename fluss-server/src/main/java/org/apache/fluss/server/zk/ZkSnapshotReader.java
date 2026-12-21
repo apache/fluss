@@ -117,7 +117,7 @@ final class ZkSnapshotReader {
                 bytes -> {
                     RecoverySnapshot selection = ZkData.RecoverySnapshotZNode.decode(bytes);
                     if (sync) {
-                        return selection.syncIndexSnapshotId();
+                        return selection.snapshotIdForSIWReads();
                     }
                     return selection.snapshotId();
                 });

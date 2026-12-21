@@ -29,6 +29,7 @@ import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
@@ -112,11 +113,12 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
         FetchLogRequest fetchLogRequest = fetchLogContext.getFetchLogRequest();
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(fetchLogRequest);
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        fetchLogRequest.getFollowerServerId(),
-                        fetchLogRequest.getMaxBytes(),
-                        fetchLogRequest.getMinBytes(),
-                        fetchLogRequest.getMaxWaitMs()),
+                new FetchParamsBuilder(
+                                fetchLogRequest.getFollowerServerId(),
+                                fetchLogRequest.getMaxBytes())
+                        .withMinFetchBytes(fetchLogRequest.getMinBytes())
+                        .withMaxWaitMs(fetchLogRequest.getMaxWaitMs())
+                        .build(),
                 fetchLogData,
                 null,
                 result -> {
@@ -216,7 +218,8 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
                                         value.getHighWatermark(),
                                         filteredEndOffset,
                                         value.getMinRetainOffset(),
-                                        value.getAllIndexAckedOffset());
+                                        value.getAllIndexAckedOffset(),
+                                        null);
                         result.put(tb, memoryResult);
                     } else {
                         result.put(tb, value);

@@ -803,15 +803,15 @@ public final class Replica {
                 && params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK;
     }
 
-    public long fetchVisibleEndOffset(FetchParams params) {
+    public long fetchVisibleEndOffset(FetchParams params, long highWatermark) {
         if (!isSyncRead(params)) {
-            return logTablet.getHighWatermark();
+            return highWatermark;
         }
         long end = getSyncIndexAckedOffset();
         if (end < 0) {
             throw new NotLeaderOrFollowerException("SYNC progress unavailable for " + tableBucket);
         }
-        return end;
+        return Math.min(end, highWatermark);
     }
 
     public LogOffsetSnapshot fetchOffsetSnapshot(FetchParams params) throws IOException {
@@ -819,7 +819,8 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     LogTablet logTablet = localLogOrThrow(params.fetchOnlyLeader());
-                    return logTablet.fetchOffsetSnapshot(fetchVisibleEndOffset(params));
+                    return logTablet.fetchOffsetSnapshot(
+                            fetchVisibleEndOffset(params, logTablet.getHighWatermark()));
                 });
     }
 
@@ -2350,9 +2351,9 @@ public final class Replica {
 
     private LogReadInfo readRecords(FetchParams fetchParams, LogTablet logTablet)
             throws IOException {
-        // Note we use the log end offset prior to the read. This ensures that any appends following
-        // the fetch do not prevent a follower from coming into sync.
-        long visibleEndOffset = fetchVisibleEndOffset(fetchParams);
+        // Capture offsets before reading so concurrent appends cannot prevent follower catch-up.
+        long initialHighWatermark = logTablet.getHighWatermark();
+        long visibleEndOffset = fetchVisibleEndOffset(fetchParams, initialHighWatermark);
         long initialLogEndOffset = logTablet.localLogEndOffset();
         boolean kvFollowerFetch = fetchParams.isFromFollower() && isKvTable();
         long initialMinRetainOffset = kvFollowerFetch ? logTablet.getMinRetainOffset() : -1L;
@@ -2386,10 +2387,13 @@ public final class Replica {
         }
         return new LogReadInfo(
                 fetchDataInfo,
-                visibleEndOffset,
+                initialHighWatermark,
                 initialLogEndOffset,
                 initialMinRetainOffset,
-                initialAllIndexAckedOffset);
+                initialAllIndexAckedOffset,
+                fetchParams.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK
+                        ? visibleEndOffset
+                        : null);
     }
 
     /**

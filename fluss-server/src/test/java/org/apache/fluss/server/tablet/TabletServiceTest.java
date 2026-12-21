@@ -50,6 +50,7 @@ import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
@@ -166,7 +167,8 @@ class TabletServiceTest extends ReplicaTestBase {
         long initialLogEnd = replica.getLogTablet().localLogEndOffset();
         // Report the follower as caught up, then withhold fetches to delay acknowledgements.
         // The test clock does not advance, so the follower remains in the ISR.
-        FetchParams followerFetch = new FetchParams(TABLET_SERVER_ID + 1, Integer.MAX_VALUE);
+        FetchParams followerFetch =
+                new FetchParamsBuilder(TABLET_SERVER_ID + 1, Integer.MAX_VALUE).build();
         followerFetch.setCurrentFetch(
                 OFFSETS_TABLE_ID,
                 initialLogEnd,

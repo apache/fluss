@@ -1247,6 +1247,9 @@ public class ServerRpcMessageUtils {
             if (bucketResult.hasAllIndexAckedOffset()) {
                 fetchLogRespForBucket.setAllIndexAckedOffset(bucketResult.getAllIndexAckedOffset());
             }
+            if (bucketResult.getSyncIndexWatermark() != null) {
+                fetchLogRespForBucket.setSyncIndexWatermark(bucketResult.getSyncIndexWatermark());
+            }
             if (tb.getPartitionId() != null) {
                 fetchLogRespForBucket.setPartitionId(tb.getPartitionId());
             }

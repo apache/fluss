@@ -42,19 +42,6 @@ public class CommitKvSnapshotData {
             CompletedSnapshot completedSnapshot,
             int coordinatorEpoch,
             int bucketLeaderEpoch,
-            @Nullable Long previousRecoverySnapshotId) {
-        this(
-                completedSnapshot,
-                coordinatorEpoch,
-                bucketLeaderEpoch,
-                previousRecoverySnapshotId,
-                null);
-    }
-
-    public CommitKvSnapshotData(
-            CompletedSnapshot completedSnapshot,
-            int coordinatorEpoch,
-            int bucketLeaderEpoch,
             @Nullable Long previousRecoverySnapshotId,
             @Nullable Long syncIndexAckedOffset) {
         this.syncIndexAckedOffset = syncIndexAckedOffset;

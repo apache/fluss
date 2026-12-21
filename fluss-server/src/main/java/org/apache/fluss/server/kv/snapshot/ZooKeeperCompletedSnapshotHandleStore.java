@@ -78,29 +78,15 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
     }
 
     @Override
-    public int commitSyncSnapshot(
-            TableBucket bucket,
-            CompletedSnapshotHandle handle,
-            Long syncId,
-            Long previousId,
-            int leaderEpoch)
-            throws Exception {
-        BucketSnapshot reference =
-                new BucketSnapshot(
-                        handle.getSnapshotId(),
-                        handle.getLogOffset(),
-                        handle.getMetadataFilePath().toString());
-        return client.commitSyncSnapshot(bucket, reference, syncId, previousId, leaderEpoch);
-    }
-
-    @Override
-    public void updateRecoverySnapshot(
+    public int updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
+            @Nullable Long snapshotIdForSIWReads,
             @Nullable Long previousSnapshotId,
             int expectedLeaderEpoch)
             throws Exception {
-        client.updateRecoverySnapshot(bucket, snapshotId, previousSnapshotId, expectedLeaderEpoch);
+        return client.updateRecoverySnapshot(
+                bucket, snapshotId, snapshotIdForSIWReads, previousSnapshotId, expectedLeaderEpoch);
     }
 
     @Override

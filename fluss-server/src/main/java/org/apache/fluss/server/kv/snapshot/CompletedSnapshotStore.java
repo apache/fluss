@@ -78,7 +78,7 @@ public class CompletedSnapshotStore {
     private final ReentrantLock lock = new ReentrantLock();
 
     @Nullable private Long recoverySnapshotId;
-    @Nullable private Long syncIndexSnapshotId;
+    @Nullable private Long snapshotIdForSIWReads;
     private int selectionVersion = -1;
 
     /**
@@ -126,63 +126,21 @@ public class CompletedSnapshotStore {
             throws Exception {
         inLock(
                 lock,
-                () -> registerSnapshot(snapshot, previousRecoverySnapshotId, expectedLeaderEpoch));
+                () ->
+                        registerSnapshot(
+                                snapshot, previousRecoverySnapshotId, expectedLeaderEpoch, null));
     }
 
     /** Selects a retained startup snapshot and returns the earliest WAL offset still needed. */
-    public long addSyncSnapshot(
-            CompletedSnapshot snapshot, @Nullable Long previousId, int leaderEpoch, long syncOffset)
+    public long addSyncIndexSnapshot(
+            CompletedSnapshot snapshot,
+            @Nullable Long previousId,
+            int leaderEpoch,
+            long syncIndexAckedOffset)
             throws Exception {
         return inLock(
                 lock,
-                () -> {
-                    CompletedSnapshot current =
-                            syncIndexSnapshotId == null ? null : findSnapshot(syncIndexSnapshotId);
-                    long threshold =
-                            current == null
-                                    ? syncOffset
-                                    : Math.max(syncOffset, current.getLogOffset());
-                    CompletedSnapshot selected =
-                            Stream.concat(
-                                            Stream.of(snapshot),
-                                            Stream.concat(
-                                                    completedSnapshots.stream(),
-                                                    stillInUseSnapshots.values().stream()))
-                                    .filter(candidate -> candidate.getLogOffset() <= threshold)
-                                    .max(
-                                            Comparator.comparingLong(
-                                                            CompletedSnapshot::getLogOffset)
-                                                    .thenComparingLong(
-                                                            CompletedSnapshot::getSnapshotID))
-                                    .orElse(null);
-                    Long syncId = selected == null ? null : selected.getSnapshotID();
-                    TableBucket bucket = snapshot.getTableBucket();
-                    try {
-                        selectionVersion =
-                                completedSnapshotHandleStore.commitSyncSnapshot(
-                                        bucket, store(snapshot), syncId, previousId, leaderEpoch);
-                    } catch (Exception commitFailure) {
-                        try {
-                            if (findSnapshot(snapshot.getSnapshotID()) == null
-                                    && completedSnapshotHandleStore
-                                            .get(bucket, snapshot.getSnapshotID())
-                                            .isPresent()) {
-                                trackSnapshot(snapshot);
-                            }
-                            restoreSelection(bucket);
-                        } catch (Exception readFailure) {
-                            commitFailure.addSuppressed(readFailure);
-                        }
-                        throw commitFailure;
-                    }
-                    recoverySnapshotId = snapshot.getSnapshotID();
-                    syncIndexSnapshotId = syncId;
-                    trackSnapshot(snapshot);
-                    retainSnapshots(snapshot.getSnapshotID() + 1, null);
-                    return selected == null
-                            ? 0L
-                            : Math.min(snapshot.getLogOffset(), selected.getLogOffset());
-                });
+                () -> registerSnapshot(snapshot, previousId, leaderEpoch, syncIndexAckedOffset));
     }
 
     /** Adopts the durable import without replacing a recovery point selected since publication. */
@@ -241,42 +199,65 @@ public class CompletedSnapshotStore {
         Optional<VersionedData<RecoverySnapshot>> selection =
                 completedSnapshotHandleStore.getRecoverySnapshotSelection(bucket);
         recoverySnapshotId = selection.map(value -> value.data().snapshotId()).orElse(null);
-        syncIndexSnapshotId =
-                selection.map(value -> value.data().syncIndexSnapshotId()).orElse(null);
+        snapshotIdForSIWReads =
+                selection.map(value -> value.data().snapshotIdForSIWReads()).orElse(null);
         selectionVersion = selection.map(VersionedData::zkVersion).orElse(-1);
     }
 
-    private void registerSnapshot(
+    private long registerSnapshot(
             CompletedSnapshot snapshot,
             @Nullable Long previousRecoverySnapshotId,
-            int expectedLeaderEpoch)
+            int expectedLeaderEpoch,
+            @Nullable Long syncIndexAckedOffset)
             throws Exception {
-        CompletedSnapshotHandle completedSnapshotHandle = store(snapshot);
-        completedSnapshotHandleStore.add(
-                snapshot.getTableBucket(), snapshot.getSnapshotID(), completedSnapshotHandle);
+        CompletedSnapshot selected = null;
+        if (syncIndexAckedOffset != null) {
+            CompletedSnapshot current =
+                    snapshotIdForSIWReads == null ? null : findSnapshot(snapshotIdForSIWReads);
+            long threshold =
+                    current == null
+                            ? syncIndexAckedOffset
+                            : Math.max(syncIndexAckedOffset, current.getLogOffset());
+            selected =
+                    Stream.concat(
+                                    Stream.of(snapshot),
+                                    Stream.concat(
+                                            completedSnapshots.stream(),
+                                            stillInUseSnapshots.values().stream()))
+                            .filter(candidate -> candidate.getLogOffset() <= threshold)
+                            .max(
+                                    Comparator.comparingLong(CompletedSnapshot::getLogOffset)
+                                            .thenComparingLong(CompletedSnapshot::getSnapshotID))
+                            .orElse(null);
+        }
+        Long nextSIWId = selected == null ? null : selected.getSnapshotID();
+        TableBucket bucket = snapshot.getTableBucket();
+        completedSnapshotHandleStore.add(bucket, snapshot.getSnapshotID(), store(snapshot));
         trackSnapshot(snapshot);
         Exception selectionFailure = null;
         try {
-            completedSnapshotHandleStore.updateRecoverySnapshot(
-                    snapshot.getTableBucket(),
-                    snapshot.getSnapshotID(),
-                    previousRecoverySnapshotId,
-                    expectedLeaderEpoch);
+            int newVersion =
+                    completedSnapshotHandleStore.updateRecoverySnapshot(
+                            bucket,
+                            snapshot.getSnapshotID(),
+                            nextSIWId,
+                            previousRecoverySnapshotId,
+                            expectedLeaderEpoch);
             recoverySnapshotId = snapshot.getSnapshotID();
-            syncIndexSnapshotId = null;
-            selectionVersion = -1;
+            snapshotIdForSIWReads = nextSIWId;
+            selectionVersion = newVersion;
         } catch (Exception updateFailure) {
             try {
-                restoreSelection(snapshot.getTableBucket());
+                restoreSelection(bucket);
             } catch (Exception readFailure) {
                 updateFailure.addSuppressed(readFailure);
-                if (previousRecoverySnapshotId != null) {
+                if (previousRecoverySnapshotId != null || syncIndexAckedOffset != null) {
                     throw updateFailure;
                 }
                 LOG.warn("Snapshot registered but recovery selection is unknown.", updateFailure);
-                return;
+                return 0L;
             }
-            if (previousRecoverySnapshotId != null
+            if ((previousRecoverySnapshotId != null || syncIndexAckedOffset != null)
                     && (recoverySnapshotId == null
                             || recoverySnapshotId != snapshot.getSnapshotID())) {
                 selectionFailure = updateFailure;
@@ -288,6 +269,7 @@ public class CompletedSnapshotStore {
         if (selectionFailure != null) {
             throw selectionFailure;
         }
+        return selected == null ? 0L : Math.min(snapshot.getLogOffset(), selected.getLogOffset());
     }
 
     @Nullable
@@ -361,7 +343,7 @@ public class CompletedSnapshotStore {
     }
 
     private boolean isInUse(CompletedSnapshot snapshot) {
-        return (syncIndexSnapshotId != null && snapshot.getSnapshotID() == syncIndexSnapshotId)
+        return (snapshotIdForSIWReads != null && snapshot.getSnapshotID() == snapshotIdForSIWReads)
                 || snapshotLeaseChecker.isInUse(snapshot);
     }
 

@@ -26,16 +26,16 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /** The physical recovery snapshot and optional SYNC reader startup snapshot. */
 public final class RecoverySnapshot {
     private final long snapshotId;
-    @Nullable private final Long syncIndexSnapshotId;
+    @Nullable private final Long snapshotIdForSIWReads;
 
-    public RecoverySnapshot(long snapshotId, @Nullable Long syncIndexSnapshotId) {
+    public RecoverySnapshot(long snapshotId, @Nullable Long snapshotIdForSIWReads) {
         checkArgument(snapshotId >= 0, "Invalid recovery snapshot ID: %s", snapshotId);
         checkArgument(
-                syncIndexSnapshotId == null || syncIndexSnapshotId >= 0,
+                snapshotIdForSIWReads == null || snapshotIdForSIWReads >= 0,
                 "Invalid SYNC index snapshot ID: %s",
-                syncIndexSnapshotId);
+                snapshotIdForSIWReads);
         this.snapshotId = snapshotId;
-        this.syncIndexSnapshotId = syncIndexSnapshotId;
+        this.snapshotIdForSIWReads = snapshotIdForSIWReads;
     }
 
     public long snapshotId() {
@@ -43,8 +43,8 @@ public final class RecoverySnapshot {
     }
 
     @Nullable
-    public Long syncIndexSnapshotId() {
-        return syncIndexSnapshotId;
+    public Long snapshotIdForSIWReads() {
+        return snapshotIdForSIWReads;
     }
 
     @Override
@@ -54,11 +54,11 @@ public final class RecoverySnapshot {
         }
         RecoverySnapshot other = (RecoverySnapshot) obj;
         return snapshotId == other.snapshotId
-                && Objects.equals(syncIndexSnapshotId, other.syncIndexSnapshotId);
+                && Objects.equals(snapshotIdForSIWReads, other.snapshotIdForSIWReads);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(snapshotId, syncIndexSnapshotId);
+        return Objects.hash(snapshotId, snapshotIdForSIWReads);
     }
 }

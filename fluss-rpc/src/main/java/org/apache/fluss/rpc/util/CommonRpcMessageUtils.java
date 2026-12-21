@@ -240,6 +240,10 @@ public class CommonRpcMessageUtils {
                     respForBucket.hasAllIndexAckedOffset()
                             ? respForBucket.getAllIndexAckedOffset()
                             : -1L;
+            Long syncIndexWatermark =
+                    respForBucket.hasSyncIndexWatermark()
+                            ? respForBucket.getSyncIndexWatermark()
+                            : null;
             if (respForBucket.hasRemoteLogFetchInfo()) {
                 PbRemoteLogFetchInfo pbRlfInfo = respForBucket.getRemoteLogFetchInfo();
                 String partitionName =
@@ -278,7 +282,8 @@ public class CommonRpcMessageUtils {
                                 rlFetchInfo,
                                 respForBucket.getHighWatermark(),
                                 minRetainOffset,
-                                allIndexAckedOffset);
+                                allIndexAckedOffset,
+                                syncIndexWatermark);
             } else {
                 ByteBuffer recordsBuffer = toByteBuffer(respForBucket.getRecordsSlice());
                 LogRecords records =
@@ -295,7 +300,8 @@ public class CommonRpcMessageUtils {
                                 respForBucket.getHighWatermark(),
                                 hasFilteredEndOffset ? respForBucket.getFilteredEndOffset() : -1L,
                                 minRetainOffset,
-                                allIndexAckedOffset);
+                                allIndexAckedOffset,
+                                syncIndexWatermark);
             }
         }
 

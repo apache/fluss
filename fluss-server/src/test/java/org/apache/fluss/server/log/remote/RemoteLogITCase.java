@@ -41,7 +41,7 @@ import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.server.entity.FetchReqInfo;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.WriterStateEntry;
 import org.apache.fluss.server.replica.Replica;
@@ -199,7 +199,7 @@ public class RemoteLogITCase {
         tabletServer
                 .getReplicaManager()
                 .fetchLogRecords(
-                        new FetchParams(-1, Integer.MAX_VALUE),
+                        new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                         Collections.singletonMap(tb, new FetchReqInfo(tableId, 0, 10240)),
                         null,
                         future::complete);
@@ -340,7 +340,7 @@ public class RemoteLogITCase {
                 .getTabletServerById(leaderId)
                 .getReplicaManager()
                 .fetchLogRecords(
-                        new FetchParams(-1, Integer.MAX_VALUE),
+                        new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                         Collections.singletonMap(
                                 bucket, new FetchReqInfo(bucket.getTableId(), 0, 10240)),
                         null,

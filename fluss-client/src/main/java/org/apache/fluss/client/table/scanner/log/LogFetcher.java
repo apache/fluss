@@ -516,7 +516,8 @@ public class LogFetcher implements Closeable {
                                 trc,
                                 fetchResultForBucket.remoteLogFetchInfo(),
                                 fetchOffset,
-                                fetchResultForBucket.getHighWatermark());
+                                fetchResultForBucket.getHighWatermark(),
+                                fetchResultForBucket.getReadBoundaryOffset());
                     } else {
                         LogRecords logRecords = fetchResultForBucket.recordsOrEmpty();
                         boolean hasRecords = !MemoryLogRecords.EMPTY.equals(logRecords);
@@ -584,7 +585,8 @@ public class LogFetcher implements Closeable {
             TableReadContext tableReadContext,
             RemoteLogFetchInfo remoteLogFetchInfo,
             long firstFetchOffset,
-            long highWatermark) {
+            long highWatermark,
+            long readBoundary) {
         checkNotNull(remoteLogFetchInfo);
         FsPath remoteLogTabletDir = new FsPath(remoteLogFetchInfo.remoteLogTabletDir());
         List<RemoteLogSegment> remoteLogSegments = remoteLogFetchInfo.remoteLogSegmentList();
@@ -596,7 +598,7 @@ public class LogFetcher implements Closeable {
                 posInLogSegment = 0;
                 fetchOffset = segment.remoteLogStartOffset();
             }
-            if (readMode == ReadMode.SYNC_INDEX_WATERMARK && fetchOffset >= highWatermark) {
+            if (readMode == ReadMode.SYNC_INDEX_WATERMARK && fetchOffset >= readBoundary) {
                 break;
             }
             RemoteLogDownloadFuture downloadFuture =
@@ -609,9 +611,10 @@ public class LogFetcher implements Closeable {
                             posInLogSegment,
                             fetchOffset,
                             highWatermark,
+                            readBoundary,
                             tableReadContext.remoteReadContext,
                             readMode == ReadMode.SYNC_INDEX_WATERMARK
-                                    && segment.remoteLogEndOffset() > highWatermark,
+                                    && segment.remoteLogEndOffset() > readBoundary,
                             logScannerStatus,
                             isCheckCrcs);
             logFetchBuffer.pend(pendingFetch);

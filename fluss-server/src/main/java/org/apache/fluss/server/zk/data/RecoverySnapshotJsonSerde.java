@@ -45,8 +45,8 @@ public final class RecoverySnapshotJsonSerde
         generator.writeStartObject();
         generator.writeNumberField(VERSION_KEY, VERSION);
         generator.writeNumberField(SNAPSHOT_ID, snapshot.snapshotId());
-        if (snapshot.syncIndexSnapshotId() != null) {
-            generator.writeNumberField(SYNC_INDEX_SNAPSHOT_ID, snapshot.syncIndexSnapshotId());
+        if (snapshot.snapshotIdForSIWReads() != null) {
+            generator.writeNumberField(SYNC_INDEX_SNAPSHOT_ID, snapshot.snapshotIdForSIWReads());
         }
         generator.writeEndObject();
     }

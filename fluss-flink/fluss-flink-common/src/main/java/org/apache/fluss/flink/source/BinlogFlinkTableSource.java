@@ -189,7 +189,7 @@ public class BinlogFlinkTableSource
                 new FlinkSource<>(
                         sourceConf,
                         tablePath,
-                        FlinkConnectorOptionsUtils.resolveVirtualLogScanReadMode(
+                        FlinkConnectorOptionsUtils.resolveLogReadMode(
                                 scanReadMode, streaming, tablePath),
                         false,
                         isPartitioned,

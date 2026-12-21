@@ -42,7 +42,6 @@ import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.metadata.IndexTableInfo;
-import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -2973,10 +2972,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
         boolean hasIndexes = tableInfo != null && !tableInfo.getSchema().getIndexes().isEmpty();
-        boolean sync =
-                hasIndexes
-                        && tableInfo.getSchema().getIndexes().stream()
-                                .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
+        boolean sync = hasIndexes && tableInfo.getSchema().hasSyncIndex();
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2995,7 +2991,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                             Long progress =
                                     event.getAddCompletedSnapshotData().getSyncIndexAckedOffset();
                             long retainOffset =
-                                    completedSnapshotStore.addSyncSnapshot(
+                                    completedSnapshotStore.addSyncIndexSnapshot(
                                             completedSnapshot,
                                             previousRecoverySnapshotId,
                                             event.getBucketLeaderEpoch(),
@@ -3003,20 +2999,20 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                             callback.complete(
                                     new CommitKvSnapshotResponse()
                                             .setMinRetainedSnapshotLogOffset(retainOffset));
-                            return;
+                        } else {
+                            completedSnapshotStore.add(
+                                    completedSnapshot,
+                                    previousRecoverySnapshotId,
+                                    event.getBucketLeaderEpoch());
+                            // Index replication may lag behind the snapshot. Followers of indexed
+                            // tables receive the safe retention boundary through FetchLog.
+                            if (!hasIndexes) {
+                                coordinatorEventManager.put(
+                                        new NotifyKvSnapshotOffsetEvent(
+                                                tb, completedSnapshot.getLogOffset()));
+                            }
+                            callback.complete(new CommitKvSnapshotResponse());
                         }
-                        completedSnapshotStore.add(
-                                completedSnapshot,
-                                previousRecoverySnapshotId,
-                                event.getBucketLeaderEpoch());
-                        // Index replication may lag behind the snapshot. Followers of indexed
-                        // tables receive the safe retention boundary through FetchLog.
-                        if (!hasIndexes) {
-                            coordinatorEventManager.put(
-                                    new NotifyKvSnapshotOffsetEvent(
-                                            tb, completedSnapshot.getLogOffset()));
-                        }
-                        callback.complete(new CommitKvSnapshotResponse());
                     } catch (Exception e) {
                         callback.completeExceptionally(e);
                     }

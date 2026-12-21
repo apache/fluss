@@ -36,6 +36,7 @@ class RemotePendingFetch implements PendingFetch {
     private final int posInLogSegment;
     private final long fetchOffset;
     private final long highWatermark;
+    private final long readBoundary;
     private final LogRecordReadContext readContext;
     private final boolean boundedRead;
     private final LogScannerStatus logScannerStatus;
@@ -48,6 +49,7 @@ class RemotePendingFetch implements PendingFetch {
             int posInLogSegment,
             long fetchOffset,
             long highWatermark,
+            long readBoundary,
             LogRecordReadContext readContext,
             boolean boundedRead,
             LogScannerStatus logScannerStatus,
@@ -58,6 +60,7 @@ class RemotePendingFetch implements PendingFetch {
         this.posInLogSegment = posInLogSegment;
         this.fetchOffset = fetchOffset;
         this.highWatermark = highWatermark;
+        this.readBoundary = readBoundary;
         this.readContext = readContext;
         this.boundedRead = boundedRead;
         this.logScannerStatus = logScannerStatus;
@@ -82,6 +85,7 @@ class RemotePendingFetch implements PendingFetch {
                 tablePath,
                 fileLogRecords,
                 highWatermark,
+                readBoundary,
                 boundedRead,
                 readContext,
                 logScannerStatus,

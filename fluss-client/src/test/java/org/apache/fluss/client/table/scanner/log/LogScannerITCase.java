@@ -216,7 +216,6 @@ public class LogScannerITCase extends ClientToServerITCaseBase {
             }
             List<ScanRecord> released =
                     new ArrayList<>(gatedPoll.get(30, TimeUnit.SECONDS).records(bucket));
-            assertThat(released).extracting(ScanRecord::logOffset).startsWith(0L);
             released.addAll(pollRecords(gated, bucket, 2 - released.size()));
             assertThat(released).extracting(ScanRecord::logOffset).containsExactly(0L, 1L);
             assertThat(pollRecords(checkpointed, bucket, 1))
@@ -328,7 +327,7 @@ public class LogScannerITCase extends ClientToServerITCaseBase {
                                                                         stale.getLogOffset()))
                                                 .get(10, TimeUnit.SECONDS))
                         .hasStackTraceContaining("BadVersionException");
-                assertThat(zkClient.getTableBucketSnapshot(bucket, staleId)).isEmpty();
+                assertSnapshotSelection(admin, path, latestId, anchorId, anchorOffset);
                 try {
                     restartCoordinatorServer(zkClient);
                 } finally {

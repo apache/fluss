@@ -53,8 +53,8 @@ import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_MODE;
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_STARTUP_TIMESTAMP;
 import static org.apache.fluss.flink.FlinkConnectorOptions.ScanStartupMode.GROUP_OFFSETS;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.parseTimestamp;
+import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.resolveLogReadMode;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.resolveScanReadMode;
-import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.resolveVirtualLogScanReadMode;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkOption;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -125,13 +125,12 @@ class FlinkConnectorOptionsUtilTest {
         assertThatThrownBy(() -> resolveScanReadMode(sync, true, true, true, none, true, path))
                 .isInstanceOf(ValidationException.class)
                 .hasMessageContaining("$stream");
-        assertThat(resolveVirtualLogScanReadMode(ScanReadMode.AUTO, true, path))
+        assertThat(resolveLogReadMode(ScanReadMode.AUTO, true, path))
                 .isEqualTo(ReadMode.HIGH_WATERMARK);
-        assertThat(resolveVirtualLogScanReadMode(ScanReadMode.HIGH_WATERMARK, false, path))
+        assertThat(resolveLogReadMode(ScanReadMode.HIGH_WATERMARK, false, path))
                 .isEqualTo(ReadMode.HIGH_WATERMARK);
-        assertThat(resolveVirtualLogScanReadMode(sync, true, path))
-                .isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
-        assertThatThrownBy(() -> resolveVirtualLogScanReadMode(sync, false, path))
+        assertThat(resolveLogReadMode(sync, true, path)).isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
+        assertThatThrownBy(() -> resolveLogReadMode(sync, false, path))
                 .isInstanceOf(ValidationException.class);
     }
 

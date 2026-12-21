@@ -1179,14 +1179,14 @@ class ZooKeeperClientTest {
                 bucket, new LeaderAndIsr(0, 0), zkEpoch.getCoordinatorEpochZkVersion());
         BucketSnapshot initial = new BucketSnapshot(4L, 30L, "file:/snapshot-4");
         zookeeperClient.registerTableBucketSnapshot(bucket, initial);
-        zookeeperClient.updateRecoverySnapshot(bucket, 4L, -1L, 0);
+        assertThat(zookeeperClient.updateRecoverySnapshot(bucket, 4L, null, -1L, 0)).isZero();
         BucketSnapshot next = new BucketSnapshot(5L, 30L, "file:/snapshot-5");
         zookeeperClient.registerTableBucketSnapshot(bucket, next);
-        zookeeperClient.updateRecoverySnapshot(bucket, 5L, 4L, 0);
+        assertThat(zookeeperClient.updateRecoverySnapshot(bucket, 5L, null, 4L, 0)).isEqualTo(1);
         assertThat(zookeeperClient.getRecoveryBucketSnapshot(bucket)).contains(next);
         BucketSnapshot rejected = new BucketSnapshot(7L, 50L, "file:/snapshot-7");
         zookeeperClient.registerTableBucketSnapshot(bucket, rejected);
-        assertThatThrownBy(() -> zookeeperClient.updateRecoverySnapshot(bucket, 7L, 4L, 0))
+        assertThatThrownBy(() -> zookeeperClient.updateRecoverySnapshot(bucket, 7L, null, 4L, 0))
                 .isInstanceOf(KeeperException.BadVersionException.class);
         assertThat(zookeeperClient.getTableBucketSnapshot(bucket, 7L)).contains(rejected);
         BucketSnapshot winner = new BucketSnapshot(6L, 40L, "file:/snapshot-6");
@@ -1203,14 +1203,14 @@ class ZooKeeperClientTest {
                             TableBucket requested) throws Exception {
                         Optional<VersionedData<RecoverySnapshot>> captured =
                                 super.getRecoverySnapshotSelection(requested);
-                        zookeeperClient.updateRecoverySnapshot(bucket, 6L, 5L, 0);
+                        zookeeperClient.updateRecoverySnapshot(bucket, 6L, null, 5L, 0);
                         return captured;
                     }
                 };
-        assertThatThrownBy(() -> raced.updateRecoverySnapshot(bucket, 7L, 5L, 0))
+        assertThatThrownBy(() -> raced.updateRecoverySnapshot(bucket, 7L, null, 5L, 0))
                 .isInstanceOf(KeeperException.BadVersionException.class);
         assertThat(zookeeperClient.getRecoveryBucketSnapshot(bucket)).contains(winner);
-        zookeeperClient.updateRecoverySnapshot(bucket, 7L, null, 0);
+        zookeeperClient.updateRecoverySnapshot(bucket, 7L, null, null, 0);
         assertThat(zookeeperClient.getRecoveryBucketSnapshot(bucket)).contains(rejected);
     }
 
@@ -1247,10 +1247,11 @@ class ZooKeeperClientTest {
                 };
         zookeeperClient.registerTableBucketSnapshot(
                 bucket, new BucketSnapshot(5L, 40L, "file:/snapshot-5"));
-        Throwable failure = catchThrowable(() -> delayed.updateRecoverySnapshot(bucket, 5L, 4L, 0));
+        Throwable failure =
+                catchThrowable(() -> delayed.updateRecoverySnapshot(bucket, 5L, null, 4L, 0));
         BucketSnapshot next = new BucketSnapshot(6L, 50L, "file:/snapshot-6");
         zookeeperClient.registerTableBucketSnapshot(bucket, next);
-        zookeeperClient.updateRecoverySnapshot(bucket, 6L, 4L, 1);
+        zookeeperClient.updateRecoverySnapshot(bucket, 6L, null, 4L, 1);
         assertThat(zookeeperClient.getRecoveryBucketSnapshot(bucket)).contains(next);
         assertThat(failure).isInstanceOf(KeeperException.BadVersionException.class);
         assertThat(zookeeperClient.getTableBucketSnapshot(bucket, 5L)).isPresent();

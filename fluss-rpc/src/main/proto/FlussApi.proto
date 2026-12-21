@@ -1303,6 +1303,8 @@ message PbFetchLogRespForBucket {
   optional int64 min_retain_offset = 10;
   // The exclusive offset acknowledged by all secondary indexes. Only returned to followers of indexed main tables.
   optional int64 all_index_acked_offset = 11;
+  // The exclusive offset visible to SYNC_INDEX_WATERMARK readers. Only set when read_mode is SYNC_INDEX_WATERMARK.
+  optional int64 sync_index_watermark = 12;
 }
 
 message PbPutKvReqForBucket {

@@ -18,7 +18,6 @@
 package org.apache.fluss.server.replica;
 
 import org.apache.fluss.exception.KvStorageException;
-import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.log.LogTablet;
@@ -59,9 +58,7 @@ final class KvReplicaWatermarks {
             ReplicaWatermarkCheckpoints.Reader watermarkReader) {
         this.logTablet = logTablet;
         hasIndexes = !schema.getIndexes().isEmpty();
-        hasSyncIndex =
-                schema.getIndexes().stream()
-                        .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
+        hasSyncIndex = schema.hasSyncIndex();
         if (hasIndexes) {
             long checkpointOffset =
                     watermarkReader.readAllIndexAckedOffset(logTablet.getTableBucket());
@@ -106,7 +103,7 @@ final class KvReplicaWatermarks {
 
     static long resolveSyncSnapshotOffset(ZooKeeperClient zkClient, TableBucket tableBucket) {
         try {
-            return zkClient.getSyncSnapshotOffset(tableBucket);
+            return zkClient.getSyncIndexSnapshotOffset(tableBucket);
         } catch (Exception e) {
             throw new KvStorageException("Cannot resolve SYNC snapshot for " + tableBucket, e);
         }
@@ -207,9 +204,7 @@ final class KvReplicaWatermarks {
 
     boolean onIndexesChanged(Schema schema, long syncAckedOffset, long allAckedOffset) {
         boolean nextHasIndexes = !schema.getIndexes().isEmpty();
-        boolean nextHasSyncIndex =
-                schema.getIndexes().stream()
-                        .anyMatch(index -> index.getVisibility() == IndexVisibility.SYNC);
+        boolean nextHasSyncIndex = schema.hasSyncIndex();
         boolean wake;
         long minRetainOffset;
         synchronized (this) {

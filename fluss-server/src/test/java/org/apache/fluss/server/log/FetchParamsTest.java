@@ -36,7 +36,7 @@ class FetchParamsTest {
 
     @Test
     void testSetCurrentFetch() {
-        FetchParams fetchParams = new FetchParams(1, 100);
+        FetchParams fetchParams = new FetchParamsBuilder(1, 100).build();
         ProjectionPushdownCache projectionCache = new ProjectionPushdownCache();
         fetchParams.setCurrentFetch(
                 1L,

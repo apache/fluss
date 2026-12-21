@@ -135,7 +135,9 @@ public class DelayedFetchLog extends DelayedOperation {
                             reqOffset = replica.getLogStartOffset();
                         }
                         if (params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK
-                                && replica.fetchVisibleEndOffset(params) > reqOffset) {
+                                && replica.fetchVisibleEndOffset(
+                                                params, replica.getLogHighWatermark())
+                                        > reqOffset) {
                             return forceComplete();
                         }
                         continue;

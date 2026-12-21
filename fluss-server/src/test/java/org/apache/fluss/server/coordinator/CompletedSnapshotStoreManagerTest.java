@@ -388,22 +388,14 @@ class CompletedSnapshotStoreManagerTest {
         }
 
         @Override
-        public int commitSyncSnapshot(
-                TableBucket bucket,
-                CompletedSnapshotHandle handle,
-                Long syncId,
-                Long previousId,
-                int leaderEpoch)
-                throws Exception {
-            throw new UnsupportedOperationException();
-        }
-
-        @Override
-        public void updateRecoverySnapshot(
+        public int updateRecoverySnapshot(
                 TableBucket bucket,
                 long snapshotId,
+                Long snapshotIdForSIWReads,
                 Long previousSnapshotId,
-                int expectedLeaderEpoch) {}
+                int expectedLeaderEpoch) {
+            return 0;
+        }
 
         @Override
         public void remove(TableBucket tableBucket, long snapshotId) throws Exception {

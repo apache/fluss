@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.log;
 
-import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.record.FileLogProjection;
@@ -75,48 +74,6 @@ public final class FetchParams {
     private final FetchLogReadPreference readPreference;
     // TODO: add more params like epoch etc.
 
-    public FetchParams(int replicaId, int maxFetchBytes) {
-        this(
-                replicaId,
-                true,
-                maxFetchBytes,
-                DEFAULT_MIN_FETCH_BYTES,
-                DEFAULT_MAX_WAIT_MS,
-                null,
-                FetchLogReadPreference.LOCAL_FIRST);
-    }
-
-    public FetchParams(int replicaId, int maxFetchBytes, int minFetchBytes, long maxWaitMs) {
-        this(
-                replicaId,
-                true,
-                maxFetchBytes,
-                minFetchBytes,
-                maxWaitMs,
-                null,
-                FetchLogReadPreference.LOCAL_FIRST);
-    }
-
-    @VisibleForTesting
-    public FetchParams(
-            int replicaId,
-            boolean fetchOnlyLeader,
-            int maxFetchBytes,
-            int minFetchBytes,
-            long maxWaitMs,
-            @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
-            FetchLogReadPreference readPreference) {
-        this(
-                replicaId,
-                fetchOnlyLeader,
-                maxFetchBytes,
-                minFetchBytes,
-                maxWaitMs,
-                tableFilterInfoMap,
-                readPreference,
-                ReadMode.HIGH_WATERMARK);
-    }
-
     FetchParams(
             int replicaId,
             boolean fetchOnlyLeader,
@@ -139,24 +96,6 @@ public final class FetchParams {
         this.maxWaitMs = maxWaitMs;
         this.tableFilterInfoMap = tableFilterInfoMap;
         this.readPreference = readPreference;
-    }
-
-    @VisibleForTesting
-    public FetchParams(
-            int replicaId,
-            boolean fetchOnlyLeader,
-            int maxFetchBytes,
-            int minFetchBytes,
-            long maxWaitMs,
-            @Nullable Map<Long, FilterInfo> tableFilterInfoMap) {
-        this(
-                replicaId,
-                fetchOnlyLeader,
-                maxFetchBytes,
-                minFetchBytes,
-                maxWaitMs,
-                tableFilterInfoMap,
-                FetchLogReadPreference.LOCAL_FIRST);
     }
 
     public void setCurrentFetch(

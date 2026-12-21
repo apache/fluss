@@ -106,11 +106,11 @@ public class FlinkConnectorOptionsUtils {
                                 + ". Use $stream or disable lake union reads.");
             }
         }
-        return resolveVirtualLogScanReadMode(requestedMode, streaming, tablePath);
+        return resolveLogReadMode(requestedMode, streaming, tablePath);
     }
 
-    /** Virtual changelog and binlog scans only wait for indexes on explicit request. */
-    public static ReadMode resolveVirtualLogScanReadMode(
+    /** Resolves log visibility for scans that wait for indexes only on explicit request. */
+    public static ReadMode resolveLogReadMode(
             ScanReadMode requestedMode, boolean streaming, TablePath tablePath) {
         if (requestedMode != ScanReadMode.SYNC_INDEX_WATERMARK) {
             return ReadMode.HIGH_WATERMARK;

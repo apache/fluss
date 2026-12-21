@@ -46,6 +46,7 @@ class RemoteCompletedFetch extends CompletedFetch {
             TablePath tablePath,
             FileLogRecords fileLogRecords,
             long highWatermark,
+            long readBoundary,
             boolean boundedRead,
             LogRecordReadContext readContext,
             LogScannerStatus logScannerStatus,
@@ -59,7 +60,7 @@ class RemoteCompletedFetch extends CompletedFetch {
                 fileLogRecords.sizeInBytes(),
                 highWatermark,
                 boundedRead
-                        ? visibleBatches(fileLogRecords, highWatermark)
+                        ? visibleBatches(fileLogRecords, readBoundary)
                         : fileLogRecords.batches().iterator(),
                 readContext,
                 logScannerStatus,
@@ -71,7 +72,7 @@ class RemoteCompletedFetch extends CompletedFetch {
     }
 
     private static Iterator<LogRecordBatch> visibleBatches(
-            FileLogRecords records, long highWatermark) {
+            FileLogRecords records, long readBoundary) {
         Iterator<? extends LogRecordBatch> batches = records.batches().iterator();
         return new AbstractIterator<LogRecordBatch>() {
             @Override
@@ -79,7 +80,7 @@ class RemoteCompletedFetch extends CompletedFetch {
                 if (batches.hasNext()) {
                     LogRecordBatch batch = batches.next();
                     // SYNC index progress advances only at complete WAL batch boundaries.
-                    if (batch.nextLogOffset() <= highWatermark) {
+                    if (batch.nextLogOffset() <= readBoundary) {
                         return batch;
                     }
                 }

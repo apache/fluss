@@ -1789,48 +1789,6 @@ public class ZooKeeperClient implements AutoCloseable {
         zkClient.delete().forPath(path);
     }
 
-    /** Publishes the handle and both reader selections in one leader-fenced transaction. */
-    public int commitSyncSnapshot(
-            TableBucket bucket,
-            BucketSnapshot snapshot,
-            @Nullable Long syncId,
-            @Nullable Long previousId,
-            int leaderEpoch)
-            throws Exception {
-        CuratorOp leaderCheck = createSnapshotLeaderEpochCheck(bucket, leaderEpoch);
-        Optional<VersionedData<RecoverySnapshot>> current = getRecoverySnapshotSelection(bucket);
-        if (current.isPresent()
-                && (previousId == null || current.get().data().snapshotId() != previousId)) {
-            throw new KeeperException.BadVersionException(
-                    ZkData.RecoverySnapshotZNode.path(bucket));
-        }
-        if (!current.isPresent()) {
-            try {
-                zkClient.create().forPath(BucketSnapshotsZNode.path(bucket));
-            } catch (KeeperException.NodeExistsException ignored) {
-                // The bucket may already have a snapshot directory.
-            }
-        }
-        List<CuratorOp> ops = new ArrayList<>();
-        ops.add(leaderCheck);
-        ops.add(
-                zkOp.createOp(
-                        BucketSnapshotIdZNode.path(bucket, snapshot.getSnapshotId()),
-                        BucketSnapshotIdZNode.encode(snapshot),
-                        CreateMode.PERSISTENT));
-        if (syncId != null && syncId != snapshot.getSnapshotId()) {
-            ops.add(
-                    zkClient.transactionOp()
-                            .check()
-                            .forPath(BucketSnapshotIdZNode.path(bucket, syncId)));
-        }
-        ops.add(
-                recoverySnapshotUpdate(
-                        bucket, new RecoverySnapshot(snapshot.getSnapshotId(), syncId), current));
-        zkClient.transaction().forOperations(ops);
-        return current.map(v -> v.zkVersion() + 1).orElse(0);
-    }
-
     public void deleteTableBucketSnapshot(TableBucket bucket, long snapshotId, int selectionVersion)
             throws Exception {
         zkClient.transaction()
@@ -1844,18 +1802,19 @@ public class ZooKeeperClient implements AutoCloseable {
                                 .forPath(BucketSnapshotIdZNode.path(bucket, snapshotId)));
     }
 
-    public long getSyncSnapshotOffset(TableBucket bucket) throws Exception {
+    public long getSyncIndexSnapshotOffset(TableBucket bucket) throws Exception {
         Long id =
                 getRecoverySnapshotSelection(bucket)
-                        .map(v -> v.data().syncIndexSnapshotId())
+                        .map(v -> v.data().snapshotIdForSIWReads())
                         .orElse(null);
         return id == null ? 0L : getSelectedSnapshotReference(bucket, id).getLogOffset();
     }
 
     /** Advances the recovery selection after its ordinary reference has been registered. */
-    public void updateRecoverySnapshot(
+    public int updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
+            @Nullable Long snapshotIdForSIWReads,
             @Nullable Long previousSnapshotId,
             int expectedLeaderEpoch)
             throws Exception {
@@ -1871,12 +1830,14 @@ public class ZooKeeperClient implements AutoCloseable {
             throw new KeeperException.BadVersionException(path);
         }
         CuratorOp update =
-                recoverySnapshotUpdate(bucket, new RecoverySnapshot(snapshotId, null), current);
+                recoverySnapshotUpdate(
+                        bucket, new RecoverySnapshot(snapshotId, snapshotIdForSIWReads), current);
         if (leaderCheck == null) {
             zkClient.transaction().forOperations(update);
         } else {
             zkClient.transaction().forOperations(update, leaderCheck);
         }
+        return current.isPresent() ? current.get().zkVersion() + 1 : 0;
     }
 
     private CuratorOp recoverySnapshotUpdate(
