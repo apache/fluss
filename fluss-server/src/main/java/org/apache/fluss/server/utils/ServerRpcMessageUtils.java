@@ -2430,8 +2430,8 @@ public class ServerRpcMessageUtils {
                     tableBucketsMaxTimestamp.get(tableId), // may be null
                     lakeSnapshotMetadata,
                     earliestSnapshotIDToKeep,
-                    pbLakeTableSnapshotMetadata.hasIndexManifest()
-                            ? pbLakeTableSnapshotMetadata.getIndexManifest()
+                    pbLakeTableSnapshotMetadata.hasPositionIndexDeltaManifestPath()
+                            ? pbLakeTableSnapshotMetadata.getPositionIndexDeltaManifestPath()
                             : null);
         }
 

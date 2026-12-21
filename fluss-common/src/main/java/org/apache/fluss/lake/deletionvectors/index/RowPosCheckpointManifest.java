@@ -31,15 +31,15 @@ import java.util.Objects;
 import java.util.TreeMap;
 
 /**
- * The manifest of a bucket's position index checkpoint ({@code _DONE}), written last by a
- * checkpoint writer. It names the SST of the writer's attempt and its size (none for an empty
- * index), and maps every file id the index uses to its data file.
+ * The manifest of a bucket's position index checkpoint. A checkpoint writer writes it last, and the
+ * checkpoint is complete once it is written in full. It names the SST of the writer's attempt and
+ * its size (none for an empty index), and maps every file id the index uses to its data file.
  */
 @Internal
 public final class RowPosCheckpointManifest {
 
     /** The file name of a checkpoint manifest. */
-    public static final String FILE_NAME = "_DONE";
+    public static final String FILE_NAME = "rowpos-checkpoint.manifest";
 
     private final List<SstFileEntry> ssts;
     private final Map<Long, String> files;

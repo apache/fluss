@@ -22,6 +22,7 @@ import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.remote.RemoteLogSegment;
@@ -749,6 +750,21 @@ public class FlussPaths {
                         tablePath.getDatabaseName(),
                         tablePath.getTableName(),
                         tableId));
+    }
+
+    /**
+     * Returns the remote path for storing lake snapshot required by Fluss for a table, under the
+     * table's own remote data directory, or the default one of {@code conf} for a table created
+     * before tables had their own.
+     */
+    public static FsPath remoteLakeTableSnapshotDir(TableInfo tableInfo, Configuration conf) {
+        String remoteDataDir = tableInfo.getRemoteDataDir();
+        return remoteLakeTableSnapshotDir(
+                remoteDataDir != null
+                        ? remoteDataDir
+                        : FlussConfigUtils.getDefaultRemoteDataDir(conf),
+                tableInfo.getTablePath(),
+                tableInfo.getTableId());
     }
 
     /**

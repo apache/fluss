@@ -23,13 +23,12 @@ import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.fs.utils.FileSystemUtils;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
-import org.apache.fluss.lake.deletionvectors.index.RowPosDeltaManifest;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -56,11 +55,12 @@ import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.utils.FlussPaths;
-import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -75,7 +75,6 @@ import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
-import static org.assertj.core.api.Assertions.tuple;
 import static org.assertj.core.api.AssertionsForInterfaceTypes.assertThat;
 
 /** IT case for commit lakehouse data. */
@@ -254,75 +253,39 @@ class CommitLakeTableSnapshotITCase {
         assertThat(resp.getErrorCode()).isEqualTo(Errors.UNSUPPORTED_VERSION.code());
         assertThat(resp.getErrorMessage())
                 .contains(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key())
-                .contains("carries no position index manifest");
+                .contains("carries no position index delta manifest");
         assertThat(zkClient.getLakeTable(tableId)).isEmpty();
     }
 
     /**
      * A commit names its position index delta by the path of its delta manifest, and the
-     * coordinator reads the delta's base from it.
+     * coordinator registers the delta's base and largest file id from it, also on a table without
+     * deletion vectors: the coordinator never drops a registration it receives. A delta that does
+     * not apply to the latest registered snapshot is refused with an error a retry would not fix;
+     * the other rules of the history are covered by {@code LakeTableHelperTest}.
      */
-    @Test
-    void testIndexRegistrationIsReadFromItsManifest() throws Exception {
-        TablePath tablePath = tableNames.tablePath("fluss", "dv_commit_by_manifest");
-        long tableId = createIndexedTable(tablePath, true);
-        PositionIndexStore store = indexStore(tablePath, tableId);
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testIndexRegistrationIsReadFromItsManifest(boolean deletionVectors) throws Exception {
+        TablePath tablePath = tableNames.tablePath("fluss", "commit_by_manifest");
+        long tableId = createIndexedTable(tablePath, deletionVectors);
+        PositionIndexStore store = indexStore(tablePath);
 
         String m1 = emptyDelta(store, -1, 0);
         assertAccepted(commit(tableId, 1, m1));
         String m2 = emptyDelta(store, 1, 3);
         assertAccepted(commit(tableId, 2, m2));
         assertThat(zkClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
-                .extracting(
-                        LakeTable.LakeSnapshotMetadata::getIndexManifest,
-                        LakeTable.LakeSnapshotMetadata::getIndexBaseSnapshotId)
-                .containsExactly(tuple(m1, -1L), tuple(m2, 1L));
-    }
+                .extracting(LakeTable.LakeSnapshotMetadata::getIndexRegistration)
+                .containsExactly(
+                        new LakeIndexRegistration(m1, -1L, 0L),
+                        new LakeIndexRegistration(m2, 1L, 3L));
 
-    /**
-     * A delta that does not apply to the latest registered snapshot is refused with an error a
-     * retry would not fix. The other rules of the history are covered by {@code
-     * LakeTableHelperTest}.
-     */
-    @Test
-    void testIndexRegistrationOffTheLatestSnapshotIsRejected() throws Exception {
-        TablePath tablePath = tableNames.tablePath("fluss", "dv_commit_off_latest");
-        long tableId = createIndexedTable(tablePath, true);
-        PositionIndexStore store = indexStore(tablePath, tableId);
-        assertAccepted(commit(tableId, 1, emptyDelta(store, -1, 0)));
-
-        PbCommitLakeTableSnapshotRespForTable refused =
-                commit(tableId, 2, emptyDelta(store, -1, 0));
-
-        assertThat(refused.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
-        assertThat(refused.getErrorMessage())
-                .contains("applies to snapshot -1, but the latest registered snapshot is 1");
-        assertRegistered(tableId, 1);
-    }
-
-    /**
-     * A tiering service that lost the response registers the same delta again, which changes and
-     * reads nothing, so it succeeds even after the manifest is gone. A new delta can't be checked
-     * against a latest registered delta whose manifest is gone, and a retry would not bring it
-     * back.
-     */
-    @Test
-    void testLatestManifestGoneAllowsOnlyARetry() throws Exception {
-        TablePath tablePath = tableNames.tablePath("fluss", "dv_commit_manifest_gone");
-        long tableId = createIndexedTable(tablePath, true);
-        PositionIndexStore store = indexStore(tablePath, tableId);
-        String m1 = emptyDelta(store, -1, 0);
-        assertAccepted(commit(tableId, 1, m1));
-        FsPath m1Path = new FsPath(m1);
-        assertThat(m1Path.getFileSystem().delete(m1Path, false)).isTrue();
-
-        assertAccepted(commit(tableId, 1, m1));
-        PbCommitLakeTableSnapshotRespForTable onMissing =
-                commit(tableId, 2, emptyDelta(store, 1, 0));
-
-        assertThat(onMissing.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
-        assertThat(onMissing.getErrorMessage()).contains(m1).contains("is missing");
-        assertRegistered(tableId, 1);
+        PbCommitLakeTableSnapshotRespForTable stale = commit(tableId, 3, emptyDelta(store, 1, 3));
+        assertThat(stale.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
+        assertThat(stale.getErrorMessage())
+                .contains("applies to snapshot 1, but the latest registered snapshot is 2");
+        assertRegistered(tableId, 2);
     }
 
     /** A manifest that cannot be read fails the commit with an error a later round retries. */
@@ -330,36 +293,16 @@ class CommitLakeTableSnapshotITCase {
     void testUnreadableManifestFailsTheCommitRetriably() throws Exception {
         TablePath tablePath = tableNames.tablePath("fluss", "dv_commit_unreadable");
         long tableId = createIndexedTable(tablePath, true);
-        String written = emptyDelta(indexStore(tablePath, tableId), -1, 0);
-        // a delta id nobody wrote, in the table's position index
-        String unwritten =
-                new FsPath(
-                                new FsPath(written).getParent().getParent(),
-                                "15/" + RowPosDeltaManifest.FILE_NAME)
-                        .toString();
+        String deleted = emptyDelta(indexStore(tablePath), -1, 0);
+        FsPath deletedPath = new FsPath(deleted);
+        assertThat(deletedPath.getFileSystem().delete(deletedPath, false)).isTrue();
 
-        PbCommitLakeTableSnapshotRespForTable unreadable = commit(tableId, 1, unwritten);
+        PbCommitLakeTableSnapshotRespForTable unreadable = commit(tableId, 1, deleted);
 
         assertThat(unreadable.getErrorCode()).isEqualTo(Errors.STORAGE_EXCEPTION.code());
         assertThat(Errors.forCode(unreadable.getErrorCode()).exception(""))
                 .isInstanceOf(RetriableException.class);
-        assertThat(unreadable.getErrorMessage()).contains(unwritten);
-        assertThat(zkClient.getLakeTable(tableId)).isEmpty();
-    }
-
-    /** A manifest outside the table's position index is refused without being read. */
-    @Test
-    void testManifestOfAnotherTableIsRejected() throws Exception {
-        TablePath tablePath = tableNames.tablePath("fluss", "dv_commit_foreign");
-        long tableId = createIndexedTable(tablePath, true);
-        TablePath otherPath = tableNames.tablePath("fluss", "dv_commit_foreign_other");
-        long otherTableId = createIndexedTable(otherPath, true);
-        String foreign = emptyDelta(indexStore(otherPath, otherTableId), -1, 0);
-
-        PbCommitLakeTableSnapshotRespForTable notOfTheTable = commit(tableId, 1, foreign);
-
-        assertThat(notOfTheTable.getErrorCode()).isEqualTo(Errors.INVALID_REQUEST.code());
-        assertThat(notOfTheTable.getErrorMessage()).contains("is not a delta manifest");
+        assertThat(unreadable.getErrorMessage()).contains(deleted);
         assertThat(zkClient.getLakeTable(tableId)).isEmpty();
     }
 
@@ -371,7 +314,7 @@ class CommitLakeTableSnapshotITCase {
     void testManifestOfNewerFormatVersionIsRejected() throws Exception {
         TablePath tablePath = tableNames.tablePath("fluss", "dv_commit_by_newer_manifest");
         long tableId = createIndexedTable(tablePath, true);
-        String newer = emptyDelta(indexStore(tablePath, tableId), -1, 0);
+        String newer = emptyDelta(indexStore(tablePath), -1, 0);
         FsPath newerPath = new FsPath(newer);
         try (FSDataOutputStream out =
                 newerPath.getFileSystem().create(newerPath, FileSystem.WriteMode.OVERWRITE)) {
@@ -388,30 +331,6 @@ class CommitLakeTableSnapshotITCase {
                 .contains("A tiering service newer than the coordinator wrote it")
                 .contains("upgrade the coordinator");
         assertThat(zkClient.getLakeTable(tableId)).isEmpty();
-    }
-
-    /**
-     * A commit that names a position index manifest registers its delta, or fails, even on a table
-     * without deletion vectors: the coordinator never drops a registration it receives.
-     */
-    @Test
-    void testIndexManifestOfTableWithoutDeletionVectorsIsRegistered() throws Exception {
-        TablePath tablePath = tableNames.tablePath("fluss", "plain_commit_by_manifest");
-        long tableId = createIndexedTable(tablePath, false);
-        PositionIndexStore store = indexStore(tablePath, tableId);
-
-        String m1 = emptyDelta(store, -1, 0);
-        assertAccepted(commit(tableId, 1, m1));
-        assertThat(zkClient.getLakeTable(tableId).get().getLakeSnapshotMetadatas())
-                .extracting(
-                        LakeTable.LakeSnapshotMetadata::getIndexManifest,
-                        LakeTable.LakeSnapshotMetadata::getIndexBaseSnapshotId)
-                .containsExactly(tuple(m1, -1L));
-
-        String staleBase = emptyDelta(store, -1, 0);
-        assertThat(commit(tableId, 2, staleBase).getErrorCode())
-                .isEqualTo(Errors.INVALID_REQUEST.code());
-        assertRegistered(tableId, 1);
     }
 
     private static long createIndexedTable(TablePath tablePath, boolean deletionVectors)
@@ -448,17 +367,13 @@ class CommitLakeTableSnapshotITCase {
         return tableId;
     }
 
-    private static String remoteDataDir(TablePath tablePath) throws Exception {
-        String own = zkClient.getTable(tablePath).get().remoteDataDir;
-        return own != null ? own : zkClient.getDefaultRemoteDataDir();
-    }
-
-    /** The table's position index, where the coordinator looks for its manifests. */
-    private static PositionIndexStore indexStore(TablePath tablePath, long tableId)
-            throws Exception {
+    /** The table's position index, resolved as the coordinator resolves it. */
+    private static PositionIndexStore indexStore(TablePath tablePath) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, FLUSS_CLUSTER_EXTENSION.getRemoteDataDir());
         return new FlussPositionIndexStore(
                 FlussPaths.remoteLakeTableSnapshotDir(
-                        remoteDataDir(tablePath), tablePath, tableId));
+                        FLUSS_CLUSTER_EXTENSION.getMetadataManager().getTable(tablePath), conf));
     }
 
     /** Writes an empty position index delta on {@code base}, and returns its delta manifest. */
@@ -475,10 +390,16 @@ class CommitLakeTableSnapshotITCase {
                 new PbLakeTableSnapshotMetadata()
                         .setTableId(tableId)
                         .setSnapshotId(snapshotId)
+                        // the commit only registers the path, so the file need not exist
                         .setTieredBucketOffsetsFilePath(
-                                writeOffsets(tableId, snapshotId).toString());
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir()
+                                        + "/index-it/"
+                                        + tableId
+                                        + "-"
+                                        + snapshotId
+                                        + ".offsets");
         if (manifest != null) {
-            metadata.setIndexManifest(manifest);
+            metadata.setPositionIndexDeltaManifestPath(manifest);
             // the registrations are the index history, so keep all of them as tiering does
             metadata.setEarliestSnapshotIdToKeep(LakeCommitResult.KEEP_ALL_PREVIOUS);
         }
@@ -492,19 +413,6 @@ class CommitLakeTableSnapshotITCase {
                         .getTableRespAt(0);
         assertThat(resp.getTableId()).isEqualTo(tableId);
         return resp;
-    }
-
-    /** Writes the (empty) tiered offsets of a snapshot, which GetLakeSnapshot reads. */
-    private static FsPath writeOffsets(long tableId, long snapshotId) throws IOException {
-        FsPath offsets =
-                new FsPath(
-                        FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
-                        "index-it/" + tableId + "-" + snapshotId + ".offsets");
-        FileSystemUtils.writeBytes(
-                offsets,
-                new TableBucketOffsets(tableId, Collections.emptyMap()).toJsonBytes(),
-                FileSystem.WriteMode.OVERWRITE);
-        return offsets;
     }
 
     private static void assertAccepted(PbCommitLakeTableSnapshotRespForTable resp) {

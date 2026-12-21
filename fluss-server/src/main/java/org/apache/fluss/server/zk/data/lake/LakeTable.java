@@ -223,40 +223,36 @@ public class LakeTable {
         // will be null if we don't now the readable offsets for this snapshot
         @Nullable private final FsPath readableOffsetsFilePath;
 
-        // the manifest of the position index delta that leads to this snapshot, for a table with
-        // deletion vectors; null for other tables. The delta's largest file id is kept only there.
-        @Nullable private final String indexManifest;
-
-        // the snapshot the position index delta applies to, if there is one
-        private final long indexBaseSnapshotId;
+        // the position index delta that leads to this snapshot, for a table with deletion vectors;
+        // null for other tables
+        @Nullable private final LakeIndexRegistration indexRegistration;
 
         public LakeSnapshotMetadata(
                 long snapshotId,
                 FsPath tieredOffsetsFilePath,
                 @Nullable FsPath readableOffsetsFilePath) {
-            this(
-                    snapshotId,
-                    tieredOffsetsFilePath,
-                    readableOffsetsFilePath,
-                    null,
-                    LakeIndexRegistration.EMPTY_LAKE);
+            this(snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, null);
         }
 
         /**
-         * Creates the metadata of a snapshot registered with a position index delta, whose manifest
-         * is {@code indexManifest} and whose base is {@code indexBaseSnapshotId}.
+         * Creates the metadata of a snapshot, registered with the position index delta {@code
+         * indexRegistration} if it is not null.
          */
         public LakeSnapshotMetadata(
                 long snapshotId,
                 FsPath tieredOffsetsFilePath,
                 @Nullable FsPath readableOffsetsFilePath,
-                @Nullable String indexManifest,
-                long indexBaseSnapshotId) {
+                @Nullable LakeIndexRegistration indexRegistration) {
             this.snapshotId = snapshotId;
             this.tieredOffsetsFilePath = tieredOffsetsFilePath;
             this.readableOffsetsFilePath = readableOffsetsFilePath;
-            this.indexManifest = indexManifest;
-            this.indexBaseSnapshotId = indexBaseSnapshotId;
+            this.indexRegistration = indexRegistration;
+        }
+
+        /** Returns this snapshot registered with the position index delta {@code registration}. */
+        public LakeSnapshotMetadata withIndexRegistration(LakeIndexRegistration registration) {
+            return new LakeSnapshotMetadata(
+                    snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, registration);
         }
 
         public long getSnapshotId() {
@@ -272,20 +268,11 @@ public class LakeTable {
         }
 
         /**
-         * Returns the manifest of the position index delta that leads to this snapshot, or null if
-         * there is none.
+         * Returns the position index delta that leads to this snapshot, or null if there is none.
          */
         @Nullable
-        public String getIndexManifest() {
-            return indexManifest;
-        }
-
-        /**
-         * Returns the snapshot the position index delta applies to, {@link
-         * LakeIndexRegistration#EMPTY_LAKE} for the first one.
-         */
-        public long getIndexBaseSnapshotId() {
-            return indexBaseSnapshotId;
+        public LakeIndexRegistration getIndexRegistration() {
+            return indexRegistration;
         }
 
         /**
@@ -328,18 +315,13 @@ public class LakeTable {
             return snapshotId == that.snapshotId
                     && Objects.equals(tieredOffsetsFilePath, that.tieredOffsetsFilePath)
                     && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath)
-                    && Objects.equals(indexManifest, that.indexManifest)
-                    && indexBaseSnapshotId == that.indexBaseSnapshotId;
+                    && Objects.equals(indexRegistration, that.indexRegistration);
         }
 
         @Override
         public int hashCode() {
             return Objects.hash(
-                    snapshotId,
-                    tieredOffsetsFilePath,
-                    readableOffsetsFilePath,
-                    indexManifest,
-                    indexBaseSnapshotId);
+                    snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, indexRegistration);
         }
     }
 

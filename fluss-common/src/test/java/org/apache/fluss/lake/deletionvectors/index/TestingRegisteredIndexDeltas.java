@@ -20,9 +20,9 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
 import org.apache.fluss.metadata.TableBucket;
@@ -43,26 +43,21 @@ import java.util.stream.Stream;
  * first registration is for snapshot {@link #FIRST_SNAPSHOT}, and each later one is for the next
  * snapshot.
  */
-final class TestingPositionIndexChain {
+final class TestingRegisteredIndexDeltas {
 
     private static final long FIRST_SNAPSHOT = 100L;
 
     private final PositionIndexStore store;
-    private final List<ChainEntry> entries = new ArrayList<>();
+    private final List<RegisteredIndexDelta> registeredDeltas = new ArrayList<>();
     private long nextSnapshot = FIRST_SNAPSHOT;
     private long maxFileId = LakeIndexRegistration.NO_FILE_ID;
 
-    TestingPositionIndexChain(PositionIndexStore store) {
+    TestingRegisteredIndexDeltas(PositionIndexStore store) {
         this.store = store;
     }
 
-    /** Returns the registrations, oldest first; the list changes with the chain. */
-    List<ChainEntry> entries() {
-        return entries;
-    }
-
-    ChainEntry get(int index) {
-        return entries.get(index);
+    RegisteredIndexDelta get(int index) {
+        return registeredDeltas.get(index);
     }
 
     /** Returns the base of the next delta. */
@@ -71,21 +66,21 @@ final class TestingPositionIndexChain {
     }
 
     long lastSnapshotId() {
-        return entries.isEmpty()
+        return registeredDeltas.isEmpty()
                 ? LakeIndexRegistration.EMPTY_LAKE
-                : entries.get(entries.size() - 1).getSnapshotId();
+                : registeredDeltas.get(registeredDeltas.size() - 1).getSnapshotId();
     }
 
     /** Registers the next snapshot with the delta of {@code registration}. */
-    ChainEntry append(LakeIndexRegistration registration) {
-        ChainEntry entry =
-                new ChainEntry(
+    RegisteredIndexDelta append(LakeIndexRegistration registration) {
+        RegisteredIndexDelta registeredDelta =
+                new RegisteredIndexDelta(
                         registration.getBaseSnapshotId(),
                         nextSnapshot++,
                         registration.getManifest());
-        entries.add(entry);
+        registeredDeltas.add(registeredDelta);
         maxFileId = Math.max(maxFileId, registration.getMaxFileId());
-        return entry;
+        return registeredDelta;
     }
 
     /** Writes a delta with {@code parts} on the last snapshot, without registering it. */
@@ -99,7 +94,7 @@ final class TestingPositionIndexChain {
     }
 
     /** Writes an empty delta on the last snapshot, and registers the next snapshot with it. */
-    ChainEntry appendEmpty() throws IOException {
+    RegisteredIndexDelta appendEmpty() throws IOException {
         return append(writeDelta());
     }
 
@@ -122,8 +117,8 @@ final class TestingPositionIndexChain {
         }
     }
 
-    static long deltaId(ChainEntry entry) {
-        return deltaId(entry.getManifest());
+    static long deltaId(RegisteredIndexDelta registeredDelta) {
+        return deltaId(registeredDelta.getManifest());
     }
 
     static long deltaId(String manifest) {

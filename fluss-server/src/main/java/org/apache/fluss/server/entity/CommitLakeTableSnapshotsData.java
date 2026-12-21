@@ -58,8 +58,8 @@ public class CommitLakeTableSnapshotsData {
          * @param lakeSnapshotMetadata the lake snapshot metadata (for V2 format, can be null in v1)
          * @param earliestSnapshotIDToKeep the earliest snapshot ID to keep (can be null in v1 or
          *     not to keep previous snapshot)
-         * @param indexManifest the delta manifest of the position index delta the snapshot
-         *     registers, or null if it registers none
+         * @param positionIndexDeltaManifestPath the path of the delta manifest of the position
+         *     index delta the snapshot registers, or null if it registers none
          */
         public void addTableSnapshot(
                 long tableId,
@@ -67,7 +67,7 @@ public class CommitLakeTableSnapshotsData {
                 @Nullable Map<TableBucket, Long> tableMaxTieredTimestamps,
                 @Nullable LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
                 @Nullable Long earliestSnapshotIDToKeep,
-                @Nullable String indexManifest) {
+                @Nullable String positionIndexDeltaManifestPath) {
             snapshotMap.put(
                     tableId,
                     new CommitLakeTableSnapshot(
@@ -77,7 +77,7 @@ public class CommitLakeTableSnapshotsData {
                                     : Collections.emptyMap(),
                             lakeSnapshotMetadata,
                             earliestSnapshotIDToKeep,
-                            indexManifest));
+                            positionIndexDeltaManifestPath));
         }
 
         /**
@@ -153,20 +153,20 @@ public class CommitLakeTableSnapshotsData {
         // The earliest snapshot ID to keep for Paimon DV tables. Null for non-Paimon-DV tables.
         @Nullable private final Long earliestSnapshotIDToKeep;
 
-        // The manifest of the position index delta, for a table with deletion vectors.
-        @Nullable private final String indexManifest;
+        // The path of the position index delta manifest, for a table with deletion vectors.
+        @Nullable private final String positionIndexDeltaManifestPath;
 
         public CommitLakeTableSnapshot(
                 @Nullable LakeTableSnapshot lakeTableSnapshot,
                 @Nullable Map<TableBucket, Long> tableMaxTieredTimestamps,
                 @Nullable LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
                 @Nullable Long earliestSnapshotIDToKeep,
-                @Nullable String indexManifest) {
+                @Nullable String positionIndexDeltaManifestPath) {
             this.lakeTableSnapshot = lakeTableSnapshot;
             this.tableMaxTieredTimestamps = tableMaxTieredTimestamps;
             this.lakeSnapshotMetadata = lakeSnapshotMetadata;
             this.earliestSnapshotIDToKeep = earliestSnapshotIDToKeep;
-            this.indexManifest = indexManifest;
+            this.positionIndexDeltaManifestPath = positionIndexDeltaManifestPath;
         }
 
         @Nullable
@@ -185,8 +185,8 @@ public class CommitLakeTableSnapshotsData {
         }
 
         @Nullable
-        public String getIndexManifest() {
-            return indexManifest;
+        public String getPositionIndexDeltaManifestPath() {
+            return positionIndexDeltaManifestPath;
         }
     }
 }

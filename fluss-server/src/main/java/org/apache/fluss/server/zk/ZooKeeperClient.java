@@ -2235,6 +2235,13 @@ public class ZooKeeperClient implements AutoCloseable {
         return getVersionedData(LakeTableZNode.path(tableId), LakeTableZNode::decode);
     }
 
+    /** See {@link ZkLakeTableOperations#tryWriteLakeTable}. */
+    public boolean tryWriteLakeTable(
+            long tableId, LakeTable lakeTable, @Nullable Integer expectedZkVersion)
+            throws Exception {
+        return ZkLakeTableOperations.tryWriteLakeTable(this, tableId, lakeTable, expectedZkVersion);
+    }
+
     /**
      * Register or update the acl registration to zookeeper.
      *

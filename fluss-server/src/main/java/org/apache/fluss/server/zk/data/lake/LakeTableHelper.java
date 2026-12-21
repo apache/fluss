@@ -19,21 +19,20 @@
 package org.apache.fluss.server.zk.data.lake;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.RowPosDeltaManifest;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.ZooKeeperClient;
-import org.apache.fluss.server.zk.data.ZkData.LakeTableZNode;
-import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.function.ThrowingRunnable;
 import org.apache.fluss.utils.json.TableBucketOffsets;
@@ -41,7 +40,6 @@ import org.apache.fluss.utils.types.Tuple2;
 
 import javax.annotation.Nullable;
 
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -53,6 +51,7 @@ import java.util.Optional;
 import java.util.Set;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** The helper to handle {@link LakeTable}. */
 public class LakeTableHelper {
@@ -109,80 +108,117 @@ public class LakeTableHelper {
             LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
             @Nullable Long earliestSnapshotIDToKeep)
             throws Exception {
-        discard(upsertLakeTableSnapshotV2(tableId, lakeSnapshotMetadata, earliestSnapshotIDToKeep));
+        register(tableId, lakeSnapshotMetadata, earliestSnapshotIDToKeep, null, null);
     }
 
     /**
-     * Registers the snapshot in ZooKeeper and returns the snapshots it keeps and the older ones it
-     * drops, which the caller then {@link #discard discards}.
+     * Registers a lake table snapshot as {@link #registerLakeTableSnapshotV2(long,
+     * LakeTable.LakeSnapshotMetadata, Long)} does, with the position index delta whose delta
+     * manifest is at {@code deltaManifest} in {@code indexStore}.
      *
-     * <p>A snapshot with a position index delta is registered only on top of the latest registered
-     * snapshot, so the registrations form one linear history of the index. {@link #withIndexDelta}
-     * has already checked the delta's file ids against that snapshot. Registering the same delta
-     * again is a no-op, so a tiering service that lost the response can retry. The write is
-     * conditional on the version it read: if another registration lands between the read and the
-     * write, this one is checked again against it, so only one of two registrations on the same
-     * base succeeds.
+     * <p>The registrations of a table's index form one linear history: a delta is registered only
+     * on the latest registered snapshot, and its largest file id is not below that snapshot's.
+     * Registering the same delta again is a no-op that reads nothing remote, so a tiering service
+     * that lost the response can retry.
+     *
+     * @param earliestSnapshotIDToKeep the earliest snapshot ID to keep; it must be set, since
+     *     keeping only the new snapshot would cut the history of the index
+     * @throws InvalidRequestException if the delta manifest is not one of the table's, if the
+     *     snapshot is registered with another delta, if the delta does not apply to the latest
+     *     registered snapshot, or if it uses lower file ids
+     * @throws StorageException if the delta manifest cannot be read; a retry may succeed
+     * @throws UnsupportedVersionException if the delta manifest has a format version the
+     *     coordinator cannot read, for example one written by a newer tiering service
      */
-    private Tuple2<List<LakeTable.LakeSnapshotMetadata>, List<LakeTable.LakeSnapshotMetadata>>
-            upsertLakeTableSnapshotV2(
-                    long tableId,
-                    LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
-                    @Nullable Long earliestSnapshotIDToKeep)
-                    throws Exception {
-        if (lakeSnapshotMetadata.getIndexManifest() != null && earliestSnapshotIDToKeep == null) {
-            // without it, only the new snapshot would be kept, cutting the index's history
+    public void registerLakeTableSnapshotV2(
+            long tableId,
+            LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
+            @Nullable Long earliestSnapshotIDToKeep,
+            PositionIndexStore indexStore,
+            String deltaManifest)
+            throws Exception {
+        if (earliestSnapshotIDToKeep == null) {
             throw new InvalidRequestException(
                     String.format(
                             "The position index registration of lake snapshot %d of table %d"
                                     + " does not say the earliest snapshot to keep.",
                             lakeSnapshotMetadata.getSnapshotId(), tableId));
         }
-        while (true) {
-            Optional<ZooKeeperClient.VersionedData<LakeTable>> previousTable =
-                    zkClient.getLakeTableWithVersion(tableId);
-            List<LakeTable.LakeSnapshotMetadata> previousMetadatas =
-                    previousTable
-                            .map(table -> table.data().getLakeSnapshotMetadatas())
-                            .orElse(Collections.emptyList());
-            if (lakeSnapshotMetadata.getIndexManifest() != null
-                    && isIndexRegistered(tableId, previousMetadatas, lakeSnapshotMetadata)) {
-                return new Tuple2<>(previousMetadatas, Collections.emptyList());
-            }
+        register(
+                tableId,
+                lakeSnapshotMetadata,
+                earliestSnapshotIDToKeep,
+                indexStore,
+                checkNotNull(deltaManifest));
+    }
 
-            // Determine which snapshots to keep and which to discard (but don't discard yet)
-            Tuple2<List<LakeTable.LakeSnapshotMetadata>, List<LakeTable.LakeSnapshotMetadata>>
-                    result =
-                            determineSnapshotsToKeepAndDiscard(
-                                    previousMetadatas,
-                                    lakeSnapshotMetadata,
-                                    earliestSnapshotIDToKeep);
-            LakeTable lakeTable = new LakeTable(result.f0);
-            if (beforeWrite != null) {
-                beforeWrite.run();
+    /**
+     * Registers the snapshot with one versioned read of the lake table and one write conditional on
+     * that version, then discards the snapshots it drops. If another write lands in between, a
+     * registration with a position index delta reads the lake table once more, to accept a replay
+     * of itself or refuse a stale base; any other conflict fails the registration, and the caller
+     * can retry.
+     */
+    private void register(
+            long tableId,
+            LakeTable.LakeSnapshotMetadata snapshot,
+            @Nullable Long earliestSnapshotIDToKeep,
+            @Nullable PositionIndexStore indexStore,
+            @Nullable String deltaManifest)
+            throws Exception {
+        long snapshotId = snapshot.getSnapshotId();
+        Optional<VersionedData<LakeTable>> previousTable =
+                zkClient.getLakeTableWithVersion(tableId);
+        List<LakeTable.LakeSnapshotMetadata> previous = metadatasOf(previousTable);
+        LakeIndexRegistration index = null;
+        if (deltaManifest != null) {
+            if (isRegistered(tableId, previous, snapshotId, deltaManifest)) {
+                return;
             }
-            try {
-                // First, write to ZK. Only after success, we discard old snapshots.
-                if (previousTable.isPresent()) {
-                    zkClient.getCuratorClient()
-                            .setData()
-                            .withVersion(previousTable.get().zkVersion())
-                            .forPath(
-                                    LakeTableZNode.path(tableId), LakeTableZNode.encode(lakeTable));
-                } else {
-                    zkClient.upsertLakeTable(tableId, lakeTable, false);
+            index =
+                    readIndexRegistration(
+                            tableId, previous, snapshotId, checkNotNull(indexStore), deltaManifest);
+            snapshot = snapshot.withIndexRegistration(index);
+        }
+
+        // Determine which snapshots to keep and which to discard (but don't discard yet)
+        Tuple2<List<LakeTable.LakeSnapshotMetadata>, List<LakeTable.LakeSnapshotMetadata>> result =
+                determineSnapshotsToKeepAndDiscard(previous, snapshot, earliestSnapshotIDToKeep);
+        if (beforeWrite != null) {
+            beforeWrite.run();
+        }
+        // First, write to ZK. Only after success, we discard old snapshots.
+        if (!tryWrite(tableId, new LakeTable(result.f0), previousTable)) {
+            if (index != null) {
+                List<LakeTable.LakeSnapshotMetadata> current =
+                        metadatasOf(zkClient.getLakeTableWithVersion(tableId));
+                if (isRegistered(tableId, current, snapshotId, deltaManifest)) {
+                    return;
                 }
-                return result;
-            } catch (KeeperException.BadVersionException | KeeperException.NodeExistsException e) {
-                LOG.info(
-                        "The lake table of table {} changed while lake snapshot {} was being"
-                                + " registered; checking the registration again.",
-                        tableId,
-                        lakeSnapshotMetadata.getSnapshotId());
-            } catch (Exception e) {
-                LOG.warn("Failed to upsert lake table snapshot to zk.", e);
-                throw e;
+                checkAppliesToLatest(tableId, current, snapshotId, index);
             }
+            throw new FlussRuntimeException(
+                    String.format(
+                            "The lake table of table %d changed while lake snapshot %d was being"
+                                    + " registered; please retry.",
+                            tableId, snapshotId));
+        }
+        discard(result);
+    }
+
+    /**
+     * Writes the lake table, conditional on the version {@code read} found, and returns false if
+     * another write came first.
+     */
+    private boolean tryWrite(
+            long tableId, LakeTable lakeTable, Optional<VersionedData<LakeTable>> read)
+            throws Exception {
+        try {
+            return zkClient.tryWriteLakeTable(
+                    tableId, lakeTable, read.map(VersionedData::zkVersion).orElse(null));
+        } catch (Exception e) {
+            LOG.warn("Failed to upsert lake table snapshot to zk.", e);
+            throw e;
         }
     }
 
@@ -195,56 +231,110 @@ public class LakeTableHelper {
         this.beforeWrite = beforeWrite;
     }
 
-    /**
-     * Returns whether the snapshot is already registered with the same index delta. Throws if it
-     * cannot be registered, because it is registered with another delta or its delta does not apply
-     * to the latest registered snapshot.
-     */
-    private static boolean isIndexRegistered(
-            long tableId,
-            List<LakeTable.LakeSnapshotMetadata> previous,
-            LakeTable.LakeSnapshotMetadata registering) {
-        LakeTable.LakeSnapshotMetadata registered = find(previous, registering.getSnapshotId());
-        if (registered != null) {
-            if (registering.getIndexManifest().equals(registered.getIndexManifest())
-                    && registering.getIndexBaseSnapshotId()
-                            == registered.getIndexBaseSnapshotId()) {
-                return true;
-            }
-            throw new InvalidRequestException(
-                    String.format(
-                            "Lake snapshot %d of table %d is registered with %s; it cannot be"
-                                    + " registered again with %s.",
-                            registering.getSnapshotId(),
-                            tableId,
-                            describeIndexDelta(registered),
-                            describeIndexDelta(registering)));
-        }
-        checkOnLatest(tableId, previous, registering);
-        return false;
+    private static List<LakeTable.LakeSnapshotMetadata> metadatasOf(
+            Optional<VersionedData<LakeTable>> table) {
+        return table.map(t -> t.data().getLakeSnapshotMetadatas()).orElse(Collections.emptyList());
     }
 
     /**
-     * Returns the latest registered snapshot, or null if there is none. Throws if the snapshot's
-     * index delta does not apply to it.
+     * Returns whether lake snapshot {@code snapshotId} is registered with the delta of {@code
+     * deltaManifest} already, without reading anything remote, so a replay succeeds even if the
+     * delta is gone. Throws if the snapshot is registered without it.
+     */
+    private static boolean isRegistered(
+            long tableId,
+            List<LakeTable.LakeSnapshotMetadata> registered,
+            long snapshotId,
+            String deltaManifest) {
+        LakeTable.LakeSnapshotMetadata metadata = find(registered, snapshotId);
+        if (metadata == null) {
+            return false;
+        }
+        LakeIndexRegistration index = metadata.getIndexRegistration();
+        if (index != null && index.getManifest().equals(deltaManifest)) {
+            return true;
+        }
+        throw new InvalidRequestException(
+                String.format(
+                        "Lake snapshot %d of table %d is registered with %s; it cannot be"
+                                + " registered again with the position index delta %s.",
+                        snapshotId,
+                        tableId,
+                        index == null
+                                ? "no position index delta"
+                                : "the position index delta " + index.getManifest(),
+                        deltaManifest));
+    }
+
+    /**
+     * Reads the registration of the delta whose manifest is at {@code deltaManifest}, and checks
+     * that lake snapshot {@code snapshotId} can register it on top of {@code registered}.
+     */
+    private static LakeIndexRegistration readIndexRegistration(
+            long tableId,
+            List<LakeTable.LakeSnapshotMetadata> registered,
+            long snapshotId,
+            PositionIndexStore indexStore,
+            String deltaManifest) {
+        RowPosDeltaManifest delta;
+        try {
+            delta = indexStore.readDeltaManifest(deltaManifest);
+        } catch (IllegalArgumentException e) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "Lake snapshot %d of table %d names a position index delta that is"
+                                    + " not the table's: %s",
+                            snapshotId, tableId, e.getMessage()));
+        } catch (IOException e) {
+            throw manifestReadFailure(tableId, snapshotId, deltaManifest, e);
+        }
+        LakeIndexRegistration index = delta.registration(deltaManifest);
+        if (index.getMaxFileId() < LakeIndexRegistration.NO_FILE_ID) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The position index of lake snapshot %d of table %d uses file ids up"
+                                    + " to %d, outside the ids of the index.",
+                            snapshotId, tableId, index.getMaxFileId()));
+        }
+        LakeTable.LakeSnapshotMetadata latest =
+                checkAppliesToLatest(tableId, registered, snapshotId, index);
+        LakeIndexRegistration latestIndex = latest == null ? null : latest.getIndexRegistration();
+        // a delta that numbered its files from a lower id would reuse file ids of the index
+        if (latestIndex != null && index.getMaxFileId() < latestIndex.getMaxFileId()) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "The position index of lake snapshot %d of table %d uses file ids"
+                                    + " up to %d, below the %d of the latest registered"
+                                    + " snapshot %d.",
+                            snapshotId,
+                            tableId,
+                            index.getMaxFileId(),
+                            latestIndex.getMaxFileId(),
+                            latest.getSnapshotId()));
+        }
+        return index;
+    }
+
+    /**
+     * Returns the latest registered snapshot, or null if there is none. Throws if the delta {@code
+     * index} does not apply to it. The latest registered snapshot only moves forward, so a delta
+     * that does not apply to it now never will.
      */
     @Nullable
-    private static LakeTable.LakeSnapshotMetadata checkOnLatest(
+    private static LakeTable.LakeSnapshotMetadata checkAppliesToLatest(
             long tableId,
-            List<LakeTable.LakeSnapshotMetadata> previous,
-            LakeTable.LakeSnapshotMetadata registering) {
+            List<LakeTable.LakeSnapshotMetadata> registered,
+            long snapshotId,
+            LakeIndexRegistration index) {
         LakeTable.LakeSnapshotMetadata latest =
-                previous.isEmpty() ? null : previous.get(previous.size() - 1);
+                registered.isEmpty() ? null : registered.get(registered.size() - 1);
         long latestId = latest == null ? LakeIndexRegistration.EMPTY_LAKE : latest.getSnapshotId();
-        if (registering.getIndexBaseSnapshotId() != latestId) {
+        if (index.getBaseSnapshotId() != latestId) {
             throw new InvalidRequestException(
                     String.format(
                             "The position index delta of lake snapshot %d of table %d applies to"
                                     + " snapshot %d, but the latest registered snapshot is %d.",
-                            registering.getSnapshotId(),
-                            tableId,
-                            registering.getIndexBaseSnapshotId(),
-                            latestId));
+                            snapshotId, tableId, index.getBaseSnapshotId(), latestId));
         }
         return latest;
     }
@@ -258,124 +348,6 @@ public class LakeTableHelper {
             }
         }
         return null;
-    }
-
-    private static String describeIndexDelta(LakeTable.LakeSnapshotMetadata m) {
-        return String.format(
-                "the position index delta %s on snapshot %d",
-                m.getIndexManifest(), m.getIndexBaseSnapshotId());
-    }
-
-    /**
-     * Returns {@code snapshot} with the position index delta of the delta manifest at {@code
-     * manifest}. The manifest records the delta's base snapshot and must belong to the table's
-     * position index under {@code lakeTableDir}. If the snapshot is already registered with this
-     * manifest, it is returned without reading anything, so a retry whose response was lost
-     * succeeds.
-     *
-     * <p>The delta's largest file id is kept only in its manifest. It must not be lower than the
-     * largest file id of the latest registered snapshot's delta, which is read here: a delta that
-     * numbered its files from a lower id would reuse file ids of the registered index. {@link
-     * #registerLakeTableSnapshotV2} then registers the delta only on top of that snapshot, so the
-     * check stays valid without reading again.
-     *
-     * @throws InvalidRequestException if {@code manifest} is not a delta manifest of the table, if
-     *     its delta does not apply to the latest registered snapshot, if it uses lower file ids, or
-     *     if the latest registered snapshot's delta manifest is missing, so no delta can be checked
-     *     against it
-     * @throws StorageException if a manifest cannot be read; a retry may succeed
-     * @throws UnsupportedVersionException if a manifest has a format version the coordinator cannot
-     *     read, for example one written by a newer tiering service
-     */
-    public LakeTable.LakeSnapshotMetadata withIndexDelta(
-            long tableId,
-            LakeTable.LakeSnapshotMetadata snapshot,
-            FsPath lakeTableDir,
-            String manifest)
-            throws Exception {
-        long snapshotId = snapshot.getSnapshotId();
-        try {
-            PositionIndexStore.checkDeltaManifestPath(lakeTableDir, manifest);
-        } catch (IllegalArgumentException e) {
-            throw new InvalidRequestException(
-                    String.format(
-                            "Lake snapshot %d of table %d names a position index delta that is"
-                                    + " not the table's: %s",
-                            snapshotId, tableId, e.getMessage()));
-        }
-        List<LakeTable.LakeSnapshotMetadata> previous =
-                zkClient.getLakeTable(tableId)
-                        .map(LakeTable::getLakeSnapshotMetadatas)
-                        .orElse(Collections.emptyList());
-        LakeTable.LakeSnapshotMetadata registered = find(previous, snapshotId);
-        if (registered != null && manifest.equals(registered.getIndexManifest())) {
-            return withIndexDelta(snapshot, manifest, registered.getIndexBaseSnapshotId());
-        }
-        PositionIndexStore store = new FlussPositionIndexStore(lakeTableDir);
-        RowPosDeltaManifest delta;
-        try {
-            delta = store.readDeltaManifest(manifest);
-        } catch (IOException e) {
-            throw manifestReadFailure(tableId, snapshotId, manifest, e);
-        }
-        LakeTable.LakeSnapshotMetadata registering =
-                withIndexDelta(snapshot, manifest, delta.getBaseSnapshotId());
-        if (delta.getMaxFileId() < LakeIndexRegistration.NO_FILE_ID) {
-            throw new InvalidRequestException(
-                    String.format(
-                            "The position index of lake snapshot %d of table %d uses file ids up"
-                                    + " to %d, outside the ids of the index.",
-                            snapshotId, tableId, delta.getMaxFileId()));
-        }
-        if (registered != null) {
-            // registered with another delta; the registration refuses it
-            return registering;
-        }
-        // The latest registered snapshot only moves forward, so a delta that does not apply to it
-        // now can never be registered, and one that does is registered only while it stays latest.
-        LakeTable.LakeSnapshotMetadata latest = checkOnLatest(tableId, previous, registering);
-        if (latest != null && latest.getIndexManifest() != null) {
-            long latestMaxFileId;
-            try {
-                latestMaxFileId = store.readDeltaManifest(latest.getIndexManifest()).getMaxFileId();
-            } catch (FileNotFoundException e) {
-                throw new InvalidRequestException(
-                        String.format(
-                                "The position index delta manifest %s of lake snapshot %d, the"
-                                        + " latest registered snapshot of table %d, is missing,"
-                                        + " so lake snapshot %d cannot be checked against it.",
-                                latest.getIndexManifest(),
-                                latest.getSnapshotId(),
-                                tableId,
-                                snapshotId));
-            } catch (IOException e) {
-                throw manifestReadFailure(
-                        tableId, latest.getSnapshotId(), latest.getIndexManifest(), e);
-            }
-            if (delta.getMaxFileId() < latestMaxFileId) {
-                throw new InvalidRequestException(
-                        String.format(
-                                "The position index of lake snapshot %d of table %d uses file ids"
-                                        + " up to %d, below the %d of the latest registered"
-                                        + " snapshot %d.",
-                                snapshotId,
-                                tableId,
-                                delta.getMaxFileId(),
-                                latestMaxFileId,
-                                latest.getSnapshotId()));
-            }
-        }
-        return registering;
-    }
-
-    private static LakeTable.LakeSnapshotMetadata withIndexDelta(
-            LakeTable.LakeSnapshotMetadata snapshot, String manifest, long baseSnapshotId) {
-        return new LakeTable.LakeSnapshotMetadata(
-                snapshot.getSnapshotId(),
-                snapshot.getTieredOffsetsFilePath(),
-                snapshot.getReadableOffsetsFilePath(),
-                manifest,
-                baseSnapshotId);
     }
 
     /** Maps a failed read of a delta manifest to the error the commit fails with. */
@@ -410,6 +382,8 @@ public class LakeTableHelper {
         if (keptAndDropped.f1.isEmpty()) {
             return;
         }
+        // TODO: deleting the position index deltas and checkpoints that no kept snapshot needs
+        // comes with the trim of the registered history, #5310.
         Set<FsPath> retainedOffsetFilePaths = new HashSet<>();
         for (LakeTable.LakeSnapshotMetadata metadata : keptAndDropped.f0) {
             retainedOffsetFilePaths.add(metadata.getTieredOffsetsFilePath());

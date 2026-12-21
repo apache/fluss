@@ -35,7 +35,8 @@ import javax.annotation.Nullable;
  * rowPos/checkpoints/[{partitionId}/]{bucket}/{deltaId}/      the bucket's index at the
  *                                                             registration of the delta:
  *                                                             {attempt}.sst per writer attempt,
- *                                                             and _DONE, written last
+ *                                                             and rowpos-checkpoint.manifest,
+ *                                                             written last
  * </pre>
  *
  * <p>Stage and delta ids are random, so a retry never writes to the directory of an earlier
@@ -63,22 +64,19 @@ final class IndexLayout {
         return new FsPath(rowPosDir, "deltas/" + deltaId);
     }
 
-    FsPath checkpointsDir() {
-        return new FsPath(rowPosDir, CHECKPOINTS_DIR);
-    }
-
-    FsPath checkpointsDir(TableBucket bucket) {
+    /**
+     * The directory of a bucket's checkpoint at the registration of the delta whose manifest is at
+     * {@code deltaManifest}.
+     *
+     * @throws IllegalArgumentException if {@code deltaManifest} is not a delta manifest of this
+     *     store
+     */
+    FsPath checkpointDir(TableBucket bucket, String deltaManifest) {
+        long deltaId = parseAndValidateDeltaId(deltaManifest);
         Long partitionId = bucket.getPartitionId();
-        FsPath parent =
-                partitionId == null
-                        ? checkpointsDir()
-                        : new FsPath(checkpointsDir(), String.valueOf(partitionId));
-        return new FsPath(parent, String.valueOf(bucket.getBucket()));
-    }
-
-    /** The directory of a bucket's checkpoint at the registration of delta {@code deltaId}. */
-    FsPath checkpointDir(TableBucket bucket, long deltaId) {
-        return new FsPath(checkpointsDir(bucket), String.valueOf(deltaId));
+        String partition = partitionId == null ? "" : partitionId + "/";
+        return new FsPath(
+                rowPosDir, CHECKPOINTS_DIR + "/" + partition + bucket.getBucket() + "/" + deltaId);
     }
 
     FsPath deltaManifestPath(long deltaId) {
@@ -100,7 +98,7 @@ final class IndexLayout {
      * @throws IllegalArgumentException if {@code manifest} is not a delta manifest of this store,
      *     such as one of another table
      */
-    long deltaIdOf(String manifest) {
+    long parseAndValidateDeltaId(String manifest) {
         FsPath path = new FsPath(manifest);
         FsPath dir = path.getParent();
         Long deltaId = dir == null ? null : Longs.tryParse(dir.getName());

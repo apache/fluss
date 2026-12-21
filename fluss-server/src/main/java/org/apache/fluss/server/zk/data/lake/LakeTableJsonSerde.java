@@ -30,7 +30,6 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 
-import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -46,11 +45,8 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  *       snapshot data is stored in a remote file pointed by the lake table snapshot file path.
  * </ul>
  *
- * <p>A snapshot of a table with deletion vectors also has an {@code index} object with its own
- * version. It holds the manifest of the position index delta that leads to the snapshot, and the
- * snapshot the delta applies to; the delta's largest file id is kept only in its manifest. A reader
- * refuses an unknown version and ignores unknown fields, so a later release can add optional fields
- * without a new version.
+ * <p>A snapshot of a table with deletion vectors also has an {@code index} object, the position
+ * index delta that leads to the snapshot, in the format of {@link LakeIndexRegistrationJsonSerde}.
  */
 public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeserializer<LakeTable> {
 
@@ -63,10 +59,6 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
     private static final String TIERED_OFFSETS_KEY = "tiered_offsets";
     private static final String READABLE_OFFSETS_KEY = "readable_offsets";
     private static final String INDEX_KEY = "index";
-    private static final String INDEX_VERSION_KEY = "version";
-    private static final String INDEX_MANIFEST_KEY = "manifest";
-    private static final String INDEX_BASE_KEY = "base_snapshot_id";
-    private static final int INDEX_VERSION = 1;
 
     private static final int VERSION_1 = 1;
     private static final int VERSION_2 = 2;
@@ -105,14 +97,10 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
                         READABLE_OFFSETS_KEY,
                         lakeSnapshotMetadata.getReadableOffsetsFilePath().toString());
             }
-            String indexManifest = lakeSnapshotMetadata.getIndexManifest();
-            if (indexManifest != null) {
-                generator.writeObjectFieldStart(INDEX_KEY);
-                generator.writeNumberField(INDEX_VERSION_KEY, INDEX_VERSION);
-                generator.writeStringField(INDEX_MANIFEST_KEY, indexManifest);
-                generator.writeNumberField(
-                        INDEX_BASE_KEY, lakeSnapshotMetadata.getIndexBaseSnapshotId());
-                generator.writeEndObject();
+            LakeIndexRegistration indexRegistration = lakeSnapshotMetadata.getIndexRegistration();
+            if (indexRegistration != null) {
+                generator.writeFieldName(INDEX_KEY);
+                LakeIndexRegistrationJsonSerde.INSTANCE.serialize(indexRegistration, generator);
             }
             generator.writeEndObject();
         }
@@ -157,32 +145,16 @@ public class LakeTableJsonSerde implements JsonSerializer<LakeTable>, JsonDeseri
                     readableOffsetsNode != null ? new FsPath(readableOffsetsNode.asText()) : null;
 
             JsonNode index = snapshotNode.get(INDEX_KEY);
-            if (index != null) {
-                checkIndexVersion(snapshotId, index);
-            }
             LakeTable.LakeSnapshotMetadata metadata =
                     new LakeTable.LakeSnapshotMetadata(
                             snapshotId,
                             new FsPath(tieredOffsetsPath),
                             readableOffsetsPath,
-                            index == null ? null : index.get(INDEX_MANIFEST_KEY).asText(),
                             index == null
-                                    ? LakeIndexRegistration.EMPTY_LAKE
-                                    : index.get(INDEX_BASE_KEY).asLong());
+                                    ? null
+                                    : LakeIndexRegistrationJsonSerde.INSTANCE.deserialize(index));
             lakeSnapshotMetadatas.add(metadata);
         }
         return new LakeTable(lakeSnapshotMetadatas);
-    }
-
-    private static void checkIndexVersion(long snapshotId, JsonNode node) {
-        int version = node.has(INDEX_VERSION_KEY) ? node.get(INDEX_VERSION_KEY).asInt() : -1;
-        checkArgument(
-                version >= 1 && version <= INDEX_VERSION,
-                "Cannot read the position index registration of lake snapshot %s: its format"
-                        + " version %s is unknown; this Fluss version reads format versions up to"
-                        + " %s.",
-                snapshotId,
-                version,
-                INDEX_VERSION);
     }
 }

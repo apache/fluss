@@ -18,8 +18,8 @@
 
 package org.apache.fluss.lake.deletionvectors.index;
 
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -39,20 +39,21 @@ class PositionIndexStoreTest {
     @TempDir Path tempDir;
 
     @Test
-    void testChainEntryEquality() {
-        ChainEntry entry = new ChainEntry(-1, 100, MANIFEST);
+    void testRegisteredIndexDeltaEquality() {
+        RegisteredIndexDelta registeredDelta = new RegisteredIndexDelta(-1, 100, MANIFEST);
 
-        assertThat(entry)
-                .isEqualTo(new ChainEntry(-1, 100, MANIFEST))
-                .hasSameHashCodeAs(new ChainEntry(-1, 100, MANIFEST))
-                .isNotEqualTo(new ChainEntry(5, 100, MANIFEST))
-                .isNotEqualTo(new ChainEntry(-1, 101, MANIFEST))
-                .isNotEqualTo(new ChainEntry(-1, 100, "rowPos/deltas/11/rowpos-delta.manifest"))
+        assertThat(registeredDelta)
+                .isEqualTo(new RegisteredIndexDelta(-1, 100, MANIFEST))
+                .hasSameHashCodeAs(new RegisteredIndexDelta(-1, 100, MANIFEST))
+                .isNotEqualTo(new RegisteredIndexDelta(5, 100, MANIFEST))
+                .isNotEqualTo(new RegisteredIndexDelta(-1, 101, MANIFEST))
+                .isNotEqualTo(
+                        new RegisteredIndexDelta(-1, 100, "rowPos/deltas/11/rowpos-delta.manifest"))
                 .isNotEqualTo(MANIFEST)
                 .hasToString("-1->100 (rowPos/deltas/10/rowpos-delta.manifest)");
-        assertThat(entry.getParentSnapshotId()).isEqualTo(-1);
-        assertThat(entry.getSnapshotId()).isEqualTo(100);
-        assertThat(entry.getManifest()).isEqualTo(MANIFEST);
+        assertThat(registeredDelta.getParentSnapshotId()).isEqualTo(-1);
+        assertThat(registeredDelta.getSnapshotId()).isEqualTo(100);
+        assertThat(registeredDelta.getManifest()).isEqualTo(MANIFEST);
     }
 
     @Test

@@ -42,7 +42,7 @@ import org.apache.fluss.exception.TabletServerNotAvailableException;
 import org.apache.fluss.exception.UnknownServerException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -154,10 +154,10 @@ import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdsZNode;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTarget;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransaction;
-import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.AutoPartitionStrategy;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.types.Tuple2;
@@ -205,6 +205,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private static final Logger LOG = LoggerFactory.getLogger(CoordinatorEventProcessor.class);
 
     private final ZooKeeperClient zooKeeperClient;
+    private final Configuration conf;
     private final ExecutorService ioExecutor;
     private final CoordinatorContext coordinatorContext;
     private final ReplicaCapacityController replicaCapacityController;
@@ -269,6 +270,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             Scheduler scheduler,
             Clock clock) {
         this.zooKeeperClient = zooKeeperClient;
+        this.conf = conf;
         this.serverMetadataCache = serverMetadataCache;
         this.coordinatorChannelManager = coordinatorChannelManager;
         this.coordinatorContext = coordinatorContext;
@@ -3162,7 +3164,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                 }
 
                                 if (deletionVectorTableIds.contains(tableId)) {
-                                    throw unindexedCommitOfDeletionVectorTable(tableId);
+                                    throw missingPositionIndexManifestException(tableId);
                                 }
                                 // this involves IO operation (ZK), so we do it in ioExecutor
                                 lakeTableHelper.registerLakeTableSnapshotV1(
@@ -3244,21 +3246,26 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                                     + " not found or queued for deletion in coordinator context.");
                                 }
                                 TableInfo tableInfo = tableInfos.get(tableId);
-                                LakeTable.LakeSnapshotMetadata metadata =
-                                        snapshot.getLakeSnapshotMetadata();
+                                String deltaManifest = snapshot.getPositionIndexDeltaManifestPath();
                                 // a manifest is registered regardless of the table's options,
                                 // so a registration is never dropped
-                                if (snapshot.getIndexManifest() != null) {
-                                    metadata =
-                                            withIndexRegistration(
-                                                    tableInfo,
-                                                    metadata,
-                                                    snapshot.getIndexManifest());
+                                if (deltaManifest != null) {
+                                    lakeTableHelper.registerLakeTableSnapshotV2(
+                                            tableId,
+                                            snapshot.getLakeSnapshotMetadata(),
+                                            snapshot.getEarliestSnapshotIDToKeep(),
+                                            new FlussPositionIndexStore(
+                                                    FlussPaths.remoteLakeTableSnapshotDir(
+                                                            tableInfo, conf)),
+                                            deltaManifest);
                                 } else if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
-                                    throw unindexedCommitOfDeletionVectorTable(tableId);
+                                    throw missingPositionIndexManifestException(tableId);
+                                } else {
+                                    lakeTableHelper.registerLakeTableSnapshotV2(
+                                            tableId,
+                                            snapshot.getLakeSnapshotMetadata(),
+                                            snapshot.getEarliestSnapshotIDToKeep());
                                 }
-                                lakeTableHelper.registerLakeTableSnapshotV2(
-                                        tableId, metadata, snapshot.getEarliestSnapshotIDToKeep());
                             } catch (Exception e) {
                                 failedTableIds.add(tableId);
                                 ApiError error = ApiError.fromThrowable(e);
@@ -3277,29 +3284,18 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     /**
-     * The error for a lake snapshot commit without a position index manifest on a table with
+     * The error for a lake snapshot commit without a position index delta manifest on a table with
      * deletion vectors. Only tiering services that predate deletion vectors omit it, and they
      * commit a round's rows without deleting the old versions of its keys.
      */
-    private static UnsupportedVersionException unindexedCommitOfDeletionVectorTable(long tableId) {
+    private static UnsupportedVersionException missingPositionIndexManifestException(long tableId) {
         return new UnsupportedVersionException(
                 String.format(
                         "Table %d has '%s' enabled, but the commit of its lake snapshot carries no"
-                                + " position index manifest. It comes from a tiering service that"
-                                + " does not support deletion vectors, which would leave the old"
-                                + " rows of changed keys live in the lake.",
+                                + " position index delta manifest. It comes from a tiering service"
+                                + " that does not support deletion vectors, which would leave the"
+                                + " old rows of changed keys live in the lake.",
                         tableId, ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()));
-    }
-
-    private LakeTable.LakeSnapshotMetadata withIndexRegistration(
-            TableInfo tableInfo, LakeTable.LakeSnapshotMetadata snapshot, String manifest)
-            throws Exception {
-        return lakeTableHelper.withIndexDelta(
-                tableInfo.getTableId(),
-                snapshot,
-                PositionIndexStore.lakeTableDirOf(
-                        tableInfo, zooKeeperClient::getDefaultRemoteDataDir),
-                manifest);
     }
 
     private ControlledShutdownResponse tryProcessControlledShutdown(

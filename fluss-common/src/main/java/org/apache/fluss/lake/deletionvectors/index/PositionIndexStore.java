@@ -23,9 +23,7 @@ import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.utils.FileUtils;
-import org.apache.fluss.utils.FlussPaths;
 
 import javax.annotation.Nullable;
 
@@ -39,7 +37,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.function.Supplier;
 
 /**
  * The remote copy of a primary key table's position index. The index maps each key to the data file
@@ -57,32 +54,6 @@ import java.util.function.Supplier;
 public interface PositionIndexStore {
 
     /**
-     * Returns the remote lake directory of a table, which holds its position index. It is under the
-     * table's own remote data directory, which is deleted with the table. Tiering and the tablet
-     * servers must resolve the same directory. Every table with deletion vectors gets its own
-     * directory when it is created, so the default directory, which depends on the order of a
-     * process's remote data directories, only serves tables created before tables had their own.
-     */
-    static FsPath lakeTableDirOf(TableInfo tableInfo, Supplier<String> defaultRemoteDataDir) {
-        String own = tableInfo.getRemoteDataDir();
-        return FlussPaths.remoteLakeTableSnapshotDir(
-                own != null ? own : defaultRemoteDataDir.get(),
-                tableInfo.getTablePath(),
-                tableInfo.getTableId());
-    }
-
-    /**
-     * Checks that {@code manifest} is the path of a delta manifest of the store under {@code
-     * lakeTableDir}, without reading it.
-     *
-     * @throws IllegalArgumentException for any other path, such as a delta manifest of another
-     *     table
-     */
-    static void checkDeltaManifestPath(FsPath lakeTableDir, String manifest) {
-        new IndexLayout(lakeTableDir).deltaIdOf(manifest);
-    }
-
-    /**
      * Opens a writer that stages one bucket's part of a delta on {@code baseSnapshotId}. The part
      * stays invisible until a delta publishes it with {@link IndexDeltaWriter#addStagedBucket}.
      */
@@ -94,18 +65,24 @@ public interface PositionIndexStore {
      */
     IndexDeltaWriter newDelta(IndexBase base);
 
-    /** Reads the delta manifest at {@code manifest}, and throws if it does not exist. */
+    /**
+     * Reads the delta manifest at {@code manifest}, and throws if it does not exist.
+     *
+     * @throws IllegalArgumentException if {@code manifest} is not the path of a delta manifest of
+     *     this store, such as one of another table
+     */
     RowPosDeltaManifest readDeltaManifest(String manifest) throws IOException;
 
     /**
      * Downloads one bucket's part of a registered delta into a new directory under {@code
      * localDir}. The part is empty if the delta does not touch the bucket. A missing file throws,
-     * and so does a delta whose base is not the snapshot the entry names as its parent.
+     * and so does a delta whose base is not the snapshot the registered delta names as its parent.
      *
      * @param localDir the directory to download under, such as next to the RocksDB instance that
      *     ingests the files, so ingestion moves them instead of copying
      */
-    LocalBucketDelta downloadBucket(ChainEntry entry, TableBucket bucket, File localDir)
+    LocalBucketDelta downloadBucket(
+            RegisteredIndexDelta registeredDelta, TableBucket bucket, File localDir)
             throws IOException;
 
     /** Deletes a staged part. */
@@ -122,12 +99,11 @@ public interface PositionIndexStore {
     // ------------------------------------------------------------------------------------------
 
     /**
-     * Returns the bucket's newest complete checkpoint at a registration of {@code chain} up to
-     * index {@code upTo}, or null if there is none. It reads one file per registration, from {@code
-     * upTo} back, and never lists the store.
+     * Returns the bucket's checkpoint at the registration of {@code registeredDelta}, or null if
+     * there is no complete one this release can read. It reads one file and never lists the store.
      */
     @Nullable
-    IndexCheckpoint latestCheckpoint(TableBucket bucket, List<ChainEntry> chain, int upTo)
+    IndexCheckpoint getCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
             throws IOException;
 
     /**
@@ -137,18 +113,22 @@ public interface PositionIndexStore {
      * @param localDir the directory to download under, such as next to the RocksDB instance that
      *     ingests the files, so ingestion moves them instead of copying
      */
-    LocalBucketCheckpoint readCheckpoint(
-            IndexCheckpoint checkpoint, TableBucket bucket, File localDir) throws IOException;
+    LocalBucketCheckpoint readCheckpoint(IndexCheckpoint checkpoint, File localDir)
+            throws IOException;
 
     /**
-     * Stores the bucket's full index at the registration {@code entry}, unless another writer
-     * already stored it. It never deletes a checkpoint.
+     * Stores the bucket's full index at the registration {@code registeredDelta}, unless there is a
+     * checkpoint already. A checkpoint is written once and never replaced or deleted, even an
+     * incomplete one; a later registration gets a new checkpoint instead.
      *
-     * @param localSst the SST of the index, or null for an empty index
-     * @param files the data files the index uses, by their file ids
+     * @param localIndexSst the SST of the index, or null for an empty index
+     * @param dataFileNamesById the data files the index uses, by their file ids
      */
     void writeCheckpoint(
-            ChainEntry entry, TableBucket bucket, @Nullable File localSst, Map<Long, String> files)
+            RegisteredIndexDelta registeredDelta,
+            TableBucket bucket,
+            @Nullable File localIndexSst,
+            Map<Long, String> dataFileNamesById)
             throws IOException;
 
     // ------------------------------------------------------------------------------------------
@@ -303,12 +283,12 @@ public interface PositionIndexStore {
     }
 
     /** A registered delta from one snapshot to the next, by the path of its delta manifest. */
-    final class ChainEntry {
+    final class RegisteredIndexDelta {
         private final long parentSnapshotId;
         private final long snapshotId;
         private final String manifest;
 
-        public ChainEntry(long parentSnapshotId, long snapshotId, String manifest) {
+        public RegisteredIndexDelta(long parentSnapshotId, long snapshotId, String manifest) {
             this.parentSnapshotId = parentSnapshotId;
             this.snapshotId = snapshotId;
             this.manifest = manifest;
@@ -329,10 +309,10 @@ public interface PositionIndexStore {
 
         @Override
         public boolean equals(Object o) {
-            if (!(o instanceof ChainEntry)) {
+            if (!(o instanceof RegisteredIndexDelta)) {
                 return false;
             }
-            ChainEntry e = (ChainEntry) o;
+            RegisteredIndexDelta e = (RegisteredIndexDelta) o;
             return parentSnapshotId == e.parentSnapshotId
                     && snapshotId == e.snapshotId
                     && manifest.equals(e.manifest);
@@ -403,32 +383,35 @@ public interface PositionIndexStore {
         }
     }
 
-    /** A bucket's complete checkpoint: its full index at the registration of a chain entry. */
+    /** A bucket's complete checkpoint: its full index at the registration of a delta. */
     final class IndexCheckpoint {
-        private final int chainIndex;
-        private final ChainEntry entry;
-        // the _DONE read when the checkpoint was found
+        private final RegisteredIndexDelta registeredDelta;
+        // the directory of the checkpoint, under its bucket
+        private final FsPath dir;
+        // the manifest read when the checkpoint was found
         private final RowPosCheckpointManifest manifest;
 
-        IndexCheckpoint(int chainIndex, ChainEntry entry, RowPosCheckpointManifest manifest) {
-            this.chainIndex = chainIndex;
-            this.entry = entry;
+        IndexCheckpoint(
+                RegisteredIndexDelta registeredDelta,
+                FsPath dir,
+                RowPosCheckpointManifest manifest) {
+            this.registeredDelta = registeredDelta;
+            this.dir = dir;
             this.manifest = manifest;
         }
 
-        /** Returns the index in the chain of the registration the checkpoint is at. */
-        public int getChainIndex() {
-            return chainIndex;
-        }
-
         /** Returns the registration the checkpoint is at. */
-        public ChainEntry getEntry() {
-            return entry;
+        public RegisteredIndexDelta getRegisteredDelta() {
+            return registeredDelta;
         }
 
         /** Returns the snapshot of the registration the checkpoint is at. */
         public long getSnapshotId() {
-            return entry.getSnapshotId();
+            return registeredDelta.getSnapshotId();
+        }
+
+        FsPath getDir() {
+            return dir;
         }
 
         RowPosCheckpointManifest getManifest() {
@@ -437,15 +420,15 @@ public interface PositionIndexStore {
 
         @Override
         public String toString() {
-            return "checkpoint@" + entry.getSnapshotId() + " (chain index " + chainIndex + ")";
+            return "checkpoint@" + registeredDelta.getSnapshotId() + " (" + dir + ")";
         }
     }
 
     /** A bucket's checkpoint, downloaded into a local directory it owns. */
     final class LocalBucketCheckpoint implements Closeable {
         @Nullable private final File localDir;
-        private final List<String> localSsts;
-        private final Map<Long, String> files;
+        private final List<String> localSstPaths;
+        private final Map<Long, String> dataFileNamesById;
 
         /**
          * Creates a downloaded checkpoint.
@@ -453,20 +436,22 @@ public interface PositionIndexStore {
          * @param localDir the directory of the local SSTs, deleted on close; null if there are none
          */
         LocalBucketCheckpoint(
-                @Nullable File localDir, List<String> localSsts, Map<Long, String> files) {
+                @Nullable File localDir,
+                List<String> localSstPaths,
+                Map<Long, String> dataFileNamesById) {
             this.localDir = localDir;
-            this.localSsts = localSsts;
-            this.files = files;
+            this.localSstPaths = localSstPaths;
+            this.dataFileNamesById = dataFileNamesById;
         }
 
         /** Returns the local SSTs to ingest, none for an empty index. */
-        public List<String> getLocalSsts() {
-            return localSsts;
+        public List<String> getLocalSstPaths() {
+            return localSstPaths;
         }
 
         /** Returns the data files the index uses, by their file ids. */
-        public Map<Long, String> getFiles() {
-            return files;
+        public Map<Long, String> getDataFileNamesById() {
+            return dataFileNamesById;
         }
 
         /** Deletes the local SSTs. */

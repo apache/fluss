@@ -20,10 +20,10 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
 import org.apache.fluss.metadata.TableBucket;
@@ -82,7 +82,8 @@ class FlussPositionIndexStoreFormatTest {
                                         .toString(),
                                 LakeIndexRegistration.EMPTY_LAKE,
                                 0));
-        try (LocalBucketDelta data = store.downloadBucket(chainEntry(registration), B0, dl())) {
+        try (LocalBucketDelta data =
+                store.downloadBucket(registeredDelta(registration), B0, dl())) {
             assertThat(data.getAddedFiles()).containsOnly(entry(0L, "f.parquet"));
             assertThat(data.getLocalSsts()).hasSize(1);
         }
@@ -95,7 +96,7 @@ class FlussPositionIndexStoreFormatTest {
                 localPath(registration.getManifest()),
                 "{\"version\":2,\"base_snapshot_id\":-1,\"max_file_id\":0,\"partitions\":[]}");
 
-        assertThatThrownBy(() -> store.downloadBucket(chainEntry(registration), B0, dl()))
+        assertThatThrownBy(() -> store.downloadBucket(registeredDelta(registration), B0, dl()))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining(RowPosDeltaManifest.FILE_NAME)
                 .cause()
@@ -114,7 +115,7 @@ class FlussPositionIndexStoreFormatTest {
                         .resolveSibling(RowPosPartitionManifest.FILE_NAME),
                 "{\"version\":2,\"sst_value_version\":1,\"buckets\":{}}");
 
-        assertThatThrownBy(() -> store.downloadBucket(chainEntry(registration), B0, dl()))
+        assertThatThrownBy(() -> store.downloadBucket(registeredDelta(registration), B0, dl()))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining(RowPosPartitionManifest.FILE_NAME)
                 .cause()
@@ -129,7 +130,7 @@ class FlussPositionIndexStoreFormatTest {
                         .resolveSibling(RowPosPartitionManifest.FILE_NAME),
                 "{\"version\":1,\"sst_value_version\":2,\"buckets\":{}}");
 
-        assertThatThrownBy(() -> store.downloadBucket(chainEntry(registration), B0, dl()))
+        assertThatThrownBy(() -> store.downloadBucket(registeredDelta(registration), B0, dl()))
                 .hasMessageContaining(RowPosPartitionManifest.FILE_NAME)
                 .cause()
                 .hasMessage("Unsupported position index SST value version: 2");
@@ -175,9 +176,10 @@ class FlussPositionIndexStoreFormatTest {
         }
     }
 
-    /** Returns the chain entry of the delta registered as snapshot 100. */
-    private static ChainEntry chainEntry(LakeIndexRegistration registration) {
-        return new ChainEntry(registration.getBaseSnapshotId(), 100, registration.getManifest());
+    /** Returns the registered delta of a delta registered as snapshot 100. */
+    private static RegisteredIndexDelta registeredDelta(LakeIndexRegistration registration) {
+        return new RegisteredIndexDelta(
+                registration.getBaseSnapshotId(), 100, registration.getManifest());
     }
 
     private static Path localPath(String path) {

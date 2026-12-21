@@ -193,7 +193,6 @@ public class TableConfig {
     }
 
     /** Whether the table has deletion vectors. */
-    @Internal
     public boolean isDeletionVectorsEnabled() {
         return config.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
     }
