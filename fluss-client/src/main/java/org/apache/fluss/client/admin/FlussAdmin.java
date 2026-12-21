@@ -818,6 +818,85 @@ public class FlussAdmin implements Admin {
     }
 
     @Override
+    public ListBucketOffsetsResult listBucketOffsets(
+            TablePath tablePath, Collection<TableBucket> buckets, OffsetSpec offsetSpec) {
+        checkNotNull(tablePath, "tablePath must not be null");
+        checkNotNull(buckets, "buckets must not be null");
+        checkNotNull(offsetSpec, "offsetSpec must not be null");
+        if (buckets.isEmpty()) {
+            return new ListBucketOffsetsResult(Collections.emptyMap());
+        }
+
+        // Check DESCRIBE first because a partition metadata lookup can mask access denial.
+        TableInfo table = getTableInfo(tablePath).join();
+        Cluster cluster = metadataUpdater.getCluster();
+        Set<Long> missingRoutes = new HashSet<>();
+        Map<TableBucket, CompletableFuture<Long>> results = new HashMap<>();
+        Map<Long, Map<Integer, CompletableFuture<Long>>> byPartition = new HashMap<>();
+        for (TableBucket bucket : buckets) {
+            checkArgument(
+                    bucket.getTableId() == table.getTableId()
+                            && (bucket.getPartitionId() != null) == table.isPartitioned(),
+                    "Bucket %s does not match table %s",
+                    bucket,
+                    tablePath);
+            CompletableFuture<Long> future =
+                    results.computeIfAbsent(bucket, ignored -> new CompletableFuture<>());
+            byPartition
+                    .computeIfAbsent(bucket.getPartitionId(), ignored -> new HashMap<>())
+                    .put(bucket.getBucket(), future);
+            if (bucket.getPartitionId() != null && cluster.leaderFor(bucket) == null) {
+                missingRoutes.add(bucket.getPartitionId());
+            }
+        }
+
+        if (!missingRoutes.isEmpty()) {
+            refreshPartitionMetadata(tablePath, new ArrayList<>(missingRoutes), byPartition);
+        }
+        byPartition.forEach(
+                (partitionId, futures) -> {
+                    try {
+                        Map<Integer, ListOffsetsRequest> requests =
+                                prepareListOffsetsRequests(
+                                        metadataUpdater,
+                                        table.getTableId(),
+                                        partitionId,
+                                        futures.keySet(),
+                                        offsetSpec,
+                                        tablePath);
+                        sendListOffsetsRequest(metadataUpdater, requests, futures);
+                    } catch (RuntimeException failure) {
+                        // Routing or sending can fail before the gateway returns a future.
+                        futures.values().forEach(future -> future.completeExceptionally(failure));
+                    }
+                });
+        return new ListBucketOffsetsResult(results);
+    }
+
+    private void refreshPartitionMetadata(
+            TablePath tablePath,
+            List<Long> partitionIds,
+            Map<Long, Map<Integer, CompletableFuture<Long>>> byPartition) {
+        try {
+            metadataUpdater.updateMetadata(Collections.singleton(tablePath), null, partitionIds);
+        } catch (PartitionNotExistException missing) {
+            // Metadata fails the whole batch on a missing ID. Split only failing batches so that
+            // intact partitions can still share one metadata request.
+            if (partitionIds.size() == 1) {
+                byPartition
+                        .remove(partitionIds.get(0))
+                        .values()
+                        .forEach(future -> future.completeExceptionally(missing));
+                return;
+            }
+            int mid = partitionIds.size() / 2;
+            refreshPartitionMetadata(tablePath, partitionIds.subList(0, mid), byPartition);
+            refreshPartitionMetadata(
+                    tablePath, partitionIds.subList(mid, partitionIds.size()), byPartition);
+        }
+    }
+
+    @Override
     public AlterConsumerGroupOffsetsResult alterConsumerGroupOffsets(
             String groupId, Map<TableBucket, OffsetMetadata> newOffsets) {
         checkNotNull(groupId, "groupId must not be null");

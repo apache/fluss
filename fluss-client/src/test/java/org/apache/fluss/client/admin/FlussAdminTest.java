@@ -28,6 +28,7 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -43,10 +44,16 @@ import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
+import org.apache.fluss.rpc.messages.GetTableInfoResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
+import org.apache.fluss.rpc.messages.ListOffsetsRequest;
+import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
+import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
+import org.apache.fluss.rpc.messages.PbPartitionMetadata;
+import org.apache.fluss.rpc.messages.PbTableMetadata;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.types.DataTypes;
@@ -67,16 +74,290 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for cluster discovery and inspection through {@link FlussAdmin}. */
+/** Tests for {@link FlussAdmin}. */
 class FlussAdminTest {
 
     private static final ServerNode OLD_COORDINATOR =
             new ServerNode(0, "old-coordinator", 9123, ServerType.COORDINATOR);
     private static final ServerNode TABLET_SERVER =
             new ServerNode(1, "tablet", 9124, ServerType.TABLET_SERVER);
+    private static final TablePath TABLE = TablePath.of("db", "events");
+
+    @Test
+    void testListBucketOffsetsAcrossPartitions() throws Exception {
+        BucketOffsetsClient client = new BucketOffsetsClient(DATA1_PARTITIONED_TABLE_DESCRIPTOR);
+        MetadataUpdater updater = metadataUpdater(client, TABLET_SERVER);
+        try (Admin admin = new FlussAdmin(client, updater)) {
+            TableBucket first = new TableBucket(1L, 10L, 0);
+            TableBucket second = new TableBucket(1L, 10L, 1);
+            TableBucket other = new TableBucket(1L, 20L, 0);
+            ListBucketOffsetsResult result =
+                    admin.listBucketOffsets(
+                            TABLE,
+                            Arrays.asList(first, second, other, first),
+                            new OffsetSpec.TimestampSpec(123L));
+
+            assertThat(result.all().get(10, TimeUnit.SECONDS))
+                    .hasSize(3)
+                    .containsEntry(first, 10L)
+                    .containsEntry(second, 11L)
+                    .containsEntry(other, 20L);
+            assertThat(result.bucketResult(new TableBucket(1L, 20L, 1))).isNull();
+            assertThat(client.tableLookups).isOne();
+            assertThat(client.metadataRequests).hasSize(1);
+            assertThat(client.metadataRequests.get(0).getPartitionsIds())
+                    .containsExactlyInAnyOrder(10L, 20L);
+            assertThat(client.offsetRequests).hasSize(2);
+            for (ListOffsetsRequest request : client.offsetRequests) {
+                assertThat(request.getTableId()).isEqualTo(1L);
+                assertThat(request.getBucketIds())
+                        .containsExactlyInAnyOrder(
+                                request.getPartitionId() == 10L ? new int[] {0, 1} : new int[] {0});
+                assertThat(request.getRoutingBucketCount()).isEqualTo(2);
+                assertThat(request.getOffsetType())
+                        .isEqualTo(OffsetSpec.LIST_OFFSET_FROM_TIMESTAMP);
+                assertThat(request.getStartTimestamp()).isEqualTo(123L);
+            }
+            assertThat(updater.getCluster().getPartitionName(10L)).contains("p10");
+            assertThat(updater.getCluster().getPartitionName(20L)).contains("p20");
+        }
+    }
+
+    @Test
+    void testListBucketOffsetsIsolatesMissingPartitionsInMetadata() throws Exception {
+        BucketOffsetsClient client = new BucketOffsetsClient(DATA1_PARTITIONED_TABLE_DESCRIPTOR);
+        client.missing.add(3563L);
+        client.missing.add(3564L);
+        try (Admin admin = createAdmin(client, TABLET_SERVER)) {
+            TableBucket first = new TableBucket(1L, 10L, 0);
+            TableBucket second = new TableBucket(1L, 20L, 0);
+            TableBucket deleted = new TableBucket(1L, 3563L, 0);
+            TableBucket alsoDeleted = new TableBucket(1L, 3563L, 1);
+            TableBucket another = new TableBucket(1L, 3564L, 0);
+            ListBucketOffsetsResult result =
+                    admin.listBucketOffsets(
+                            TABLE,
+                            Arrays.asList(first, deleted, alsoDeleted, another, second),
+                            new OffsetSpec.LatestSpec());
+
+            assertThatThrownBy(() -> result.all().get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PartitionNotExistException.class);
+            for (TableBucket bucket : Arrays.asList(deleted, alsoDeleted, another)) {
+                assertThatThrownBy(() -> result.bucketResult(bucket).get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(PartitionNotExistException.class);
+            }
+            assertThat(result.bucketResult(first).get(10, TimeUnit.SECONDS)).isEqualTo(10L);
+            assertThat(result.bucketResult(second).get(10, TimeUnit.SECONDS)).isEqualTo(20L);
+            assertThat(client.tableLookups).isOne();
+            assertThat(client.offsetRequests)
+                    .extracting(ListOffsetsRequest::getPartitionId)
+                    .containsExactlyInAnyOrder(10L, 20L);
+        }
+    }
+
+    @Test
+    void testListBucketOffsetsRefreshesOnlyMissingRoutes() throws Exception {
+        BucketOffsetsClient client = new BucketOffsetsClient(DATA1_PARTITIONED_TABLE_DESCRIPTOR);
+        try (Admin admin = createAdmin(client, TABLET_SERVER)) {
+            TableBucket live = new TableBucket(1L, 10L, 0);
+            TableBucket deleted = new TableBucket(1L, 3563L, 0);
+            client.missing.add(deleted.getPartitionId());
+            List<TableBucket> buckets = Arrays.asList(live, deleted);
+            ListBucketOffsetsResult first =
+                    admin.listBucketOffsets(TABLE, buckets, new OffsetSpec.EarliestSpec());
+            assertThat(first.bucketResult(live).get(10, TimeUnit.SECONDS)).isEqualTo(10L);
+            client.metadataRequests.clear();
+
+            ListBucketOffsetsResult second =
+                    admin.listBucketOffsets(TABLE, buckets, new OffsetSpec.LatestSpec());
+            assertThat(second.bucketResult(live).get(10, TimeUnit.SECONDS)).isEqualTo(10L);
+            assertThatThrownBy(() -> second.bucketResult(deleted).get(10, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(PartitionNotExistException.class);
+            assertThat(client.metadataRequests).hasSize(1);
+            assertThat(client.metadataRequests.get(0).getPartitionsIds()).containsExactly(3563L);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testListBucketOffsetsIsolatesPartitionDroppedAfterMetadata(boolean synchronous)
+            throws Exception {
+        PartitionNotExistException missing = new PartitionNotExistException("dropped");
+        BucketOffsetsClient client =
+                new BucketOffsetsClient(DATA1_PARTITIONED_TABLE_DESCRIPTOR) {
+                    @Override
+                    CompletableFuture<ApiMessage> offsets(ListOffsetsRequest request) {
+                        if (request.getPartitionId() != 10L) {
+                            return super.offsets(request);
+                        }
+                        if (synchronous) {
+                            throw missing;
+                        }
+                        return failed(missing);
+                    }
+                };
+        try (Admin admin = createAdmin(client, TABLET_SERVER)) {
+            TableBucket dropped = new TableBucket(1L, 10L, 0);
+            TableBucket live = new TableBucket(1L, 20L, 0);
+            ListBucketOffsetsResult result =
+                    admin.listBucketOffsets(
+                            TABLE, Arrays.asList(dropped, live), new OffsetSpec.EarliestSpec());
+            assertThatThrownBy(() -> result.bucketResult(dropped).get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isSameAs(missing);
+            assertThat(result.bucketResult(live).get(10, TimeUnit.SECONDS)).isEqualTo(20L);
+        }
+    }
+
+    @Test
+    void testListBucketOffsetsForNonPartitionedTableAndEmptySelection() throws Exception {
+        BucketOffsetsClient client = new BucketOffsetsClient(DATA1_TABLE_DESCRIPTOR);
+        try (Admin admin = createAdmin(client, TABLET_SERVER)) {
+            OffsetSpec earliest = new OffsetSpec.EarliestSpec();
+            assertThat(
+                            admin.listBucketOffsets(TABLE, Collections.emptyList(), earliest)
+                                    .all()
+                                    .join())
+                    .isEmpty();
+            assertThat(client.tableLookups).isZero();
+            TableBucket bucket = new TableBucket(1L, 0);
+            ListBucketOffsetsResult result =
+                    admin.listBucketOffsets(TABLE, Collections.singleton(bucket), earliest);
+            assertThat(result.all().get(10, TimeUnit.SECONDS)).containsEntry(bucket, 0L);
+            assertThat(client.offsetRequests).hasSize(1);
+            assertThat(client.offsetRequests.get(0).hasPartitionId()).isFalse();
+        }
+    }
+
+    @Test
+    void testListBucketOffsetsRejectsMismatchedTableOrPartitioning() throws Exception {
+        BucketOffsetsClient client = new BucketOffsetsClient(DATA1_PARTITIONED_TABLE_DESCRIPTOR);
+        try (Admin admin = createAdmin(client, TABLET_SERVER)) {
+            for (TableBucket invalid :
+                    Arrays.asList(new TableBucket(2L, 10L, 0), new TableBucket(1L, 0))) {
+                assertThatThrownBy(
+                                () ->
+                                        admin.listBucketOffsets(
+                                                TABLE,
+                                                Collections.singleton(invalid),
+                                                new OffsetSpec.LatestSpec()))
+                        .isInstanceOf(IllegalArgumentException.class);
+            }
+            assertThat(client.metadataRequests).isEmpty();
+            assertThat(client.offsetRequests).isEmpty();
+        }
+    }
+
+    @Test
+    void testListBucketOffsetsChecksTableAccessBeforeMetadataLookup() throws Exception {
+        AuthorizationException denied = new AuthorizationException("table DESCRIBE denied");
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, api) -> {
+                            assertThat(api).isEqualTo(ApiKeys.GET_TABLE_INFO);
+                            return failed(denied);
+                        });
+        try (Admin admin = createAdmin(client, TABLET_SERVER)) {
+            assertThatThrownBy(
+                            () ->
+                                    admin.listBucketOffsets(
+                                            TABLE,
+                                            Collections.singleton(new TableBucket(1L, 3563L, 0)),
+                                            new OffsetSpec.EarliestSpec()))
+                    .rootCause()
+                    .isSameAs(denied);
+        }
+    }
+
+    private static class BucketOffsetsClient extends TestingRpcClient {
+        private final List<Long> missing = new ArrayList<>();
+        private final List<MetadataRequest> metadataRequests = new ArrayList<>();
+        private final List<ListOffsetsRequest> offsetRequests = new ArrayList<>();
+        private final TableDescriptor table;
+        private int tableLookups;
+
+        BucketOffsetsClient(TableDescriptor table) {
+            super(
+                    (node, api) -> {
+                        throw new AssertionError("Unexpected RPC: " + api);
+                    });
+            this.table = table.withBucketCount(2);
+        }
+
+        @Override
+        public CompletableFuture<ApiMessage> sendRequest(
+                ServerNode node, ApiKeys api, ApiMessage request) {
+            if (api == ApiKeys.GET_TABLE_INFO) {
+                tableLookups++;
+                return CompletableFuture.completedFuture(
+                        new GetTableInfoResponse()
+                                .setTableId(1L)
+                                .setSchemaId(1)
+                                .setTableJson(table.toJsonBytes())
+                                .setCreatedTime(0L)
+                                .setModifiedTime(0L));
+            }
+            if (api == ApiKeys.GET_METADATA) {
+                MetadataRequest metadata = (MetadataRequest) request;
+                metadataRequests.add(metadata);
+                assertThat(metadata.getPartitionsPathsList()).isEmpty();
+                for (long id : metadata.getPartitionsIds()) {
+                    if (missing.contains(id)) {
+                        return failed(new PartitionNotExistException("Missing partition " + id));
+                    }
+                }
+                return CompletableFuture.completedFuture(
+                        metadataResponse(metadata.getPartitionsIds()));
+            }
+            if (api == ApiKeys.LIST_OFFSETS) {
+                ListOffsetsRequest offsets = (ListOffsetsRequest) request;
+                offsetRequests.add(offsets);
+                return offsets(offsets);
+            }
+            return super.sendRequest(node, api, request);
+        }
+
+        CompletableFuture<ApiMessage> offsets(ListOffsetsRequest request) {
+            ListOffsetsResponse response = new ListOffsetsResponse();
+            for (int bucket : request.getBucketIds()) {
+                long base = request.hasPartitionId() ? request.getPartitionId() : 0L;
+                response.addBucketsResp().setBucketId(bucket).setOffset(base + bucket);
+            }
+            return CompletableFuture.completedFuture(response);
+        }
+
+        private MetadataResponse metadataResponse(long[] ids) {
+            MetadataResponse response = new MetadataResponse();
+            response.addTabletServer()
+                    .setNodeId(TABLET_SERVER.id())
+                    .setHost(TABLET_SERVER.host())
+                    .setPort(TABLET_SERVER.port());
+            PbTableMetadata parent =
+                    response.addTableMetadata().setTableId(1L).setTableJson(table.toJsonBytes());
+            parent.setTablePath()
+                    .setDatabaseName(TABLE.getDatabaseName())
+                    .setTableName(TABLE.getTableName());
+            if (ids.length == 0) {
+                parent.addBucketMetadata().setBucketId(0).setLeaderId(TABLET_SERVER.id());
+            }
+            for (long id : ids) {
+                PbPartitionMetadata partition =
+                        response.addPartitionMetadata()
+                                .setTableId(1L)
+                                .setPartitionId(id)
+                                .setPartitionName("p" + id)
+                                .setBucketCount(2);
+                partition.addBucketMetadata().setBucketId(0).setLeaderId(TABLET_SERVER.id());
+                partition.addBucketMetadata().setBucketId(1).setLeaderId(TABLET_SERVER.id());
+            }
+            return response;
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -514,6 +795,11 @@ class FlussAdminTest {
     }
 
     private static FlussAdmin createAdmin(TestingRpcClient client, ServerNode cachedServer) {
+        return new FlussAdmin(client, metadataUpdater(client, cachedServer));
+    }
+
+    private static MetadataUpdater metadataUpdater(
+            TestingRpcClient client, ServerNode cachedServer) {
         Cluster cluster =
                 new Cluster(
                         Collections.singletonMap(cachedServer.id(), cachedServer),
@@ -523,7 +809,7 @@ class FlussAdminTest {
                         Collections.emptyMap(),
                         Collections.emptyMap(),
                         Collections.emptyMap());
-        return new FlussAdmin(client, new MetadataUpdater(client, new Configuration(), cluster));
+        return new MetadataUpdater(client, new Configuration(), cluster);
     }
 
     private static CompletableFuture<ApiMessage> foundOwner(ServerNode owner) {
