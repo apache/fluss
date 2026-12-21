@@ -745,6 +745,19 @@ public class CoordinatorRequestBatch {
                     TableInfo table = coordinatorContext.getTableInfoById(tableId);
                     if (table instanceof IndexTableInfo) {
                         IndexTableInfo index = (IndexTableInfo) table;
+                        TableInfo owner =
+                                coordinatorContext.getTableInfoById(index.getMainTableId());
+                        boolean deleted =
+                                coordinatorContext.isTableQueuedForDeletion(tableId)
+                                        || owner == null
+                                        || owner.getSchema().getIndexes().stream()
+                                                .noneMatch(
+                                                        definition ->
+                                                                definition
+                                                                        .getIndexName()
+                                                                        .equals(
+                                                                                index
+                                                                                        .getIndexName()));
                         owners.add(index.getMainTableId());
                         indexUpdates
                                 .computeIfAbsent(
@@ -755,8 +768,7 @@ public class CoordinatorRequestBatch {
                                                 index.getIndexName(),
                                                 table.getNumBuckets(),
                                                 buckets,
-                                                coordinatorContext.isTableQueuedForDeletion(
-                                                        tableId)));
+                                                deleted));
                     } else {
                         owners.add(tableId);
                     }

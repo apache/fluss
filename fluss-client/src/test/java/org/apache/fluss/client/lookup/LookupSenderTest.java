@@ -20,6 +20,7 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.cluster.IndexMetadata;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
@@ -474,6 +475,40 @@ public class LookupSenderTest {
         clock.advanceTime(50, TimeUnit.MILLISECONDS);
         lookupSender.runOnce(false);
         assertLookupsWaitForLeader(lookups, 2, 1_300);
+    }
+
+    @Test
+    void testLeaderlessIndexRetriesUntilDropped() throws Exception {
+        ManualClock clock = new ManualClock(1000);
+        restartLookupSenderWithoutThread(new ExponentialBackoff(100, 2, 10000, 0), clock);
+        long indexId = DATA1_TABLE_ID_PK + 100;
+        TableBucket bucket = new TableBucket(indexId, 0);
+        metadataUpdater.failLeaderLookups(bucket, Integer.MAX_VALUE, null);
+        Cluster cluster = metadataUpdater.getCluster();
+        metadataUpdater.updateCluster(
+                new Cluster(
+                        new HashMap<>(cluster.getAliveTabletServers()),
+                        cluster.getCoordinatorServer(),
+                        cluster.getBucketLocationsByPath(),
+                        cluster.getTableIdByPath(),
+                        cluster.getPartitionIdByPath(),
+                        cluster.getBucketCountByTableOrPartition(),
+                        Collections.emptyMap(),
+                        Collections.singletonMap(
+                                indexId,
+                                new IndexMetadata(
+                                        indexId, DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, "idx", 1)),
+                        Collections.emptyMap()));
+        PrefixLookupQuery query =
+                new PrefixLookupQuery(DATA1_TABLE_PATH_PK, bucket, bytes("prefix"));
+        lookupSender.sendLookups(Collections.singletonList(query));
+        assertThat(query.future()).isNotDone();
+        assertThat(lookupSender.getNextLeaderLookupTimeMs(bucket)).isEqualTo(1100L);
+        metadataUpdater.updateCluster(cluster);
+        clock.advanceTime(100, TimeUnit.MILLISECONDS);
+        lookupSender.runOnce(false);
+        assertThatThrownBy(() -> query.future().get(5, TimeUnit.SECONDS))
+                .hasRootCauseInstanceOf(TableNotExistException.class);
     }
 
     private void assertLookupsWaitForLeader(
