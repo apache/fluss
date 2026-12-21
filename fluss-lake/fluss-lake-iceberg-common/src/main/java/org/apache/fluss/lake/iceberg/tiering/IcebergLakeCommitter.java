@@ -17,28 +17,33 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
+import org.apache.fluss.lake.committer.CommitterInitContext;
 import org.apache.fluss.lake.committer.LakeBaseChangedException;
 import org.apache.fluss.lake.committer.LakeCommitRejectedException;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.IOUtils;
 
 import org.apache.iceberg.AppendFiles;
-import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.HasTableOperations;
-import org.apache.iceberg.ManageSnapshots;
-import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.RewriteFiles;
 import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.SnapshotUpdate;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
@@ -47,9 +52,10 @@ import org.apache.iceberg.Transactions;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.WriteResult;
 import org.apache.iceberg.util.SnapshotUtil;
-import org.apache.iceberg.util.Tasks;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,19 +65,11 @@ import java.io.IOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
+import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.lake.writer.LakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
-import static org.apache.iceberg.TableProperties.COMMIT_MAX_RETRY_WAIT_MS;
-import static org.apache.iceberg.TableProperties.COMMIT_MAX_RETRY_WAIT_MS_DEFAULT;
-import static org.apache.iceberg.TableProperties.COMMIT_MIN_RETRY_WAIT_MS;
-import static org.apache.iceberg.TableProperties.COMMIT_MIN_RETRY_WAIT_MS_DEFAULT;
-import static org.apache.iceberg.TableProperties.COMMIT_NUM_RETRIES;
-import static org.apache.iceberg.TableProperties.COMMIT_NUM_RETRIES_DEFAULT;
-import static org.apache.iceberg.TableProperties.COMMIT_TOTAL_RETRY_TIME_MS;
-import static org.apache.iceberg.TableProperties.COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT;
 
 /** Implementation of {@link LakeCommitter} for Iceberg. */
 public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, IcebergCommittable> {
@@ -84,17 +82,34 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
     private final Catalog icebergCatalog;
     private final Table icebergTable;
     private final boolean deletionVectors;
-    private final boolean autoExpire;
 
-    IcebergLakeCommitter(
-            Catalog icebergCatalog,
-            Table icebergTable,
-            boolean deletionVectors,
-            boolean autoExpire) {
+    /** Creates a committer for the Iceberg table mapped to the Fluss table. */
+    public IcebergLakeCommitter(
+            IcebergCatalogProvider icebergCatalogProvider, CommitterInitContext context)
+            throws IOException {
+        TableInfo tableInfo = context.tableInfo();
+        this.deletionVectors =
+                tableInfo
+                        .getProperties()
+                        .get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
+
+        TablePath tablePath = tableInfo.getLakeTablePath();
+        this.icebergCatalog = icebergCatalogProvider.get();
+        try {
+            this.icebergTable = icebergCatalog.loadTable(toIceberg(tablePath));
+        } catch (RuntimeException e) {
+            if (icebergCatalog instanceof AutoCloseable) {
+                IOUtils.closeQuietly((AutoCloseable) icebergCatalog, "iceberg-catalog-committer");
+            }
+            throw new IOException("Failed to get table " + tablePath + " in Iceberg.", e);
+        }
+    }
+
+    @VisibleForTesting
+    IcebergLakeCommitter(Catalog icebergCatalog, Table icebergTable, boolean deletionVectors) {
         this.icebergCatalog = icebergCatalog;
         this.icebergTable = icebergTable;
         this.deletionVectors = deletionVectors;
-        this.autoExpire = autoExpire;
     }
 
     @Override
@@ -130,32 +145,11 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
     @Override
     public LakeCommitResult commit(IcebergCommittable committable, CommitContext context)
             throws IOException {
-        if (deletionVectors && !hasManifest(context.snapshotProperties())) {
+        if (deletionVectors && !hasPositionIndexManifest(context.snapshotProperties())) {
             throw new LakeCommitRejectedException(
-                    "Missing recovery manifest for " + icebergTable.name(), null);
+                    "Missing position index manifest path for table " + icebergTable.name(), null);
         }
-        TableOperations ops = ((HasTableOperations) icebergTable).operations();
-        Tasks.Builder<TableOperations> attempts = Tasks.foreach(ops);
-        if (!deletionVectors) {
-            // Ordinary writes can retry on a newer base. DV positions belong to the original base.
-            TableMetadata metadata = ops.current();
-            attempts.retry(metadata.propertyAsInt(COMMIT_NUM_RETRIES, COMMIT_NUM_RETRIES_DEFAULT))
-                    .exponentialBackoff(
-                            metadata.propertyAsInt(
-                                    COMMIT_MIN_RETRY_WAIT_MS, COMMIT_MIN_RETRY_WAIT_MS_DEFAULT),
-                            metadata.propertyAsInt(
-                                    COMMIT_MAX_RETRY_WAIT_MS, COMMIT_MAX_RETRY_WAIT_MS_DEFAULT),
-                            metadata.propertyAsInt(
-                                    COMMIT_TOTAL_RETRY_TIME_MS, COMMIT_TOTAL_RETRY_TIME_MS_DEFAULT),
-                            2.0)
-                    .onlyRetryOn(LakeBaseChangedException.class);
-        }
-        AtomicLong committed = new AtomicLong();
-        attempts.run(
-                operations -> committed.set(commitSnapshot(operations, committable, context)),
-                IOException.class);
-
-        long snapshotId = committed.get();
+        long snapshotId = commitSnapshot(committable, context);
         // Ordinary compaction is best effort. DV rewrites already landed with the row changes.
         if (!deletionVectors && !committable.rewriteDataFileResults().isEmpty()) {
             Long rewritten =
@@ -165,73 +159,36 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 snapshotId = rewritten;
             }
         }
-        if (autoExpire) {
-            expireSnapshots();
-        }
+        // TODO: When auto-expiry is enabled, expire snapshots after a successful DV commit
+        // using the Iceberg table's retention properties.
         return LakeCommitResult.committedIsReadable(snapshotId);
     }
 
-    private long commitSnapshot(
-            TableOperations ops, IcebergCommittable committable, CommitContext context)
+    private long commitSnapshot(IcebergCommittable committable, CommitContext context)
             throws IOException {
         long base = context.baseSnapshotId();
-        Snapshot pending = null;
+        Transaction transaction;
         try {
-            Transaction transaction = Transactions.newTransaction(icebergTable.name(), ops);
-            TableOperations staged = ((HasTableOperations) transaction.table()).operations();
-            TableMetadata start = staged.current();
-            if (deletionVectors) {
-                validateBase(transaction.table(), base);
-            }
-            if (base != EMPTY_LAKE) {
-                updateRegisteredTag(transaction, base);
-            }
-
-            // Use the staged operations directly so Iceberg cleans up intermediate manifests
-            // without waiting for commitTransaction().
-            Table table = new BaseTable(staged, icebergTable.name());
-            commitUpdate(newSnapshotUpdate(table, committable, base), context.snapshotProperties());
-            pending = table.currentSnapshot();
-
-            // commitTransaction() can reapply updates on a newer base. Publish the tag and
-            // the files together against exactly the metadata we checked.
-            ops.commit(start, staged.current());
-            return pending.snapshotId();
+            transaction = newTransaction(base);
+            commitUpdate(
+                    newSnapshotUpdate(transaction.table(), committable, base),
+                    context.snapshotProperties());
         } catch (TableNoLongerTierableException e) {
             throw e;
         } catch (RuntimeException e) {
-            if (pending != null && !(e instanceof CleanableFailure)) {
-                throw new IOException("Unknown commit outcome for " + icebergTable.name(), e);
-            }
-            if (pending != null) {
-                deleteUncommittedManifests(pending);
-            }
-            if (e instanceof CommitFailedException) {
-                throw new LakeBaseChangedException(
-                        "Concurrent commit to " + icebergTable.name(), e);
-            }
-            throw new LakeCommitRejectedException("Failed to commit to " + icebergTable.name(), e);
+            throw new LakeCommitRejectedException(
+                    "Failed to prepare commit to " + icebergTable.name(), e);
         }
-    }
 
-    private void deleteUncommittedManifests(Snapshot pending) {
         try {
-            // Older manifests are shared with the base snapshot.
-            List<String> paths =
-                    pending.allManifests(icebergTable.io()).stream()
-                            .filter(
-                                    manifest ->
-                                            Objects.equals(
-                                                    manifest.snapshotId(), pending.snapshotId()))
-                            .map(ManifestFile::path)
-                            .collect(Collectors.toList());
-            paths.add(pending.manifestListLocation());
-            CatalogUtil.deleteFiles(icebergTable.io(), paths, "manifest", true);
+            transaction.commitTransaction();
+            return transaction.table().currentSnapshot().snapshotId();
         } catch (RuntimeException e) {
-            LOG.warn(
-                    "Failed to clean up manifests for rejected snapshot {}",
-                    pending.snapshotId(),
-                    e);
+            if (e instanceof CleanableFailure) {
+                throw new LakeCommitRejectedException(
+                        "Failed to commit to " + icebergTable.name(), e);
+            }
+            throw new IOException("Unknown commit outcome for " + icebergTable.name(), e);
         }
     }
 
@@ -266,96 +223,175 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         return delta;
     }
 
-    // Protect the previous snapshot until Fluss registers this round.
-    private static void updateRegisteredTag(Transaction transaction, long base) {
-        ManageSnapshots refs = transaction.manageSnapshots();
-        if (transaction.table().refs().containsKey(REGISTERED_TAG)) {
-            refs.replaceTag(REGISTERED_TAG, base);
-        } else {
-            refs.createTag(REGISTERED_TAG, base);
+    private Transaction newTransaction(long baseSnapshotId) throws IOException {
+        TableOperations ops = ((HasTableOperations) icebergTable).operations();
+        TableMetadata start = deletionVectors ? ops.refresh() : ops.current();
+        if (deletionVectors) {
+            validateBaseSnapshot(start, baseSnapshotId);
         }
-        refs.setMaxRefAgeMs(REGISTERED_TAG, Long.MAX_VALUE).commit();
+
+        TableOperations transactionOps =
+                new StaticTableOperations(start, ops.io()) {
+                    private TableMetadata current = start;
+
+                    @Override
+                    public TableMetadata current() {
+                        return current;
+                    }
+
+                    @Override
+                    public TableMetadata refresh() {
+                        // Iceberg can replay updates on a newer snapshot even on the first attempt.
+                        // Keep DV positions tied to the metadata we validated. The catalog still
+                        // checks the base atomically at commit time.
+                        if (!deletionVectors) {
+                            current = ops.refresh();
+                        }
+                        return current;
+                    }
+
+                    @Override
+                    public TableOperations temp(TableMetadata metadata) {
+                        return ops.temp(metadata);
+                    }
+
+                    @Override
+                    public void commit(TableMetadata base, TableMetadata update) {
+                        update = withRegisteredTag(update);
+                        try {
+                            ops.commit(base, update);
+                        } catch (CommitFailedException e) {
+                            if (!deletionVectors) {
+                                throw e;
+                            }
+                            // Iceberg cleans up a validation failure without retrying the commit.
+                            throw new ValidationException(
+                                    e, "Cannot retry a deletion vector commit");
+                        }
+                        current = update;
+                    }
+                };
+        return Transactions.newTransaction(icebergTable.name(), transactionOps);
     }
 
-    private static void validateBase(Table table, long base) throws IOException {
-        long head = snapshotId(table.currentSnapshot());
-        if (head == base) {
-            return;
-        }
+    // Tag the snapshot from the final commit attempt, including any Iceberg retry.
+    private static TableMetadata withRegisteredTag(TableMetadata metadata) {
+        SnapshotRef existing = metadata.ref(REGISTERED_TAG);
+        ValidationException.check(
+                existing == null || existing.isTag(), "%s is a branch", REGISTERED_TAG);
+        SnapshotRef tag =
+                SnapshotRef.tagBuilder(metadata.currentSnapshot().snapshotId())
+                        .maxRefAgeMs(Long.MAX_VALUE)
+                        .build();
+        return TableMetadata.buildFrom(metadata).setRef(REGISTERED_TAG, tag).build();
+    }
 
-        // Check the whole lineage first. A rewrite can hide a foreign write further back.
-        if (findMissingSnapshot(table, base) != null) {
+    @Nullable
+    @Override
+    public CommittedLakeSnapshot getMissingLakeSnapshot(@Nullable Long registeredSnapshotId)
+            throws IOException {
+        TableMetadata metadata = ((HasTableOperations) icebergTable).operations().refresh();
+        Snapshot missing = findUnregisteredSnapshot(metadata, registeredSnapshotId);
+        return missing == null
+                ? null
+                : new CommittedLakeSnapshot(missing.snapshotId(), missing.summary());
+    }
+
+    // Return the latest Fluss snapshot only if its parent chain reaches the registered snapshot.
+    @Nullable
+    private Snapshot findUnregisteredSnapshot(TableMetadata metadata, @Nullable Long base)
+            throws IOException {
+        // Iceberg uses a null parent ID at the start of the snapshot history.
+        if (Objects.equals(base, EMPTY_LAKE)) {
+            base = null;
+        }
+        Snapshot current = metadata.currentSnapshot();
+        Long id = current == null ? null : current.snapshotId();
+        Snapshot missing = null;
+        while (!Objects.equals(id, base)) {
+            Snapshot snapshot = id == null ? null : metadata.snapshot(id);
+            if (deletionVectors) {
+                validateDvSnapshot(snapshot, id, base, current);
+            }
+            if (snapshot == null) {
+                return null;
+            }
+            if (missing == null && isFlussSnapshot(snapshot)) {
+                missing = snapshot;
+            }
+            id = snapshot.parentId();
+        }
+        return missing;
+    }
+
+    private void validateDvSnapshot(
+            @Nullable Snapshot snapshot,
+            @Nullable Long id,
+            @Nullable Long base,
+            @Nullable Snapshot current)
+            throws IOException {
+        if (snapshot == null) {
+            String reason =
+                    id == null
+                            ? "rolled back past the registered snapshot"
+                            : "missing ancestor " + id;
+            throw stopped(base, current, reason);
+        }
+        if (isFlussSnapshot(snapshot)) {
+            if (!hasPositionIndexManifest(snapshot.summary())) {
+                throw new IOException("Missing position index manifest path for snapshot " + id);
+            }
+        } else if (!DataOperations.REPLACE.equals(snapshot.operation())) {
+            throw stopped(base, current, "another engine changed rows at snapshot " + id);
+        }
+    }
+
+    private void validateBaseSnapshot(TableMetadata metadata, long base) throws IOException {
+        if (findUnregisteredSnapshot(metadata, base) != null) {
             throw new LakeBaseChangedException("Unregistered snapshot after " + base, null);
         }
 
-        // Only REPLACE snapshots remain. Manifest rewrites preserve file positions.
-        for (Snapshot snapshot : SnapshotUtil.ancestorsBetween(table, head, base)) {
-            if (snapshot.addedDataFiles(table.io()).iterator().hasNext()
-                    || snapshot.removedDataFiles(table.io()).iterator().hasNext()
-                    || snapshot.addedDeleteFiles(table.io()).iterator().hasNext()
-                    || snapshot.removedDeleteFiles(table.io()).iterator().hasNext()) {
+        // Only rewrites remain. Manifest-only rewrites preserve row positions.
+        Snapshot current = metadata.currentSnapshot();
+        if (current == null || current.snapshotId() == base) {
+            return;
+        }
+        for (Snapshot rewrite :
+                SnapshotUtil.ancestorsBetween(current.snapshotId(), base, metadata::snapshot)) {
+            if (changesFiles(rewrite, icebergTable.io())) {
                 throw new LakeBaseChangedException("Files changed after snapshot " + base, null);
             }
         }
     }
 
-    /** Walks back to the registered snapshot, keeping the earliest unregistered Fluss round. */
-    @Nullable
-    private static Snapshot findMissingSnapshot(Table table, long base) throws IOException {
-        long head = snapshotId(table.currentSnapshot());
-        long id = head;
-        Snapshot missing = null;
-        while (id != base) {
-            Snapshot snapshot = id == EMPTY_LAKE ? null : table.snapshot(id);
-            if (snapshot == null) {
-                String reason =
-                        id == EMPTY_LAKE
-                                ? "rolled back past the registered snapshot"
-                                : "missing ancestor " + id;
-                throw stopped(table, base, head, reason);
-            }
-            Map<String, String> summary = snapshot.summary();
-            if (summary != null
-                    && FLUSS_LAKE_TIERING_COMMIT_USER.equals(summary.get(COMMITTER_USER))) {
-                if (!hasManifest(summary)) {
-                    throw new IOException("Missing recovery manifest for snapshot " + id);
-                }
-                missing = snapshot;
-            } else if (!DataOperations.REPLACE.equals(snapshot.operation())) {
-                throw stopped(table, base, head, "another engine changed rows at snapshot " + id);
-            }
-            id = snapshot.parentId() == null ? EMPTY_LAKE : snapshot.parentId();
-        }
-        return missing;
+    private static boolean changesFiles(Snapshot snapshot, FileIO io) {
+        return snapshot.addedDataFiles(io).iterator().hasNext()
+                || snapshot.removedDataFiles(io).iterator().hasNext()
+                || snapshot.addedDeleteFiles(io).iterator().hasNext()
+                || snapshot.removedDeleteFiles(io).iterator().hasNext();
     }
 
-    private static boolean hasManifest(Map<String, String> properties) {
-        String manifest = properties.get(FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY);
-        return manifest != null && !manifest.isEmpty();
+    private static boolean isFlussSnapshot(Snapshot snapshot) {
+        Map<String, String> summary = snapshot.summary();
+        return summary != null
+                && FLUSS_LAKE_TIERING_COMMIT_USER.equals(summary.get(COMMITTER_USER));
     }
 
-    private void expireSnapshots() {
-        try {
-            icebergTable.expireSnapshots().commit();
-        } catch (RuntimeException e) {
-            // Maintenance cannot turn a published round into a failed commit.
-            LOG.warn("Failed to expire snapshots of Iceberg table {}", icebergTable.name(), e);
-        }
+    private static boolean hasPositionIndexManifest(Map<String, String> properties) {
+        String path = properties.get(FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY);
+        return path != null && !path.isEmpty();
     }
 
-    private static long snapshotId(@Nullable Snapshot snapshot) {
-        return snapshot == null ? EMPTY_LAKE : snapshot.snapshotId();
-    }
-
-    private static TableNoLongerTierableException stopped(
-            Table table, long base, long current, String reason) {
+    private TableNoLongerTierableException stopped(
+            @Nullable Long base, @Nullable Snapshot current, String reason) {
         // TODO: Pass this ID via FailedTieringEvent so TieringSourceEnumerator skips this
         // table until getLatestSnapshotId changes, then recheck its lineage.
+        long head = current == null ? EMPTY_LAKE : current.snapshotId();
         return new TableNoLongerTierableException(
                 String.format(
                         "Cannot tier %s from registered snapshot %d to current snapshot %d: %s",
-                        table.name(), base, current, reason),
-                current);
+                        icebergTable.name(), base, head, reason),
+                head);
     }
 
     private Long commitRewrite(
@@ -363,8 +399,6 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
             Map<String, String> snapshotProperties) {
         boolean commitAttempted = false;
         try {
-            Transaction transaction = icebergTable.newTransaction();
-            RewriteFiles rewriteFiles = transaction.newRewrite();
             if (rewriteDataFileResults.stream()
                             .map(RewriteDataFileResult::snapshotId)
                             .distinct()
@@ -373,7 +407,9 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 throw new IllegalArgumentException(
                         "Rewrite data file results must have same snapshot id.");
             }
-            rewriteFiles.validateFromSnapshot(rewriteDataFileResults.get(0).snapshotId());
+            long base = rewriteDataFileResults.get(0).snapshotId();
+            Transaction transaction = newTransaction(base);
+            RewriteFiles rewriteFiles = transaction.newRewrite().validateFromSnapshot(base);
             for (RewriteDataFileResult rewriteDataFileResult : rewriteDataFileResults) {
                 rewriteDataFileResult.addedDataFiles().forEach(rewriteFiles::addFile);
                 rewriteDataFileResult.deletedDataFiles().forEach(rewriteFiles::deleteFile);
@@ -445,52 +481,6 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         CatalogUtil.deleteFiles(icebergTable.io(), deleteFilesToDelete, "delete file", true);
     }
 
-    @Nullable
-    @Override
-    public CommittedLakeSnapshot getMissingLakeSnapshot(@Nullable Long latestLakeSnapshotIdOfFluss)
-            throws IOException {
-        if (deletionVectors) {
-            icebergTable.refresh();
-            long base =
-                    latestLakeSnapshotIdOfFluss == null ? EMPTY_LAKE : latestLakeSnapshotIdOfFluss;
-            Snapshot missing = findMissingSnapshot(icebergTable, base);
-            return missing == null
-                    ? null
-                    : new CommittedLakeSnapshot(missing.snapshotId(), missing.summary());
-        }
-        Snapshot latestLakeSnapshot =
-                getCommittedLatestSnapshotOfLake(FLUSS_LAKE_TIERING_COMMIT_USER);
-
-        if (latestLakeSnapshot == null) {
-            return null;
-        }
-
-        // Check if there's a gap between Fluss and Iceberg snapshots
-        if (latestLakeSnapshotIdOfFluss != null) {
-            Snapshot latestLakeSnapshotOfFluss = icebergTable.snapshot(latestLakeSnapshotIdOfFluss);
-            if (latestLakeSnapshotOfFluss == null) {
-                throw new IllegalStateException(
-                        "Referenced Fluss snapshot "
-                                + latestLakeSnapshotIdOfFluss
-                                + " not found in Iceberg table");
-            }
-            // note: we need to use sequence number to compare,
-            // we can't use snapshot id as the snapshot id is not ordered
-            if (latestLakeSnapshot.sequenceNumber() <= latestLakeSnapshotOfFluss.sequenceNumber()) {
-                return null;
-            }
-        }
-
-        // Reconstruct bucket offsets from snapshot properties
-        Map<String, String> properties = latestLakeSnapshot.summary();
-        if (properties == null) {
-            throw new IOException(
-                    "Failed to load committed lake snapshot properties from Iceberg.");
-        }
-
-        return new CommittedLakeSnapshot(latestLakeSnapshot.snapshotId(), properties);
-    }
-
     @Override
     public void close() throws Exception {
         try {
@@ -500,23 +490,5 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         } catch (Exception e) {
             throw new IOException("Failed to close IcebergLakeCommitter.", e);
         }
-    }
-
-    @Nullable
-    private Snapshot getCommittedLatestSnapshotOfLake(String commitUser) {
-        icebergTable.refresh();
-
-        // Find the latest snapshot committed by Fluss
-        List<Snapshot> snapshots = (List<Snapshot>) icebergTable.snapshots();
-        // snapshots() returns snapshots in chronological order (oldest to newest), Reverse to find
-        // most recent snapshot committed by Fluss
-        for (int i = snapshots.size() - 1; i >= 0; i--) {
-            Snapshot snapshot = snapshots.get(i);
-            Map<String, String> summary = snapshot.summary();
-            if (summary != null && commitUser.equals(summary.get(COMMITTER_USER))) {
-                return snapshot;
-            }
-        }
-        return null;
     }
 }

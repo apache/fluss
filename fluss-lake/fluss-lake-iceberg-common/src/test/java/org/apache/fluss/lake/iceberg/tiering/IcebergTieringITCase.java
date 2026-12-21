@@ -185,7 +185,6 @@ class IcebergTieringITCase extends FlinkIcebergTieringTestBase {
 
             checkDataInIcebergPrimaryKeyTable(t1, rows);
             checkFlussOffsetsInSnapshot(t1, Collections.singletonMap(t1Bucket, 3L));
-            long registeredSnapshotId = admin.getLatestLakeSnapshot(t1).get().getSnapshotId();
 
             // test log table
             testLogTableTiering();
@@ -266,7 +265,8 @@ class IcebergTieringITCase extends FlinkIcebergTieringTestBase {
             checkDataInIcebergPrimaryKeyTable(t1, rows);
             Snapshot tagged = icebergCatalog.loadTable(toIceberg(t1)).snapshot("fluss-registered");
             assertThat(tagged).isNotNull();
-            assertThat(tagged.snapshotId()).isEqualTo(registeredSnapshotId);
+            assertThat(tagged.snapshotId())
+                    .isEqualTo(admin.getLatestLakeSnapshot(t1).get().getSnapshotId());
 
             // then create partitioned table and wait partitions are ready
             testPartitionedTableTiering();

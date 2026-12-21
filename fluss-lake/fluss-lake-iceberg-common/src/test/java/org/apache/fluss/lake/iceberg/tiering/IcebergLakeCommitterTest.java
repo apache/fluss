@@ -73,19 +73,22 @@ class IcebergLakeCommitterTest {
 
     private @TempDir File tempWarehouseDir;
     private Catalog icebergCatalog;
+    private Table table;
+    private RewriteDataFileResult rewrite;
 
     @BeforeEach
-    void beforeEach() {
+    void beforeEach() throws Exception {
         Configuration configuration = new Configuration();
         configuration.setString("warehouse", "file://" + tempWarehouseDir);
         configuration.setString("type", "hadoop");
         configuration.setString("name", "test");
         icebergCatalog = new IcebergCatalogProvider(configuration).get();
+        table = createTableWithSmallFiles();
+        rewrite = planRewrite(table);
     }
 
     @Test
     void testRewriteKeepsAddedFilesWhenCommitStateUnknown() throws Exception {
-        Table table = createTableWithSmallFiles();
         Table lostResponse =
                 interceptCommit(
                         table,
@@ -96,24 +99,17 @@ class IcebergLakeCommitterTest {
                                         new IOException("response lost"));
                             }
                         });
-        long rowsBefore = countRows(table);
-        long snapshotBefore = table.currentSnapshot().snapshotId();
-        RewriteDataFileResult rewrite = planRewrite(table);
 
-        LakeCommitResult result = commitRewrites(lostResponse, rewrite);
+        commitAndAssertFallback(lostResponse, rewrite);
 
         // The rewrite snapshot is live, so the files it added must survive.
         Set<String> added = locationsOf(rewrite.addedDataFiles());
         assertThat(added).isNotEmpty().allMatch(location -> exists(table, location));
-        table.refresh();
         assertThat(currentDataFiles(table)).isEqualTo(added);
-        assertThat(countRows(table)).isEqualTo(rowsBefore);
-        assertFallsBackToDataCommit(table, result, snapshotBefore);
     }
 
     @Test
     void testRewriteDeletesAddedFilesWhenCommitFailed() throws Exception {
-        Table table = createTableWithSmallFiles();
         Table rejected =
                 interceptCommit(
                         table,
@@ -123,89 +119,60 @@ class IcebergLakeCommitterTest {
                             }
                             commit.run();
                         });
-        long rowsBefore = countRows(table);
-        long snapshotBefore = table.currentSnapshot().snapshotId();
-        Set<String> filesBefore = currentDataFiles(table);
-        RewriteDataFileResult rewrite = planRewrite(table);
-
-        LakeCommitResult result = commitRewrites(rejected, rewrite);
-
-        // The commit definitely failed, so the added files are orphans and are removed.
-        Set<String> added = locationsOf(rewrite.addedDataFiles());
-        assertThat(added).isNotEmpty().noneMatch(location -> exists(table, location));
-        table.refresh();
-        assertThat(currentDataFiles(table)).isEqualTo(filesBefore);
-        assertThat(countRows(table)).isEqualTo(rowsBefore);
-        assertFallsBackToDataCommit(table, result, snapshotBefore);
+        assertRewriteRejected(rejected, rewrite);
     }
 
     @Test
-    void testRewriteDeletesAddedFilesWhenConflictingWithConcurrentDelete() throws Exception {
-        Table table = createTableWithSmallFiles();
-        RewriteDataFileResult rewrite = planRewrite(table);
-        // Another writer removes a file the rewrite replaces, so Iceberg rejects the rewrite
-        // with a ValidationException, without any injected failure.
-        DataFile concurrentlyDeleted = rewrite.deletedDataFiles().iterator().next();
-        table.newDelete().deleteFile(concurrentlyDeleted).commit();
+    void testConcurrentDeleteRejectsRewrite() throws Exception {
+        table.newDelete().deleteFile(rewrite.deletedDataFiles().iterator().next()).commit();
         table.refresh();
-        long rowsBefore = countRows(table);
-        long snapshotBefore = table.currentSnapshot().snapshotId();
-        Set<String> filesBefore = currentDataFiles(table);
-
-        LakeCommitResult result = commitRewrites(table, rewrite);
-
-        Set<String> added = locationsOf(rewrite.addedDataFiles());
-        assertThat(added).isNotEmpty().noneMatch(location -> exists(table, location));
-        table.refresh();
-        assertThat(currentDataFiles(table)).isEqualTo(filesBefore);
-        assertThat(countRows(table)).isEqualTo(rowsBefore);
-        assertFallsBackToDataCommit(table, result, snapshotBefore);
+        assertRewriteRejected(table, rewrite);
     }
 
     @Test
-    void testRewriteDeletesAddedFilesWhenFailingBeforeCommit() throws Exception {
-        Table table = createTableWithSmallFiles();
-        RewriteDataFileResult first = planRewrite(table);
+    void testRejectRewritesFromDifferentSnapshots() throws Exception {
         table.newAppend().appendFile(writeDataFile(table, 100L)).commit();
         table.refresh();
-        RewriteDataFileResult second = planRewrite(table);
-        long rowsBefore = countRows(table);
-        long snapshotBefore = table.currentSnapshot().snapshotId();
+        assertRewriteRejected(table, rewrite, planRewrite(table));
+    }
+
+    private void assertRewriteRejected(Table writer, RewriteDataFileResult... rewrites)
+            throws Exception {
         Set<String> filesBefore = currentDataFiles(table);
 
-        // Rewrites planned from different snapshots are rejected before the commit is sent.
-        LakeCommitResult result = commitRewrites(table, first, second);
+        commitAndAssertFallback(writer, rewrites);
 
-        Set<String> added = locationsOf(first.addedDataFiles());
-        added.addAll(locationsOf(second.addedDataFiles()));
-        assertThat(added).isNotEmpty().noneMatch(location -> exists(table, location));
-        table.refresh();
+        for (RewriteDataFileResult rejected : rewrites) {
+            assertThat(locationsOf(rejected.addedDataFiles()))
+                    .isNotEmpty()
+                    .noneMatch(location -> exists(table, location));
+        }
         assertThat(currentDataFiles(table)).isEqualTo(filesBefore);
-        assertThat(countRows(table)).isEqualTo(rowsBefore);
-        assertFallsBackToDataCommit(table, result, snapshotBefore);
     }
 
-    /** Commits a tiering round that carries no new data but the given rewrites. */
-    private LakeCommitResult commitRewrites(Table table, RewriteDataFileResult... rewrites)
+    private void commitAndAssertFallback(Table writer, RewriteDataFileResult... rewrites)
             throws Exception {
+        long rowsBefore = countRows(table);
+        long parentSnapshotId = table.currentSnapshot().snapshotId();
         IcebergCommittable.Builder committable = IcebergCommittable.builder();
-        for (RewriteDataFileResult rewrite : rewrites) {
-            committable.addRewriteDataFileResult(rewrite);
+        for (RewriteDataFileResult rewriteResult : rewrites) {
+            committable.addRewriteDataFileResult(rewriteResult);
         }
+        LakeCommitResult result;
         try (IcebergLakeCommitter committer =
-                new IcebergLakeCommitter(icebergCatalog, table, false, false)) {
-            return committer.commit(
-                    committable.build(),
-                    new CommitContext(Collections.emptyMap(), Collections.emptyMap()));
+                new IcebergLakeCommitter(icebergCatalog, writer, false)) {
+            result =
+                    committer.commit(
+                            committable.build(),
+                            new CommitContext(Collections.emptyMap(), Collections.emptyMap()));
+            table.refresh();
+            // If the rewrite succeeded but its response was lost, recover the rewrite snapshot.
+            assertThat(committer.getMissingLakeSnapshot(parentSnapshotId).getLakeSnapshotId())
+                    .isEqualTo(table.currentSnapshot().snapshotId());
         }
-    }
-
-    /**
-     * Asserts that the round did not fail but fell back to its own data commit, made on top of
-     * {@code parentSnapshotId}, as it does whenever the rewrite is not known to be committed.
-     */
-    private static void assertFallsBackToDataCommit(
-            Table table, LakeCommitResult result, long parentSnapshotId) {
+        assertThat(countRows(table)).isEqualTo(rowsBefore);
+        assertThat(table.snapshot("fluss-registered").snapshotId())
+                .isEqualTo(table.currentSnapshot().snapshotId());
         assertThat(result.committedIsReadable()).isTrue();
         Snapshot dataCommit = table.snapshot(result.getCommittedSnapshotId());
         assertThat(dataCommit.operation()).isEqualTo(DataOperations.APPEND);
@@ -215,9 +182,7 @@ class IcebergLakeCommitterTest {
     private Table createTableWithSmallFiles() throws Exception {
         SupportsNamespaces namespaces = (SupportsNamespaces) icebergCatalog;
         Namespace namespace = Namespace.of(TABLE_PATH.getDatabaseName());
-        if (!namespaces.namespaceExists(namespace)) {
-            namespaces.createNamespace(namespace);
-        }
+        namespaces.createNamespace(namespace);
         Schema schema =
                 new Schema(
                         Types.NestedField.optional(1, "c1", Types.IntegerType.get()),

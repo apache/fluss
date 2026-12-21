@@ -49,7 +49,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      * The property key used to store the path of the position index recovery manifest of a table
      * with deletion vectors in snapshot properties.
      */
-    String FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY = "fluss-position-index-manifest";
+    String FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY = "fluss-position-index-manifest";
 
     /**
      * Converts a list of write results to a committable object.
@@ -65,7 +65,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      *
      * <p>For a table with deletion vectors, the data and delete files must land in one lake commit,
      * on the base snapshot ({@link CommitContext#baseSnapshotId()}) or on a later one that rewrote
-     * no data file. The commit must also keep the snapshot Fluss registered last from expiring.
+     * no data file. The latest snapshot committed by Fluss must be protected from expiration.
      *
      * @param committable the committable object
      * @param context the snapshot properties and tiered log end offsets for this commit
@@ -73,10 +73,10 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      *     optionally contain distinct readable snapshot information if the physical tiered offsets
      *     do not yet represent a consistent readable state (e.g., in Paimon DV tables where the
      *     tiered log records may still in level0 which is not readable).
-     * @throws LakeBaseChangedException if the lake has moved off the round's base
+     * @throws LakeBaseChangedException if the base snapshot is no longer valid for this commit
      * @throws LakeCommitRejectedException if the lake definitely rejected the commit
-     * @throws IOException for other failures, including an unknown commit outcome. In that case the
-     *     caller must keep the files until it has checked for a missing registration.
+     * @throws IOException for other failures. If the commit outcome is unknown, the caller must
+     *     keep the files because the lake may have already committed them.
      */
     LakeCommitResult commit(CommittableT committable, CommitContext context) throws IOException;
 
@@ -105,7 +105,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
          * @param snapshotProperties the properties stored in the lake snapshot
          * @param tieredLogEndOffsets the previous lake snapshot offsets merged with this commit's
          *     log end offsets
-         * @param baseSnapshotId the last lake snapshot registered in Fluss, or -1 for none
+         * @param baseSnapshotId the lake snapshot the commit is based on, -1 for none
          */
         public CommitContext(
                 Map<String, String> snapshotProperties,
@@ -126,7 +126,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
             return tieredLogEndOffsets;
         }
 
-        /** Returns the last lake snapshot registered in Fluss, or -1 if none. */
+        /** Returns the lake snapshot the commit is based on, or -1 if none. */
         public long baseSnapshotId() {
             return baseSnapshotId;
         }

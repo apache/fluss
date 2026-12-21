@@ -29,13 +29,12 @@ import org.apache.fluss.utils.function.ThrowingRunnable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DataOperations;
-import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -48,19 +47,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
-import java.time.Duration;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.HashSet;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
 
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
-import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY;
+import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY;
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.lake.writer.LakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
-import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -82,7 +82,7 @@ class IcebergLakeCommitterDvTest {
                 catalog.createTable(
                         ID,
                         new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
-        committer = new IcebergLakeCommitter(catalog, table, true, false);
+        committer = new IcebergLakeCommitter(catalog, table, true);
     }
 
     @AfterEach
@@ -91,47 +91,69 @@ class IcebergLakeCommitterDvTest {
     }
 
     @Test
+    void testOrdinaryRecoverySkipsRolledBackSnapshots() throws IOException {
+        committer = new IcebergLakeCommitter(catalog, table, false);
+        long first = commit(EMPTY_LAKE, "first");
+        long second = commit(first, "second");
+        table.manageSnapshots().rollbackTo(first).commit();
+        table.newAppend().appendFile(file("external")).commit();
+
+        assertThat(committer.getMissingLakeSnapshot(null))
+                .extracting(CommittedLakeSnapshot::getLakeSnapshotId)
+                .isEqualTo(first);
+        assertThat(committer.getMissingLakeSnapshot(first)).isNull();
+        assertThat(committer.getMissingLakeSnapshot(second)).isNull();
+
+        commit(first, "third");
+        assertThat(committer.getMissingLakeSnapshot(second)).isNull();
+    }
+
+    @Test
     void testRecoveryOnlyFollowsCurrentBranch() throws IOException {
         assertThat(committer.getMissingLakeSnapshot(null)).isNull();
         long first = commit(EMPTY_LAKE, "first");
-        assertThat(committer.getMissingLakeSnapshot(null).getLakeSnapshotId()).isEqualTo(first);
+        assertRecovered(null, "first");
         long second = commit(first, "second");
         assertThatThrownBy(() -> commit(first, "stale"))
                 .isInstanceOf(LakeBaseChangedException.class);
-        CommittedLakeSnapshot missing = committer.getMissingLakeSnapshot(first);
-        assertThat(missing.getLakeSnapshotId()).isEqualTo(second);
-        assertThat(missing.getSnapshotProperties())
-                .containsEntry("fluss-position-index-manifest", "second");
+        assertRecovered(first, "second");
+        assertThat(committer.getMissingLakeSnapshot(second)).isNull();
 
         table.manageSnapshots().rollbackTo(first).commit();
         assertThat(committer.getMissingLakeSnapshot(first)).isNull();
         assertStopped(second);
-        long third = commit(first, "third");
-        assertThat(committer.getMissingLakeSnapshot(first).getLakeSnapshotId()).isEqualTo(third);
+        commit(first, "third");
+        assertRecovered(first, "third");
     }
 
     @Test
     void testForeignChangeStopsUntilRollback() throws IOException {
         long first = commit(EMPTY_LAKE, "first");
         table.newAppend().appendFile(file("external")).commit();
-        long foreign = head();
         assertStopped(first);
         table.newRewrite().deleteFile(file("external")).addFile(file("rewritten")).commit();
         assertStopped(first);
         table.manageSnapshots().rollbackTo(first).commit();
         assertThat(committer.getMissingLakeSnapshot(first)).isNull();
-        assertThat(commit(first, "resumed")).isNotEqualTo(foreign);
+        long resumed = commit(first, "resumed");
+        assertThat(table.snapshot(resumed).parentId()).isEqualTo(first);
     }
 
-    @Test
-    void testExpiredIntermediateSnapshotStopsRecovery() throws IOException {
-        long first = commit(EMPTY_LAKE, "first");
-        long second = commit(first, "second");
-        commit(second, "third");
-        table.manageSnapshots().removeTag(REGISTERED_TAG).commit();
-        table.expireSnapshots().expireSnapshotId(second).commit();
-        assertThat(table.snapshot(first)).isNotNull();
-        assertStopped(first);
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testExpiredIntermediateSnapshotStopsRecovery(boolean deletionVectors) throws IOException {
+        committer = new IcebergLakeCommitter(catalog, table, deletionVectors);
+        long base = commit(EMPTY_LAKE, "base");
+        table.rewriteManifests().clusterBy(data -> 0).commit();
+        long intermediate = head();
+        commit(base, "next");
+        table.expireSnapshots().expireSnapshotId(intermediate).commit();
+        assertThat(table.snapshot(base)).isNotNull();
+        if (deletionVectors) {
+            assertStopped(base);
+        } else {
+            assertThat(committer.getMissingLakeSnapshot(base)).isNull();
+        }
     }
 
     @Test
@@ -178,19 +200,20 @@ class IcebergLakeCommitterDvTest {
         assertThat(rewritten).isNotEqualTo(base);
         long next = commit(base, "next");
         assertThat(table.snapshot(next).parentId()).isEqualTo(rewritten);
-        assertThat(committer.getMissingLakeSnapshot(base).getLakeSnapshotId()).isEqualTo(next);
+        assertRecovered(base, "next");
     }
 
     @Test
-    void testCommitAndRecoveryRequireManifest() {
+    void testCommitAndRecoveryRequirePositionIndexManifest() {
         CommitContext noManifest = new CommitContext(emptyMap(), emptyMap());
         assertThatThrownBy(() -> committer.commit(files("first"), noManifest))
-                .isInstanceOf(LakeCommitRejectedException.class);
+                .isInstanceOf(LakeCommitRejectedException.class)
+                .hasMessage("Missing position index manifest path for table " + table.name());
         assertThat(table.currentSnapshot()).isNull();
         table.newAppend().set("commit-user", FLUSS_LAKE_TIERING_COMMIT_USER).commit();
         assertThatThrownBy(() -> committer.getMissingLakeSnapshot(null))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("Missing recovery manifest");
+                .hasMessage("Missing position index manifest path for snapshot " + head());
     }
 
     @ParameterizedTest
@@ -199,11 +222,27 @@ class IcebergLakeCommitterDvTest {
         long base = firstRound ? EMPTY_LAKE : commit(EMPTY_LAKE, "base");
         IcebergLakeCommitter loser = withConcurrentCommit(true, () -> commit(base, "winner"));
         assertThatThrownBy(() -> loser.commit(files("loser"), context(base, "loser")))
-                .isInstanceOf(LakeBaseChangedException.class);
+                .isExactlyInstanceOf(LakeCommitRejectedException.class)
+                .hasRootCauseInstanceOf(CommitFailedException.class);
         table.refresh();
         assertThat(table.snapshots()).hasSize(firstRound ? 1 : 2);
-        assertThat(committer.getMissingLakeSnapshot(base).getSnapshotProperties())
-                .containsEntry(FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY, "winner");
+        assertRecovered(base, "winner");
+    }
+
+    @Test
+    void testFailedDvCommitIsNotRetried() {
+        AtomicInteger attempts = new AtomicInteger();
+        committer =
+                interceptCommit(
+                        true,
+                        (pending, original) -> {
+                            attempts.incrementAndGet();
+                            throw new CommitFailedException("Failed to acquire lock");
+                        });
+        assertThatThrownBy(() -> commit(EMPTY_LAKE, "first"))
+                .isExactlyInstanceOf(LakeCommitRejectedException.class)
+                .hasRootCauseInstanceOf(CommitFailedException.class);
+        assertThat(attempts).hasValue(1);
     }
 
     @Test
@@ -222,89 +261,84 @@ class IcebergLakeCommitterDvTest {
         assertThat(parent.addedDataFiles(table.io()))
                 .extracting(DataFile::location)
                 .containsExactly("/external.parquet");
-        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(base);
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(committed);
     }
 
     @Test
     void testRejectedCommitCleansUpNewManifests() throws IOException {
         long base = commit(EMPTY_LAKE, "base");
         InMemoryFileIO io = (InMemoryFileIO) table.io();
-        List<String> rejectedFiles = new ArrayList<>();
-        IcebergLakeCommitter rejected =
+        Set<String> baseFiles = manifestPaths(table.currentSnapshot());
+        Set<String> rejectedFiles = new HashSet<>();
+        committer =
                 interceptCommit(
                         true,
                         (pending, original) -> {
-                            rejectedFiles.add(pending.manifestListLocation());
-                            for (ManifestFile manifest : pending.allManifests(io)) {
-                                if (manifest.snapshotId() == pending.snapshotId()) {
-                                    rejectedFiles.add(manifest.path());
-                                }
-                            }
+                            rejectedFiles.addAll(manifestPaths(pending));
+                            rejectedFiles.removeAll(baseFiles);
                             throw new ValidationException("rejected");
                         });
-        assertThatThrownBy(() -> rejected.commit(files("refused"), context(base, "refused")))
+        assertThatThrownBy(() -> commit(base, "refused"))
                 .isExactlyInstanceOf(LakeCommitRejectedException.class);
         assertThat(rejectedFiles).hasSizeGreaterThan(1).noneMatch(io::fileExists);
+        assertThat(baseFiles).allMatch(io::fileExists);
         table.refresh();
         assertThat(head()).isEqualTo(base);
-        assertThat(table.refs()).doesNotContainKey(REGISTERED_TAG);
-        assertThat(table.currentSnapshot().addedDataFiles(io))
-                .extracting(DataFile::location)
-                .containsExactly("/base.parquet");
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(base);
     }
 
     @Test
     void testLostCommitResponseKeepsSnapshotRecoverable() throws IOException {
         long base = commit(EMPTY_LAKE, "base");
-        IcebergLakeCommitter unknown =
+        committer =
                 interceptCommit(
                         true,
                         (pending, original) -> {
                             original.run();
                             throw new CommitStateUnknownException(new IOException("lost response"));
                         });
-        assertThatThrownBy(() -> unknown.commit(files("lost"), context(base, "lost")))
+        assertThatThrownBy(() -> commit(base, "lost"))
                 .isExactlyInstanceOf(IOException.class)
                 .hasCauseInstanceOf(CommitStateUnknownException.class);
         table.refresh();
         assertThat(table.currentSnapshot().addedDataFiles(table.io()))
                 .extracting(DataFile::location)
                 .containsExactly("/lost.parquet");
-        assertThat(committer.getMissingLakeSnapshot(base).getSnapshotProperties())
-                .containsEntry(FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY, "lost");
-        assertThat(table.refs().get(REGISTERED_TAG).snapshotId()).isEqualTo(base);
+        assertRecovered(base, "lost");
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(head());
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testExpireByTablePropertiesAndProtectRegisteredSnapshot(boolean autoExpire)
-            throws IOException {
-        table.updateProperties()
-                .set(TableProperties.MAX_SNAPSHOT_AGE_MS, "0")
-                .set(TableProperties.MAX_REF_AGE_MS, "0")
-                .commit();
-        committer = new IcebergLakeCommitter(catalog, table, true, autoExpire);
+    void testTagProtectsLatestFlussSnapshotFromExpiry(boolean deletionVectors) throws IOException {
+        committer = new IcebergLakeCommitter(catalog, table, deletionVectors);
         long first = commit(EMPTY_LAKE, "first");
-        assertThat(table.refs()).doesNotContainKey(REGISTERED_TAG);
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(first);
         long second = commit(first, "second");
-        assertThat(table.refs().get(REGISTERED_TAG).snapshotId()).isEqualTo(first);
-        waitUntil(
-                () -> System.currentTimeMillis() > table.snapshot(second).timestampMillis(),
-                Duration.ofSeconds(5),
-                "The registered snapshot must be old enough for expiry");
-        long third = commit(second, "third");
-        assertThat(table.snapshots()).hasSize(autoExpire ? 2 : 3);
+
+        // Move the Iceberg head so only the tag protects the latest Fluss snapshot.
+        table.rewriteManifests().clusterBy(data -> 0).commit();
+        assertThat(head()).isNotEqualTo(second);
+        table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).commit();
+        assertThat(table.snapshot(first)).isNull();
         assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(second);
         assertThat(table.refs().get(REGISTERED_TAG).maxRefAgeMs()).isEqualTo(Long.MAX_VALUE);
-        assertThat(committer.getMissingLakeSnapshot(second).getLakeSnapshotId()).isEqualTo(third);
+        assertThat(committer.getMissingLakeSnapshot(first).getLakeSnapshotId()).isEqualTo(second);
     }
 
-    @Test
-    void testExpiryFailureDoesNotRejectCommittedRound() throws IOException {
-        table.updateProperties().set(TableProperties.GC_ENABLED, "false").commit();
-        committer = new IcebergLakeCommitter(catalog, table, true, true);
-        long committed = commit(EMPTY_LAKE, "first");
-        assertThat(committer.getMissingLakeSnapshot(null).getLakeSnapshotId()).isEqualTo(committed);
+    private Set<String> manifestPaths(Snapshot snapshot) {
+        Set<String> paths = new HashSet<>();
+        paths.add(snapshot.manifestListLocation());
+        snapshot.allManifests(table.io()).forEach(manifest -> paths.add(manifest.path()));
+        return paths;
+    }
+
+    private void assertRecovered(@Nullable Long registered, String manifest) throws IOException {
+        CommittedLakeSnapshot missing = committer.getMissingLakeSnapshot(registered);
+        assertThat(missing).isNotNull();
+        assertThat(missing.getLakeSnapshotId()).isEqualTo(head());
+        assertThat(missing.getSnapshotProperties())
+                .containsEntry("fluss-position-index-manifest", manifest);
     }
 
     private void assertStopped(long registered) {
@@ -331,7 +365,9 @@ class IcebergLakeCommitterDvTest {
 
     private static CommitContext context(long base, String name) {
         return new CommitContext(
-                singletonMap(FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY, name), emptyMap(), base);
+                singletonMap(FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY, name),
+                emptyMap(),
+                base);
     }
 
     private static IcebergCommittable files(String name) {
@@ -363,6 +399,6 @@ class IcebergLakeCommitterDvTest {
     private IcebergLakeCommitter interceptCommit(
             boolean deletionVectors, BiConsumer<Snapshot, Runnable> interceptor) {
         Table writer = IcebergTestUtils.interceptCommit(catalog.loadTable(ID), interceptor);
-        return new IcebergLakeCommitter(catalog, writer, deletionVectors, false);
+        return new IcebergLakeCommitter(catalog, writer, deletionVectors);
     }
 }

@@ -20,7 +20,10 @@ package org.apache.fluss.lake.committer;
 import org.apache.fluss.annotation.PublicEvolving;
 
 /**
- * The lake moved off the base snapshot used to compute the round's row positions.
+ * Thrown when the base snapshot is no longer valid for the current tiering round.
+ *
+ * <p>For tables with deletion vectors, replan the round before retrying because a file rewrite may
+ * have changed row positions.
  *
  * @since 1.1
  */
