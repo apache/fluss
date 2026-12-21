@@ -77,6 +77,7 @@ import static org.apache.fluss.client.table.writer.MultiTableWriteRecord.forAppe
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeMetadataRequest;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -257,7 +258,8 @@ class PartitionBucketCountRescaleITCase extends ClientToServerITCaseBase {
         createPartitionedTable(path, logSchema());
         List<PartitionInfo> partitions = setupOldNewPartitions(path);
         long tableId = admin.getTableInfo(path).get().getTableId();
-        assertCoordinatorPartitionCounts(tableId, partitions);
+        // The ZooKeeper registration can be visible before the coordinator processes it.
+        retry(Duration.ofSeconds(30), () -> assertCoordinatorPartitionCounts(tableId, partitions));
         FLUSS_CLUSTER_EXTENSION.stopCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
         FLUSS_CLUSTER_EXTENSION.waitUntilAllGatewayHasSameMetadata();
