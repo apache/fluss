@@ -245,15 +245,12 @@ pub(crate) fn native_time(bytes: &[u8]) -> Option<(i64, i32)> {
     }
 }
 
-pub(super) fn visit<'a>(
+/// Validate a scalar or just the index of a container, without reading its children.
+pub(super) fn inspect<'a>(
     md: &VariantMetadata<'_>,
     bytes: &'a [u8],
-    depth: usize,
     action: &mut Action<'_>,
 ) -> Result<Option<Container<'a>>> {
-    if depth > 128 {
-        return Err(invalid("VARIANT nesting exceeds 128 levels"));
-    }
     let kind = bytes.first().ok_or_else(truncated)? & 3;
     if kind < 2 {
         check_scalar_size(bytes)?;
@@ -272,19 +269,11 @@ pub(super) fn visit<'a>(
         return Ok(None);
     }
     let mut container = Container::new(bytes)?;
-    let object = kind == 2;
-    if let Action::Json(out) = action {
-        out.push(if object { b'{' } else { b'[' });
-    }
-    let mut previous: Option<&str> = None;
-    let (mut utf8, mut utf16) = (true, true);
-    for i in 0..container.len() {
-        if let Action::Json(out) = action {
-            if i != 0 {
-                out.push(b',');
-            }
-        }
-        if object {
+    if container.is_object() {
+        // Binary search needs a consistent ordering, even for an untrusted raw view.
+        let mut previous: Option<&str> = None;
+        let (mut utf8, mut utf16) = (true, true);
+        for i in 0..container.len() {
             let name = container.name(md, i)?;
             if let Some(prev) = previous {
                 utf8 &= prev < name;
@@ -296,16 +285,54 @@ pub(super) fn visit<'a>(
                 }
             }
             previous = Some(name);
-            if let Action::Json(out) = action {
-                serde_json::to_writer(&mut **out, name).map_err(invalid)?;
-                out.push(b':');
+        }
+        container.utf16 = !utf8;
+    }
+    Ok(Some(container))
+}
+
+// Java can write deep values. Keep one cursor per open container instead of
+// recursing on the thread stack or allocating an entry for every sibling.
+pub(super) fn visit<'a>(
+    md: &VariantMetadata<'_>,
+    bytes: &'a [u8],
+    action: &mut Action<'_>,
+) -> Result<Option<Container<'a>>> {
+    let Some(mut current) = inspect(md, bytes, action)? else {
+        return Ok(None);
+    };
+    let mut parents = Vec::new();
+    let mut index = 0;
+    loop {
+        if let Action::Json(out) = action {
+            if index == 0 {
+                out.push(if current.is_object() { b'{' } else { b'[' });
+            }
+            if index == current.len() {
+                out.push(if current.is_object() { b'}' } else { b']' });
+            } else {
+                if index != 0 {
+                    out.push(b',');
+                }
+                if current.is_object() {
+                    serde_json::to_writer(&mut **out, current.name(md, index)?).map_err(invalid)?;
+                    out.push(b':');
+                }
             }
         }
-        visit(md, container.child(i), depth + 1, action)?;
+        if index == current.len() {
+            let Some(parent) = parents.pop() else {
+                return Ok(Some(current));
+            };
+            (current, index) = parent;
+            continue;
+        }
+        let child = current.child(index);
+        index += 1;
+        if let Some(nested) = inspect(md, child, action)? {
+            parents.push((current, index));
+            current = nested;
+            index = 0;
+        }
     }
-    if let Action::Json(out) = action {
-        out.push(if object { b'}' } else { b']' });
-    }
-    container.utf16 = !utf8;
-    Ok(Some(container))
 }

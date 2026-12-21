@@ -854,13 +854,17 @@ scan.ProjectByName({"id", "v:x", "v:x::INT"});
 ```
 
 To select the field even if the table has a column named `v:x`, use
-`ProjectFields`. Select duplicate output names by position.
+`CreateLogScannerWithFields` on a scan without `ProjectByName` or
+`ProjectByIndex`. The selection applies only to the new scanner. Access
+fields with duplicate output names by position.
 
 ```cpp
 using fluss::ScanProjection;
-scan.ProjectFields({ScanProjection::Column("id"),
-                    ScanProjection::VariantField("v", "x"),
-                    ScanProjection::VariantField("v", "x", fluss::DataType::Int())});
+fluss::LogScanner scanner;
+auto result = table.NewScan().CreateLogScannerWithFields(
+    {ScanProjection::Column("id"), ScanProjection::VariantField("v", "x"),
+     ScanProjection::VariantField("v", "x", fluss::DataType::Int())},
+    scanner);
 ```
 
 Use `CreateLogScanner` for top-level field projections. Literal column names

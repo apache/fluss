@@ -2013,6 +2013,36 @@ TEST(VariantViewTest, DistinguishesInvalidInputFromMissingField) {
     EXPECT_FALSE(valid.View().GetField("missing"));
 }
 
+TEST_F(LogTableTest, ExplicitFieldsApplyOnlyToTheNewScanner) {
+    using fluss::ScanProjection;
+    fluss::TablePath path("fluss", "test_variant_scanner_fields");
+    auto schema = fluss::Schema::NewBuilder()
+                      .AddColumn("v", DataType::Variant())
+                      .AddColumn("v:x", DataType::Int())
+                      .Build();
+    auto descriptor = fluss::TableDescriptor::NewBuilder()
+                          .SetSchema(schema)
+                          .SetBucketCount(1)
+                          .SetProperty("table.replication.factor", "1")
+                          .Build();
+    fluss_test::CreateTable(admin(), path, descriptor);
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    auto scan = table.NewScan();
+    const std::vector<ScanProjection> fields = {ScanProjection::Column("v:x"),
+                                                ScanProjection::VariantField("v", "x")};
+    fluss::LogScanner scanner;
+    EXPECT_FALSE(scan.CreateLogScannerWithFields({}, scanner).Ok());
+    ASSERT_OK(scan.CreateLogScannerWithFields(fields, scanner));
+    fluss::RecordBatchLogScanner batch;
+    ASSERT_OK(scan.CreateRecordBatchLogScanner(batch));
+    scan.ProjectByName({"v:x"});
+    fluss::LogScanner other;
+    EXPECT_FALSE(scan.CreateLogScannerWithFields(fields, other).Ok());
+    ASSERT_OK(scan.CreateLogScanner(other));
+    ASSERT_OK(admin().DropTable(path, false));
+}
+
 TEST_F(LogTableTest, NestedVariantAllowsScansButRejectsWrites) {
     fluss::TablePath path("fluss", "test_nested_variant_read_only");
     auto schema = fluss::Schema::NewBuilder()

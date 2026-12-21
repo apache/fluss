@@ -54,13 +54,19 @@ pub(crate) struct VariantRef<'a> {
 impl<'a> VariantRef<'a> {
     pub(crate) fn new(metadata: &'a [u8], bytes: &'a [u8]) -> Result<Self> {
         let md = dictionary(metadata, bytes)?;
-        let root = visit(&md, bytes, 0, &mut Action::Read)?;
+        let root = binary::inspect(&md, bytes, &mut Action::Read)?;
         Ok(Self { metadata, md, root })
     }
 
     pub(crate) fn field(&self, name: &str) -> Result<Option<&'a [u8]>> {
         match &self.root {
-            Some(obj) if obj.is_object() => obj.field(&self.md, name),
+            Some(obj) if obj.is_object() => {
+                let child = obj.field(&self.md, name)?;
+                if let Some(bytes) = child {
+                    visit(&self.md, bytes, &mut Action::Read)?;
+                }
+                Ok(child)
+            }
             _ => Ok(None),
         }
     }
@@ -111,7 +117,8 @@ fn dictionary<'a>(metadata: &'a [u8], value: &[u8]) -> Result<VariantMetadata<'a
 impl<'a> Variant<'a> {
     /// Validate and borrow the Parquet Variant dictionary and value buffers.
     pub fn new(metadata: &'a [u8], value: &'a [u8]) -> Result<Self> {
-        VariantRef::new(metadata, value)?;
+        let md = dictionary(metadata, value)?;
+        visit(&md, value, &mut Action::Read)?;
         Ok(Self {
             metadata: metadata.into(),
             value: value.into(),
@@ -127,7 +134,7 @@ impl<'a> Variant<'a> {
 
     pub(crate) fn validate_for_write(&self) -> Result<()> {
         let md = dictionary(&self.metadata, &self.value)?;
-        visit(&md, &self.value, 0, &mut Action::Write)?;
+        visit(&md, &self.value, &mut Action::Write)?;
         Ok(())
     }
 
@@ -175,7 +182,7 @@ impl<'a> Variant<'a> {
     pub fn to_json(&self) -> Result<String> {
         let mut out = Vec::new();
         let md = dictionary(&self.metadata, &self.value)?;
-        visit(&md, &self.value, 0, &mut Action::Json(&mut out))?;
+        visit(&md, &self.value, &mut Action::Json(&mut out))?;
         String::from_utf8(out).map_err(invalid)
     }
 
@@ -192,12 +199,14 @@ impl<'a> Variant<'a> {
 
     /// Return None for a non-array or an index outside the array.
     pub fn get_element(&self, index: usize) -> Result<Option<Variant<'_>>> {
-        let view = VariantRef::new(&self.metadata, &self.value)?;
-        Ok(view
-            .root
-            .as_ref()
+        let md = dictionary(&self.metadata, &self.value)?;
+        let root = visit(&md, &self.value, &mut Action::Read)?;
+        Ok(root
             .filter(|a| !a.is_object() && index < a.len())
-            .map(|a| view.child(a.child(index))))
+            .map(|a| Variant {
+                metadata: self.metadata.as_ref().into(),
+                value: a.child(index).into(),
+            }))
     }
 }
 
@@ -354,6 +363,40 @@ fn number(text: &str) -> Result<Value<'static, 'static>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_siblings_do_not_block_field_lookup_or_full_decoding() -> Result<()> {
+        // {"a": [[[...1...]]], "x": 7} with two-byte offsets.
+        let md = [17, 2, 0, 1, 2, b'a', b'x'];
+        let mut array = vec![12, 1];
+        for _ in 0..150 {
+            let len = array.len() as u16;
+            array.splice(..0, [7, 1, 0, 0, len as u8, (len >> 8) as u8]);
+        }
+        let mut bytes = vec![6, 2, 0, 1, 0, 0];
+        bytes.extend_from_slice(&(array.len() as u16).to_le_bytes());
+        bytes.extend_from_slice(&((array.len() + 2) as u16).to_le_bytes());
+        bytes.extend_from_slice(&array);
+        bytes.extend_from_slice(&[12, 7]);
+
+        let value = Variant::new(&md, &bytes)?;
+        assert_eq!(value.get_field("x")?.unwrap().value.as_ref(), &[12, 7]);
+        let json = format!(r#"{{"a":{}1{},"x":7}}"#, "[".repeat(150), "]".repeat(150));
+        assert_eq!(value.to_json()?, json);
+        assert_eq!(Variant::from_bytes(&value.to_bytes()?)?, value);
+
+        // Corrupt only the innermost scalar. Reading x must not descend into a.
+        let leaf = bytes.len() - 4;
+        bytes[leaf] = 20;
+        let view = Variant {
+            metadata: md.as_slice().into(),
+            value: bytes.as_slice().into(),
+        };
+        assert_eq!(view.get_field("x")?.unwrap().value.as_ref(), &[12, 7]);
+        assert!(view.get_field("a").is_err());
+        assert!(Variant::new(&md, &bytes).is_err());
+        Ok(())
+    }
 
     #[test]
     fn invalid_view_is_not_a_missing_child() {

@@ -1483,17 +1483,12 @@ Result TableLookup::CreateLookuper(Lookuper& out) {
 TableScan::TableScan(ffi::Table* table) noexcept : table_(table) {}
 
 TableScan& TableScan::ProjectByIndex(std::vector<size_t> column_indices) {
-    projection_ = std::move(column_indices);
+    projection_ = Projection{std::move(column_indices), {}};
     return *this;
 }
 
 TableScan& TableScan::ProjectByName(std::vector<std::string> column_names) {
-    projection_ = std::move(column_names);
-    return *this;
-}
-
-TableScan& TableScan::ProjectFields(std::vector<ScanProjection> selections) {
-    projection_ = std::move(selections);
+    projection_ = Projection{{}, std::move(column_names)};
     return *this;
 }
 
@@ -1502,39 +1497,30 @@ TableScan& TableScan::Filter(Predicate predicate) {
     return *this;
 }
 
-// Limit and UnionRead accept only whole columns, including literal names with colons.
-std::vector<std::string_view> TableScan::ProjectionNames() const {
-    std::vector<std::string_view> names;
-    if (auto columns = std::get_if<std::vector<std::string>>(&projection_)) {
-        names.assign(columns->begin(), columns->end());
-    } else if (auto fields = std::get_if<std::vector<ScanProjection>>(&projection_)) {
-        for (const auto& selection : *fields) {
-            if (selection.field_)
-                throw std::invalid_argument("VARIANT field projection requires CreateLogScanner");
-            names.push_back(selection.column_);
-        }
-    }
-    return names;
-}
-
 std::vector<size_t> TableScan::ResolveProjection() const {
-    if (std::holds_alternative<std::monostate>(projection_)) return {};
-    if (auto indices = std::get_if<std::vector<size_t>>(&projection_)) {
-        if (indices->empty()) throw std::invalid_argument("Scanner projection cannot be empty");
-        return *indices;
+    if (!projection_) return {};
+    if (projection_->names.empty()) {
+        if (projection_->indices.empty()) {
+            throw std::invalid_argument("Scanner projection cannot be empty");
+        }
+        return projection_->indices;
     }
-    auto names = ProjectionNames();
-    if (names.empty()) throw std::invalid_argument("Scanner projection cannot be empty");
-    auto info = table_->get_table_info_from_table();
-    const auto& columns = info.schema.columns;
+    auto ffi_info = table_->get_table_info_from_table();
+    const auto& columns = ffi_info.schema.columns;
+
     std::vector<size_t> indices;
-    for (auto name : names) {
-        auto it = std::find_if(columns.begin(), columns.end(), [name](const auto& col) {
-            return std::string_view(col.name.data(), col.name.size()) == name;
-        });
-        if (it == columns.end())
-            throw std::runtime_error("Column '" + std::string(name) + "' not found");
-        indices.push_back(it - columns.begin());
+    for (const auto& name : projection_->names) {
+        bool found = false;
+        for (size_t i = 0; i < columns.size(); ++i) {
+            if (std::string(columns[i].name) == name) {
+                indices.push_back(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            throw std::runtime_error("Column '" + name + "' not found");
+        }
     }
     return indices;
 }
@@ -1548,6 +1534,23 @@ Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group, LogScanner
 Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group,
                                    const ConsumerOffsetOptions& options, LogScanner& out) {
     return DoCreateScanner(out, false, &group, options);
+}
+
+Result TableScan::CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                             LogScanner& out) {
+    return DoCreateScanner(out, false, nullptr, {}, &fields);
+}
+
+Result TableScan::CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                             const ConsumerGroupOptions& group, LogScanner& out) {
+    return DoCreateScanner(out, false, &group, {}, &fields);
+}
+
+Result TableScan::CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                             const ConsumerGroupOptions& group,
+                                             const ConsumerOffsetOptions& options,
+                                             LogScanner& out) {
+    return DoCreateScanner(out, false, &group, options, &fields);
 }
 
 Result TableScan::CreateRecordBatchLogScanner(RecordBatchLogScanner& out) {
@@ -1625,7 +1628,8 @@ TableScan::EncodedPredicate TableScan::EncodePredicate() const {
 
 Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
                                   const ConsumerGroupOptions* group,
-                                  const ConsumerOffsetOptions& options) {
+                                  const ConsumerOffsetOptions& options,
+                                  const std::vector<ScanProjection>* selections) {
     if (table_ == nullptr) {
         return utils::make_client_error("Table not available");
     }
@@ -1638,7 +1642,10 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
         rust::Vec<size_t> rust_indices;
         rust::Vec<rust::String> names;
         rust::Vec<ffi::FfiScanProjection> fields;
-        if (auto selections = std::get_if<std::vector<ScanProjection>>(&projection_)) {
+        if (selections) {
+            if (projection_)
+                throw std::invalid_argument(
+                    "Cannot combine explicit fields with ProjectByName or ProjectByIndex");
             if (selections->empty())
                 throw std::invalid_argument("Scanner projection cannot be empty");
             for (const auto& selection : *selections) {
@@ -1649,9 +1656,8 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
                 if (selection.target_) utils::data_type_to_nodes(*selection.target_, "", f.target);
                 fields.push_back(std::move(f));
             }
-        } else if (auto columns = std::get_if<std::vector<std::string>>(&projection_)) {
-            if (columns->empty()) throw std::invalid_argument("Scanner projection cannot be empty");
-            for (const auto& name : *columns) {
+        } else if (projection_ && !projection_->names.empty()) {
+            for (const auto& name : projection_->names) {
                 names.push_back(rust::String(name));
             }
         } else {
@@ -2796,16 +2802,14 @@ Result TableScan::OpenUnionReader(const std::vector<uint8_t>& ctx, bool streamin
             "Bootstrap concurrency and discovery interval must be positive");
     opts.bootstrap_concurrency = options.bootstrap_concurrency.value_or(0);
     opts.discovery_interval_ms = options.partition_discovery_interval_ms.value_or(0);
-    opts.has_projection = !std::holds_alternative<std::monostate>(projection_);
+    opts.has_projection = projection_.has_value();
     try {
         for (const auto& token : completed_tasks)
             opts.completed_tasks.push_back(rust::String(token));
         opts.predicate = EncodePredicate().nodes;
-        if (auto indices = std::get_if<std::vector<size_t>>(&projection_)) {
-            for (auto index : *indices) opts.projection.push_back(index);
-        } else {
-            for (auto name : ProjectionNames())
-                opts.names.push_back(rust::String(name.data(), name.size()));
+        if (projection_) {
+            for (auto index : projection_->indices) opts.projection.push_back(index);
+            for (const auto& name : projection_->names) opts.names.push_back(rust::String(name));
         }
         for (const auto& [k, v] : options.catalog_properties)
             opts.properties.push_back({rust::String(k), rust::String(v)});

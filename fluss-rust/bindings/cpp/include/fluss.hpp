@@ -33,7 +33,6 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <variant>
 #include <vector>
 
 // Forward declare Arrow classes to avoid including heavy Arrow headers in header
@@ -2178,8 +2177,6 @@ class TableScan {
     TableScan& ProjectByIndex(std::vector<size_t> column_indices);
     /// Replaces the projection by name, with the same empty-list semantics as ProjectByIndex.
     TableScan& ProjectByName(std::vector<std::string> column_names);
-    /// Field selections require CreateLogScanner. Use indexes for duplicate output names.
-    TableScan& ProjectFields(std::vector<ScanProjection> selections);
 
     /// Replaces the scan predicate. Use Filter(a.And(b)) to require both conditions.
     /// Arrow log scans may return non-matching rows; UnionRead returns exact matches.
@@ -2199,6 +2196,16 @@ class TableScan {
     Result CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out);
     Result CreateLogScanner(const ConsumerGroupOptions& group, const ConsumerOffsetOptions& options,
                             LogScanner& out);
+
+    /// Select literal columns and VARIANT fields for this scanner only. The list must
+    /// be nonempty and cannot be combined with ProjectByName or ProjectByIndex.
+    /// Access duplicate output names by position.
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields, LogScanner& out);
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                      const ConsumerGroupOptions& group, LogScanner& out);
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                      const ConsumerGroupOptions& group,
+                                      const ConsumerOffsetOptions& options, LogScanner& out);
 
     /// Creates a batch-mode log scanner that yields Arrow record batches.
     ///
@@ -2255,15 +2262,17 @@ class TableScan {
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    using Projection = std::variant<std::monostate, std::vector<size_t>, std::vector<std::string>,
-                                    std::vector<ScanProjection>>;
-    std::vector<std::string_view> ProjectionNames() const;
+    struct Projection {
+        std::vector<size_t> indices;
+        std::vector<std::string> names;
+    };
     std::vector<size_t> ResolveProjection() const;
     Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group,
                                 const ConsumerOffsetOptions& options = {});
     Result DoCreateScanner(LogScanner& out, bool is_record_batch,
                            const ConsumerGroupOptions* group = nullptr,
-                           const ConsumerOffsetOptions& options = {});
+                           const ConsumerOffsetOptions& options = {},
+                           const std::vector<ScanProjection>* selections = nullptr);
     struct EncodedPredicate;
     EncodedPredicate EncodePredicate() const;
 #ifdef FLUSS_ENABLE_UNION_READ
@@ -2273,7 +2282,7 @@ class TableScan {
 #endif
 
     ffi::Table* table_{nullptr};
-    Projection projection_;
+    std::optional<Projection> projection_;
     std::optional<Predicate> predicate_;
     std::optional<int32_t> limit_;
 };
