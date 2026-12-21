@@ -129,11 +129,7 @@ final class ZkIndexOperations {
                                     tombstone.data().withDeletedPartition(partitionId)),
                             tombstone.zkVersion());
             try {
-                CuratorOp deletePartition =
-                        zkClient.transactionOp()
-                                .delete()
-                                .withVersion(partition.zkVersion())
-                                .forPath(partitionPath);
+                CuratorOp deletePartition = zkOp.deleteOp(partitionPath, partition.zkVersion());
                 zkClient.transaction().forOperations(updateTombstone, deletePartition);
                 return true;
             } catch (KeeperException e) {
