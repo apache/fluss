@@ -154,6 +154,7 @@ defmodule Fluss.Native do
 
   # Constants
   def earliest_offset, do: :erlang.nif_error(:nif_not_loaded)
+  def latest_offset, do: :erlang.nif_error(:nif_not_loaded)
 
   @doc false
   def await_nif(ref) do

@@ -39,6 +39,10 @@ defmodule Fluss.LogScannerTest do
            "expected the partition id"},
           {fn -> LogScanner.subscribe_partition_buckets(@scanner, %{0 => 0}) end,
            "expected a {partition_id, bucket} key"},
+          {fn ->
+             bucket = %Fluss.TableBucket{table_id: 1, partition_id: nil, bucket_id: 0}
+             LogScanner.subscribe_partition_buckets(@scanner, %{bucket => 0})
+           end, "expected the partition id"},
           {fn -> LogScanner.subscribe_partition_buckets(@scanner, %{{1, -1} => 0}) end,
            "expected the bucket"},
           {fn -> LogScanner.unsubscribe(@scanner, nil) end, "expected the bucket"},

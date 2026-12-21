@@ -341,13 +341,8 @@ defmodule Fluss.Integration.LogTableTest do
 
       assert Enum.all?(buckets, &match?(%Fluss.TableBucket{partition_id: nil}, &1))
 
-      # Resuming from next_offsets returns nothing new.
-      next_offsets =
-        for s <- scan_records,
-            {bucket, offset} <- s.next_offsets,
-            into: %{},
-            do: {bucket.bucket_id, offset}
-
+      # Resuming from next_offsets, passed as is, returns nothing new.
+      next_offsets = Enum.reduce(scan_records, %{}, &Map.merge(&2, &1.next_offsets))
       assert next_offsets |> Map.values() |> Enum.sum() == 9
 
       resumed = Fluss.LogScanner.new!(table)
@@ -441,8 +436,16 @@ defmodule Fluss.Integration.LogTableTest do
       offsets = Map.new(partition_ids, fn {_name, id} -> {{id, 0}, Fluss.earliest_offset()} end)
       :ok = Fluss.LogScanner.subscribe_partition_buckets(scanner, offsets)
 
+      scan_records = poll_scan_records(scanner, 3)
+
+      # Partition buckets from next_offsets are accepted as keys.
+      next_offsets = Enum.reduce(scan_records, %{}, &Map.merge(&2, &1.next_offsets))
+
+      :ok =
+        Fluss.LogScanner.subscribe_partition_buckets(Fluss.LogScanner.new!(table), next_offsets)
+
       ids_by_partition =
-        for s <- poll_scan_records(scanner, 3),
+        for s <- scan_records,
             {bucket, rows} <- s.records,
             row <- rows,
             reduce: %{} do
@@ -552,6 +555,33 @@ defmodule Fluss.Integration.LogTableTest do
       assert length(records) == 2
 
       ids = records |> Enum.map(fn r -> r[:row][:id] end) |> Enum.sort()
+      assert ids == [4, 5]
+
+      cleanup_table(admin, table_name)
+    end
+
+    test "subscribe from the latest offset reads only later records", %{conn: conn, admin: admin} do
+      table_name = "ex_test_scan_latest_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema(), bucket_count: 1)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      writer = Fluss.AppendWriter.new!(table)
+      for i <- 1..3, do: {:ok, _} = Fluss.AppendWriter.append(writer, [i, "old"])
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.latest_offset())
+
+      # The first poll resolves "latest" to the end of the log.
+      {:ok, ref} = Fluss.LogScanner.poll(scanner, 1_000)
+      assert_receive {:fluss_records, ^ref, _}, 5_000
+
+      for i <- 4..5, do: {:ok, _} = Fluss.AppendWriter.append(writer, [i, "new"])
+      :ok = Fluss.AppendWriter.flush(writer)
+
+      ids = scanner |> poll_records(2) |> Enum.map(& &1.row.id) |> Enum.sort()
       assert ids == [4, 5]
 
       cleanup_table(admin, table_name)

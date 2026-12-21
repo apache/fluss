@@ -48,5 +48,12 @@ defmodule Fluss do
 
   alias Fluss.Native
 
+  @doc "Subscription offset for the start of a bucket's log."
   def earliest_offset, do: Native.earliest_offset()
+
+  @doc """
+  Subscription offset for the end of a bucket's log, resolved when the scanner next polls:
+  only rows written after that are read.
+  """
+  def latest_offset, do: Native.latest_offset()
 end

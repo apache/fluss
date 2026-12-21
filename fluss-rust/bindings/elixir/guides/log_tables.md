@@ -49,7 +49,7 @@ defmodule MyApp.EventsConsumer do
     scanner = Fluss.LogScanner.new!(table)
     buckets = Map.new(0..(info.num_buckets - 1), &{&1, Fluss.earliest_offset()})
     :ok = Fluss.LogScanner.subscribe_buckets(scanner, buckets)
-    {:ok, poll(scanner)}
+    {:ok, poll(%{scanner: scanner, offsets: buckets})}
   end
 
   @impl true
@@ -58,7 +58,8 @@ defmodule MyApp.EventsConsumer do
       IO.inspect(record.row)
     end
 
-    {:noreply, poll(state.scanner)}
+    # A poll only reports the buckets it read: merge, don't replace.
+    {:noreply, poll(%{state | offsets: Map.merge(state.offsets, scan_records.next_offsets)})}
   end
 
   def handle_info({:fluss_poll_error, ref, error}, %{ref: ref} = state) do
@@ -68,17 +69,17 @@ defmodule MyApp.EventsConsumer do
     {:noreply, state}
   end
 
-  def handle_info(:poll, state), do: {:noreply, poll(state.scanner)}
+  def handle_info(:poll, state), do: {:noreply, poll(state)}
 
-  defp poll(scanner) do
-    {:ok, ref} = Fluss.LogScanner.poll(scanner, 1_000)
-    %{scanner: scanner, ref: ref}
+  defp poll(state) do
+    {:ok, ref} = Fluss.LogScanner.poll(state.scanner, 1_000)
+    Map.put(state, :ref, ref)
   end
 end
 ```
 
-Poll again only after the previous reply arrives. To restart where you left off, save
-`scan_records.next_offsets`.
+Poll again only after the previous reply arrives. To restart where you left off, save the
+merged offsets and pass them to `Fluss.LogScanner.subscribe_buckets/2`.
 
 ### Partitioned tables
 

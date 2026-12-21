@@ -20,7 +20,7 @@ use crate::async_nif;
 use crate::atoms::{self, NifFlussError, client_err, to_nif_err};
 use crate::row_convert;
 use crate::table::TableResource;
-use fluss::client::{EARLIEST_OFFSET, LogScanner};
+use fluss::client::{EARLIEST_OFFSET, LATEST_OFFSET, LogScanner};
 use fluss::error::Error;
 use fluss::metadata::{Column, TableBucket};
 use fluss::record::{ChangeType, ScanRecords};
@@ -345,4 +345,9 @@ fn encode_scan_records<'a>(
 #[rustler::nif]
 fn earliest_offset() -> i64 {
     EARLIEST_OFFSET
+}
+
+#[rustler::nif]
+fn latest_offset() -> i64 {
+    LATEST_OFFSET
 }

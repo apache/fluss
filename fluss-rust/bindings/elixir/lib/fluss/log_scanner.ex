@@ -80,8 +80,8 @@ defmodule Fluss.LogScanner do
   end
 
   @doc """
-  Subscribes to a bucket of a non-partitioned table, from `offset` or
-  `Fluss.earliest_offset/0`.
+  Subscribes to a bucket of a non-partitioned table, from `offset`,
+  `Fluss.earliest_offset/0` or `Fluss.latest_offset/0`.
   """
   @spec subscribe(t(), non_neg_integer(), integer()) :: :ok | {:error, Fluss.Error.t()}
   def subscribe(scanner, bucket, offset) do
@@ -95,13 +95,14 @@ defmodule Fluss.LogScanner do
 
   @doc """
   `subscribe/3` for several buckets: `%{bucket => offset}`, e.g. from
-  `Fluss.Admin.list_offsets/5`.
+  `Fluss.Admin.list_offsets/5`. Keys can also be `%Fluss.TableBucket{}`, so a saved
+  `next_offsets` can be passed as is.
   """
-  @spec subscribe_buckets(t(), %{non_neg_integer() => integer()}) ::
+  @spec subscribe_buckets(t(), %{(non_neg_integer() | Fluss.TableBucket.t()) => integer()}) ::
           :ok | {:error, Fluss.Error.t()}
   def subscribe_buckets(scanner, bucket_offsets) do
     bucket_offsets =
-      validate_offsets_map!(bucket_offsets, "%{bucket => offset}", &validate_bucket!/1)
+      validate_offsets_map!(bucket_offsets, "%{bucket => offset}", &validate_bucket_key!/1)
 
     scanner
     |> Native.log_scanner_subscribe_buckets(bucket_offsets)
@@ -124,17 +125,18 @@ defmodule Fluss.LogScanner do
   end
 
   @doc """
-  `subscribe_partition/4` for several buckets: `%{{partition_id, bucket} => offset}`.
+  `subscribe_partition/4` for several buckets: `%{{partition_id, bucket} => offset}`. Keys can
+  also be `%Fluss.TableBucket{}`, as in `next_offsets`.
   """
   @spec subscribe_partition_buckets(t(), %{
-          {integer(), non_neg_integer()} => integer()
+          ({integer(), non_neg_integer()} | Fluss.TableBucket.t()) => integer()
         }) :: :ok | {:error, Fluss.Error.t()}
   def subscribe_partition_buckets(scanner, partition_bucket_offsets) do
     partition_bucket_offsets =
       validate_offsets_map!(
         partition_bucket_offsets,
         "%{{partition_id, bucket} => offset}",
-        &validate_partition_bucket!/1
+        &validate_partition_bucket_key!/1
       )
 
     scanner
@@ -186,10 +188,17 @@ defmodule Fluss.LogScanner do
 
   defp validate_offset!(offset), do: validate_integer!(offset, @i64, "offset")
 
-  defp validate_partition_bucket!({partition_id, bucket}),
+  # A %Fluss.TableBucket{} key (e.g. from next_offsets) becomes the plain key.
+  defp validate_bucket_key!(%Fluss.TableBucket{bucket_id: bucket}), do: validate_bucket!(bucket)
+  defp validate_bucket_key!(bucket), do: validate_bucket!(bucket)
+
+  defp validate_partition_bucket_key!(%Fluss.TableBucket{partition_id: id, bucket_id: bucket}),
+    do: validate_partition_bucket_key!({id, bucket})
+
+  defp validate_partition_bucket_key!({partition_id, bucket}),
     do: {validate_partition_id!(partition_id), validate_bucket!(bucket)}
 
-  defp validate_partition_bucket!(key) do
+  defp validate_partition_bucket_key!(key) do
     raise ArgumentError, "expected a {partition_id, bucket} key, got: #{inspect(key)}"
   end
 

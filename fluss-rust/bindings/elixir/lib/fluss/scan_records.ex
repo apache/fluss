@@ -21,8 +21,9 @@ defmodule Fluss.ScanRecords do
 
     * `records` - each bucket's records, in offset order; `[]` if read with no rows. No order
       across buckets.
-    * `next_offsets` - per bucket, the offset to pass to `subscribe` to continue. Can be past
-      the last record's offset (skipped batches).
+    * `next_offsets` - per bucket this poll read, the offset to pass to `subscribe` to continue.
+      Can be past the last record's offset (skipped batches). Other subscribed buckets are
+      absent, so merge it into your saved offsets rather than replace them.
 
   Each record is a map with `:offset`, `:timestamp`, `:change_type` and `:row` (keyed by
   column name atoms).
@@ -35,7 +36,7 @@ defmodule Fluss.ScanRecords do
   @enforce_keys [:records, :next_offsets]
   defstruct [:records, :next_offsets]
 
-  @type record :: %{
+  @type scan_record :: %{
           offset: integer(),
           timestamp: integer(),
           change_type: :append_only | :insert | :update_before | :update_after | :delete,
@@ -43,7 +44,7 @@ defmodule Fluss.ScanRecords do
         }
 
   @type t :: %__MODULE__{
-          records: %{Fluss.TableBucket.t() => [record()]},
+          records: %{Fluss.TableBucket.t() => [scan_record()]},
           next_offsets: %{Fluss.TableBucket.t() => integer()}
         }
 end
