@@ -19,6 +19,7 @@ package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.CoordinatorEpochFencedException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
@@ -239,7 +240,27 @@ class MetadataManagerTest {
                                 metadataManager.dropIndexes(
                                         path, Arrays.asList("by_a", "by_a"), false, epoch))
                 .isInstanceOf(InvalidAlterTableException.class);
-        metadataManager.dropIndexes(path, Collections.singletonList("by_a"), false, epoch);
+        zookeeperClient.ensureEpochZnodeExists();
+        int stale = zookeeperClient.getCurrentEpoch().getCoordinatorEpochZkVersion();
+        zookeeperClient.fenceBecomeCoordinatorLeader("next");
+        assertThatThrownBy(
+                        () ->
+                                metadataManager.dropIndexes(
+                                        path, Collections.singletonList("by_a"), false, stale))
+                .isInstanceOf(CoordinatorEpochFencedException.class);
+
+        CompletableFuture<Void> start = new CompletableFuture<>();
+        Runnable dropIndex =
+                () ->
+                        metadataManager.dropIndexes(
+                                path, Collections.singletonList("by_a"), false, epoch);
+        CompletableFuture<Void> first = start.thenRunAsync(dropIndex);
+        CompletableFuture<Void> second = start.thenRunAsync(dropIndex);
+        start.complete(null);
+        assertThatThrownBy(() -> CompletableFuture.allOf(first, second).get(10, TimeUnit.SECONDS))
+                .hasCauseInstanceOf(InvalidAlterTableException.class);
+        assertThat(first.isCompletedExceptionally())
+                .isNotEqualTo(second.isCompletedExceptionally());
         TableInfo after = metadataManager.getTable(path);
         assertThat(after.getSchemaId()).isEqualTo(before.getSchemaId() + 1);
         assertThat(after.getSchema().getColumns()).isEqualTo(before.getSchema().getColumns());

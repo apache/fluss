@@ -85,6 +85,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Callable;
@@ -648,6 +649,16 @@ public class MetadataManager {
                 throw new InvalidAlterTableException("Duplicate index name: " + name);
             }
         }
+        inLock(
+                partitionRegistrationLock,
+                () -> dropIndexesLocked(tablePath, names, ignoreIfNotExists, coordinatorZkVersion));
+    }
+
+    private void dropIndexesLocked(
+            TablePath tablePath,
+            Set<String> indexNames,
+            boolean ignoreIfNotExists,
+            int coordinatorZkVersion) {
         int attempt = 0;
         while (true) {
             try {
@@ -673,6 +684,8 @@ public class MetadataManager {
                                             () ->
                                                     new KeeperException.NoNodeException(
                                                             "Index " + name + " on " + tablePath));
+                    // The lock prevents local drop/recreate between reads. Reject stale
+                    // registrations from another coordinator epoch as well.
                     if (index.data().getMainTableId() != table.data().tableId) {
                         throw new InvalidAlterTableException(
                                 "Index '" + name + "' does not belong to table " + tablePath + ".");
@@ -683,7 +696,7 @@ public class MetadataManager {
                         tablePath,
                         table.zkVersion(),
                         current.getSchemaId() + 1,
-                        current.getSchema().withoutIndexes(names),
+                        current.getSchema().withoutIndexes(indexNames),
                         versions,
                         coordinatorZkVersion);
                 return;
@@ -720,6 +733,7 @@ public class MetadataManager {
             FlussPrincipal flussPrincipal)
             throws TableNotExistException, TableNotPartitionedException {
         int attempt = 0;
+        Long lakeSyncedTableId = null;
         try {
             while (true) {
                 TableInfo table = getTable(tablePath);
@@ -740,7 +754,11 @@ public class MetadataManager {
                                             .schema(newSchema)
                                             .build());
                     // Lake First: sync to Lake before updating Fluss schema
-                    syncSchemaChangesToLake(tablePath, table, schemaChanges, lakeCatalogContext);
+                    if (!Objects.equals(lakeSyncedTableId, table.getTableId())) {
+                        syncSchemaChangesToLake(
+                                tablePath, table, schemaChanges, lakeCatalogContext);
+                        lakeSyncedTableId = table.getTableId();
+                    }
 
                     // Update Fluss schema (ZK) after Lake sync succeeds
                     if (!newSchema.equals(table.getSchema())) {
