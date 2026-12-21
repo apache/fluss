@@ -22,8 +22,8 @@
 //! more columns.
 //!
 //! When projection is active, the schema is pinned at scanner creation time
-//! for output. Server-projected batches use the initial context; remote batches
-//! decode with their write-time schema and align to the projected output.
+//! for output. Server-projected batches contain only the selected fields that
+//! existed at write time, while remote batches contain the full write schema.
 //!
 //! When fixed-schema mode is active, batches are still decoded with their
 //! write-time schema and then aligned to the scanner creation schema.
@@ -138,18 +138,10 @@ impl ReadContextResolver {
     }
 
     /// Resolve the ReadContext for the given schema_id.
-    /// Returns the initial context for server-side projection.
     /// Returns None if the schema_id is not yet cached.
     pub fn resolve(&self, schema_id: i16, is_remote: bool) -> Option<Arc<ReadContext>> {
-        // Server-projected batches already have the requested columns.
-        let effective_id = if self.is_server_projected(is_remote) {
-            self.initial_schema_id
-        } else {
-            schema_id
-        };
-
         let guard = self.contexts.read();
-        guard.get(&effective_id).map(|ctx| {
+        guard.get(&schema_id).map(|ctx| {
             if is_remote {
                 Arc::clone(&ctx.remote)
             } else {
@@ -221,11 +213,18 @@ impl ReadContextResolver {
                 .with_fluss_row_type(output_row_type);
 
         if let Some((target_schema, _, schema_alignment)) = fixed_target {
-            local_context = local_context.with_target_schema_alignment(
-                target_schema.clone(),
-                Arc::clone(&schema_alignment),
-                false,
-            );
+            local_context = match &self.projected_fields {
+                Some(fields) => local_context.with_server_projection(
+                    target_schema.clone(),
+                    fields,
+                    &schema_alignment,
+                )?,
+                None => local_context.with_target_schema_alignment(
+                    target_schema.clone(),
+                    Arc::clone(&schema_alignment),
+                    false,
+                ),
+            };
             remote_context =
                 remote_context.with_target_schema_alignment(target_schema, schema_alignment, true);
         }
@@ -290,7 +289,7 @@ mod tests {
                 .with_fixed_schema(&schema);
 
         assert!(resolver.fixed_target.is_some());
-        assert!(resolver.resolve(0, false).is_some());
+        assert!(resolver.resolve(0, false).is_none());
         assert!(resolver.resolve(0, true).is_none());
         // A failed lookup must not install a context or prevent a later retry.
         assert!(resolver.fetch_and_register(0).await.is_err());
@@ -304,10 +303,10 @@ mod tests {
         );
         resolver.fetch_and_register(0).await?;
         assert!(Arc::ptr_eq(&remote, &resolver.resolve(0, true).unwrap()));
-        assert!(Arc::ptr_eq(
-            &resolver.resolve(0, false).unwrap(),
-            &resolver.resolve(1, false).unwrap()
-        ));
+        assert_eq!(
+            resolver.resolve(0, false).unwrap().target_schema(),
+            remote.target_schema()
+        );
         Ok(())
     }
 
