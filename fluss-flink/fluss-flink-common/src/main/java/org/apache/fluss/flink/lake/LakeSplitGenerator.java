@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.lake;
 
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
@@ -165,13 +166,6 @@ public class LakeSplitGenerator {
             if (flussPartition != null) {
                 // mean the partition also exist in fluss partition
                 int partitionBucketCount = flussPartition.getBucketCount();
-                Map<Integer, Long> bucketEndOffset =
-                        stoppingOffsetInitializer.getBucketOffsets(
-                                partitionName,
-                                IntStream.range(0, partitionBucketCount)
-                                        .boxed()
-                                        .collect(Collectors.toList()),
-                                bucketOffsetsRetriever);
                 splits.addAll(
                         generateSplit(
                                 lakeSplitsOfPartition,
@@ -179,8 +173,7 @@ public class LakeSplitGenerator {
                                 partitionName,
                                 partitionBucketCount,
                                 isLogTable,
-                                tableBucketSnapshotLogOffset,
-                                bucketEndOffset));
+                                tableBucketSnapshotLogOffset));
 
             } else if (groupHistoricalLakeSplits) {
                 // Expired business partitions still have data in the lake, but share the
@@ -214,13 +207,6 @@ public class LakeSplitGenerator {
             boolean historical =
                     groupHistoricalLakeSplits && HISTORICAL_PARTITION_VALUE.equals(partitionName);
             int partitionBucketCount = flussPartition.getBucketCount();
-            Map<Integer, Long> bucketEndOffset =
-                    stoppingOffsetInitializer.getBucketOffsets(
-                            partitionName,
-                            IntStream.range(0, partitionBucketCount)
-                                    .boxed()
-                                    .collect(Collectors.toList()),
-                            bucketOffsetsRetriever);
             splits.addAll(
                     generateSplit(
                             historical ? historicalLakeSplits : null,
@@ -230,8 +216,7 @@ public class LakeSplitGenerator {
                             isLogTable,
                             // Lake splits may be pruned while the partition still has tiered
                             // offsets.
-                            tableBucketSnapshotLogOffset,
-                            bucketEndOffset));
+                            tableBucketSnapshotLogOffset));
         }
         return splits;
     }
@@ -242,16 +227,22 @@ public class LakeSplitGenerator {
             @Nullable String partitionName,
             int numBuckets,
             boolean isLogTable,
-            Map<TableBucket, Long> tableBucketSnapshotLogOffset,
-            Map<Integer, Long> bucketEndOffset) {
+            Map<TableBucket, Long> tableBucketSnapshotLogOffset) {
+        OffsetInitializationContext offsetContext =
+                new OffsetInitializationContext(
+                        tableInfo.getTableId(),
+                        partitionId,
+                        partitionName,
+                        IntStream.range(0, numBuckets).boxed().collect(Collectors.toList()));
+        Map<Integer, Long> bucketEndOffset =
+                stoppingOffsetInitializer.getBucketOffsets(offsetContext, bucketOffsetsRetriever);
         List<SourceSplitBase> splits = new ArrayList<>();
         if (isLogTable) {
             if (lakeSplits != null) {
                 splits.addAll(toLakeSnapshotSplits(lakeSplits, partitionName, partitionId));
             }
             for (int bucket = 0; bucket < numBuckets; bucket++) {
-                TableBucket tableBucket =
-                        new TableBucket(tableInfo.getTableId(), partitionId, bucket);
+                TableBucket tableBucket = offsetContext.getTableBucket(bucket);
                 Long snapshotLogOffset = tableBucketSnapshotLogOffset.get(tableBucket);
                 Long stoppingOffset = bucketEndOffset.get(bucket);
                 if (snapshotLogOffset == null) {
@@ -301,8 +292,7 @@ public class LakeSplitGenerator {
                 }
             }
             for (int bucket = 0; bucket < numBuckets; bucket++) {
-                TableBucket tableBucket =
-                        new TableBucket(tableInfo.getTableId(), partitionId, bucket);
+                TableBucket tableBucket = offsetContext.getTableBucket(bucket);
                 Long snapshotLogOffset = tableBucketSnapshotLogOffset.get(tableBucket);
                 Long stoppingOffset = bucketEndOffset.get(bucket);
                 splits.add(
@@ -365,20 +355,7 @@ public class LakeSplitGenerator {
             @Nullable Map<Integer, List<LakeSplit>> lakeSplits,
             boolean isLogTable,
             Map<TableBucket, Long> tableBucketSnapshotLogOffset) {
-        // iterate all bucket
-        // assume bucket is from 0 to bucket count
-        Map<Integer, Long> bucketEndOffset =
-                stoppingOffsetInitializer.getBucketOffsets(
-                        null,
-                        IntStream.range(0, bucketCount).boxed().collect(Collectors.toList()),
-                        bucketOffsetsRetriever);
         return generateSplit(
-                lakeSplits,
-                null,
-                null,
-                bucketCount,
-                isLogTable,
-                tableBucketSnapshotLogOffset,
-                bucketEndOffset);
+                lakeSplits, null, null, bucketCount, isLogTable, tableBucketSnapshotLogOffset);
     }
 }

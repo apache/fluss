@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.source.enumerator;
 
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer.BucketOffsetsRetriever;
 import org.apache.fluss.client.metadata.KvSnapshots;
@@ -32,7 +33,6 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
@@ -127,14 +127,17 @@ final class FlussOnlyBatchSplitGenerator {
             }
         }
 
+        if (bucketsNeedInitOffset.isEmpty()) {
+            return splits;
+        }
+        OffsetInitializationContext offsetContext =
+                new OffsetInitializationContext(
+                        tableId, partitionId, partitionName, bucketsNeedInitOffset);
         Map<Integer, Long> stoppingOffsets =
-                bucketsNeedInitOffset.isEmpty()
-                        ? Collections.emptyMap()
-                        : stoppingOffsetsInitializer.getBucketOffsets(
-                                partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                stoppingOffsetsInitializer.getBucketOffsets(offsetContext, bucketOffsetsRetriever);
 
         for (Integer bucketId : bucketsNeedInitOffset) {
-            TableBucket tableBucket = new TableBucket(tableId, partitionId, bucketId);
+            TableBucket tableBucket = offsetContext.getTableBucket(bucketId);
             OptionalLong snapshotId = snapshots.getSnapshotId(bucketId);
             long batchSnapshotId = snapshotId.isPresent() ? snapshotId.getAsLong() : NO_SNAPSHOT_ID;
             long logStartingOffset;
@@ -184,12 +187,18 @@ final class FlussOnlyBatchSplitGenerator {
         }
 
         if (!bucketsNeedInitOffset.isEmpty()) {
+            OffsetInitializationContext offsetContext =
+                    new OffsetInitializationContext(
+                            tableInfo.getTableId(),
+                            partitionId,
+                            partitionName,
+                            bucketsNeedInitOffset);
             Map<Integer, Long> startingOffsets =
                     startingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                            offsetContext, bucketOffsetsRetriever);
             Map<Integer, Long> stoppingOffsets =
                     stoppingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                            offsetContext, bucketOffsetsRetriever);
             for (Integer bucketId : bucketsNeedInitOffset) {
                 Long startingOffset = startingOffsets.get(bucketId);
                 Long stoppingOffset = stoppingOffsets.get(bucketId);
@@ -203,7 +212,7 @@ final class FlussOnlyBatchSplitGenerator {
                         bucketId);
                 splits.add(
                         new LogSplit(
-                                new TableBucket(tableInfo.getTableId(), partitionId, bucketId),
+                                offsetContext.getTableBucket(bucketId),
                                 partitionName,
                                 startingOffset,
                                 stoppingOffset));

@@ -17,9 +17,6 @@
 
 package org.apache.fluss.client.initializer;
 
-import javax.annotation.Nullable;
-
-import java.util.Collection;
 import java.util.Map;
 
 /**
@@ -38,9 +35,8 @@ public class SnapshotOffsetsInitializer implements OffsetsInitializer {
      */
     @Override
     public Map<Integer, Long> getBucketOffsets(
-            @Nullable String partitionName,
-            Collection<Integer> buckets,
-            BucketOffsetsRetriever bucketOffsetsRetriever) {
-        return bucketOffsetsRetriever.earliestOffsets(partitionName, buckets);
+            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
+        return bucketOffsetsRetriever.earliestOffsets(
+                context.getPartitionName(), context.getBuckets());
     }
 }

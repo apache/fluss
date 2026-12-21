@@ -18,7 +18,7 @@
 package org.apache.fluss.spark.read
 
 import org.apache.fluss.client.admin.Admin
-import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
+import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetInitializationContext, OffsetsInitializer}
 import org.apache.fluss.client.metadata.{KvSnapshots, LakeSnapshot}
 import org.apache.fluss.client.table.scanner.log.LogScanner
 import org.apache.fluss.config.Configuration
@@ -211,13 +211,35 @@ abstract class AbstractSplitPlanner(
     }
   }
 
-  protected def getBucketOffsets(
-      initializer: OffsetsInitializer,
+  protected def logOffsetContexts(buckets: Seq[Int]): Seq[OffsetInitializationContext] = {
+    val tableId = tableInfo.getTableId
+    val bucketIds = buckets.map(Integer.valueOf).asJava
+    if (tableInfo.isPartitioned) {
+      partitionInfos.map {
+        partition =>
+          new OffsetInitializationContext(
+            tableId,
+            partition.getPartitionId,
+            partition.getPartitionName,
+            bucketIds)
+      }
+    } else {
+      Seq(new OffsetInitializationContext(tableId, null, null, bucketIds))
+    }
+  }
+
+  protected def getStoppingOffsets(
+      partitionId: java.lang.Long,
       partitionName: String,
       buckets: Seq[Int],
       bucketOffsetsRetriever: BucketOffsetsRetrieverImpl): Map[Int, Long] = {
-    initializer
-      .getBucketOffsets(partitionName, buckets.map(Integer.valueOf).asJava, bucketOffsetsRetriever)
+    val context = new OffsetInitializationContext(
+      tableInfo.getTableId,
+      partitionId,
+      partitionName,
+      buckets.map(Integer.valueOf).asJava)
+    stoppingOffsetsInitializer
+      .getBucketOffsets(context, bucketOffsetsRetriever)
       .asScala
       .map(e => (e._1.intValue(), Long2long(e._2)))
       .toMap
@@ -357,23 +379,21 @@ class AppendPlanner(
         .toSeq
     }
 
-    def createPartitions(
-        partitionId: Option[Long],
-        startBucketOffsets: Map[Integer, Long],
-        stoppingBucketOffsets: Map[Integer, Long]): Array[InputPartition] = {
+    def createPartitions(context: OffsetInitializationContext): Array[InputPartition] = {
+      val startBucketOffsets =
+        startOffsetsInitializer.getBucketOffsets(context, bucketOffsetsRetrieverImpl)
+      val stoppingBucketOffsets =
+        stoppingOffsetsInitializer.getBucketOffsets(context, bucketOffsetsRetrieverImpl)
       buckets.flatMap {
         bucketId =>
-          val (startOffset, stopOffset) =
-            (startBucketOffsets(bucketId), stoppingBucketOffsets(bucketId))
+          val startOffset = Long2long(startBucketOffsets.get(Integer.valueOf(bucketId)))
+          val stopOffset = Long2long(stoppingBucketOffsets.get(Integer.valueOf(bucketId)))
           if (startOffset >= stopOffset) {
             // Empty range (e.g. a time-range window with no data, or an empty bucket): emit no
             // partition so the append reader is not handed an invalid [start, start) range.
             Seq.empty[InputPartition]
           } else {
-            val tableBucket = partitionId match {
-              case Some(pid) => new TableBucket(tableInfo.getTableId, pid, bucketId)
-              case None => new TableBucket(tableInfo.getTableId, bucketId)
-            }
+            val tableBucket = context.getTableBucket(bucketId)
             maxRecordsPerPartition match {
               case Some(maxRecs) => splitOffsetRange(tableBucket, startOffset, stopOffset, maxRecs)
               case _ =>
@@ -383,46 +403,7 @@ class AppendPlanner(
       }.toArray
     }
 
-    if (tableInfo.isPartitioned) {
-      partitionInfos
-        .map {
-          partitionInfo =>
-            val partitionName = partitionInfo.getPartitionName
-            val startBucketOffsets = startOffsetsInitializer.getBucketOffsets(
-              partitionName,
-              buckets.map(Integer.valueOf).asJava,
-              bucketOffsetsRetrieverImpl)
-            val stoppingBucketOffsets = stoppingOffsetsInitializer.getBucketOffsets(
-              partitionName,
-              buckets.map(Integer.valueOf).asJava,
-              bucketOffsetsRetrieverImpl)
-            (
-              partitionInfo.getPartitionId,
-              startBucketOffsets.asScala.map(e => (e._1, Long2long(e._2))),
-              stoppingBucketOffsets.asScala.map(e => (e._1, Long2long(e._2))))
-        }
-        .flatMap {
-          case (partitionId, startBucketOffsets, stoppingBucketOffsets) =>
-            createPartitions(
-              Some(partitionId),
-              startBucketOffsets.toMap,
-              stoppingBucketOffsets.toMap)
-        }
-        .toArray
-    } else {
-      val startBucketOffsets = startOffsetsInitializer.getBucketOffsets(
-        null,
-        buckets.map(Integer.valueOf).asJava,
-        bucketOffsetsRetrieverImpl)
-      val stoppingBucketOffsets = stoppingOffsetsInitializer.getBucketOffsets(
-        null,
-        buckets.map(Integer.valueOf).asJava,
-        bucketOffsetsRetrieverImpl)
-      createPartitions(
-        None,
-        startBucketOffsets.asScala.map(e => (e._1, Long2long(e._2))).toMap,
-        stoppingBucketOffsets.asScala.map(e => (e._1, Long2long(e._2))).toMap)
-    }
+    logOffsetContexts(buckets).flatMap(context => createPartitions(context)).toArray
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -470,7 +451,7 @@ class AppendPlanner(
     val lakePartitions = createLakePartitions(lakeSplits, tableId, partitionId = None)
 
     val stoppingOffsets =
-      getBucketOffsets(stoppingOffsetsInitializer, null, buckets, bucketOffsetsRetriever)
+      getStoppingOffsets(null, null, buckets, bucketOffsetsRetriever)
     val logPartitions = buckets.flatMap {
       bucketId =>
         val tableBucket = new TableBucket(tableId, bucketId)
@@ -500,11 +481,8 @@ class AppendPlanner(
             val lakePartitions =
               createLakePartitions(splits.toSeq, tableId, Some(partitionId))
 
-            val stoppingOffsets = getBucketOffsets(
-              stoppingOffsetsInitializer,
-              partitionName,
-              buckets,
-              bucketOffsetsRetriever)
+            val stoppingOffsets =
+              getStoppingOffsets(partitionId, partitionName, buckets, bucketOffsetsRetriever)
             val logPartitions = buckets.flatMap {
               bucketId =>
                 val tableBucket = new TableBucket(tableId, partitionId, bucketId)
@@ -533,11 +511,8 @@ class AppendPlanner(
     // (which may only exist in remote storage by now).
     val flussOnlyPartitions = flussPartitionIdByName.flatMap {
       case (partitionName, partitionId) =>
-        val stoppingOffsets = getBucketOffsets(
-          stoppingOffsetsInitializer,
-          partitionName,
-          buckets,
-          bucketOffsetsRetriever)
+        val stoppingOffsets =
+          getStoppingOffsets(partitionId, partitionName, buckets, bucketOffsetsRetriever)
         buckets.flatMap {
           bucketId =>
             val tableBucket = new TableBucket(tableId, partitionId, bucketId)
@@ -684,12 +659,13 @@ class UpsertPlanner(
     val tableId = kvSnapshots.getTableId
     val partitionId = kvSnapshots.getPartitionId
     val bucketIds = kvSnapshots.getBucketIds
+    val context = new OffsetInitializationContext(tableId, partitionId, partitionName, bucketIds)
     val bucketIdToLogOffset =
-      stoppingOffsetsInitializer.getBucketOffsets(partitionName, bucketIds, bucketOffsetsRetriever)
+      stoppingOffsetsInitializer.getBucketOffsets(context, bucketOffsetsRetriever)
     bucketIds.asScala
       .map {
         bucketId =>
-          val tableBucket = new TableBucket(tableId, partitionId, bucketId)
+          val tableBucket = context.getTableBucket(bucketId)
           val snapshotIdOpt = kvSnapshots.getSnapshotId(bucketId)
           val logStartingOffsetOpt = kvSnapshots.getLogOffset(bucketId)
           val logEndingOffset = bucketIdToLogOffset.get(bucketId)
@@ -733,41 +709,23 @@ class UpsertPlanner(
     val bucketOffsetsRetriever = new BucketOffsetsRetrieverImpl(admin, tablePath)
     val buckets = (0 until tableInfo.getNumBuckets).toSeq
 
-    if (tableInfo.isPartitioned) {
-      partitionInfos.flatMap {
-        partitionInfo =>
-          createIncrementalUpsertPartitions(
-            partitionInfo.getPartitionName,
-            Some(partitionInfo.getPartitionId),
-            buckets,
-            bucketOffsetsRetriever)
-      }.toArray
-    } else {
-      createIncrementalUpsertPartitions(null, None, buckets, bucketOffsetsRetriever)
-    }
+    logOffsetContexts(buckets).flatMap {
+      context => createIncrementalUpsertPartitions(context, buckets, bucketOffsetsRetriever)
+    }.toArray
   }
 
   private def createIncrementalUpsertPartitions(
-      partitionName: String,
-      partitionId: Option[Long],
+      context: OffsetInitializationContext,
       buckets: Seq[Int],
       bucketOffsetsRetriever: BucketOffsetsRetrieverImpl): Array[InputPartition] = {
-    val jBuckets = buckets.map(Integer.valueOf).asJava
     val startBucketOffsets =
-      incrementalStartOffsetsInitializer.getBucketOffsets(
-        partitionName,
-        jBuckets,
-        bucketOffsetsRetriever)
+      incrementalStartOffsetsInitializer.getBucketOffsets(context, bucketOffsetsRetriever)
     val stoppingBucketOffsets =
-      stoppingOffsetsInitializer.getBucketOffsets(partitionName, jBuckets, bucketOffsetsRetriever)
+      stoppingOffsetsInitializer.getBucketOffsets(context, bucketOffsetsRetriever)
 
-    val tableId = tableInfo.getTableId
     buckets.flatMap {
       bucketId =>
-        val tableBucket = partitionId match {
-          case Some(pid) => new TableBucket(tableId, pid, bucketId)
-          case None => new TableBucket(tableId, bucketId)
-        }
+        val tableBucket = context.getTableBucket(bucketId)
         val startOffset = Long2long(startBucketOffsets.get(Integer.valueOf(bucketId)))
         val stopOffset = Long2long(stoppingBucketOffsets.get(Integer.valueOf(bucketId)))
         if (startOffset >= stopOffset) {
@@ -825,7 +783,7 @@ class UpsertPlanner(
     val buckets = (0 until tableInfo.getNumBuckets).toSeq
 
     val stoppingOffsets =
-      getBucketOffsets(stoppingOffsetsInitializer, null, buckets, bucketOffsetsRetriever)
+      getStoppingOffsets(null, null, buckets, bucketOffsetsRetriever)
 
     val lakeSplitsByBucket = lakeSplits.groupBy(_.bucket()).mapValues(_.toSeq).toMap
 
@@ -859,11 +817,8 @@ class UpsertPlanner(
       case (partitionName, (partitionValues, splitsByBucket)) =>
         flussPartitionIdByName.remove(partitionName) match {
           case Some(partitionId) =>
-            val stoppingOffsets = getBucketOffsets(
-              stoppingOffsetsInitializer,
-              partitionName,
-              buckets,
-              bucketOffsetsRetriever)
+            val stoppingOffsets =
+              getStoppingOffsets(partitionId, partitionName, buckets, bucketOffsetsRetriever)
 
             buckets.flatMap {
               bucketId =>
@@ -898,11 +853,8 @@ class UpsertPlanner(
 
     val flussOnlyPartitions = flussPartitionIdByName.flatMap {
       case (partitionName, partitionId) =>
-        val stoppingOffsets = getBucketOffsets(
-          stoppingOffsetsInitializer,
-          partitionName,
-          buckets,
-          bucketOffsetsRetriever)
+        val stoppingOffsets =
+          getStoppingOffsets(partitionId, partitionName, buckets, bucketOffsetsRetriever)
 
         buckets.flatMap {
           bucketId =>

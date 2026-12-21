@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.lake;
 
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
@@ -144,8 +145,8 @@ class LakeSplitGeneratorTest {
 
         @Override
         public Map<Integer, Long> committedOffsets(
-                String groupId, String partitionName, Collection<Integer> buckets) {
-            return zeroOffsets(buckets);
+                String groupId, OffsetInitializationContext context) {
+            return zeroOffsets(context.getBuckets());
         }
 
         private static Map<Integer, Long> zeroOffsets(Collection<Integer> buckets) {
