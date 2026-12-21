@@ -287,6 +287,7 @@ message FetchLogRequest {
   optional int32 max_wait_ms = 4;
   optional int32 min_bytes = 5;
   optional int32 read_preference = 6;
+  optional int32 read_mode = 7;
 }
 
 message FetchLogResponse {
@@ -567,9 +568,11 @@ message CommitKvSnapshotRequest {
   required int32 bucket_leader_epoch = 3;
   // The recovery snapshot this commit expects to replace (CAS precondition).
   optional int64 previous_recovery_snapshot_id = 4;
+  optional int64 sync_index_acked_offset = 5;
 }
 
 message CommitKvSnapshotResponse {
+  optional int64 min_retained_snapshot_log_offset = 1;
 }
 
 // notify the log offset about kv snapshot
@@ -587,6 +590,7 @@ message NotifyKvSnapshotOffsetResponse {
 message GetLatestKvSnapshotsRequest {
   required PbTablePath table_path = 1;
   optional string partition_name = 2;
+  optional int32 read_mode = 3;
 }
 
 message GetLatestKvSnapshotsResponse {
@@ -1299,6 +1303,8 @@ message PbFetchLogRespForBucket {
   optional int64 min_retain_offset = 10;
   // The exclusive offset acknowledged by all secondary indexes. Only returned to followers of indexed main tables.
   optional int64 all_index_acked_offset = 11;
+  // The exclusive offset visible to SYNC_INDEX_WATERMARK readers. Only set when read_mode is SYNC_INDEX_WATERMARK.
+  optional int64 sync_index_watermark = 12;
 }
 
 message PbPutKvReqForBucket {

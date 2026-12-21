@@ -632,17 +632,27 @@ class ServerRpcMessageUtilsTest {
                 10L,
                 -1L);
         assertFetchRoundTrip(
-                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 0L, 0L),
+                FetchLogResultForBucket.records(
+                        bucket, MemoryLogRecords.EMPTY, 30L, -1L, 0L, 0L, null),
                 0L,
                 0L);
         assertFetchRoundTrip(
-                FetchLogResultForBucket.records(bucket, MemoryLogRecords.EMPTY, 30L, -1L, 10L, 15L),
+                FetchLogResultForBucket.records(
+                        bucket, MemoryLogRecords.EMPTY, 30L, -1L, 10L, 15L, null),
                 10L,
                 15L);
         RemoteLogFetchInfo remote =
                 new RemoteLogFetchInfo("file:/tmp/log", null, Collections.emptyList(), 0);
         assertFetchRoundTrip(FetchLogResultForBucket.remote(bucket, remote, 30L), -1L, -1L);
-        assertFetchRoundTrip(FetchLogResultForBucket.remote(bucket, remote, 30L, 8L, 12L), 8L, 12L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.remote(bucket, remote, 30L, 8L, 12L, null), 8L, 12L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.records(
+                        bucket, MemoryLogRecords.EMPTY, 30L, -1L, -1L, -1L, 0L),
+                -1L,
+                -1L);
+        assertFetchRoundTrip(
+                FetchLogResultForBucket.remote(bucket, remote, 30L, -1L, -1L, 12L), -1L, -1L);
     }
 
     private static void assertFetchRoundTrip(
@@ -659,6 +669,13 @@ class ServerRpcMessageUtilsTest {
                 CommonRpcMessageUtils.getFetchLogResultForBucket(
                         bucket, TablePath.of("db", "table"), wire);
         assertThat(decoded.fetchFromRemote()).isEqualTo(result.fetchFromRemote());
+        assertThat(decoded.getHighWatermark()).isEqualTo(30L);
+        assertThat(decoded.getSyncIndexWatermark()).isEqualTo(result.getSyncIndexWatermark());
+        assertThat(decoded.getReadBoundaryOffset())
+                .isEqualTo(
+                        result.getSyncIndexWatermark() == null
+                                ? 30L
+                                : result.getSyncIndexWatermark());
         assertThat(decoded.getMinRetainOffset()).isEqualTo(expectedRetain);
         assertThat(decoded.getAllIndexAckedOffset()).isEqualTo(expectedAck);
     }

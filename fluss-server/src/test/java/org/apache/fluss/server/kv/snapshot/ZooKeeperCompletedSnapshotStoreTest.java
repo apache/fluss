@@ -27,6 +27,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
@@ -45,6 +46,7 @@ import javax.annotation.Nonnull;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
@@ -159,25 +161,29 @@ class ZooKeeperCompletedSnapshotStoreTest {
                                 zooKeeperClient.getCuratorClient(), (message, error) -> {}),
                         conf) {
                     @Override
-                    public void updateRecoverySnapshot(
+                    public int updateRecoverySnapshot(
                             TableBucket bucket,
                             long snapshotId,
+                            Long snapshotIdForSIWReads,
                             Long previousRecoverySnapshotId,
                             int expectedLeaderEpoch)
                             throws Exception {
-                        super.updateRecoverySnapshot(
-                                bucket,
-                                snapshotId,
-                                previousRecoverySnapshotId,
-                                expectedLeaderEpoch);
+                        int version =
+                                super.updateRecoverySnapshot(
+                                        bucket,
+                                        snapshotId,
+                                        snapshotIdForSIWReads,
+                                        previousRecoverySnapshotId,
+                                        expectedLeaderEpoch);
                         if (responseLost && snapshotId == 2L) {
                             failSelectionReads.set(true);
                             throw new KeeperException.ConnectionLossException();
                         }
+                        return version;
                     }
 
                     @Override
-                    public Optional<VersionedData<Long>> getRecoverySnapshotSelection(
+                    public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
                             TableBucket bucket) throws Exception {
                         if (failSelectionReads.get()) {
                             throw new KeeperException.ConnectionLossException();
@@ -227,7 +233,235 @@ class ZooKeeperCompletedSnapshotStoreTest {
                 .isEqualTo(6L);
     }
 
+    @Test
+    void testSyncSnapshotSurvivesRetentionUntilReplaced(@TempDir Path root) throws Exception {
+        TableBucket bucket = new TableBucket(3L, 0);
+        createLeader(bucket);
+        CompletedSnapshotStore store =
+                createZooKeeperSnapshotStore(zooKeeperClient, new SharedKvFileRegistry());
+        Path shared = root.resolve("shared.sst");
+        Files.write(shared, new byte[] {1});
+        assertThat(
+                        store.addSyncIndexSnapshot(
+                                snapshot(root, bucket, 1L, shared, 100L), -1L, 0, 90L))
+                .isZero();
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 2L, null, 200L), 1L, 0, 120L))
+                .isEqualTo(100L);
+        assertThatThrownBy(
+                        () ->
+                                store.addSyncIndexSnapshot(
+                                        snapshot(root, bucket, 3L, null, 220L), 1L, 0, 220L))
+                .isInstanceOf(KeeperException.BadVersionException.class);
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 3L)).isEmpty();
+        assertThat(zooKeeperClient.getSyncIndexSnapshotOffset(bucket)).isEqualTo(100L);
+        assertThat(zooKeeperClient.getRecoveryBucketSnapshot(bucket).get().getLogOffset())
+                .isEqualTo(200L);
+        assertThat(shared).exists();
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 4L, null, 300L), 2L, 0, 220L))
+                .isEqualTo(200L);
+        assertThat(zooKeeperClient.getSyncIndexSnapshotOffset(bucket)).isEqualTo(200L);
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 1L)).isEmpty();
+        assertThat(shared).doesNotExist();
+    }
+
+    @Test
+    void testReloadSyncSelection(@TempDir Path root) throws Exception {
+        TableBucket bucket = new TableBucket(4L, 0);
+        createLeader(bucket);
+        Path shared = Files.write(root.resolve("shared.sst"), new byte[] {1});
+        CompletedSnapshotStore store =
+                createZooKeeperSnapshotStore(zooKeeperClient, new SharedKvFileRegistry());
+        store.addSyncIndexSnapshot(snapshot(root, bucket, 1L, shared, 100L), -1L, 0, 100L);
+        store.addSyncIndexSnapshot(snapshot(root, bucket, 2L, null, 200L), 1L, 0, 100L);
+
+        ZooKeeperCompletedSnapshotHandleStore handles =
+                new ZooKeeperCompletedSnapshotHandleStore(zooKeeperClient);
+        List<CompletedSnapshot> restored = new ArrayList<>();
+        for (CompletedSnapshotHandle handle : handles.getAllCompletedSnapshotHandles(bucket)) {
+            restored.add(handle.retrieveCompleteSnapshot());
+        }
+        CompletedSnapshotStore reloaded =
+                new CompletedSnapshotStore(
+                        1,
+                        new SharedKvFileRegistry(),
+                        restored,
+                        handles,
+                        Executors.directExecutor(),
+                        snapshot -> false);
+        assertThat(
+                        reloaded.addSyncIndexSnapshot(
+                                snapshot(root, bucket, 3L, null, 300L), 2L, 0, 90L))
+                .isEqualTo(100L);
+        assertThat(
+                        zooKeeperClient
+                                .getRecoverySnapshotSelection(bucket)
+                                .get()
+                                .data()
+                                .snapshotIdForSIWReads())
+                .isEqualTo(1L);
+        assertThat(zooKeeperClient.getSyncIndexSnapshotOffset(bucket)).isEqualTo(100L);
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 1L)).isPresent();
+        assertThat(shared).exists();
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 2L)).isEmpty();
+    }
+
+    @Test
+    void testAmbiguousSyncCommitTracksCommittedSnapshot(@TempDir Path root) throws Exception {
+        TableBucket bucket = new TableBucket(4L, 1);
+        createLeader(bucket);
+        Path shared = Files.write(root.resolve("shared.sst"), new byte[] {1});
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, root.toUri().toString());
+        ZooKeeperClient publisher =
+                new ZooKeeperClient(zooKeeperClient.getCuratorFrameworkWrapper(), conf) {
+                    @Override
+                    public int updateRecoverySnapshot(
+                            TableBucket bucket,
+                            long snapshotId,
+                            Long syncId,
+                            Long previousId,
+                            int leaderEpoch)
+                            throws Exception {
+                        int version =
+                                super.updateRecoverySnapshot(
+                                        bucket, snapshotId, syncId, previousId, leaderEpoch);
+                        if (snapshotId == 1L) {
+                            throw new KeeperException.ConnectionLossException();
+                        }
+                        return version;
+                    }
+                };
+        CompletedSnapshotStore store =
+                createZooKeeperSnapshotStore(publisher, new SharedKvFileRegistry());
+        CompletedSnapshot first = snapshot(root, bucket, 1L, shared, 100L);
+        assertThat(store.addSyncIndexSnapshot(first, -1L, 0, 100L)).isEqualTo(100L);
+
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 2L, null, 200L), 1L, 0, 90L))
+                .isEqualTo(100L);
+        assertThat(
+                        zooKeeperClient
+                                .getRecoverySnapshotSelection(bucket)
+                                .get()
+                                .data()
+                                .snapshotIdForSIWReads())
+                .isEqualTo(1L);
+        assertThat(shared).exists();
+
+        store.addSyncIndexSnapshot(snapshot(root, bucket, 3L, null, 300L), 2L, 0, 300L);
+        assertThat(
+                        zooKeeperClient
+                                .getRecoverySnapshotSelection(bucket)
+                                .get()
+                                .data()
+                                .snapshotIdForSIWReads())
+                .isEqualTo(3L);
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 1L)).isEmpty();
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 2L)).isEmpty();
+        assertThat(shared).doesNotExist();
+    }
+
+    @Test
+    void testLostResponseUsesDurableSIW(@TempDir Path root) throws Exception {
+        TableBucket bucket = new TableBucket(5L, 0);
+        createLeader(bucket);
+        ZooKeeperCompletedSnapshotHandleStore handles =
+                new ZooKeeperCompletedSnapshotHandleStore(zooKeeperClient) {
+                    @Override
+                    public int updateRecoverySnapshot(
+                            TableBucket bucket, long id, Long siw, Long previous, int epoch)
+                            throws Exception {
+                        super.updateRecoverySnapshot(
+                                bucket, id, previous == -1L ? null : previous, previous, epoch);
+                        throw new KeeperException.ConnectionLossException();
+                    }
+                };
+        CompletedSnapshotStore store =
+                new CompletedSnapshotStore(
+                        2,
+                        new SharedKvFileRegistry(),
+                        Collections.emptyList(),
+                        handles,
+                        Runnable::run,
+                        snapshot -> false);
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 1L, null, 100L), -1L, 0, 100L))
+                .isZero();
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 2L, null, 200L), 1L, 0, 200L))
+                .isEqualTo(100L);
+    }
+
+    @Test
+    void testRejectedSnapshotCannotBecomeSIW(@TempDir Path root) throws Exception {
+        TableBucket bucket = new TableBucket(6L, 0);
+        createLeader(bucket);
+        Path shared = Files.write(root.resolve("shared.sst"), new byte[] {1});
+        CompletedSnapshotStore store =
+                new CompletedSnapshotStore(
+                        2,
+                        new SharedKvFileRegistry(Runnable::run),
+                        Collections.emptyList(),
+                        new ZooKeeperCompletedSnapshotHandleStore(zooKeeperClient),
+                        Runnable::run,
+                        snapshot -> false);
+        store.addSyncIndexSnapshot(snapshot(root, bucket, 1L, shared, 100L), -1L, 0, 100L);
+        assertThatThrownBy(
+                        () ->
+                                store.addSyncIndexSnapshot(
+                                        snapshot(root, bucket, 2L, shared, 200L), -1L, 0, 200L))
+                .isInstanceOf(KeeperException.BadVersionException.class);
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 3L, null, 300L), 1L, 0, 200L))
+                .isEqualTo(100L);
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 2L)).isEmpty();
+        assertThat(shared).exists();
+    }
+
+    @Test
+    void testSelectionChangesDuringRetention(@TempDir Path root) throws Exception {
+        TableBucket bucket = new TableBucket(7L, 0);
+        createLeader(bucket);
+        Path shared = Files.write(root.resolve("shared.sst"), new byte[] {1});
+        ZooKeeperCompletedSnapshotHandleStore handles =
+                new ZooKeeperCompletedSnapshotHandleStore(zooKeeperClient) {
+                    @Override
+                    public void remove(TableBucket bucket, long id, int version) throws Exception {
+                        if (id == 1L) {
+                            zooKeeperClient.updateRecoverySnapshot(bucket, 3L, 1L, 3L, 0);
+                        }
+                        super.remove(bucket, id, version);
+                    }
+                };
+        CompletedSnapshotStore store =
+                new CompletedSnapshotStore(
+                        1,
+                        new SharedKvFileRegistry(Runnable::run),
+                        Collections.emptyList(),
+                        handles,
+                        Runnable::run,
+                        snapshot -> false);
+        store.addSyncIndexSnapshot(snapshot(root, bucket, 1L, null, 100L), -1L, 0, 100L);
+        store.addSyncIndexSnapshot(snapshot(root, bucket, 2L, shared, 200L), 1L, 0, 100L);
+        assertThat(store.addSyncIndexSnapshot(snapshot(root, bucket, 3L, null, 300L), 2L, 0, 300L))
+                .isEqualTo(100L);
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 1L)).isPresent();
+        assertThat(zooKeeperClient.getTableBucketSnapshot(bucket, 2L)).isEmpty();
+        assertThat(shared).doesNotExist();
+    }
+
+    private void createLeader(TableBucket bucket) throws Exception {
+        zooKeeperClient
+                .getCuratorClient()
+                .create()
+                .creatingParentsIfNeeded()
+                .forPath(
+                        ZkData.LeaderAndIsrZNode.path(bucket),
+                        ZkData.LeaderAndIsrZNode.encode(new LeaderAndIsr(0, 0)));
+    }
+
     private CompletedSnapshot snapshot(Path root, TableBucket bucket, long id, Path shared) {
+        return snapshot(root, bucket, id, shared, 0L);
+    }
+
+    private CompletedSnapshot snapshot(
+            Path root, TableBucket bucket, long id, Path shared, long offset) {
         return new CompletedSnapshot(
                 bucket,
                 id,
@@ -240,7 +474,10 @@ class ZooKeeperCompletedSnapshotStoreTest {
                                                 new KvFileHandle(shared.toUri().toString(), 1L),
                                                 "000001.sst")),
                         Collections.emptyList(),
-                        0));
+                        0),
+                offset,
+                null,
+                null);
     }
 
     @Nonnull

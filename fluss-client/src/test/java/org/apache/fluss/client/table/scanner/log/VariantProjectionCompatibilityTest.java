@@ -67,6 +67,7 @@ import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.netty.server.NettyServer;
 import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.rpc.protocol.ApiKeys;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
 import org.apache.fluss.types.DataType;
@@ -248,7 +249,8 @@ class VariantProjectionCompatibilityTest {
                                     projection.getColumns(),
                                     SCHEMAS,
                                     null,
-                                    projection)) {
+                                    projection,
+                                    ReadMode.HIGH_WATERMARK)) {
                         scanner.subscribe(0, 0);
                         waitUntil(
                                 () -> {

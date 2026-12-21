@@ -17,12 +17,22 @@
 
 package org.apache.fluss.client.table.scanner.log;
 
+import org.apache.fluss.client.Connection;
+import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.ClientToServerITCaseBase;
+import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -38,11 +48,20 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
+import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
+import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
 import org.apache.fluss.server.metadata.ServerSchemaCache;
+import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.CloseableIterator;
 
 import org.apache.arrow.vector.IntVector;
 import org.apache.arrow.vector.VarCharVector;
@@ -55,6 +74,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -65,7 +85,10 @@ import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTO
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newFetchLogRequest;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeCommitKvSnapshotRequest;
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -74,6 +97,279 @@ public class LogScannerITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
     private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
+
+    private TableBucket createSyncIndexTable(TablePath path) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .index(
+                                "by_v",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("v"),
+                                IndexVisibility.SYNC,
+                                1)
+                        .build();
+        admin.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        long tableId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getMetadataManager()
+                        .createTableWithIndexes(
+                                path,
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                TableDescriptor.builder()
+                                        .schema(schema)
+                                        .distributedBy(1)
+                                        .build()
+                                        .withReplicationFactor(1),
+                                TableAssignment.builder().add(0, BucketAssignment.of(0)).build(),
+                                Collections.singletonMap(
+                                        "by_v",
+                                        TableAssignment.builder()
+                                                .add(0, BucketAssignment.of(1))
+                                                .build()),
+                                ZkVersion.MATCH_ANY_VERSION.getVersion(),
+                                false);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
+        long indexId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getZooKeeperClient()
+                        .getIndexRegistrations(path, schema)
+                        .get("by_v")
+                        .getIndexTableId();
+        TableBucket indexBucket = new TableBucket(indexId, 0);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(indexBucket);
+        return indexBucket;
+    }
+
+    @Test
+    void testFirstReaderStartsAtZeroAndReportsMissingHistory() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "sync_empty");
+        createSyncIndexTable(path);
+        KvSnapshots ordinary = admin.getLatestKvSnapshots(path).get();
+        assertThat(ordinary.getSnapshotId(0)).isEmpty();
+        assertThat(ordinary.getLogOffset(0)).isEmpty();
+        ReadMode mode = ReadMode.SYNC_INDEX_WATERMARK;
+        KvSnapshots sync = admin.getLatestKvSnapshots(path, null, mode).get();
+        assertThat(sync.getSnapshotId(0)).isEmpty();
+        assertThat(sync.getLogOffset(0)).hasValue(0L);
+        try (Table table = conn.getTable(path);
+                LogScanner scanner = table.newScan().createLogScanner(mode)) {
+            TableBucket emptyBucket = new TableBucket(table.getTableInfo().getTableId(), 0);
+            scanner.subscribe(0, sync.getLogOffset(0).getAsLong());
+            assertThat(scanner.poll(Duration.ofMillis(250))).isEmpty();
+            FLUSS_CLUSTER_EXTENSION
+                    .waitAndGetLeaderReplica(emptyBucket)
+                    .truncateFullyAndStartAt(50L);
+            assertThatThrownBy(() -> scanner.poll(Duration.ofSeconds(10)))
+                    .hasMessageContaining("fetching offset 0 is out of range");
+        }
+    }
+
+    @Test
+    void testSyncIndexWatermarkRecovery() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "sync_read");
+        TableBucket indexBucket = createSyncIndexTable(path);
+        ReadMode mode = ReadMode.SYNC_INDEX_WATERMARK;
+        try (Table table = conn.getTable(path);
+                Connection writes = ConnectionFactory.createConnection(clientConf);
+                Table writeTable = writes.getTable(path);
+                LogScanner gated = table.newScan().createLogScanner(mode);
+                LogScanner checkpointed = table.newScan().createLogScanner(mode);
+                LogScanner ordinary = table.newScan().createLogScanner()) {
+            TableBucket bucket = new TableBucket(table.getTableInfo().getTableId(), 0);
+            UpsertWriter writer = writeTable.newUpsert().createWriter();
+            List<CompletableFuture<UpsertResult>> pending = new ArrayList<>();
+            CompletableFuture<ScanRecords> gatedPoll;
+            FLUSS_CLUSTER_EXTENSION.stopTabletServer(1);
+            try {
+                pending.add(writer.upsert(row(1, 10)));
+                pending.add(writer.upsert(row(2, 20)));
+                ordinary.subscribe(0, 0L);
+                assertThat(pollRecords(ordinary, bucket, 2))
+                        .extracting(ScanRecord::logOffset)
+                        .containsExactly(0L, 1L);
+                FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+                KvSnapshots startup = admin.getLatestKvSnapshots(path, null, mode).get();
+                assertThat(startup.getSnapshotId(0)).isEmpty();
+                assertThat(startup.getLogOffset(0)).hasValue(0L);
+                gated.subscribe(0, startup.getLogOffset(0).getAsLong());
+                gatedPoll = CompletableFuture.supplyAsync(() -> gated.poll(Duration.ofSeconds(30)));
+                waitUntil(
+                        () ->
+                                FLUSS_CLUSTER_EXTENSION
+                                                .getTabletServerById(0)
+                                                .getReplicaManager()
+                                                .getDelayedFetchLogManager()
+                                                .numDelayed()
+                                        > 0,
+                        Duration.ofSeconds(10),
+                        "wait for delayed watermark fetch");
+                checkpointed.subscribe(0, 1L);
+                assertThat(checkpointed.poll(Duration.ofMillis(200)).isEmpty()).isTrue();
+                assertThat(gatedPoll).isNotDone();
+                pending.forEach(write -> assertThat(write).isNotDone());
+            } finally {
+                resumeIndexAndAwaitWrites(indexBucket, pending);
+            }
+            List<ScanRecord> released =
+                    new ArrayList<>(gatedPoll.get(30, TimeUnit.SECONDS).records(bucket));
+            released.addAll(pollRecords(gated, bucket, 2 - released.size()));
+            assertThat(released).extracting(ScanRecord::logOffset).containsExactly(0L, 1L);
+            assertThat(pollRecords(checkpointed, bucket, 1))
+                    .extracting(ScanRecord::logOffset)
+                    .containsExactly(1L);
+            writer.upsert(row(3, 30)).get();
+            assertThat(pollRecords(gated, bucket, 1))
+                    .extracting(ScanRecord::logOffset)
+                    .containsExactly(2L);
+            FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+            KvSnapshots restored = admin.getLatestKvSnapshots(path, null, mode).get();
+            assertThat(restored.getSnapshotId(0)).isPresent();
+            assertThat(restored.getLogOffset(0)).hasValue(3L);
+            writer.upsert(row(4, 40)).get();
+            try (LogScanner resumed = table.newScan().createLogScanner(mode)) {
+                resumed.subscribe(0, restored.getLogOffset(0).getAsLong());
+                assertThat(pollRecords(resumed, bucket, 1))
+                        .extracting(ScanRecord::logOffset)
+                        .containsExactly(3L);
+            }
+        }
+    }
+
+    private static void resumeIndexAndAwaitWrites(
+            TableBucket indexBucket, List<CompletableFuture<UpsertResult>> pending)
+            throws Exception {
+        FLUSS_CLUSTER_EXTENSION.startTabletServer(1);
+        FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(indexBucket);
+        CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0]))
+                .get(30, TimeUnit.SECONDS);
+    }
+
+    @Test
+    void testSyncIndexSnapshotRetentionAcrossCoordinatorRestart() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "sync_retention");
+        TableBucket indexBucket = createSyncIndexTable(path);
+        ZooKeeperClient zkClient = FLUSS_CLUSTER_EXTENSION.getZooKeeperClient();
+        try (Table table = conn.getTable(path);
+                Connection writes = ConnectionFactory.createConnection(clientConf);
+                Table writeTable = writes.getTable(path)) {
+            TableBucket bucket = new TableBucket(table.getTableInfo().getTableId(), 0);
+            Replica replica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket);
+            UpsertWriter writer = writeTable.newUpsert().createWriter();
+            writer.upsert(row(0, 10)).get(30, TimeUnit.SECONDS);
+            CompletedSnapshot anchor = FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+            long anchorId = anchor.getSnapshotID();
+            long anchorOffset = anchor.getLogOffset();
+            assertThat(anchorOffset).isEqualTo(1L);
+            List<CompletableFuture<UpsertResult>> pending = new ArrayList<>();
+            FLUSS_CLUSTER_EXTENSION.stopTabletServer(1);
+            try {
+                CompletedSnapshot latest = anchor;
+                for (int id = 1; id <= 3; id++) {
+                    pending.add(writer.upsert(row(id, (id + 1) * 10)));
+                    long offset = anchorOffset + id;
+                    waitUntil(
+                            () -> replica.getLogHighWatermark() == offset,
+                            Duration.ofSeconds(30),
+                            "main WAL committed before snapshot");
+                    latest = FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(bucket);
+                    assertThat(latest.getLogOffset()).isEqualTo(offset);
+                }
+                pending.forEach(write -> assertThat(write).isNotDone());
+                long latestId = latest.getSnapshotID();
+                assertSnapshotSelection(admin, path, latestId, anchorId, anchorOffset);
+                assertThat(zkClient.listBucketSnapshotIds(bucket))
+                        .hasSize(3)
+                        .contains(anchorId, latestId);
+                waitUntil(
+                        () -> replica.getLogTablet().getMinRetainOffset() == anchorOffset,
+                        Duration.ofSeconds(30),
+                        "retain WAL from the pinned snapshot");
+                try (BatchScanner scanner = table.newScan().createBatchScanner(bucket, anchorId);
+                        CloseableIterator<InternalRow> rows =
+                                scanner.pollBatch(Duration.ofSeconds(10))) {
+                    assertThatRow(rows.next())
+                            .withSchema(table.getTableInfo().getRowType())
+                            .isEqualTo(row(0, 10));
+                    assertThat(rows.hasNext()).isFalse();
+                }
+                long staleId = latestId + 1;
+                CompletedSnapshot stale =
+                        new CompletedSnapshot(
+                                bucket,
+                                staleId,
+                                new FsPath(
+                                        FLUSS_CLUSTER_EXTENSION.getRemoteDataDir()
+                                                + "/test-snapshots/"
+                                                + bucket.getTableId()
+                                                + "/"
+                                                + staleId),
+                                KvSnapshotHandle.create(
+                                        Collections.emptyList(), Collections.emptyList(), 0L),
+                                latest.getLogOffset(),
+                                null,
+                                null);
+                assertThatThrownBy(
+                                () ->
+                                        FLUSS_CLUSTER_EXTENSION
+                                                .newCoordinatorClient()
+                                                .commitKvSnapshot(
+                                                        makeCommitKvSnapshotRequest(
+                                                                        stale,
+                                                                        replica
+                                                                                .getCoordinatorEpoch(),
+                                                                        replica.getLeaderEpoch(),
+                                                                        anchorId)
+                                                                .setSyncIndexAckedOffset(
+                                                                        stale.getLogOffset()))
+                                                .get(10, TimeUnit.SECONDS))
+                        .hasStackTraceContaining("BadVersionException");
+                assertSnapshotSelection(admin, path, latestId, anchorId, anchorOffset);
+                try {
+                    restartCoordinatorServer(zkClient);
+                } finally {
+                    if (FLUSS_CLUSTER_EXTENSION.getCoordinatorServer() == null) {
+                        FLUSS_CLUSTER_EXTENSION.startCoordinatorServer();
+                    }
+                }
+                FLUSS_CLUSTER_EXTENSION.waitUntilAllReplicaReady(bucket);
+                try (Connection fresh =
+                                ConnectionFactory.createConnection(
+                                        FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                        Admin restarted = fresh.getAdmin()) {
+                    assertSnapshotSelection(restarted, path, latestId, anchorId, anchorOffset);
+                }
+            } finally {
+                resumeIndexAndAwaitWrites(indexBucket, pending);
+            }
+        }
+    }
+
+    private static void assertSnapshotSelection(
+            Admin reader, TablePath path, long latestId, long anchorId, long anchorOffset)
+            throws Exception {
+        KvSnapshots ordinary = reader.getLatestKvSnapshots(path).get(10, TimeUnit.SECONDS);
+        assertThat(ordinary.getSnapshotId(0)).hasValue(latestId);
+        assertThat(ordinary.getLogOffset(0)).hasValue(4L);
+        KvSnapshots sync =
+                reader.getLatestKvSnapshots(path, null, ReadMode.SYNC_INDEX_WATERMARK)
+                        .get(10, TimeUnit.SECONDS);
+        assertThat(sync.getSnapshotId(0)).hasValue(anchorId);
+        assertThat(sync.getLogOffset(0)).hasValue(anchorOffset);
+    }
+
+    private static List<ScanRecord> pollRecords(
+            LogScanner scanner, TableBucket bucket, int expectedCount) {
+        List<ScanRecord> records = new ArrayList<>();
+        long deadlineNanos = System.nanoTime() + Duration.ofSeconds(30).toNanos();
+        while (records.size() < expectedCount && System.nanoTime() < deadlineNanos) {
+            records.addAll(scanner.poll(Duration.ofSeconds(1)).records(bucket));
+        }
+        return records;
+    }
 
     @Test
     void testPoll() throws Exception {

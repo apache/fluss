@@ -43,6 +43,7 @@ import java.util.List;
 import java.util.Map;
 
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** A Flink table source for the $binlog virtual table. */
 public class BinlogFlinkTableSource
@@ -56,6 +57,7 @@ public class BinlogFlinkTableSource
     private final org.apache.flink.table.types.logical.RowType dataColumnsType;
     private final boolean isPartitioned;
     private final boolean streaming;
+    private final FlinkConnectorOptions.ScanReadMode scanReadMode;
     private final FlinkConnectorOptionsUtils.StartupOptions startupOptions;
     private final FlinkConnectorOptionsUtils.BoundedOptions boundedOptions;
     private final long scanPartitionDiscoveryIntervalMs;
@@ -102,6 +104,7 @@ public class BinlogFlinkTableSource
                 binlogOutputType,
                 isPartitioned,
                 streaming,
+                FlinkConnectorOptions.ScanReadMode.AUTO,
                 startupOptions,
                 FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                 scanPartitionDiscoveryIntervalMs,
@@ -115,6 +118,7 @@ public class BinlogFlinkTableSource
             org.apache.flink.table.types.logical.RowType binlogOutputType,
             boolean isPartitioned,
             boolean streaming,
+            FlinkConnectorOptions.ScanReadMode scanReadMode,
             FlinkConnectorOptionsUtils.StartupOptions startupOptions,
             FlinkConnectorOptionsUtils.BoundedOptions boundedOptions,
             long scanPartitionDiscoveryIntervalMs,
@@ -125,6 +129,7 @@ public class BinlogFlinkTableSource
         this.binlogOutputType = binlogOutputType;
         this.isPartitioned = isPartitioned;
         this.streaming = streaming;
+        this.scanReadMode = checkNotNull(scanReadMode, "scanReadMode must not be null");
         this.startupOptions = startupOptions;
         this.boundedOptions = boundedOptions;
         this.scanPartitionDiscoveryIntervalMs = scanPartitionDiscoveryIntervalMs;
@@ -184,6 +189,8 @@ public class BinlogFlinkTableSource
                 new FlinkSource<>(
                         sourceConf,
                         tablePath,
+                        FlinkConnectorOptionsUtils.resolveLogReadMode(
+                                scanReadMode, streaming, tablePath),
                         false,
                         isPartitioned,
                         flussRowType,
@@ -217,6 +224,7 @@ public class BinlogFlinkTableSource
                         binlogOutputType,
                         isPartitioned,
                         streaming,
+                        scanReadMode,
                         startupOptions,
                         boundedOptions,
                         scanPartitionDiscoveryIntervalMs,

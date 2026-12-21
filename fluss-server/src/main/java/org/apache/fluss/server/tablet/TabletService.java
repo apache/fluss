@@ -28,6 +28,7 @@ import org.apache.fluss.exception.ScannerExpiredException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
@@ -101,9 +102,11 @@ import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
 import org.apache.fluss.rpc.messages.UpdateMetadataResponse;
 import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.security.acl.OperationType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.server.DynamicConfigManager;
@@ -125,7 +128,6 @@ import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.FetchParamsBuilder;
-import org.apache.fluss.server.log.FilterInfo;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.MetadataView;
@@ -356,6 +358,17 @@ public final class TabletService extends RpcServiceBase
 
     @Override
     public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+        if (request.hasReadMode()) {
+            if (currentApiVersion() < ApiKeys.FETCH_LOG_READ_MODE_VERSION) {
+                throw new UnsupportedVersionException(
+                        "Read mode requires FETCH_LOG version "
+                                + ApiKeys.FETCH_LOG_READ_MODE_VERSION
+                                + " or newer.");
+            }
+            if (!isFromClient(request.getFollowerServerId())) {
+                throw new InvalidRequestException("Only consumer fetches support read mode.");
+            }
+        }
         Map<TableBucket, FetchReqInfo> fetchLogData = getFetchLogData(request);
         Map<TableBucket, FetchLogResultForBucket> errorResponseMap = new HashMap<>();
         if (isFromClient(request.getFollowerServerId())) {
@@ -406,32 +419,23 @@ public final class TabletService extends RpcServiceBase
     }
 
     private static FetchParams getFetchParams(FetchLogRequest request) {
-        FetchParams fetchParams;
-        Map<Long, FilterInfo> tableFilterInfoMap = getTableFilterInfoMap(request);
-        FetchLogReadPreference readPreference =
-                request.hasReadPreference()
-                        ? FetchLogReadPreference.from(request.getReadPreference())
-                        : FetchLogReadPreference.LOCAL_FIRST;
-        if (request.hasMinBytes()) {
-            fetchParams =
-                    new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
-                            .withMinFetchBytes(request.getMinBytes())
-                            .withMaxWaitMs(
-                                    request.hasMaxWaitMs()
-                                            ? request.getMaxWaitMs()
-                                            : DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE)
-                            .withTableFilterInfoMap(tableFilterInfoMap)
-                            .withReadPreference(readPreference)
-                            .build();
-        } else {
-            fetchParams =
-                    new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
-                            .withTableFilterInfoMap(tableFilterInfoMap)
-                            .withReadPreference(readPreference)
-                            .build();
+        FetchParamsBuilder builder =
+                new FetchParamsBuilder(request.getFollowerServerId(), request.getMaxBytes())
+                        .withTableFilterInfoMap(getTableFilterInfoMap(request));
+        if (request.hasReadPreference()) {
+            builder.withReadPreference(FetchLogReadPreference.from(request.getReadPreference()));
         }
-
-        return fetchParams;
+        if (request.hasReadMode()) {
+            builder.withReadMode(ReadMode.from(request.getReadMode()));
+        }
+        if (request.hasMinBytes()) {
+            builder.withMinFetchBytes(request.getMinBytes())
+                    .withMaxWaitMs(
+                            request.hasMaxWaitMs()
+                                    ? request.getMaxWaitMs()
+                                    : DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE);
+        }
+        return builder.build();
     }
 
     @Override

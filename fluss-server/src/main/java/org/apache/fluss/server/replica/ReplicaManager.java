@@ -101,6 +101,7 @@ import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.DefaultSnapshotContext;
 import org.apache.fluss.server.log.FetchDataInfo;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.FetchParams;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogAppendInfo;
@@ -2002,7 +2003,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 // info.
                 if (fetchParams.isRemoteFirstClientFetch()) {
                     FetchLogResultForBucket remoteFirstFetchResult =
-                            tryFetchRemoteFirst(replica, fetchOffset);
+                            tryFetchRemoteFirst(replica, fetchOffset, fetchParams);
                     if (remoteFirstFetchResult != null) {
                         logReadResult.put(
                                 tb,
@@ -2032,7 +2033,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                         ? fetchedData.getFilteredEndOffset()
                                         : -1L,
                                 readInfo.getMinRetainOffset(),
-                                readInfo.getAllIndexAckedOffset());
+                                readInfo.getAllIndexAckedOffset(),
+                                readInfo.getSyncIndexWatermark());
                 logReadResult.put(
                         tb,
                         new LogReadResult(fetchLogResult, fetchedData.getFetchOffsetMetadata()));
@@ -2069,7 +2071,7 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private @Nullable FetchLogResultForBucket tryFetchRemoteFirst(
-            Replica replica, long fetchOffset) {
+            Replica replica, long fetchOffset, FetchParams params) {
         if (!replica.isLeader()) {
             throw new NotLeaderOrFollowerException(
                     String.format(
@@ -2086,16 +2088,18 @@ public class ReplicaManager implements ServerReconfigurable {
             return null;
         }
 
+        long highWatermark = replica.getLogHighWatermark();
+        long end = replica.fetchVisibleEndOffset(params, highWatermark);
+        if (replica.isSyncRead(params) && normalizedFetchOffset >= end) {
+            return null;
+        }
         try {
-            RemoteLogFetchInfo remoteLogFetchInfo =
-                    fetchLogFromRemote(replica, normalizedFetchOffset);
-            if (remoteLogFetchInfo != null) {
-                return FetchLogResultForBucket.remote(
-                        tb, remoteLogFetchInfo, replica.getLogHighWatermark());
+            RemoteLogFetchInfo info = fetchLogFromRemote(replica, normalizedFetchOffset);
+            if (info != null) {
+                Long siw = params.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK ? end : null;
+                return FetchLogResultForBucket.remote(tb, info, highWatermark, -1L, -1L, siw);
             }
-            // Remote log is expected to cover the offset, but segments/manifest may not be ready
-            // yet.
-            // REMOTE_FIRST is a preference, so fall back to local reads.
+            // REMOTE_FIRST falls back to local reads until the remote manifest is ready.
             return null;
         } catch (Exception e) {
             LOG.warn(
@@ -2103,7 +2107,6 @@ public class ReplicaManager implements ServerReconfigurable {
                     tb,
                     normalizedFetchOffset,
                     e);
-            // Fall back to local reads on remote fetch failures.
             return null;
         }
     }
@@ -2116,28 +2119,31 @@ public class ReplicaManager implements ServerReconfigurable {
             fetchOffset = replica.getLogStartOffset();
         }
 
-        if (canFetchFromLakeLog(replica, fetchOffset)) {
-            // todo: currently, we just return empty records directly
-            // need to return the info of datalake to make client can fetch
-            // from datalake directly
+        boolean syncMode = fetchParams.isolation() == FetchIsolation.SYNC_INDEX_WATERMARK;
+        if (!replica.isSyncRead(fetchParams) && canFetchFromLakeLog(replica, fetchOffset)) {
+            // TODO: Return lake metadata so clients can fetch directly from the lake.
+            long highWatermark = replica.getLogHighWatermark();
+            Long siw = syncMode ? highWatermark : null;
             return FetchLogResultForBucket.records(
-                    tb, MemoryLogRecords.EMPTY, replica.getLogHighWatermark(), -1L, -1L);
-        }
-        // Once we get a fetch out of range exception from local storage, we need to check whether
-        // the log segment already upload to the remote storage. If uploaded, we will return a list
-        // of RemoteLogSegment. For client fetcher, it will fetch the log from remote in client.
-        // For follower, it can update its local metadata to adjust the next fetch offset.
-        else if (canFetchFromRemoteLog(replica, fetchOffset)) {
+                    tb, MemoryLogRecords.EMPTY, highWatermark, -1L, -1L, -1L, siw);
+        } else if (canFetchFromRemoteLog(replica, fetchOffset)) {
             try {
+                long highWatermark = replica.getLogHighWatermark();
+                long end = replica.fetchVisibleEndOffset(fetchParams, highWatermark);
+                if (replica.isSyncRead(fetchParams) && fetchOffset >= end) {
+                    return FetchLogResultForBucket.records(
+                            tb, MemoryLogRecords.EMPTY, highWatermark, -1L, -1L, -1L, end);
+                }
                 RemoteLogFetchInfo remoteLogFetchInfo = fetchLogFromRemote(replica, fetchOffset);
                 if (remoteLogFetchInfo != null) {
                     boolean kvFollower = fetchParams.isFromFollower() && replica.isKvTable();
                     return FetchLogResultForBucket.remote(
                             tb,
                             remoteLogFetchInfo,
-                            replica.getLogHighWatermark(),
+                            highWatermark,
                             kvFollower ? replica.getLogTablet().getMinRetainOffset() : -1L,
-                            kvFollower ? replica.getAllIndexAckedOffset() : -1L);
+                            kvFollower ? replica.getAllIndexAckedOffset() : -1L,
+                            syncMode ? end : null);
                 }
             } catch (Exception ex) {
                 return FetchLogResultForBucket.error(tb, ApiError.fromThrowable(ex));

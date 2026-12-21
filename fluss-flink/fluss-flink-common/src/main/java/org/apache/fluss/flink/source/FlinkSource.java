@@ -39,6 +39,7 @@ import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -61,6 +62,7 @@ import java.util.List;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getClientScannerIoTmpDir;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** Flink source for Fluss. */
 public class FlinkSource<OUT>
@@ -69,6 +71,7 @@ public class FlinkSource<OUT>
 
     private final Configuration flussConf;
     private final TablePath tablePath;
+    private final ReadMode readMode;
     private final boolean hasPrimaryKey;
     private final boolean isPartitioned;
     private final RowType scanRowType;
@@ -94,6 +97,7 @@ public class FlinkSource<OUT>
     public FlinkSource(
             Configuration flussConf,
             TablePath tablePath,
+            ReadMode readMode,
             boolean hasPrimaryKey,
             boolean isPartitioned,
             RowType scanRowType,
@@ -114,6 +118,7 @@ public class FlinkSource<OUT>
             boolean commitOffsetOnCheckpoint) {
         this.flussConf = flussConf;
         this.tablePath = tablePath;
+        this.readMode = checkNotNull(readMode);
         this.hasPrimaryKey = hasPrimaryKey;
         this.isPartitioned = isPartitioned;
         this.scanRowType = scanRowType;
@@ -138,6 +143,11 @@ public class FlinkSource<OUT>
     @Override
     public Boundedness getBoundedness() {
         return boundedness;
+    }
+
+    @VisibleForTesting
+    ReadMode getReadMode() {
+        return readMode;
     }
 
     @VisibleForTesting
@@ -173,6 +183,7 @@ public class FlinkSource<OUT>
                 offsetsInitializer,
                 stoppingOffsetsInitializer,
                 boundedness,
+                readMode,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -206,6 +217,7 @@ public class FlinkSource<OUT>
                 offsetsInitializer,
                 stoppingOffsetsInitializer,
                 boundedness,
+                readMode,
                 scanPartitionDiscoveryIntervalMs,
                 splitPerAssignmentBatchSize,
                 streaming,
@@ -255,6 +267,7 @@ public class FlinkSource<OUT>
                 commitOffsetOnCheckpoint,
                 !streaming,
                 tablePath,
+                readMode,
                 scanRowType,
                 context,
                 projectedFields,

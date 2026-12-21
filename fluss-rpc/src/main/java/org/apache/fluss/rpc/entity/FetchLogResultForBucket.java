@@ -36,6 +36,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
     private final @Nullable RemoteLogFetchInfo remoteLogFetchInfo;
     private final @Nullable LogRecords records;
     private final long highWatermark;
+    @Nullable private final Long syncIndexWatermark;
     private final long filteredEndOffset;
     private final long minRetainOffset;
     private final long allIndexAckedOffset;
@@ -48,11 +49,13 @@ public class FetchLogResultForBucket extends ResultForBucket {
             long filteredEndOffset,
             long minRetainOffset,
             long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark,
             ApiError error) {
         super(tableBucket, error);
         this.remoteLogFetchInfo = remoteLogFetchInfo;
         this.records = records;
         this.highWatermark = highWatermark;
+        this.syncIndexWatermark = syncIndexWatermark;
         this.filteredEndOffset = filteredEndOffset;
         this.minRetainOffset = minRetainOffset;
         this.allIndexAckedOffset = allIndexAckedOffset;
@@ -66,7 +69,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
             long filteredEndOffset,
             long minRetainOffset) {
         return records(
-                tableBucket, records, highWatermark, filteredEndOffset, minRetainOffset, -1L);
+                tableBucket, records, highWatermark, filteredEndOffset, minRetainOffset, -1L, null);
     }
 
     /** Creates a local fetch result with follower offsets. */
@@ -76,7 +79,8 @@ public class FetchLogResultForBucket extends ResultForBucket {
             long highWatermark,
             long filteredEndOffset,
             long minRetainOffset,
-            long allIndexAckedOffset) {
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
         checkArgument(minRetainOffset >= -1L, "Min retain offset must be at least -1.");
         return new FetchLogResultForBucket(
                 tableBucket,
@@ -86,13 +90,14 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 filteredEndOffset,
                 minRetainOffset,
                 allIndexAckedOffset,
+                syncIndexWatermark,
                 ApiError.NONE);
     }
 
     /** Creates a successful remote fetch result. */
     public static FetchLogResultForBucket remote(
             TableBucket tableBucket, RemoteLogFetchInfo remoteLogFetchInfo, long highWatermark) {
-        return remote(tableBucket, remoteLogFetchInfo, highWatermark, -1L, -1L);
+        return remote(tableBucket, remoteLogFetchInfo, highWatermark, -1L, -1L, null);
     }
 
     /** Creates a remote fetch result with follower offsets. */
@@ -101,7 +106,8 @@ public class FetchLogResultForBucket extends ResultForBucket {
             RemoteLogFetchInfo remoteLogFetchInfo,
             long highWatermark,
             long minRetainOffset,
-            long allIndexAckedOffset) {
+            long allIndexAckedOffset,
+            @Nullable Long syncIndexWatermark) {
         return new FetchLogResultForBucket(
                 tableBucket,
                 checkNotNull(remoteLogFetchInfo, "remote log fetch info can not be null"),
@@ -110,6 +116,7 @@ public class FetchLogResultForBucket extends ResultForBucket {
                 -1L,
                 minRetainOffset,
                 allIndexAckedOffset,
+                syncIndexWatermark,
                 ApiError.NONE);
     }
 
@@ -117,12 +124,21 @@ public class FetchLogResultForBucket extends ResultForBucket {
     public static FetchLogResultForBucket empty(
             TableBucket tableBucket, long highWatermark, long filteredEndOffset) {
         return new FetchLogResultForBucket(
-                tableBucket, null, null, highWatermark, filteredEndOffset, -1L, -1L, ApiError.NONE);
+                tableBucket,
+                null,
+                null,
+                highWatermark,
+                filteredEndOffset,
+                -1L,
+                -1L,
+                null,
+                ApiError.NONE);
     }
 
     /** Creates a failed fetch result. */
     public static FetchLogResultForBucket error(TableBucket tableBucket, ApiError error) {
-        return new FetchLogResultForBucket(tableBucket, null, null, -1L, -1L, -1L, -1L, error);
+        return new FetchLogResultForBucket(
+                tableBucket, null, null, -1L, -1L, -1L, -1L, null, error);
     }
 
     /**
@@ -154,6 +170,17 @@ public class FetchLogResultForBucket extends ResultForBucket {
 
     public long getHighWatermark() {
         return highWatermark;
+    }
+
+    /** Returns the exclusive SYNC read limit when supplied by the server. */
+    @Nullable
+    public Long getSyncIndexWatermark() {
+        return syncIndexWatermark;
+    }
+
+    /** Returns the exclusive offset visible to the reader. */
+    public long getReadBoundaryOffset() {
+        return syncIndexWatermark != null ? syncIndexWatermark : highWatermark;
     }
 
     /**

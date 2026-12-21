@@ -30,6 +30,7 @@ import org.apache.fluss.exception.InvalidBucketRoutingException;
 import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.SchemaGetter;
@@ -56,9 +57,11 @@ import org.apache.fluss.rpc.messages.PbFetchLogRespForTable;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationManager;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.Projection;
 
@@ -110,6 +113,7 @@ public class LogFetcher implements Closeable {
     private final ArrowLogFetchCollector arrowLogFetchCollector;
     private final RemoteLogDownloader remoteLogDownloader;
     private final FetchLogReadPreference readPreference;
+    private final ReadMode readMode;
 
     @GuardedBy("this")
     private final Set<Integer> nodesWithPendingFetchRequests;
@@ -130,6 +134,27 @@ public class LogFetcher implements Closeable {
             ScannerMetricGroup scannerMetricGroup,
             RemoteFileDownloader remoteFileDownloader,
             LogRecordReadContext.SchemaResolution schemaResolution) {
+        this(
+                scannerName,
+                logScannerStatus,
+                conf,
+                metadataUpdater,
+                scannerMetricGroup,
+                remoteFileDownloader,
+                schemaResolution,
+                ReadMode.HIGH_WATERMARK);
+    }
+
+    LogFetcher(
+            String scannerName,
+            LogScannerStatus logScannerStatus,
+            Configuration conf,
+            MetadataUpdater metadataUpdater,
+            ScannerMetricGroup scannerMetricGroup,
+            RemoteFileDownloader remoteFileDownloader,
+            LogRecordReadContext.SchemaResolution schemaResolution,
+            ReadMode readMode) {
+        this.readMode = checkNotNull(readMode);
         this.tableReadContexts = new HashMap<>();
         this.chunkedFactory =
                 new ChunkedAllocationManager.ChunkedFactory(
@@ -409,6 +434,12 @@ public class LogFetcher implements Closeable {
                 return;
             }
 
+            Throwable failure = ExceptionUtils.stripCompletionException(e);
+            if (failure instanceof UnsupportedVersionException
+                    && readMode != ReadMode.HIGH_WATERMARK) {
+                logFetchBuffer.recordException(failure);
+                return;
+            }
             LOG.error("Failed to fetch log from node {}", destination, e);
             // if is invalid metadata exception, we need to clear table bucket meta
             // to enable another round of log fetch to request new medata
@@ -485,7 +516,8 @@ public class LogFetcher implements Closeable {
                                 trc,
                                 fetchResultForBucket.remoteLogFetchInfo(),
                                 fetchOffset,
-                                fetchResultForBucket.getHighWatermark());
+                                fetchResultForBucket.getHighWatermark(),
+                                fetchResultForBucket.getReadBoundaryOffset());
                     } else {
                         LogRecords logRecords = fetchResultForBucket.recordsOrEmpty();
                         boolean hasRecords = !MemoryLogRecords.EMPTY.equals(logRecords);
@@ -553,7 +585,8 @@ public class LogFetcher implements Closeable {
             TableReadContext tableReadContext,
             RemoteLogFetchInfo remoteLogFetchInfo,
             long firstFetchOffset,
-            long highWatermark) {
+            long highWatermark,
+            long readBoundary) {
         checkNotNull(remoteLogFetchInfo);
         FsPath remoteLogTabletDir = new FsPath(remoteLogFetchInfo.remoteLogTabletDir());
         List<RemoteLogSegment> remoteLogSegments = remoteLogFetchInfo.remoteLogSegmentList();
@@ -565,6 +598,9 @@ public class LogFetcher implements Closeable {
                 posInLogSegment = 0;
                 fetchOffset = segment.remoteLogStartOffset();
             }
+            if (readMode == ReadMode.SYNC_INDEX_WATERMARK && fetchOffset >= readBoundary) {
+                break;
+            }
             RemoteLogDownloadFuture downloadFuture =
                     remoteLogDownloader.requestRemoteLog(remoteLogTabletDir, segment);
             RemotePendingFetch pendingFetch =
@@ -575,6 +611,10 @@ public class LogFetcher implements Closeable {
                             posInLogSegment,
                             fetchOffset,
                             highWatermark,
+                            readMode == ReadMode.SYNC_INDEX_WATERMARK
+                                            && segment.remoteLogEndOffset() > readBoundary
+                                    ? readBoundary
+                                    : null,
                             tableReadContext.remoteReadContext,
                             logScannerStatus,
                             isCheckCrcs);
@@ -676,6 +716,9 @@ public class LogFetcher implements Closeable {
                                     .setMinBytes(minFetchBytes)
                                     .setMaxWaitMs(maxFetchWaitMs)
                                     .setReadPreference(readPreference.value());
+                    if (readMode != ReadMode.HIGH_WATERMARK) {
+                        request.setReadMode(readMode.value());
+                    }
                     request.addAllTablesReqs(tablesReqs);
                     fetchLogRequests.put(leader, request);
                 });

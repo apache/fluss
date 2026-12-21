@@ -2972,6 +2972,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         TablePath tablePath = coordinatorContext.getTablePathById(tb.getTableId());
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tb.getTableId());
         boolean hasIndexes = tableInfo != null && !tableInfo.getSchema().getIndexes().isEmpty();
+        boolean sync = tableInfo.getSchema().hasSyncIndex();
         ioExecutor.execute(
                 () -> {
                     try {
@@ -2986,18 +2987,32 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         // this involves IO operation (ZK), so we do it in ioExecutor
                         Long previousRecoverySnapshotId =
                                 event.getAddCompletedSnapshotData().getPreviousRecoverySnapshotId();
-                        completedSnapshotStore.add(
-                                completedSnapshot,
-                                previousRecoverySnapshotId,
-                                event.getBucketLeaderEpoch());
-                        // Index replication may lag behind the snapshot. Followers of indexed
-                        // tables receive the safe retention boundary through FetchLog.
-                        if (!hasIndexes) {
-                            coordinatorEventManager.put(
-                                    new NotifyKvSnapshotOffsetEvent(
-                                            tb, completedSnapshot.getLogOffset()));
+                        if (sync) {
+                            Long progress =
+                                    event.getAddCompletedSnapshotData().getSyncIndexAckedOffset();
+                            long retainOffset =
+                                    completedSnapshotStore.addSyncIndexSnapshot(
+                                            completedSnapshot,
+                                            previousRecoverySnapshotId,
+                                            event.getBucketLeaderEpoch(),
+                                            progress == null ? -1L : progress);
+                            callback.complete(
+                                    new CommitKvSnapshotResponse()
+                                            .setMinRetainedSnapshotLogOffset(retainOffset));
+                        } else {
+                            completedSnapshotStore.add(
+                                    completedSnapshot,
+                                    previousRecoverySnapshotId,
+                                    event.getBucketLeaderEpoch());
+                            // Index replication may lag behind the snapshot. Followers of indexed
+                            // tables receive the safe retention boundary through FetchLog.
+                            if (!hasIndexes) {
+                                coordinatorEventManager.put(
+                                        new NotifyKvSnapshotOffsetEvent(
+                                                tb, completedSnapshot.getLogOffset()));
+                            }
+                            callback.complete(new CommitKvSnapshotResponse());
                         }
-                        callback.complete(new CommitKvSnapshotResponse());
                     } catch (Exception e) {
                         callback.completeExceptionally(e);
                     }

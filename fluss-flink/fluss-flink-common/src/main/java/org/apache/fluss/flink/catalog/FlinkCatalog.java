@@ -1271,6 +1271,9 @@ public class FlinkCatalog extends AbstractCatalog {
             Map<String, String> newOptions = new HashMap<>(baseTable.getOptions());
             newOptions.put(BOOTSTRAP_SERVERS.key(), bootstrapServers);
             newOptions.putAll(securityConfigs);
+            newOptions.put(
+                    FlinkConnectorOptions.INTERNAL_CHANGELOG_HAS_PRIMARY_KEY.key(),
+                    String.valueOf(tableInfo.hasPrimaryKey()));
 
             // Create a new CatalogTable with the modified schema
             return CatalogTableAdapter.toCatalogTable(

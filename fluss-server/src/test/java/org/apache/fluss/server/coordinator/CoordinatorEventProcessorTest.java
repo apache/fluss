@@ -709,6 +709,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                         completedSnapshot,
                                         coordinatorEpoch,
                                         bucketLeaderEpoch,
+                                        null,
                                         null),
                                 responseCompletableFuture));
 
@@ -740,6 +741,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 completedSnapshot,
                                 coordinatorEpoch,
                                 invalidBucketLeaderEpoch,
+                                null,
                                 null),
                         responseCompletableFuture));
         assertThatThrownBy(responseCompletableFuture::get)
@@ -756,6 +758,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                 completedSnapshot,
                                 bucketLeaderEpoch,
                                 invalidCoordinatorEpoch,
+                                null,
                                 null),
                         responseCompletableFuture));
         assertThatThrownBy(responseCompletableFuture::get)
@@ -1388,6 +1391,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
                                         mockCompletedSnapshot(dir, bucket, 0),
                                         role.coordinatorEpoch(),
                                         role.leaderEpoch(),
+                                        null,
                                         null),
                                 committed));
         committed.get(10, TimeUnit.SECONDS);
@@ -1475,7 +1479,7 @@ class CoordinatorEventProcessorTest extends CoordinatorEventProcessorTestBase {
         coordinatorEventManager.put(
                 new CommitKvSnapshotEvent(
                         new CommitKvSnapshotData(
-                                completedSnapshot, coordinatorEpoch, bucketLeaderEpoch, null),
+                                completedSnapshot, coordinatorEpoch, bucketLeaderEpoch, null, null),
                         responseCompletableFuture2));
         responseCompletableFuture2.get();
         retry(

@@ -37,7 +37,7 @@ import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
@@ -475,7 +475,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 0L, 1024 * 1024)),
                 null,
                 future::complete);
@@ -495,7 +495,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         // 2. then, fetch records from active segments, result rhe local records in server.
         future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 47, 1024 * 1024)),
                 null,
                 future::complete);
@@ -525,7 +525,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> localFirstFuture =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 fetchData,
                 null,
                 localFirstFuture::complete);
@@ -537,14 +537,9 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> remoteFirstFuture =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        -1,
-                        true,
-                        Integer.MAX_VALUE,
-                        -1,
-                        -1,
-                        null,
-                        FetchLogReadPreference.REMOTE_FIRST),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withReadPreference(FetchLogReadPreference.REMOTE_FIRST)
+                        .build(),
                 fetchData,
                 null,
                 remoteFirstFuture::complete);
@@ -587,14 +582,9 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> fetchFuture =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        -1,
-                        true,
-                        Integer.MAX_VALUE,
-                        -1,
-                        -1,
-                        null,
-                        FetchLogReadPreference.REMOTE_FIRST),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withReadPreference(FetchLogReadPreference.REMOTE_FIRST)
+                        .build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 35L, 1024 * 1024)),
                 null,
                 fetchFuture::complete);
@@ -630,7 +620,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 0L, 1024 * 1024)),
                 null,
                 future::complete);
@@ -650,7 +640,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         // 6. then, fetch records from active segments, result rhe local records in server.
         future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 35, 1024 * 1024)),
                 null,
                 future::complete);
@@ -702,7 +692,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 20L, 1024 * 1024)),
                 null,
                 future::complete);
@@ -713,7 +703,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         // fetch from offset 0, should be from remote
         future = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, Integer.MAX_VALUE),
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(tb, new FetchReqInfo(tb.getTableId(), 0, 1024 * 1024)),
                 null,
                 future::complete);
@@ -1063,7 +1053,7 @@ class RemoteLogManagerTest extends RemoteLogTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> future =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(reader, Integer.MAX_VALUE),
+                new FetchParamsBuilder(reader, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(
                         tableBucket,
                         new FetchReqInfo(tableBucket.getTableId(), fetchOffset, 1024 * 1024)),

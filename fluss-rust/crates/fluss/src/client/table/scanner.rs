@@ -2781,6 +2781,7 @@ impl LogFetcher {
                         max_wait_ms: Some(self.fetch_wait_max_time_ms),
                         min_bytes: Some(self.fetch_min_bytes),
                         read_preference: None,
+                        read_mode: None,
                     };
                     (leader_id, fetch_log_request)
                 })
@@ -5222,6 +5223,7 @@ mod tests {
                     filtered_end_offset,
                     min_retain_offset: None,
                     all_index_acked_offset: None,
+                    sync_index_watermark: None,
                 }],
             }],
         }
@@ -5279,6 +5281,7 @@ mod tests {
                     filtered_end_offset: None,
                     min_retain_offset: None,
                     all_index_acked_offset: None,
+                    sync_index_watermark: None,
                 }],
             }],
         };
@@ -5341,6 +5344,7 @@ mod tests {
                     filtered_end_offset: None,
                     min_retain_offset: None,
                     all_index_acked_offset: None,
+                    sync_index_watermark: None,
                 }],
             }],
         };
@@ -5693,6 +5697,7 @@ mod tests {
                             filtered_end_offset: None,
                             min_retain_offset: None,
                             all_index_acked_offset: None,
+                            sync_index_watermark: None,
                         }],
                     }],
                 };

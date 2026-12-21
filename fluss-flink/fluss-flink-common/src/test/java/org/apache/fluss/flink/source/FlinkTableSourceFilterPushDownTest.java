@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.Predicate;
@@ -92,6 +93,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -202,6 +204,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -402,6 +405,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {3}, // partition key indexes (region)
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -503,6 +507,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {3}, // partition key indexes (region)
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -704,6 +709,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -884,6 +890,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             true, // streaming
+                            ScanReadMode.AUTO,
                             new FlinkConnectorOptionsUtils.StartupOptions(),
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -955,6 +962,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             false, // batch mode
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async
@@ -1052,6 +1060,7 @@ public class FlinkTableSourceFilterPushDownTest {
                             new int[] {}, // bucket key indexes
                             new int[] {}, // partition key indexes
                             false, // batch mode
+                            ScanReadMode.AUTO,
                             startupOptions,
                             FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                             false, // lookup async

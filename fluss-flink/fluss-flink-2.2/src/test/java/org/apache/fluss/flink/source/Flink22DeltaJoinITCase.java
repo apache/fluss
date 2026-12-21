@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.source;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.source.testutils.IndexedDeltaJoinTestHelper;
 import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
@@ -154,8 +155,14 @@ public class Flink22DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
-    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
-        assertSecondaryIndexDeltaJoinPlan(tEnv, tableNames);
+    void testDeltaJoinWithSyncIndexAndConcurrentInterleaving() throws Throwable {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false).interleave();
+    }
+
+    @Test
+    void testDeltaJoinWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoin(tEnv, tableNames);
     }
 
     @Test

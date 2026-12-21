@@ -40,7 +40,7 @@ import org.apache.fluss.server.authorizer.AuthorizationPlugin;
 import org.apache.fluss.server.authorizer.DefaultAuthorizer;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
-import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.zk.ZooKeeperClient;
@@ -229,7 +229,7 @@ class GatewayKafkaProduceBackendTest extends KafkaServerTestBase {
     private void acknowledge(TableBucket bucket) throws Exception {
         CompletableFuture<Void> fetched = new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(2, Integer.MAX_VALUE),
+                new FetchParamsBuilder(2, Integer.MAX_VALUE).build(),
                 Collections.singletonMap(
                         bucket, new FetchReqInfo(bucket.getTableId(), 1L, Integer.MAX_VALUE)),
                 null,

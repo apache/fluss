@@ -67,6 +67,7 @@ import org.apache.fluss.server.kv.snapshot.KvSnapshotDataDownloader;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotDownloadSpec;
 import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogReadInfo;
@@ -452,11 +453,12 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThat(appendInfo.shallowCount()).isEqualTo(1);
 
         FetchParams fetchParams =
-                new FetchParams(
-                        -1,
-                        (int)
-                                conf.get(ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MAX_BYTES)
-                                        .getBytes());
+                new FetchParamsBuilder(
+                                -1,
+                                (int)
+                                        conf.get(ConfigOptions.CLIENT_SCANNER_LOG_FETCH_MAX_BYTES)
+                                                .getBytes())
+                        .build();
         ProjectionPushdownCache projectionCache = new ProjectionPushdownCache();
         fetchParams.setCurrentFetch(
                 DATA1_TABLE_ID,
@@ -954,10 +956,16 @@ final class ReplicaTest extends ReplicaTestBase {
                     new TestSnapshotContext(dir.getPath()) {
                         @Override
                         public CompletedKvSnapshotCommitter getCompletedSnapshotReporter() {
-                            return (snapshot, coordinator, leader, previous) -> {
-                                testKvSnapshotStore.commitKvSnapshot(
-                                        snapshot, coordinator, leader, previous);
+                            return (snapshot, coordinator, leader, previous, syncOffset) -> {
+                                long retain =
+                                        testKvSnapshotStore.commitKvSnapshot(
+                                                snapshot,
+                                                coordinator,
+                                                leader,
+                                                previous,
+                                                syncOffset);
                                 release.await(10, TimeUnit.SECONDS);
+                                return retain;
                             };
                         }
 
@@ -1912,7 +1920,7 @@ final class ReplicaTest extends ReplicaTestBase {
 
     private static LogRecords fetchRecords(Replica replica, long offset, int follower)
             throws IOException {
-        FetchParams fetchParams = new FetchParams(follower, Integer.MAX_VALUE);
+        FetchParams fetchParams = new FetchParamsBuilder(follower, Integer.MAX_VALUE).build();
         fetchParams.setCurrentFetch(
                 replica.getTableBucket().getTableId(),
                 offset,

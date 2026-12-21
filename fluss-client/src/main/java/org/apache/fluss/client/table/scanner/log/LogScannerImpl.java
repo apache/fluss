@@ -35,6 +35,7 @@ import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.rpc.metrics.ClientMetricGroup;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.Projection;
 
@@ -80,7 +81,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             @Nullable int[] projectedFields,
             SchemaGetter schemaGetter,
             @Nullable Predicate recordBatchFilter,
-            @Nullable VariantFieldProjection variantProjection) {
+            @Nullable VariantFieldProjection variantProjection,
+            ReadMode readMode) {
         this(
                 conf,
                 tableInfo,
@@ -91,7 +93,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                 projectedFields,
                 schemaGetter,
                 recordBatchFilter,
-                variantProjection);
+                variantProjection,
+                readMode);
     }
 
     private LogScannerImpl(
@@ -104,7 +107,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             @Nullable int[] projectedFields,
             SchemaGetter schemaGetter,
             @Nullable Predicate recordBatchFilter,
-            @Nullable VariantFieldProjection variantProjection) {
+            @Nullable VariantFieldProjection variantProjection,
+            ReadMode readMode) {
         super(
                 tableInfo.getTablePath().toString(),
                 logScannerStatus,
@@ -115,7 +119,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                         metadataUpdater,
                         scannerMetricGroup,
                         remoteFileDownloader,
-                        LogRecordReadContext.SchemaResolution.TARGET),
+                        LogRecordReadContext.SchemaResolution.TARGET,
+                        readMode),
                 scannerMetricGroup,
                 conf,
                 metadataUpdater);

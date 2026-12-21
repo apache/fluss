@@ -363,6 +363,8 @@ pub struct FetchLogRequest {
     pub min_bytes: ::core::option::Option<i32>,
     #[prost(int32, optional, tag = "6")]
     pub read_preference: ::core::option::Option<i32>,
+    #[prost(int32, optional, tag = "7")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct FetchLogResponse {
@@ -731,9 +733,14 @@ pub struct CommitKvSnapshotRequest {
     /// The recovery snapshot this commit expects to replace (CAS precondition).
     #[prost(int64, optional, tag = "4")]
     pub previous_recovery_snapshot_id: ::core::option::Option<i64>,
+    #[prost(int64, optional, tag = "5")]
+    pub sync_index_acked_offset: ::core::option::Option<i64>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
-pub struct CommitKvSnapshotResponse {}
+pub struct CommitKvSnapshotResponse {
+    #[prost(int64, optional, tag = "1")]
+    pub min_retained_snapshot_log_offset: ::core::option::Option<i64>,
+}
 /// notify the log offset about kv snapshot
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct NotifyKvSnapshotOffsetRequest {
@@ -756,6 +763,8 @@ pub struct GetLatestKvSnapshotsRequest {
     pub table_path: PbTablePath,
     #[prost(string, optional, tag = "2")]
     pub partition_name: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(int32, optional, tag = "3")]
+    pub read_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLatestKvSnapshotsResponse {
@@ -1759,6 +1768,9 @@ pub struct PbFetchLogRespForBucket {
     /// The exclusive offset acknowledged by all secondary indexes. Only returned to followers of indexed main tables.
     #[prost(int64, optional, tag = "11")]
     pub all_index_acked_offset: ::core::option::Option<i64>,
+    /// The exclusive offset visible to SYNC_INDEX_WATERMARK readers. Only set when read_mode is SYNC_INDEX_WATERMARK.
+    #[prost(int64, optional, tag = "12")]
+    pub sync_index_watermark: ::core::option::Option<i64>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbPutKvReqForBucket {

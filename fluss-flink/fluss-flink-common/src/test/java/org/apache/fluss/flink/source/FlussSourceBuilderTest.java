@@ -23,11 +23,14 @@ import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.TimestampOffsetsInitializer;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.source.deserializer.FlussDeserializationSchema;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -49,6 +52,26 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
         bootstrapServers = conn.getConfiguration().get(ConfigOptions.BOOTSTRAP_SERVERS).get(0);
 
         createTable(defaultTablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+    }
+
+    @Test
+    void testScanReadModeResolution() throws Exception {
+        TablePath path = tableNames.tablePath(DEFAULT_DB, "read_mode");
+        createTable(
+                path,
+                TableDescriptor.builder(DEFAULT_PK_TABLE_DESCRIPTOR)
+                        .customProperty("scan.read-mode", "auto")
+                        .build());
+        FlussSourceBuilder<TestRecord> builder =
+                FlussSource.<TestRecord>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setDatabase(DEFAULT_DB)
+                        .setTable(path.getTableName())
+                        .setStartingOffsets(OffsetsInitializer.earliest())
+                        .setDeserializationSchema(new TestDeserializationSchema());
+        assertThat(builder.build().getReadMode()).isEqualTo(ReadMode.HIGH_WATERMARK);
+        assertThat(builder.setScanReadMode(ScanReadMode.SYNC_INDEX_WATERMARK).build().getReadMode())
+                .isEqualTo(ReadMode.SYNC_INDEX_WATERMARK);
     }
 
     @Test

@@ -749,7 +749,12 @@ public class ReplicaFetcherThreadTest {
                 remoteSnapshot);
         FetchLogResultForBucket remote =
                 FetchLogResultForBucket.remote(
-                        bucket, fetchInfo, nextFetchOffset, minRetainOffset, allIndexAckedOffset);
+                        bucket,
+                        fetchInfo,
+                        nextFetchOffset,
+                        minRetainOffset,
+                        allIndexAckedOffset,
+                        null);
         TestingLeaderEndpoint endpoint =
                 new TestingLeaderEndpoint(new Configuration(), leaderRM, follower) {
                     @Override

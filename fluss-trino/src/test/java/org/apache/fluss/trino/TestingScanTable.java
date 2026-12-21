@@ -29,6 +29,7 @@ import org.apache.fluss.client.table.writer.Upsert;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
+import org.apache.fluss.rpc.protocol.ReadMode;
 
 import java.io.IOException;
 import java.util.List;
@@ -76,6 +77,11 @@ class TestingScanTable implements Table {
             @Override
             public LogScanner createLogScanner() {
                 return TestingScanTable.this.createLogScanner(scan);
+            }
+
+            @Override
+            public LogScanner createLogScanner(ReadMode readMode) {
+                return createLogScanner();
             }
 
             @Override

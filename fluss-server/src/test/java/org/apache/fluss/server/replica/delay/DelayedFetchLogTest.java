@@ -23,6 +23,7 @@ import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.log.FetchParams;
+import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
@@ -66,7 +67,10 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
         CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
                 new CompletableFuture<>();
         replicaManager.fetchLogRecords(
-                new FetchParams(-1, 1, 1, Duration.ofMinutes(3).toMillis()),
+                new FetchParamsBuilder(-1, 1)
+                        .withMinFetchBytes(1)
+                        .withMaxWaitMs(Duration.ofMinutes(3).toMillis())
+                        .build(),
                 fetches,
                 null,
                 response::complete);
@@ -381,11 +385,10 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
             int minFetchBytes,
             Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
         replicaManager.fetchLogRecords(
-                new FetchParams(
-                        replicaId,
-                        Integer.MAX_VALUE,
-                        minFetchBytes,
-                        Duration.ofMinutes(3).toMillis()),
+                new FetchParamsBuilder(replicaId, Integer.MAX_VALUE)
+                        .withMinFetchBytes(minFetchBytes)
+                        .withMaxWaitMs(Duration.ofMinutes(3).toMillis())
+                        .build(),
                 Collections.singletonMap(
                         tableBucket,
                         new FetchReqInfo(tableBucket.getTableId(), fetchOffset, Integer.MAX_VALUE)),
@@ -421,7 +424,11 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
             long maxWaitMs,
             FetchBucketStatus prevFetchBucketStatus,
             Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
-        FetchParams fetchParams = new FetchParams(-1, Integer.MAX_VALUE, minFetchSize, maxWaitMs);
+        FetchParams fetchParams =
+                new FetchParamsBuilder(-1, Integer.MAX_VALUE)
+                        .withMinFetchBytes(minFetchSize)
+                        .withMaxWaitMs(maxWaitMs)
+                        .build();
         return new DelayedFetchLog(
                 fetchParams,
                 replicaManager,

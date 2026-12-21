@@ -61,6 +61,7 @@ import java.util.stream.Collectors;
 
 import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
 import static org.apache.fluss.flink.utils.PredicateConverter.convertToFlussPredicate;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /** A Flink table source for the $changelog virtual table. */
 public class ChangelogFlinkTableSource
@@ -74,6 +75,8 @@ public class ChangelogFlinkTableSource
     private final org.apache.flink.table.types.logical.RowType dataColumnsType;
     private final int[] partitionKeyIndexes;
     private final boolean streaming;
+    private final boolean baseTableHasPrimaryKey;
+    private final FlinkConnectorOptions.ScanReadMode scanReadMode;
     private final FlinkConnectorOptionsUtils.StartupOptions startupOptions;
     private final FlinkConnectorOptionsUtils.BoundedOptions boundedOptions;
     private final long scanPartitionDiscoveryIntervalMs;
@@ -137,6 +140,8 @@ public class ChangelogFlinkTableSource
                 changelogOutputType,
                 partitionKeyIndexes,
                 streaming,
+                false,
+                FlinkConnectorOptions.ScanReadMode.AUTO,
                 startupOptions,
                 FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
                 scanPartitionDiscoveryIntervalMs,
@@ -150,6 +155,8 @@ public class ChangelogFlinkTableSource
             org.apache.flink.table.types.logical.RowType changelogOutputType,
             int[] partitionKeyIndexes,
             boolean streaming,
+            boolean baseTableHasPrimaryKey,
+            FlinkConnectorOptions.ScanReadMode scanReadMode,
             FlinkConnectorOptionsUtils.StartupOptions startupOptions,
             FlinkConnectorOptionsUtils.BoundedOptions boundedOptions,
             long scanPartitionDiscoveryIntervalMs,
@@ -161,6 +168,8 @@ public class ChangelogFlinkTableSource
         this.changelogOutputType = changelogOutputType;
         this.partitionKeyIndexes = partitionKeyIndexes;
         this.streaming = streaming;
+        this.baseTableHasPrimaryKey = baseTableHasPrimaryKey;
+        this.scanReadMode = checkNotNull(scanReadMode, "scanReadMode must not be null");
         this.startupOptions = startupOptions;
         this.boundedOptions = boundedOptions;
         this.scanPartitionDiscoveryIntervalMs = scanPartitionDiscoveryIntervalMs;
@@ -239,6 +248,14 @@ public class ChangelogFlinkTableSource
                 new FlinkSource<>(
                         sourceConf,
                         tablePath,
+                        FlinkConnectorOptionsUtils.resolveScanReadMode(
+                                scanReadMode,
+                                streaming,
+                                false,
+                                baseTableHasPrimaryKey,
+                                false,
+                                false,
+                                tablePath),
                         // Changelog/binlog virtual tables are purely log-based and don't have a
                         // primary key, setting hasPrimaryKey "false" to ensure the enumerator
                         // fetches log-only splits (not snapshot splits), which is the correct
@@ -274,6 +291,8 @@ public class ChangelogFlinkTableSource
                         changelogOutputType,
                         partitionKeyIndexes,
                         streaming,
+                        baseTableHasPrimaryKey,
+                        scanReadMode,
                         startupOptions,
                         boundedOptions,
                         scanPartitionDiscoveryIntervalMs,

@@ -19,7 +19,9 @@ package org.apache.fluss.server.kv.snapshot;
 
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
+import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.utils.types.Tuple2;
 
 import org.slf4j.Logger;
@@ -76,26 +78,33 @@ public class ZooKeeperCompletedSnapshotHandleStore implements CompletedSnapshotH
     }
 
     @Override
-    public void updateRecoverySnapshot(
+    public int updateRecoverySnapshot(
             TableBucket bucket,
             long snapshotId,
+            @Nullable Long snapshotIdForSIWReads,
             @Nullable Long previousSnapshotId,
             int expectedLeaderEpoch)
             throws Exception {
-        client.updateRecoverySnapshot(bucket, snapshotId, previousSnapshotId, expectedLeaderEpoch);
+        return client.updateRecoverySnapshot(
+                bucket, snapshotId, snapshotIdForSIWReads, previousSnapshotId, expectedLeaderEpoch);
     }
 
     @Override
-    public Optional<CompletedSnapshotHandle> getRecoverySnapshot(TableBucket bucket)
-            throws Exception {
-        return client.getRecoveryBucketSnapshot(bucket)
-                .map(BucketSnapshot::toCompletedSnapshotHandle);
+    public Optional<VersionedData<RecoverySnapshot>> getRecoverySnapshotSelection(
+            TableBucket bucket) throws Exception {
+        return client.getRecoverySnapshotSelection(bucket);
     }
 
     @Override
     public void remove(TableBucket tableBucket, long snapshotId) throws Exception {
+        client.deleteTableBucketSnapshot(checkNotNull(tableBucket, "Table bucket"), snapshotId);
+    }
+
+    @Override
+    public void remove(TableBucket tableBucket, long snapshotId, int selectionVersion)
+            throws Exception {
         checkNotNull(tableBucket, "Table bucket");
-        client.deleteTableBucketSnapshot(tableBucket, snapshotId);
+        client.deleteTableBucketSnapshot(tableBucket, snapshotId, selectionVersion);
     }
 
     @Override

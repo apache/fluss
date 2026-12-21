@@ -18,7 +18,10 @@
 package org.apache.fluss.flink.source;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.source.testutils.IndexedDeltaJoinTestHelper;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.metadata.IndexType;
+import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
@@ -27,6 +30,7 @@ import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 import org.apache.fluss.types.DataTypes;
 
+import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.ValidationException;
@@ -38,9 +42,11 @@ import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -167,8 +173,29 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
-    void testDeltaJoinPlanWithSecondaryIndex() throws Exception {
-        assertSecondaryIndexDeltaJoinPlan(tEnv, tableNames);
+    void testDeltaJoinWithSyncIndexAndConcurrentInterleaving() throws Throwable {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false).interleave();
+    }
+
+    @Test
+    void testDeltaJoinCheckpointRecoveryWithSyncIndexWatermark(@TempDir File directory)
+            throws Throwable {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
+        tEnv.getConfig().getConfiguration().setString("execution.checkpointing.interval", "5 s");
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, false)
+                .recover(directory);
+    }
+
+    @Test
+    void testCompetingSyncAndAsyncIndexesWithOptInLookup() throws Exception {
+        new IndexedDeltaJoinTestHelper(tEnv, FLUSS_CLUSTER_EXTENSION, conn, true)
+                .competingIndexes();
+    }
+
+    @Test
+    void testDeltaJoinWithSecondaryIndex() throws Exception {
+        assertSecondaryIndexDeltaJoin(tEnv, tableNames);
     }
 
     @Test
@@ -1077,7 +1104,8 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
     }
 
     @Test
-    void testCascadedDeltaJoinPlanWithSecondaryIndex() throws Exception {
+    void testCascadedDeltaJoinWithSecondaryIndex() throws Exception {
+        tEnv.getConfig().set(ExecutionConfigOptions.TABLE_EXEC_DELTA_JOIN_CACHE_ENABLED, false);
         // Cascaded Delta Join in Flink 2.3 propagates DuplicateChanges.ALLOW only for
         // ONLY_UPDATE_AFTER joins (table.delete.behavior=IGNORE). Using non-prefix PK columns
         // (orders.user_id, users.region_id) ensures reverse lookups must use SYNC secondary
@@ -1087,15 +1115,24 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                         .column("order_id", DataTypes.INT())
                         .column("user_id", DataTypes.INT())
                         .column("amount", DataTypes.INT())
-                        .primaryKey("order_id", "user_id")
-                        .index("by_user", "user_id")
+                        .column("pt", DataTypes.STRING())
+                        .primaryKey("order_id", "user_id", "pt")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("user_id"),
+                                IndexVisibility.SYNC,
+                                2)
                         .build();
         String orders = tableNames.tableName("orders");
+        TablePath ordersPath = TablePath.of(DEFAULT_DB, orders);
         createTableWithIndexes(
-                TablePath.of(DEFAULT_DB, orders),
+                ordersPath,
                 TableDescriptor.builder()
                         .schema(orderSchema)
-                        .distributedBy(1, "order_id")
+                        .partitionedBy("pt")
+                        .distributedBy(3, "order_id")
+                        .customProperty("scan.partition.discovery.interval", "1s")
                         .property("table.delete.behavior", "IGNORE")
                         .build());
         Schema userSchema =
@@ -1103,15 +1140,30 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                         .column("user_id", DataTypes.INT())
                         .column("region_id", DataTypes.INT())
                         .column("tier", DataTypes.INT())
-                        .primaryKey("user_id", "region_id")
-                        .index("by_region", "region_id")
+                        .column("pt", DataTypes.STRING())
+                        .primaryKey("user_id", "region_id", "pt")
+                        .index(
+                                "by_user",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("user_id"),
+                                IndexVisibility.SYNC,
+                                2)
+                        .index(
+                                "by_region",
+                                IndexType.SECONDARY,
+                                Collections.singletonList("region_id"),
+                                IndexVisibility.SYNC,
+                                2)
                         .build();
         String users = tableNames.tableName("users");
+        TablePath usersPath = TablePath.of(DEFAULT_DB, users);
         createTableWithIndexes(
-                TablePath.of(DEFAULT_DB, users),
+                usersPath,
                 TableDescriptor.builder()
                         .schema(userSchema)
-                        .distributedBy(1, "user_id")
+                        .partitionedBy("pt")
+                        .distributedBy(3, "user_id")
+                        .customProperty("scan.partition.discovery.interval", "1s")
                         .property("table.delete.behavior", "IGNORE")
                         .build());
         String regions = tableNames.tableName("regions");
@@ -1121,19 +1173,68 @@ public class Flink23DeltaJoinITCase extends FlinkTestBase {
                 "region_id",
                 "region_id",
                 null,
-                ImmutableMap.of("table.delete.behavior", "IGNORE"));
+                ImmutableMap.of("table.delete.behavior", "IGNORE", "bucket.num", "2"));
         String sink = tableNames.tableName("sink");
-        createSink(
-                sink,
-                "order_id int, o_user_id int, u_user_id int, u_region_id int, r_region_id int, amount int, tier int, region_code int",
-                "order_id, o_user_id, u_user_id, u_region_id, r_region_id");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + sink
+                        + " (order_id INT, o_user_id INT, u_user_id INT, u_region_id INT, r_region_id INT, "
+                        + "amount INT, tier INT, region_code INT, o_pt STRING, u_pt STRING, "
+                        + "PRIMARY KEY (order_id, o_user_id, o_pt, u_user_id, u_region_id, u_pt, r_region_id) NOT ENFORCED) "
+                        + "WITH ('connector' = 'fluss', 'bucket.num' = '3')");
         String sql =
                 String.format(
-                        "INSERT INTO %s SELECT o.order_id, o.user_id, u.user_id, u.region_id, r.region_id, o.amount, u.tier, r.region_code "
+                        "INSERT INTO %s SELECT o.order_id, o.user_id, u.user_id, u.region_id, r.region_id, o.amount, u.tier, r.region_code, o.pt, u.pt "
                                 + "FROM %s o INNER JOIN %s u ON o.user_id = u.user_id "
                                 + "INNER JOIN %s r ON u.region_id = r.region_id",
                         sink, orders, users, regions);
         assertThat(tEnv.explainSql(sql)).contains("DeltaJoin", "round=[1]", "round=[2]");
+
+        TablePath regionsPath = TablePath.of(DEFAULT_DB, regions);
+        TablePath sinkPath = TablePath.of(DEFAULT_DB, sink);
+        for (String pt : Arrays.asList("p1", "p2")) {
+            createPartitionAndWait(ordersPath, "pt", pt);
+            createPartitionAndWait(usersPath, "pt", pt);
+        }
+        writeRows(
+                conn,
+                ordersPath,
+                Arrays.asList(row(1, 10, 100, "p1"), row(2, 20, 200, "p2")),
+                false);
+        writeRows(
+                conn,
+                usersPath,
+                Arrays.asList(row(10, 1000, 1, "p1"), row(20, 2000, 2, "p2")),
+                false);
+        writeRows(conn, regionsPath, Arrays.asList(row(1000, 99), row(2000, 77)), false);
+
+        JobClient job = tEnv.executeSql(sql).getJobClient().get();
+        try {
+            Row first = Row.of(1, 10, 10, 1000, 1000, 100, 1, 99, "p1", "p1");
+            Row second = Row.of(2, 20, 20, 2000, 2000, 200, 2, 77, "p2", "p2");
+            awaitIntRows(sinkPath, first, second);
+
+            createPartitionAndWait(ordersPath, "pt", "p3");
+            writeRows(conn, ordersPath, Collections.singletonList(row(3, 10, 300, "p3")), false);
+            awaitIntRows(
+                    sinkPath, first, second, Row.of(3, 10, 10, 1000, 1000, 300, 1, 99, "p3", "p1"));
+
+            writeRows(conn, usersPath, Collections.singletonList(row(10, 1000, 5, "p1")), false);
+            awaitIntRows(
+                    sinkPath,
+                    Row.of(1, 10, 10, 1000, 1000, 100, 5, 99, "p1", "p1"),
+                    Row.of(3, 10, 10, 1000, 1000, 300, 5, 99, "p3", "p1"),
+                    second);
+
+            writeRows(conn, regionsPath, Arrays.asList(row(1000, 88), row(2000, 66)), false);
+            awaitIntRows(
+                    sinkPath,
+                    Row.of(1, 10, 10, 1000, 1000, 100, 5, 88, "p1", "p1"),
+                    Row.of(3, 10, 10, 1000, 1000, 300, 5, 88, "p3", "p1"),
+                    Row.of(2, 20, 20, 2000, 2000, 200, 2, 66, "p2", "p2"));
+        } finally {
+            cancelAndWait(job);
+        }
     }
 
     @Test

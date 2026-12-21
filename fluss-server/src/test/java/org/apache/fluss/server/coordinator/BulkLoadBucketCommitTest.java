@@ -761,7 +761,8 @@ class BulkLoadBucketCommitTest {
                                 ordinary,
                                 client.getCurrentEpoch().getCoordinatorEpoch(),
                                 before.leaderEpoch(),
-                                NO_SNAPSHOT_ID),
+                                NO_SNAPSHOT_ID,
+                                null),
                         waiting));
         CompletableFuture<Void> commit =
                 manager.commitBucketSnapshot(LOAD_ID, bucket, snapshots, events);
