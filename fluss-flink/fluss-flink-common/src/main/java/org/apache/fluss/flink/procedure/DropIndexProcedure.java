@@ -27,7 +27,15 @@ import org.apache.flink.table.procedure.ProcedureContext;
 
 import java.util.Collections;
 
-/** Drops a secondary index from a Fluss table. */
+/**
+ * Drops a secondary index from a Fluss table.
+ *
+ * <p>Usage example:
+ *
+ * <pre>
+ * CALL sys.drop_index('my_db.my_table', 'idx_user');
+ * </pre>
+ */
 public class DropIndexProcedure extends ProcedureBase {
 
     /**
