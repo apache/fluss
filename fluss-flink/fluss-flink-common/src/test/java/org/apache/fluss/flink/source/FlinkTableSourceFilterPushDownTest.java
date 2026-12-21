@@ -41,6 +41,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
+import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -996,6 +998,104 @@ public class FlinkTableSourceFilterPushDownTest {
             // Verify the single row filter contains the correct value
             GenericRowData singleRowFilter = tableSource.getSingleRowFilter();
             assertThat(singleRowFilter.getInt(0)).isEqualTo(5);
+        }
+
+        @Test
+        void testBatchModePrimaryKeyPushdownValidatesNullDecimalAndTimestampLiterals() {
+            CallExpression nullCall =
+                    new CallExpression(
+                            BuiltInFunctionDefinitions.EQUALS,
+                            Arrays.asList(
+                                    new FieldReferenceExpression("id", DataTypes.INT(), 0, 0),
+                                    new ValueLiteralExpression(null, DataTypes.INT())),
+                            DataTypes.BOOLEAN());
+            FlinkTableSource.Result nullResult =
+                    tableSource.applyFilters(Collections.singletonList(nullCall));
+            assertThat(nullResult.getAcceptedFilters()).isEmpty();
+            assertThat(nullResult.getRemainingFilters()).containsExactly(nullCall);
+            assertThat(tableSource.getSingleRowFilter()).isNull();
+
+            FlinkTableSource decimalSource = createBatchPkSource(DataTypes.DECIMAL(10, 2));
+            CallExpression exactDecimal =
+                    new CallExpression(
+                            BuiltInFunctionDefinitions.EQUALS,
+                            Arrays.asList(
+                                    new FieldReferenceExpression(
+                                            "id", DataTypes.DECIMAL(10, 2), 0, 0),
+                                    new ValueLiteralExpression(new BigDecimal("1.5"))),
+                            DataTypes.BOOLEAN());
+            FlinkTableSource.Result exactResult =
+                    decimalSource.applyFilters(Collections.singletonList(exactDecimal));
+            assertThat(exactResult.getAcceptedFilters()).containsExactly(exactDecimal);
+            assertThat(decimalSource.getSingleRowFilter().getDecimal(0, 10, 2).toUnscaledLong())
+                    .isEqualTo(150L);
+
+            FlinkTableSource lossyDecimalSource = createBatchPkSource(DataTypes.DECIMAL(10, 2));
+            CallExpression lossyDecimal =
+                    new CallExpression(
+                            BuiltInFunctionDefinitions.EQUALS,
+                            Arrays.asList(
+                                    new FieldReferenceExpression(
+                                            "id", DataTypes.DECIMAL(10, 2), 0, 0),
+                                    new ValueLiteralExpression(new BigDecimal("1.555"))),
+                            DataTypes.BOOLEAN());
+            assertThat(
+                            lossyDecimalSource
+                                    .applyFilters(Collections.singletonList(lossyDecimal))
+                                    .getAcceptedFilters())
+                    .isEmpty();
+            assertThat(lossyDecimalSource.getSingleRowFilter()).isNull();
+
+            FlinkTableSource tsSource = createBatchPkSource(DataTypes.TIMESTAMP(3));
+            CallExpression finerTs =
+                    new CallExpression(
+                            BuiltInFunctionDefinitions.EQUALS,
+                            Arrays.asList(
+                                    new FieldReferenceExpression(
+                                            "id", DataTypes.TIMESTAMP(3), 0, 0),
+                                    new ValueLiteralExpression(
+                                            LocalDateTime.of(2025, 1, 1, 0, 0, 0, 123_456_000),
+                                            DataTypes.TIMESTAMP(6).notNull())),
+                            DataTypes.BOOLEAN());
+            assertThat(
+                            tsSource.applyFilters(Collections.singletonList(finerTs))
+                                    .getAcceptedFilters())
+                    .isEmpty();
+            assertThat(tsSource.getSingleRowFilter()).isNull();
+        }
+
+        private FlinkTableSource createBatchPkSource(
+                org.apache.flink.table.types.DataType pkDataType) {
+            RowType outputType =
+                    (RowType)
+                            DataTypes.ROW(
+                                            DataTypes.FIELD("id", pkDataType),
+                                            DataTypes.FIELD("name", DataTypes.STRING()))
+                                    .getLogicalType();
+            FlinkConnectorOptionsUtils.StartupOptions startupOptions =
+                    new FlinkConnectorOptionsUtils.StartupOptions();
+            startupOptions.startupMode = FlinkConnectorOptions.ScanStartupMode.FULL;
+            return new FlinkTableSource(
+                    TablePath.of("test_db", "test_batch_table"),
+                    new Configuration(),
+                    new TableConfig(new Configuration()),
+                    outputType,
+                    new int[] {0},
+                    new int[] {},
+                    new int[] {},
+                    false,
+                    startupOptions,
+                    FlinkConnectorOptionsUtils.BoundedOptions.unbounded(),
+                    false,
+                    false,
+                    null,
+                    LookupOptions.LookupCacheType.NONE,
+                    1000L,
+                    FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue(),
+                    false,
+                    null,
+                    Maps.newHashMap(),
+                    null);
         }
 
         @Test

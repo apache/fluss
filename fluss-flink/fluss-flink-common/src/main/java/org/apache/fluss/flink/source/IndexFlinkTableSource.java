@@ -28,7 +28,6 @@ import org.apache.fluss.flink.utils.PushdownUtils;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
-import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
@@ -41,16 +40,13 @@ import org.apache.flink.table.connector.source.abilities.SupportsFilterPushDown;
 import org.apache.flink.table.connector.source.abilities.SupportsLimitPushDown;
 import org.apache.flink.table.connector.source.abilities.SupportsProjectionPushDown;
 import org.apache.flink.table.expressions.ResolvedExpression;
-import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.DataType;
-import org.apache.flink.table.types.logical.DecimalType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 
 import javax.annotation.Nullable;
 
-import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -146,13 +142,9 @@ public final class IndexFlinkTableSource
         }
         List<ResolvedExpression> accepted = new ArrayList<>();
         List<ResolvedExpression> remaining = new ArrayList<>();
-        List<ResolvedExpression> candidates = new ArrayList<>();
-        for (ResolvedExpression filter : filters) {
-            (containsNullLiteral(filter) ? remaining : candidates).add(filter);
-        }
         List<PushdownUtils.FieldEqual> matches =
                 PushdownUtils.extractFieldEquals(
-                        candidates,
+                        filters,
                         types,
                         accepted,
                         remaining,
@@ -164,33 +156,13 @@ public final class IndexFlinkTableSource
                 if (values[keyPos] != null) {
                     return Result.of(Collections.emptyList(), filters);
                 }
-                Object value = match.equalValue;
-                if (value instanceof Decimal) {
-                    DecimalType targetType = (DecimalType) types.get(match.fieldIndex);
-                    BigDecimal bd = ((Decimal) value).toBigDecimal();
-                    Decimal converted =
-                            Decimal.fromBigDecimal(
-                                    bd, targetType.getPrecision(), targetType.getScale());
-                    if (converted == null || converted.toBigDecimal().compareTo(bd) != 0) {
-                        return Result.of(Collections.emptyList(), filters);
-                    }
-                    value = converted;
-                }
-                values[keyPos] = value;
+                values[keyPos] = match.equalValue;
             }
             encodedLookupRow = encodeLookupRow(GenericRow.of(values));
             hasRemainingFilters = !remaining.isEmpty();
             return Result.of(accepted, remaining);
         }
         return Result.of(Collections.emptyList(), filters);
-    }
-
-    private static boolean containsNullLiteral(ResolvedExpression expression) {
-        if (expression instanceof ValueLiteralExpression) {
-            return ((ValueLiteralExpression) expression).isNull();
-        }
-        return expression.getResolvedChildren().stream()
-                .anyMatch(IndexFlinkTableSource::containsNullLiteral);
     }
 
     private byte[] encodeLookupRow(GenericRow lookupRow) {

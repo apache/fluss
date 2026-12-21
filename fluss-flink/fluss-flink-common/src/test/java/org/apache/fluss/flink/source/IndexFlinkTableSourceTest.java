@@ -39,6 +39,8 @@ import org.apache.flink.util.InstantiationUtil;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.Instant;
+import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
@@ -47,6 +49,8 @@ import static org.apache.flink.table.api.DataTypes.BOOLEAN;
 import static org.apache.flink.table.api.DataTypes.DECIMAL;
 import static org.apache.flink.table.api.DataTypes.INT;
 import static org.apache.flink.table.api.DataTypes.STRING;
+import static org.apache.flink.table.api.DataTypes.TIMESTAMP;
+import static org.apache.flink.table.api.DataTypes.TIMESTAMP_LTZ;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -139,6 +143,113 @@ class IndexFlinkTableSourceTest {
                         new FieldReferenceExpression("v", DECIMAL(10, 2), 0, 0),
                         new ValueLiteralExpression(new BigDecimal(value))),
                 BOOLEAN());
+    }
+
+    @Test
+    void testTimestampLookupPrecision() {
+        TableInfo tsOwner = createOwner(DataTypes.TIMESTAMP(3));
+        IndexTableInfo tsIndex =
+                IndexTableInfo.derive(
+                        tsOwner,
+                        tsOwner.getSchema().getIndexes().get(0),
+                        2,
+                        2,
+                        Collections.emptyMap(),
+                        null);
+        IndexFlinkTableSource tsSource =
+                new IndexFlinkTableSource(
+                        new Configuration(),
+                        tsOwner,
+                        tsIndex,
+                        FlinkConversions.toFlinkRowType(
+                                tsIndex.getRowType().project(new int[] {0, 2, 3})));
+
+        LocalDateTime exact = LocalDateTime.of(2025, 1, 1, 0, 0, 0, 123_000_000);
+        ResolvedExpression exactFilter =
+                CallExpression.permanent(
+                        BuiltInFunctionDefinitions.EQUALS,
+                        Arrays.asList(
+                                new FieldReferenceExpression("v", TIMESTAMP(3), 0, 0),
+                                new ValueLiteralExpression(exact, TIMESTAMP(6).notNull())),
+                        BOOLEAN());
+        assertThat(
+                        tsSource.applyFilters(Collections.singletonList(exactFilter))
+                                .getAcceptedFilters())
+                .containsExactly(exactFilter);
+        assertThat(
+                        tsSource.createSource()
+                                .decodeLookupRow(tsIndex)
+                                .getTimestampNtz(0, 3)
+                                .toLocalDateTime())
+                .isEqualTo(exact);
+
+        LocalDateTime finer = LocalDateTime.of(2025, 1, 1, 0, 0, 0, 123_456_000);
+        ResolvedExpression finerFilter =
+                CallExpression.permanent(
+                        BuiltInFunctionDefinitions.EQUALS,
+                        Arrays.asList(
+                                new FieldReferenceExpression("v", TIMESTAMP(3), 0, 0),
+                                new ValueLiteralExpression(finer, TIMESTAMP(6).notNull())),
+                        BOOLEAN());
+        assertThat(
+                        tsSource.applyFilters(Collections.singletonList(finerFilter))
+                                .getRemainingFilters())
+                .containsExactly(finerFilter);
+        assertThat(tsSource.createSource().splits(2))
+                .hasOnlyElementsOfType(IndexSource.IndexBucketSplit.class);
+
+        TableInfo ltzOwner = createOwner(DataTypes.TIMESTAMP_LTZ(3));
+        IndexTableInfo ltzIndex =
+                IndexTableInfo.derive(
+                        ltzOwner,
+                        ltzOwner.getSchema().getIndexes().get(0),
+                        2,
+                        2,
+                        Collections.emptyMap(),
+                        null);
+        IndexFlinkTableSource ltzSource =
+                new IndexFlinkTableSource(
+                        new Configuration(),
+                        ltzOwner,
+                        ltzIndex,
+                        FlinkConversions.toFlinkRowType(
+                                ltzIndex.getRowType().project(new int[] {0, 2, 3})));
+
+        Instant exactInstant = Instant.parse("2025-01-01T00:00:00.123Z");
+        ResolvedExpression exactLtzFilter =
+                CallExpression.permanent(
+                        BuiltInFunctionDefinitions.EQUALS,
+                        Arrays.asList(
+                                new FieldReferenceExpression("v", TIMESTAMP_LTZ(3), 0, 0),
+                                new ValueLiteralExpression(
+                                        exactInstant, TIMESTAMP_LTZ(6).notNull())),
+                        BOOLEAN());
+        assertThat(
+                        ltzSource
+                                .applyFilters(Collections.singletonList(exactLtzFilter))
+                                .getAcceptedFilters())
+                .containsExactly(exactLtzFilter);
+
+        for (Instant finerInstant :
+                Arrays.asList(
+                        Instant.parse("2025-01-01T00:00:00.123456Z"),
+                        Instant.parse("1969-12-31T23:59:59.123456Z"))) {
+            ResolvedExpression finerLtzFilter =
+                    CallExpression.permanent(
+                            BuiltInFunctionDefinitions.EQUALS,
+                            Arrays.asList(
+                                    new FieldReferenceExpression("v", TIMESTAMP_LTZ(3), 0, 0),
+                                    new ValueLiteralExpression(
+                                            finerInstant, TIMESTAMP_LTZ(6).notNull())),
+                            BOOLEAN());
+            assertThat(
+                            ltzSource
+                                    .applyFilters(Collections.singletonList(finerLtzFilter))
+                                    .getRemainingFilters())
+                    .containsExactly(finerLtzFilter);
+            assertThat(ltzSource.createSource().splits(2))
+                    .hasOnlyElementsOfType(IndexSource.IndexBucketSplit.class);
+        }
     }
 
     @Test

@@ -62,8 +62,10 @@ import org.apache.flink.table.expressions.ValueLiteralExpression;
 import org.apache.flink.table.functions.BuiltInFunctionDefinitions;
 import org.apache.flink.table.functions.LookupFunction;
 import org.apache.flink.table.types.logical.DecimalType;
+import org.apache.flink.table.types.logical.LocalZonedTimestampType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.table.types.logical.TimestampType;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -157,6 +159,9 @@ public class PushdownUtils {
             ValueLiteralExpression valueLiteral,
             Map<Integer, LogicalType> fieldIndexToType,
             ValueConversion valueConversion) {
+        if (valueLiteral.isNull()) {
+            return null;
+        }
         int columnIndex = fieldsRef.getFieldIndex();
         if (fieldIndexToType.containsKey(columnIndex)) {
             LogicalType expectedType = fieldIndexToType.get(columnIndex);
@@ -167,9 +172,9 @@ public class PushdownUtils {
 
             final Object value;
             if (valueConversion == ValueConversion.FLINK_INTERNAL_VALUE) {
-                value = toFlinkInternalValue(valueLiteral);
+                value = toFlinkInternalValue(valueLiteral, expectedType);
             } else {
-                value = toFlussInternalValue(valueLiteral);
+                value = toFlussInternalValue(valueLiteral, expectedType);
             }
 
             if (value == null) {
@@ -182,91 +187,128 @@ public class PushdownUtils {
     }
 
     @Nullable
-    private static Object toFlussInternalValue(ValueLiteralExpression valueExp) {
-        LogicalType type = valueExp.getOutputDataType().getLogicalType();
-        Object value;
-        switch (type.getTypeRoot()) {
+    private static Object toFlussInternalValue(
+            ValueLiteralExpression valueExp, LogicalType expectedType) {
+        switch (expectedType.getTypeRoot()) {
             case CHAR:
             case VARCHAR:
-                value = BinaryString.fromString(valueExp.getValueAs(String.class).get());
-                break;
+                return valueExp.getValueAs(String.class).map(BinaryString::fromString).orElse(null);
             case BOOLEAN:
-                value = valueExp.getValueAs(Boolean.class).get();
-                break;
+                return valueExp.getValueAs(Boolean.class).orElse(null);
             case DECIMAL:
-                DecimalType decimalType = (DecimalType) type;
-                value =
-                        Decimal.fromBigDecimal(
-                                valueExp.getValueAs(BigDecimal.class).get(),
-                                decimalType.getPrecision(),
-                                decimalType.getScale());
-                break;
+                return valueExp.getValueAs(BigDecimal.class)
+                        .map(
+                                bd -> {
+                                    DecimalType decimalType = (DecimalType) expectedType;
+                                    Decimal converted =
+                                            Decimal.fromBigDecimal(
+                                                    bd,
+                                                    decimalType.getPrecision(),
+                                                    decimalType.getScale());
+                                    if (converted == null
+                                            || converted.toBigDecimal().compareTo(bd) != 0) {
+                                        return null;
+                                    }
+                                    return converted;
+                                })
+                        .orElse(null);
             case INTEGER:
-                value = valueExp.getValueAs(Integer.class).get();
-                break;
+                return valueExp.getValueAs(Integer.class).orElse(null);
             case BIGINT:
-                value = valueExp.getValueAs(Long.class).get();
-                break;
+                return valueExp.getValueAs(Long.class).orElse(null);
             case DOUBLE:
-                value = valueExp.getValueAs(Double.class).get();
-                break;
+                return valueExp.getValueAs(Double.class).orElse(null);
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-                value =
-                        TimestampNtz.fromLocalDateTime(
-                                valueExp.getValueAs(LocalDateTime.class).get());
-                break;
+                return valueExp.getValueAs(LocalDateTime.class)
+                        .filter(
+                                ts ->
+                                        fitsTimestampPrecision(
+                                                ts.getNano(),
+                                                ((TimestampType) expectedType).getPrecision()))
+                        .map(TimestampNtz::fromLocalDateTime)
+                        .orElse(null);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-                value = TimestampLtz.fromInstant(valueExp.getValueAs(Instant.class).get());
-                break;
+                return valueExp.getValueAs(Instant.class)
+                        .filter(
+                                ts ->
+                                        fitsTimestampPrecision(
+                                                ts.getNano(),
+                                                ((LocalZonedTimestampType) expectedType)
+                                                        .getPrecision()))
+                        .map(TimestampLtz::fromInstant)
+                        .orElse(null);
             default:
-                value = null;
-                break;
+                return null;
         }
-        return value;
     }
 
     @Nullable
-    private static Object toFlinkInternalValue(ValueLiteralExpression valueExp) {
-        LogicalType type = valueExp.getOutputDataType().getLogicalType();
-        Object value;
-        switch (type.getTypeRoot()) {
+    private static Object toFlinkInternalValue(
+            ValueLiteralExpression valueExp, LogicalType expectedType) {
+        switch (expectedType.getTypeRoot()) {
             case CHAR:
             case VARCHAR:
-                value = BinaryStringData.fromString(valueExp.getValueAs(String.class).get());
-                break;
+                return valueExp.getValueAs(String.class)
+                        .map(BinaryStringData::fromString)
+                        .orElse(null);
             case BOOLEAN:
-                value = valueExp.getValueAs(Boolean.class).get();
-                break;
+                return valueExp.getValueAs(Boolean.class).orElse(null);
             case DECIMAL:
-                DecimalType decimalType = (DecimalType) type;
-                value =
-                        DecimalData.fromBigDecimal(
-                                valueExp.getValueAs(BigDecimal.class).get(),
-                                decimalType.getPrecision(),
-                                decimalType.getScale());
-                break;
+                return valueExp.getValueAs(BigDecimal.class)
+                        .map(
+                                bd -> {
+                                    DecimalType decimalType = (DecimalType) expectedType;
+                                    DecimalData converted =
+                                            DecimalData.fromBigDecimal(
+                                                    bd,
+                                                    decimalType.getPrecision(),
+                                                    decimalType.getScale());
+                                    if (converted == null
+                                            || converted.toBigDecimal().compareTo(bd) != 0) {
+                                        return null;
+                                    }
+                                    return converted;
+                                })
+                        .orElse(null);
             case INTEGER:
-                value = valueExp.getValueAs(Integer.class).get();
-                break;
+                return valueExp.getValueAs(Integer.class).orElse(null);
             case BIGINT:
-                value = valueExp.getValueAs(Long.class).get();
-                break;
+                return valueExp.getValueAs(Long.class).orElse(null);
             case DOUBLE:
-                value = valueExp.getValueAs(Double.class).get();
-                break;
+                return valueExp.getValueAs(Double.class).orElse(null);
             case TIMESTAMP_WITHOUT_TIME_ZONE:
-                value =
-                        TimestampData.fromLocalDateTime(
-                                valueExp.getValueAs(LocalDateTime.class).get());
-                break;
+                return valueExp.getValueAs(LocalDateTime.class)
+                        .filter(
+                                ts ->
+                                        fitsTimestampPrecision(
+                                                ts.getNano(),
+                                                ((TimestampType) expectedType).getPrecision()))
+                        .map(TimestampData::fromLocalDateTime)
+                        .orElse(null);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-                value = TimestampData.fromInstant(valueExp.getValueAs(Instant.class).get());
-                break;
+                return valueExp.getValueAs(Instant.class)
+                        .filter(
+                                ts ->
+                                        fitsTimestampPrecision(
+                                                ts.getNano(),
+                                                ((LocalZonedTimestampType) expectedType)
+                                                        .getPrecision()))
+                        .map(TimestampData::fromInstant)
+                        .orElse(null);
             default:
-                value = null;
-                break;
+                return null;
         }
-        return value;
+    }
+
+    private static boolean fitsTimestampPrecision(int nanoOfSecond, int precision) {
+        if (precision >= 9) {
+            return true;
+        }
+        int unit = 1;
+        for (int i = precision; i < 9; i++) {
+            unit *= 10;
+        }
+        return nanoOfSecond % unit == 0;
     }
 
     public static Collection<RowData> querySingleRow(
