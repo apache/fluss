@@ -22,7 +22,10 @@ import org.apache.fluss.client.admin.ListOffsetsResult;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.ExceptionUtils;
 
@@ -82,6 +85,30 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
 
     @Override
     public Map<Integer, Long> committedOffsets(
+            String groupId, @Nullable String partitionName, Collection<Integer> buckets) {
+        final TableInfo tableInfo;
+        final Long partitionId;
+        try {
+            tableInfo = flussAdmin.getTableInfo(tablePath).get();
+            partitionId =
+                    partitionName == null ? null : resolvePartitionId(tableInfo, partitionName);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new FlussRuntimeException(
+                    "Interrupted while resolving offsets for " + tablePath, e);
+        } catch (ExecutionException e) {
+            throw new FlussRuntimeException(
+                    "Failed to resolve offsets for " + tablePath,
+                    ExceptionUtils.stripExecutionException(e));
+        }
+        return committedOffsets(
+                groupId,
+                new OffsetInitializationContext(
+                        tableInfo.getTableId(), partitionId, partitionName, buckets));
+    }
+
+    @Override
+    public Map<Integer, Long> committedOffsets(
             String groupId, OffsetInitializationContext context) {
         Collection<Integer> buckets = context.getBuckets();
         try {
@@ -113,6 +140,24 @@ public class BucketOffsetsRetrieverImpl implements OffsetsInitializer.BucketOffs
                             + " due to",
                     ExceptionUtils.stripExecutionException(e));
         }
+    }
+
+    private long resolvePartitionId(TableInfo tableInfo, String partitionName)
+            throws InterruptedException, ExecutionException {
+        ResolvedPartitionSpec partitionSpec =
+                ResolvedPartitionSpec.fromPartitionName(
+                        tableInfo.getPartitionKeys(), partitionName);
+        return flussAdmin
+                .listPartitionInfos(tablePath, partitionSpec.toPartitionSpec())
+                .get()
+                .stream()
+                .filter(p -> p.getPartitionName().equals(partitionName))
+                .map(PartitionInfo::getPartitionId)
+                .findFirst()
+                .orElseThrow(
+                        () ->
+                                new FlussRuntimeException(
+                                        "Partition not found: " + tablePath + "/" + partitionName));
     }
 
     private Map<Integer, Long> listOffsets(

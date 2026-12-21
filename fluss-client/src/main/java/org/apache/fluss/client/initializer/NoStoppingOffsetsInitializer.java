@@ -17,6 +17,9 @@
 
 package org.apache.fluss.client.initializer;
 
+import javax.annotation.Nullable;
+
+import java.util.Collection;
 import java.util.Map;
 import java.util.stream.Collectors;
 
@@ -33,8 +36,9 @@ public class NoStoppingOffsetsInitializer implements OffsetsInitializer {
 
     @Override
     public Map<Integer, Long> getBucketOffsets(
-            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
-        return context.getBuckets().stream()
-                .collect(Collectors.toMap(x -> x, x -> NO_STOPPING_OFFSET));
+            @Nullable String partitionName,
+            Collection<Integer> buckets,
+            OffsetsInitializer.BucketOffsetsRetriever bucketOffsetsRetriever) {
+        return buckets.stream().collect(Collectors.toMap(x -> x, x -> NO_STOPPING_OFFSET));
     }
 }

@@ -29,6 +29,7 @@ import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.utils.ExceptionUtils;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -42,6 +43,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -178,6 +180,32 @@ class ConsumerGroupAdminITCase extends ClientToServerITCaseBase {
         assertThat(listed)
                 .containsEntry(new TableBucket(2L, 10L, 0), new OffsetMetadata(200L, "p10"))
                 .containsEntry(new TableBucket(2L, 20L, 1), new OffsetMetadata(301L, "p20"));
+    }
+
+    @Test
+    void testCommittedOffsetsByPartitionName() throws Exception {
+        TablePath path = new TestTableNames().tablePath("test_db", "offsets_by_name");
+        long tableId = createTable(path, DATA1_PARTITIONED_TABLE_DESCRIPTOR, true);
+        Map.Entry<String, Long> partition =
+                FLUSS_CLUSTER_EXTENSION
+                        .waitUntilPartitionAllReady(path)
+                        .entrySet()
+                        .iterator()
+                        .next();
+        String groupId = uniqueGroupId("by-name");
+        TableBucket bucket = new TableBucket(tableId, partition.getValue(), 0);
+        admin.alterConsumerGroupOffsets(
+                        groupId, Collections.singletonMap(bucket, new OffsetMetadata(13L)))
+                .all()
+                .get();
+
+        OffsetsInitializer initializer = OffsetsInitializer.committed(groupId);
+        OffsetsInitializer.BucketOffsetsRetriever retriever =
+                new BucketOffsetsRetrieverImpl(admin, path);
+        assertThat(
+                        initializer.getBucketOffsets(
+                                partition.getKey(), Collections.singleton(0), retriever))
+                .containsEntry(0, 13L);
     }
 
     @Test

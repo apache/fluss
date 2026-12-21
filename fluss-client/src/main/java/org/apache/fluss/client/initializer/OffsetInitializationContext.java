@@ -49,10 +49,6 @@ public final class OffsetInitializationContext {
         this.buckets = buckets;
     }
 
-    OffsetInitializationContext withBuckets(Collection<Integer> buckets) {
-        return new OffsetInitializationContext(tableId, partitionId, partitionName, buckets);
-    }
-
     @Nullable
     public String getPartitionName() {
         return partitionName;

@@ -1192,16 +1192,13 @@ public class FlinkSourceEnumerator
         }
 
         if (!bucketsNeedInitOffset.isEmpty()) {
-            OffsetInitializationContext offsetContext =
-                    new OffsetInitializationContext(
-                            tableId, partitionId, partitionName, bucketsNeedInitOffset);
             startingOffsetsInitializer
-                    .getBucketOffsets(offsetContext, bucketOffsetsRetriever)
+                    .getBucketOffsets(partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever)
                     .forEach(
                             (bucketId, startingOffset) ->
                                     splits.add(
                                             new LogSplit(
-                                                    offsetContext.getTableBucket(bucketId),
+                                                    new TableBucket(tableId, partitionId, bucketId),
                                                     partitionName,
                                                     startingOffset)));
         }
@@ -1242,7 +1239,7 @@ public class FlinkSourceEnumerator
                             offsetContext, bucketOffsetsRetriever);
             Map<Integer, Long> stoppingOffsets =
                     stoppingOffsetsInitializer.getBucketOffsets(
-                            offsetContext, bucketOffsetsRetriever);
+                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
             for (Integer bucketId : bucketsNeedInitOffset) {
                 Long startingOffset = startingOffsets.get(bucketId);
                 Long stoppingOffset = stoppingOffsets.get(bucketId);

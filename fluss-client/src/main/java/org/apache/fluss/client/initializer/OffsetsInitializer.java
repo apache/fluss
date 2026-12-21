@@ -17,7 +17,6 @@
 
 package org.apache.fluss.client.initializer;
 
-import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.config.ConsumerOffsetReset;
@@ -29,16 +28,38 @@ import java.io.Serializable;
 import java.util.Collection;
 import java.util.Map;
 
-/** Initializes the starting or stopping offsets of a set of buckets. */
+/** An interface for users to specify the starting offset. */
 public interface OffsetsInitializer extends Serializable {
 
-    /** Returns offsets by bucket for the table and partition discovered by the source. */
-    @Internal
+    /**
+     * Get the initial offsets for the given fluss buckets. These offsets will be used as starting
+     * offsets of the fluss buckets.
+     *
+     * @param partitionName the partition name of the buckets if they are partitioned. Otherwise,
+     *     null.
+     * @param buckets the fluss buckets to get the starting offsets.
+     * @param bucketOffsetsRetriever a helper to retrieve information of the fluss buckets.
+     * @return A mapping from fluss bucket to their offsets to start scanning from.
+     */
     Map<Integer, Long> getBucketOffsets(
-            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever);
+            @Nullable String partitionName,
+            Collection<Integer> buckets,
+            BucketOffsetsRetriever bucketOffsetsRetriever);
 
-    /** Retrieves offsets for an initializer during split discovery. */
-    @Internal
+    /**
+     * Initializes buckets with the identity discovered by the source. Initializers that only need
+     * the partition name keep their existing lookup.
+     */
+    default Map<Integer, Long> getBucketOffsets(
+            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
+        return getBucketOffsets(
+                context.getPartitionName(), context.getBuckets(), bucketOffsetsRetriever);
+    }
+
+    /**
+     * An interface that provides necessary information to the {@link OffsetsInitializer} to get the
+     * initial offsets of the fluss buckets.
+     */
     interface BucketOffsetsRetriever {
         Map<Integer, Long> latestOffsets(
                 @Nullable String partitionName, Collection<Integer> buckets);
@@ -50,10 +71,25 @@ public interface OffsetsInitializer extends Serializable {
                 @Nullable String partitionName, Collection<Integer> buckets, long timestamp);
 
         /**
-         * Fetches the group's committed offsets using the discovered table and partition IDs.
-         * Buckets without a committed offset are absent from the returned map.
+         * Fetch the last committed offset of {@code groupId} for each of {@code buckets}. Buckets
+         * without a committed offset (never-committed) are absent from the returned map — the
+         * caller decides the fallback behavior.
+         *
+         * @param groupId the consumer group whose committed offsets should be fetched
+         * @param partitionName the partition name of the buckets if they are partitioned.
+         *     Otherwise, null.
+         * @param buckets the buckets whose committed offsets should be fetched
+         * @return a mapping from bucket to its committed offset; buckets without a committed offset
+         *     are absent
          */
-        Map<Integer, Long> committedOffsets(String groupId, OffsetInitializationContext context);
+        Map<Integer, Long> committedOffsets(
+                String groupId, @Nullable String partitionName, Collection<Integer> buckets);
+
+        /** Fetches committed offsets for the discovered buckets, using their IDs if supported. */
+        default Map<Integer, Long> committedOffsets(
+                String groupId, OffsetInitializationContext context) {
+            return committedOffsets(groupId, context.getPartitionName(), context.getBuckets());
+        }
     }
 
     // --------------- factory methods ---------------

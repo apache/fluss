@@ -43,7 +43,7 @@ class CommittedOffsetsInitializerTest {
     }
 
     @Test
-    void testLatestFallbackOnlyForMissingOffsets() {
+    void testDiscoveredPartitionWithNameBasedRetriever() {
         OffsetInitializationContext context =
                 new OffsetInitializationContext(1L, 2L, "pt", Arrays.asList(0, 1, 2));
         TestingRetriever retriever = new TestingRetriever();
@@ -52,7 +52,7 @@ class CommittedOffsetsInitializerTest {
                         .getBucketOffsets(context, retriever);
 
         assertThat(offsets).containsEntry(0, 5L).containsEntry(1, 10L).containsEntry(2, 10L);
-        assertThat(retriever.committedContext).isSameAs(context);
+        assertThat(retriever.committedPartition).isEqualTo("pt");
         assertThat(retriever.latestPartition).isEqualTo("pt");
         assertThat(retriever.latestBuckets).containsExactly(1, 2);
     }
@@ -76,7 +76,7 @@ class CommittedOffsetsInitializerTest {
                 .containsEntry(1, 0L);
         assertThat(retriever.timestampPartition).isEqualTo("pt");
         assertThat(retriever.timestamp).isEqualTo(123L);
-        assertThat(retriever.committedContext).isNull();
+        assertThat(retriever.committedPartition).isNull();
     }
 
     @Test
@@ -84,9 +84,7 @@ class CommittedOffsetsInitializerTest {
         OffsetsInitializer initializer =
                 OffsetsInitializer.committed("group", ConsumerOffsetReset.EARLIEST);
         Map<Integer, Long> offsets =
-                initializer.getBucketOffsets(
-                        new OffsetInitializationContext(1L, null, null, Arrays.asList(0, 1, 2)),
-                        new TestingRetriever());
+                initializer.getBucketOffsets(null, Arrays.asList(0, 1, 2), new TestingRetriever());
 
         assertThat(offsets)
                 .containsEntry(0, 5L)
@@ -95,9 +93,26 @@ class CommittedOffsetsInitializerTest {
     }
 
     @Test
+    void testLatestFallback() {
+        OffsetsInitializer initializer =
+                OffsetsInitializer.committed("group", ConsumerOffsetReset.LATEST);
+        Map<Integer, Long> offsets =
+                initializer.getBucketOffsets(null, Arrays.asList(0, 1, 2), new TestingRetriever());
+
+        assertThat(offsets).containsEntry(0, 5L).containsEntry(1, 10L).containsEntry(2, 10L);
+    }
+
+    @Test
     void testNoneFallbackThrowsWhenOffsetMissing() {
         OffsetsInitializer initializer =
                 OffsetsInitializer.committed("group", ConsumerOffsetReset.NONE);
+
+        assertThatThrownBy(
+                        () ->
+                                initializer.getBucketOffsets(
+                                        null, Arrays.asList(0, 1, 2), new TestingRetriever()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("reset policy is none");
 
         OffsetInitializationContext context =
                 new OffsetInitializationContext(1L, 2L, "pt", Arrays.asList(0, 1, 2));
@@ -108,7 +123,7 @@ class CommittedOffsetsInitializerTest {
 
     private static final class TestingRetriever
             implements OffsetsInitializer.BucketOffsetsRetriever {
-        private OffsetInitializationContext committedContext;
+        private String committedPartition;
         private String latestPartition;
         private Collection<Integer> latestBuckets;
         private String timestampPartition;
@@ -137,8 +152,8 @@ class CommittedOffsetsInitializerTest {
 
         @Override
         public Map<Integer, Long> committedOffsets(
-                String groupId, OffsetInitializationContext context) {
-            this.committedContext = context;
+                String groupId, String partitionName, Collection<Integer> buckets) {
+            this.committedPartition = partitionName;
             Map<Integer, Long> offsets = new HashMap<>();
             offsets.put(0, 5L);
             offsets.put(1, -1L);

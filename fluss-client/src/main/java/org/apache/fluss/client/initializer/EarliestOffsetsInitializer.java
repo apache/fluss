@@ -17,6 +17,9 @@
 
 package org.apache.fluss.client.initializer;
 
+import javax.annotation.Nullable;
+
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -32,9 +35,11 @@ class EarliestOffsetsInitializer implements OffsetsInitializer {
 
     @Override
     public Map<Integer, Long> getBucketOffsets(
-            OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
+            @Nullable String partitionName,
+            Collection<Integer> buckets,
+            BucketOffsetsRetriever bucketOffsetsRetriever) {
         Map<Integer, Long> initialOffsets = new HashMap<>();
-        for (Integer tb : context.getBuckets()) {
+        for (Integer tb : buckets) {
             initialOffsets.put(tb, EARLIEST_OFFSET);
         }
         return initialOffsets;

@@ -20,6 +20,8 @@ package org.apache.fluss.client.initializer;
 import org.apache.fluss.config.ConsumerOffsetReset;
 import org.apache.fluss.metadata.GroupId;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -47,9 +49,30 @@ class CommittedOffsetsInitializer implements OffsetsInitializer {
 
     @Override
     public Map<Integer, Long> getBucketOffsets(
+            @Nullable String partitionName,
+            Collection<Integer> buckets,
+            BucketOffsetsRetriever bucketOffsetsRetriever) {
+        Map<Integer, Long> committed =
+                bucketOffsetsRetriever.committedOffsets(groupId, partitionName, buckets);
+        return applyResetPolicy(partitionName, buckets, bucketOffsetsRetriever, committed);
+    }
+
+    @Override
+    public Map<Integer, Long> getBucketOffsets(
             OffsetInitializationContext context, BucketOffsetsRetriever bucketOffsetsRetriever) {
         Map<Integer, Long> committed = bucketOffsetsRetriever.committedOffsets(groupId, context);
-        Collection<Integer> buckets = context.getBuckets();
+        return applyResetPolicy(
+                context.getPartitionName(),
+                context.getBuckets(),
+                bucketOffsetsRetriever,
+                committed);
+    }
+
+    private Map<Integer, Long> applyResetPolicy(
+            @Nullable String partitionName,
+            Collection<Integer> buckets,
+            BucketOffsetsRetriever bucketOffsetsRetriever,
+            Map<Integer, Long> committed) {
         // Buckets whose committed offset is missing (never committed) or negative follow the
         // configured reset policy.
         List<Integer> missing = new ArrayList<>();
@@ -63,19 +86,20 @@ class CommittedOffsetsInitializer implements OffsetsInitializer {
             }
         }
         if (!missing.isEmpty()) {
-            if (resetPolicy == ConsumerOffsetReset.NONE) {
+            if (resetPolicy == ConsumerOffsetReset.EARLIEST) {
+                initial.putAll(
+                        OffsetsInitializer.earliest()
+                                .getBucketOffsets(partitionName, missing, bucketOffsetsRetriever));
+            } else if (resetPolicy == ConsumerOffsetReset.LATEST) {
+                initial.putAll(
+                        OffsetsInitializer.latest()
+                                .getBucketOffsets(partitionName, missing, bucketOffsetsRetriever));
+            } else {
                 throw new IllegalStateException(
                         "No committed offset for buckets "
                                 + missing
                                 + " and the reset policy is none");
             }
-            OffsetsInitializer fallback =
-                    resetPolicy == ConsumerOffsetReset.EARLIEST
-                            ? OffsetsInitializer.earliest()
-                            : OffsetsInitializer.latest();
-            initial.putAll(
-                    fallback.getBucketOffsets(
-                            context.withBuckets(missing), bucketOffsetsRetriever));
         }
         return initial;
     }

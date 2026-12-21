@@ -19,10 +19,10 @@ package org.apache.fluss.spark.read
 
 import org.apache.fluss.client.{Connection, ConnectionFactory}
 import org.apache.fluss.client.admin.Admin
-import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetInitializationContext, OffsetsInitializer}
+import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.config.Configuration
 import org.apache.fluss.exception.FlussRuntimeException
-import org.apache.fluss.metadata.{PartitionInfo, TableInfo, TablePath}
+import org.apache.fluss.metadata.{PartitionInfo, TableBucket, TableInfo, TablePath}
 import org.apache.fluss.utils.json.TableBucketOffsets
 
 import org.apache.spark.internal.Logging
@@ -231,17 +231,34 @@ object FlussMicroBatchStream {
       bucketOffsetsRetrieverImpl: BucketOffsetsRetrieverImpl,
       buckets: Seq[Int],
       partitionInfo: Option[PartitionInfo]): TableBucketOffsets = {
-    val context = new OffsetInitializationContext(
+    val latestOffsets = partitionInfo match {
+      case Some(partitionInfo) =>
+        offsetsInitializer
+          .getBucketOffsets(
+            partitionInfo.getPartitionName,
+            buckets.map(Integer.valueOf).asJava,
+            bucketOffsetsRetrieverImpl)
+          .asScala
+          .map {
+            case (bucket, offset) =>
+              val tableBucket =
+                new TableBucket(tableInfo.getTableId, partitionInfo.getPartitionId, bucket)
+              tableBucket -> offset
+          }
+
+      case None =>
+        offsetsInitializer
+          .getBucketOffsets(null, buckets.map(Integer.valueOf).asJava, bucketOffsetsRetrieverImpl)
+          .asScala
+          .map {
+            case (bucket, offset) =>
+              val tableBucket = new TableBucket(tableInfo.getTableId, bucket)
+              tableBucket -> offset
+          }
+    }
+    new TableBucketOffsets(
       tableInfo.getTableId,
-      partitionInfo.map(info => Long.box(info.getPartitionId)).orNull,
-      partitionInfo.map(_.getPartitionName).orNull,
-      buckets.map(Integer.valueOf).asJava
-    )
-    val latestOffsets = offsetsInitializer
-      .getBucketOffsets(context, bucketOffsetsRetrieverImpl)
-      .asScala
-      .map { case (bucket, offset) => context.getTableBucket(bucket) -> offset }
-    new TableBucketOffsets(tableInfo.getTableId, latestOffsets.asJava)
+      latestOffsets.map(e => (e._1, long2Long(e._2))).asJava)
   }
 }
 

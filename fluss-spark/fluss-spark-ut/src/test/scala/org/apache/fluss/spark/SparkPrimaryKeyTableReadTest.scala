@@ -17,9 +17,9 @@
 
 package org.apache.fluss.spark
 
-import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetInitializationContext, OffsetsInitializer}
+import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.config.{ConfigOptions, Configuration}
-import org.apache.fluss.metadata.{TableBucketSnapshot, TablePath}
+import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
 import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussUpsertInputPartition, FlussUpsertScan}
 
 import org.apache.spark.sql.{DataFrame, Row}
@@ -316,12 +316,11 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
     val tableId = kvSnapshots.getTableId
     val partitionId = kvSnapshots.getPartitionId
     val bucketIds = kvSnapshots.getBucketIds
-    val context = new OffsetInitializationContext(tableId, partitionId, partitionName, bucketIds)
     val bucketIdToLogOffset =
-      latestOffsetsInitializer.getBucketOffsets(context, bucketOffsetsRetriever)
+      latestOffsetsInitializer.getBucketOffsets(partitionName, bucketIds, bucketOffsetsRetriever)
     bucketIds.asScala.map {
       bucketId =>
-        val tableBucket = context.getTableBucket(bucketId)
+        val tableBucket = new TableBucket(tableId, partitionId, bucketId)
         val snapshotId =
           kvSnapshots.getSnapshotId(bucketId).orElse(TableBucketSnapshot.NO_SNAPSHOT_ID)
         val logStartingOffset = kvSnapshots.getLogOffset(bucketId).orElse(-2L)
