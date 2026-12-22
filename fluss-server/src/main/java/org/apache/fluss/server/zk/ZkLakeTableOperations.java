@@ -19,6 +19,7 @@
 package org.apache.fluss.server.zk;
 
 import org.apache.fluss.server.zk.data.ZkData.LakeTableZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFramework;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
@@ -32,25 +33,38 @@ final class ZkLakeTableOperations {
 
     /**
      * Creates the {@link LakeTable} of a table if {@code expectedZkVersion} is null, or else
-     * updates it if its ZooKeeper version is still {@code expectedZkVersion}.
-     *
-     * @return false if another write came first
+     * updates it if its ZooKeeper version is still {@code expectedZkVersion}, or whatever its
+     * version for {@link ZkVersion#MATCH_ANY_VERSION}. The write is idempotent, so if ZooKeeper
+     * applies it but the response is lost, the client's retry succeeds.
      */
-    static boolean tryWriteLakeTable(
-            ZooKeeperClient client,
+    static void writeLakeTable(
+            CuratorFramework zkClient,
             long tableId,
             LakeTable lakeTable,
             @Nullable Integer expectedZkVersion)
             throws Exception {
-        CuratorFramework zkClient = client.getCuratorClient();
         byte[] zkData = LakeTableZNode.encode(lakeTable);
         String zkPath = LakeTableZNode.path(tableId);
+        if (expectedZkVersion == null) {
+            zkClient.create().idempotent().creatingParentsIfNeeded().forPath(zkPath, zkData);
+        } else {
+            zkClient.setData().idempotent().withVersion(expectedZkVersion).forPath(zkPath, zkData);
+        }
+    }
+
+    /**
+     * Writes the {@link LakeTable} as {@link #writeLakeTable} does.
+     *
+     * @return false if another write came first
+     */
+    static boolean tryWriteLakeTable(
+            CuratorFramework zkClient,
+            long tableId,
+            LakeTable lakeTable,
+            @Nullable Integer expectedZkVersion)
+            throws Exception {
         try {
-            if (expectedZkVersion == null) {
-                zkClient.create().creatingParentsIfNeeded().forPath(zkPath, zkData);
-            } else {
-                zkClient.setData().withVersion(expectedZkVersion).forPath(zkPath, zkData);
-            }
+            writeLakeTable(zkClient, tableId, lakeTable, expectedZkVersion);
             return true;
         } catch (KeeperException.NodeExistsException | KeeperException.BadVersionException e) {
             return false;

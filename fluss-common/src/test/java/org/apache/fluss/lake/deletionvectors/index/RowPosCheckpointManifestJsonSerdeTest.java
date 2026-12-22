@@ -20,11 +20,18 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.utils.json.JsonSerdeTestBase;
+import org.apache.fluss.utils.json.JsonSerdeUtils;
 
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link RowPosCheckpointManifestJsonSerde}. */
 class RowPosCheckpointManifestJsonSerdeTest extends JsonSerdeTestBase<RowPosCheckpointManifest> {
@@ -57,5 +64,26 @@ class RowPosCheckpointManifestJsonSerdeTest extends JsonSerdeTestBase<RowPosChec
                     + "\"files\":[{\"file_id\":0,\"name\":\"data-0.parquet\"},"
                     + "{\"file_id\":3,\"name\":\"data-3.parquet\"}]}"
         };
+    }
+
+    /** A manifest whose lists are null or missing is refused, not read as an empty index. */
+    @ParameterizedTest
+    @ValueSource(
+            strings = {
+                "\"sst_files\":null,\"files\":[]",
+                "\"sst_files\":[],\"files\":null",
+                "\"files\":[]",
+                "\"sst_files\":[]"
+            })
+    void testManifestWithoutItsListsIsRefused(String lists) {
+        byte[] json =
+                ("{\"version\":1,\"sst_value_version\":1," + lists + "}")
+                        .getBytes(StandardCharsets.UTF_8);
+        assertThatThrownBy(
+                        () ->
+                                JsonSerdeUtils.readValue(
+                                        json, RowPosCheckpointManifestJsonSerde.INSTANCE))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("must list its SSTs and data files");
     }
 }

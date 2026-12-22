@@ -22,6 +22,8 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.local.LocalFileSystem;
@@ -40,6 +42,7 @@ import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.utils.FlussPaths;
+import org.apache.fluss.utils.function.RunnableWithException;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import org.junit.jupiter.api.AfterAll;
@@ -48,6 +51,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -55,7 +60,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -394,6 +398,11 @@ class LakeTableHelperTest {
         TablePath tablePath = TablePath.of("test_db", "indexed_checked");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
         FsPath lakeDir = lakeDir(tablePath, tableId);
+        String belowNoFileId = emptyDelta(lakeDir, -1L, -2L);
+        assertThatThrownBy(() -> registerDelta(helper, tablePath, tableId, 1L, belowNoFileId))
+                .isInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("uses file ids up to -2, below the -1");
+        assertThat(zookeeperClient.getLakeTable(tableId)).isEmpty();
         registerDelta(helper, tablePath, tableId, 1L, emptyDelta(lakeDir, -1L, 0));
 
         FsPath offsets = storeOffsetFile(helper, tablePath, tableId, 20);
@@ -408,10 +417,6 @@ class LakeTableHelperTest {
                                         m2))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessageContaining("does not say the earliest snapshot to keep");
-        String belowNoFileId = emptyDelta(lakeDir, 1L, -2L);
-        assertThatThrownBy(() -> registerDelta(helper, tablePath, tableId, 2L, belowNoFileId))
-                .isInstanceOf(InvalidRequestException.class)
-                .hasMessageContaining("outside the ids of the index");
         assertThat(history(tableId)).containsExactly(1L);
 
         registerDelta(
@@ -467,54 +472,56 @@ class LakeTableHelperTest {
     }
 
     /**
-     * Two registrations on one base race between reading the lake table and writing it. The write
-     * is conditional on the version read, so the later one fails, reads the lake table once more
-     * and is refused for its stale base. The same registration racing itself is registered once.
+     * The same registration races itself on a table without a lake snapshot, so the later one fails
+     * to create the lake table. Its retry finds the snapshot registered and changes nothing.
+     */
+    @Test
+    void testRacingIdenticalIndexRegistrationsRegisterOne() throws Exception {
+        long tableId = 3L;
+        TablePath tablePath = TablePath.of("test_db", "indexed_racing_itself");
+        zookeeperClient.registerTable(tablePath, createTableReg(tableId));
+        String manifest = emptyDelta(lakeDir(tablePath, tableId), -1L, 0);
+        LakeTableHelper other = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper racing =
+                racingHelper(() -> registerDelta(other, tablePath, tableId, 1L, manifest));
+
+        assertThatThrownBy(() -> registerDelta(racing, tablePath, tableId, 1L, manifest))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("changed while lake snapshot 1 was being registered");
+        registerDelta(racing, tablePath, tableId, 1L, manifest);
+        assertThat(history(tableId)).containsExactly(1L);
+    }
+
+    /**
+     * Two deltas on one base race. The later one fails to update the lake table, and its retry is
+     * refused for its stale base.
      */
     @Test
     void testRacingIndexRegistrationsOnOneBaseRegisterOne() throws Exception {
-        long tableId = 3L;
+        long tableId = 8L;
         TablePath tablePath = TablePath.of("test_db", "indexed_racing");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
         FsPath lakeDir = lakeDir(tablePath, tableId);
         LakeTableHelper other = new LakeTableHelper(zookeeperClient);
         registerDelta(other, tablePath, tableId, 1L, emptyDelta(lakeDir, -1L, 0));
-
-        AtomicInteger raced = new AtomicInteger();
-        LakeTableHelper racing = new LakeTableHelper(zookeeperClient);
         String m2 = emptyDelta(lakeDir, 1L, 0);
-        racing.setBeforeWrite(
-                () -> {
-                    // another delta on base 1 is registered in between, once
-                    if (raced.getAndIncrement() == 0) {
-                        registerDelta(other, tablePath, tableId, 2L, m2);
-                    }
-                });
+        LakeTableHelper racing =
+                racingHelper(() -> registerDelta(other, tablePath, tableId, 2L, m2));
+
         String m3 = emptyDelta(lakeDir, 1L, 0);
+        assertThatThrownBy(() -> registerDelta(racing, tablePath, tableId, 3L, m3))
+                .isInstanceOf(StorageException.class)
+                .hasMessageContaining("changed while lake snapshot 3 was being registered");
         assertThatThrownBy(() -> registerDelta(racing, tablePath, tableId, 3L, m3))
                 .isInstanceOf(InvalidRequestException.class)
                 .hasMessageContaining(
                         "applies to snapshot 1, but the latest registered snapshot is 2");
-        assertThat(raced).hasValue(1);
         assertThat(history(tableId)).containsExactly(1L, 2L);
-
-        raced.set(0);
-        LakeTableHelper retrying = new LakeTableHelper(zookeeperClient);
-        String onTwo = emptyDelta(lakeDir, 2L, 0);
-        retrying.setBeforeWrite(
-                () -> {
-                    if (raced.getAndIncrement() == 0) {
-                        registerDelta(other, tablePath, tableId, 3L, onTwo);
-                    }
-                });
-        registerDelta(retrying, tablePath, tableId, 3L, onTwo);
-        assertThat(raced).hasValue(1);
-        assertThat(history(tableId)).containsExactly(1L, 2L, 3L);
     }
 
     /**
-     * A registration without a position index that loses a race is refused instead of overwriting
-     * the snapshot registered in between, which it would otherwise discard.
+     * A registration without a position index that loses a race is refused with an error that is
+     * not retriable, as a retry could discard the snapshot registered in between.
      */
     @Test
     void testRacingRegistrationWithoutIndexIsRefused() throws Exception {
@@ -526,12 +533,13 @@ class LakeTableHelperTest {
         other.registerLakeTableSnapshotV2(
                 tableId, new LakeTable.LakeSnapshotMetadata(1L, first, first));
 
-        LakeTableHelper racing = new LakeTableHelper(zookeeperClient);
         FsPath winner = storeOffsetFile(other, tablePath, tableId, 30);
-        racing.setBeforeWrite(
-                () ->
-                        other.registerLakeTableSnapshotV2(
-                                tableId, new LakeTable.LakeSnapshotMetadata(3L, winner, winner)));
+        LakeTableHelper racing =
+                racingHelper(
+                        () ->
+                                other.registerLakeTableSnapshotV2(
+                                        tableId,
+                                        new LakeTable.LakeSnapshotMetadata(3L, winner, winner)));
         FsPath late = storeOffsetFile(racing, tablePath, tableId, 20);
         assertThatThrownBy(
                         () ->
@@ -539,9 +547,31 @@ class LakeTableHelperTest {
                                         tableId,
                                         new LakeTable.LakeSnapshotMetadata(2L, late, late)))
                 .isInstanceOf(FlussRuntimeException.class)
+                .isNotInstanceOf(RetriableException.class)
                 .hasMessageContaining("changed while lake snapshot 2 was being registered");
         assertThat(history(tableId)).containsExactly(3L);
         assertThat(winner.getFileSystem().exists(winner)).isTrue();
+    }
+
+    /** A helper that runs {@code competing} once, just before its first write of a lake table. */
+    private static LakeTableHelper racingHelper(RunnableWithException competing) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
+        return new LakeTableHelper(
+                new ZooKeeperClient(zookeeperClient.getCuratorFrameworkWrapper(), conf) {
+                    private boolean raced;
+
+                    @Override
+                    public boolean tryWriteLakeTable(
+                            long tableId, LakeTable lakeTable, @Nullable Integer zkVersion)
+                            throws Exception {
+                        if (!raced) {
+                            raced = true;
+                            competing.run();
+                        }
+                        return super.tryWriteLakeTable(tableId, lakeTable, zkVersion);
+                    }
+                });
     }
 
     /**

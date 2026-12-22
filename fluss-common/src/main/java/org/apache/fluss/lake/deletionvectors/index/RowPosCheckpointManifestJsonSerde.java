@@ -91,6 +91,10 @@ public final class RowPosCheckpointManifestJsonSerde
                 sstValueVersion == FilePos.ENCODING_VERSION,
                 "Unsupported position index SST value version: %s",
                 sstValueVersion);
+        // iterating a null node would read a malformed checkpoint as an empty index
+        checkArgument(
+                node.path(SST_FILES_KEY).isArray() && node.path(FILES_KEY).isArray(),
+                "A position index checkpoint must list its SSTs and data files.");
         List<SstFileEntry> ssts = new ArrayList<>();
         for (JsonNode file : node.get(SST_FILES_KEY)) {
             ssts.add(new SstFileEntry(file.get(NAME_KEY).asText(), file.get(SIZE_KEY).asLong()));

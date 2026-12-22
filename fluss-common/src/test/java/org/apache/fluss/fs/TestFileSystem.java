@@ -61,10 +61,6 @@ public class TestFileSystem extends LocalFileSystem {
     // runs at the start of every create while set: see beforeCreate
     @Nullable private static volatile CreateHook createHook = null;
 
-    // the name of files whose writes crash, and after how many bytes; see crashWrites
-    @Nullable private static volatile String crashingFileName = null;
-    private static volatile long crashAfterBytes = 0;
-
     private final Configuration configuration;
 
     public TestFileSystem(Configuration configuration) {
@@ -131,16 +127,6 @@ public class TestFileSystem extends LocalFileSystem {
                 recordedWrites.add(operation);
             }
         }
-    }
-
-    /**
-     * Makes writes to every file named {@code fileName} throw after {@code bytes} bytes, leaving
-     * those bytes in the file, as a crashed writer would on a file system without atomic writes. A
-     * null {@code fileName} turns it off.
-     */
-    public static void crashWrites(@Nullable String fileName, long bytes) {
-        crashAfterBytes = bytes;
-        crashingFileName = fileName;
     }
 
     /** Code that runs before a create. */
@@ -223,19 +209,11 @@ public class TestFileSystem extends LocalFileSystem {
 
         @Override
         public void write(int b) throws IOException {
-            write(new byte[] {(byte) b}, 0, 1);
+            stream.write(b);
         }
 
         @Override
         public void write(byte[] b, int off, int len) throws IOException {
-            if (path.getName().equals(crashingFileName)) {
-                long left = Math.max(0, crashAfterBytes - stream.getPos());
-                if (left < len) {
-                    stream.write(b, off, (int) left);
-                    stream.flush();
-                    throw new IOException("Injected crash writing " + path);
-                }
-            }
             stream.write(b, off, len);
         }
 

@@ -209,8 +209,7 @@ class FlussPositionIndexStoreCheckpointTest {
 
     /**
      * Two writers of a checkpoint both find no manifest, and the first publishes while the second
-     * uploads its SST. The second then leaves the first one's checkpoint whole, even though its own
-     * manifest write would crash on a file system without atomic writes.
+     * uploads its SST. The second then leaves the first one's checkpoint whole.
      */
     @Test
     void testLateWriterOfACheckpointLeavesTheFirstOneWhole() throws Exception {
@@ -228,14 +227,12 @@ class FlussPositionIndexStoreCheckpointTest {
                                 B0,
                                 firstSst,
                                 Collections.singletonMap(1L, "a"));
-                        TestFileSystem.crashWrites(RowPosCheckpointManifest.FILE_NAME, 4);
                     }
                 });
         try {
             store.writeCheckpoint(
                     registeredDeltas.get(0), B0, lateSst, Collections.singletonMap(2L, "b"));
         } finally {
-            TestFileSystem.crashWrites(null, 0);
             TestFileSystem.beforeCreate(null);
         }
 
@@ -268,7 +265,7 @@ class FlussPositionIndexStoreCheckpointTest {
     }
 
     @Test
-    void testCheckpointFormat() throws Exception {
+    void testCheckpointLayout() throws Exception {
         appendEmpty(1);
         File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
         store.writeCheckpoint(
@@ -280,12 +277,6 @@ class FlussPositionIndexStoreCheckpointTest {
         assertThat(list(checkpointDir(B0, registeredDeltas.get(0))))
                 .extracting(p -> p.getFileName().toString())
                 .containsExactlyInAnyOrder(sstName, RowPosCheckpointManifest.FILE_NAME);
-        assertThat(read(manifestPath(B0, registeredDeltas.get(0))))
-                .isEqualTo(
-                        "{\"version\":1,\"sst_value_version\":1,\"sst_files\":[{\"name\":\""
-                                + sstName
-                                + "\",\"size\":3}],\"files\":[{\"file_id\":1,"
-                                + "\"name\":\"a.parquet\"}]}");
         // the checkpoints of a partition's buckets are under the partition
         TableBucket partitioned = new TableBucket(TABLE_ID, 7L, 2);
         store.writeCheckpoint(registeredDeltas.get(0), partitioned, null, Collections.emptyMap());

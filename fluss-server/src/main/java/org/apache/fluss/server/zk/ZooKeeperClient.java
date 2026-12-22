@@ -2163,13 +2163,11 @@ public class ZooKeeperClient implements AutoCloseable {
     /** Upsert the {@link LakeTable} to Zk Node. */
     public void upsertLakeTable(long tableId, LakeTable lakeTable, boolean isUpdate)
             throws Exception {
-        byte[] zkData = LakeTableZNode.encode(lakeTable);
-        String zkPath = LakeTableZNode.path(tableId);
-        if (isUpdate) {
-            zkClient.setData().forPath(zkPath, zkData);
-        } else {
-            zkClient.create().creatingParentsIfNeeded().forPath(zkPath, zkData);
-        }
+        ZkLakeTableOperations.writeLakeTable(
+                zkClient,
+                tableId,
+                lakeTable,
+                isUpdate ? ZkVersion.MATCH_ANY_VERSION.getVersion() : null);
     }
 
     /**
@@ -2239,7 +2237,8 @@ public class ZooKeeperClient implements AutoCloseable {
     public boolean tryWriteLakeTable(
             long tableId, LakeTable lakeTable, @Nullable Integer expectedZkVersion)
             throws Exception {
-        return ZkLakeTableOperations.tryWriteLakeTable(this, tableId, lakeTable, expectedZkVersion);
+        return ZkLakeTableOperations.tryWriteLakeTable(
+                zkClient, tableId, lakeTable, expectedZkVersion);
     }
 
     /**

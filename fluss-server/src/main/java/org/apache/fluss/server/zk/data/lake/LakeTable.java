@@ -108,7 +108,7 @@ public class LakeTable {
     }
 
     @Nullable
-    private LakeSnapshotMetadata getLakeSnapshotMetadata(long snapshotId) {
+    LakeSnapshotMetadata getLakeSnapshotMetadata(long snapshotId) {
         if (lakeSnapshotMetadatas != null) {
             for (LakeSnapshotMetadata lakeSnapshotMetadata : lakeSnapshotMetadatas) {
                 if (lakeSnapshotMetadata.snapshotId == snapshotId) {

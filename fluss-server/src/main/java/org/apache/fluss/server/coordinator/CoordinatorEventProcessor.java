@@ -3125,18 +3125,11 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 commitLakeTableSnapshotEvent.getCommitLakeTableSnapshotsData();
         Map<Long, LakeTableSnapshot> lakeTableSnapshots =
                 commitLakeTableSnapshotsData.getLakeTableSnapshot();
-        Map<Long, TablePath> tablePathById = new HashMap<>();
-        Set<Long> deletionVectorTableIds = new HashSet<>();
-        for (Map.Entry<Long, LakeTableSnapshot> lakeTableSnapshotEntry :
-                lakeTableSnapshots.entrySet()) {
-            Long tableId = lakeTableSnapshotEntry.getKey();
-            TablePath tablePath = coordinatorContext.getTablePathById(tableId);
-            if (tablePath != null) {
-                tablePathById.put(tableId, tablePath);
-            }
+        Map<Long, TableInfo> tableInfos = new HashMap<>();
+        for (Long tableId : lakeTableSnapshots.keySet()) {
             TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
-            if (tableInfo != null && tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
-                deletionVectorTableIds.add(tableId);
+            if (tableInfo != null) {
+                tableInfos.put(tableId, tableInfo);
             }
         }
 
@@ -3155,15 +3148,15 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                             tableResp.setTableId(tableId);
 
                             try {
-                                TablePath tablePath = tablePathById.get(tableId);
-                                if (tablePath == null) {
+                                TableInfo tableInfo = tableInfos.get(tableId);
+                                if (tableInfo == null) {
                                     throw new TableNotExistException(
                                             "Table "
                                                     + tableId
                                                     + " not found in coordinator context.");
                                 }
 
-                                if (deletionVectorTableIds.contains(tableId)) {
+                                if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
                                     throw missingPositionIndexManifestException(tableId);
                                 }
                                 // this involves IO operation (ZK), so we do it in ioExecutor
