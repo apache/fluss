@@ -390,6 +390,9 @@ pub struct PutKvRequest {
     /// 0 = AGGREGATE (default), 1 = OVERWRITE, 2 = LOCAL_AGGREGATE (not yet supported)
     #[prost(int32, optional, tag = "6")]
     pub agg_mode: ::core::option::Option<i32>,
+    /// 0 = NONE, 1 = STATUS_ONLY, 2 = NEW_ROW, 3 = OLD_ROW
+    #[prost(int32, optional, tag = "7")]
+    pub return_mode: ::core::option::Option<i32>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PutKvResponse {
@@ -1810,6 +1813,13 @@ pub struct PbPutKvRespForBucket {
     /// The original partition name for historical PK writes. It is unset for normal writes.
     #[prost(string, optional, tag = "7")]
     pub original_partition_name: ::core::option::Option<::prost::alloc::string::String>,
+    /// In input order; absent for NONE and deduplicated retries. Empty PbValue means no row.
+    #[prost(int32, repeated, tag = "8")]
+    pub row_statuses: ::prost::alloc::vec::Vec<i32>,
+    #[prost(message, repeated, tag = "9")]
+    pub new_rows: ::prost::alloc::vec::Vec<PbValue>,
+    #[prost(message, repeated, tag = "10")]
+    pub old_rows: ::prost::alloc::vec::Vec<PbValue>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbPutIndexReqForBucket {

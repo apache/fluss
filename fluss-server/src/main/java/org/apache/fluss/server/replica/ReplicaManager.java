@@ -79,6 +79,7 @@ import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.coordinator.CoordinatorContext;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.LakeBucketOffset;
@@ -97,6 +98,7 @@ import org.apache.fluss.server.entity.UserContext;
 import org.apache.fluss.server.index.IndexReplicationManager;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvSnapshotResource;
+import org.apache.fluss.server.kv.KvTablet.PutResult;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.CompletedKvSnapshotCommitter;
 import org.apache.fluss.server.kv.snapshot.DefaultSnapshotContext;
@@ -832,8 +834,7 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     /**
-     * Put kv records to leader replicas of the buckets, the kv data will write to kv tablet and the
-     * response callback need to wait for the cdc log to be replicated to other replicas if needed.
+     * Writes to KV leaders and waits for CDC replication if required by the requested acks.
      *
      * @param apiVersion the client API version for backward compatibility validation
      */
@@ -843,6 +844,7 @@ public class ReplicaManager implements ServerReconfigurable {
             Map<TableBucket, KvRecordBatch> entriesPerBucket,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
+            ReturnMode returnMode,
             short apiVersion,
             Consumer<List<PutKvResultForBucket>> responseCallback) {
         if (isRequiredAcksInvalid(requiredAcks)) {
@@ -852,7 +854,13 @@ public class ReplicaManager implements ServerReconfigurable {
 
         long startTime = System.currentTimeMillis();
         Tuple2<Map<TableBucket, PutKvResultForBucket>, Boolean> kvPutResult =
-                putToLocalKv(entriesPerBucket, targetColumns, mergeMode, requiredAcks, apiVersion);
+                putToLocalKv(
+                        entriesPerBucket,
+                        targetColumns,
+                        mergeMode,
+                        returnMode,
+                        requiredAcks,
+                        apiVersion);
         LOG.debug(
                 "Put records to local kv storage and wait generate cdc log in {} ms",
                 System.currentTimeMillis() - startTime);
@@ -1251,6 +1259,7 @@ public class ReplicaManager implements ServerReconfigurable {
                         produceEntryData,
                         schema.getPrimaryKeyIndexes(),
                         MergeMode.DEFAULT,
+                        ReturnMode.NONE,
                         apiVersion,
                         (result) ->
                                 responseCallback.accept(
@@ -1825,7 +1834,8 @@ public class ReplicaManager implements ServerReconfigurable {
             Map<TableBucket, KvRecordBatch> entriesPerBucket,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
-            int requiredAcks,
+            ReturnMode returnMode,
+            int acks,
             short apiVersion) {
         Map<TableBucket, PutKvResultForBucket> putResultForBucketMap = new HashMap<>();
         boolean requireSyncIndexAck = false;
@@ -1838,21 +1848,21 @@ public class ReplicaManager implements ServerReconfigurable {
                 validateClientVersionForPkTable(apiVersion, replica.getTableInfo());
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalPutKvRequests().inc();
-                LogAppendInfo appendInfo =
+                PutResult result =
                         replica.putRecordsToLeader(
-                                entry.getValue(), targetColumns, mergeMode, requiredAcks);
+                                entry.getValue(), targetColumns, mergeMode, acks, returnMode);
+                LogAppendInfo appendInfo = result.appendInfo();
                 LOG.trace(
                         "Written to local kv for {}, and the cdc log beginning at offset {} and ending at offset {}",
                         tb,
                         appendInfo.firstOffset(),
                         appendInfo.lastOffset());
-                // Sample the piggyback backpressure pressure right after the write, so the
-                // result is immutable and both the immediate (acks != -1) and the delayed
-                // (acks == -1) response paths carry it without any post-filling.
+                // Snapshot pressure once for both immediate and delayed responses.
+                long endOffset = appendInfo.lastOffset() + 1;
                 putResultForBucketMap.put(
                         tb,
                         new PutKvResultForBucket(
-                                tb, appendInfo.lastOffset() + 1, replica.samplePressure()));
+                                tb, endOffset, replica.samplePressure(), result.rows()));
                 requireSyncIndexAck |= replica.hasSyncIndexes();
 
                 // metric for kv

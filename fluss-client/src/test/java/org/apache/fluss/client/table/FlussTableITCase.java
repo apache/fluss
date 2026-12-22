@@ -35,12 +35,15 @@ import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.metadata.AggFunctions;
+import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -61,6 +64,8 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
+import org.apache.fluss.rpc.protocol.WriteStatus;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.tablet.TabletServer;
 import org.apache.fluss.testutils.TestTableNames;
@@ -1579,7 +1584,8 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             try (Connection connection = ConnectionFactory.createConnection(clientConf);
                     Table newSchemaTable = connection.getTable(tablePath)) {
                 UpsertWriter oldSchemaUpsertWriter = table.newUpsert().createWriter();
-                UpsertWriter newSchemaUpsertWriter = newSchemaTable.newUpsert().createWriter();
+                UpsertWriter newSchemaUpsertWriter =
+                        newSchemaTable.newUpsert().returnMode(ReturnMode.OLD_ROW).createWriter();
                 for (int b = 0; b < batches; b++) {
                     // insert 10 rows with old schema.
                     for (int i = keyId; i < keyId + 10; i++) {
@@ -1591,9 +1597,13 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                     // update 5 rows with new schema: [keyId, keyId+4]
                     for (int i = keyId; i < keyId + 5; i++) {
                         InternalRow row = row(i, 100, "HELLO, FRIEND" + i, i * 10L);
-                        newSchemaUpsertWriter.upsert(row);
+                        CompletableFuture<UpsertResult> update = newSchemaUpsertWriter.upsert(row);
                         expectedSize += 2;
                         newSchemaUpsertWriter.flush();
+                        assertThat(update).isDone();
+                        InternalRow previous = update.get().getRowChange().getOldRow();
+                        assertThat(previous.getString(2).toString()).isEqualTo("hello, friend" + i);
+                        assertThat(previous.isNullAt(3)).isTrue();
                     }
                     // delete 1 row with old schema: [keyId+5]
                     int deleteKey = keyId + 5;
@@ -2268,6 +2278,178 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     // ---------------------- Upsert/Delete Result with LogEndOffset tests ----------------------
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testReturnModeOrdering(boolean wal) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "return_order");
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(DATA3_SCHEMA_PK)
+                        .distributedBy(1, "a")
+                        .property(
+                                ConfigOptions.TABLE_CHANGELOG_IMAGE,
+                                wal ? ChangelogImage.WAL : ChangelogImage.FULL)
+                        .build(),
+                false);
+        Configuration config = new Configuration(clientConf);
+        config.set(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT, Duration.ofMinutes(1));
+        config.set(ConfigOptions.CLIENT_WRITER_ACKS, "all");
+        try (Connection connection = ConnectionFactory.createConnection(config);
+                Table table = connection.getTable(path)) {
+            assertThatThrownBy(
+                            () ->
+                                    table.newUpsert()
+                                            .returnMode(ReturnMode.NEW_ROW)
+                                            .createTypedWriter(Object.class))
+                    .isInstanceOf(UnsupportedOperationException.class);
+            UpsertWriter after = table.newUpsert().returnMode(ReturnMode.NEW_ROW).createWriter();
+            UpsertWriter before = table.newUpsert().returnMode(ReturnMode.OLD_ROW).createWriter();
+            CompletableFuture<UpsertResult> insert = after.upsert(row(1, 10L));
+            CompletableFuture<UpsertResult> update = after.upsert(row(1, 20L));
+            CompletableFuture<UpsertResult> replace = before.upsert(row(1, 30L));
+            CompletableFuture<DeleteResult> delete = before.delete(row(1, null));
+            CompletableFuture<DeleteResult> missing = before.delete(row(1, null));
+            before.flush();
+            assertThat(insert.get().getLogEndOffset()).isEqualTo(update.get().getLogEndOffset());
+            assertThat(insert.get().getRowChange().getStatus()).isEqualTo(WriteStatus.INSERTED);
+            assertThat(insert.get().getRowChange().getNewRow().getInt(0)).isEqualTo(1);
+            assertThat(insert.get().getRowChange().getNewRow().getLong(1)).isEqualTo(10L);
+            assertThat(insert.get().getRowChange().getOldRow()).isNull();
+            assertThat(update.get().getRowChange().getStatus()).isEqualTo(WriteStatus.UPDATED);
+            assertThat(update.get().getRowChange().getNewRow().getLong(1)).isEqualTo(20L);
+            assertThat(replace.get().getRowChange().getOldRow().getLong(1)).isEqualTo(20L);
+            assertThat(replace.get().getRowChange().getNewRow()).isNull();
+            assertThat(delete.get().getRowChange().getStatus()).isEqualTo(WriteStatus.DELETED);
+            assertThat(delete.get().getRowChange().getOldRow().getLong(1)).isEqualTo(30L);
+            assertThat(missing.get().getRowChange().getStatus()).isEqualTo(WriteStatus.IGNORED);
+            assertThat(missing.get().getRowChange().getOldRow()).isNull();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"FIRST_ROW", "VERSIONED", "AGGREGATION"})
+    void testReturnModeMerge(String engine) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "return_merge");
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(DATA3_SCHEMA_PK)
+                        .property(
+                                ConfigOptions.TABLE_MERGE_ENGINE, MergeEngineType.valueOf(engine));
+        if (engine.equals("VERSIONED")) {
+            builder.property(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN, "b");
+        }
+        boolean aggregate = engine.equals("AGGREGATION");
+        createTable(path, aggregate ? aggSumTableDescriptor() : builder.build(), false);
+        try (Table table = conn.getTable(path)) {
+            UpsertResult inserted =
+                    table.newUpsert()
+                            .returnMode(ReturnMode.STATUS_ONLY)
+                            .createWriter()
+                            .upsert(row(1, 10L))
+                            .get();
+            assertThat(inserted.getRowChange().getStatus()).isEqualTo(WriteStatus.INSERTED);
+            assertThat(inserted.getRowChange().getNewRow()).isNull();
+            assertThat(inserted.getRowChange().getOldRow()).isNull();
+            UpsertWriter after = table.newUpsert().returnMode(ReturnMode.NEW_ROW).createWriter();
+            UpsertResult result = after.upsert(row(1, 3L)).get();
+            assertThat(result.getRowChange().getStatus())
+                    .isEqualTo(aggregate ? WriteStatus.UPDATED : WriteStatus.IGNORED);
+            assertThat(result.getRowChange().getNewRow().getLong(1))
+                    .isEqualTo(aggregate ? 13L : 10L);
+            UpsertResult before =
+                    table.newUpsert()
+                            .returnMode(ReturnMode.OLD_ROW)
+                            .createWriter()
+                            .upsert(row(1, 2L))
+                            .get();
+            assertThat(before.getRowChange().getOldRow().getLong(1))
+                    .isEqualTo(aggregate ? 13L : 10L);
+            if (aggregate) {
+                assertThat(after.retract(row(1, 4L)).get().getRowChange().getNewRow().getLong(1))
+                        .isEqualTo(11L);
+            }
+        }
+    }
+
+    @Test
+    void testReturnModePartialMutation() throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "return_partial");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column("b", DataTypes.BIGINT())
+                        .column("c", DataTypes.INT())
+                        .enableAutoIncrement("b")
+                        .primaryKey("a")
+                        .build();
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1, "a")
+                        .property(ConfigOptions.TABLE_UPSERT_SKIP_UNCHANGED, true)
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter writer =
+                    table.newUpsert()
+                            .returnMode(ReturnMode.NEW_ROW)
+                            .partialUpdate("a", "c")
+                            .createWriter();
+            InternalRow inserted = writer.upsert(row(1, null, 7)).get().getRowChange().getNewRow();
+            assertThat(inserted.isNullAt(1)).isFalse();
+            assertThat(writer.upsert(row(1, null, 7)).get().getRowChange().getStatus())
+                    .isEqualTo(WriteStatus.IGNORED);
+            DeleteResult deleted = writer.delete(row(1, null, null)).get();
+            assertThat(deleted.getRowChange().getStatus()).isEqualTo(WriteStatus.UPDATED);
+            assertThat(deleted.getRowChange().getNewRow().isNullAt(2)).isTrue();
+            assertThat(deleted.getRowChange().getNewRow().getLong(1))
+                    .isEqualTo(inserted.getLong(1));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"IGNORE", "DISABLE"})
+    void testReturnModeDeleteBehavior(DeleteBehavior behavior) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "return_ignore");
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(DATA3_SCHEMA_PK)
+                        .property(ConfigOptions.TABLE_DELETE_BEHAVIOR, behavior)
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path)) {
+            table.newUpsert().createWriter().upsert(row(1, 9L)).get();
+            for (ReturnMode mode : ReturnMode.values()) {
+                if (behavior == DeleteBehavior.DISABLE) {
+                    UpsertWriter writer = table.newUpsert().returnMode(mode).createWriter();
+                    assertThatThrownBy(() -> writer.delete(row(1, null)).get())
+                            .hasRootCauseInstanceOf(DeletionDisabledException.class);
+                    continue;
+                }
+                DeleteResult result =
+                        table.newUpsert()
+                                .returnMode(mode)
+                                .createWriter()
+                                .delete(row(1, null))
+                                .get();
+                if (mode == ReturnMode.NONE) {
+                    assertThat(result.getRowChange()).isNull();
+                    continue;
+                }
+                assertThat(result.getRowChange().getStatus()).isEqualTo(WriteStatus.IGNORED);
+                if (mode == ReturnMode.NEW_ROW) {
+                    assertThat(result.getRowChange().getNewRow().getLong(1)).isEqualTo(9L);
+                }
+                if (mode == ReturnMode.OLD_ROW) {
+                    assertThat(result.getRowChange().getOldRow().getLong(1)).isEqualTo(9L);
+                }
+            }
+        }
+    }
 
     @Test
     void testUpsertAndDeleteReturnLogEndOffset() throws Exception {

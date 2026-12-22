@@ -52,6 +52,7 @@ import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.IndexReplicationMetricGroup;
@@ -183,7 +184,8 @@ class IndexReplicationITCase {
                                     KvRecordFactory.of(evolved.getRowType()).ofRecord(key, fields)),
                     null,
                     MergeMode.DEFAULT,
-                    -1);
+                    -1,
+                    ReturnMode.NONE);
             awaitReplication(source.getLocalLogEndOffset());
             verify("by_v", 2, first, false);
             verify("by_v", 2, second, true);
@@ -611,7 +613,11 @@ class IndexReplicationITCase {
             throws Exception {
         long before = leader.getLogHighWatermark();
         leader.putRecordsToLeader(
-                batch(main, id, value, other, delete), targetColumns, MergeMode.DEFAULT, -1);
+                batch(main, id, value, other, delete),
+                targetColumns,
+                MergeMode.DEFAULT,
+                -1,
+                ReturnMode.NONE);
         long end = leader.getLocalLogEndOffset();
         assertThat(end).isGreaterThan(before);
         return end;

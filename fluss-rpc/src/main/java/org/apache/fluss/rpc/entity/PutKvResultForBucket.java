@@ -33,6 +33,13 @@ public class PutKvResultForBucket extends WriteResultForBucket {
     private final float pressure;
 
     private final @Nullable String originalPartitionName;
+    private final @Nullable RowResults rowResults;
+
+    /** Creates a successful result including requested per-record data. */
+    public PutKvResultForBucket(
+            TableBucket bucket, long offset, float pressure, @Nullable RowResults rowResults) {
+        this(bucket, offset, ApiError.NONE, pressure, null, rowResults);
+    }
 
     public PutKvResultForBucket(TableBucket tableBucket, long changeLogEndOffset) {
         this(tableBucket, changeLogEndOffset, ApiError.NONE, 0f, null);
@@ -65,9 +72,25 @@ public class PutKvResultForBucket extends WriteResultForBucket {
             ApiError error,
             float pressure,
             @Nullable String originalPartitionName) {
+        this(tableBucket, changeLogEndOffset, error, pressure, originalPartitionName, null);
+    }
+
+    private PutKvResultForBucket(
+            TableBucket tableBucket,
+            long changeLogEndOffset,
+            ApiError error,
+            float pressure,
+            @Nullable String originalPartitionName,
+            @Nullable RowResults rowResults) {
         super(tableBucket, changeLogEndOffset, error);
+        this.rowResults = rowResults;
         this.pressure = pressure;
         this.originalPartitionName = originalPartitionName;
+    }
+
+    /** Returns the requested outcomes, absent for duplicates, failures and NONE. */
+    public @Nullable RowResults getRowResults() {
+        return rowResults;
     }
 
     public float getPressure() {
@@ -85,5 +108,35 @@ public class PutKvResultForBucket extends WriteResultForBucket {
         return (T)
                 new PutKvResultForBucket(
                         tableBucket, -1L, newError.toApiError(), 0f, originalPartitionName);
+    }
+
+    /** Per-record outcomes in request order. Consumers must treat the arrays as read-only. */
+    @Internal
+    public static final class RowResults {
+        private final int[] statuses;
+        private final @Nullable byte[][] oldRows;
+        private final @Nullable byte[][] newRows;
+
+        /** Takes ownership of the status and row arrays from the server collector. */
+        public RowResults(int[] statuses, @Nullable byte[][] oldRows, @Nullable byte[][] newRows) {
+            this.statuses = statuses;
+            this.oldRows = oldRows;
+            this.newRows = newRows;
+        }
+
+        /** Returns the status codes in record order. */
+        public int[] statuses() {
+            return statuses;
+        }
+
+        /** Returns the pre-write images in record order, or null if not requested. */
+        public @Nullable byte[][] oldRows() {
+            return oldRows;
+        }
+
+        /** Returns the post-write images in record order, or null if not requested. */
+        public @Nullable byte[][] newRows() {
+            return newRows;
+        }
     }
 }

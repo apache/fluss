@@ -311,7 +311,7 @@ class VariantShreddingAccumulatorTest {
                 accumulator.append(
                         WriteRecord.forArrowAppend(
                                 table, PHYSICAL_PATH, GenericRow.of(i, TEXT), null),
-                        (bucket, offset, error) -> assertThat(error).isSameAs(failure),
+                        (bucket, offset, rowResult, error) -> assertThat(error).isSameAs(failure),
                         cluster);
             }
             accumulator.abortAllBatches(failure);
@@ -404,7 +404,7 @@ class VariantShreddingAccumulatorTest {
             throws Exception {
         accumulator.append(
                 WriteRecord.forArrowAppend(table, PHYSICAL_PATH, GenericRow.of(id, value), null),
-                (bucket, offset, error) -> assertThat(error).isNull(),
+                (bucket, offset, rowResult, error) -> assertThat(error).isNull(),
                 cluster);
     }
 

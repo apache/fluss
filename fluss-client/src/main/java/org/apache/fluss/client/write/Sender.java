@@ -22,6 +22,7 @@ import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metrics.WriterMetricGroup;
 import org.apache.fluss.client.write.RecordAccumulator.ReadyCheckResult;
 import org.apache.fluss.cluster.Cluster;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.HistoricalPartitionThrottledException;
 import org.apache.fluss.exception.InvalidMetadataException;
@@ -32,17 +33,21 @@ import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
+import org.apache.fluss.exception.WriteResultUnavailableException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.PbProduceLogRespForBucket;
 import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
+import org.apache.fluss.rpc.messages.PbValue;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.ReturnMode;
+import org.apache.fluss.rpc.protocol.WriteStatus;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
@@ -55,6 +60,7 @@ import javax.annotation.concurrent.GuardedBy;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -386,29 +392,75 @@ public class Sender implements Runnable {
     }
 
     private void completeBatch(ReadyWriteBatch readyWriteBatch) {
-        if (fatalError.get() != null || readyWriteBatch.writeBatch().isDone()) {
-            return;
-        }
-        if (idempotenceManager.idempotenceEnabled()) {
-            idempotenceManager.handleCompletedBatch(readyWriteBatch);
-        }
-        if (readyWriteBatch.writeBatch().complete()) {
-            maybeRemoveAndDeallocateBatch(readyWriteBatch);
-        }
+        completeBatch(readyWriteBatch, null, -1, null);
     }
 
     /** Complete batch with bucket and log end offset info (for KV batches). */
     private void completeBatch(
-            ReadyWriteBatch readyWriteBatch, TableBucket bucket, long logEndOffset) {
+            ReadyWriteBatch readyWriteBatch,
+            @Nullable TableBucket bucket,
+            long logEndOffset,
+            @Nullable PbPutKvRespForBucket response) {
         if (fatalError.get() != null || readyWriteBatch.writeBatch().isDone()) {
             return;
         }
         if (idempotenceManager.idempotenceEnabled()) {
             idempotenceManager.handleCompletedBatch(readyWriteBatch);
         }
-        if (readyWriteBatch.writeBatch().complete(bucket, logEndOffset)) {
+        WriteBatch batch = readyWriteBatch.writeBatch();
+        ReturnMode mode = returnMode(batch);
+        boolean completed;
+        if (mode == ReturnMode.NONE) {
+            completed = batch.complete(bucket, logEndOffset);
+        } else if (response == null
+                || (response.getRowStatusesCount() == 0 && batch.getRecordCount() > 0)) {
+            completed =
+                    batch.completeExceptionally(
+                            new WriteResultUnavailableException(
+                                    "Write committed but original results are unavailable for "
+                                            + readyWriteBatch.tableBucket()));
+        } else {
+            try {
+                int count = batch.getRecordCount();
+                if (response.getRowStatusesCount() != count
+                        || response.getOldRowsCount() != (mode.includesOldRow() ? count : 0)
+                        || response.getNewRowsCount() != (mode.includesNewRow() ? count : 0)) {
+                    throw new IllegalArgumentException(
+                            "Unexpected PutKv result counts for "
+                                    + count
+                                    + " records in mode "
+                                    + mode);
+                }
+                List<WriteRowResult> results = new ArrayList<>(count);
+                for (int index = 0; index < count; index++) {
+                    results.add(
+                            WriteRowResult.of(
+                                    WriteStatus.from(response.getRowStatuseAt(index)),
+                                    mode.includesOldRow() ? row(response.getOldRowAt(index)) : null,
+                                    mode.includesNewRow()
+                                            ? row(response.getNewRowAt(index))
+                                            : null));
+                }
+                completed = batch.complete(bucket, logEndOffset, results);
+            } catch (IllegalArgumentException invalid) {
+                completed =
+                        batch.completeExceptionally(
+                                new CorruptMessageException(invalid.getMessage(), invalid));
+            }
+        }
+        if (completed) {
             maybeRemoveAndDeallocateBatch(readyWriteBatch);
         }
+    }
+
+    private static @Nullable byte[] row(PbValue value) {
+        return value.hasValues() ? value.getValues() : null;
+    }
+
+    private static ReturnMode returnMode(WriteBatch batch) {
+        return batch instanceof KvWriteBatch
+                ? ((KvWriteBatch) batch).getReturnMode()
+                : ReturnMode.NONE;
     }
 
     private void failBatch(
@@ -567,7 +619,7 @@ public class Sender implements Runnable {
     }
 
     /**
-     * Sends normal and historical batches in separate requests.
+     * Sends normal and historical batches in separate requests for each return mode.
      *
      * <p>Normal and historical writes cannot share a request. Both write protocols correlate
      * historical responses by {@link TableBucket} and original partition name, so different
@@ -579,6 +631,32 @@ public class Sender implements Runnable {
             short acks,
             List<ReadyWriteBatch> writeBatches) {
         boolean logBatches = isLogBatches(writeBatches);
+        if (!logBatches) {
+            ReturnMode firstMode = returnMode(writeBatches.get(0).writeBatch());
+            for (ReadyWriteBatch batch : writeBatches) {
+                if (returnMode(batch.writeBatch()) != firstMode) {
+                    Map<ReturnMode, List<ReadyWriteBatch>> groups = new EnumMap<>(ReturnMode.class);
+                    for (ReadyWriteBatch item : writeBatches) {
+                        groups.computeIfAbsent(
+                                        returnMode(item.writeBatch()), ignored -> new ArrayList<>())
+                                .add(item);
+                    }
+                    for (List<ReadyWriteBatch> group : groups.values()) {
+                        sendByPartitionType(gateway, tableId, acks, logBatches, group);
+                    }
+                    return;
+                }
+            }
+        }
+        sendByPartitionType(gateway, tableId, acks, logBatches, writeBatches);
+    }
+
+    private void sendByPartitionType(
+            TabletServerGateway gateway,
+            long tableId,
+            short acks,
+            boolean logBatches,
+            List<ReadyWriteBatch> writeBatches) {
         List<ReadyWriteBatch> normalBatches = new ArrayList<>();
         List<ReadyWriteBatch> historicalBatches = new ArrayList<>();
 
@@ -772,7 +850,7 @@ public class Sender implements Runnable {
                 // Get log end offset (LEO) from response for KV batches
                 long logEndOffset =
                         respForBucket.hasLogEndOffset() ? respForBucket.getLogEndOffset() : -1;
-                completeBatch(writeBatch, tb, logEndOffset);
+                completeBatch(writeBatch, tb, logEndOffset, respForBucket);
             }
         }
         invalidateMetadataAndRetry(invalidMetadataTablesSet, batchesToRetry);
@@ -872,7 +950,6 @@ public class Sender implements Runnable {
         if (error.error() == Errors.DUPLICATE_SEQUENCE_EXCEPTION) {
             // If we have received a duplicate batch sequence error, it means that the batch
             // sequence has advanced beyond the sequence of the current batch.
-            // The only thing we can do is to return success to the user.
             completeBatch(readyWriteBatch);
         } else if (outOfOrder
                 && idempotenceManager.idempotenceEnabled()

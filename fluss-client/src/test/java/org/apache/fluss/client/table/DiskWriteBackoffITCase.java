@@ -198,7 +198,7 @@ class DiskWriteBackoffITCase {
         CompletableFuture<Void> result = new CompletableFuture<>();
         writer.send(
                 record,
-                (bucket, offset, error) -> {
+                (bucket, offset, rowResult, error) -> {
                     if (error == null) {
                         result.complete(null);
                     } else {

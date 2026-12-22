@@ -19,9 +19,11 @@ package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
@@ -39,8 +41,23 @@ public class TableUpsert implements Upsert {
     private final @Nullable int[] targetColumns;
     private final MergeMode mergeMode;
 
-    public TableUpsert(TablePath tablePath, TableInfo tableInfo, WriterClient writerClient) {
-        this(tablePath, tableInfo, writerClient, null, MergeMode.DEFAULT);
+    private final SchemaGetter schemaGetter;
+    private final ReturnMode returnMode;
+
+    /** Creates an upsert builder with batch metadata only. */
+    public TableUpsert(
+            TablePath tablePath,
+            TableInfo tableInfo,
+            WriterClient writerClient,
+            SchemaGetter schemaGetter) {
+        this(
+                tablePath,
+                tableInfo,
+                writerClient,
+                null,
+                MergeMode.DEFAULT,
+                schemaGetter,
+                ReturnMode.NONE);
     }
 
     private TableUpsert(
@@ -48,7 +65,11 @@ public class TableUpsert implements Upsert {
             TableInfo tableInfo,
             WriterClient writerClient,
             @Nullable int[] targetColumns,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            SchemaGetter schemaGetter,
+            ReturnMode returnMode) {
+        this.schemaGetter = schemaGetter;
+        this.returnMode = returnMode;
         this.tablePath = tablePath;
         this.tableInfo = tableInfo;
         this.writerClient = writerClient;
@@ -74,7 +95,14 @@ public class TableUpsert implements Upsert {
                 }
             }
         }
-        return new TableUpsert(tablePath, tableInfo, writerClient, targetColumns, this.mergeMode);
+        return new TableUpsert(
+                tablePath,
+                tableInfo,
+                writerClient,
+                targetColumns,
+                this.mergeMode,
+                schemaGetter,
+                returnMode);
     }
 
     @Override
@@ -100,7 +128,27 @@ public class TableUpsert implements Upsert {
     @Override
     public Upsert mergeMode(MergeMode mode) {
         checkNotNull(mode, "merge mode");
-        return new TableUpsert(tablePath, tableInfo, writerClient, this.targetColumns, mode);
+        return new TableUpsert(
+                tablePath,
+                tableInfo,
+                writerClient,
+                this.targetColumns,
+                mode,
+                schemaGetter,
+                returnMode);
+    }
+
+    /** Returns a builder requesting the selected per-record results. */
+    @Override
+    public Upsert returnMode(ReturnMode mode) {
+        return new TableUpsert(
+                tablePath,
+                tableInfo,
+                writerClient,
+                targetColumns,
+                mergeMode,
+                schemaGetter,
+                checkNotNull(mode, "return mode"));
     }
 
     @Override
@@ -117,11 +165,22 @@ public class TableUpsert implements Upsert {
                                 mergeMode, tablePath));
             }
         }
-        return new UpsertWriterImpl(tablePath, tableInfo, targetColumns, writerClient, mergeMode);
+        return new UpsertWriterImpl(
+                tablePath,
+                tableInfo,
+                targetColumns,
+                writerClient,
+                mergeMode,
+                schemaGetter,
+                returnMode);
     }
 
     @Override
     public <T> TypedUpsertWriter<T> createTypedWriter(Class<T> pojoClass) {
+        if (returnMode != ReturnMode.NONE) {
+            throw new UnsupportedOperationException(
+                    "TypedUpsertWriter does not support return mode " + returnMode);
+        }
         // TypedUpsertWriterImpl doesn't support mergeMode yet
         if (mergeMode != MergeMode.DEFAULT) {
             throw new UnsupportedOperationException(

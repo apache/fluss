@@ -21,8 +21,12 @@ import org.apache.fluss.client.table.BucketCalculator;
 import org.apache.fluss.client.write.WriteFormat;
 import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
+import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.SchemaGetter;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.MutationType;
@@ -30,17 +34,27 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
+import org.apache.fluss.row.decode.FixedSchemaDecoder;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
+import org.apache.fluss.rpc.protocol.WriteStatus;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import javax.annotation.Nullable;
 
 import java.util.BitSet;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.ExecutionException;
 
 /** The writer to write data to the primary key table. */
 class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
@@ -58,6 +72,11 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     /** The merge mode for this writer. This controls how the server handles data merging. */
     private final MergeMode mergeMode;
 
+    private final ReturnMode returnMode;
+    private final SchemaGetter schemaGetter;
+    private final Set<CompletableFuture<?>> pendingDecodes = ConcurrentHashMap.newKeySet();
+    private final @Nullable ConcurrentMap<Short, FixedSchemaDecoder> decoders;
+
     /** Whether this table supports retract (only AGGREGATION merge engine). */
     private final boolean supportsRetract;
 
@@ -68,7 +87,9 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
             TableInfo tableInfo,
             @Nullable int[] partialUpdateColumns,
             WriterClient writerClient,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            SchemaGetter schemaGetter,
+            ReturnMode returnMode) {
         super(tablePath, tableInfo, writerClient);
         RowType rowType = tableInfo.getRowType();
         sanityCheck(
@@ -88,6 +109,16 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         this.bucketCalculator = BucketCalculator.forPrimaryKeyRow(tableInfo, primaryKeyEncoder);
 
         this.kvFormat = tableInfo.getTableConfig().getKvFormat();
+        this.returnMode = returnMode;
+        this.schemaGetter = schemaGetter;
+        if (returnMode.includesRow()) {
+            decoders = new ConcurrentHashMap<>();
+            decoders.put(
+                    (short) tableInfo.getSchemaId(),
+                    new FixedSchemaDecoder(kvFormat, tableInfo.getSchema()));
+        } else {
+            decoders = null;
+        }
         this.writeFormat = WriteFormat.fromKvFormat(this.kvFormat);
         this.rowEncoder = RowEncoder.create(kvFormat, rowType);
         this.fieldGetters = InternalRow.createFieldGetters(rowType);
@@ -188,7 +219,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 bucketKey,
                                 writeFormat,
                                 targetColumns,
-                                mergeMode)
+                                mergeMode,
+                                returnMode)
                         : WriteRecord.forUpsert(
                                 tableInfo,
                                 getPhysicalPath(row),
@@ -197,7 +229,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 bucketKey,
                                 writeFormat,
                                 targetColumns,
-                                mergeMode);
+                                mergeMode,
+                                returnMode);
         return sendWithResult(record, UpsertResult::new);
     }
 
@@ -224,7 +257,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 bucketKey,
                                 writeFormat,
                                 targetColumns,
-                                mergeMode)
+                                mergeMode,
+                                returnMode)
                         : WriteRecord.forDelete(
                                 tableInfo,
                                 getPhysicalPath(row),
@@ -232,7 +266,8 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 bucketKey,
                                 writeFormat,
                                 targetColumns,
-                                mergeMode);
+                                mergeMode,
+                                returnMode);
         return sendWithResult(record, DeleteResult::new);
     }
 
@@ -261,9 +296,128 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         bucketKey,
                         writeFormat,
                         targetColumns,
-                        mergeMode);
+                        mergeMode,
+                        returnMode);
         emitMutationType = true;
         return sendWithResult(record, RetractResult::new);
+    }
+
+    /** Waits for acknowledgements and any outstanding schema lookups for returned rows. */
+    @Override
+    public void flush() {
+        super.flush();
+        for (CompletableFuture<?> pending : pendingDecodes) {
+            try {
+                pending.get();
+            } catch (ExecutionException | CancellationException ignored) {
+                // Failure is already propagated to the caller's returned future.
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new FlussRuntimeException(
+                        "Flush interrupted while waiting for returned row decoding", e);
+            }
+        }
+    }
+
+    private <T> CompletableFuture<T> sendWithResult(WriteRecord record, ResultFactory<T> factory) {
+        CompletableFuture<T> future = new CompletableFuture<>();
+        writerClient.send(
+                record,
+                (bucket, offset, rowResult, error) -> {
+                    if (error != null) {
+                        future.completeExceptionally(
+                                ExceptionUtils.stripCompletionException(error));
+                        return;
+                    }
+                    if (rowResult == null) {
+                        future.complete(factory.create(bucket, offset, null));
+                        return;
+                    }
+                    try {
+                        WriteStatus status = rowResult.getStatus();
+                        byte[] oldRow = rowResult.getOldRow();
+                        byte[] newRow = rowResult.getNewRow();
+                        if (oldRow == null && newRow == null) {
+                            future.complete(
+                                    factory.create(
+                                            bucket, offset, RowChange.of(status, null, null)));
+                            return;
+                        }
+                        MemorySegment before = oldRow == null ? null : MemorySegment.wrap(oldRow);
+                        MemorySegment after = newRow == null ? null : MemorySegment.wrap(newRow);
+                        FixedSchemaDecoder oldDecoder = cachedDecoder(before);
+                        FixedSchemaDecoder newDecoder = cachedDecoder(after);
+                        if ((before == null || oldDecoder != null)
+                                && (after == null || newDecoder != null)) {
+                            future.complete(
+                                    factory.create(
+                                            bucket,
+                                            offset,
+                                            RowChange.of(
+                                                    status,
+                                                    before == null
+                                                            ? null
+                                                            : oldDecoder.decode(before),
+                                                    after == null
+                                                            ? null
+                                                            : newDecoder.decode(after))));
+                            return;
+                        }
+                        pendingDecodes.add(future);
+                        future.whenComplete((result, failure) -> pendingDecodes.remove(future));
+                        decodeRowAsync(before, oldDecoder)
+                                .thenCombine(
+                                        decodeRowAsync(after, newDecoder),
+                                        (oldValue, newValue) ->
+                                                factory.create(
+                                                        bucket,
+                                                        offset,
+                                                        RowChange.of(status, oldValue, newValue)))
+                                .whenComplete(
+                                        (result, failure) -> {
+                                            if (failure == null) {
+                                                future.complete(result);
+                                            } else {
+                                                future.completeExceptionally(
+                                                        ExceptionUtils.stripCompletionException(
+                                                                failure));
+                                            }
+                                        });
+                    } catch (Throwable failure) {
+                        future.completeExceptionally(
+                                ExceptionUtils.stripCompletionException(failure));
+                    }
+                });
+        return future;
+    }
+
+    private @Nullable FixedSchemaDecoder cachedDecoder(@Nullable MemorySegment value) {
+        return value == null ? null : decoders.get(KvValueLayout.PLAIN.readSchemaId(value));
+    }
+
+    private CompletableFuture<InternalRow> decodeRowAsync(
+            @Nullable MemorySegment value, @Nullable FixedSchemaDecoder decoder) {
+        if (value == null || decoder != null) {
+            return CompletableFuture.completedFuture(value == null ? null : decoder.decode(value));
+        }
+        short schemaId = KvValueLayout.PLAIN.readSchemaId(value);
+        return schemaGetter
+                .getSchemaInfoAsync(schemaId)
+                .thenApply(
+                        info ->
+                                decoders.computeIfAbsent(
+                                        schemaId,
+                                        ignored ->
+                                                new FixedSchemaDecoder(
+                                                        kvFormat,
+                                                        info.getSchema(),
+                                                        tableInfo.getSchema())))
+                .thenApply(resolved -> resolved.decode(value));
+    }
+
+    @FunctionalInterface
+    private interface ResultFactory<T> {
+        T create(@Nullable TableBucket bucket, long logEndOffset, @Nullable RowChange rowChange);
     }
 
     private static void checkIdempotenceEnabledForRetract(WriterClient writerClient) {

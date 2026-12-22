@@ -311,6 +311,8 @@ message PutKvRequest {
   // Aggregation mode for this request (see AGG_MODE_* constants above)
   // 0 = AGGREGATE (default), 1 = OVERWRITE, 2 = LOCAL_AGGREGATE (not yet supported)
   optional int32 agg_mode = 6;
+  // 0 = NONE, 1 = STATUS_ONLY, 2 = NEW_ROW, 3 = OLD_ROW
+  optional int32 return_mode = 7;
 }
 
 message PutKvResponse {
@@ -1332,6 +1334,10 @@ message PbPutKvRespForBucket {
   optional float pressure = 6;
   // The original partition name for historical PK writes. It is unset for normal writes.
   optional string original_partition_name = 7;
+  // In input order; absent for NONE and deduplicated retries. Empty PbValue means no row.
+  repeated int32 row_statuses = 8 [packed = true];
+  repeated PbValue new_rows = 9;
+  repeated PbValue old_rows = 10;
 }
 
 message PbPutIndexReqForBucket {

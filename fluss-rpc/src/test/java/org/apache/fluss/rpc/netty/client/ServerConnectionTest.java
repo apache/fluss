@@ -806,8 +806,8 @@ public class ServerConnectionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(shorts = {3, 4})
-    void testKvRecordFormatVersionNegotiation(short version) throws Exception {
+    @ValueSource(shorts = {3, 4, 5})
+    void testPutKvVersionNegotiation(short version) throws Exception {
         nettyServer.close();
         VersionedWriteGatewayService gateway = new VersionedWriteGatewayService(version);
         buildNettyServer(gateway);
@@ -841,6 +841,23 @@ public class ServerConnectionTest {
             }
             connection.send(ApiKeys.PUT_KV, recordFormatRequest(false)).get(10, TimeUnit.SECONDS);
             assertThat(gateway.writes.get()).isEqualTo(version < 4 ? 2 : 3);
+            PutKvRequest returning = recordFormatRequest(false).setReturnMode(1);
+            if (version < 5) {
+                assertThatThrownBy(
+                                () ->
+                                        connection
+                                                .send(ApiKeys.PUT_KV, returning)
+                                                .get(10, TimeUnit.SECONDS))
+                        .rootCause()
+                        .isInstanceOf(UnsupportedVersionException.class)
+                        .hasMessageContaining("return_mode");
+            } else {
+                connection.send(ApiKeys.PUT_KV, returning).get(10, TimeUnit.SECONDS);
+            }
+            connection
+                    .send(ApiKeys.PUT_KV, recordFormatRequest(false).setReturnMode(0))
+                    .get(10, TimeUnit.SECONDS);
+            assertThat(gateway.writes.get()).isEqualTo(version);
         } finally {
             connection.close().get();
         }

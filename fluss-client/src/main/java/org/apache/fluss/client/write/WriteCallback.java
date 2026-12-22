@@ -37,8 +37,12 @@ public interface WriteCallback {
      *     tables)
      * @param logEndOffset the log end offset (LEO) after this write, i.e., the offset of the next
      *     record to be written, or -1 if not available
+     * @param rowResult the per-record outcome if requested and available
      * @param exception the exception if the write failed, or null if successful
      */
     void onCompletion(
-            @Nullable TableBucket bucket, long logEndOffset, @Nullable Exception exception);
+            @Nullable TableBucket bucket,
+            long logEndOffset,
+            @Nullable WriteRowResult rowResult,
+            @Nullable Exception exception);
 }

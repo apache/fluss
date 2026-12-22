@@ -34,6 +34,7 @@ import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.types.DataType;
 
 import org.junit.jupiter.api.BeforeEach;
@@ -168,7 +169,7 @@ class KvWriteBatchTest {
             CompletableFuture<Void> future = new CompletableFuture<>();
             kvProducerBatch.tryAppend(
                     createWriteRecord(),
-                    (bucket, offset, exception) -> {
+                    (bucket, offset, rowResult, exception) -> {
                         if (exception != null) {
                             future.completeExceptionally(exception);
                         } else {
@@ -210,7 +211,8 @@ class KvWriteBatchTest {
                 key,
                 WriteFormat.COMPACTED_KV,
                 null,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                ReturnMode.NONE);
     }
 
     private KvWriteBatch createKvWriteBatch(TableBucket tb) throws Exception {
@@ -232,13 +234,14 @@ class KvWriteBatchTest {
                 outputView,
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 false,
                 false,
                 System.currentTimeMillis());
     }
 
     private WriteCallback newWriteCallback() {
-        return (bucket, offset, exception) -> {
+        return (bucket, offset, rowResult, exception) -> {
             if (exception != null) {
                 throw new RuntimeException(exception);
             }
@@ -331,6 +334,7 @@ class KvWriteBatchTest {
                 outputView,
                 null,
                 mergeMode,
+                ReturnMode.NONE,
                 false,
                 false,
                 System.currentTimeMillis());
@@ -345,6 +349,7 @@ class KvWriteBatchTest {
                 key,
                 WriteFormat.COMPACTED_KV,
                 null,
-                mergeMode);
+                mergeMode,
+                ReturnMode.NONE);
     }
 }

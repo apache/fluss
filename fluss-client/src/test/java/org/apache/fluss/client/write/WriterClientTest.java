@@ -253,7 +253,7 @@ class WriterClientTest {
             CompletableFuture<Void> closedInCallback = new CompletableFuture<>();
             writer.send(
                     appendRecord(1),
-                    (tb, leo, e) -> {
+                    (tb, leo, rowResult, e) -> {
                         firstWrite.complete(e);
                         writer.close(Duration.ofMillis(Long.MAX_VALUE));
                         closedInCallback.complete(null);
@@ -263,7 +263,7 @@ class WriterClientTest {
             AtomicInteger secondCallbacks = new AtomicInteger();
             writer.send(
                     appendRecord(2),
-                    (tb, leo, e) -> {
+                    (tb, leo, rowResult, e) -> {
                         secondCallbacks.incrementAndGet();
                         secondWrite.complete(e);
                     });
@@ -346,7 +346,7 @@ class WriterClientTest {
             byte[] firstKey = {1};
             int bucketId = new HashBucketAssigner().assignBucket(firstKey, 4);
             WriteRecord first = WriteRecord.forArrowAppend(table, PATH, row(1, "p"), firstKey);
-            writer.send(first, (bucket, offset, error) -> firstFailure.complete(error));
+            writer.send(first, (bucket, offset, rowResult, error) -> firstFailure.complete(error));
 
             firstLayoutPublished.get(10, TimeUnit.SECONDS);
             AtomicReference<Thread> callerThread = new AtomicReference<>();
@@ -355,7 +355,8 @@ class WriterClientTest {
                             () -> {
                                 callerThread.set(Thread.currentThread());
                                 writer.send(
-                                        first.withBucket(bucketId), (bucket, offset, error) -> {});
+                                        first.withBucket(bucketId),
+                                        (bucket, offset, rowResult, error) -> {});
                             });
             retry(
                     Duration.ofSeconds(10),

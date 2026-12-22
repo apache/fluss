@@ -23,6 +23,7 @@ import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.replica.Replica;
@@ -127,7 +128,11 @@ class KvFlushBatchBoundaryTest extends ReplicaTestBase {
             assertThat(replica.getKvTablet().getRowCount()).isEqualTo(600);
             assertValue(replica.getKvTablet(), 0, "before");
             replica.putRecordsToLeader(
-                    genKvRecordBatch(new Object[] {600, "tail"}), null, MergeMode.DEFAULT, 0);
+                    genKvRecordBatch(new Object[] {600, "tail"}),
+                    null,
+                    MergeMode.DEFAULT,
+                    0,
+                    ReturnMode.NONE);
             replica.getKvTablet().runScheduledFlush();
             assertThat(replica.getLogHighWatermark()).isEqualTo(601);
             assertValue(replica.getKvTablet(), 600, "tail");
@@ -174,9 +179,14 @@ class KvFlushBatchBoundaryTest extends ReplicaTestBase {
         for (int i = 0; i < rows.length; i++) {
             rows[i] = new Object[] {i, "before"};
         }
-        replica.putRecordsToLeader(genKvRecordBatch(rows), null, MergeMode.DEFAULT, 0);
         replica.putRecordsToLeader(
-                genKvRecordBatch(new Object[] {600, "tail"}), null, MergeMode.DEFAULT, 0);
+                genKvRecordBatch(rows), null, MergeMode.DEFAULT, 0, ReturnMode.NONE);
+        replica.putRecordsToLeader(
+                genKvRecordBatch(new Object[] {600, "tail"}),
+                null,
+                MergeMode.DEFAULT,
+                0,
+                ReturnMode.NONE);
         assertThat(replica.getLocalLogEndOffset()).isEqualTo(601);
     }
 

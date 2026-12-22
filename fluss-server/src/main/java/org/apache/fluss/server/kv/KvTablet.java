@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.config.ConfigOptions;
@@ -47,7 +48,9 @@ import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.rpc.entity.PutKvResultForBucket.RowResults;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
@@ -314,6 +317,7 @@ public final class KvTablet {
                         changelogImage,
                         autoIncrementManager,
                         stateValueEncoder,
+                        projectedValueCodec == null && kvValueLayout == KvValueLayout.PLAIN,
                         historicalLocalValueDecoder,
                         localValueDecoder,
                         rowTtlTimestampProvider,
@@ -935,11 +939,56 @@ public final class KvTablet {
             MergeMode mergeMode,
             List<KvSystemRecord> systemRecords)
             throws Exception {
+        return putAsLeader(kvRecords, targetColumns, mergeMode, systemRecords, ReturnMode.NONE)
+                .appendInfo();
+    }
+
+    /** WAL append metadata and requested mutation outcomes for one KV batch. */
+    @Internal
+    public static final class PutResult {
+        private final LogAppendInfo appendInfo;
+        private final @Nullable RowResults rows;
+
+        private PutResult(LogAppendInfo appendInfo, @Nullable RowResults rows) {
+            this.appendInfo = appendInfo;
+            this.rows = rows;
+        }
+
+        /** Returns the WAL append metadata. */
+        public LogAppendInfo appendInfo() {
+            return appendInfo;
+        }
+
+        /** Returns the outcomes, or null for an empty or duplicate batch. */
+        public @Nullable RowResults rows() {
+            return rows;
+        }
+    }
+
+    /** Appends user mutations with optional per-record outcomes. */
+    public PutResult putAsLeader(
+            KvRecordBatch kvRecords,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode,
+            ReturnMode returnMode)
+            throws Exception {
+        return putAsLeader(
+                kvRecords, targetColumns, mergeMode, Collections.emptyList(), returnMode);
+    }
+
+    private PutResult putAsLeader(
+            KvRecordBatch kvRecords,
+            @Nullable int[] targetColumns,
+            MergeMode mergeMode,
+            List<KvSystemRecord> systemRecords,
+            ReturnMode returnMode)
+            throws Exception {
         checkState(
                 !historicalPartition,
                 "putAsLeader is not supported for historical KV tablet %s",
                 tableBucket);
-        return putAsLeader(kvRecords, targetColumns, mergeMode, null, null, systemRecords);
+        return putAsLeader(
+                kvRecords, targetColumns, mergeMode, null, null, systemRecords, returnMode);
     }
 
     /**
@@ -958,12 +1007,16 @@ public final class KvTablet {
             throws Exception {
         checkState(historicalPartition, "%s is not a historical KV tablet", tableBucket);
         return putAsLeader(
-                kvRecords,
-                targetColumns,
-                mergeMode,
-                checkNotNull(originalPartitionName, "originalPartitionName must not be null"),
-                checkNotNull(historicalValueLookup, "Historical value lookup must not be null"),
-                Collections.emptyList());
+                        kvRecords,
+                        targetColumns,
+                        mergeMode,
+                        checkNotNull(
+                                originalPartitionName, "originalPartitionName must not be null"),
+                        checkNotNull(
+                                historicalValueLookup, "Historical value lookup must not be null"),
+                        Collections.emptyList(),
+                        ReturnMode.NONE)
+                .appendInfo();
     }
 
     /**
@@ -994,13 +1047,14 @@ public final class KvTablet {
                 });
     }
 
-    private LogAppendInfo putAsLeader(
+    private PutResult putAsLeader(
             KvRecordBatch kvRecords,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             @Nullable String originalPartitionName,
             @Nullable HistoricalValueLookup historicalValueLookup,
-            List<KvSystemRecord> systemRecords)
+            List<KvSystemRecord> systemRecords,
+            ReturnMode returnMode)
             throws Exception {
         return inWriteLock(
                 kvLock,
@@ -1028,6 +1082,8 @@ public final class KvTablet {
                                         tableBucket));
                     }
 
+                    KvRowResultCollector collector =
+                            KvRowResultCollector.create(returnMode, kvRecords.getRecordCount());
                     LogAppendInfo appendInfo =
                             kvWriteProcessor.putAsLeader(
                                     kvRecords,
@@ -1036,12 +1092,14 @@ public final class KvTablet {
                                     kvStateAccessor,
                                     originalPartitionName,
                                     historicalValueLookup,
-                                    encodedSystemRecords);
+                                    encodedSystemRecords,
+                                    collector);
                     if (!appendInfo.duplicated()) {
                         // KvWriteProcessor appends one WAL batch for each accepted KV batch.
                         kvPreWriteBuffer.markWalBatchEnd(appendInfo.lastOffset() + 1);
                     }
-                    return appendInfo;
+                    return new PutResult(
+                            appendInfo, collector == null ? null : collector.toRowResults());
                 });
     }
 

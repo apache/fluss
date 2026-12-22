@@ -30,6 +30,7 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
@@ -53,6 +54,7 @@ public class KvWriteBatch extends WriteBatch {
     private final KvRecordBatchBuilder recordsBuilder;
     private final @Nullable int[] targetColumns;
     private final MergeMode mergeMode;
+    private final ReturnMode returnMode;
     private final boolean hasMutationType;
 
     public KvWriteBatch(
@@ -66,6 +68,7 @@ public class KvWriteBatch extends WriteBatch {
             AbstractPagedOutputView outputView,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
+            ReturnMode returnMode,
             boolean isHistoricalPartition,
             boolean hasMutationType,
             long createdMs) {
@@ -84,6 +87,7 @@ public class KvWriteBatch extends WriteBatch {
                         schemaId, writeLimit, outputView, kvFormat, hasMutationType);
         this.targetColumns = targetColumns;
         this.mergeMode = mergeMode;
+        this.returnMode = returnMode;
         this.hasMutationType = hasMutationType;
     }
 
@@ -92,8 +96,16 @@ public class KvWriteBatch extends WriteBatch {
         return false;
     }
 
+    /** Returns the result mode shared by all mutations in this batch. */
+    public ReturnMode getReturnMode() {
+        return returnMode;
+    }
+
     @Override
     boolean tryAppendRecord(WriteRecord writeRecord, WriteCallback callback) throws Exception {
+        if (writeRecord.getReturnMode() != returnMode) {
+            return false;
+        }
         // A PUT_KV request carries one projection for all of its batches.
         if (!Arrays.equals(targetColumns, writeRecord.getTargetColumns())) {
             throw new IllegalStateException(

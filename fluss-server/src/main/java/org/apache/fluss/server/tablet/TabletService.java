@@ -107,6 +107,7 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.security.acl.OperationType;
 import org.apache.fluss.security.acl.Resource;
 import org.apache.fluss.server.DynamicConfigManager;
@@ -458,6 +459,25 @@ public final class TabletService extends RpcServiceBase
     @Override
     public CompletableFuture<PutKvResponse> putKv(PutKvRequest request) {
         authorizeTable(WRITE, request.getTableId());
+        ReturnMode returnMode =
+                request.hasReturnMode()
+                        ? ReturnMode.from(request.getReturnMode())
+                        : ReturnMode.NONE;
+        if (returnMode != ReturnMode.NONE
+                && currentApiVersion() < ApiKeys.PUT_KV_RETURN_MODE_VERSION) {
+            throw new UnsupportedVersionException(
+                    "return_mode requires PutKv version "
+                            + ApiKeys.PUT_KV_RETURN_MODE_VERSION
+                            + " or later.");
+        }
+        if (returnMode != ReturnMode.NONE) {
+            authorizeTable(READ, request.getTableId());
+        }
+        boolean historical = hasHistoricalPut(request);
+        if (historical && returnMode != ReturnMode.NONE) {
+            throw new InvalidRequestException(
+                    "Historical partition writes do not support return_mode " + returnMode);
+        }
         long tableId = request.getTableId();
         Map<TableBucket, PutKvResultForBucket> routingErrors = new HashMap<>();
         collectRoutingErrors(
@@ -489,7 +509,7 @@ public final class TabletService extends RpcServiceBase
                 results ->
                         response.complete(
                                 makePutKvResponse(withRoutingErrors(results, routingErrors)));
-        if (hasHistoricalPut(request)) {
+        if (historical) {
             replicaManager.putHistoricalRecordsToKv(
                     request.getTimeoutMs(),
                     request.getAcks(),
@@ -508,6 +528,7 @@ public final class TabletService extends RpcServiceBase
                     recordsByBucket,
                     getTargetColumns(request),
                     mergeMode,
+                    returnMode,
                     currentSession().getApiVersion(),
                     responseCallback);
         }

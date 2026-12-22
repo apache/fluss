@@ -54,6 +54,7 @@ import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 
 import org.junit.jupiter.api.Test;
 
@@ -511,6 +512,7 @@ class ClientRpcMessageUtilsTest {
                 outputView,
                 null,
                 mergeMode,
+                ReturnMode.NONE,
                 false,
                 false,
                 System.currentTimeMillis());

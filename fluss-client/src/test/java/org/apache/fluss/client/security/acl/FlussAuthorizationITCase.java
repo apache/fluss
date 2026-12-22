@@ -70,6 +70,8 @@ import org.apache.fluss.rpc.messages.PbFetchLogRespForBucket;
 import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.ReturnMode;
+import org.apache.fluss.rpc.protocol.WriteStatus;
 import org.apache.fluss.security.acl.AccessControlEntry;
 import org.apache.fluss.security.acl.AccessControlEntryFilter;
 import org.apache.fluss.security.acl.AclBinding;
@@ -96,6 +98,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
@@ -706,6 +709,46 @@ public class FlussAuthorizationITCase {
         // test 3: one table has write permission, the other doesn't have permission
         InitWriterResponse response = tabletServerGateway.initWriter(request).get();
         assertThat(response.getWriterId()).isGreaterThanOrEqualTo(0);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ReturnMode.class, mode = EnumSource.Mode.EXCLUDE, names = "NONE")
+    void testPutKvReturnModeRequiresRead(ReturnMode mode) throws Exception {
+        Resource resource = Resource.table(data1TablePathPk);
+        List<AclBinding> write =
+                Collections.singletonList(
+                        new AclBinding(
+                                resource,
+                                new AccessControlEntry(
+                                        guestPrincipal,
+                                        WILD_CARD_HOST,
+                                        OperationType.WRITE,
+                                        PermissionType.ALLOW)));
+        rootAdmin.createAcls(write).all().get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(write, true);
+        try (Table table = guestConn.getTable(data1TablePathPk)) {
+            table.newUpsert().createWriter().upsert(row(1, "alice")).get(30, TimeUnit.SECONDS);
+            UpsertWriter writer = table.newUpsert().returnMode(mode).createWriter();
+            assertThatThrownBy(() -> writer.upsert(row(1, "bob")).get(30, TimeUnit.SECONDS))
+                    .hasRootCauseInstanceOf(AuthorizationException.class);
+            List<AclBinding> read =
+                    Collections.singletonList(
+                            new AclBinding(
+                                    resource,
+                                    new AccessControlEntry(
+                                            guestPrincipal,
+                                            WILD_CARD_HOST,
+                                            READ,
+                                            PermissionType.ALLOW)));
+            rootAdmin.createAcls(read).all().get();
+            FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(read, true);
+            assertThat(
+                            writer.upsert(row(1, "bob"))
+                                    .get(30, TimeUnit.SECONDS)
+                                    .getRowChange()
+                                    .getStatus())
+                    .isEqualTo(WriteStatus.UPDATED);
+        }
     }
 
     @Test

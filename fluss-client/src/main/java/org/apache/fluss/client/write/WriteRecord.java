@@ -29,6 +29,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 
 import javax.annotation.Nullable;
 
@@ -59,7 +60,8 @@ public final class WriteRecord {
                 bucketKey,
                 writeFormat,
                 targetColumns,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                ReturnMode.NONE);
     }
 
     /** Creates an upsert using the original KV batch format and the selected merge mode. */
@@ -71,7 +73,8 @@ public final class WriteRecord {
             byte[] bucketKey,
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            ReturnMode returnMode) {
         checkNotNull(row, "row must not be null");
         return createKvRecord(
                 tableInfo,
@@ -82,7 +85,8 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 mergeMode,
-                null);
+                null,
+                returnMode);
     }
 
     /**
@@ -100,7 +104,8 @@ public final class WriteRecord {
             byte[] bucketKey,
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            ReturnMode returnMode) {
         checkNotNull(mutationType, "mutationType must not be null");
         if (mutationType == MutationType.DELETE) {
             checkArgument(row == null, "DELETE record must not carry a row value");
@@ -116,7 +121,8 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 mergeMode,
-                mutationType);
+                mutationType,
+                returnMode);
     }
 
     /**
@@ -131,7 +137,8 @@ public final class WriteRecord {
             byte[] bucketKey,
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            ReturnMode returnMode) {
         return forMutation(
                 MutationType.RETRACT,
                 tableInfo,
@@ -141,7 +148,8 @@ public final class WriteRecord {
                 bucketKey,
                 writeFormat,
                 targetColumns,
-                mergeMode);
+                mergeMode,
+                returnMode);
     }
 
     /** Creates a delete using the original KV batch format and the selected merge mode. */
@@ -152,7 +160,8 @@ public final class WriteRecord {
             byte[] bucketKey,
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
-            MergeMode mergeMode) {
+            MergeMode mergeMode,
+            ReturnMode returnMode) {
         return createKvRecord(
                 tableInfo,
                 tablePath,
@@ -162,7 +171,8 @@ public final class WriteRecord {
                 writeFormat,
                 targetColumns,
                 mergeMode,
-                null);
+                null,
+                returnMode);
     }
 
     private static WriteRecord createKvRecord(
@@ -174,7 +184,8 @@ public final class WriteRecord {
             WriteFormat writeFormat,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
-            @Nullable MutationType mutationType) {
+            @Nullable MutationType mutationType,
+            ReturnMode returnMode) {
         checkNotNull(key, "key must not be null");
         checkNotNull(bucketKey, "bucketKey must not be null");
         checkArgument(writeFormat.isKv(), "writeFormat must be a KV format");
@@ -191,7 +202,8 @@ public final class WriteRecord {
                 estimatedSizeInBytes,
                 mergeMode,
                 mutationType,
-                null);
+                null,
+                checkNotNull(returnMode));
     }
 
     /** Create a write record for append operation for indexed format. */
@@ -214,7 +226,8 @@ public final class WriteRecord {
                 estimatedSizeInBytes,
                 MergeMode.DEFAULT,
                 null,
-                null);
+                null,
+                ReturnMode.NONE);
     }
 
     /** Creates a write record for append operation for Arrow format. */
@@ -238,7 +251,8 @@ public final class WriteRecord {
                 estimatedSizeInBytes,
                 MergeMode.DEFAULT,
                 null,
-                null);
+                null,
+                ReturnMode.NONE);
     }
 
     /** Creates a write record for append operation for Compacted format. */
@@ -261,7 +275,8 @@ public final class WriteRecord {
                 estimatedSizeInBytes,
                 MergeMode.DEFAULT,
                 null,
-                null);
+                null,
+                ReturnMode.NONE);
     }
 
     // ------------------------------------------------------------------------------------------
@@ -289,6 +304,8 @@ public final class WriteRecord {
      */
     private final MergeMode mergeMode;
 
+    private final ReturnMode returnMode;
+
     private final @Nullable MutationType mutationType;
 
     private WriteRecord(
@@ -302,7 +319,9 @@ public final class WriteRecord {
             int estimatedSizeInBytes,
             MergeMode mergeMode,
             @Nullable MutationType mutationType,
-            @Nullable Integer bucketId) {
+            @Nullable Integer bucketId,
+            ReturnMode returnMode) {
+        this.returnMode = returnMode;
         this.tableInfo = tableInfo;
         this.physicalTablePath = physicalTablePath;
         this.key = key;
@@ -330,7 +349,13 @@ public final class WriteRecord {
                 estimatedSizeInBytes,
                 mergeMode,
                 mutationType,
-                bucketId);
+                bucketId,
+                returnMode);
+    }
+
+    /** Returns the requested result mode. */
+    public ReturnMode getReturnMode() {
+        return returnMode;
     }
 
     /** Returns the explicit target bucket, or null for automatic routing. */
