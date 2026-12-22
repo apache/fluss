@@ -58,7 +58,7 @@ import java.util.function.BiConsumer;
 import static java.util.Collections.emptyMap;
 import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
-import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY;
+import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY;
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.lake.writer.LakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -141,7 +141,7 @@ class IcebergLakeCommitterDvTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
-    void testExpiredIntermediateSnapshotStopsRecovery(boolean deletionVectors) throws IOException {
+    void testRecoveryWithExpiredIntermediateSnapshot(boolean deletionVectors) throws IOException {
         committer = new IcebergLakeCommitter(catalog, table, deletionVectors);
         long base = commit(EMPTY_LAKE, "base");
         table.rewriteManifests().clusterBy(data -> 0).commit();
@@ -152,7 +152,9 @@ class IcebergLakeCommitterDvTest {
         if (deletionVectors) {
             assertStopped(base);
         } else {
-            assertThat(committer.getMissingLakeSnapshot(base)).isNull();
+            assertRecovered(base, "next");
+            table.expireSnapshots().expireSnapshotId(base).commit();
+            assertRecovered(base, "next");
         }
     }
 
@@ -204,16 +206,16 @@ class IcebergLakeCommitterDvTest {
     }
 
     @Test
-    void testCommitAndRecoveryRequirePositionIndexManifest() {
+    void testCommitAndRecoveryRequirePositionIndexDeltaManifest() {
         CommitContext noManifest = new CommitContext(emptyMap(), emptyMap());
         assertThatThrownBy(() -> committer.commit(files("first"), noManifest))
                 .isInstanceOf(LakeCommitRejectedException.class)
-                .hasMessage("Missing position index manifest path for table " + table.name());
+                .hasMessage("Missing position index delta manifest path for table " + table.name());
         assertThat(table.currentSnapshot()).isNull();
         table.newAppend().set("commit-user", FLUSS_LAKE_TIERING_COMMIT_USER).commit();
         assertThatThrownBy(() -> committer.getMissingLakeSnapshot(null))
                 .isInstanceOf(IOException.class)
-                .hasMessage("Missing position index manifest path for snapshot " + head());
+                .hasMessage("Missing position index delta manifest path for snapshot " + head());
     }
 
     @ParameterizedTest
@@ -338,7 +340,7 @@ class IcebergLakeCommitterDvTest {
         assertThat(missing).isNotNull();
         assertThat(missing.getLakeSnapshotId()).isEqualTo(head());
         assertThat(missing.getSnapshotProperties())
-                .containsEntry("fluss-position-index-manifest", manifest);
+                .containsEntry("fluss-position-index-delta-manifest", manifest);
     }
 
     private void assertStopped(long registered) {
@@ -347,7 +349,7 @@ class IcebergLakeCommitterDvTest {
                 .isThrownBy(() -> committer.getMissingLakeSnapshot(registered))
                 .withMessageContaining(String.valueOf(registered))
                 .withMessageContaining(String.valueOf(current))
-                .satisfies(failure -> assertThat(failure.lakeSnapshotId()).isEqualTo(current));
+                .satisfies(failure -> assertThat(failure.lakeSnapshotId()).isEqualTo(registered));
         assertThatThrownBy(() -> commit(registered, "unsafe"))
                 .isInstanceOf(TableNoLongerTierableException.class);
     }
@@ -365,7 +367,7 @@ class IcebergLakeCommitterDvTest {
 
     private static CommitContext context(long base, String name) {
         return new CommitContext(
-                singletonMap(FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY, name),
+                singletonMap(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY, name),
                 emptyMap(),
                 base);
     }

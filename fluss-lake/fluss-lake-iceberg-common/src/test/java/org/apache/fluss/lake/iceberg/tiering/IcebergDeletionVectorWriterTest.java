@@ -86,7 +86,7 @@ import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
-import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY;
+import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY;
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.lake.writer.WriterInitContext.UNKNOWN_SPLIT_INDEX;
@@ -509,7 +509,7 @@ class IcebergDeletionVectorWriterTest {
         CommitContext context =
                 new CommitContext(
                         Collections.singletonMap(
-                                FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY,
+                                FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY,
                                 "manifest-" + staged.getStageId()),
                         Collections.emptyMap(),
                         staged.getBaseSnapshotId());

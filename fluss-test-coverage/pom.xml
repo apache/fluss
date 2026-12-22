@@ -562,6 +562,8 @@
                                         <exclude>org.apache.fluss.flink.DummyClass120</exclude>
                                         <exclude>org.apache.fluss.lake.batch.ArrowRecordBatch</exclude>
                                         <exclude>org.apache.fluss.lake.committer.CommittedLakeSnapshot</exclude>
+                                        <exclude>org.apache.fluss.lake.committer.LakeBaseChangedException</exclude>
+                                        <exclude>org.apache.fluss.lake.committer.LakeCommitRejectedException</exclude>
                                         <exclude>
                                             org.apache.fluss.lake.paimon.lookup.PaimonLakeTableLookuper.TrackingIOManager
                                         </exclude>

@@ -145,9 +145,10 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
     @Override
     public LakeCommitResult commit(IcebergCommittable committable, CommitContext context)
             throws IOException {
-        if (deletionVectors && !hasPositionIndexManifest(context.snapshotProperties())) {
+        if (deletionVectors && !hasPositionIndexDeltaManifest(context.snapshotProperties())) {
             throw new LakeCommitRejectedException(
-                    "Missing position index manifest path for table " + icebergTable.name(), null);
+                    "Missing position index delta manifest path for table " + icebergTable.name(),
+                    null);
         }
         long snapshotId = commitSnapshot(committable, context);
         // Ordinary compaction is best effort. DV rewrites already landed with the row changes.
@@ -314,7 +315,10 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 validateDvSnapshot(snapshot, id, base, current);
             }
             if (snapshot == null) {
-                return null;
+                // Reaching the root means the registered snapshot is not on this branch.
+                // In S1 (registered) -> R (manifest rewrite) -> S2 (unregistered),
+                // recover S2 even if R has expired to avoid writing S2's rows twice.
+                return id == null ? null : missing;
             }
             if (missing == null && isFlussSnapshot(snapshot)) {
                 missing = snapshot;
@@ -338,8 +342,9 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
             throw stopped(base, current, reason);
         }
         if (isFlussSnapshot(snapshot)) {
-            if (!hasPositionIndexManifest(snapshot.summary())) {
-                throw new IOException("Missing position index manifest path for snapshot " + id);
+            if (!hasPositionIndexDeltaManifest(snapshot.summary())) {
+                throw new IOException(
+                        "Missing position index delta manifest path for snapshot " + id);
             }
         } else if (!DataOperations.REPLACE.equals(snapshot.operation())) {
             throw stopped(base, current, "another engine changed rows at snapshot " + id);
@@ -377,21 +382,22 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 && FLUSS_LAKE_TIERING_COMMIT_USER.equals(summary.get(COMMITTER_USER));
     }
 
-    private static boolean hasPositionIndexManifest(Map<String, String> properties) {
-        String path = properties.get(FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY);
+    private static boolean hasPositionIndexDeltaManifest(Map<String, String> properties) {
+        String path = properties.get(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY);
         return path != null && !path.isEmpty();
     }
 
     private TableNoLongerTierableException stopped(
             @Nullable Long base, @Nullable Snapshot current, String reason) {
-        // TODO: Pass this ID via FailedTieringEvent so TieringSourceEnumerator skips this
-        // table until getLatestSnapshotId changes, then recheck its lineage.
+        long registered = base == null ? EMPTY_LAKE : base;
+        // TODO: Pass the observed head separately in FailedTieringEvent so TieringSourceEnumerator
+        // can recheck the table's lineage when getLatestSnapshotId changes.
         long head = current == null ? EMPTY_LAKE : current.snapshotId();
         return new TableNoLongerTierableException(
                 String.format(
                         "Cannot tier %s from registered snapshot %d to current snapshot %d: %s",
-                        icebergTable.name(), base, head, reason),
-                head);
+                        icebergTable.name(), registered, head, reason),
+                registered);
     }
 
     private Long commitRewrite(

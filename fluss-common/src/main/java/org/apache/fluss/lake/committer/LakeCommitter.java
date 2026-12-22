@@ -45,11 +45,9 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      */
     String FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY = "fluss-offsets";
 
-    /**
-     * The property key used to store the path of the position index recovery manifest of a table
-     * with deletion vectors in snapshot properties.
-     */
-    String FLUSS_LAKE_SNAP_POSITION_INDEX_MANIFEST_PROPERTY = "fluss-position-index-manifest";
+    /** Snapshot property that stores the path to the position index delta manifest. */
+    String FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY =
+            "fluss-position-index-delta-manifest";
 
     /**
      * Converts a list of write results to a committable object.
