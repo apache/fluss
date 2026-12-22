@@ -127,6 +127,8 @@ public final class KvWriteProcessor {
     private final Clock clock;
     private final boolean skipUnchangedUpsert;
     @Nullable private final SystemKvCodec systemCodec;
+    private final KvValueLayout valueLayout;
+    private final boolean deletionVectors;
 
     /** Creates a KV write processor. */
     public KvWriteProcessor(
@@ -147,9 +149,12 @@ public final class KvWriteProcessor {
             Clock clock,
             boolean skipUnchangedUpsert,
             KvKeyLayout keyLayout,
-            KvValueLayout valueLayout) {
+            KvValueLayout valueLayout,
+            boolean deletionVectors) {
         this.systemCodec =
                 keyLayout == KvKeyLayout.NAMESPACED ? new SystemKvCodec(valueLayout) : null;
+        this.valueLayout = valueLayout;
+        this.deletionVectors = deletionVectors;
         this.tableBucket = tableBucket;
         this.logTablet = logTablet;
         this.arrowWriterProvider = arrowWriterProvider;
@@ -467,8 +472,9 @@ public final class KvWriteProcessor {
             ByteBuffer primaryKey,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
-        BinaryValue oldValue =
+        PreviousValue previous =
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
+        BinaryValue oldValue = previous == null ? null : previous.value;
         BinaryValue newValue;
         try {
             newValue = writeContext.rowMerger.retract(oldValue, value);
@@ -493,7 +499,7 @@ public final class KvWriteProcessor {
         }
         if (newValue != oldValue) {
             return applyUpdate(
-                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+                    key, previous, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         }
         return logOffset;
     }
@@ -512,15 +518,16 @@ public final class KvWriteProcessor {
             return logOffset;
         }
 
-        BinaryValue oldValue =
+        PreviousValue previous =
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
-        if (oldValue == null) {
+        if (previous == null) {
             LOG.debug(
                     "The specific key can't be found in kv tablet although the kv record is for deletion, "
                             + "ignore it directly as it doesn't exist in the kv tablet yet.");
             return logOffset;
         }
 
+        BinaryValue oldValue = previous.value;
         BinaryValue newValue = currentMerger.delete(oldValue);
 
         boolean skipWrite =
@@ -534,10 +541,10 @@ public final class KvWriteProcessor {
         // if newValue is null, it means the row should be deleted
         if (newValue == null) {
             return applyDelete(
-                    key, oldValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+                    key, previous, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         } else {
             return applyUpdate(
-                    key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+                    key, previous, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
         }
     }
 
@@ -554,13 +561,24 @@ public final class KvWriteProcessor {
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
+            PreviousValue previousVersion =
+                    deletionVectors
+                            ? new PreviousValue(
+                                    null, stateAccessor.lookupVersionOffset(key, valueLayout))
+                            : null;
             return applyUpdate(
-                    key, null, currentValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+                    key,
+                    previousVersion,
+                    currentValue,
+                    walBuilder,
+                    latestSchemaRow,
+                    logOffset,
+                    stateAccessor);
         }
 
-        BinaryValue oldValue =
+        PreviousValue previous =
                 getPreviousValue(key, primaryKey, stateAccessor, historicalValueLookup);
-        if (oldValue == null) {
+        if (previous == null) {
             BinaryValue valueToInsert = currentMerger.merge(null, currentValue);
             return applyInsert(
                     key,
@@ -572,6 +590,7 @@ public final class KvWriteProcessor {
                     stateAccessor);
         }
 
+        BinaryValue oldValue = previous.value;
         BinaryValue newValue = currentMerger.merge(oldValue, currentValue);
 
         boolean skipWrite =
@@ -584,19 +603,19 @@ public final class KvWriteProcessor {
         }
 
         return applyUpdate(
-                key, oldValue, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
+                key, previous, newValue, walBuilder, latestSchemaRow, logOffset, stateAccessor);
     }
 
     private long applyDelete(
             KvPreWriteBuffer.Key key,
-            BinaryValue oldValue,
+            PreviousValue previous,
             WalBuilder walBuilder,
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor)
             throws Exception {
-        walBuilder.append(ChangeType.DELETE, latestSchemaRow.replaceRow(oldValue.row));
-        stateAccessor.delete(key, logOffset);
+        walBuilder.append(ChangeType.DELETE, latestSchemaRow.replaceRow(previous.value.row));
+        stateAccessor.delete(key, logOffset, previous.versionOffset);
         return logOffset + 1;
     }
 
@@ -617,26 +636,33 @@ public final class KvWriteProcessor {
 
     private long applyUpdate(
             KvPreWriteBuffer.Key key,
-            @Nullable BinaryValue oldValue,
+            @Nullable PreviousValue previous,
             BinaryValue newValue,
             WalBuilder walBuilder,
             PaddingRow latestSchemaRow,
             long logOffset,
             KvStateAccessor stateAccessor)
             throws Exception {
+        long supersededVersionOffset =
+                previous == null ? KvPreWriteBuffer.NO_SUPERSEDED_VERSION : previous.versionOffset;
         if (changelogImage == ChangelogImage.WAL) {
             walBuilder.append(ChangeType.UPDATE_AFTER, latestSchemaRow.replaceRow(newValue.row));
             stateAccessor.update(
-                    key, stateValueEncoder.encodeValue(newValue, logOffset), logOffset);
+                    key,
+                    stateValueEncoder.encodeValue(newValue, logOffset),
+                    logOffset,
+                    supersededVersionOffset);
             return logOffset + 1;
         } else {
-            walBuilder.append(ChangeType.UPDATE_BEFORE, latestSchemaRow.replaceRow(oldValue.row));
+            walBuilder.append(
+                    ChangeType.UPDATE_BEFORE, latestSchemaRow.replaceRow(previous.value.row));
             walBuilder.append(ChangeType.UPDATE_AFTER, latestSchemaRow.replaceRow(newValue.row));
             long updateAfterOffset = logOffset + 1;
             stateAccessor.update(
                     key,
                     stateValueEncoder.encodeValue(newValue, updateAfterOffset),
-                    updateAfterOffset);
+                    updateAfterOffset,
+                    supersededVersionOffset);
             return logOffset + 2;
         }
     }
@@ -649,18 +675,33 @@ public final class KvWriteProcessor {
      * @param primaryKey the logical primary key buffer, copied only for historical fallback
      * @return the previous value, or null if the key is absent or locally marked as deleted
      */
-    private BinaryValue getPreviousValue(
+    @Nullable
+    private PreviousValue getPreviousValue(
             KvPreWriteBuffer.Key localStateKey,
             ByteBuffer primaryKey,
             KvStateAccessor stateAccessor,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
-        return stateAccessor.lookup(
-                localStateKey,
-                localValueDecoder,
-                historicalValueLookup == null
-                        ? null
-                        : () -> historicalValueLookup.lookup(BytesUtils.toArray(primaryKey)));
+        if (deletionVectors) {
+            KvStateLookupResult result = stateAccessor.lookupLocal(localStateKey);
+            return result.isPresent()
+                    ? new PreviousValue(
+                            localValueDecoder.decode(localStateKey.get(), result.value()),
+                            valueLayout.readValueTag(result.value()))
+                    : null;
+        }
+        BinaryValue value =
+                stateAccessor.lookup(
+                        localStateKey,
+                        localValueDecoder,
+                        historicalValueLookup == null
+                                ? null
+                                : () ->
+                                        historicalValueLookup.lookup(
+                                                BytesUtils.toArray(primaryKey)));
+        return value == null
+                ? null
+                : new PreviousValue(value, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
     }
 
     private boolean canSkipOldValueLookup(
@@ -714,6 +755,18 @@ public final class KvWriteProcessor {
                         false);
             default:
                 throw new IllegalArgumentException("Unsupported log format: " + logFormat);
+        }
+    }
+
+    /** The value that a mutation replaces or removes, with its version offset. */
+    private static final class PreviousValue {
+        // null if the mutation only needs the version offset
+        @Nullable private final BinaryValue value;
+        private final long versionOffset;
+
+        private PreviousValue(@Nullable BinaryValue value, long versionOffset) {
+            this.value = value;
+            this.versionOffset = versionOffset;
         }
     }
 

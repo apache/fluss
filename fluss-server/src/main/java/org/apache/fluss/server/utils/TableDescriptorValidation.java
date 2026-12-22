@@ -336,6 +336,15 @@ public class TableDescriptorValidation {
                             lakeFormat));
         }
 
+        // the value tag holds the version offset, so it can't hold a row TTL timestamp too
+        if (tableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent()) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "'%s' cannot be combined with '%s' yet.",
+                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
+                            ConfigOptions.TABLE_KV_TTL.key()));
+        }
+
         throw new InvalidTableException(
                 "Creating tables with deletion vectors is not supported yet.");
     }
@@ -525,15 +534,21 @@ public class TableDescriptorValidation {
 
     private static void checkKvValueLayout(Configuration tableConf, boolean hasPrimaryKey) {
         boolean rowTtlEnabled = tableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent();
+        boolean deletionVectors =
+                tableConf.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
         Optional<Integer> layoutVersion =
                 tableConf.getOptional(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION);
         if (!layoutVersion.isPresent()) {
-            if (rowTtlEnabled) {
+            // a server that reads a missing version as the plain layout must not lead the table
+            if (rowTtlEnabled || (deletionVectors && hasPrimaryKey)) {
                 throw new InvalidConfigException(
                         String.format(
                                 "'%s' must be set when '%s' is set.",
                                 ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
-                                ConfigOptions.TABLE_KV_TTL.key()));
+                                rowTtlEnabled
+                                        ? ConfigOptions.TABLE_KV_TTL.key()
+                                        : ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED
+                                                .key()));
             }
             return;
         }
@@ -555,13 +570,15 @@ public class TableDescriptorValidation {
                             layoutVersion.get()));
         }
 
-        if (layout.hasValueTag() != rowTtlEnabled) {
+        if (layout.hasValueTag() != (rowTtlEnabled || deletionVectors)) {
             throw new InvalidConfigException(
                     String.format(
                             "'%s' version %d is incompatible with '%s'.",
                             ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
                             layout.version(),
-                            ConfigOptions.TABLE_KV_TTL.key()));
+                            deletionVectors
+                                    ? ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key()
+                                    : ConfigOptions.TABLE_KV_TTL.key()));
         }
     }
 

@@ -192,6 +192,11 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION);
     }
 
+    /** Whether the table has deletion vectors. */
+    public boolean isDeletionVectorsEnabled() {
+        return config.get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED);
+    }
+
     /** Whether auto expire snapshot is enabled. */
     public boolean isDataLakeAutoExpireSnapshot() {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_EXPIRE_SNAPSHOT);

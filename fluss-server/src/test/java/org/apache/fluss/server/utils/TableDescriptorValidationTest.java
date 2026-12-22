@@ -935,6 +935,18 @@ class TableDescriptorValidationTest {
                 .hasMessage(
                         "'table.datalake.deletion-vectors.enabled' requires "
                                 + "'table.datalake.enabled' to be set to true.");
+        // historical partitions require Paimon, so they never combine with deletion vectors
+        TableDescriptor historical =
+                TableDescriptor.builder(table)
+                        .property(ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED, true)
+                        .build();
+        for (DataLakeFormat format : Arrays.asList(DataLakeFormat.ICEBERG, DataLakeFormat.PAIMON)) {
+            assertThatThrownBy(() -> validate(historical, format))
+                    .isInstanceOf(InvalidConfigException.class);
+        }
+        assertThatThrownBy(() -> validate(historical, DataLakeFormat.ICEBERG))
+                .hasMessageContaining(
+                        ConfigOptions.TABLE_DATALAKE_HISTORICAL_PARTITION_ENABLED.key());
 
         TableDescriptor logTable =
                 TableDescriptor.builder()
@@ -960,6 +972,32 @@ class TableDescriptorValidationTest {
                                                 "false"),
                                         DataLakeFormat.ICEBERG))
                 .doesNotThrowAnyException();
+
+        // The tagged layout, whose tag holds the version offset. A server that reads a missing
+        // version as the plain layout must not lead the table.
+        String dv = ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key();
+        String layout = ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key();
+        Map<String, String> plain = new HashMap<>(table.getProperties());
+        plain.put(layout, String.valueOf(KvValueLayout.PLAIN.version()));
+        assertThatThrownBy(() -> validate(pkTableWithProperties(plain), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(layout)
+                .hasMessageContaining("version " + KvValueLayout.PLAIN.version())
+                .hasMessageContaining(dv);
+        Map<String, String> missing = new HashMap<>(table.getProperties());
+        missing.remove(layout);
+        assertThatThrownBy(() -> validate(pkTableWithProperties(missing), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(layout + "' must be set")
+                .hasMessageContaining(dv);
+        // row TTL would write its timestamps into the tag
+        Map<String, String> rowTtl = new HashMap<>(table.getProperties());
+        rowTtl.put(ConfigOptions.TABLE_KV_TTL.key(), "1 h");
+        assertThatThrownBy(() -> validate(pkTableWithProperties(rowTtl), DataLakeFormat.ICEBERG))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessage(
+                        "'%s' cannot be combined with '%s' yet.",
+                        dv, ConfigOptions.TABLE_KV_TTL.key());
     }
 
     @Test
@@ -990,12 +1028,17 @@ class TableDescriptorValidationTest {
                 .build();
     }
 
+    /** A primary key table with deletion vectors, in the layout the coordinator persists. */
     private TableDescriptor deletionVectorTable(boolean datalakeEnabled) {
-        return pkTableWithProperties(
-                ConfigOptions.TABLE_DATALAKE_ENABLED.key(),
-                String.valueOf(datalakeEnabled),
-                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(),
-                "true");
+        return TableDescriptor.builder()
+                .schema(TestData.DATA1_SCHEMA_PK)
+                .distributedBy(3)
+                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, datalakeEnabled)
+                .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                .property(
+                        ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION, KvValueLayout.TAGGED.version())
+                .build()
+                .withReplicationFactor(3);
     }
 
     private TableDescriptor pkTableWithProperty(String key, String value) {

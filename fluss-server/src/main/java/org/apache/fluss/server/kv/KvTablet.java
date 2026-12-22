@@ -50,6 +50,7 @@ import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.historical.HistoricalValueLookup;
 import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
@@ -191,6 +192,9 @@ public final class KvTablet {
     // RocksDB statistics accessor for this tablet
     @Nullable private final RocksDBStatistics rocksDBStatistics;
 
+    // the deletion vector state of the bucket, null without deletion vectors
+    @Nullable private final DeletionVectorManager deletionVectorManager;
+
     /**
      * The kv data in pre-write buffer whose log offset is less than the flushedLogOffset has been
      * flushed into kv.
@@ -250,7 +254,8 @@ public final class KvTablet {
             boolean rowTtlEnabled,
             boolean skipUnchangedUpsert,
             @Nullable KeyExcludedValueCodec projectedValueCodec,
-            @Nullable KvVisibilityFilter visibilityFilter) {
+            @Nullable KvVisibilityFilter visibilityFilter,
+            @Nullable DeletionVectorManager deletionVectorManager) {
         this.keyLayout = keyLayout;
         this.physicalPath = physicalPath;
         this.tableBucket = tableBucket;
@@ -286,8 +291,9 @@ public final class KvTablet {
                     new ValueDecoder(schemaGetter, kvFormat, kvValueLayout);
             localValueDecoder = (key, value) -> fullRowValueDecoder.decodeValue(value);
             historicalLocalValueDecoder = historicalPartition ? fullRowValueDecoder : null;
+            // historical state and deletion vectors tag each value with its log offset
             this.stateValueEncoder =
-                    historicalPartition
+                    historicalPartition || deletionVectorManager != null
                             ? valueEncoder::encodeValue
                             : (value, logOffset) -> valueEncoder.encodeValue(value);
         } else {
@@ -320,8 +326,10 @@ public final class KvTablet {
                         clock,
                         skipUnchangedUpsert,
                         keyLayout,
-                        kvValueLayout);
+                        kvValueLayout,
+                        deletionVectorManager != null);
         this.rocksDBStatistics = rocksDBStatistics;
+        this.deletionVectorManager = deletionVectorManager;
         this.autoIncrementManager = autoIncrementManager;
         this.flushCompleteListener = flushCompleteListener;
         // TODO: Support row count for historical partitions.
@@ -568,10 +576,33 @@ public final class KvTablet {
         checkArgument(
                 valueTagSpec == null || (!historicalPartition && !rowTtl.isPresent()),
                 "A value tag specification cannot be combined with historical offsets or row TTL");
-        checkArgument(
-                kvValueLayout.hasValueTag()
-                        == (historicalPartition || valueTagSpec != null || rowTtl.isPresent()),
-                "Tagged KV storage requires historical offsets, a value tag specification, or row TTL");
+        boolean deletionVectors = tableConfig.isDeletionVectorsEnabled();
+        if (deletionVectors) {
+            checkState(
+                    !historicalPartition,
+                    "Table %s has deletion vectors, which its historical partition cannot keep.",
+                    tablePath);
+            checkState(
+                    kvValueLayout.hasValueTag(),
+                    "Table %s has deletion vectors, but its KV value layout %s has no value tag"
+                            + " for the version offset of a value.",
+                    tablePath,
+                    kvValueLayout.version());
+            checkArgument(
+                    !rowTtl.isPresent() && valueTagSpec == null,
+                    "Deletion vectors cannot be combined with row TTL or a value tag"
+                            + " specification.");
+            checkArgument(
+                    projectedValueCodec == null,
+                    "Key-excluded KV values cannot carry version offsets.");
+        } else {
+            boolean requiresValueTag =
+                    historicalPartition || valueTagSpec != null || rowTtl.isPresent();
+            checkArgument(
+                    kvValueLayout.hasValueTag() == requiresValueTag,
+                    "Tagged KV storage requires historical offsets, a value tag specification,"
+                            + " row TTL, or deletion vectors");
+        }
         @Nullable RowTtlTimestampProvider rowTtlTimestampProvider = null;
         @Nullable ToLongFunction<BinaryRow> valueTagProvider = null;
         AtomicLong historicalCleanupOffset = new AtomicLong(0L);
@@ -613,6 +644,20 @@ public final class KvTablet {
                                         .orElse(0L),
                         compactionFilterFactorySupplier,
                         prefixLayout);
+
+        DeletionVectorManager deletionVectorManager = null;
+        if (deletionVectors) {
+            try {
+                // shares the KV's block cache and write buffer manager
+                deletionVectorManager =
+                        DeletionVectorManager.open(
+                                kvTabletDir, kv.getBlockCache(), kv.getWriteBufferManager());
+            } catch (Throwable t) {
+                // the tablet wasn't created, so its RocksDB must not keep the directory locked
+                IOUtils.closeQuietly(kv);
+                throw t;
+            }
+        }
 
         // Create RocksDB statistics accessor (will be registered to TableMetricGroup by Replica)
         // Pass ResourceGuard to ensure thread-safe access during concurrent close operations
@@ -658,8 +703,10 @@ public final class KvTablet {
                     rowTtl.isPresent(),
                     tableConfig.isUpsertSkipUnchanged(),
                     projectedValueCodec,
-                    valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter());
+                    valueTagSpec == null ? null : valueTagSpec.getVisibilityFilter(),
+                    deletionVectorManager);
         } catch (RuntimeException | Error e) {
+            IOUtils.closeQuietly(deletionVectorManager);
             IOUtils.closeQuietly(kv);
             throw e;
         }
@@ -1245,6 +1292,16 @@ public final class KvTablet {
                 KvBatchWriter kvBatchWriter = createNoSlowdownKvBatchWriter()) {
             while (nextSegment < segments.size()) {
                 PreparedFlush segment = segments.get(nextSegment);
+                if (deletionVectorManager != null) {
+                    // before the KV write, so they are in place before the high watermark moves
+                    // past them
+                    try {
+                        deletionVectorManager.writePendingDeletes(segment.entries());
+                    } catch (StorageBackpressureException e) {
+                        rocksDBKv.recordWriteRejected();
+                        throw e;
+                    }
+                }
                 for (KvPreWriteBuffer.KvEntry entry : segment.entries()) {
                     KvPreWriteBuffer.Value value = entry.getValue();
                     if (value.get() == null) {
@@ -1398,20 +1455,27 @@ public final class KvTablet {
             ChangeType changeType,
             byte[] key,
             @Nullable byte[] value,
-            long logOffset) {
+            long logOffset)
+            throws IOException {
         KvPreWriteBuffer.Key stateKey = KvPreWriteBuffer.Key.of(key);
         if (namespace != KvNamespace.DATA) {
             kvStateAccessor.putSystemRecord(stateKey, value, logOffset);
         } else if (changeType == ChangeType.DELETE && value == null) {
-            kvStateAccessor.delete(stateKey, logOffset);
+            kvStateAccessor.delete(stateKey, logOffset, supersededVersionOffset(stateKey));
         } else if (changeType == ChangeType.INSERT && value != null) {
             kvStateAccessor.insert(stateKey, value, logOffset);
         } else if (changeType == ChangeType.UPDATE_AFTER && value != null) {
-            kvStateAccessor.update(stateKey, value, logOffset);
+            kvStateAccessor.update(stateKey, value, logOffset, supersededVersionOffset(stateKey));
         } else {
             throw new IllegalArgumentException(
                     "Unsupported change type for putToPreWriteBuffer: " + changeType);
         }
+    }
+
+    private long supersededVersionOffset(KvPreWriteBuffer.Key key) throws IOException {
+        return deletionVectorManager == null
+                ? KvPreWriteBuffer.NO_SUPERSEDED_VERSION
+                : kvStateAccessor.lookupVersionOffset(key, kvValueLayout);
     }
 
     /**
@@ -1685,9 +1749,16 @@ public final class KvTablet {
                 if (closeFlushScheduler) {
                     kvFlushScheduler.close();
                 }
-                if (rocksDBKv != null) {
-                    // Close outside kvLock so active reads and async flushes can release leases.
-                    rocksDBKv.close(closeMode);
+                try {
+                    if (rocksDBKv != null) {
+                        // Close outside kvLock so active reads and async flushes can release
+                        // leases.
+                        rocksDBKv.close(closeMode);
+                    }
+                } finally {
+                    if (deletionVectorManager != null) {
+                        deletionVectorManager.close();
+                    }
                 }
                 closeCompletion.complete(null);
             } catch (Throwable t) {
@@ -1735,6 +1806,13 @@ public final class KvTablet {
     @VisibleForTesting
     public RocksDBKv getRocksDBKv() {
         return rocksDBKv;
+    }
+
+    /** Returns the deletion vector state of the bucket, or null without deletion vectors. */
+    @VisibleForTesting
+    @Nullable
+    public DeletionVectorManager getDeletionVectorManager() {
+        return deletionVectorManager;
     }
 
     /** Returns the recent normalized backpressure pressure in {@code [0, 1)}. */

@@ -180,7 +180,10 @@ public class RocksDBWriteBatchWrapper implements KvBatchWriter {
                 lastException);
     }
 
-    private boolean isNoSlowdownRejection(RocksDBException e) {
+    /**
+     * Returns whether RocksDB rejected a no-slowdown write because writes are delayed or stalled.
+     */
+    public static boolean isNoSlowdownRejection(RocksDBException e) {
         Status status = e.getStatus();
         if (status == null) {
             return false;

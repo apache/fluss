@@ -1372,8 +1372,11 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                         String.valueOf(CURRENT_KV_FORMAT_VERSION));
             }
 
+            // row TTL tags each value with its timestamp, deletion vectors with its log offset
             int layoutVersion =
                     newTableConf.getOptional(ConfigOptions.TABLE_KV_TTL).isPresent()
+                                    || newTableConf.get(
+                                            ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)
                             ? KvValueLayout.TAGGED.version()
                             : KvValueLayout.PLAIN.version();
             newProperties.put(

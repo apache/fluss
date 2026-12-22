@@ -86,13 +86,14 @@ class KvStateAccessorTest {
         stateAccessor.update(
                 key,
                 ValueEncoder.forLayout(KvValueLayout.TAGGED).encodeValue(updatedValue, 0L),
-                0L);
+                0L,
+                KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
         assertThat(stateAccessor.lookup(key, localValueDecoder, savedLookup))
                 .isEqualTo(updatedValue);
         assertThat(stateAccessor.lookup(key, localValueDecoder, null)).isEqualTo(updatedValue);
 
         // A delete must mask the saved value so a later record cannot resurrect it.
-        stateAccessor.delete(key, 1L);
+        stateAccessor.delete(key, 1L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
         assertThat(stateAccessor.lookup(key, localValueDecoder, savedLookup)).isNull();
         assertThat(stateAccessor.lookup(key, localValueDecoder, null)).isNull();
         verifyNoInteractions(rocksDBKv);
@@ -111,7 +112,8 @@ class KvStateAccessorTest {
                 key,
                 ValueEncoder.forLayout(KvValueLayout.TAGGED)
                         .encodeValue(binaryValue("hidden"), 10L),
-                0L);
+                0L,
+                KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
         assertThat(accessor.lookupLocal(key).isPresent()).isFalse();
         assertThat(accessor.lookup(key, localValueDecoder, null)).isNull();
         assertThat(accessor.lookup(key, localValueDecoder, () -> binaryValue("stale"))).isNull();

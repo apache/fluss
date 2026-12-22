@@ -40,6 +40,7 @@ import io.github.fluss_contrib.rocksdb.RocksIterator;
 import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.Statistics;
+import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import io.github.fluss_contrib.rocksdb.WriteOptions;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -567,6 +568,12 @@ public class RocksDBKv implements AutoCloseable {
         return optionsContainer.getBlockCache();
     }
 
+    /** Returns the write buffer manager the memtables count against, or null if none. */
+    @Nullable
+    public WriteBufferManager getWriteBufferManager() {
+        return optionsContainer.getWriteBufferManager();
+    }
+
     public ColumnFamilyHandle getDefaultColumnFamilyHandle() {
         return defaultColumnFamilyHandle;
     }
@@ -633,10 +640,9 @@ public class RocksDBKv implements AutoCloseable {
 
     /**
      * Latches the no-slowdown rejection state after RocksDB rejects a flush. Invoked by the
-     * rejection callback of {@link #newNoSlowdownWriteBatch}; public visibility is for tests in
-     * other packages.
+     * rejection callback of {@link #newNoSlowdownWriteBatch}, and when the RocksDB of the bucket's
+     * pending deletes rejects its part of the flush.
      */
-    @VisibleForTesting
     public void recordWriteRejected() {
         writeRejected = true;
     }
