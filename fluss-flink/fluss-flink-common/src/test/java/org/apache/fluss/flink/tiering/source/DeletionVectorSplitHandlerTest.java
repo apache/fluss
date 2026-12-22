@@ -19,6 +19,7 @@ package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorsMismatchException;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.metadata.TableBucket;

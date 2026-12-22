@@ -20,6 +20,8 @@ package org.apache.fluss.lake.iceberg.source;
 
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.RecordReader;
+import org.apache.fluss.lake.source.RowWithPosResult;
+import org.apache.fluss.lake.source.SupportsRowPositions;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
@@ -40,17 +42,24 @@ import org.apache.fluss.types.TinyIntType;
 import org.apache.fluss.utils.CloseableIterator;
 
 import org.apache.flink.types.Row;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.data.IcebergGenericReader;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.data.parquet.GenericParquetWriter;
+import org.apache.iceberg.deletes.PositionDelete;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -63,7 +72,9 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.stream.Collectors;
 
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
@@ -173,6 +184,83 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
             }
         }
         assertThat(projectActual).containsExactlyInAnyOrderElementsOf(projectExpect);
+    }
+
+    @Test
+    void testReadWithPos() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "read_with_pos");
+        Schema schema =
+                new Schema(
+                        required(1, "id", Types.IntegerType.get()),
+                        optional(2, "name", Types.StringType.get()));
+        createTable(tablePath, schema, PartitionSpec.builderFor(schema).bucket("id", 1).build());
+        Table table = getTable(tablePath);
+        List<Record> records = new ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+            records.add(createIcebergRecord(schema, i, "name_" + i));
+        }
+        writeRecord(table, records, null, 0);
+
+        LakeSource<IcebergSplit> lakeSource =
+                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
+        RowType rowType = RowType.of(new IntType(), new StringType());
+        assertThat(readWithPos(table, lakeSource, rowType))
+                .containsExactly("0: 0,name_0", "1: 1,name_1", "2: 2,name_2", "3: 3,name_3");
+
+        // the deletes in the lake leave gaps in the positions
+        table.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
+        deletePosition(table, 1);
+        assertThat(readWithPos(table, lakeSource, rowType))
+                .containsExactly("0: 0,name_0", "2: 2,name_2", "3: 3,name_3");
+        lakeSource.withProject(new int[][] {{1}});
+        assertThat(readWithPos(table, lakeSource, RowType.of(new StringType())))
+                .containsExactly("0: name_0", "2: name_2", "3: name_3");
+        lakeSource.withProject(new int[][] {{1}, {0}});
+        assertThat(readWithPos(table, lakeSource, RowType.of(new StringType(), new IntType())))
+                .containsExactly("0: name_0,0", "2: name_2,2", "3: name_3,3");
+    }
+
+    private static List<String> readWithPos(
+            Table table, LakeSource<IcebergSplit> lakeSource, RowType rowType) throws Exception {
+        InternalRow.FieldGetter[] fieldGetters = InternalRow.createFieldGetters(rowType);
+        List<String> rows = new ArrayList<>();
+        long snapshotId = table.currentSnapshot().snapshotId();
+        List<IcebergSplit> splits = lakeSource.createPlanner(() -> snapshotId).plan();
+        assertThat(splits).hasSize(1);
+        IcebergSplit split = splits.get(0);
+        RecordReader reader = lakeSource.createRecordReader(() -> split);
+        try (CloseableIterator<RowWithPosResult> iterator =
+                ((SupportsRowPositions) reader).readWithPos()) {
+            while (iterator.hasNext()) {
+                RowWithPosResult result = iterator.next();
+                assertThat(split.fileNames()).containsExactly(result.getFileName());
+                assertThat(split.fileScanTask().file().location())
+                        .endsWith("/" + result.getFileName());
+                assertThat(result.getRow().getFieldCount()).isEqualTo(fieldGetters.length);
+                String fields =
+                        Arrays.stream(fieldGetters)
+                                .map(getter -> getter.getFieldOrNull(result.getRow()).toString())
+                                .collect(Collectors.joining(","));
+                rows.add(result.getPos() + ": " + fields);
+            }
+        }
+        return rows;
+    }
+
+    private static void deletePosition(Table table, long position) throws Exception {
+        DataFile dataFile = table.newScan().planFiles().iterator().next().file();
+        PositionDeleteWriter<Record> writer =
+                Parquet.writeDeletes(
+                                table.io().newOutputFile(table.location() + "/data/pos.parquet"))
+                        .createWriterFunc(GenericParquetWriter::create)
+                        .withSpec(table.spec())
+                        .withPartition(dataFile.partition())
+                        .buildPositionWriter();
+        try (PositionDeleteWriter<Record> output = writer) {
+            output.write(PositionDelete.<Record>create().set(dataFile.location(), position));
+        }
+        table.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+        table.refresh();
     }
 
     private void createFullTypeLogTable(TablePath tablePath, boolean isPartitioned, int bucketNum)

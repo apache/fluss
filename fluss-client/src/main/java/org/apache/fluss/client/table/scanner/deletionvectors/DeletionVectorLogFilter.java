@@ -15,21 +15,25 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.flink.tiering.source;
+package org.apache.fluss.client.table.scanner.deletionvectors;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.ChangeType;
 
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
+import javax.annotation.Nullable;
+
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * Filters the log records of a split through the log deletion vector of its bucket, which masks the
- * versions that a later change in the split supersedes. Those versions and the -U records are not
- * written to the lake.
+ * versions that a later change in the split supersedes. Those versions and the -U records are
+ * skipped.
  */
-final class DeletionVectorLogFilter {
+@Internal
+public final class DeletionVectorLogFilter {
 
     private final TableBucket bucket;
     private final Roaring64Bitmap maskedOffsets;
@@ -37,18 +41,38 @@ final class DeletionVectorLogFilter {
     private long actualMaskedOffsetCount;
     private long lastOffset = -1;
 
-    DeletionVectorLogFilter(TableBucket bucket, Roaring64Bitmap maskedOffsets) {
+    /**
+     * Creates the filter of a split that reads the log from {@code startOffset} up to {@code
+     * endOffset}, exclusive.
+     *
+     * @param logDeletionVector the serialized log deletion vector, or null if it holds no offsets
+     * @throws DeletionVectorsMismatchException if it is not a bitmap of offsets in the split
+     */
+    public DeletionVectorLogFilter(
+            TableBucket bucket,
+            long startOffset,
+            long endOffset,
+            @Nullable byte[] logDeletionVector)
+            throws DeletionVectorsMismatchException {
         this.bucket = bucket;
-        this.maskedOffsets = maskedOffsets;
+        this.maskedOffsets =
+                DeletionVectorUtils.deserialize(bucket, "log deletion vector", logDeletionVector);
+        if (!maskedOffsets.isEmpty()
+                && (maskedOffsets.first() < startOffset || maskedOffsets.last() >= endOffset)) {
+            throw mismatch(
+                    String.format(
+                            "it masks offsets from %s to %s, outside [%s, %s)",
+                            maskedOffsets.first(), maskedOffsets.last(), startOffset, endOffset));
+        }
     }
 
     /**
-     * Returns whether to write a record of the split to the lake.
+     * Returns whether to keep a record of the split.
      *
      * @throws DeletionVectorsMismatchException if the log deletion vector masks a -U or a -D
      * @throws IllegalStateException if the split read the offset before
      */
-    boolean shouldWrite(long offset, ChangeType changeType)
+    public boolean shouldKeep(long offset, ChangeType changeType)
             throws DeletionVectorsMismatchException {
         checkState(
                 offset > lastOffset,
@@ -79,7 +103,7 @@ final class DeletionVectorLogFilter {
      *
      * @throws DeletionVectorsMismatchException if it did not
      */
-    void validateMaskCoverage() throws DeletionVectorsMismatchException {
+    public void validateMaskCoverage() throws DeletionVectorsMismatchException {
         long expectedMaskedOffsetCount = maskedOffsets.getLongCardinality();
         if (actualMaskedOffsetCount != expectedMaskedOffsetCount) {
             throw mismatch(

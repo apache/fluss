@@ -15,19 +15,20 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.flink.tiering.source;
+package org.apache.fluss.client.table.scanner.deletionvectors;
 
-import java.io.IOException;
+import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.metadata.TableBucket;
+
+import java.io.Serializable;
 
 /**
- * Thrown when the deletion vectors a bucket's leader returned don't match the split. The split
- * fails, and the table is tiered again.
+ * A split of a union read of a table with deletion vectors: a data file of a bucket in the lake, or
+ * the bucket's log. It carries its deletion vector, so a retried read returns the same rows.
  */
-final class DeletionVectorsMismatchException extends IOException {
+@Internal
+public interface DeletionVectorSplit extends Serializable {
 
-    private static final long serialVersionUID = 1L;
-
-    DeletionVectorsMismatchException(String message) {
-        super(message);
-    }
+    /** Returns the bucket the split belongs to. */
+    TableBucket getTableBucket();
 }
