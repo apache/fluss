@@ -1103,7 +1103,8 @@ impl Datum<'_> {
                     .ok_or_else(|| RowConvertError {
                         message: "Expected VARIANT StructBuilder".into(),
                     })?;
-                for (index, bytes) in [&v.metadata, &v.value].iter().enumerate() {
+                let (metadata, value) = crate::record::variant::storage_indices(b.fields())?;
+                for (index, bytes) in [(metadata, &v.metadata), (value, &v.value)] {
                     b.field_builder::<BinaryBuilder>(index)
                         .ok_or_else(|| RowConvertError {
                             message: "Expected VARIANT binary child".into(),

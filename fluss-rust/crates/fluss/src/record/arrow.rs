@@ -2986,6 +2986,39 @@ mod tests {
     }
 
     #[test]
+    fn value_first_variant_uses_child_names() -> Result<()> {
+        use crate::row::{Datum, Variant};
+        use arrow::array::{AsArray, StructBuilder};
+        use arrow_schema::Schema;
+
+        let ty = DataTypes::variant();
+        let fields = vec![
+            Field::new("value", ArrowDataType::Binary, true),
+            Field::new("metadata", ArrowDataType::Binary, false),
+        ];
+        let mut builder = StructBuilder::from_fields(fields.clone(), 1);
+        let field = to_arrow_field("v", &ty)?.with_data_type(ArrowDataType::Struct(fields.into()));
+        let v = Variant::new(&[17, 0, 0], &[12, 42])?;
+        Datum::Variant(v.clone()).append_to(&mut builder, &ty, field.data_type())?;
+        let array = builder.finish();
+        let child = |name| {
+            array
+                .column_by_name(name)
+                .unwrap()
+                .as_binary::<i32>()
+                .value(0)
+        };
+        assert_eq!(child("value"), v.value.as_ref());
+        assert_eq!(child("metadata"), v.metadata.as_ref());
+
+        let batch =
+            RecordBatch::try_new(Arc::new(Schema::new(vec![field])), vec![Arc::new(array)])?;
+        let row = ColumnarRow::new(Arc::new(batch), Arc::new(RowType::new(vec![])), 0, None)?;
+        assert_eq!(row.get_variant(0)?, v);
+        Ok(())
+    }
+
+    #[test]
     fn read_variant_from_projected_arrow_log() -> Result<()> {
         use crate::row::Datum;
         use crate::row::field_getter::FieldGetter;

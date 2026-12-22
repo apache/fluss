@@ -29,6 +29,30 @@ fn uint(bytes: &[u8]) -> usize {
     u32::from_le_bytes(le) as usize
 }
 
+// Arrow 59's fallible constructor scans the whole dictionary and rejects
+// empty keys in unsorted dictionaries. Check the framing required by its
+// shallow constructor here; get() checks each referenced name and its UTF-8.
+pub(super) fn dictionary_view<'a>(metadata: &'a [u8], value: &[u8]) -> Result<VariantMetadata<'a>> {
+    if metadata.len() > 16 << 20 || value.len() > 16 << 20 {
+        return Err(invalid(
+            "VARIANT metadata and value are limited to 16 MiB each",
+        ));
+    }
+    let truncated = || invalid("Truncated VARIANT dictionary");
+    let (&header, rest) = metadata.split_first().ok_or_else(truncated)?;
+    let width = usize::from(header >> 6) + 1;
+    let (count, rest) = rest.split_at_checked(width).ok_or_else(truncated)?;
+    let count = uint(count);
+    if header & 0x0f != 1 || count >= rest.len() / width {
+        return Err(invalid("Invalid VARIANT dictionary header"));
+    }
+    let (offsets, names) = rest.split_at((count + 1) * width);
+    if uint(&offsets[..width]) != 0 || uint(&offsets[count * width..]) != names.len() {
+        return Err(invalid("Invalid VARIANT dictionary bounds"));
+    }
+    Ok(VariantMetadata::new(metadata))
+}
+
 fn truncated() -> crate::error::Error {
     invalid("Truncated VARIANT container")
 }
@@ -45,7 +69,7 @@ pub(crate) struct Container<'a> {
 }
 
 impl<'a> Container<'a> {
-    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self> {
+    fn parse_header(bytes: &'a [u8]) -> Result<Self> {
         let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
         let object = tag & 3 == 2;
         if !object && tag & 3 != 3 {
@@ -71,7 +95,7 @@ impl<'a> Container<'a> {
         let (offsets, payload) = rest
             .split_at_checked((count + 1) * width)
             .ok_or_else(truncated)?;
-        let mut result = Self {
+        let result = Self {
             ids,
             id_width,
             offsets,
@@ -83,14 +107,36 @@ impl<'a> Container<'a> {
         if result.offset(count) != payload.len() {
             return Err(invalid("Invalid VARIANT container size"));
         }
+        Ok(result)
+    }
+
+    // Indexed access only needs the selected range; full reads validate every offset.
+    pub(super) fn element(bytes: &'a [u8], index: usize) -> Result<Option<&'a [u8]>> {
+        if bytes.first().is_none_or(|tag| tag & 3 != 3) {
+            return Ok(None);
+        }
+        let array = Self::parse_header(bytes)?;
+        if index >= array.len() {
+            return Ok(None);
+        }
+        let range = array.offset(index)..array.offset(index + 1);
+        if array.offset(0) != 0 || range.is_empty() {
+            return Err(invalid("Invalid VARIANT array offsets"));
+        }
+        Ok(Some(array.payload.get(range).ok_or_else(truncated)?))
+    }
+
+    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self> {
+        let mut result = Self::parse_header(bytes)?;
+        let count = result.len();
         if result.offset(0) != 0 || (0..count).any(|i| result.offset(i) >= result.offset(i + 1)) {
-            if !object {
+            if !result.is_object() {
                 return Err(invalid("Invalid VARIANT array offsets"));
             }
             let mut order: Vec<_> = (0..count).collect();
             order.sort_unstable_by_key(|&i| result.offset(i));
             let mut ends = vec![0; count];
-            let mut end = payload.len();
+            let mut end = result.payload.len();
             for i in order.into_iter().rev() {
                 ends[i] = end;
                 let start = result.offset(i);
@@ -172,17 +218,6 @@ pub(crate) fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Resul
     if let Some((n, scale)) = expanded {
         return Ok(Value::Decimal16(VariantDecimal16::try_new(n, scale)?));
     }
-    // Arrow 59 adds Date32 days directly to chrono's epoch, which may
-    // overflow chrono's smaller date range before it can return an error.
-    if let [44, day @ ..] = bytes {
-        let day = i32::from_le_bytes(
-            day.try_into()
-                .map_err(|_| invalid("Invalid VARIANT date"))?,
-        );
-        return arrow::temporal_conversions::date32_to_datetime(day)
-            .map(|t| Value::Date(t.date()))
-            .ok_or_else(|| invalid("VARIANT date out of range"));
-    }
     Ok(Value::try_new_with_metadata(md.clone(), bytes)?)
 }
 
@@ -217,6 +252,46 @@ pub(super) enum Action<'a> {
     Json(&'a mut Vec<u8>),
 }
 
+// Java formats the entire wire range, which exceeds chrono and jiff.
+// Gregorian dates repeat every 400 years; only the year needs adjusting.
+fn append_temporal_json(bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    use std::io::Write;
+
+    const CYCLE_SECONDS: i64 = 146_097 * 86_400;
+    let (seconds, nanos) = match bytes {
+        [44, days @ ..] => (
+            i64::from(i32::from_le_bytes(days.try_into().map_err(invalid)?)) * 86_400,
+            0,
+        ),
+        [48 | 52, micros @ ..] => {
+            let n = i64::from_le_bytes(micros.try_into().map_err(invalid)?);
+            (
+                n.div_euclid(1_000_000),
+                n.rem_euclid(1_000_000) as i32 * 1000,
+            )
+        }
+        _ => return Err(invalid("Invalid VARIANT temporal tag")),
+    };
+    let ts = jiff::Timestamp::new(seconds.rem_euclid(CYCLE_SECONDS), nanos).map_err(invalid)?;
+    let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
+    let year = i64::from(dt.year()) + 400 * seconds.div_euclid(CYCLE_SECONDS);
+    out.push(b'"');
+    match year {
+        ..0 => write!(out, "-{:04}", -year)?,
+        0..=9999 => write!(out, "{year:04}")?,
+        _ => write!(out, "+{year}")?,
+    }
+    write!(out, "-{:02}-{:02}", dt.month(), dt.day())?;
+    if bytes[0] != 44 {
+        write!(out, "T{}", dt.time())?;
+        if bytes[0] == 48 {
+            out.extend_from_slice(b"+00:00");
+        }
+    }
+    out.push(b'"');
+    Ok(())
+}
+
 /// Validate a scalar or just the index of a container, without reading its children.
 pub(super) fn inspect<'a>(
     md: &VariantMetadata<'_>,
@@ -229,6 +304,9 @@ pub(super) fn inspect<'a>(
         match action {
             Action::Write if matches!(bytes[0], 68 | 72 | 76 | 80) => {
                 return Err(invalid("Unsupported Fluss VARIANT primitive"));
+            }
+            Action::Json(out) if matches!(bytes[0], 44 | 48 | 52) => {
+                append_temporal_json(bytes, out)?
             }
             Action::Json(out) => super::append_json(decode(md, bytes)?, out)?,
             // Native temporal values use the full wire range, including values

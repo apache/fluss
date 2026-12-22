@@ -216,15 +216,11 @@ impl TypedColumn {
             DataType::Binary(_) => Ok(Self::Binary(downcast(array, "FixedSizeBinaryArray")?)),
             DataType::Bytes(_) => Ok(Self::Bytes(downcast(array, "BinaryArray")?)),
             DataType::Variant(_) => {
-                if array.data_type() != &crate::record::to_arrow_type(fluss_type)? {
-                    return Err(IllegalArgument {
-                        message: format!("Expected unshredded VARIANT, got {}", array.data_type()),
-                    });
-                }
                 let array: StructArray = downcast(array, "StructArray")?;
+                let (metadata, value) = crate::record::variant::storage_indices(array.fields())?;
                 Ok(Self::Variant {
-                    metadata: Arc::new(downcast(array.column(0).as_ref(), "BinaryArray")?),
-                    value: Arc::new(downcast(array.column(1).as_ref(), "BinaryArray")?),
+                    metadata: Arc::new(downcast(array.column(metadata).as_ref(), "BinaryArray")?),
+                    value: Arc::new(downcast(array.column(value).as_ref(), "BinaryArray")?),
                     array,
                 })
             }

@@ -22,24 +22,24 @@ fn invalid(message: &str) -> Error {
     Error::corrupt_message(format!("Invalid VARIANT storage: {message}"))
 }
 
-fn children(field: &Field) -> Result<&Fields> {
-    match field.data_type() {
-        DataType::Struct(fields) => Ok(fields),
-        _ => Err(invalid("expected struct")),
-    }
-}
-
-fn child<'a>(fields: &'a Fields, name: &str) -> Result<&'a Field> {
-    fields
-        .find(name)
-        .map(|(_, field)| field.as_ref())
-        .ok_or_else(|| invalid("missing storage child"))
-}
-
 pub(super) fn validate_storage(field: &Field) -> Result<()> {
-    let fields = children(field)?;
-    let metadata = child(fields, "metadata")?;
-    let value = child(fields, "value")?;
+    let DataType::Struct(fields) = field.data_type() else {
+        return Err(invalid("expected struct"));
+    };
+    storage_indices(fields).map(|_| ())
+}
+
+// Arrow permits either order, and both buffers have the same physical type.
+pub(crate) fn storage_indices(fields: &Fields) -> Result<(usize, usize)> {
+    if fields.len() != 2 {
+        return Err(invalid("expected only metadata and value"));
+    }
+    let (metadata_index, metadata) = fields
+        .find("metadata")
+        .ok_or_else(|| invalid("missing metadata"))?;
+    let (value_index, value) = fields
+        .find("value")
+        .ok_or_else(|| invalid("missing value"))?;
     if metadata.is_nullable()
         || !value.is_nullable()
         || metadata.data_type() != &DataType::Binary
@@ -49,8 +49,5 @@ pub(super) fn validate_storage(field: &Field) -> Result<()> {
             "expected required metadata and nullable binary value",
         ));
     }
-    if fields.len() != 2 {
-        return Err(invalid("expected only metadata and value"));
-    }
-    Ok(())
+    Ok((metadata_index, value_index))
 }

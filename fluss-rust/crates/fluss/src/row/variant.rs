@@ -71,14 +71,13 @@ impl<'a> VariantRef<'a> {
 }
 
 fn dictionary<'a>(metadata: &'a [u8], value: &[u8]) -> Result<VariantMetadata<'a>> {
-    if metadata.len() > 16 << 20 || value.len() > 16 << 20 {
-        return Err(invalid(
-            "VARIANT metadata and value are limited to 16 MiB each",
-        ));
+    let md = binary::dictionary_view(metadata, value)?;
+    if md.is_sorted() {
+        return Ok(md.with_full_validation()?);
     }
-    let md = VariantMetadata::try_new(metadata)?;
-    if md.size() != metadata.len() {
-        return Err(invalid("Trailing bytes after VARIANT metadata"));
+    // Equal adjacent offsets represent an empty field name, e.g. {"":1}.
+    for name in md.iter_try() {
+        name?;
     }
     Ok(md)
 }
@@ -141,42 +140,33 @@ impl<'a> Variant<'a> {
     }
 
     /// Return None for a non-array or an index outside the array.
+    /// For an in-range index only the selected element is decoded.
     pub fn get_element(&self, index: usize) -> Result<Option<Variant<'_>>> {
-        let md = dictionary(&self.metadata, &self.value)?;
-        let root = visit(&md, &self.value, &mut Action::Read)?;
-        Ok(root
-            .filter(|a| !a.is_object() && index < a.len())
-            .map(|a| Variant {
+        let md = binary::dictionary_view(&self.metadata, &self.value)?;
+        if let Some(bytes) = Container::element(&self.value, index)? {
+            visit(&md, bytes, &mut Action::Read)?;
+            return Ok(Some(Variant {
                 metadata: self.metadata.as_ref().into(),
-                value: a.child(index).into(),
-            }))
+                value: bytes.into(),
+            }));
+        }
+        // A malformed raw view must not look like a missing element.
+        visit(&md, &self.value, &mut Action::Read)?;
+        Ok(None)
     }
 }
 
-// Preserve decimal scale, quote non-finite floats and emit Java ISO timestamps
-// even when these scalars occur inside objects or lists.
+// Preserve decimal scale and quote non-finite floats, including nested values.
 fn append_json(value: Value<'_, '_>, out: &mut Vec<u8>) -> Result<()> {
     match value {
         Value::Decimal4(_)
         | Value::Decimal8(_)
         | Value::Decimal16(_)
         | Value::Double(_)
-        | Value::Float(_)
-        | Value::TimestampMicros(_)
-        | Value::TimestampNtzMicros(_) => {
+        | Value::Float(_) => {
             let text = super::variant_cast::string(&value)
                 .ok_or_else(|| invalid("Invalid VARIANT scalar"))?;
-            if matches!(
-                value,
-                Value::TimestampMicros(_) | Value::TimestampNtzMicros(_)
-            ) {
-                out.push(b'"');
-                out.extend_from_slice(text.trim_end_matches('Z').replace(' ', "T").as_bytes());
-                if matches!(value, Value::TimestampMicros(_)) {
-                    out.extend_from_slice(b"+00:00");
-                }
-                out.push(b'"');
-            } else if matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") {
+            if matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") {
                 serde_json::to_writer(out, &text).map_err(invalid)?;
             } else {
                 out.extend_from_slice(text.as_bytes());
@@ -241,6 +231,37 @@ mod tests {
     }
 
     #[test]
+    fn invalid_variant_offsets_are_rejected() {
+        for md in [
+            &[1, 2, 0, 0][..],      // missing final offset
+            &[1, 1, 0, 2, b'a'],    // final offset outside dictionary
+            &[1, 2, 0, 2, 1, b'a'], // invalid middle offset
+            &[1, 2, 0, 0, 1, 0xff], // empty key followed by invalid UTF-8
+        ] {
+            assert!(Variant::new(md, &[0]).is_err());
+        }
+        let array = Variant {
+            metadata: [17, 0, 0].as_slice().into(),
+            value: [3, 2, 0, 4, 2, 0, 0].as_slice().into(),
+        };
+        assert!(array.get_element(0).is_err());
+        assert!(array.get_element(1).is_err());
+    }
+
+    #[test]
+    fn indexed_access_skips_unrelated_array_elements() -> Result<()> {
+        let array = Variant {
+            metadata: [17, 0, 0].as_slice().into(),
+            // Truncated int before a valid element.
+            value: [3, 2, 0, 1, 3, 12, 12, 42].as_slice().into(),
+        };
+        assert_eq!(array.get_element(1)?.unwrap().value.as_ref(), &[12, 42]);
+        assert!(array.get_element(0).is_err());
+        assert!(Variant::new(&array.metadata, &array.value).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn read_external_decimal_widths_without_changing_the_bytes() -> Result<()> {
         let md = &[17, 0, 0];
         for (tag, width, scale) in [(32, 4, 10), (36, 8, 19), (32, 4, 38)] {
@@ -281,6 +302,21 @@ mod tests {
     #[test]
     fn json_formats_java_timestamps_and_non_finite_numbers() -> Result<()> {
         let metadata = [17, 0, 0];
+        for (days, expected) in [
+            (i32::MAX, r#""+5881580-07-11""#),
+            (i32::MIN, r#""-5877641-06-23""#),
+        ] {
+            let bytes = [&[44][..], &days.to_le_bytes()].concat();
+            assert_eq!(Variant::new(&metadata, &bytes)?.to_json()?, expected);
+        }
+        for (tag, micros, expected) in [
+            (48, i64::MAX, r#""+294247-01-10T04:00:54.775807+00:00""#),
+            (52, i64::MIN, r#""-290308-12-21T19:59:05.224192""#),
+            (48, -1, r#""1969-12-31T23:59:59.999999+00:00""#),
+        ] {
+            let bytes = [&[tag][..], &micros.to_le_bytes()].concat();
+            assert_eq!(Variant::new(&metadata, &bytes)?.to_json()?, expected);
+        }
         let timestamp = Variant::new(&metadata, &[48, 0, 0, 0, 0, 0, 0, 0, 0])?;
         assert_eq!(timestamp.to_json()?, r#""1970-01-01T00:00:00+00:00""#);
         let array = Variant::new(&metadata, &[3, 1, 0, 5, 56, 0, 0, 128, 127])?;

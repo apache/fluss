@@ -1075,6 +1075,30 @@ async fn read_snapshot_splits(
     })))
 }
 
+// A Paimon ROW can have exactly the same Arrow storage as a VARIANT.
+// Check logical types before normalization loses that distinction.
+fn variant_types_match(lake: &paimon::spec::DataType, fluss: &DataType) -> bool {
+    use paimon::spec::DataType as PaimonType;
+
+    match (lake, fluss) {
+        (PaimonType::Variant(_), DataType::Variant(_)) => true,
+        (PaimonType::Variant(_), _) | (_, DataType::Variant(_)) => false,
+        (PaimonType::Array(a), DataType::Array(b)) => {
+            variant_types_match(a.element_type(), b.get_element_type())
+        }
+        (PaimonType::Map(a), DataType::Map(b)) => {
+            variant_types_match(a.key_type(), b.key_type())
+                && variant_types_match(a.value_type(), b.value_type())
+        }
+        (PaimonType::Row(a), DataType::Row(b)) => a
+            .fields()
+            .iter()
+            .zip(b.field_types())
+            .all(|(field, ty)| variant_types_match(field.data_type(), ty)),
+        _ => true,
+    }
+}
+
 // Fluss lake schema evolution currently appends nullable business columns.
 // Lake field IDs belong to Paimon (legacy system fields also consume IDs), so
 // never reinterpret a Fluss field ID as a Paimon field ID.
@@ -1089,8 +1113,7 @@ fn validate_additive_schema(row_type: &RowType, fields: &[paimon::spec::DataFiel
             .zip(row_type.fields())
             .any(|(lake, fluss)| {
                 lake.name() != fluss.name()
-                    || matches!(lake.data_type(), paimon::spec::DataType::Variant(_))
-                        != matches!(fluss.data_type(), DataType::Variant(_))
+                    || !variant_types_match(lake.data_type(), fluss.data_type())
             })
         || row_type.fields()[business_fields.len()..]
             .iter()
@@ -1431,6 +1454,34 @@ mod tests {
             0,
             0,
         )
+    }
+
+    #[test]
+    fn nested_variant_is_not_an_ordinary_paimon_row() {
+        use paimon::spec::{ArrayType, RowType as PaimonRow, VarBinaryType, VariantType};
+
+        let row = RowType::new(vec![DataTypes::field(
+            "vs",
+            DataTypes::array(DataTypes::variant()),
+        )]);
+        let resolve = |element| {
+            let fields = [PaimonField::new(
+                0,
+                "vs".into(),
+                PaimonType::Array(ArrayType::new(element)),
+            )];
+            PaimonProjection::resolve(&row, &fields, fluss::record::to_arrow_schema(&row).unwrap())
+        };
+        let binary = PaimonType::VarBinary(VarBinaryType::new(100).unwrap());
+        let storage = PaimonType::Row(PaimonRow::new(vec![
+            PaimonField::new(1, "value".into(), binary.clone()),
+            PaimonField::new(2, "metadata".into(), binary),
+        ]));
+        assert!(matches!(
+            resolve(storage),
+            Err(FlussLakeError::SchemaIncompatible(_))
+        ));
+        resolve(PaimonType::Variant(VariantType::new())).unwrap();
     }
 
     #[test]
