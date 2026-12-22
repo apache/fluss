@@ -170,7 +170,10 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         long base = context.baseSnapshotId();
         Transaction transaction;
         try {
-            transaction = newTransaction(base);
+            transaction =
+                    deletionVectors
+                            ? newDeletionVectorTransaction(base)
+                            : icebergTable.newTransaction();
             commitUpdate(
                     newSnapshotUpdate(transaction.table(), committable, base),
                     context.snapshotProperties());
@@ -224,30 +227,19 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         return delta;
     }
 
-    private Transaction newTransaction(long baseSnapshotId) throws IOException {
+    private Transaction newDeletionVectorTransaction(long baseSnapshotId) throws IOException {
         TableOperations ops = ((HasTableOperations) icebergTable).operations();
-        TableMetadata start = deletionVectors ? ops.refresh() : ops.current();
-        if (deletionVectors) {
-            validateBaseSnapshot(start, baseSnapshotId);
-        }
+        TableMetadata start = ops.refresh();
+        validateBaseSnapshot(start, baseSnapshotId);
 
+        // Iceberg can replay updates on a newer snapshot even on the first attempt.
+        // Pin the validated metadata so the catalog rejects any concurrent change.
         TableOperations transactionOps =
                 new StaticTableOperations(start, ops.io()) {
                     private TableMetadata current = start;
 
                     @Override
                     public TableMetadata current() {
-                        return current;
-                    }
-
-                    @Override
-                    public TableMetadata refresh() {
-                        // Iceberg can replay updates on a newer snapshot even on the first attempt.
-                        // Keep DV positions tied to the metadata we validated. The catalog still
-                        // checks the base atomically at commit time.
-                        if (!deletionVectors) {
-                            current = ops.refresh();
-                        }
                         return current;
                     }
 
@@ -262,9 +254,6 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                         try {
                             ops.commit(base, update);
                         } catch (CommitFailedException e) {
-                            if (!deletionVectors) {
-                                throw e;
-                            }
                             // Iceberg cleans up a validation failure without retrying the commit.
                             throw new ValidationException(
                                     e, "Cannot retry a deletion vector commit");
@@ -275,7 +264,7 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         return Transactions.newTransaction(icebergTable.name(), transactionOps);
     }
 
-    // Tag the snapshot from the final commit attempt, including any Iceberg retry.
+    // The next DV round needs this snapshot to resolve position deletes.
     private static TableMetadata withRegisteredTag(TableMetadata metadata) {
         SnapshotRef existing = metadata.ref(REGISTERED_TAG);
         ValidationException.check(
@@ -315,9 +304,16 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 validateDvSnapshot(snapshot, id, base, current);
             }
             if (snapshot == null) {
-                // Reaching the root means the registered snapshot is not on this branch.
+                Snapshot registered = base == null ? null : metadata.snapshot(base);
+                if (missing != null && registered != null) {
+                    // A rollback does not reset the table's last sequence number.
+                    // After rolling back from registered S2 to S1 and committing S3,
+                    // seq(S1) < seq(S2) < seq(S3), so only S3 needs recovery.
+                    return missing.sequenceNumber() > registered.sequenceNumber() ? missing : null;
+                }
+
                 // In S1 (registered) -> R (manifest rewrite) -> S2 (unregistered),
-                // recover S2 even if R has expired to avoid writing S2's rows twice.
+                // recover S2 even if both R and S1 have expired.
                 return id == null ? null : missing;
             }
             if (missing == null && isFlussSnapshot(snapshot)) {
@@ -346,7 +342,8 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 throw new IOException(
                         "Missing position index delta manifest path for snapshot " + id);
             }
-        } else if (!DataOperations.REPLACE.equals(snapshot.operation())) {
+        } else if (!DataOperations.REPLACE.equals(snapshot.operation())
+                && changesFiles(snapshot, icebergTable.io())) {
             throw stopped(base, current, "another engine changed rows at snapshot " + id);
         }
     }
@@ -356,14 +353,15 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
             throw new LakeBaseChangedException("Unregistered snapshot after " + base, null);
         }
 
-        // Only rewrites remain. Manifest-only rewrites preserve row positions.
+        // The lineage check already rejected file changes outside of REPLACE snapshots.
         Snapshot current = metadata.currentSnapshot();
         if (current == null || current.snapshotId() == base) {
             return;
         }
-        for (Snapshot rewrite :
+        for (Snapshot snapshot :
                 SnapshotUtil.ancestorsBetween(current.snapshotId(), base, metadata::snapshot)) {
-            if (changesFiles(rewrite, icebergTable.io())) {
+            if (DataOperations.REPLACE.equals(snapshot.operation())
+                    && changesFiles(snapshot, icebergTable.io())) {
                 throw new LakeBaseChangedException("Files changed after snapshot " + base, null);
             }
         }
@@ -414,7 +412,7 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                         "Rewrite data file results must have same snapshot id.");
             }
             long base = rewriteDataFileResults.get(0).snapshotId();
-            Transaction transaction = newTransaction(base);
+            Transaction transaction = icebergTable.newTransaction();
             RewriteFiles rewriteFiles = transaction.newRewrite().validateFromSnapshot(base);
             for (RewriteDataFileResult rewriteDataFileResult : rewriteDataFileResults) {
                 rewriteDataFileResult.addedDataFiles().forEach(rewriteFiles::addFile);

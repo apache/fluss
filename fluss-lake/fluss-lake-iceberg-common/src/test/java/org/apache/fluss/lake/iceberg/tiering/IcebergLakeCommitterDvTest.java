@@ -37,6 +37,7 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.ValidationException;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
 import org.apache.iceberg.types.Types;
@@ -90,12 +91,17 @@ class IcebergLakeCommitterDvTest {
         catalog.close();
     }
 
-    @Test
-    void testOrdinaryRecoverySkipsRolledBackSnapshots() throws IOException {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testOrdinaryRecoveryAfterRollback(boolean expireParent) throws IOException {
         committer = new IcebergLakeCommitter(catalog, table, false);
-        long first = commit(EMPTY_LAKE, "first");
+        long parent = commit(EMPTY_LAKE, "parent");
+        long first = commit(parent, "first");
         long second = commit(first, "second");
         table.manageSnapshots().rollbackTo(first).commit();
+        if (expireParent) {
+            table.expireSnapshots().expireSnapshotId(parent).commit();
+        }
         table.newAppend().appendFile(file("external")).commit();
 
         assertThat(committer.getMissingLakeSnapshot(null))
@@ -104,8 +110,8 @@ class IcebergLakeCommitterDvTest {
         assertThat(committer.getMissingLakeSnapshot(first)).isNull();
         assertThat(committer.getMissingLakeSnapshot(second)).isNull();
 
-        commit(first, "third");
-        assertThat(committer.getMissingLakeSnapshot(second)).isNull();
+        commit(second, "third");
+        assertRecovered(second, "third");
     }
 
     @Test
@@ -124,6 +130,18 @@ class IcebergLakeCommitterDvTest {
         assertStopped(second);
         commit(first, "third");
         assertRecovered(first, "third");
+    }
+
+    @Test
+    void testExternalDeleteStopsTieringOnlyWhenFilesChange() throws IOException {
+        long base = commit(EMPTY_LAKE, "base");
+        table.newDelete().deleteFromRowFilter(Expressions.alwaysFalse()).commit();
+        assertThat(head()).isNotEqualTo(base);
+        assertThat(committer.getMissingLakeSnapshot(base)).isNull();
+        long next = commit(base, "next");
+
+        table.newDelete().deleteFile(file("base")).commit();
+        assertStopped(next);
     }
 
     @Test
@@ -263,7 +281,7 @@ class IcebergLakeCommitterDvTest {
         assertThat(parent.addedDataFiles(table.io()))
                 .extracting(DataFile::location)
                 .containsExactly("/external.parquet");
-        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(committed);
+        assertThat(table.refs()).doesNotContainKey(REGISTERED_TAG);
     }
 
     @Test
@@ -310,10 +328,8 @@ class IcebergLakeCommitterDvTest {
         assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(head());
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testTagProtectsLatestFlussSnapshotFromExpiry(boolean deletionVectors) throws IOException {
-        committer = new IcebergLakeCommitter(catalog, table, deletionVectors);
+    @Test
+    void testTagProtectsLatestFlussSnapshotFromExpiry() throws IOException {
         long first = commit(EMPTY_LAKE, "first");
         assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(first);
         long second = commit(first, "second");

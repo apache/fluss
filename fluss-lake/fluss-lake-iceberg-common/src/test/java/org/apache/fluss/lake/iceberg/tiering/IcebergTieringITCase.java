@@ -37,7 +37,6 @@ import org.apache.fluss.utils.types.Tuple2;
 
 import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
-import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.data.Record;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -263,10 +262,8 @@ class IcebergTieringITCase extends FlinkIcebergTieringTestBase {
             assertReplicaStatus(t1Bucket, 9);
 
             checkDataInIcebergPrimaryKeyTable(t1, rows);
-            Snapshot tagged = icebergCatalog.loadTable(toIceberg(t1)).snapshot("fluss-registered");
-            assertThat(tagged).isNotNull();
-            assertThat(tagged.snapshotId())
-                    .isEqualTo(admin.getLatestLakeSnapshot(t1).get().getSnapshotId());
+            assertThat(icebergCatalog.loadTable(toIceberg(t1)).refs())
+                    .doesNotContainKey("fluss-registered");
 
             // then create partitioned table and wait partitions are ready
             testPartitionedTableTiering();

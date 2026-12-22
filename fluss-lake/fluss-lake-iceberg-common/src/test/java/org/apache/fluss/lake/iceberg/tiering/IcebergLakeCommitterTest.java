@@ -171,8 +171,7 @@ class IcebergLakeCommitterTest {
                     .isEqualTo(table.currentSnapshot().snapshotId());
         }
         assertThat(countRows(table)).isEqualTo(rowsBefore);
-        assertThat(table.snapshot("fluss-registered").snapshotId())
-                .isEqualTo(table.currentSnapshot().snapshotId());
+        assertThat(table.refs()).doesNotContainKey("fluss-registered");
         assertThat(result.committedIsReadable()).isTrue();
         Snapshot dataCommit = table.snapshot(result.getCommittedSnapshotId());
         assertThat(dataCommit.operation()).isEqualTo(DataOperations.APPEND);
