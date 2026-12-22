@@ -642,9 +642,16 @@ public class MetadataManager {
 
             // validate the table column changes
             if (!schemaChanges.isEmpty()) {
-                Schema newSchema =
-                        SchemaUpdate.applySchemaChanges(table.getSchema(), schemaChanges);
+                Schema newSchema = SchemaUpdate.applySchemaChanges(table, schemaChanges);
+                if (newSchema.equals(table.getSchema())) {
+                    return;
+                }
                 validateAlterTableSchema(table, newSchema);
+                // Log and KV batches store the schema ID as a signed short.
+                if (table.getSchemaId() >= Short.MAX_VALUE) {
+                    throw new InvalidAlterTableException(
+                            "Table " + tablePath + " has reached the maximum schema ID.");
+                }
                 LakeCatalog.Context lakeCatalogContext =
                         new CoordinatorService.DefaultLakeCatalogContext(
                                 false,
@@ -656,14 +663,7 @@ public class MetadataManager {
                 syncSchemaChangesToLake(tablePath, table, schemaChanges, lakeCatalogContext);
 
                 // Update Fluss schema (ZK) after Lake sync succeeds
-                if (!newSchema.equals(table.getSchema())) {
-                    zookeeperClient.registerSchema(tablePath, newSchema, table.getSchemaId() + 1);
-                } else {
-                    LOG.info(
-                            "Skipping schema evolution for table {} because the column(s) to add {} already exist.",
-                            tablePath,
-                            schemaChanges);
-                }
+                zookeeperClient.registerSchema(tablePath, newSchema, table.getSchemaId() + 1);
             }
         } catch (Exception e) {
             if (e instanceof TableNotExistException) {
@@ -686,6 +686,11 @@ public class MetadataManager {
             LakeCatalog.Context lakeCatalogContext) {
         if (!isDataLakeEnabled(tableInfo.toTableDescriptor())) {
             return;
+        }
+        // Existing lake adapters interpret additions as top-level columns.
+        if (!schemaChanges.stream().allMatch(SchemaUpdate::isTopLevelAppend)) {
+            throw new InvalidAlterTableException(
+                    "Lake tables currently support only top-level ADD COLUMN LAST.");
         }
 
         LakeCatalog lakeCatalog =

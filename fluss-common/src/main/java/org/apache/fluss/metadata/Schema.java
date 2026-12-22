@@ -281,6 +281,21 @@ public final class Schema implements Serializable {
         return highestFieldId;
     }
 
+    /** Replaces the columns while preserving the schema's constraints and sequence groups. */
+    @Internal
+    public Schema copyWithColumns(List<Column> newColumns, int newHighestFieldId) {
+        // A dropped field may have owned the highest ID, even inside a dropped ROW.
+        checkArgument(newHighestFieldId >= highestFieldId, "The highest field ID cannot decrease.");
+        return new Schema(
+                new ArrayList<>(newColumns),
+                primaryKey,
+                newHighestFieldId,
+                new ArrayList<>(autoIncrementColumnNames),
+                indexes,
+                true,
+                sequenceGroups);
+    }
+
     @Override
     public String toString() {
         return "Schema{"
