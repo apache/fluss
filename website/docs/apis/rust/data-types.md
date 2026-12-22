@@ -21,6 +21,7 @@ sidebar_position: 3
 | `TIMESTAMP_LTZ` | `TimestampLtz` | `get_timestamp_ltz(idx, precision)`  | `set_field(idx, TimestampLtz)` |
 | `BYTES`         | `&[u8]`        | `get_bytes()`                        | `set_field(idx, &[u8])`        |
 | `BINARY(n)`     | `&[u8]`        | `get_binary(idx, length)`            | `set_field(idx, &[u8])`        |
+| `VARIANT`       | `Variant<'_>`   | `get_variant(idx)`                   | Read only                      |
 | `ARRAY<T>`      | `FlussArray`   | `get_array()`                        | `set_field(idx, FlussArray)`   |
 | `MAP<K, V>`     | `FlussMap`     | `get_map(idx)`                       | `set_field(idx, FlussMap)`     |
 
@@ -60,6 +61,18 @@ use fluss::row::{Datum, GenericRow};
 let data: Vec<Datum> = vec![1i32.into(), "hello".into(), Datum::Null];
 let row = GenericRow::from_data(data);
 ```
+
+## VARIANT
+
+The Rust SDK reads complete `VARIANT` values from unshredded Arrow logs,
+COMPACTED primary-key values and Paimon snapshots. It does not yet support
+shredded Fluss log batches, COMPACTED logs or writing to tables with `VARIANT` columns.
+
+Check `row.is_null_at(idx)?` for SQL NULL. Otherwise, read the value with
+`let value = row.get_variant(idx)?;` and check `value.is_null()` for JSON `null`.
+`value.get_field("x")?` and `value.get_element(0)?` return `None` for a missing
+field or out-of-range index. For an explicit JSON `null`, they return `Some(child)`
+with `child.is_null() == true`.
 
 ## Arrays
 

@@ -457,6 +457,7 @@ enum class TypeId {
     Array = 17,
     Map = 18,
     Row = 19,
+    Variant = 20,
 };
 
 class DataType {
@@ -473,6 +474,7 @@ class DataType {
     static DataType Double() { return DataType(TypeId::Double); }
     static DataType String() { return DataType(TypeId::String); }
     static DataType Bytes() { return DataType(TypeId::Bytes); }
+    static DataType Variant() { return DataType(TypeId::Variant); }
     static DataType Date() { return DataType(TypeId::Date); }
     static DataType Time(int32_t precision = 0) { return DataType(TypeId::Time, precision, 0); }
     static DataType Timestamp(int32_t precision = 6) {

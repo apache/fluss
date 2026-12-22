@@ -38,6 +38,7 @@ use arrow::{
 };
 use arrow_schema::ArrowError::ParseError;
 use arrow_schema::SchemaRef;
+use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_KEY};
 use arrow_schema::{DataType as ArrowDataType, Field};
 use byteorder::WriteBytesExt;
 use byteorder::{ByteOrder, LittleEndian};
@@ -991,20 +992,30 @@ pub(crate) fn write_batch_header_fields(
     Ok(())
 }
 
-pub fn to_arrow_schema(fluss_schema: &RowType) -> Result<SchemaRef> {
-    let fields: Result<Vec<Field>> = fluss_schema
-        .fields()
-        .iter()
-        .map(|f| {
-            Ok(Field::new(
-                f.name(),
-                to_arrow_type(f.data_type())?,
-                f.data_type().is_nullable(),
-            ))
-        })
-        .collect();
+pub(super) const VARIANT_EXTENSION: &str = "arrow.parquet.variant";
 
-    Ok(SchemaRef::new(arrow_schema::Schema::new(fields?)))
+fn to_arrow_field(name: &str, ty: &DataType) -> Result<Field> {
+    let field = Field::new(name, to_arrow_type(ty)?, ty.is_nullable());
+    if matches!(ty, DataType::Variant(_)) {
+        return Ok(field.with_metadata(HashMap::from([
+            (EXTENSION_TYPE_NAME_KEY.into(), VARIANT_EXTENSION.into()),
+            (EXTENSION_TYPE_METADATA_KEY.into(), String::new()),
+        ])));
+    }
+    Ok(field)
+}
+
+fn arrow_fields(row: &RowType) -> Result<Vec<Field>> {
+    row.fields()
+        .iter()
+        .map(|f| to_arrow_field(f.name(), f.data_type()))
+        .collect()
+}
+
+pub fn to_arrow_schema(fluss_schema: &RowType) -> Result<SchemaRef> {
+    Ok(Arc::new(arrow_schema::Schema::new(arrow_fields(
+        fluss_schema,
+    )?)))
 }
 
 pub fn to_arrow_type(fluss_type: &DataType) -> Result<ArrowDataType> {
@@ -1098,19 +1109,24 @@ pub fn to_arrow_type(fluss_type: &DataType) -> Result<ArrowDataType> {
                 })?;
             ArrowDataType::FixedSizeBinary(length)
         }
+        DataType::Variant(_) => ArrowDataType::Struct(
+            vec![
+                Field::new("metadata", ArrowDataType::Binary, false),
+                Field::new("value", ArrowDataType::Binary, true),
+            ]
+            .into(),
+        ),
         DataType::Array(array_type) => ArrowDataType::List(
-            Field::new_list_field(
-                to_arrow_type(array_type.get_element_type())?,
-                array_type.get_element_type().is_nullable(),
-            )
+            to_arrow_field(
+                Field::LIST_FIELD_DEFAULT_NAME,
+                array_type.get_element_type(),
+            )?
             .into(),
         ),
         DataType::Map(map_type) => {
-            let key_type = to_arrow_type(map_type.key_type())?;
-            let value_type = to_arrow_type(map_type.value_type())?;
             let entry_fields = vec![
-                Field::new("key", key_type, map_type.key_type().is_nullable()),
-                Field::new("value", value_type, map_type.value_type().is_nullable()),
+                to_arrow_field("key", map_type.key_type())?,
+                to_arrow_field("value", map_type.value_type())?,
             ];
             ArrowDataType::Map(
                 Arc::new(Field::new(
@@ -1121,27 +1137,19 @@ pub fn to_arrow_type(fluss_type: &DataType) -> Result<ArrowDataType> {
                 false,
             )
         }
-        DataType::Row(row_type) => {
-            let fields: Result<Vec<Field>> = row_type
-                .fields()
-                .iter()
-                .map(|f| {
-                    Ok(Field::new(
-                        f.name(),
-                        to_arrow_type(f.data_type())?,
-                        f.data_type().is_nullable(),
-                    ))
-                })
-                .collect();
-            ArrowDataType::Struct(arrow_schema::Fields::from(fields?))
-        }
+        DataType::Row(row_type) => ArrowDataType::Struct(arrow_fields(row_type)?.into()),
     })
 }
 
 /// Like `from_arrow_type`, but also reads the Field's nullability —
 /// Arrow stores it on the Field wrapper, not the leaf data type.
 pub fn from_arrow_field(field: &arrow_schema::Field) -> Result<DataType> {
-    let mut dt = from_arrow_type(field.data_type())?;
+    let mut dt = if field.extension_type_name() == Some(VARIANT_EXTENSION) {
+        super::variant::validate_storage(field)?;
+        crate::metadata::DataTypes::variant()
+    } else {
+        from_arrow_type(field.data_type())?
+    };
     if !field.is_nullable() {
         dt = dt.as_non_nullable();
     }
@@ -2959,6 +2967,68 @@ mod tests {
         } else {
             panic!("Expected ArrowDataType::Map, got {:?}", arrow_type);
         }
+    }
+
+    #[test]
+    fn variant_extension_distinguishes_identical_storage_from_a_row() -> Result<()> {
+        use crate::metadata::JsonSerde;
+        let json = serde_json::json!({"type": "ARRAY", "element_type": {"type": "VARIANT", "nullable": false}});
+        let ty = DataType::deserialize_json(&json)?;
+        let field = to_arrow_field("items", &ty)?;
+        let ArrowDataType::List(item) = field.data_type() else {
+            panic!("expected list")
+        };
+        assert_eq!(item.extension_type_name(), Some("arrow.parquet.variant"));
+        assert_eq!(from_arrow_field(&field)?.serialize_json()?, json);
+        let plain = Field::new("plain", item.data_type().clone(), false);
+        assert!(matches!(from_arrow_field(&plain)?, DataType::Row(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn read_variant_from_projected_arrow_log() -> Result<()> {
+        use crate::row::Datum;
+        use crate::row::field_getter::FieldGetter;
+        use arrow::array::{BinaryArray, Int32Array};
+
+        let row = RowType::with_data_types_and_field_names(
+            vec![DataTypes::int(), DataTypes::variant()],
+            vec!["id", "v"],
+        );
+        let schema = to_arrow_schema(&row)?;
+        let payload = StructArray::from(vec![
+            (
+                Arc::new(Field::new("metadata", ArrowDataType::Binary, false)),
+                Arc::new(BinaryArray::from(vec![&[17, 0, 0][..]])) as ArrayRef,
+            ),
+            (
+                Arc::new(Field::new("value", ArrowDataType::Binary, true)),
+                Arc::new(BinaryArray::from(vec![&[12, 7][..]])) as ArrayRef,
+            ),
+        ]);
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![Arc::new(Int32Array::from(vec![42])), Arc::new(payload)],
+        )?;
+        let bytes = encode_batch_bypassing_validation(&batch);
+        let ctx = ReadContext::with_projection_pushdown(
+            schema,
+            Arc::new(row.project(&[1])?),
+            vec![1],
+            true,
+        )?;
+        let log = LogRecordBatch::new(bytes.into());
+        let record = log.records(&ctx)?.next().unwrap();
+        let datum = FieldGetter::create(&DataTypes::variant(), 0)
+            .get_field(record.row())?
+            .into_owned();
+        drop(record);
+        let Datum::Variant(v) = datum else {
+            panic!("expected VARIANT")
+        };
+        assert_eq!(v.metadata.as_ref(), &[17, 0, 0]);
+        assert_eq!(v.value.as_ref(), &[12, 7]);
+        Ok(())
     }
 
     #[test]

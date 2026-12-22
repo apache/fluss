@@ -1,0 +1,310 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! Access to encoded children without rewriting decimal tags or field offsets.
+//! Arrow validates objects recursively in UTF-8 order. Flink 2.2/2.3 can leave
+//! UTF-16 indexes in nested values, and Parquet permits scale 0..38 at any width.
+
+use super::invalid;
+use crate::error::Result;
+use parquet_variant::{Variant as Value, VariantDecimal16, VariantMetadata};
+
+fn uint(bytes: &[u8]) -> usize {
+    let mut le = [0; 4];
+    le[..bytes.len()].copy_from_slice(bytes);
+    u32::from_le_bytes(le) as usize
+}
+
+fn truncated() -> crate::error::Error {
+    invalid("Truncated VARIANT container")
+}
+
+pub(crate) struct Container<'a> {
+    ids: &'a [u8],
+    id_width: usize,
+    offsets: &'a [u8],
+    width: usize,
+    payload: &'a [u8],
+    // Object indexes are ordered by name, not necessarily by payload offset.
+    ends: Option<Vec<usize>>,
+    utf16: bool,
+}
+
+impl<'a> Container<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self> {
+        let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
+        let object = tag & 3 == 2;
+        if !object && tag & 3 != 3 {
+            return Err(invalid("Expected a VARIANT object or array"));
+        }
+        let count_width = if tag & (if object { 64 } else { 16 }) == 0 {
+            1
+        } else {
+            4
+        };
+        let (count, rest) = rest.split_at_checked(count_width).ok_or_else(truncated)?;
+        let count = uint(count);
+        let id_width = if object {
+            usize::from((tag >> 4) & 3) + 1
+        } else {
+            0
+        };
+        let width = usize::from((tag >> 2) & 3) + 1;
+        if count > rest.len() / (id_width + width) {
+            return Err(truncated());
+        }
+        let (ids, rest) = rest.split_at(count * id_width);
+        let (offsets, payload) = rest
+            .split_at_checked((count + 1) * width)
+            .ok_or_else(truncated)?;
+        let mut result = Self {
+            ids,
+            id_width,
+            offsets,
+            width,
+            payload,
+            ends: None,
+            utf16: false,
+        };
+        if result.offset(count) != payload.len() {
+            return Err(invalid("Invalid VARIANT container size"));
+        }
+        if result.offset(0) != 0 || (0..count).any(|i| result.offset(i) >= result.offset(i + 1)) {
+            if !object {
+                return Err(invalid("Invalid VARIANT array offsets"));
+            }
+            let mut order: Vec<_> = (0..count).collect();
+            order.sort_unstable_by_key(|&i| result.offset(i));
+            let mut ends = vec![0; count];
+            let mut end = payload.len();
+            for i in order.into_iter().rev() {
+                ends[i] = end;
+                let start = result.offset(i);
+                if start >= end {
+                    return Err(invalid("Invalid VARIANT object offsets"));
+                }
+                end = start;
+            }
+            if end != 0 {
+                return Err(invalid("Invalid VARIANT payload start"));
+            }
+            result.ends = Some(ends);
+        }
+        Ok(result)
+    }
+
+    fn offset(&self, i: usize) -> usize {
+        uint(&self.offsets[i * self.width..(i + 1) * self.width])
+    }
+
+    pub(crate) fn is_object(&self) -> bool {
+        self.id_width != 0
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.offsets.len() / self.width - 1
+    }
+
+    pub(crate) fn id(&self, i: usize) -> u32 {
+        uint(&self.ids[i * self.id_width..(i + 1) * self.id_width]) as u32
+    }
+
+    pub(crate) fn name<'m>(&self, md: &VariantMetadata<'m>, i: usize) -> Result<&'m str> {
+        Ok(md.get(self.id(i) as usize)?)
+    }
+
+    // Root lookup is only performed on a validated index. Flink may have
+    // used UTF-16 order instead of unsigned UTF-8 for nested objects.
+    pub(crate) fn field(&self, md: &VariantMetadata<'_>, name: &str) -> Result<Option<&'a [u8]>> {
+        let (mut start, mut end) = (0, self.len());
+        while start < end {
+            let mid = start + (end - start) / 2;
+            let key = self.name(md, mid)?;
+            let order = if self.utf16 {
+                key.encode_utf16().cmp(name.encode_utf16())
+            } else {
+                key.cmp(name)
+            };
+            match order {
+                std::cmp::Ordering::Less => start = mid + 1,
+                std::cmp::Ordering::Greater => end = mid,
+                std::cmp::Ordering::Equal => return Ok(Some(self.child(mid))),
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn child(&self, i: usize) -> &'a [u8] {
+        let end = self
+            .ends
+            .as_ref()
+            .map_or_else(|| self.offset(i + 1), |ends| ends[i]);
+        &self.payload[self.offset(i)..end]
+    }
+}
+
+pub(crate) fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Result<Value<'m, 'v>> {
+    // The physical width constrains the coefficient, not the scale. Widen
+    // only the parsed number; raw projections retain the original encoding.
+    let expanded = match bytes {
+        [32, scale, n @ ..] if *scale > 9 && n.len() == 4 => {
+            Some((i32::from_le_bytes(n.try_into().unwrap()) as i128, *scale))
+        }
+        [36, scale, n @ ..] if *scale > 18 && n.len() == 8 => {
+            Some((i64::from_le_bytes(n.try_into().unwrap()) as i128, *scale))
+        }
+        _ => None,
+    };
+    if let Some((n, scale)) = expanded {
+        return Ok(Value::Decimal16(VariantDecimal16::try_new(n, scale)?));
+    }
+    // Arrow 59 adds Date32 days directly to chrono's epoch, which may
+    // overflow chrono's smaller date range before it can return an error.
+    if let [44, day @ ..] = bytes {
+        let day = i32::from_le_bytes(
+            day.try_into()
+                .map_err(|_| invalid("Invalid VARIANT date"))?,
+        );
+        return arrow::temporal_conversions::date32_to_datetime(day)
+            .map(|t| Value::Date(t.date()))
+            .ok_or_else(|| invalid("VARIANT date out of range"));
+    }
+    Ok(Value::try_new_with_metadata(md.clone(), bytes)?)
+}
+
+// Arrow accepts prefixes. Fluss frames one scalar per slice. Check the
+// physical width before interpreting dates/times in a narrower host type.
+fn check_scalar_size(bytes: &[u8]) -> Result<()> {
+    let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
+    // The low two bits select the basic type. Only primitive tags have a fixed width.
+    let size = match tag {
+        t if t & 3 == 1 => usize::from(t >> 2),
+        0 | 4 | 8 => 0,
+        12 => 1,
+        16 => 2,
+        20 | 44 | 56 => 4,
+        24 | 28 | 48 | 52 | 68 | 72 | 76 => 8,
+        32 => 5,
+        36 => 9,
+        40 => 17,
+        80 => 16,
+        60 | 64 => 4usize.saturating_add(uint(rest.get(..4).ok_or_else(truncated)?)),
+        _ => return Err(invalid("Invalid VARIANT scalar tag")),
+    };
+    if rest.len() != size {
+        return Err(invalid("Invalid VARIANT scalar length"));
+    }
+    Ok(())
+}
+
+pub(super) enum Action<'a> {
+    Read,
+    Write,
+    Json(&'a mut Vec<u8>),
+}
+
+/// Validate a scalar or just the index of a container, without reading its children.
+pub(super) fn inspect<'a>(
+    md: &VariantMetadata<'_>,
+    bytes: &'a [u8],
+    action: &mut Action<'_>,
+) -> Result<Option<Container<'a>>> {
+    let kind = bytes.first().ok_or_else(truncated)? & 3;
+    if kind < 2 {
+        check_scalar_size(bytes)?;
+        match action {
+            Action::Write if matches!(bytes[0], 68 | 72 | 76 | 80) => {
+                return Err(invalid("Unsupported Fluss VARIANT primitive"));
+            }
+            Action::Json(out) => super::append_json(decode(md, bytes)?, out)?,
+            // Native temporal values use the full wire range, including values
+            // outside chrono. Only strings and decimals need content checks.
+            _ if kind == 1 || matches!(bytes[0], 32 | 36 | 40 | 64) => {
+                decode(md, bytes)?;
+            }
+            _ => {}
+        }
+        return Ok(None);
+    }
+    let mut container = Container::new(bytes)?;
+    if container.is_object() {
+        // Binary search needs a consistent ordering, even for an untrusted raw view.
+        let mut previous: Option<&str> = None;
+        let (mut utf8, mut utf16) = (true, true);
+        for i in 0..container.len() {
+            let name = container.name(md, i)?;
+            if let Some(prev) = previous {
+                utf8 &= prev < name;
+                if utf16 && !(prev.is_ascii() && name.is_ascii() && prev < name) {
+                    utf16 = prev.encode_utf16().lt(name.encode_utf16());
+                }
+                if !utf8 && !utf16 {
+                    return Err(invalid("Duplicate or unordered VARIANT keys"));
+                }
+            }
+            previous = Some(name);
+        }
+        container.utf16 = !utf8;
+    }
+    Ok(Some(container))
+}
+
+// Java can write deep values. Keep one cursor per open container instead of
+// recursing on the thread stack or allocating an entry for every sibling.
+pub(super) fn visit<'a>(
+    md: &VariantMetadata<'_>,
+    bytes: &'a [u8],
+    action: &mut Action<'_>,
+) -> Result<Option<Container<'a>>> {
+    let Some(mut current) = inspect(md, bytes, action)? else {
+        return Ok(None);
+    };
+    let mut parents = Vec::new();
+    let mut index = 0;
+    loop {
+        if let Action::Json(out) = action {
+            if index == 0 {
+                out.push(if current.is_object() { b'{' } else { b'[' });
+            }
+            if index == current.len() {
+                out.push(if current.is_object() { b'}' } else { b']' });
+            } else {
+                if index != 0 {
+                    out.push(b',');
+                }
+                if current.is_object() {
+                    serde_json::to_writer(&mut **out, current.name(md, index)?).map_err(invalid)?;
+                    out.push(b':');
+                }
+            }
+        }
+        if index == current.len() {
+            let Some(parent) = parents.pop() else {
+                return Ok(Some(current));
+            };
+            (current, index) = parent;
+            continue;
+        }
+        let child = current.child(index);
+        index += 1;
+        if let Some(nested) = inspect(md, child, action)? {
+            parents.push((current, index));
+            current = nested;
+            index = 0;
+        }
+    }
+}

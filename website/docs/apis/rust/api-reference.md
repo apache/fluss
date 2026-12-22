@@ -680,11 +680,18 @@ Implements the `InternalRow` trait (see below).
 | `fn get_timestamp_ntz(&self, idx: usize, precision: u32) -> Result<TimestampNtz>`      | Get timestamp value                     |
 | `fn get_timestamp_ltz(&self, idx: usize, precision: u32) -> Result<TimestampLtz>`      | Get timestamp with local timezone value |
 | `fn get_bytes(&self, idx: usize) -> Result<&[u8]>`                                     | Get bytes value                         |
+| `fn get_variant(&self, idx: usize) -> Result<Variant<'_>>`                             | Borrow the encoded dictionary and value |
 | `fn get_binary(&self, idx: usize, length: usize) -> Result<&[u8]>`                     | Get fixed-length binary value           |
 | `fn get_char(&self, idx: usize, length: usize) -> Result<&str>`                        | Get fixed-length char value             |
 | `fn get_array(&self, idx: usize) -> Result<ArrayView<'_>>`                             | Get array value (zero-copy view)        |
 | `fn get_map(&self, idx: usize) -> Result<MapView<'_>>`                                 | Get map value (zero-copy view)          |
 | `fn get_row(&self, idx: usize) -> Result<RowView<'_>>`                                 | Get nested row value (zero-copy view)   |
+
+For [VARIANT](data-types.md#variant), check `is_null_at(idx)` before calling
+`get_variant(idx)`. The result borrows the Parquet Variant `metadata` and `value`
+buffers. Arrow batches expose them as an `arrow.parquet.variant` struct.
+Use `Variant::new(metadata, value)` to borrow existing buffers, `to_json()` for
+JSON text, and `Variant::from_bytes` / `to_bytes()` for a COMPACTED field payload.
 
 The nested getters return borrowed views — `ArrayView`, `MapView`, `RowView`. Read elements directly through the `DataGetters` accessors, or call `try_into_binary()` (`try_into_generic()` for rows) for the owned binary form.
 
@@ -803,6 +810,7 @@ log_scanner.subscribe(0, latest).await?;
 | `DataTypes::double()`                            | `DataType` | 64-bit floating point              |
 | `DataTypes::string()`                            | `DataType` | Variable-length string             |
 | `DataTypes::bytes()`                             | `DataType` | Variable-length byte array         |
+| `DataTypes::variant()`                           | `DataType` | Parquet Variant value              |
 | `DataTypes::date()`                              | `DataType` | Date (days since epoch)            |
 | `DataTypes::time()`                              | `DataType` | Time (milliseconds since midnight) |
 | `DataTypes::timestamp()`                         | `DataType` | Timestamp without timezone         |
