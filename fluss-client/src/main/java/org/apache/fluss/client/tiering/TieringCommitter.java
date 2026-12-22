@@ -102,10 +102,10 @@ public class TieringCommitter<WriteResult, Committable> {
             TablePath tablePath,
             List<TableBucketWriteResult<WriteResult>> committableWriteResults)
             throws Exception {
-        // In one pass: the write results of the buckets that produced data; the tiered offsets of
-        // all buckets, including those finished without writing data, otherwise their splits
-        // would be regenerated forever (buckets with unknown progress, e.g. splits skipped in this
-        // round, are excluded); and the first failed split.
+        // collect the write results, the first failed split and the tiered offsets of all buckets,
+        // including those finished without writing data, otherwise their splits would be
+        // regenerated
+        // forever; buckets with unknown progress (e.g. splits skipped in this round) are excluded
         List<WriteResult> writeResults = new ArrayList<>();
         Map<TableBucket, Long> logEndOffsets = new HashMap<>();
         Map<TableBucket, Long> logMaxTieredTimestamps = new HashMap<>();
@@ -136,7 +136,6 @@ public class TieringCommitter<WriteResult, Committable> {
             // to committable
             Committable committable = lakeCommitter.toCommittable(writeResults);
             if (failed != null) {
-                // the round of tiering fails: nothing is committed
                 if (!writeResults.isEmpty()) {
                     abortQuietly(lakeCommitter, committable, tablePath);
                 }

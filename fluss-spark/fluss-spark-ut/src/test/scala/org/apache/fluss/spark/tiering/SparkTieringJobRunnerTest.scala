@@ -20,7 +20,7 @@ package org.apache.fluss.spark.tiering
 import org.apache.fluss.client.Connection
 import org.apache.fluss.client.admin.{Admin, ListOffsetsResult, OffsetSpec}
 import org.apache.fluss.client.tiering.{FlussTableLakeSnapshotCommitter, TieringSplitGenerator}
-import org.apache.fluss.config.Configuration
+import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException
 import org.apache.fluss.lake.committer.{CommitterInitContext, LakeCommitter}
 import org.apache.fluss.lake.writer.LakeTieringFactory
@@ -183,6 +183,25 @@ class SparkTieringJobRunnerTest extends AnyFunSuite {
     verify(lakeCommitter, org.mockito.Mockito.atLeastOnce()).getMissingLakeSnapshot(null)
     verify(lakeCommitter, org.mockito.Mockito.atLeastOnce()).close()
     verify(f.sc, never()).cancelJobGroup(anyString())
+  }
+
+  test("a table with deletion vectors is rejected") {
+    def tableInfo(deletionVectors: Boolean): TableInfo = {
+      val descriptor = TableDescriptor
+        .builder()
+        .schema(Schema.newBuilder().column("id", DataTypes.INT()).primaryKey("id").build())
+        .distributedBy(1, "id")
+        .property(
+          ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+          Boolean.box(deletionVectors))
+        .build()
+      TableInfo.of(TablePath.of("db", "table"), 1L, 1, descriptor, "remote", 0L, 0L)
+    }
+
+    SparkTieringJobRunner.checkTableSupported(tableInfo(deletionVectors = false))
+    val failure = intercept[UnsupportedOperationException](
+      SparkTieringJobRunner.checkTableSupported(tableInfo(deletionVectors = true)))
+    assertThat(failure.getMessage).contains("db.table has deletion vectors")
   }
 
   test("split generation reuses supplied partition metadata without querying it again") {

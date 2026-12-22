@@ -24,7 +24,7 @@ import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.lake.committer.TieringStats
 import org.apache.fluss.lake.lakestorage.LakeStoragePluginSetUp
 import org.apache.fluss.lake.writer.{LakeTieringFactory, TieringTableValidator}
-import org.apache.fluss.metadata.{PartitionInfo, TablePath}
+import org.apache.fluss.metadata.{PartitionInfo, TableInfo, TablePath}
 import org.apache.fluss.utils.IOUtils.closeQuietly
 import org.apache.fluss.utils.Preconditions.checkState
 
@@ -271,6 +271,7 @@ class SparkTieringJobRunner(
     try {
       val tableInfo = admin.getTableInfo(tablePath).get()
       require(tableInfo.getTableId == tableId, s"Table $tablePath was dropped and recreated")
+      SparkTieringJobRunner.checkTableSupported(tableInfo)
       lakeTieringFactory match {
         case validator: TieringTableValidator => validator.validateTable(tableInfo)
         case _ =>
@@ -367,6 +368,16 @@ class SparkTieringJobRunner(
 
 /** Creates executor jobs without capturing driver-side resources in the Spark closure. */
 object SparkTieringJobRunner {
+
+  /** Without its deletion vectors, a table's superseded rows would stay in the lake. */
+  private[tiering] def checkTableSupported(tableInfo: TableInfo): Unit = {
+    if (tableInfo.getTableConfig.isDeletionVectorsEnabled) {
+      throw new UnsupportedOperationException(
+        s"Table ${tableInfo.getTablePath} has deletion vectors, which Spark tiering does not" +
+          " support yet.")
+    }
+  }
+
   private[tiering] def createLakeTieringFactory(
       dataLakeFormat: String,
       lakeConfig: Configuration): LakeTieringFactory[AnyRef, AnyRef] = {

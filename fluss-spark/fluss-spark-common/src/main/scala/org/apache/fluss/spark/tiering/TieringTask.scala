@@ -90,7 +90,7 @@ object TieringTask extends Logging {
           split.getTieringRoundTimestamp,
           partitionBucketCount,
           ioTmpDirs,
-          -1L,
+          TieringSplit.NO_LAKE_SNAPSHOT_ID,
           null,
           null
         )
@@ -113,12 +113,6 @@ object TieringTask extends Logging {
       createWriter: () => LakeWriter[AnyRef],
       split: TieringLogSplit,
       pollTimeoutMs: Long): TableBucketWriteResult[AnyRef] = {
-    if (split.requiresDeletionVectors()) {
-      // writing such a split without its deletion vectors would leave superseded rows in the lake
-      throw new UnsupportedOperationException(
-        s"Split ${split.splitId()} requires deletion vectors, which Spark tiering does not" +
-          " support yet.")
-    }
     val logScanner = table.newScan().createLogScanner()
     var lakeWriter: LakeWriter[AnyRef] = null
     try {

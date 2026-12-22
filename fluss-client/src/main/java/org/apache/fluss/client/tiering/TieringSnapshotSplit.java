@@ -75,7 +75,8 @@ public class TieringSnapshotSplit extends TieringSplit {
                 numberOfSplits,
                 false,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringSnapshotSplit(
@@ -95,7 +96,8 @@ public class TieringSnapshotSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 UNKNOWN_SPLIT_INDEX,
-                UNKNOWN_TIERING_ROUND_TIMESTAMP);
+                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringSnapshotSplit(
@@ -107,7 +109,8 @@ public class TieringSnapshotSplit extends TieringSplit {
             int numberOfSplits,
             boolean skipCurrentRound,
             int splitIndex,
-            long tieringRoundTimestamp) {
+            long tieringRoundTimestamp,
+            long baseLakeSnapshotId) {
         super(
                 tablePath,
                 tableBucket,
@@ -115,7 +118,8 @@ public class TieringSnapshotSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                baseLakeSnapshotId);
         this.snapshotId = snapshotId;
         this.logOffsetOfSnapshot = logOffsetOfSnapshot;
     }
@@ -155,6 +159,8 @@ public class TieringSnapshotSplit extends TieringSplit {
                 + splitIndex
                 + ", tieringRoundTimestamp="
                 + tieringRoundTimestamp
+                + ", baseLakeSnapshotId="
+                + baseLakeSnapshotId
                 + '}';
     }
 
@@ -170,7 +176,8 @@ public class TieringSnapshotSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                baseLakeSnapshotId);
     }
 
     @Override

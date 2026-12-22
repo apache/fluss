@@ -37,8 +37,9 @@ class TieringSplitTest {
         TieringSplit split =
                 snapshotSplit
                         ? new TieringSnapshotSplit(
-                                tablePath, tableBucket, "p1", 4L, 5L, 6, 1, 1000L)
-                        : new TieringLogSplit(tablePath, tableBucket, "p1", 4L, 5L, 6, 1, 1000L);
+                                tablePath, tableBucket, "p1", 4L, 5L, 6, false, 1, 1000L, 7L)
+                        : new TieringLogSplit(
+                                tablePath, tableBucket, "p1", 4L, 5L, 6, false, 1, 1000L, 7L);
         split.skipCurrentRound();
 
         TieringSplit restored = InstantiationUtils.clone(split);
@@ -47,6 +48,7 @@ class TieringSplitTest {
         assertThat(restored.shouldSkipCurrentRound()).isTrue();
         assertThat(restored.getSplitIndex()).isEqualTo(1);
         assertThat(restored.getTieringRoundTimestamp()).isEqualTo(1000L);
+        assertThat(restored.getBaseLakeSnapshotId()).isEqualTo(7L);
 
         TieringSplit copy = restored.copy(restored.getNumberOfSplits());
         assertThat(copy).isEqualTo(restored).isNotSameAs(restored);

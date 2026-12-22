@@ -22,11 +22,9 @@ import org.apache.fluss.annotation.PublicEvolving;
 
 import javax.annotation.Nullable;
 
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
-import java.util.Objects;
 
 /**
  * The deletion vectors of a bucket of a primary key table with deletion vectors, on a lake
@@ -58,7 +56,7 @@ public final class DeletionVectors {
      *
      * @param lakeSnapshotId the lake snapshot they are on, -1 for the empty lake
      * @param logDeletionVector the log deletion vector, or null if it holds no offsets
-     * @param lakeDeletionVectors the lake deletion vectors, by the path of their data file
+     * @param lakeDeletionVectors the lake deletion vectors, by the name of their data file
      */
     public DeletionVectors(
             long lakeSnapshotId,
@@ -95,47 +93,9 @@ public final class DeletionVectors {
         return logDeletionVector;
     }
 
-    /** Returns the serialized lake deletion vectors, by the path of their data file. */
+    /** Returns the serialized lake deletion vectors, by the name of their data file. */
     public Map<String, byte[]> getLakeDeletionVectors() {
         return lakeDeletionVectors;
-    }
-
-    @Override
-    public boolean equals(Object o) {
-        if (this == o) {
-            return true;
-        }
-        if (!(o instanceof DeletionVectors)) {
-            return false;
-        }
-        DeletionVectors that = (DeletionVectors) o;
-        if (lakeSnapshotId != that.lakeSnapshotId
-                || logStartOffset != that.logStartOffset
-                || logEndOffset != that.logEndOffset
-                || !Arrays.equals(logDeletionVector, that.logDeletionVector)
-                || !lakeDeletionVectors.keySet().equals(that.lakeDeletionVectors.keySet())) {
-            return false;
-        }
-        for (Map.Entry<String, byte[]> entry : lakeDeletionVectors.entrySet()) {
-            if (!Arrays.equals(entry.getValue(), that.lakeDeletionVectors.get(entry.getKey()))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    @Override
-    public int hashCode() {
-        int hash =
-                Objects.hash(
-                        lakeSnapshotId,
-                        logStartOffset,
-                        logEndOffset,
-                        Arrays.hashCode(logDeletionVector));
-        for (Map.Entry<String, byte[]> entry : lakeDeletionVectors.entrySet()) {
-            hash += entry.getKey().hashCode() ^ Arrays.hashCode(entry.getValue());
-        }
-        return hash;
     }
 
     @Override

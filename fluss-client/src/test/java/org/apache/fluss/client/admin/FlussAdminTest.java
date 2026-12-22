@@ -27,15 +27,12 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
-import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
-import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
-import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -49,6 +46,7 @@ import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
@@ -70,7 +68,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -525,40 +522,32 @@ class FlussAdminTest {
     @Test
     void testGetDeletionVectorsFromBucketLeader() throws Exception {
         TablePath tablePath = TablePath.of("db", "t");
-        List<ServerNode> contacted = new ArrayList<>();
+        List<GetDeletionVectorsRequest> requests = new ArrayList<>();
         AtomicReference<CompletableFuture<ApiMessage>> response = new AtomicReference<>();
         TestingRpcClient client =
-                new TestingRpcClient(
-                        (node, api) -> {
-                            assertThat(api).isEqualTo(ApiKeys.GET_DELETION_VECTORS);
-                            contacted.add(node);
-                            return response.get();
-                        });
-        AtomicReference<Integer> leader = new AtomicReference<>(TABLET_SERVER.id());
-        List<Set<PhysicalTablePath>> invalidated = new ArrayList<>();
+                new TestingRpcClient((node, api) -> response.get()) {
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys api, ApiMessage request) {
+                        assertThat(node).isEqualTo(TABLET_SERVER);
+                        requests.add((GetDeletionVectorsRequest) request);
+                        return super.sendRequest(node, api, request);
+                    }
+                };
+        List<TableBucket> invalidated = new ArrayList<>();
         MetadataUpdater updater =
                 new MetadataUpdater(client, new Configuration(), Cluster.empty()) {
                     @Override
-                    public int leaderFor(TablePath path, TableBucket tableBucket) {
-                        if (leader.get() == null) {
-                            throw new FlussRuntimeException("Leader not found");
-                        }
-                        return leader.get();
+                    public TabletServerGateway newTabletServerClientForLeader(
+                            TablePath path, TableBucket tableBucket) {
+                        return newTabletServerClientForNode(TABLET_SERVER);
                     }
 
                     @Override
-                    public TabletServerGateway newTabletServerClientForNode(int serverId) {
-                        return serverId == TABLET_SERVER.id()
-                                ? newTabletServerClientForNode(TABLET_SERVER)
-                                : null;
-                    }
-
-                    @Override
-                    public void invalidPhysicalTableBucketMeta(Set<PhysicalTablePath> paths) {
-                        invalidated.add(paths);
+                    public void invalidBucketMeta(TablePath path, TableBucket tableBucket) {
+                        invalidated.add(tableBucket);
                     }
                 };
-        TableBucket bucket = new TableBucket(1L, 0);
         try (FlussAdmin admin = new FlussAdmin(client, updater)) {
             response.set(
                     CompletableFuture.completedFuture(
@@ -566,9 +555,22 @@ class FlussAdminTest {
                                     .setReadableSnapshotId(7L)
                                     .setLogStartOffset(0L)
                                     .setLogEndOffset(10L)));
-            assertThat(admin.getDeletionVectors(tablePath, bucket, 7L).get(10, TimeUnit.SECONDS))
-                    .isEqualTo(new DeletionVectors(7L, 0L, 10L, null, Collections.emptyMap()));
-            assertThat(contacted).containsExactly(TABLET_SERVER);
+            TableBucket bucket = new TableBucket(1L, 3);
+            DeletionVectors deletionVectors =
+                    admin.getDeletionVectors(tablePath, bucket, null).get(10, TimeUnit.SECONDS);
+            assertThat(deletionVectors.getLakeSnapshotId()).isEqualTo(7L);
+            assertThat(deletionVectors.getLogEndOffset()).isEqualTo(10L);
+            GetDeletionVectorsRequest request = requests.get(0);
+            assertThat(request.getTableId()).isEqualTo(1L);
+            assertThat(request.getBucketId()).isEqualTo(3);
+            assertThat(request.hasPartitionId()).isFalse();
+            assertThat(request.hasRequestedSnapshotId()).isFalse();
+
+            TableBucket partitionBucket = new TableBucket(1L, 2L, 3);
+            admin.getDeletionVectors(tablePath, partitionBucket, 7L).get(10, TimeUnit.SECONDS);
+            request = requests.get(1);
+            assertThat(request.getPartitionId()).isEqualTo(2L);
+            assertThat(request.getRequestedSnapshotId()).isEqualTo(7L);
             assertThat(invalidated).isEmpty();
 
             // a stale leader drops the cached bucket metadata
@@ -579,30 +581,7 @@ class FlussAdminTest {
                                             .get(10, TimeUnit.SECONDS))
                     .rootCause()
                     .isInstanceOf(NotLeaderOrFollowerException.class);
-            assertThat(invalidated)
-                    .containsExactly(Collections.singleton(PhysicalTablePath.of(tablePath)));
-
-            // a leader missing from the metadata
-            leader.set(5);
-            assertThatThrownBy(
-                            () ->
-                                    admin.getDeletionVectors(tablePath, bucket, 7L)
-                                            .get(10, TimeUnit.SECONDS))
-                    .rootCause()
-                    .isInstanceOf(LeaderNotAvailableException.class);
-            assertThat(invalidated).hasSize(2);
-
-            // no leader known
-            leader.set(null);
-            assertThatThrownBy(
-                            () ->
-                                    admin.getDeletionVectors(tablePath, bucket, 7L)
-                                            .get(10, TimeUnit.SECONDS))
-                    .cause()
-                    .isInstanceOf(LeaderNotAvailableException.class)
-                    .hasMessageContaining("Leader not found")
-                    .hasCauseInstanceOf(FlussRuntimeException.class);
-            assertThat(contacted).hasSize(2);
+            assertThat(invalidated).containsExactly(bucket);
         }
     }
 

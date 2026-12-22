@@ -26,7 +26,6 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
@@ -134,7 +133,7 @@ public class MetadataUpdater {
             }
 
             if (serverNode == null) {
-                throw new FlussRuntimeException(
+                throw new LeaderNotAvailableException(
                         "Leader not found after retry  "
                                 + MAX_RETRY_TIMES
                                 + " times for table bucket: "
@@ -171,20 +170,7 @@ public class MetadataUpdater {
      */
     public TabletServerGateway newTabletServerClientForLeader(
             TablePath tablePath, TableBucket tableBucket) {
-        int leader;
-        try {
-            if (tableBucket.getPartitionId() != null) {
-                // partition metadata is fetched only for a cached table
-                checkAndUpdateTableMetadata(Collections.singleton(tablePath));
-            }
-            leader = leaderFor(tablePath, tableBucket);
-        } catch (ApiException e) {
-            // e.g. a partition or table that does not exist
-            throw e;
-        } catch (RuntimeException e) {
-            throw new LeaderNotAvailableException(
-                    "No leader of bucket " + tableBucket + " is known: " + e.getMessage(), e);
-        }
+        int leader = leaderFor(tablePath, tableBucket);
         TabletServerGateway gateway = newTabletServerClientForNode(leader);
         if (gateway == null) {
             invalidBucketMeta(tablePath, tableBucket);

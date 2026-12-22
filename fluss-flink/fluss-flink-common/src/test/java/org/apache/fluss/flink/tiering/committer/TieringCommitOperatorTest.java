@@ -352,7 +352,7 @@ class TieringCommitOperatorTest extends FlinkTestBase {
     }
 
     @Test
-    void testFailedWriteResultAbortsTableRound() throws Exception {
+    void testAbortTableCommitOnBucketFailure() throws Exception {
         TablePath tablePath = tableNames.tablePath("fluss", "round_with_failed_bucket");
         long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
         TestingLakeTieringFactory.TestingLakeCommitter lakeCommitter =

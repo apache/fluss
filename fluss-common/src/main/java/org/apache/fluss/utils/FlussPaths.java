@@ -753,9 +753,8 @@ public class FlussPaths {
     }
 
     /**
-     * Returns the remote path for storing lake snapshot required by Fluss for a table, under the
-     * table's own remote data directory, or the default one of {@code conf} for a table created
-     * before tables had their own.
+     * Returns the remote path for storing lake snapshot required by Fluss for a table. Uses the
+     * default remote data directory of {@code conf} for a table without its own.
      */
     public static FsPath remoteLakeTableSnapshotDir(TableInfo tableInfo, Configuration conf) {
         String remoteDataDir = tableInfo.getRemoteDataDir();

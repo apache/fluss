@@ -24,15 +24,7 @@ import javax.annotation.Nullable;
 
 import java.util.Objects;
 
-import static org.apache.fluss.utils.Preconditions.checkState;
-
-/**
- * The table split for tiering service. It's used to describe the log data of a table bucket.
- *
- * <p>For a table with deletion vectors, a split requires the deletion vectors of its bucket on a
- * lake snapshot, its base. It ends where the bucket leader's deletion vectors end, not at the
- * planned stopping offset.
- */
+/** The table split for tiering service. It's used to describe the log data of a table bucket. */
 public class TieringLogSplit extends TieringSplit {
 
     private static final long serialVersionUID = 1L;
@@ -41,9 +33,6 @@ public class TieringLogSplit extends TieringSplit {
 
     private final long startingOffset;
     private final long stoppingOffset;
-    // the lake snapshot whose deletion vectors the split requires, -1 for the empty lake; null for
-    // a split that requires none
-    @Nullable private final Long baseLakeSnapshotId;
 
     public TieringLogSplit(
             TablePath tablePath,
@@ -96,7 +85,7 @@ public class TieringLogSplit extends TieringSplit {
                 false,
                 splitIndex,
                 tieringRoundTimestamp,
-                null);
+                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringLogSplit(
@@ -117,7 +106,7 @@ public class TieringLogSplit extends TieringSplit {
                 skipCurrentRound,
                 UNKNOWN_SPLIT_INDEX,
                 UNKNOWN_TIERING_ROUND_TIMESTAMP,
-                null);
+                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringLogSplit(
@@ -130,7 +119,7 @@ public class TieringLogSplit extends TieringSplit {
             boolean skipCurrentRound,
             int splitIndex,
             long tieringRoundTimestamp,
-            @Nullable Long baseLakeSnapshotId) {
+            long baseLakeSnapshotId) {
         super(
                 tablePath,
                 tableBucket,
@@ -138,35 +127,10 @@ public class TieringLogSplit extends TieringSplit {
                 numberOfSplits,
                 skipCurrentRound,
                 splitIndex,
-                tieringRoundTimestamp);
+                tieringRoundTimestamp,
+                baseLakeSnapshotId);
         this.startingOffset = startingOffset;
         this.stoppingOffset = stoppingOffset;
-        this.baseLakeSnapshotId = baseLakeSnapshotId;
-    }
-
-    /**
-     * Returns a split of a table with deletion vectors, which requires the deletion vectors of its
-     * bucket on lake snapshot {@code baseLakeSnapshotId} (-1 for the empty lake). The bucket's log
-     * ended at {@code stoppingOffset} when the split was generated.
-     */
-    public static TieringLogSplit forDeletionVectors(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long startingOffset,
-            long stoppingOffset,
-            long baseLakeSnapshotId) {
-        return new TieringLogSplit(
-                tablePath,
-                tableBucket,
-                partitionName,
-                startingOffset,
-                stoppingOffset,
-                UNKNOWN_NUMBER_OF_SPLITS,
-                false,
-                UNKNOWN_SPLIT_INDEX,
-                UNKNOWN_TIERING_ROUND_TIMESTAMP,
-                baseLakeSnapshotId);
     }
 
     @Override
@@ -180,42 +144,6 @@ public class TieringLogSplit extends TieringSplit {
 
     public long getStoppingOffset() {
         return stoppingOffset;
-    }
-
-    /** Returns whether the split requires the deletion vectors of its bucket. */
-    public boolean requiresDeletionVectors() {
-        return baseLakeSnapshotId != null;
-    }
-
-    /**
-     * Returns the lake snapshot whose deletion vectors the split requires, or -1 for the empty
-     * lake.
-     */
-    public long getBaseLakeSnapshotId() {
-        checkState(
-                baseLakeSnapshotId != null,
-                "Split %s does not require deletion vectors.",
-                splitId());
-        return baseLakeSnapshotId;
-    }
-
-    /** Returns a copy of this split that ends at {@code stoppingOffset}. */
-    public TieringLogSplit withStoppingOffset(long stoppingOffset) {
-        checkState(
-                baseLakeSnapshotId != null,
-                "Split %s does not require deletion vectors.",
-                splitId());
-        return new TieringLogSplit(
-                tablePath,
-                tableBucket,
-                partitionName,
-                startingOffset,
-                stoppingOffset,
-                numberOfSplits,
-                skipCurrentRound,
-                splitIndex,
-                tieringRoundTimestamp,
-                baseLakeSnapshotId);
     }
 
     @Override
@@ -240,7 +168,8 @@ public class TieringLogSplit extends TieringSplit {
                 + splitIndex
                 + ", tieringRoundTimestamp="
                 + tieringRoundTimestamp
-                + (baseLakeSnapshotId == null ? "" : ", baseLakeSnapshotId=" + baseLakeSnapshotId)
+                + ", baseLakeSnapshotId="
+                + baseLakeSnapshotId
                 + '}';
     }
 
@@ -268,13 +197,11 @@ public class TieringLogSplit extends TieringSplit {
             return false;
         }
         TieringLogSplit that = (TieringLogSplit) object;
-        return startingOffset == that.startingOffset
-                && stoppingOffset == that.stoppingOffset
-                && Objects.equals(baseLakeSnapshotId, that.baseLakeSnapshotId);
+        return startingOffset == that.startingOffset && stoppingOffset == that.stoppingOffset;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), startingOffset, stoppingOffset, baseLakeSnapshotId);
+        return Objects.hash(super.hashCode(), startingOffset, stoppingOffset);
     }
 }

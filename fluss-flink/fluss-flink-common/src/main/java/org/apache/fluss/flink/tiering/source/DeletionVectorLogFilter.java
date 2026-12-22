@@ -25,16 +25,15 @@ import org.roaringbitmap.longlong.Roaring64Bitmap;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * Filters the log records of a split of a table with deletion vectors through the log deletion
- * vector of its bucket. The log deletion vector holds the offsets of the versions that a change in
- * the split supersedes; those versions and the -U records are not written to the lake. The filter
- * also checks that the split reads each offset once, in order.
+ * Filters the log records of a split through the log deletion vector of its bucket, which masks the
+ * versions that a later change in the split supersedes. Those versions and the -U records are not
+ * written to the lake.
  */
 final class DeletionVectorLogFilter {
 
     private final TableBucket bucket;
     private final Roaring64Bitmap maskedOffsets;
-    // how many records of the split the filter skipped as masked versions
+    // masked versions the split has read
     private long actualMaskedOffsetCount;
     private long lastOffset = -1;
 
@@ -44,7 +43,7 @@ final class DeletionVectorLogFilter {
     }
 
     /**
-     * Returns whether to write a record of the split to the lake writer.
+     * Returns whether to write a record of the split to the lake.
      *
      * @throws DeletionVectorsMismatchException if the log deletion vector masks a -U or a -D
      * @throws IllegalStateException if the split read the offset before
@@ -76,7 +75,7 @@ final class DeletionVectorLogFilter {
     }
 
     /**
-     * Checks, once the split is read, that the reader read a version at every masked offset.
+     * Checks, once the split is read, that it had a version at every masked offset.
      *
      * @throws DeletionVectorsMismatchException if it did not
      */

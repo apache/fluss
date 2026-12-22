@@ -93,6 +93,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         // write split metadata for this tiering round
         out.writeInt(split.getSplitIndex());
         out.writeLong(split.getTieringRoundTimestamp());
+        out.writeLong(split.getBaseLakeSnapshotId());
         if (split.isTieringSnapshotSplit()) {
             // Snapshot split
             TieringSnapshotSplit tieringSnapshotSplit = split.asTieringSnapshotSplit();
@@ -107,11 +108,6 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
             out.writeLong(tieringLogSplit.getStartingOffset());
             // write stopping offset
             out.writeLong(tieringLogSplit.getStoppingOffset());
-            // write whether the split requires deletion vectors, and on which lake snapshot
-            out.writeBoolean(tieringLogSplit.requiresDeletionVectors());
-            if (tieringLogSplit.requiresDeletionVectors()) {
-                out.writeLong(tieringLogSplit.getBaseLakeSnapshotId());
-            }
         }
 
         final byte[] result = out.getCopyOfBuffer();
@@ -153,6 +149,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         boolean skipCurrentRound = in.readBoolean();
         int splitIndex = in.readInt();
         long tieringRoundTimestamp = in.readLong();
+        long baseLakeSnapshotId = in.readLong();
 
         TieringSplit tieringSplit;
         if (splitKind == TIERING_SNAPSHOT_SPLIT_FLAG) {
@@ -170,14 +167,13 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
                             numberOfSplits,
                             skipCurrentRound,
                             splitIndex,
-                            tieringRoundTimestamp);
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
         } else if (splitKind == TIERING_LOG_SPLIT_FLAG) {
             // deserialize starting offset
             long startingOffset = in.readLong();
             // deserialize stopping offset
             long stoppingOffset = in.readLong();
-            // deserialize the lake snapshot whose deletion vectors the split requires, if any
-            Long baseLakeSnapshotId = in.readBoolean() ? in.readLong() : null;
             tieringSplit =
                     new TieringLogSplit(
                             tablePath,

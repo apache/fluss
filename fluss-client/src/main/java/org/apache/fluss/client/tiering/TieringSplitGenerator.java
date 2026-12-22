@@ -44,6 +44,10 @@ import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_NUMBER_OF_SPLITS;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_SPLIT_INDEX;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_TIERING_ROUND_TIMESTAMP;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -183,21 +187,17 @@ public class TieringSplitGenerator {
             int numBuckets,
             @Nullable LakeSnapshot lakeSnapshotInfo,
             Map<Integer, Long> latestBucketsOffset) {
-        if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
-            return generateDeletionVectorSplits(
-                    tableInfo,
-                    partitionId,
-                    partitionName,
-                    numBuckets,
-                    lakeSnapshotInfo,
-                    latestBucketsOffset);
-        }
         List<TieringSplit> splits = new ArrayList<>();
+        long baseLakeSnapshotId =
+                lakeSnapshotInfo != null ? lakeSnapshotInfo.getSnapshotId() : NO_LAKE_SNAPSHOT_ID;
 
         if (tableInfo.hasPrimaryKey()) {
             // it's primary key table
             // Historical partitions have no local KV snapshots and only tier retained WAL.
             boolean historicalPartition = HISTORICAL_PARTITION_VALUE.equals(partitionName);
+            // TODO: read the KV snapshot of tables with deletion vectors too, see
+            // https://github.com/apache/fluss/issues/5717.
+            boolean deletionVectors = tableInfo.getTableConfig().isDeletionVectorsEnabled();
             KvSnapshots latestKvSnapshots =
                     new KvSnapshots(
                             tableInfo.getTableId(),
@@ -215,6 +215,7 @@ public class TieringSplitGenerator {
                 long latestBucketOffset = latestBucketsOffset.get(bucket);
                 boolean needsKvSnapshot =
                         !historicalPartition
+                                && !deletionVectors
                                 && latestBucketOffset > 0
                                 && lastCommittedBucketOffset == null;
                 if (needsKvSnapshot && !kvSnapshotsFetched) {
@@ -230,7 +231,8 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 latestKvSnapshots,
                                 lastCommittedBucketOffset,
-                                latestBucketOffset)
+                                latestBucketOffset,
+                                baseLakeSnapshotId)
                         .ifPresent(splits::add);
             }
 
@@ -249,48 +251,12 @@ public class TieringSplitGenerator {
                                 tableBucket,
                                 partitionName,
                                 lastCommittedOffset,
-                                latestBucketOffset)
+                                latestBucketOffset,
+                                baseLakeSnapshotId)
                         .ifPresent(splits::add);
             }
         }
 
-        return splits;
-    }
-
-    /**
-     * Returns the splits of a table with deletion vectors, which require the deletion vectors of
-     * their bucket on the latest lake snapshot. For now, such a table is tiered from its log only:
-     * a split starts at the bucket's offset in the snapshot, or at 0 if the snapshot doesn't have
-     * the bucket. A bucket with no changes after that start gets no split.
-     */
-    private List<TieringSplit> generateDeletionVectorSplits(
-            TableInfo tableInfo,
-            @Nullable Long partitionId,
-            @Nullable String partitionName,
-            int numBuckets,
-            @Nullable LakeSnapshot lakeSnapshotInfo,
-            Map<Integer, Long> latestBucketsOffset) {
-        long snapshotId = lakeSnapshotInfo == null ? -1L : lakeSnapshotInfo.getSnapshotId();
-        List<TieringSplit> splits = new ArrayList<>();
-        for (int bucket = 0; bucket < numBuckets; bucket++) {
-            TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucket);
-            Long tieredOffset =
-                    lakeSnapshotInfo == null
-                            ? null
-                            : lakeSnapshotInfo.getTableBucketsOffset().get(tableBucket);
-            long startingOffset = tieredOffset == null ? 0L : tieredOffset;
-            long latestBucketOffset = latestBucketsOffset.get(bucket);
-            if (latestBucketOffset > startingOffset) {
-                splits.add(
-                        TieringLogSplit.forDeletionVectors(
-                                tableInfo.getTablePath(),
-                                tableBucket,
-                                partitionName,
-                                startingOffset,
-                                latestBucketOffset,
-                                snapshotId));
-            }
-        }
         return splits;
     }
 
@@ -320,7 +286,8 @@ public class TieringSplitGenerator {
             @Nullable String partitionName,
             KvSnapshots latestKvSnapshots,
             @Nullable Long lastCommittedBucketOffset,
-            long latestBucketOffset) {
+            long latestBucketOffset,
+            long baseLakeSnapshotId) {
         if (latestBucketOffset <= 0) {
             LOG.debug(
                     "The latestBucketOffset {} is equals or less than 0, skip generating split for bucket {}",
@@ -341,7 +308,11 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 EARLIEST_OFFSET,
                                 latestBucketOffset,
-                                0));
+                                0,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             } else {
                 // bucket with snapshot, read kv to latest snapshotId + latestOffsetOfSnapshot
                 checkState(latestKvSnapshots.getLogOffset(bucket).isPresent());
@@ -352,7 +323,11 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 latestKvSnapshots.getSnapshotId(bucket).getAsLong(),
                                 latestKvSnapshots.getLogOffset(bucket).getAsLong(),
-                                0));
+                                0,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             }
         } else {
             // the bucket has been tiered, read bounded log
@@ -364,7 +339,11 @@ public class TieringSplitGenerator {
                                 partitionName,
                                 lastCommittedBucketOffset,
                                 latestBucketOffset,
-                                0));
+                                0,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             } else {
                 LOG.debug(
                         "The lastCommittedBucketOffset {} is equals or bigger than latestBucketOffset {}, skip generating split for bucket {}",
@@ -381,7 +360,8 @@ public class TieringSplitGenerator {
             TableBucket tableBucket,
             @Nullable String partitionName,
             @Nullable Long lastCommittedBucketOffset,
-            long latestBucketOffset) {
+            long latestBucketOffset,
+            long baseLakeSnapshotId) {
         if (latestBucketOffset <= 0) {
             LOG.debug(
                     "The latestBucketOffset {} is equals or less than 0, skip generating split for bucket {}",
@@ -399,7 +379,12 @@ public class TieringSplitGenerator {
                             tableBucket,
                             partitionName,
                             EARLIEST_OFFSET,
-                            latestBucketOffset));
+                            latestBucketOffset,
+                            UNKNOWN_NUMBER_OF_SPLITS,
+                            false,
+                            UNKNOWN_SPLIT_INDEX,
+                            UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                            baseLakeSnapshotId));
         } else {
             // the bucket has been tiered, scan remain fluss log
             if (lastCommittedBucketOffset < latestBucketOffset) {
@@ -409,7 +394,12 @@ public class TieringSplitGenerator {
                                 tableBucket,
                                 partitionName,
                                 lastCommittedBucketOffset,
-                                latestBucketOffset));
+                                latestBucketOffset,
+                                UNKNOWN_NUMBER_OF_SPLITS,
+                                false,
+                                UNKNOWN_SPLIT_INDEX,
+                                UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                baseLakeSnapshotId));
             }
         }
         LOG.debug(

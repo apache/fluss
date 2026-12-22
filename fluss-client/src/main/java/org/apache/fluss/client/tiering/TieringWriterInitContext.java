@@ -45,9 +45,8 @@ public class TieringWriterInitContext implements WriterInitContext {
     @Nullable private final WriterMemoryPool writerMemoryPool;
 
     /**
-     * Creates the context of a lake writer. For a table with deletion vectors, the writer writes on
-     * lake snapshot {@code baseSnapshotId}, or -1 for none; other tables pass -1 and no position
-     * index directory or memory pool.
+     * Creates the context of a lake writer. Tables without deletion vectors pass -1 as {@code
+     * baseSnapshotId}, and no position index directory or memory pool.
      */
     public TieringWriterInitContext(
             TablePath tablePath,

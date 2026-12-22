@@ -19,11 +19,13 @@ package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.DeletionVectors;
+import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.concurrent.FutureUtils;
+import org.apache.fluss.utils.function.SupplierWithException;
 
 import org.roaringbitmap.longlong.LongIterator;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
@@ -31,7 +33,6 @@ import org.roaringbitmap.longlong.Roaring64Bitmap;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Map;
@@ -41,16 +42,17 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
+import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
- * Tiers one split of a table with deletion vectors. It fetches the deletion vectors of the split's
- * bucket on the split's base lake snapshot from the bucket's leader, which decide where the split
- * ends. The log deletion vector filters the split's log records, and the lake deletion vectors are
- * written to the bucket's lake writer as position deletes.
+ * Applies the deletion vectors of one split, which the bucket's leader serves and which decide
+ * where the split ends. The log deletion vector filters the split's records, and the lake deletion
+ * vectors become position deletes.
  *
- * <p>The bitmaps are deserialized here rather than in another module, because the connector jar
- * relocates the bitmap classes, so no method signature between modules can carry them.
+ * <p>The bitmaps are deserialized here since the connector jar relocates their classes, so they
+ * can't cross a module boundary.
  */
 final class DeletionVectorSplitHandler {
 
@@ -66,42 +68,54 @@ final class DeletionVectorSplitHandler {
         this.deletionVectorsFuture = deletionVectorsFuture;
     }
 
-    /** Starts to fetch the deletion vectors of the split's bucket. */
-    static DeletionVectorSplitHandler fetchDeletionVectors(TieringLogSplit split, Admin admin) {
-        return new DeletionVectorSplitHandler(
-                split,
+    /** Starts to fetch the split's deletion vectors, which fails after {@code requestTimeout}. */
+    static DeletionVectorSplitHandler fetchDeletionVectors(
+            TieringLogSplit split, Admin admin, Duration requestTimeout) {
+        TableBucket bucket = split.getTableBucket();
+        CompletableFuture<DeletionVectors> deletionVectorsFuture =
                 admin.getDeletionVectors(
-                        split.getTablePath(),
-                        split.getTableBucket(),
-                        split.getBaseLakeSnapshotId()));
+                        split.getTablePath(), bucket, split.getBaseLakeSnapshotId());
+        // TODO: Remove this once #279 adds RPC request timeouts.
+        FutureUtils.orTimeout(
+                deletionVectorsFuture,
+                requestTimeout.toMillis(),
+                TimeUnit.MILLISECONDS,
+                String.format(
+                        "The leader of bucket %s did not answer within %s ms.",
+                        bucket, requestTimeout.toMillis()));
+        return new DeletionVectorSplitHandler(split, deletionVectorsFuture);
     }
 
     TieringLogSplit split() {
         return split;
     }
 
-    boolean deletionVectorsLoaded() {
-        return logFilter != null;
+    /**
+     * Returns the offset the split is read from. For a new bucket it is 0, not the earliest offset,
+     * so the split fails if a part of the log expired.
+     */
+    long startingOffset() {
+        return split.getStartingOffset() == EARLIEST_OFFSET ? 0 : split.getStartingOffset();
     }
 
     /**
-     * Returns the lake snapshot the split's lake writer writes on, or -1 if the split starts at
-     * offset 0: the bucket has no rows in the lake then.
+     * Returns the lake snapshot the lake writer writes on, or -1 for a bucket read from offset 0,
+     * which has no rows in the lake yet.
      */
     long baseSnapshotId() {
-        return split.getStartingOffset() == 0 ? -1L : split.getBaseLakeSnapshotId();
+        return startingOffset() == 0 ? NO_LAKE_SNAPSHOT_ID : split.getBaseLakeSnapshotId();
     }
 
     /**
-     * Waits up to {@code timeout} for the deletion vectors and loads them. Returns the split, which
-     * ends where the deletion vectors end, or null if they have not arrived yet.
+     * Waits up to {@code timeout} for the deletion vectors and loads them. Returns the offset the
+     * split ends at, or null if they have not arrived yet.
      *
      * @throws DeletionVectorsMismatchException if they do not match the split
-     * @throws InterruptedIOException if the reader is interrupted while waiting
      * @throws IOException if fetching them failed
      */
     @Nullable
-    TieringLogSplit tryApplyDeletionVectors(Duration timeout) throws IOException {
+    Long tryLoadDeletionVectors(Duration timeout) throws IOException {
+        TableBucket bucket = split.getTableBucket();
         DeletionVectors deletionVectors;
         try {
             deletionVectors = deletionVectorsFuture.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
@@ -109,31 +123,30 @@ final class DeletionVectorSplitHandler {
             return null;
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Interrupted while fetching the deletion vectors.");
+            throw new IOException("Interrupted while fetching the deletion vectors.", e);
         } catch (ExecutionException e) {
             Throwable cause = ExceptionUtils.stripExecutionException(e);
             throw new IOException(
                     String.format(
                             "Failed to fetch the deletion vectors of bucket %s: %s",
-                            split.getTableBucket(), cause.getMessage()),
+                            bucket, cause.getMessage()),
                     cause);
         }
-        TableBucket bucket = split.getTableBucket();
-        long start = split.getStartingOffset();
+        long start = startingOffset();
+        long end = deletionVectors.getLogEndOffset();
         if (deletionVectors.getLakeSnapshotId() != split.getBaseLakeSnapshotId()
                 || deletionVectors.getLogStartOffset() != start
-                || deletionVectors.getLogEndOffset() < start) {
+                || end < start) {
             throw mismatch(
                     bucket,
                     String.format(
                             "its leader serves snapshot %s from %s to %s, not snapshot %s from %s",
                             deletionVectors.getLakeSnapshotId(),
                             deletionVectors.getLogStartOffset(),
-                            deletionVectors.getLogEndOffset(),
+                            end,
                             split.getBaseLakeSnapshotId(),
                             start));
         }
-        long end = deletionVectors.getLogEndOffset();
         byte[] logDeletionVector = deletionVectors.getLogDeletionVector();
         Roaring64Bitmap maskedOffsets =
                 logDeletionVector == null
@@ -147,7 +160,8 @@ final class DeletionVectorSplitHandler {
                             "it masks offsets from %s to %s, outside [%s, %s)",
                             maskedOffsets.first(), maskedOffsets.last(), start, end));
         }
-        if (!deletionVectors.getLakeDeletionVectors().isEmpty() && baseSnapshotId() < 0) {
+        if (!deletionVectors.getLakeDeletionVectors().isEmpty()
+                && baseSnapshotId() == NO_LAKE_SNAPSHOT_ID) {
             throw mismatch(
                     bucket,
                     String.format(
@@ -157,47 +171,37 @@ final class DeletionVectorSplitHandler {
         }
         logFilter = new DeletionVectorLogFilter(bucket, maskedOffsets);
         lakeDeletionVectors = deletionVectors.getLakeDeletionVectors();
-        return split.withStoppingOffset(end);
+        return end;
     }
 
     /**
-     * Returns whether to write a record of the split to the lake writer.
+     * Returns whether to write a record of the split to the lake.
      *
      * @throws DeletionVectorsMismatchException if the log deletion vector masks a -U or a -D
      */
-    boolean shouldWrite(long offset, ChangeType changeType)
-            throws DeletionVectorsMismatchException {
-        return checkNotNull(logFilter).shouldWrite(offset, changeType);
-    }
-
-    boolean hasPendingPositionDeletes() {
-        return lakeDeletionVectors != null && !lakeDeletionVectors.isEmpty();
+    boolean shouldWrite(ScanRecord record) throws DeletionVectorsMismatchException {
+        return checkNotNull(logFilter).shouldWrite(record.logOffset(), record.getChangeType());
     }
 
     /**
-     * Writes the lake deletion vectors to {@code lakeWriter} as position deletes, once the split is
-     * read, and checks that the split read a version at every offset the log deletion vector masks.
+     * Finishes the split once its log is read: checks that every masked offset was read, and writes
+     * the lake deletion vectors as position deletes. Asks for the lake writer only if there are
+     * any.
      *
      * @throws DeletionVectorsMismatchException if the deletion vectors do not match the split
      * @throws IOException if writing the position deletes failed
      */
-    void writePositionDeletes(@Nullable LakeWriter<?> lakeWriter) throws IOException {
+    void finish(SupplierWithException<LakeWriter<?>, IOException> lakeWriterSupplier)
+            throws IOException {
         checkNotNull(logFilter).validateMaskCoverage();
-        if (hasPendingPositionDeletes()) {
-            TableBucket bucket = split.getTableBucket();
-            for (Map.Entry<String, byte[]> entry : checkNotNull(lakeDeletionVectors).entrySet()) {
-                Roaring64Bitmap positions =
-                        deserialize(
-                                bucket, "deletion vector of " + entry.getKey(), entry.getValue());
-                checkNotNull(lakeWriter).writePositionDeletes(entry.getKey(), iterator(positions));
-            }
+        for (Map.Entry<String, byte[]> entry : checkNotNull(lakeDeletionVectors).entrySet()) {
+            Roaring64Bitmap positions =
+                    deserialize(
+                            split.getTableBucket(),
+                            "deletion vector of " + entry.getKey(),
+                            entry.getValue());
+            lakeWriterSupplier.get().writePositionDeletes(entry.getKey(), iterator(positions));
         }
-        lakeDeletionVectors = null;
-    }
-
-    /** Stops waiting for the deletion vectors, if they have not arrived. */
-    void close() {
-        deletionVectorsFuture.cancel(false);
     }
 
     private static Roaring64Bitmap deserialize(TableBucket bucket, String what, byte[] bytes)

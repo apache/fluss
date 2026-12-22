@@ -20,9 +20,8 @@ package org.apache.fluss.flink.tiering.source;
 import java.io.IOException;
 
 /**
- * Thrown when the deletion vectors a bucket's leader returned don't match the split the tiering
- * reader reads. The split fails, so nothing of the table's round of tiering is committed, and the
- * table is tiered again.
+ * Thrown when the deletion vectors a bucket's leader returned don't match the split. The split
+ * fails, and the table is tiered again.
  */
 final class DeletionVectorsMismatchException extends IOException {
 

@@ -27,7 +27,6 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
-import java.util.Arrays;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -52,7 +51,8 @@ class TieringSplitSerializerTest {
         TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
         String partitionName = isPartitionedTable ? "1024" : null;
         TieringSnapshotSplit tieringSplit =
-                new TieringSnapshotSplit(path, bucket, partitionName, 0L, 200L, 10);
+                new TieringSnapshotSplit(
+                        path, bucket, partitionName, 0L, 200L, 10, false, 2, 2000L, 7L);
 
         byte[] serialized = serializer.serialize(new FlinkTieringSplit(tieringSplit));
         FlinkTieringSplit deserializedFlinkSplit =
@@ -77,8 +77,8 @@ class TieringSplitSerializerTest {
 
         String expectedSplitString =
                 isPartitionedTable
-                        ? "TieringSnapshotSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1}"
-                        : "TieringSnapshotSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1}";
+                        ? "TieringSnapshotSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}"
+                        : "TieringSnapshotSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=30, skipCurrentRound=false, snapshotId=0, logOffsetOfSnapshot=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}";
         assertThat(new TieringSnapshotSplit(path, bucket, partitionName, 0L, 200L, 30).toString())
                 .isEqualTo(expectedSplitString);
     }
@@ -90,56 +90,13 @@ class TieringSplitSerializerTest {
         TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
         String partitionName = isPartitionedTable ? "1024" : null;
         TieringLogSplit tieringSplit =
-                new TieringLogSplit(path, bucket, partitionName, 100, 200, 40);
+                new TieringLogSplit(path, bucket, partitionName, 100, 200, 40, false, 2, 2000L, 7L);
 
         byte[] serialized = serializer.serialize(new FlinkTieringSplit(tieringSplit));
         FlinkTieringSplit deserializedFlinkSplit =
                 serializer.deserialize(serializer.getVersion(), serialized);
         TieringLogSplit deserializedSplit = deserializedFlinkSplit.unwrap().asTieringLogSplit();
         assertThat(deserializedSplit).isEqualTo(tieringSplit);
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testDeletionVectorSplitSerde(Boolean isPartitionedTable) throws Exception {
-        TableBucket bucket = isPartitionedTable ? partitionedTableBucket : tableBucket;
-        TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
-        String partitionName = isPartitionedTable ? "1024" : null;
-        for (long snapshotId : new long[] {-1L, 7L}) {
-            TieringLogSplit deletionVectorSplit =
-                    TieringLogSplit.forDeletionVectors(
-                                    path, bucket, partitionName, 100, 200, snapshotId)
-                            .copy(40, 2, 2000L);
-            for (TieringLogSplit split :
-                    Arrays.asList(
-                            deletionVectorSplit, deletionVectorSplit.withStoppingOffset(300))) {
-                TieringLogSplit deserialized =
-                        serializer
-                                .deserialize(
-                                        serializer.getVersion(),
-                                        serializer.serialize(new FlinkTieringSplit(split)))
-                                .unwrap()
-                                .asTieringLogSplit();
-                assertThat(deserialized).isEqualTo(split);
-                assertThat(deserialized.getBaseLakeSnapshotId()).isEqualTo(snapshotId);
-            }
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testDeletionVectorSplitStringExpression(Boolean isPartitionedTable) throws Exception {
-        TableBucket bucket = isPartitionedTable ? partitionedTableBucket : tableBucket;
-        TablePath path = isPartitionedTable ? partitionedTablePath : tablePath;
-        String partitionName = isPartitionedTable ? "1024" : null;
-        String expectedSplitString =
-                isPartitionedTable
-                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=7}"
-                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=-1, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=7}";
-        assertThat(
-                        TieringLogSplit.forDeletionVectors(path, bucket, partitionName, 100, 200, 7)
-                                .toString())
-                .isEqualTo(expectedSplitString);
     }
 
     @Test
@@ -169,10 +126,24 @@ class TieringSplitSerializerTest {
 
         String expectedSplitString =
                 isPartitionedTable
-                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1}"
-                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1}";
+                        ? "TieringLogSplit{tablePath=test_db.test_partitioned_table, tableBucket=TableBucket{tableId=1, partitionId=100, bucket=2}, partitionName='1024', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}"
+                        : "TieringLogSplit{tablePath=test_db.test_table, tableBucket=TableBucket{tableId=1, bucket=2}, partitionName='null', numberOfSplits=2, skipCurrentRound=false, startingOffset=100, stoppingOffset=200, splitIndex=-1, tieringRoundTimestamp=-1, baseLakeSnapshotId=-1}";
         assertThat(new TieringLogSplit(path, bucket, partitionName, 100, 200, 2).toString())
                 .isEqualTo(expectedSplitString);
+        assertThat(
+                        new TieringLogSplit(
+                                        path,
+                                        bucket,
+                                        partitionName,
+                                        100,
+                                        200,
+                                        2,
+                                        false,
+                                        0,
+                                        1000L,
+                                        7L)
+                                .toString())
+                .contains("baseLakeSnapshotId=7");
     }
 
     @Test
@@ -267,7 +238,7 @@ class TieringSplitSerializerTest {
 
         TieringSnapshotSplit snapshotSplit =
                 new TieringSnapshotSplit(
-                        tablePath, tableBucket, null, 1L, 100L, 3, false, 0, 5000L);
+                        tablePath, tableBucket, null, 1L, 100L, 3, false, 0, 5000L, 7L);
         FlinkTieringSplit flinkSnapshotSplit = new FlinkTieringSplit(snapshotSplit);
         assertThat(flinkSnapshotSplit.splitId()).isEqualTo(snapshotSplit.splitId());
         assertThat(flinkSnapshotSplit.unwrap()).isSameAs(snapshotSplit);

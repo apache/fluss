@@ -62,13 +62,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 
+import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
 import static org.apache.fluss.flink.tiering.source.DeletionVectorSplitHandlerTest.bitmap;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.entry;
 
-/** Tests for {@link TieringSplitReader} with splits that require deletion vectors. */
+/** Tests for {@link TieringSplitReader} with tables with deletion vectors. */
 class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
 
     private final DeletionVectorsAdmin deletionVectorsAdmin = new DeletionVectorsAdmin();
@@ -121,37 +122,53 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
     @Test
     void testTierSplitsOneAtATime() throws Exception {
         TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "dv_splits_one_at_a_time");
-        long tableId = createDeletionVectorTable(tablePath, 2);
-        TableBucket bucket0 = new TableBucket(tableId, 0);
-        TableBucket bucket1 = new TableBucket(tableId, 1);
+        long tableId = createDeletionVectorTable(tablePath, 3);
+        // enough rows to put one in every bucket
+        InternalRow[] rows = new InternalRow[30];
+        for (int i = 0; i < rows.length; i++) {
+            rows[i] = row(i, "a");
+        }
+        upsert(tablePath, rows);
         TestingLakeTieringFactory factory = new TestingLakeTieringFactory();
         try (Connection connection = newConnection();
                 TieringSplitReader<TestingWriteResult> reader = newReader(connection, factory)) {
             addSplits(
                     reader,
-                    split(tablePath, bucket0, 0, 1, -1),
-                    split(tablePath, bucket1, 0, 1, -1));
+                    split(tablePath, new TableBucket(tableId, 0), 0, 1, -1),
+                    split(tablePath, new TableBucket(tableId, 1), 0, 1, -1),
+                    split(tablePath, new TableBucket(tableId, 2), 0, 1, -1));
             waitForRequests(reader, 1);
             for (int i = 0; i < 3; i++) {
                 assertThat(fetch(reader)).isEmpty();
             }
-            // the splits of a table start in no particular order
             assertThat(deletionVectorsAdmin.requests).hasSize(1);
-            TableBucket first = deletionVectorsAdmin.requests.get(0);
-            TableBucket second = first.equals(bucket0) ? bucket1 : bucket0;
 
             // deletion vectors ending where the split starts leave nothing to tier
-            deletionVectorsAdmin.response(first).complete(emptyDeletionVectors());
-            TableBucketWriteResult<TestingWriteResult> result = fetchResult(reader);
-            assertThat(result.tableBucket()).isEqualTo(first);
-            assertThat(result.logEndOffset()).isEqualTo(-1);
-
-            waitForRequests(reader, 2);
-            assertThat(deletionVectorsAdmin.requests).containsExactly(first, second);
-            deletionVectorsAdmin.response(second).complete(emptyDeletionVectors());
-            assertThat(fetchResult(reader).tableBucket()).isEqualTo(second);
-            assertThat(factory.getCreatedLakeWriters()).isEmpty();
+            finishSplit(reader, 0, 0);
+            // a split without records before and after one with a record
+            finishSplit(reader, 1, 1);
+            finishSplit(reader, 2, 0);
+            assertThat(deletionVectorsAdmin.requests).hasSize(3).doesNotHaveDuplicates();
+            assertThat(onlyWriter(factory).getWrittenRecords()).containsExactly("0+I");
         }
+    }
+
+    /**
+     * Finishes the split requested as the {@code index}-th, whose deletion vectors end at an
+     * offset.
+     */
+    private void finishSplit(
+            TieringSplitReader<TestingWriteResult> reader, int index, long logEndOffset) {
+        // the splits of a table start in no particular order
+        waitForRequests(reader, index + 1);
+        TableBucket bucket = deletionVectorsAdmin.requests.get(index);
+        deletionVectorsAdmin
+                .response(bucket)
+                .complete(new DeletionVectors(-1, 0, logEndOffset, null, Collections.emptyMap()));
+        TableBucketWriteResult<TestingWriteResult> result = fetchResult(reader);
+        assertThat(result.failureReason()).isNull();
+        assertThat(result.tableBucket()).isEqualTo(bucket);
+        assertThat(result.logEndOffset()).isEqualTo(logEndOffset == 0 ? -1 : logEndOffset);
     }
 
     @Test
@@ -172,6 +189,42 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
             assertThat(result.failureReason()).contains("not ready");
             assertThat(result.writeResult()).isNull();
             assertThat(result.logEndOffset()).isEqualTo(-1);
+            assertThat(factory.getCreatedLakeWriters()).isEmpty();
+        }
+    }
+
+    @Test
+    void testUnansweredDeletionVectorsRequestFailsSplit() throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "dv_request_unanswered");
+        long tableId = createDeletionVectorTable(tablePath, 1);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        TestingLakeTieringFactory factory = new TestingLakeTieringFactory();
+        try (Connection connection = newConnection(Duration.ofMillis(200));
+                TieringSplitReader<TestingWriteResult> reader = newReader(connection, factory)) {
+            addSplits(reader, split(tablePath, bucket, 0, 1, -1));
+            TableBucketWriteResult<TestingWriteResult> result = fetchResult(reader);
+            assertThat(result.failureReason()).contains("did not answer within 200 ms");
+            assertThat(result.writeResult()).isNull();
+        }
+    }
+
+    @Test
+    void testExpiredLogOfNewBucketFailsSplit() throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "dv_log_expired");
+        long tableId = createDeletionVectorTable(tablePath, 1);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        upsert(tablePath, row(1, "a"), row(2, "b"));
+        FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(bucket).truncateFullyAndStartAt(2);
+        upsert(tablePath, row(3, "c"));
+        TestingLakeTieringFactory factory = new TestingLakeTieringFactory();
+        try (Connection connection = newConnection();
+                TieringSplitReader<TestingWriteResult> reader = newReader(connection, factory)) {
+            addSplits(reader, split(tablePath, bucket, EARLIEST_OFFSET, 3, -1));
+            deletionVectorsAdmin
+                    .response(bucket)
+                    .complete(new DeletionVectors(-1, 0, 3, null, Collections.emptyMap()));
+            TableBucketWriteResult<TestingWriteResult> result = fetchResult(reader);
+            assertThat(result.failureReason()).contains("out of range");
             assertThat(factory.getCreatedLakeWriters()).isEmpty();
         }
     }
@@ -280,8 +333,13 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
 
     /** Returns a connection to the cluster whose admin serves the test's deletion vectors. */
     private Connection newConnection() {
-        Connection cluster =
-                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig());
+        return newConnection(ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue());
+    }
+
+    private Connection newConnection(Duration requestTimeout) {
+        Configuration conf = FLUSS_CLUSTER_EXTENSION.getClientConfig();
+        conf.set(ConfigOptions.CLIENT_REQUEST_TIMEOUT, requestTimeout);
+        Connection cluster = ConnectionFactory.createConnection(conf);
         return new Connection() {
             @Override
             public Configuration getConfiguration() {
@@ -329,13 +387,17 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
             long startingOffset,
             long stoppingOffset,
             long baseLakeSnapshotId) {
-        return TieringLogSplit.forDeletionVectors(
-                        tablePath, bucket, null, startingOffset, stoppingOffset, baseLakeSnapshotId)
-                .copy(1, 0, 0L);
-    }
-
-    private static DeletionVectors emptyDeletionVectors() {
-        return new DeletionVectors(-1, 0, 0, null, Collections.emptyMap());
+        return new TieringLogSplit(
+                tablePath,
+                bucket,
+                null,
+                startingOffset,
+                stoppingOffset,
+                1,
+                false,
+                0,
+                0L,
+                baseLakeSnapshotId);
     }
 
     private static void addSplits(

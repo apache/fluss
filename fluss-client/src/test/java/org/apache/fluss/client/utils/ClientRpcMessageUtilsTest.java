@@ -307,12 +307,17 @@ class ClientRpcMessageUtilsTest {
                 .setFilePath("data-2.parquet")
                 .setDeletedPositionsBitmap(new byte[] {4});
 
-        Map<String, byte[]> lakeDeletionVectors = new HashMap<>();
-        lakeDeletionVectors.put("data-1.parquet", new byte[] {3});
-        lakeDeletionVectors.put("data-2.parquet", new byte[] {4});
-        assertThat(ClientRpcMessageUtils.toDeletionVectors(response))
-                .isEqualTo(
-                        new DeletionVectors(7L, 5L, 20L, new byte[] {1, 2}, lakeDeletionVectors));
+        DeletionVectors deletionVectors = ClientRpcMessageUtils.toDeletionVectors(response);
+        assertThat(deletionVectors.getLakeSnapshotId()).isEqualTo(7L);
+        assertThat(deletionVectors.getLogStartOffset()).isEqualTo(5L);
+        assertThat(deletionVectors.getLogEndOffset()).isEqualTo(20L);
+        assertThat(deletionVectors.getLogDeletionVector()).containsExactly(1, 2);
+        assertThat(deletionVectors.getLakeDeletionVectors())
+                .containsOnlyKeys("data-1.parquet", "data-2.parquet");
+        assertThat(deletionVectors.getLakeDeletionVectors().get("data-1.parquet"))
+                .containsExactly(3);
+        assertThat(deletionVectors.getLakeDeletionVectors().get("data-2.parquet"))
+                .containsExactly(4);
 
         // no log deletion vector when no log offset is masked
         assertThat(
