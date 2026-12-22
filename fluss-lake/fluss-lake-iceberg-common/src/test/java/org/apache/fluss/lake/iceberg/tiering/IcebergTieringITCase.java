@@ -262,6 +262,8 @@ class IcebergTieringITCase extends FlinkIcebergTieringTestBase {
             assertReplicaStatus(t1Bucket, 9);
 
             checkDataInIcebergPrimaryKeyTable(t1, rows);
+            assertThat(icebergCatalog.loadTable(toIceberg(t1)).refs())
+                    .doesNotContainKey("fluss-registered");
 
             // then create partitioned table and wait partitions are ready
             testPartitionedTableTiering();

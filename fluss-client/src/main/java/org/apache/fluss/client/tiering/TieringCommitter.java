@@ -45,6 +45,7 @@ import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -161,7 +162,9 @@ public class TieringCommitter<WriteResult, Committable> {
                             committable,
                             knownSnapshotId,
                             hasTieringProgress);
-            boolean hasLakeSnapshot = knownSnapshotId != null || recoveredSnapshot != null;
+            if (recoveredSnapshot != null) {
+                knownSnapshotId = recoveredSnapshot.getLakeSnapshotId();
+            }
             boolean markDoneSupported =
                     lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_PARTITION_MARK_DONE_ENABLED)
                             && lakeTieringFactory.supportsPartitionMarkDone();
@@ -169,7 +172,7 @@ public class TieringCommitter<WriteResult, Committable> {
             // alone does not create the first snapshot.
             boolean markDoneStateChanged =
                     markDoneSupported
-                            && (hasTieringProgress || hasLakeSnapshot)
+                            && (hasTieringProgress || knownSnapshotId != null)
                             && preparePartitionMarkDone(lakeCommitter, committable);
             if (!hasTieringProgress && !markDoneStateChanged) {
                 // Nothing was written, no tiered offset advanced, and no partition mark-done
@@ -197,7 +200,9 @@ public class TieringCommitter<WriteResult, Committable> {
                     lakeCommitter.commit(
                             committable,
                             new LakeCommitter.CommitContext(
-                                    snapshotProperties, tieredLogEndOffsets));
+                                    snapshotProperties,
+                                    tieredLogEndOffsets,
+                                    knownSnapshotId == null ? EMPTY_LAKE : knownSnapshotId));
             // commit to fluss
             flussTableLakeSnapshotCommitter.commit(
                     tableId,

@@ -40,6 +40,7 @@ public class IcebergCommittable implements Serializable {
 
     private final DataFileSet dataFiles;
     private final DeleteFileSet deleteFiles;
+    @Nullable private final DeleteFileSet rewrittenDeleteFiles;
 
     private final List<RewriteDataFileResult> rewriteDataFiles;
 
@@ -50,10 +51,12 @@ public class IcebergCommittable implements Serializable {
     private IcebergCommittable(
             DataFileSet dataFiles,
             DeleteFileSet deleteFiles,
+            @Nullable DeleteFileSet rewrittenDeleteFiles,
             List<RewriteDataFileResult> rewriteDataFiles,
             Map<Integer, PartitionSpec> specs) {
         this.dataFiles = dataFiles;
         this.deleteFiles = deleteFiles;
+        this.rewrittenDeleteFiles = rewrittenDeleteFiles;
         this.rewriteDataFiles = rewriteDataFiles;
         this.specs = specs;
     }
@@ -64,6 +67,11 @@ public class IcebergCommittable implements Serializable {
 
     public DeleteFileSet getDeleteFiles() {
         return deleteFiles;
+    }
+
+    /** Delete files replaced by this round. Version 1 committables had no such field. */
+    public DeleteFileSet getRewrittenDeleteFiles() {
+        return rewrittenDeleteFiles == null ? DeleteFileSet.create() : rewrittenDeleteFiles;
     }
 
     public List<RewriteDataFileResult> rewriteDataFileResults() {
@@ -86,6 +94,7 @@ public class IcebergCommittable implements Serializable {
     public static class Builder {
         private final DataFileSet dataFiles = DataFileSet.create();
         private final DeleteFileSet deleteFiles = DeleteFileSet.create();
+        private final DeleteFileSet rewrittenDeleteFiles = DeleteFileSet.create();
 
         private final List<RewriteDataFileResult> rewriteDataFileResults = new ArrayList<>();
 
@@ -101,6 +110,12 @@ public class IcebergCommittable implements Serializable {
             return this;
         }
 
+        /** Marks an existing delete file for removal from the new snapshot. */
+        public Builder addRewrittenDeleteFile(DeleteFile file) {
+            rewrittenDeleteFiles.add(file);
+            return this;
+        }
+
         public Builder addRewriteDataFileResult(RewriteDataFileResult rewriteDataFileResult) {
             this.rewriteDataFileResults.add(rewriteDataFileResult);
             return this;
@@ -112,7 +127,8 @@ public class IcebergCommittable implements Serializable {
         }
 
         public IcebergCommittable build() {
-            return new IcebergCommittable(dataFiles, deleteFiles, rewriteDataFileResults, specs);
+            return new IcebergCommittable(
+                    dataFiles, deleteFiles, rewrittenDeleteFiles, rewriteDataFileResults, specs);
         }
     }
 

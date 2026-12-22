@@ -46,6 +46,21 @@ class IcebergCommittableSerializerTest {
     }
 
     @Test
+    void testSerializeRewrittenDeleteFiles() throws Exception {
+        IcebergCommittable committable =
+                IcebergCommittable.builder()
+                        .addSpecs(TestingGoldenFiles.SPECS)
+                        .addRewrittenDeleteFile(
+                                TestingGoldenFiles.goldenWriteResult()
+                                        .getWriteResult()
+                                        .rewrittenDeleteFiles()[0])
+                        .build();
+        assertCommittableEquals(
+                serializer.deserialize(serializer.getVersion(), serializer.serialize(committable)),
+                committable);
+    }
+
+    @Test
     void testSerializeEmptyCommittable() throws Exception {
         IcebergCommittable committable =
                 IcebergCommittable.builder().addSpecs(TestingGoldenFiles.SPECS).build();

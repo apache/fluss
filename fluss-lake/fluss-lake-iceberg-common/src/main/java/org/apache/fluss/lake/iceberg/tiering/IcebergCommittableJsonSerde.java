@@ -51,6 +51,7 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.writeSpe
  *   <li>"specs": the partition specs of the table
  *   <li>"data_files": the data files to commit
  *   <li>"delete_files": the delete files to commit
+ *   <li>"rewritten_delete_files": delete files replaced by this round
  *   <li>"rewrite_results": array of the {@link RewriteDataFileResult}s to commit
  * </ul>
  *
@@ -63,6 +64,7 @@ public class IcebergCommittableJsonSerde
 
     private static final String DATA_FILES_FIELD = "data_files";
     private static final String DELETE_FILES_FIELD = "delete_files";
+    private static final String REWRITTEN_DELETE_FILES_FIELD = "rewritten_delete_files";
     private static final String REWRITE_RESULTS_FIELD = "rewrite_results";
 
     @Override
@@ -79,6 +81,11 @@ public class IcebergCommittableJsonSerde
         writeSpecs(generator, specs);
         writeContentFiles(generator, DATA_FILES_FIELD, committable.getDataFiles(), specs);
         writeContentFiles(generator, DELETE_FILES_FIELD, committable.getDeleteFiles(), specs);
+        writeContentFiles(
+                generator,
+                REWRITTEN_DELETE_FILES_FIELD,
+                committable.getRewrittenDeleteFiles(),
+                specs);
         generator.writeArrayFieldStart(REWRITE_RESULTS_FIELD);
         for (RewriteDataFileResult rewriteDataFileResult : committable.rewriteDataFileResults()) {
             writeRewriteDataFileResult(generator, rewriteDataFileResult, specs);
@@ -97,6 +104,9 @@ public class IcebergCommittableJsonSerde
         }
         for (DeleteFile deleteFile : readDeleteFiles(node, DELETE_FILES_FIELD, specs)) {
             builder.addDeleteFile(deleteFile);
+        }
+        for (DeleteFile deleteFile : readDeleteFiles(node, REWRITTEN_DELETE_FILES_FIELD, specs)) {
+            builder.addRewrittenDeleteFile(deleteFile);
         }
         for (JsonNode rewriteNode : getArrayField(node, REWRITE_RESULTS_FIELD)) {
             builder.addRewriteDataFileResult(readRewriteDataFileResult(rewriteNode, specs));

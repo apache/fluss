@@ -45,11 +45,9 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      */
     String FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY = "fluss-offsets";
 
-    /**
-     * The property key used to store the path of the position index recovery manifest of a table
-     * with deletion vectors in snapshot properties.
-     */
-    String FLUSS_LAKE_SNAP_DV_MANIFEST_PROPERTY = "fluss-dv-manifest";
+    /** Snapshot property that stores the path to the position index delta manifest. */
+    String FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY =
+            "fluss-position-index-delta-manifest";
 
     /**
      * Converts a list of write results to a committable object.
@@ -65,7 +63,7 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      *
      * <p>For a table with deletion vectors, the data and delete files must land in one lake commit,
      * on the base snapshot ({@link CommitContext#baseSnapshotId()}) or on a later one that rewrote
-     * no data file. The commit must also keep the snapshot Fluss registered last from expiring.
+     * no data file. The latest snapshot committed by Fluss must be protected from expiration.
      *
      * @param committable the committable object
      * @param context the snapshot properties and tiered log end offsets for this commit
@@ -73,7 +71,10 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      *     optionally contain distinct readable snapshot information if the physical tiered offsets
      *     do not yet represent a consistent readable state (e.g., in Paimon DV tables where the
      *     tiered log records may still in level0 which is not readable).
-     * @throws IOException if an I/O error occurs
+     * @throws LakeBaseChangedException if the base snapshot is no longer valid for this commit
+     * @throws LakeCommitRejectedException if the lake definitely rejected the commit
+     * @throws IOException for other failures. If the commit outcome is unknown, the caller must
+     *     keep the files because the lake may have already committed them.
      */
     LakeCommitResult commit(CommittableT committable, CommitContext context) throws IOException;
 

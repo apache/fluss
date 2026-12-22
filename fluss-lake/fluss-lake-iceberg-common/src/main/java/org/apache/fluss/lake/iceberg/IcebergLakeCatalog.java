@@ -37,6 +37,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.RowLevelOperationMode;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.Table;
@@ -91,6 +92,17 @@ public class IcebergLakeCatalog implements LakeCatalog {
     @VisibleForTesting
     protected Catalog getIcebergCatalog() {
         return icebergCatalog;
+    }
+
+    @Override
+    public Optional<Long> getLatestSnapshotId(TablePath tablePath) throws TableNotExistException {
+        try {
+            Table table = icebergCatalog.loadTable(toIcebergTableIdentifier(tablePath));
+            table.refresh();
+            return Optional.ofNullable(table.currentSnapshot()).map(Snapshot::snapshotId);
+        } catch (NoSuchTableException e) {
+            throw new TableNotExistException("Table " + tablePath + " does not exist.", e);
+        }
     }
 
     @Override

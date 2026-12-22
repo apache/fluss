@@ -280,6 +280,8 @@ public class TestingGoldenFiles {
             IcebergCommittable actual, IcebergCommittable expected) {
         assertContentFilesEqual(actual.getDataFiles(), expected.getDataFiles());
         assertContentFilesEqual(actual.getDeleteFiles(), expected.getDeleteFiles());
+        assertContentFilesEqual(
+                actual.getRewrittenDeleteFiles(), expected.getRewrittenDeleteFiles());
         List<RewriteDataFileResult> actualRewrites = actual.rewriteDataFileResults();
         List<RewriteDataFileResult> expectedRewrites = expected.rewriteDataFileResults();
         assertThat(actualRewrites).hasSameSizeAs(expectedRewrites);

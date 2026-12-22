@@ -17,12 +17,15 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.client.tiering.TieringCommitterInitContext;
 import org.apache.fluss.client.tiering.TieringWriterInitContext;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.committer.LakeCommitter;
+import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.iceberg.IcebergSchemaUtils;
@@ -53,7 +56,6 @@ import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.MetadataColumns;
-import org.apache.iceberg.RowDelta;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
@@ -77,7 +79,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.PrimitiveIterator;
@@ -85,6 +86,7 @@ import java.util.stream.Collectors;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY;
 import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 import static org.apache.fluss.lake.writer.WriterInitContext.UNKNOWN_SPLIT_INDEX;
@@ -96,7 +98,7 @@ import static org.apache.fluss.record.ChangeType.UPDATE_BEFORE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Exercises the writer against real Iceberg files without relying on the tiering committer. */
+/** Exercises deletion vector writes and commits against real Iceberg files. */
 class IcebergDeletionVectorWriterTest {
     private static final TablePath PATH = TablePath.of("db", "orders");
     private static final TableBucket BUCKET = new TableBucket(1L, 0);
@@ -133,7 +135,7 @@ class IcebergDeletionVectorWriterTest {
             writer.write(record(DELETE, 2, 0));
             writer.writePositionDeletes(name, positions(2, 1));
             writer.writePositionDeletes(name, positions(1));
-            WriteResult result = roundTrip(writer.complete());
+            WriteResult result = commit(writer.complete());
             assertThat(result.dataFiles()).hasSize(1);
             updated = result.dataFiles()[0];
             assertThat(updated.recordCount()).isOne();
@@ -144,7 +146,6 @@ class IcebergDeletionVectorWriterTest {
                     .isEqualTo(format == 3 ? FileFormat.PUFFIN : FileFormat.PARQUET);
             assertThat(first.recordCount()).isEqualTo(2);
             assertThat(result.referencedDataFiles()).containsExactly(original.location());
-            commit(result);
         }
         assertRows("0:0", "1:1", "3:0");
 
@@ -153,7 +154,7 @@ class IcebergDeletionVectorWriterTest {
             writer.write(record(DELETE, 1, 1));
             writer.writePositionDeletes(name, positions(0));
             writer.writePositionDeletes(fileName(updated), positions(0));
-            WriteResult result = roundTrip(writer.complete());
+            WriteResult result = commit(writer.complete());
             assertThat(result.dataFiles()).isEmpty();
             assertThat(result.deleteFiles())
                     .extracting(DeleteFile::recordCount)
@@ -163,9 +164,35 @@ class IcebergDeletionVectorWriterTest {
             assertThat(result.rewrittenDeleteFiles())
                     .extracting(DeleteFile::location)
                     .containsExactly(first.location());
-            commit(result);
         }
+        assertThat(table.snapshots()).hasSize(3);
+        assertThat(table.currentSnapshot().removedDeleteFiles(table.io()))
+                .extracting(DeleteFile::location)
+                .containsExactly(first.location());
         assertRows("3:0");
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3})
+    void testAbortKeepsThePreviousDeleteFile(int format) throws Exception {
+        createTable(format);
+        String file = fileName(appendAndCommit(1, 2));
+        try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
+            writer.writePositionDeletes(file, positions(0));
+            commit(writer.complete());
+        }
+        List<Path> original = dataFiles();
+        try (LakeWriter<IcebergWriteResult> writer = newWriter();
+                LakeCommitter<IcebergWriteResult, IcebergCommittable> committer = newCommitter()) {
+            writer.write(record(UPDATE_AFTER, 2, 1));
+            writer.writePositionDeletes(file, positions(1));
+            IcebergCommittable files =
+                    committer.toCommittable(Collections.singletonList(writer.complete()));
+            assertThat(files.getRewrittenDeleteFiles()).hasSize(1);
+            committer.abort(files);
+        }
+        assertThat(dataFiles()).containsExactlyInAnyOrderElementsOf(original);
+        assertRows("2:0");
     }
 
     @Test
@@ -188,9 +215,7 @@ class IcebergDeletionVectorWriterTest {
             // Iceberg's bucket(4, id) maps id 4 to bucket 2.
             GenericRow row = GenericRow.of(4, BinaryString.fromString("east"));
             writer.write(new GenericRecord(nextOffset++, 0L, INSERT, row));
-            WriteResult result = writer.complete().getWriteResult();
-            original = result.dataFiles()[0];
-            commit(result);
+            original = commit(writer.complete()).dataFiles()[0];
         }
 
         long base = table.currentSnapshot().snapshotId();
@@ -204,9 +229,8 @@ class IcebergDeletionVectorWriterTest {
         }
         try (LakeWriter<IcebergWriteResult> writer = newWriter(base, target, "east")) {
             writer.writePositionDeletes(name, positions(0));
-            WriteResult result = roundTrip(writer.complete());
+            WriteResult result = commit(writer.complete());
             assertThat(result.referencedDataFiles()).containsExactly(original.location());
-            commit(result);
         }
         try (CloseableIterable<Record> rows = IcebergGenerics.read(table).build()) {
             assertThat(rows).isEmpty();
@@ -242,7 +266,7 @@ class IcebergDeletionVectorWriterTest {
         assertThat(staged.getBaseSnapshotId()).isEqualTo(EMPTY_LAKE);
         assertThat(staged.getSsts()).hasSize(1);
         assertThat(staged.getFiles()).hasSize(files.length);
-        commit(result.getWriteResult());
+        commit(result);
         assertStagedPositions(staged, rowCount);
     }
 
@@ -324,7 +348,7 @@ class IcebergDeletionVectorWriterTest {
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
             writer.write(record(DELETE, 0, 0));
             writer.writePositionDeletes(name, positions(1));
-            commit(writer.complete().getWriteResult());
+            commit(writer.complete());
         }
         // Two entries fit in memory. A hundred rows force a multi-pass merge.
         memory = new WriterMemoryPool(256);
@@ -444,15 +468,14 @@ class IcebergDeletionVectorWriterTest {
                 });
     }
 
-    private DataFile appendAndCommit(int... ids) throws IOException {
+    private DataFile appendAndCommit(int... ids) throws Exception {
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
             for (int id : ids) {
                 writer.write(record(INSERT, id, 0));
             }
-            WriteResult result = writer.complete().getWriteResult();
+            WriteResult result = commit(writer.complete());
             assertThat(result.deleteFiles()).isEmpty();
             assertThat(result.dataFiles()).hasSize(1);
-            commit(result);
             return result.dataFiles()[0];
         }
     }
@@ -469,26 +492,32 @@ class IcebergDeletionVectorWriterTest {
         return new GenericRecord(nextOffset++, 0L, kind, GenericRow.of(id, value));
     }
 
-    private static WriteResult roundTrip(IcebergWriteResult result) throws IOException {
-        IcebergWriteResultSerializer serializer = new IcebergWriteResultSerializer();
-        IcebergWriteResult restored =
-                serializer.deserialize(serializer.getVersion(), serializer.serialize(result));
-        assertThat(restored.stagedBucket())
-                .usingRecursiveComparison()
-                .isEqualTo(result.stagedBucket());
-        return restored.getWriteResult();
+    private LakeCommitter<IcebergWriteResult, IcebergCommittable> newCommitter()
+            throws IOException {
+        return factory.createLakeCommitter(
+                new TieringCommitterInitContext(
+                        PATH, info, new Configuration(), new Configuration()));
     }
 
-    private void commit(WriteResult result) {
-        RowDelta delta = table.newRowDelta();
-        if (table.currentSnapshot() != null) {
-            delta.validateFromSnapshot(table.currentSnapshot().snapshotId());
+    private WriteResult commit(IcebergWriteResult written) throws Exception {
+        IcebergWriteResultSerializer serializer = new IcebergWriteResultSerializer();
+        IcebergWriteResult result =
+                serializer.deserialize(serializer.getVersion(), serializer.serialize(written));
+        StagedBucketDelta staged = result.stagedBucket();
+        assertThat(staged).usingRecursiveComparison().isEqualTo(written.stagedBucket());
+
+        CommitContext context =
+                new CommitContext(
+                        Collections.singletonMap(
+                                FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY,
+                                "manifest-" + staged.getStageId()),
+                        Collections.emptyMap(),
+                        staged.getBaseSnapshotId());
+        try (LakeCommitter<IcebergWriteResult, IcebergCommittable> committer = newCommitter()) {
+            committer.commit(committer.toCommittable(Collections.singletonList(result)), context);
         }
-        Arrays.stream(result.dataFiles()).forEach(delta::addRows);
-        Arrays.stream(result.deleteFiles()).forEach(delta::addDeletes);
-        Arrays.stream(result.rewrittenDeleteFiles()).forEach(delta::removeDeletes);
-        delta.commit();
         table.refresh();
+        return result.getWriteResult();
     }
 
     private List<Path> dataFiles() throws IOException {
