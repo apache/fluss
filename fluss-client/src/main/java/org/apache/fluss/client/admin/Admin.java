@@ -42,6 +42,7 @@ import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidReplicationFactorException;
+import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
@@ -485,7 +486,7 @@ public interface Admin extends AutoCloseable {
     }
 
     /**
-     * Create a new partition for a partitioned table.
+     * Create a new partition using the table's default bucket count.
      *
      * <p>The following exceptions can be anticipated when calling {@code get()} on returned future.
      *
@@ -509,6 +510,28 @@ public interface Admin extends AutoCloseable {
      */
     CompletableFuture<Void> createPartition(
             TablePath tablePath, PartitionSpec partitionSpec, boolean ignoreIfExists);
+
+    /**
+     * Create a partition with a fixed bucket count without changing the table default. This
+     * requires both WRITE and ALTER permissions, even if the count matches the default.
+     *
+     * <p>The same errors as for {@link #createPartition(TablePath, PartitionSpec, boolean)} apply.
+     * The future also fails with {@link InvalidRequestException} if the count is less than one or
+     * the table cannot support a different count, or {@link UnsupportedVersionException} if the
+     * server does not support explicit counts. The server validates the range even when ignoring an
+     * existing partition.
+     *
+     * @param tablePath The path of the partitioned table.
+     * @param partitionSpec The partition spec to add.
+     * @param bucketCount The number of buckets, from 1 to {@link ConfigOptions#MAX_BUCKET_NUM}.
+     * @param ignoreIfExists Whether to leave an existing partition unchanged instead of failing.
+     * @see #createPartition(TablePath, PartitionSpec, boolean)
+     */
+    CompletableFuture<Void> createPartition(
+            TablePath tablePath,
+            PartitionSpec partitionSpec,
+            int bucketCount,
+            boolean ignoreIfExists);
 
     /**
      * Drop a partition from a partitioned table.

@@ -19,6 +19,8 @@ package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
+import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
@@ -317,6 +319,49 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                     prevIndex = index;
                 }
             }
+        }
+    }
+
+    @Test
+    void testBucketShuffleWithPartitionBucketCounts() throws Exception {
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + scopedSinkTest
+                        + " (id INT NOT NULL, pt STRING) PARTITIONED BY (pt) "
+                        + "WITH ('bucket.num' = '2', 'bucket.key' = 'id', 'sink.distribution-mode' = 'bucket')");
+        tEnv.executeSql(
+                "ALTER TABLE "
+                        + scopedSinkTest
+                        + " ADD PARTITION (pt = 'large') WITH ('bucket.num' = '4')"
+                        + " PARTITION (pt = 'small') WITH ('bucket.num' = '1')");
+
+        // With four buckets, INT key 2 hashes to bucket 2 and keys 3 and 9 hash to bucket 3.
+        String insert =
+                "INSERT INTO "
+                        + scopedSinkTest
+                        + " VALUES (2, 'large'), (2, 'small'), (3, 'large'), (3, 'small'), (9, 'large')";
+        assertThat(tEnv.explainSql(insert, ExplainDetail.JSON_EXECUTION_PLAN))
+                .contains("\"ship_strategy\" : \"BUCKET\"");
+        tEnv.executeSql(insert).await();
+
+        TablePath path = TablePath.of(DEFAULT_DB, scopedSinkTest);
+        try (Connection conn =
+                ConnectionFactory.createConnection(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            Admin admin = conn.getAdmin();
+            OffsetSpec latest = new OffsetSpec.LatestSpec();
+            assertThat(
+                            admin.listOffsets(path, "large", Arrays.asList(0, 1, 2, 3), latest)
+                                    .all()
+                                    .get(30, TimeUnit.SECONDS))
+                    .containsEntry(0, 0L)
+                    .containsEntry(1, 0L)
+                    .containsEntry(2, 1L)
+                    .containsEntry(3, 2L);
+            assertThat(
+                            admin.listOffsets(path, "small", Collections.singletonList(0), latest)
+                                    .bucketResult(0)
+                                    .get(30, TimeUnit.SECONDS))
+                    .isEqualTo(2L);
         }
     }
 

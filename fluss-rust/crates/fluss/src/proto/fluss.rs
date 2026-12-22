@@ -939,6 +939,8 @@ pub struct CreatePartitionRequest {
     pub partition_spec: PbPartitionSpec,
     #[prost(bool, required, tag = "3")]
     pub ignore_if_not_exists: bool,
+    #[prost(int32, optional, tag = "4")]
+    pub bucket_count: ::core::option::Option<i32>,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct CreatePartitionResponse {}

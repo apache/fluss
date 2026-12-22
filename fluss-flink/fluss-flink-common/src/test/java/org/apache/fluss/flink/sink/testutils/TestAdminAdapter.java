@@ -218,6 +218,15 @@ public class TestAdminAdapter implements Admin {
     }
 
     @Override
+    public CompletableFuture<Void> createPartition(
+            TablePath tablePath,
+            PartitionSpec partitionSpec,
+            int bucketCount,
+            boolean ignoreIfExists) {
+        throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");
+    }
+
+    @Override
     public CompletableFuture<Void> dropPartition(
             TablePath tablePath, PartitionSpec partitionSpec, boolean ignoreIfNotExists) {
         throw new UnsupportedOperationException("Not implemented in TestAdminAdapter");

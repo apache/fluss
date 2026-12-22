@@ -93,7 +93,7 @@ public enum ApiKeys {
     PREFIX_LOOKUP(1034, 0, 2, PUBLIC),
 
     GET_DATABASE_INFO(1035, 0, 0, PUBLIC),
-    CREATE_PARTITION(1036, 0, 0, PUBLIC),
+    CREATE_PARTITION(1036, 0, 1, PUBLIC),
     DROP_PARTITION(1037, 0, 0, PUBLIC),
     AUTHENTICATE(1038, 0, 0, PUBLIC),
     CREATE_ACLS(1039, 0, 0, PUBLIC),
@@ -158,6 +158,9 @@ public enum ApiKeys {
 
     /** First CREATE_TABLE version supporting sequence groups. */
     public static final short CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION = 2;
+
+    /** First CREATE_PARTITION version supporting an explicit bucket count. */
+    public static final short CREATE_PARTITION_BUCKET_COUNT_MIN_VERSION = 1;
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;

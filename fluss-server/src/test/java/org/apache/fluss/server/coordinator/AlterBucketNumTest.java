@@ -238,11 +238,16 @@ class AlterBucketNumTest {
         assertThat(mm.getTable(tablePath).getNumBuckets()).isEqualTo(newBucketCount);
     }
 
-    /** Builds a metadata manager with the catalog under test, independently of plugin discovery. */
     private static MetadataManager buildMetadataManagerWithLakeCatalog(LakeCatalog catalog) {
+        return buildMetadataManagerWithLakeCatalog(catalog, DataLakeFormat.PAIMON);
+    }
+
+    /** Builds a metadata manager with the catalog under test, independently of plugin discovery. */
+    private static MetadataManager buildMetadataManagerWithLakeCatalog(
+            LakeCatalog catalog, DataLakeFormat format) {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.DATALAKE_ENABLED, true);
-        conf.set(ConfigOptions.DATALAKE_FORMAT, DataLakeFormat.PAIMON);
+        conf.set(ConfigOptions.DATALAKE_FORMAT, format);
 
         LakeCatalogDynamicLoader.LakeCatalogContainer container =
                 new LakeCatalogDynamicLoader.LakeCatalogContainer(conf, null, false) {
@@ -333,7 +338,7 @@ class AlterBucketNumTest {
 
         @Override
         public void alterTable(
-                TablePath tablePath, java.util.List<TableChange> tableChanges, Context context) {
+                TablePath tablePath, List<TableChange> tableChanges, Context context) {
             for (TableChange change : tableChanges) {
                 if (change instanceof TableChange.ModifyBucketCount) {
                     attempts.incrementAndGet();
@@ -390,6 +395,48 @@ class AlterBucketNumTest {
                 zookeeperClient.getPartition(tablePath, "2024-01");
         assertThat(partition).isPresent();
         assertThat(partition.get().getBucketCount()).isEqualTo(originalBucketCount);
+    }
+
+    @Test
+    void testEnableLakeAfterRescaleUsesBackfilledFormat() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DB, "test_backfill_lake_format_after_rescale");
+        // A legacy log table without bucket keys can enable tiering after the cluster gains
+        // a lake catalog. The table does not yet carry its own lake format.
+        metadataManager.createTable(path, remoteDataDir, partitionedLogTable(3), null, false);
+        alterBucketNum(metadataManager, path, 4);
+
+        MetadataManager iceberg =
+                buildMetadataManagerWithLakeCatalog(
+                        new CountingLakeCatalog(false), DataLakeFormat.ICEBERG);
+        AtomicInteger beforeUpdates = new AtomicInteger();
+        assertThatThrownBy(() -> enableDataLake(iceberg, path, beforeUpdates))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("Only Paimon");
+        assertThat(beforeUpdates).hasValue(0);
+        assertThat(iceberg.getTable(path).getTableConfig().isDataLakeEnabled()).isFalse();
+
+        MetadataManager paimon =
+                buildMetadataManagerWithLakeCatalog(new CountingLakeCatalog(false));
+        enableDataLake(paimon, path, beforeUpdates);
+        assertThat(beforeUpdates).hasValue(1);
+        assertThat(paimon.getTable(path).getTableConfig().getDataLakeFormat())
+                .contains(DataLakeFormat.PAIMON);
+    }
+
+    private static void enableDataLake(
+            MetadataManager manager, TablePath path, AtomicInteger beforeUpdates) {
+        String key = ConfigOptions.TABLE_DATALAKE_ENABLED.key();
+        TablePropertyChanges.Builder builder = TablePropertyChanges.builder();
+        builder.setTableProperty(key, "true");
+        manager.alterTableProperties(
+                path,
+                Collections.singletonList(TableChange.set(key, "true")),
+                builder.build(),
+                false,
+                null,
+                (currentTable, updatedTable) -> beforeUpdates.incrementAndGet(),
+                (currentTable, updatedTable) -> {},
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
     }
 
     @Test
