@@ -2384,11 +2384,6 @@ mod tests {
                 ReadContextResolver::new(2, local, remote, Some(fields.clone()))
                     .with_fixed_schema(target.get_schema()),
             );
-            // The same resolver must keep server-projected responses on the initial context.
-            assert!(Arc::ptr_eq(
-                &resolver.resolve(0, false).unwrap(),
-                &resolver.resolve(2, false).unwrap()
-            ));
             let directory = tempfile::tempdir()?;
             let path = directory.path().join("remote.log");
             std::fs::write(&path, &data)?;
@@ -2469,8 +2464,10 @@ mod tests {
             assert!(fetch.is_consumed(), "projected fetch did not finish");
             assert_eq!(offsets, vec![1, 2, 3, 4, 5]);
             assert_eq!(fetch.next_fetch_offset(), 6);
-            if fields == [0] {
-                // An old server-projected batch must still decode after remote contexts are cached.
+            // For both projections the server sends only id from the oldest batch.
+            // Reuse the resolver populated by the remote read above.
+            if fields == [0] || fields == [2, 0] {
+                let id = fields.len() - 1;
                 let length = i32::from_le_bytes(
                     data[LENGTH_OFFSET..LENGTH_OFFSET + LENGTH_LENGTH]
                         .try_into()
@@ -2490,10 +2487,13 @@ mod tests {
                     let batches = expect_data(local_fetch.fetch_batches(1)?);
                     assert_eq!(batches[0].batch.schema(), output_schema);
                     assert_eq!(batches[0].batch.num_rows(), 2);
+                    if id == 1 {
+                        assert_eq!(batches[0].batch.column(0).null_count(), 2);
+                    }
                     assert_eq!(
                         batches[0]
                             .batch
-                            .column(0)
+                            .column(id)
                             .as_any()
                             .downcast_ref::<Int32Array>()
                             .unwrap()
@@ -2504,8 +2504,11 @@ mod tests {
                 } else {
                     let records = expect_data(local_fetch.fetch_records(2)?);
                     assert_eq!(records.len(), 2);
-                    assert_eq!(records[0].row.get_int(0)?, 0);
-                    assert_eq!(records[1].row.get_int(0)?, 10);
+                    if id == 1 {
+                        assert!(records[0].row.is_null_at(0)?);
+                    }
+                    assert_eq!(records[0].row.get_int(id)?, 0);
+                    assert_eq!(records[1].row.get_int(id)?, 10);
                 }
             }
         }

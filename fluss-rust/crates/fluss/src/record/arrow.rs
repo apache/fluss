@@ -1315,6 +1315,32 @@ impl ReadContext {
         self.row_type.clone()
     }
 
+    /// FileLogProjection sends only positions present at write time, in storage
+    /// order. Convert the ID-based mapping to indexes in that smaller batch.
+    pub(crate) fn with_server_projection(
+        mut self,
+        target: SchemaRef,
+        positions: &[usize],
+        mapping: &[i32],
+    ) -> Result<Self> {
+        let width = self.decode_plan.schema.fields().len();
+        let mut stored: Vec<_> = positions.iter().copied().filter(|&i| i < width).collect();
+        stored.sort_unstable();
+        stored.dedup();
+        let mut alignment = mapping.to_vec();
+        for index in &mut alignment {
+            if *index != UNEXIST_MAPPING {
+                *index = stored.binary_search(&(*index as usize)).map_err(|_| {
+                    Error::RowConvertError {
+                        message: format!("Server projection omitted source column {index}"),
+                    }
+                })? as i32;
+            }
+        }
+        self.decode_plan.schema = Self::project_schema(self.decode_plan.schema, &stored)?;
+        Ok(self.with_target_schema_alignment(target, alignment.into(), false))
+    }
+
     pub(crate) fn with_target_schema_alignment(
         mut self,
         target_schema: SchemaRef,
@@ -2636,6 +2662,27 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn server_projection_preserves_rows_when_only_added_columns_are_requested() -> Result<()> {
+        let source = RowType::with_data_types(vec![DataTypes::int()]);
+        let output = Arc::new(RowType::with_data_types(vec![DataTypes::string()]));
+        let target = to_arrow_schema(&output)?;
+        let context = ReadContext::new(to_arrow_schema(&source)?, output, false)
+            .with_server_projection(target.clone(), &[1], &[UNEXIST_MAPPING])?;
+
+        // A nonempty projection can leave a historical batch with no stored columns.
+        let batch = RecordBatch::try_new_with_options(
+            Arc::new(arrow_schema::Schema::empty()),
+            vec![],
+            &arrow::array::RecordBatchOptions::new().with_row_count(Some(2)),
+        )?;
+        let decoded = context.record_batch(encode_projection_batch(&batch, None)?)?;
+        assert_eq!(decoded.schema(), target);
+        assert_eq!(decoded.num_rows(), 2);
+        assert_eq!(decoded.column(0).null_count(), 2);
         Ok(())
     }
 
