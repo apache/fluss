@@ -824,6 +824,7 @@ struct NamedGetters {
     std::pair<const uint8_t*, size_t> GetBytes(const std::string& n) const {
         return Self().GetBytes(Self().Resolve(n));
     }
+    auto GetVariant(const std::string& n) const { return Self().GetVariant(Self().Resolve(n)); }
     fluss::Date GetDate(const std::string& n) const { return Self().GetDate(Self().Resolve(n)); }
     fluss::Time GetTime(const std::string& n) const { return Self().GetTime(Self().Resolve(n)); }
     fluss::Timestamp GetTimestamp(const std::string& n) const {
@@ -862,6 +863,32 @@ struct PrefixData {
 };
 }  // namespace detail
 
+struct Variant;
+
+/// Borrowed Parquet Variant bytes. Both fields are binary and may contain zero bytes.
+struct VariantView {
+    std::string_view metadata;
+    std::string_view value;
+
+    /// Return an owned child. A missing key or a non-object yields std::nullopt;
+    /// a JSON null is a present value. Invalid encodings throw.
+    std::optional<Variant> GetField(std::string_view name) const;
+    /// Non-arrays and out-of-bounds indices yield std::nullopt.
+    std::optional<Variant> GetElement(size_t index) const;
+    /// Serialize a complete Variant; throws for an invalid encoding.
+    std::string ToJson() const;
+};
+
+/// An owned Parquet Variant. Use IsNull on the row for SQL NULL.
+struct Variant {
+    std::string metadata;
+    std::string value;
+
+    VariantView View() const& { return {metadata, value}; }
+    VariantView View() const&& = delete;
+    std::string ToJson() const { return View().ToJson(); }
+};
+
 /// One recursive handle for reading a complex (ARRAY / MAP / ROW) column value.
 /// `Navigate` with At/KeyAt/ValueAt/Field — each returns a child `Value`; read a
 /// leaf with the Get* methods (no index — the handle points at one value).
@@ -886,6 +913,9 @@ class Value {
     double GetFloat64() const;
     std::string GetString() const;
     std::vector<uint8_t> GetBytes() const;
+    /// Borrows both buffers from this Value. Check IsNull() for SQL NULL first.
+    VariantView GetVariant() const&;
+    VariantView GetVariant() const&& = delete;
     fluss::Date GetDate() const;
     fluss::Time GetTime() const;
     fluss::Timestamp GetTimestamp() const;
@@ -1154,6 +1184,9 @@ class RowView : public detail::NamedGetters<RowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows from the scan data retained by this row. Check IsNull first;
+    /// JSON null is a valid encoded value. Throws on SQL NULL or a type mismatch.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1173,6 +1206,7 @@ class RowView : public detail::NamedGetters<RowView> {
     using detail::NamedGetters<RowView>::GetFloat64;
     using detail::NamedGetters<RowView>::GetString;
     using detail::NamedGetters<RowView>::GetBytes;
+    using detail::NamedGetters<RowView>::GetVariant;
     using detail::NamedGetters<RowView>::GetDate;
     using detail::NamedGetters<RowView>::GetTime;
     using detail::NamedGetters<RowView>::GetTimestamp;
@@ -1213,6 +1247,8 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1232,6 +1268,7 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     using detail::NamedGetters<PrefixRowView>::GetFloat64;
     using detail::NamedGetters<PrefixRowView>::GetString;
     using detail::NamedGetters<PrefixRowView>::GetBytes;
+    using detail::NamedGetters<PrefixRowView>::GetVariant;
     using detail::NamedGetters<PrefixRowView>::GetDate;
     using detail::NamedGetters<PrefixRowView>::GetTime;
     using detail::NamedGetters<PrefixRowView>::GetTimestamp;
@@ -1652,6 +1689,8 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1671,6 +1710,7 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     using detail::NamedGetters<LookupResult>::GetFloat64;
     using detail::NamedGetters<LookupResult>::GetString;
     using detail::NamedGetters<LookupResult>::GetBytes;
+    using detail::NamedGetters<LookupResult>::GetVariant;
     using detail::NamedGetters<LookupResult>::GetDate;
     using detail::NamedGetters<LookupResult>::GetTime;
     using detail::NamedGetters<LookupResult>::GetTimestamp;

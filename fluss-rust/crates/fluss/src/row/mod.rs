@@ -24,7 +24,7 @@ pub mod view;
 
 pub(crate) mod datum;
 mod decimal;
-mod variant;
+pub(crate) mod variant;
 
 pub(crate) mod aligned;
 pub mod binary;

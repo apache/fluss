@@ -16,6 +16,7 @@ sidebar_position: 3
 | `DataType::Double()`       | 64-bit floating point                                          |
 | `DataType::String()`       | UTF-8 string                                                   |
 | `DataType::Bytes()`        | Binary data                                                    |
+| `DataType::Variant()`      | Semi-structured value (read only)                              |
 | `DataType::Date()`         | Date (days since epoch)                                        |
 | `DataType::Time()`         | Time (milliseconds since midnight)                             |
 | `DataType::Timestamp()`    | Timestamp without timezone (default precision 6, microseconds) |
@@ -308,6 +309,23 @@ int32_t first_seq = rows.At(0).Field("seq").GetInt32();
 `GetValue` works the same on `RowView` (scan), `LookupResult`, and
 `PrefixRowView`. A typed `Get*()` on a null or wrong-typed value throws.
 
+### Reading VARIANT columns
+
+The C++ SDK reads complete `VARIANT` values from Arrow logs, including
+shredded batches, and from COMPACTED primary-key values. Arrow batch scans
+return `arrow.parquet.variant` structs. COMPACTED logs and writes to tables
+with `VARIANT` columns are not yet supported.
+
+```cpp
+if (!row.IsNull("payload")) {
+    auto payload = row.GetVariant("payload");
+    auto city = payload.GetField("city");
+    if (city) {
+        std::cout << city->ToJson() << std::endl;
+    }
+}
+```
+
 ## TypeId Enum
 
 `TinyInt` and `SmallInt` values are widened to `int32_t` on read.
@@ -323,6 +341,7 @@ int32_t first_seq = rows.At(0).Field("seq").GetInt32();
 | `Double`        | `double`                                    | `GetFloat64(idx)`         |
 | `String`        | `std::string_view`                          | `GetString(idx)`          |
 | `Bytes`         | `std::pair<const uint8_t*, size_t>`         | `GetBytes(idx)`           |
+| `Variant`       | `VariantView`                               | `GetVariant(idx)`         |
 | `Date`          | `Date`                                      | `GetDate(idx)`            |
 | `Time`          | `Time`                                      | `GetTime(idx)`            |
 | `Timestamp`     | `Timestamp`                                 | `GetTimestamp(idx)`       |

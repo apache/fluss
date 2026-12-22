@@ -64,9 +64,9 @@ let row = GenericRow::from_data(data);
 
 ## VARIANT
 
-The Rust SDK reads complete `VARIANT` values from unshredded Arrow logs,
-COMPACTED primary-key values and Paimon snapshots. It does not yet support
-shredded Fluss log batches, COMPACTED logs or writing to tables with `VARIANT` columns.
+The Rust SDK reads complete `VARIANT` values from Arrow logs (including
+shredded batches), COMPACTED primary-key values and Paimon snapshots.
+COMPACTED logs and writes to tables with `VARIANT` columns are not yet supported.
 
 Check `row.is_null_at(idx)?` for SQL NULL. Otherwise, read the value with
 `let value = row.get_variant(idx)?;` and check `value.is_null()` for JSON `null`.

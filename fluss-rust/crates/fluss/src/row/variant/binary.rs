@@ -57,7 +57,7 @@ fn truncated() -> crate::error::Error {
     invalid("Truncated VARIANT container")
 }
 
-pub(super) struct Container<'a> {
+pub(crate) struct Container<'a> {
     ids: &'a [u8],
     id_width: usize,
     offsets: &'a [u8],
@@ -126,7 +126,7 @@ impl<'a> Container<'a> {
         Ok(Some(array.payload.get(range).ok_or_else(truncated)?))
     }
 
-    fn new(bytes: &'a [u8]) -> Result<Self> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self> {
         let mut result = Self::parse_header(bytes)?;
         let count = result.len();
         if result.offset(0) != 0 || (0..count).any(|i| result.offset(i) >= result.offset(i + 1)) {
@@ -161,15 +161,15 @@ impl<'a> Container<'a> {
         self.id_width != 0
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         self.offsets.len() / self.width - 1
     }
 
-    fn id(&self, i: usize) -> u32 {
+    pub(crate) fn id(&self, i: usize) -> u32 {
         uint(&self.ids[i * self.id_width..(i + 1) * self.id_width]) as u32
     }
 
-    fn name<'m>(&self, md: &VariantMetadata<'m>, i: usize) -> Result<&'m str> {
+    pub(crate) fn name<'m>(&self, md: &VariantMetadata<'m>, i: usize) -> Result<&'m str> {
         Ok(md.get(self.id(i) as usize)?)
     }
 
@@ -194,7 +194,7 @@ impl<'a> Container<'a> {
         Ok(None)
     }
 
-    fn child(&self, i: usize) -> &'a [u8] {
+    pub(crate) fn child(&self, i: usize) -> &'a [u8] {
         let end = self
             .ends
             .as_ref()

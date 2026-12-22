@@ -576,6 +576,37 @@ Value& Value::operator=(Value&& other) noexcept {
         if (!inner_) throw std::logic_error("Value: not available (moved-from)");      \
     } while (0)
 
+static ffi::FfiVariantView ffi_variant(VariantView v) {
+    return {{reinterpret_cast<const uint8_t*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const uint8_t*>(v.value.data()), v.value.size()}};
+}
+
+static Variant owned_variant(const ffi::FfiVariant& v) {
+    return {{reinterpret_cast<const char*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const char*>(v.value.data()), v.value.size()}};
+}
+
+std::optional<Variant> VariantView::GetField(std::string_view name) const {
+    auto child = ffi::variant_field(ffi_variant(*this), rust::Str(name.data(), name.size()));
+    if (child.value.empty()) return std::nullopt;
+    return owned_variant(child);
+}
+
+std::optional<Variant> VariantView::GetElement(size_t index) const {
+    auto child = ffi::variant_element(ffi_variant(*this), index);
+    if (child.value.empty()) return std::nullopt;
+    return owned_variant(child);
+}
+
+std::string VariantView::ToJson() const {
+    return std::string(ffi::variant_to_json(ffi_variant(*this)));
+}
+
+static VariantView variant_view(const ffi::FfiVariantView& v) {
+    return {{reinterpret_cast<const char*>(v.metadata.data()), v.metadata.size()},
+            {reinterpret_cast<const char*>(v.value.data()), v.value.size()}};
+}
+
 TypeId Value::Type() const noexcept {
     assert(inner_ && "Value::Type called on moved-from instance");
     return static_cast<TypeId>(inner_->v_type());
@@ -594,6 +625,10 @@ std::vector<uint8_t> Value::GetBytes() const {
     CHECK_VALUE();
     auto rv = inner_->v_get_bytes();
     return {rv.data(), rv.data() + rv.size()};
+}
+VariantView Value::GetVariant() const& {
+    CHECK_VALUE();
+    return variant_view(inner_->v_get_variant());
 }
 fluss::Date Value::GetDate() const { CHECK_VALUE(); return fluss::Date{inner_->v_get_date_days()}; }
 fluss::Time Value::GetTime() const {
@@ -842,6 +877,11 @@ std::pair<const uint8_t*, size_t> RowView::GetBytes(size_t idx) const {
     return {bytes.data(), bytes.size()};
 }
 
+VariantView RowView::GetVariant(size_t idx) const {
+    CHECK_DATA("RowView");
+    return variant_view(data_->raw->sv_get_variant(bucket_idx_, rec_idx_, idx));
+}
+
 Date RowView::GetDate(size_t idx) const {
     CHECK_DATA("RowView");
     return Date{data_->raw->sv_get_date_days(bucket_idx_, rec_idx_, idx)};
@@ -919,6 +959,10 @@ std::pair<const uint8_t*, size_t> PrefixRowView::GetBytes(size_t idx) const {
     CHECK_DATA("PrefixRowView");
     auto bytes = data_->raw->plv_get_bytes(rec_idx_, idx);
     return {bytes.data(), bytes.size()};
+}
+VariantView PrefixRowView::GetVariant(size_t idx) const {
+    CHECK_DATA("PrefixRowView");
+    return variant_view(data_->raw->plv_get_variant(rec_idx_, idx));
 }
 Date PrefixRowView::GetDate(size_t idx) const {
     CHECK_DATA("PrefixRowView");
@@ -1139,6 +1183,11 @@ std::pair<const uint8_t*, size_t> LookupResult::GetBytes(size_t idx) const {
     CHECK_INNER("LookupResult");
     auto bytes = inner_->lv_get_bytes(idx);
     return {bytes.data(), bytes.size()};
+}
+
+VariantView LookupResult::GetVariant(size_t idx) const {
+    CHECK_INNER("LookupResult");
+    return variant_view(inner_->lv_get_variant(idx));
 }
 
 Date LookupResult::GetDate(size_t idx) const {
