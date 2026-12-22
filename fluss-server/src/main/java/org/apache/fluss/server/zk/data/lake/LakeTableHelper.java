@@ -352,6 +352,9 @@ public class LakeTableHelper {
          * so those files stay.
          */
         private void discardUnusedOffsets() {
+            if (dropped.isEmpty()) {
+                return;
+            }
             // TODO: deleting the position index deltas and checkpoints that no kept snapshot needs
             // comes with the trim of the registered history, #5310.
             Set<FsPath> retainedOffsetFilePaths = new HashSet<>();
