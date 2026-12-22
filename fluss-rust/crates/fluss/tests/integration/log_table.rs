@@ -1970,6 +1970,54 @@ mod table_test {
                 vec![(0, old_id, old_columns), (2, new_id, 3)],
                 "fixed_schema={fixed_schema}"
             );
+
+            // Before #4927 the server rejected projections that included a newly added column.
+            if server_predates_1_0() || fluss_test_cluster::fluss_version() == "1.0.0" {
+                continue;
+            }
+
+            // The server projects [name] from the old batch and [name, age] from the new one.
+            let projected = || {
+                table_v2
+                    .new_scan()
+                    .with_fixed_schema(fixed_schema)
+                    .project_by_name(&["age", "name"])
+                    .unwrap()
+            };
+            let scanner = projected().create_log_scanner().unwrap();
+            scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+            let rows =
+                poll_until_count(3, DEFAULT_POLL_TIMEOUT, Duration::from_secs(1), async |d| {
+                    scanner.poll(d).await.unwrap().into_iter().collect()
+                })
+                .await;
+            let expected = [(None, "a"), (None, "b"), (Some(30), "c")];
+            assert_eq!(rows.len(), expected.len());
+            for (record, (age, name)) in rows.iter().zip(expected) {
+                let row = record.row();
+                assert_eq!(
+                    (!row.is_null_at(0).unwrap()).then(|| row.get_int(0).unwrap()),
+                    age
+                );
+                assert_eq!(row.get_string(1).unwrap(), name);
+            }
+
+            let scanner = projected().create_record_batch_log_scanner().unwrap();
+            scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+            let batches = collect_batches(&scanner, 3).await;
+            let batch = arrow::compute::concat_batches(
+                &batches[0].batch().schema(),
+                batches.iter().map(ScanBatch::batch),
+            )
+            .unwrap();
+            assert_eq!(
+                batch,
+                record_batch!(
+                    ("age", Int32, [None, None, Some(30)]),
+                    ("name", Utf8, ["a", "b", "c"])
+                )
+                .unwrap()
+            );
         }
 
         admin.drop_table(&table_path, false).await.unwrap();
