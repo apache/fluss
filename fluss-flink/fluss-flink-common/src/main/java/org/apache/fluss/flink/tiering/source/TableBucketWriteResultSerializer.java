@@ -37,7 +37,8 @@ import java.io.IOException;
  *       persisted; the write result was deserialized with this serializer's version instead.
  *   <li><b>Version 2 (Current):</b> Persists the version of the lake write result serializer before
  *       the write result bytes and passes it to the lake serializer on deserialization, so that
- *       lake formats can evolve their write result format independently.
+ *       lake formats can evolve their write result format independently. Also persists why the
+ *       bucket's split failed, if it did.
  * </ul>
  */
 public class TableBucketWriteResultSerializer<WriteResult>

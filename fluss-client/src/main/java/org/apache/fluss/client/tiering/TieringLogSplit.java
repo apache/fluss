@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.tiering;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -34,21 +35,7 @@ public class TieringLogSplit extends TieringSplit {
     private final long startingOffset;
     private final long stoppingOffset;
 
-    public TieringLogSplit(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long startingOffset,
-            long stoppingOffset) {
-        this(
-                tablePath,
-                tableBucket,
-                partitionName,
-                startingOffset,
-                stoppingOffset,
-                UNKNOWN_NUMBER_OF_SPLITS);
-    }
-
+    @VisibleForTesting
     public TieringLogSplit(
             TablePath tablePath,
             TableBucket tableBucket,
@@ -64,28 +51,6 @@ public class TieringLogSplit extends TieringSplit {
                 stoppingOffset,
                 numberOfSplits,
                 false);
-    }
-
-    public TieringLogSplit(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            long startingOffset,
-            long stoppingOffset,
-            int numberOfSplits,
-            int splitIndex,
-            long tieringRoundTimestamp) {
-        this(
-                tablePath,
-                tableBucket,
-                partitionName,
-                startingOffset,
-                stoppingOffset,
-                numberOfSplits,
-                false,
-                splitIndex,
-                tieringRoundTimestamp,
-                NO_LAKE_SNAPSHOT_ID);
     }
 
     public TieringLogSplit(

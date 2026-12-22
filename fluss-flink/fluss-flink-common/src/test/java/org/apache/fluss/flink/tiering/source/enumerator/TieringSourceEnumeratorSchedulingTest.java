@@ -83,7 +83,8 @@ class TieringSourceEnumeratorSchedulingTest {
                                         new TableBucket(1, bucket),
                                         null,
                                         0,
-                                        1)));
+                                        1,
+                                        4)));
             }
             fixture.enumerator.addSplitsBack(splits.subList(0, 2), 0);
             // Returned splits join the tail of the remaining queue.
@@ -360,7 +361,7 @@ class TieringSourceEnumeratorSchedulingTest {
 
     private static TieringSplit splitFor(TableInfo table) {
         return new TieringLogSplit(
-                table.getTablePath(), new TableBucket(table.getTableId(), 0), null, 0, 1);
+                table.getTablePath(), new TableBucket(table.getTableId(), 0), null, 0, 1, 1);
     }
 
     private static class Fixture implements AutoCloseable {

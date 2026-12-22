@@ -19,6 +19,7 @@
 package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;

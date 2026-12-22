@@ -55,6 +55,8 @@ public final class DeletionVectors {
      * Creates the deletion vectors of a bucket.
      *
      * @param lakeSnapshotId the lake snapshot they are on, -1 for the empty lake
+     * @param logStartOffset the first log offset they cover
+     * @param logEndOffset the log offset they cover up to, exclusive
      * @param logDeletionVector the log deletion vector, or null if it holds no offsets
      * @param lakeDeletionVectors the lake deletion vectors, by the name of their data file
      */

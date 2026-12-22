@@ -80,7 +80,8 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.function.Function;
 
-import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
+import static org.apache.fluss.client.tiering.TableBucketWriteResult.UNKNOWN_BUCKET_OFFSET;
+import static org.apache.fluss.client.tiering.TableBucketWriteResult.UNKNOWN_BUCKET_TIMESTAMP;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -93,17 +94,8 @@ public class TieringSplitReader<WriteResult>
 
     public static final Duration DEFAULT_POLL_TIMEOUT = Duration.ofMillis(10_000L);
 
-    // unknown bucket timestamp for empty split or snapshot split
-    private static final long UNKNOWN_BUCKET_TIMESTAMP = -1;
-
-    // unknown bucket offset for empty split or snapshot split
-    private static final long UNKNOWN_BUCKET_OFFSET = -1;
-
     // the heap the lake writers of a table with deletion vectors share
     @VisibleForTesting static final long DELETION_VECTORS_MEMORY_BYTES = 128L << 20;
-
-    // a write result carries its failure reason as a string of at most 64 KB
-    private static final int MAX_FAILURE_REASON_LENGTH = 8192;
 
     private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
 
@@ -239,7 +231,7 @@ public class TieringSplitReader<WriteResult>
             LOG.info("Split {} is finished", currentSnapshotSplit.splitId());
             return finishCurrentSnapshotSplit();
         } else {
-            return forSnapshotSplitRecords(currentSnapshotSplit.getTableBucket(), recordIterator);
+            return forSnapshotSplitRecords(recordIterator);
         }
     }
 
@@ -253,13 +245,21 @@ public class TieringSplitReader<WriteResult>
         TieringLogSplit split = checkNotNull(currentDeletionVectorSplitHandler).split();
         TableBucketWriteResult<WriteResult> writeResult;
         try {
-            writeResult = readDeletionVectorSplit(currentDeletionVectorSplitHandler);
+            writeResult = tryProcessDeletionVectorSplit(currentDeletionVectorSplitHandler);
         } catch (IOException | RuntimeException e) {
             if (Thread.currentThread().isInterrupted()) {
                 // the reader is closing
                 throw e;
             }
-            writeResult = toFailedWriteResult(split, e);
+            LOG.warn(
+                    "Split {} failed, table {} will be tiered again.",
+                    split.splitId(),
+                    split.getTablePath(),
+                    e);
+            IOUtils.closeQuietly(
+                    lakeWriters.remove(split.getTableBucket()),
+                    "lake writer for bucket " + split.getTableBucket());
+            writeResult = TableBucketWriteResult.failed(split, e);
         }
         return writeResult == null
                 ? emptyTableBucketWriteResultWithSplitIds()
@@ -268,33 +268,25 @@ public class TieringSplitReader<WriteResult>
 
     /** Returns the split's write result, or null if the split is not read to its end yet. */
     @Nullable
-    private TableBucketWriteResult<WriteResult> readDeletionVectorSplit(
+    private TableBucketWriteResult<WriteResult> tryProcessDeletionVectorSplit(
             DeletionVectorSplitHandler handler) throws IOException {
         TieringLogSplit split = handler.split();
         TableBucket bucket = split.getTableBucket();
         if (!currentTableStoppingOffsets.containsKey(bucket)) {
-            Long logEndOffset = handler.tryLoadDeletionVectors(pollTimeout);
-            if (logEndOffset == null) {
+            if (!handler.tryLoadDeletionVectors(pollTimeout)) {
                 return null;
             }
-            if (logEndOffset == handler.startingOffset()) {
-                return toTableBucketWriteResult(
-                        split.getTablePath(),
-                        bucket,
-                        split.getPartitionName(),
-                        null,
-                        UNKNOWN_BUCKET_OFFSET,
-                        UNKNOWN_BUCKET_TIMESTAMP,
-                        split.getNumberOfSplits());
+            if (handler.isLogRangeEmpty()) {
+                return TableBucketWriteResult.empty(split);
             }
-            subscribeLog(split, handler.startingOffset(), logEndOffset);
+            subscribeLog(split, handler.startingOffset(), handler.stoppingOffset());
         }
 
         ScanRecords scanRecords = checkNotNull(currentLogScanner).poll(pollTimeout);
         if (!scanRecords.buckets().contains(bucket)) {
             return null;
         }
-        long stoppingOffset = currentTableStoppingOffsets.get(bucket);
+        long stoppingOffset = handler.stoppingOffset();
         boolean finished =
                 processBucketRecords(
                         bucket,
@@ -310,7 +302,7 @@ public class TieringSplitReader<WriteResult>
         if (!finished) {
             return null;
         }
-        handler.finish(() -> getOrCreateLakeWriter(bucket));
+        handler.finish(() -> getOrCreateLakeWriter(split));
         return completeLakeWriter(
                 bucket,
                 split.getPartitionName(),
@@ -675,7 +667,10 @@ public class TieringSplitReader<WriteResult>
         // Write records to the lake; returns the last written timestamp,
         // or UNKNOWN_BUCKET_TIMESTAMP if no records were actually written.
         long lastWrittenTimestamp =
-                handler.handleRecords(records, () -> getOrCreateLakeWriter(bucket), stoppingOffset);
+                handler.handleRecords(
+                        records,
+                        () -> getOrCreateLakeWriter(currentTableSplitsByBucket.get(bucket)),
+                        stoppingOffset);
 
         // The split owns offsets before stoppingOffset only. If the scanner consumed past
         // the split boundary, cap the tiered progress at stoppingOffset so the next split
@@ -794,21 +789,8 @@ public class TieringSplitReader<WriteResult>
         return lastWrittenTimestamp;
     }
 
-    private LakeWriter<WriteResult> getOrCreateLakeWriter(TableBucket bucket) throws IOException {
-        TieringSplit split = checkNotNull(currentTableSplitsByBucket.get(bucket));
-        return getOrCreateLakeWriter(
-                bucket,
-                split.getPartitionName(),
-                split.getSplitIndex(),
-                split.getTieringRoundTimestamp());
-    }
-
-    private LakeWriter<WriteResult> getOrCreateLakeWriter(
-            TableBucket bucket,
-            @Nullable String partitionName,
-            int splitIndex,
-            long tieringRoundTimestamp)
-            throws IOException {
+    private LakeWriter<WriteResult> getOrCreateLakeWriter(TieringSplit split) throws IOException {
+        TableBucket bucket = split.getTableBucket();
         LakeWriter<WriteResult> lakeWriter = lakeWriters.get(bucket);
         if (lakeWriter == null) {
             Integer partitionBucketCount =
@@ -823,15 +805,13 @@ public class TieringSplitReader<WriteResult>
                             new TieringWriterInitContext(
                                     currentTablePath,
                                     bucket,
-                                    partitionName,
+                                    split.getPartitionName(),
                                     tableInfo,
-                                    splitIndex,
-                                    tieringRoundTimestamp,
+                                    split.getSplitIndex(),
+                                    split.getTieringRoundTimestamp(),
                                     partitionBucketCount,
                                     ioTmpDirs,
-                                    deletionVectors != null
-                                            ? deletionVectors.baseSnapshotId()
-                                            : NO_LAKE_SNAPSHOT_ID,
+                                    split.getBaseLakeSnapshotId(),
                                     deletionVectors != null
                                             ? FlussPaths.remoteLakeTableSnapshotDir(
                                                     tableInfo, connection.getConfiguration())
@@ -861,14 +841,15 @@ public class TieringSplitReader<WriteResult>
             }
             lakeWriter.close();
         }
-        return toTableBucketWriteResult(
+        return new TableBucketWriteResult<>(
                 currentTablePath,
                 bucket,
                 partitionName,
                 writeResult,
                 logEndOffset,
                 maxTimestamp,
-                checkNotNull(currentTableNumberOfSplits));
+                checkNotNull(currentTableNumberOfSplits),
+                null);
     }
 
     private TableBucketWriteResultWithSplitIds forEmptySplits(Set<TieringSplit> emptySplits) {
@@ -877,16 +858,7 @@ public class TieringSplitReader<WriteResult>
         for (TieringSplit tieringSplit : emptySplits) {
             TableBucket tableBucket = tieringSplit.getTableBucket();
             finishedSplitIds.put(tableBucket, tieringSplit.splitId());
-            writeResults.put(
-                    tableBucket,
-                    toTableBucketWriteResult(
-                            tieringSplit.getTablePath(),
-                            tableBucket,
-                            tieringSplit.getPartitionName(),
-                            null,
-                            UNKNOWN_BUCKET_OFFSET,
-                            UNKNOWN_BUCKET_TIMESTAMP,
-                            tieringSplit.getNumberOfSplits()));
+            writeResults.put(tableBucket, TableBucketWriteResult.empty(tieringSplit));
         }
         return new TableBucketWriteResultWithSplitIds(writeResults, finishedSplitIds);
     }
@@ -899,25 +871,14 @@ public class TieringSplitReader<WriteResult>
     }
 
     private TableBucketWriteResultWithSplitIds finishCurrentSnapshotSplit() throws IOException {
-        TableBucket tableBucket = currentSnapshotSplit.getTableBucket();
-        long logEndOffset = currentSnapshotSplit.getLogOffsetOfSnapshot();
-        String splitId = currentTableSplitsByBucket.remove(tableBucket).splitId();
         TableBucketWriteResult<WriteResult> writeResult =
                 completeLakeWriter(
-                        tableBucket,
+                        currentSnapshotSplit.getTableBucket(),
                         currentSnapshotSplit.getPartitionName(),
-                        logEndOffset,
+                        currentSnapshotSplit.getLogOffsetOfSnapshot(),
                         UNKNOWN_BUCKET_TIMESTAMP);
-        LOG.info(
-                "Finish tier bucket {} for table {}, split: {}.",
-                tableBucket,
-                currentTablePath,
-                splitId);
         closeCurrentSnapshotSplit();
-        mayFinishCurrentTable();
-        return new TableBucketWriteResultWithSplitIds(
-                Collections.singletonMap(tableBucket, writeResult),
-                Collections.singletonMap(tableBucket, splitId));
+        return finishSplit(writeResult);
     }
 
     private TableBucketWriteResultWithSplitIds finishCurrentDeletionVectorSplit(
@@ -933,62 +894,33 @@ public class TieringSplitReader<WriteResult>
                 currentLogScanner.unsubscribe(tableBucket.getBucket());
             }
         }
+        return finishSplit(writeResult);
+    }
+
+    private TableBucketWriteResultWithSplitIds finishSplit(
+            TableBucketWriteResult<WriteResult> writeResult) throws IOException {
+        TableBucket tableBucket = writeResult.tableBucket();
         String splitId = currentTableSplitsByBucket.remove(tableBucket).splitId();
-        LOG.info(
-                "Finish tier bucket {} for table {}, split: {}.",
-                tableBucket,
-                currentTablePath,
-                splitId);
+        if (writeResult.failureReason() == null) {
+            LOG.info(
+                    "Finish tier bucket {} for table {}, split: {}.",
+                    tableBucket,
+                    currentTablePath,
+                    splitId);
+        }
         mayFinishCurrentTable();
         return new TableBucketWriteResultWithSplitIds(
                 Collections.singletonMap(tableBucket, writeResult),
                 Collections.singletonMap(tableBucket, splitId));
     }
 
-    /** Discards what the split wrote and returns a write result that carries its failure. */
-    private TableBucketWriteResult<WriteResult> toFailedWriteResult(
-            TieringSplit split, Exception failure) {
-        TableBucket bucket = split.getTableBucket();
-        LOG.warn(
-                "Split {} failed, table {} will be tiered again.",
-                split.splitId(),
-                split.getTablePath(),
-                failure);
-        IOUtils.closeQuietly(lakeWriters.remove(bucket), "lake writer for bucket " + bucket);
-        return new TableBucketWriteResult<>(
-                split.getTablePath(),
-                bucket,
-                split.getPartitionName(),
-                null,
-                UNKNOWN_BUCKET_OFFSET,
-                UNKNOWN_BUCKET_TIMESTAMP,
-                split.getNumberOfSplits(),
-                failureReason(failure));
-    }
-
-    /** Returns the failure with its causes, since a lake writer wraps the original failure. */
-    private static String failureReason(Throwable failure) {
-        StringBuilder reason = new StringBuilder(failure.toString());
-        for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
-            reason.append("; caused by ").append(cause);
-        }
-        return reason.length() > MAX_FAILURE_REASON_LENGTH
-                ? reason.substring(0, MAX_FAILURE_REASON_LENGTH)
-                : reason.toString();
-    }
-
     private TableBucketWriteResultWithSplitIds forSnapshotSplitRecords(
-            TableBucket bucket, CloseableIterator<RecordAndPos> recordIterator) throws IOException {
+            CloseableIterator<RecordAndPos> recordIterator) throws IOException {
         LakeWriter<WriteResult> lakeWriter = null;
         while (recordIterator.hasNext()) {
             ScanRecord scanRecord = recordIterator.next().record();
             if (lakeWriter == null) {
-                lakeWriter =
-                        getOrCreateLakeWriter(
-                                bucket,
-                                checkNotNull(currentSnapshotSplit).getPartitionName(),
-                                currentSnapshotSplit.getSplitIndex(),
-                                currentSnapshotSplit.getTieringRoundTimestamp());
+                lakeWriter = getOrCreateLakeWriter(checkNotNull(currentSnapshotSplit));
             }
             lakeWriter.write(scanRecord);
             if (scanRecord.getSizeInBytes() > 0) {
@@ -1114,8 +1046,6 @@ public class TieringSplitReader<WriteResult>
         if (startingOffset >= stoppingOffset || stoppingOffset <= 0) {
             currentEmptySplits.add(logSplit);
             return;
-        } else {
-            currentTableStoppingOffsets.put(tableBucket, stoppingOffset);
         }
 
         mayCreateLogScanner();
@@ -1128,30 +1058,12 @@ public class TieringSplitReader<WriteResult>
             // If no partition id, subscribe by bucket only.
             currentLogScanner.subscribe(bucket, startingOffset);
         }
+        currentTableStoppingOffsets.put(tableBucket, stoppingOffset);
         LOG.info(
                 "Subscribe to read log for split {} from starting offset {} to end offset {}.",
                 logSplit.splitId(),
                 startingOffset,
                 stoppingOffset);
-    }
-
-    private TableBucketWriteResult<WriteResult> toTableBucketWriteResult(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            @Nullable WriteResult writeResult,
-            long endLogOffset,
-            long maxTimestamp,
-            int numberOfSplits) {
-        return new TableBucketWriteResult<>(
-                tablePath,
-                tableBucket,
-                partitionName,
-                writeResult,
-                endLogOffset,
-                maxTimestamp,
-                numberOfSplits,
-                null);
     }
 
     private class TableBucketWriteResultWithSplitIds

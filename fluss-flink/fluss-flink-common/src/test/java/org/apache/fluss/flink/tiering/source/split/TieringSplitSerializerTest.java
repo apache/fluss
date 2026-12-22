@@ -28,6 +28,9 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_SPLIT_INDEX;
+import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_TIERING_ROUND_TIMESTAMP;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -150,7 +153,17 @@ class TieringSplitSerializerTest {
     void testSkipCurrentRoundSerde() throws Exception {
         // Test TieringSnapshotSplit with skipCurrentRound set at creation
         TieringSnapshotSplit snapshotSplitWithSkipCurrentRound =
-                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10, true);
+                new TieringSnapshotSplit(
+                        tablePath,
+                        tableBucket,
+                        null,
+                        0L,
+                        200L,
+                        10,
+                        true,
+                        UNKNOWN_SPLIT_INDEX,
+                        UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                        NO_LAKE_SNAPSHOT_ID);
         byte[] serialized =
                 serializer.serialize(new FlinkTieringSplit(snapshotSplitWithSkipCurrentRound));
         TieringSnapshotSplit deserializedSnapshotSplit =
@@ -173,7 +186,7 @@ class TieringSplitSerializerTest {
 
         // Test TieringSnapshotSplit with skipCurrentRound set after creation
         TieringSnapshotSplit snapshotSplit =
-                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10, false);
+                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10);
         assertThat(snapshotSplit.shouldSkipCurrentRound()).isFalse();
         snapshotSplit.skipCurrentRound();
         assertThat(snapshotSplit.shouldSkipCurrentRound()).isTrue();
@@ -187,8 +200,7 @@ class TieringSplitSerializerTest {
         assertThat(deserializedSnapshotSplit).isEqualTo(snapshotSplit);
 
         // Test TieringLogSplit with skipCurrentRound set after creation
-        TieringLogSplit logSplit =
-                new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40, false);
+        TieringLogSplit logSplit = new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40);
         assertThat(logSplit.shouldSkipCurrentRound()).isFalse();
         logSplit.skipCurrentRound();
         assertThat(logSplit.shouldSkipCurrentRound()).isTrue();
@@ -205,7 +217,17 @@ class TieringSplitSerializerTest {
     @Test
     void testTieringRoundTimestampSerde() throws Exception {
         TieringSnapshotSplit snapshotSplit =
-                new TieringSnapshotSplit(tablePath, tableBucket, null, 0L, 200L, 10, 0, 1000L);
+                new TieringSnapshotSplit(
+                        tablePath,
+                        tableBucket,
+                        null,
+                        0L,
+                        200L,
+                        10,
+                        false,
+                        0,
+                        1000L,
+                        NO_LAKE_SNAPSHOT_ID);
         byte[] serialized = serializer.serialize(new FlinkTieringSplit(snapshotSplit));
         TieringSnapshotSplit deserializedSnapshotSplit =
                 serializer
@@ -217,7 +239,17 @@ class TieringSplitSerializerTest {
         assertThat(deserializedSnapshotSplit.getTieringRoundTimestamp()).isEqualTo(1000L);
 
         TieringLogSplit logSplit =
-                new TieringLogSplit(tablePath, tableBucket, null, 100, 200, 40, 2, 2000L);
+                new TieringLogSplit(
+                        tablePath,
+                        tableBucket,
+                        null,
+                        100,
+                        200,
+                        40,
+                        false,
+                        2,
+                        2000L,
+                        NO_LAKE_SNAPSHOT_ID);
         serialized = serializer.serialize(new FlinkTieringSplit(logSplit));
         TieringLogSplit deserializedLogSplit =
                 serializer

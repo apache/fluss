@@ -21,27 +21,21 @@ import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
-import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 
 import org.junit.jupiter.api.Test;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import javax.annotation.Nullable;
 
-import java.io.ByteArrayOutputStream;
-import java.io.DataOutputStream;
 import java.io.IOException;
 import java.time.Duration;
-import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
+import static org.apache.fluss.flink.tiering.source.DeletionVectorTestUtils.bitmap;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -56,52 +50,50 @@ class DeletionVectorSplitHandlerTest {
 
     @Test
     void testFetchDeletionVectorsOfSplitBucketOnBaseLakeSnapshot() {
-        DeletionVectorsAdmin admin = new DeletionVectorsAdmin(new CompletableFuture<>());
+        TestingDeletionVectorsAdmin admin = new TestingDeletionVectorsAdmin();
         fetchDeletionVectors(split(5, 10), admin);
-        assertThat(admin.requests).containsExactly("db.t " + BUCKET + " " + SNAPSHOT_ID);
+        assertThat(admin.requests).hasSize(1);
+        TestingDeletionVectorsAdmin.Request request = admin.requests.get(0);
+        assertThat(request.tablePath).isEqualTo(TABLE_PATH);
+        assertThat(request.bucket).isEqualTo(BUCKET);
+        assertThat(request.snapshotId).isEqualTo(SNAPSHOT_ID);
     }
 
     @Test
     void testLoadDeletionVectors() throws Exception {
-        CompletableFuture<DeletionVectors> response = new CompletableFuture<>();
-        DeletionVectorSplitHandler handler =
-                fetchDeletionVectors(split(5, 10), new DeletionVectorsAdmin(response));
-        assertThat(handler.tryLoadDeletionVectors(Duration.ZERO)).isNull();
+        TestingDeletionVectorsAdmin admin = new TestingDeletionVectorsAdmin();
+        DeletionVectorSplitHandler handler = fetchDeletionVectors(split(5, 10), admin);
+        assertThat(handler.tryLoadDeletionVectors(Duration.ZERO)).isFalse();
 
         // the deletion vectors may end past the split's planned end
-        response.complete(deletionVectors(5, 20, bitmap(6L, 8L), Collections.emptyMap()));
-        assertThat(handler.tryLoadDeletionVectors(Duration.ZERO)).isEqualTo(20);
+        admin.response(BUCKET)
+                .complete(deletionVectors(5, 20, bitmap(6L, 8L), Collections.emptyMap()));
+        assertThat(handler.tryLoadDeletionVectors(Duration.ZERO)).isTrue();
+        assertThat(handler.stoppingOffset()).isEqualTo(20);
+        assertThat(handler.isLogRangeEmpty()).isFalse();
         assertThat(handler.shouldWrite(insert(6))).isFalse();
         assertThat(handler.shouldWrite(insert(7))).isTrue();
     }
 
     @Test
-    void testStartOfNewBucket() throws Exception {
-        DeletionVectorsAdmin admin =
-                new DeletionVectorsAdmin(
-                        CompletableFuture.completedFuture(
-                                deletionVectors(0, 10, null, Collections.emptyMap())));
-        // the split names the table's lake snapshot, in which the bucket has no rows
-        DeletionVectorSplitHandler newBucket =
-                fetchDeletionVectors(split(EARLIEST_OFFSET, 10), admin);
-        assertThat(newBucket.startingOffset()).isEqualTo(0);
-        assertThat(newBucket.baseSnapshotId()).isEqualTo(-1L);
-        assertThat(newBucket.tryLoadDeletionVectors(Duration.ZERO)).isEqualTo(10);
+    void testDeletionVectorsEndingAtSplitStart() throws Exception {
+        DeletionVectorSplitHandler handler =
+                loadedHandler(split(5, 10), deletionVectors(5, 5, null, Collections.emptyMap()));
+        assertThat(handler.isLogRangeEmpty()).isTrue();
+    }
 
-        DeletionVectorSplitHandler tieredBucket = fetchDeletionVectors(split(5, 10), admin);
-        assertThat(tieredBucket.startingOffset()).isEqualTo(5);
-        assertThat(tieredBucket.baseSnapshotId()).isEqualTo(SNAPSHOT_ID);
+    @Test
+    void testNewBucketStartsAtOffsetZero() {
+        TestingDeletionVectorsAdmin admin = new TestingDeletionVectorsAdmin();
+        assertThat(fetchDeletionVectors(split(EARLIEST_OFFSET, 10), admin).startingOffset())
+                .isEqualTo(0);
+        assertThat(fetchDeletionVectors(split(5, 10), admin).startingOffset()).isEqualTo(5);
     }
 
     @Test
     void testFinishAsksForLakeWriterOnlyForPositionDeletes() throws Exception {
         DeletionVectorSplitHandler handler =
-                fetchDeletionVectors(
-                        split(5, 10),
-                        new DeletionVectorsAdmin(
-                                CompletableFuture.completedFuture(
-                                        deletionVectors(5, 10, null, Collections.emptyMap()))));
-        handler.tryLoadDeletionVectors(Duration.ZERO);
+                loadedHandler(split(5, 10), deletionVectors(5, 10, null, Collections.emptyMap()));
         handler.finish(
                 () -> {
                     throw new AssertionError("The split has no position deletes.");
@@ -111,32 +103,49 @@ class DeletionVectorSplitHandlerTest {
     @Test
     void testFinishRejectsMaskedOffsetThatWasNotRead() throws Exception {
         DeletionVectorSplitHandler handler =
-                fetchDeletionVectors(
+                loadedHandler(
                         split(5, 10),
-                        new DeletionVectorsAdmin(
-                                CompletableFuture.completedFuture(
-                                        deletionVectors(
-                                                5, 10, bitmap(6L, 8L), Collections.emptyMap()))));
-        handler.tryLoadDeletionVectors(Duration.ZERO);
+                        deletionVectors(5, 10, bitmap(6L, 8L), Collections.emptyMap()));
         handler.shouldWrite(insert(6));
         assertThatThrownBy(() -> handler.finish(() -> null))
                 .isInstanceOf(DeletionVectorsMismatchException.class);
     }
 
     @Test
-    void testRejectDeletionVectorsNotMatchingSplit() {
+    void testFinishRejectsLakeDeletionVectorThatIsNotABitmap() throws Exception {
+        DeletionVectorSplitHandler handler =
+                loadedHandler(
+                        split(5, 10),
+                        deletionVectors(
+                                5, 10, null, Collections.singletonMap("f1", new byte[] {1})));
+        assertThatThrownBy(() -> handler.finish(() -> null))
+                .isInstanceOf(DeletionVectorsMismatchException.class)
+                .hasMessageContaining("deletion vector of f1 is not a bitmap");
+    }
+
+    @Test
+    void testRejectDeletionVectorsNotMatchingSplit() throws Exception {
         Map<String, byte[]> lakeDeletionVectors = Collections.singletonMap("f1", new byte[0]);
         // another lake snapshot
         assertMismatch(
                 split(5, 10),
                 new DeletionVectors(8L, 5, 10, null, Collections.emptyMap()),
-                "not snapshot 7 from 5");
+                "not lake snapshot 7 from offset 5");
         // another start offset
         assertMismatch(
                 split(5, 10),
                 deletionVectors(6, 10, null, Collections.emptyMap()),
-                "not snapshot 7 from 5");
-        // a masked offset outside the split
+                "not lake snapshot 7 from offset 5");
+        // an end offset before the start offset
+        assertMismatch(
+                split(5, 10),
+                deletionVectors(5, 4, null, Collections.emptyMap()),
+                "not lake snapshot 7 from offset 5");
+        // masked offsets outside the split
+        assertMismatch(
+                split(5, 10),
+                deletionVectors(5, 10, bitmap(4L), Collections.emptyMap()),
+                "outside [5, 10)");
         assertMismatch(
                 split(5, 10),
                 deletionVectors(5, 10, bitmap(10L), Collections.emptyMap()),
@@ -150,15 +159,20 @@ class DeletionVectorSplitHandlerTest {
         assertMismatch(
                 split(0, 10),
                 deletionVectors(0, 10, null, lakeDeletionVectors),
-                "has no rows in lake snapshot 7 before offset 0");
+                "the bucket has no rows in the lake");
+        // lake deletes without a log range that could cause them
+        assertMismatch(
+                split(5, 10),
+                deletionVectors(5, 5, null, lakeDeletionVectors),
+                "its log range is empty");
     }
 
     @Test
     void testFetchFailureFailsLoad() {
-        CompletableFuture<DeletionVectors> response = new CompletableFuture<>();
-        response.completeExceptionally(new DeletionVectorsNotReadyException("not ready"));
-        DeletionVectorSplitHandler handler =
-                fetchDeletionVectors(split(5, 10), new DeletionVectorsAdmin(response));
+        TestingDeletionVectorsAdmin admin = new TestingDeletionVectorsAdmin();
+        DeletionVectorSplitHandler handler = fetchDeletionVectors(split(5, 10), admin);
+        admin.response(BUCKET)
+                .completeExceptionally(new DeletionVectorsNotReadyException("not ready"));
         assertThatThrownBy(() -> handler.tryLoadDeletionVectors(Duration.ZERO))
                 .isInstanceOf(IOException.class)
                 .hasMessageContaining("Failed to fetch the deletion vectors of bucket " + BUCKET)
@@ -167,14 +181,23 @@ class DeletionVectorSplitHandlerTest {
 
     private static void assertMismatch(
             TieringLogSplit split, DeletionVectors deletionVectors, String message) {
-        DeletionVectorSplitHandler handler =
-                fetchDeletionVectors(
-                        split,
-                        new DeletionVectorsAdmin(
-                                CompletableFuture.completedFuture(deletionVectors)));
-        assertThatThrownBy(() -> handler.tryLoadDeletionVectors(Duration.ZERO))
+        assertThatThrownBy(() -> loadedHandler(split, deletionVectors))
                 .isInstanceOf(DeletionVectorsMismatchException.class)
                 .hasMessageContaining(message);
+    }
+
+    private static DeletionVectorSplitHandler loadedHandler(
+            TieringLogSplit split, DeletionVectors deletionVectors) throws IOException {
+        TestingDeletionVectorsAdmin admin = new TestingDeletionVectorsAdmin();
+        admin.response(BUCKET).complete(deletionVectors);
+        DeletionVectorSplitHandler handler = fetchDeletionVectors(split, admin);
+        assertThat(handler.tryLoadDeletionVectors(Duration.ZERO)).isTrue();
+        return handler;
+    }
+
+    private static DeletionVectorSplitHandler fetchDeletionVectors(
+            TieringLogSplit split, TestingDeletionVectorsAdmin admin) {
+        return DeletionVectorSplitHandler.fetchDeletionVectors(split, admin, REQUEST_TIMEOUT);
     }
 
     private static TieringLogSplit split(long startingOffset, long stoppingOffset) {
@@ -191,11 +214,6 @@ class DeletionVectorSplitHandlerTest {
                 SNAPSHOT_ID);
     }
 
-    private static DeletionVectorSplitHandler fetchDeletionVectors(
-            TieringLogSplit split, DeletionVectorsAdmin admin) {
-        return DeletionVectorSplitHandler.fetchDeletionVectors(split, admin, REQUEST_TIMEOUT);
-    }
-
     private static ScanRecord insert(long offset) {
         return new ScanRecord(offset, 0L, ChangeType.INSERT, row(1, "a"));
     }
@@ -207,37 +225,5 @@ class DeletionVectorSplitHandlerTest {
             Map<String, byte[]> lakeDeletionVectors) {
         return new DeletionVectors(
                 SNAPSHOT_ID, logStartOffset, logEndOffset, logDeletionVector, lakeDeletionVectors);
-    }
-
-    static byte[] bitmap(Long... values) {
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        for (long value : values) {
-            bitmap.addLong(value);
-        }
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try {
-            bitmap.serialize(new DataOutputStream(out));
-        } catch (IOException e) {
-            throw new IllegalStateException(e);
-        }
-        return out.toByteArray();
-    }
-
-    /** An admin that serves the given deletion vectors and records the requests for them. */
-    private static final class DeletionVectorsAdmin extends TestAdminAdapter {
-
-        private final CompletableFuture<DeletionVectors> response;
-        private final List<String> requests = new ArrayList<>();
-
-        private DeletionVectorsAdmin(CompletableFuture<DeletionVectors> response) {
-            this.response = response;
-        }
-
-        @Override
-        public CompletableFuture<DeletionVectors> getDeletionVectors(
-                TablePath tablePath, TableBucket tableBucket, @Nullable Long snapshotId) {
-            requests.add(tablePath + " " + tableBucket + " " + snapshotId);
-            return response;
-        }
     }
 }

@@ -43,7 +43,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 
 import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFSET;
-import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -61,6 +60,7 @@ final class DeletionVectorSplitHandler {
     // set once the deletion vectors are loaded
     @Nullable private DeletionVectorLogFilter logFilter;
     @Nullable private Map<String, byte[]> lakeDeletionVectors;
+    private long stoppingOffset;
 
     private DeletionVectorSplitHandler(
             TieringLogSplit split, CompletableFuture<DeletionVectors> deletionVectorsFuture) {
@@ -99,26 +99,38 @@ final class DeletionVectorSplitHandler {
     }
 
     /**
-     * Returns the lake snapshot the lake writer writes on, or -1 for a bucket read from offset 0,
-     * which has no rows in the lake yet.
-     */
-    long baseSnapshotId() {
-        return startingOffset() == 0 ? NO_LAKE_SNAPSHOT_ID : split.getBaseLakeSnapshotId();
-    }
-
-    /**
-     * Waits up to {@code timeout} for the deletion vectors and loads them. Returns the offset the
-     * split ends at, or null if they have not arrived yet.
+     * Waits up to {@code timeout} for the deletion vectors and loads them. Returns false if they
+     * have not arrived yet.
      *
      * @throws DeletionVectorsMismatchException if they do not match the split
      * @throws IOException if fetching them failed
      */
+    boolean tryLoadDeletionVectors(Duration timeout) throws IOException {
+        DeletionVectors deletionVectors = awaitDeletionVectors(timeout);
+        if (deletionVectors == null) {
+            return false;
+        }
+        validateDeletionVectors(deletionVectors);
+        logFilter = createLogFilter(deletionVectors);
+        lakeDeletionVectors = deletionVectors.getLakeDeletionVectors();
+        stoppingOffset = deletionVectors.getLogEndOffset();
+        return true;
+    }
+
+    /** Returns the offset the split ends at, known once the deletion vectors are loaded. */
+    long stoppingOffset() {
+        return stoppingOffset;
+    }
+
+    /** Returns whether the loaded deletion vectors end where the split starts. */
+    boolean isLogRangeEmpty() {
+        return stoppingOffset == startingOffset();
+    }
+
     @Nullable
-    Long tryLoadDeletionVectors(Duration timeout) throws IOException {
-        TableBucket bucket = split.getTableBucket();
-        DeletionVectors deletionVectors;
+    private DeletionVectors awaitDeletionVectors(Duration timeout) throws IOException {
         try {
-            deletionVectors = deletionVectorsFuture.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            return deletionVectorsFuture.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
             return null;
         } catch (InterruptedException e) {
@@ -129,49 +141,50 @@ final class DeletionVectorSplitHandler {
             throw new IOException(
                     String.format(
                             "Failed to fetch the deletion vectors of bucket %s: %s",
-                            bucket, cause.getMessage()),
+                            split.getTableBucket(), cause.getMessage()),
                     cause);
         }
+    }
+
+    private void validateDeletionVectors(DeletionVectors deletionVectors)
+            throws DeletionVectorsMismatchException {
         long start = startingOffset();
-        long end = deletionVectors.getLogEndOffset();
         if (deletionVectors.getLakeSnapshotId() != split.getBaseLakeSnapshotId()
                 || deletionVectors.getLogStartOffset() != start
-                || end < start) {
+                || deletionVectors.getLogEndOffset() < start) {
             throw mismatch(
-                    bucket,
                     String.format(
-                            "its leader serves snapshot %s from %s to %s, not snapshot %s from %s",
-                            deletionVectors.getLakeSnapshotId(),
-                            deletionVectors.getLogStartOffset(),
-                            end,
-                            split.getBaseLakeSnapshotId(),
-                            start));
+                            "its leader serves %s, not lake snapshot %s from offset %s",
+                            deletionVectors, split.getBaseLakeSnapshotId(), start));
         }
+        if (!deletionVectors.getLakeDeletionVectors().isEmpty()) {
+            if (start == 0) {
+                throw mismatch(
+                        "it deletes rows of lake data files, but the bucket has no rows in the lake");
+            }
+            if (deletionVectors.getLogEndOffset() == start) {
+                throw mismatch("it deletes rows of lake data files, but its log range is empty");
+            }
+        }
+    }
+
+    private DeletionVectorLogFilter createLogFilter(DeletionVectors deletionVectors)
+            throws DeletionVectorsMismatchException {
         byte[] logDeletionVector = deletionVectors.getLogDeletionVector();
         Roaring64Bitmap maskedOffsets =
                 logDeletionVector == null
                         ? new Roaring64Bitmap()
-                        : deserialize(bucket, "log deletion vector", logDeletionVector);
+                        : deserialize("log deletion vector", logDeletionVector);
+        long start = startingOffset();
+        long end = deletionVectors.getLogEndOffset();
         if (!maskedOffsets.isEmpty()
                 && (maskedOffsets.first() < start || maskedOffsets.last() >= end)) {
             throw mismatch(
-                    bucket,
                     String.format(
                             "it masks offsets from %s to %s, outside [%s, %s)",
                             maskedOffsets.first(), maskedOffsets.last(), start, end));
         }
-        if (!deletionVectors.getLakeDeletionVectors().isEmpty()
-                && baseSnapshotId() == NO_LAKE_SNAPSHOT_ID) {
-            throw mismatch(
-                    bucket,
-                    String.format(
-                            "it deletes rows of lake data files, but the bucket has no rows in"
-                                    + " lake snapshot %s before offset %s",
-                            split.getBaseLakeSnapshotId(), start));
-        }
-        logFilter = new DeletionVectorLogFilter(bucket, maskedOffsets);
-        lakeDeletionVectors = deletionVectors.getLakeDeletionVectors();
-        return end;
+        return new DeletionVectorLogFilter(split.getTableBucket(), maskedOffsets);
     }
 
     /**
@@ -196,22 +209,19 @@ final class DeletionVectorSplitHandler {
         checkNotNull(logFilter).validateMaskCoverage();
         for (Map.Entry<String, byte[]> entry : checkNotNull(lakeDeletionVectors).entrySet()) {
             Roaring64Bitmap positions =
-                    deserialize(
-                            split.getTableBucket(),
-                            "deletion vector of " + entry.getKey(),
-                            entry.getValue());
+                    deserialize("deletion vector of " + entry.getKey(), entry.getValue());
             lakeWriterSupplier.get().writePositionDeletes(entry.getKey(), iterator(positions));
         }
     }
 
-    private static Roaring64Bitmap deserialize(TableBucket bucket, String what, byte[] bytes)
+    private Roaring64Bitmap deserialize(String what, byte[] bytes)
             throws DeletionVectorsMismatchException {
         Roaring64Bitmap bitmap = new Roaring64Bitmap();
         if (bytes.length > 0) {
             try {
                 bitmap.deserialize(ByteBuffer.wrap(bytes));
             } catch (IOException | RuntimeException e) {
-                throw mismatch(bucket, String.format("its %s is not a bitmap (%s)", what, e));
+                throw mismatch(String.format("its %s is not a bitmap (%s)", what, e));
             }
         }
         return bitmap;
@@ -232,10 +242,10 @@ final class DeletionVectorSplitHandler {
         };
     }
 
-    private static DeletionVectorsMismatchException mismatch(TableBucket bucket, String message) {
+    private DeletionVectorsMismatchException mismatch(String message) {
         return new DeletionVectorsMismatchException(
                 String.format(
                         "The deletion vectors of bucket %s do not match the split: %s.",
-                        bucket, message));
+                        split.getTableBucket(), message));
     }
 }
