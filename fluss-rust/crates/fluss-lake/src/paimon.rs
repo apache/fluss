@@ -48,6 +48,7 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fmt::{Debug, Formatter};
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use tokio::sync::{Mutex, OnceCell};
 
@@ -66,6 +67,7 @@ const PAIMON_PAYLOAD_VERSION: u32 = 1;
 pub struct PaimonLakeSource {
     catalog_options: PaimonCatalogOptions,
     catalog_overrides: HashMap<String, String>,
+    read_parallelism: NonZeroUsize,
     baseline_reader: Option<Arc<dyn PaimonBaselineReader>>,
     catalog: Arc<OnceCell<Arc<dyn Catalog>>>,
     pinned_tables: Arc<PinnedTables>,
@@ -130,12 +132,27 @@ impl PinnedTables {
 
 impl PaimonLakeSource {
     /// Resolve the runtime catalog from table properties and explicit overrides.
+    /// The local override `paimon_read_parallelism` limits concurrent Paimon
+    /// splits per task (default 1). It is not a catalog or table property.
     pub fn new(table_info: &TableInfo, overrides: &HashMap<String, String>) -> Result<Self> {
+        let mut catalog_overrides = overrides.clone();
+        let read_parallelism = catalog_overrides
+            .remove("paimon_read_parallelism")
+            .map(|value| value.parse::<NonZeroUsize>())
+            .transpose()
+            .map_err(|_| {
+                FlussLakeError::PlanningFailed(
+                    "paimon_read_parallelism must be a positive integer".into(),
+                )
+            })?
+            .unwrap_or(NonZeroUsize::MIN);
         Ok(Self {
             catalog_options: PaimonCatalogOptions::from_table_info_with_overrides(
-                table_info, overrides,
+                table_info,
+                &catalog_overrides,
             )?,
-            catalog_overrides: overrides.clone(),
+            catalog_overrides,
+            read_parallelism,
             baseline_reader: None,
             catalog: Arc::new(OnceCell::new()),
             pinned_tables: Arc::default(),
@@ -1064,6 +1081,7 @@ async fn read_snapshot_splits(
     }
     let stream = read_builder
         .new_read()
+        .and_then(|read| read.with_parallelism(source.read_parallelism.get()))
         .map_err(|error| paimon_error("create Paimon reader", error))?
         .to_arrow(&splits)
         .map_err(|error| paimon_error("read Paimon splits", error))?;
@@ -1539,6 +1557,7 @@ mod tests {
             ),
         ]);
         let overrides = HashMap::from([
+            ("paimon_read_parallelism".into(), "2".into()),
             (
                 "table.datalake.paimon.warehouse".into(),
                 "s3://caller/warehouse".into(),
@@ -1549,12 +1568,11 @@ mod tests {
             ),
         ]);
 
-        let options = PaimonCatalogOptions::from_table_info_with_overrides(
-            &table_info(properties, HashMap::new()),
-            &overrides,
-        )
-        .unwrap();
+        let info = table_info(properties, HashMap::new());
+        let source = PaimonLakeSource::new(&info, &overrides).unwrap();
+        let options = &source.catalog_options;
 
+        assert!(!options.as_map().contains_key("paimon_read_parallelism"));
         assert_eq!(
             options.as_map().get("warehouse"),
             Some(&"s3://caller/warehouse".to_string())

@@ -117,6 +117,8 @@ Paimon task payloads use Paimon's versioned SplitSerializer binary format. Task 
 
 Partition scope is passed to Paimon before planning. Paimon 0.5 does not expose a public bucket filter, so selected-bucket planning still scans the selected partitions' manifests and filters the resulting tasks by bucket.
 
+For a PK bucket with multiple independent Paimon splits, pass `("paimon_read_parallelism", "4")` in the overrides to `with_catalog_properties` to run up to four split readers per bucket. The default is one. This applies to bounded reads and streaming bootstrap. Batches may arrive out of split order, but each bucket still replays its log tail once. A single split cannot use extra workers, even if it contains multiple files.
+
 Fluss S3/OSS data requests use rustls and return the stored object bytes without HTTP decompression, independently of reqwest features enabled by Paimon. Paimon 0.5 still enables native TLS, so the combined build retains OpenSSL on Linux. OpenDAL's credential providers use a separate internal HTTP client; their TLS selection also requires an upstream fix.
 
 ## Bounded execution

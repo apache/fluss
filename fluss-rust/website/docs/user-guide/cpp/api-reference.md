@@ -185,6 +185,10 @@ For each PK bucket, bounded reads and streaming bootstrap use the baseline captu
 the context: a readable Paimon snapshot, a Fluss KV snapshot, or the complete log.
 A KV snapshot must remain available until the reader downloads it.
 Use `UnionReadOptions::catalog_properties` to override lake catalog settings.
+Set `options.catalog_properties["paimon_read_parallelism"] = "4"` to read up to four
+independent Paimon splits concurrently per PK bucket (default: one). This applies to
+bounded reads and streaming bootstrap. With two active bootstrap tasks, up to eight
+split readers can run in the same process. A single split is not subdivided.
 `pk_memory_budget_bytes` limits retained PK overlay state during bounded reads and
 streaming bootstrap. It excludes lake backend allocations and output batches.
 

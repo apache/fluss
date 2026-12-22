@@ -591,10 +591,13 @@ async fn lake_only_aggregation_reads_current_view_but_union_remains_rejected() {
 }
 
 #[tokio::test]
-async fn mutable_pk_filter_does_not_resurrect_an_older_lake_version() {
+async fn parallel_pk_splits_do_not_resurrect_an_older_lake_version() {
     let (warehouse, catalog) = Warehouse::new().await;
     let identifier = Identifier::new("logical", "filtered_pk");
-    let schema = pk_schema(&["id", "value"], &[]);
+    let schema = pk_schema(
+        &["id", "value"],
+        &[("source.split.target-size", "1b"), ("write-only", "true")],
+    );
     write(
         &catalog,
         &identifier,
@@ -603,17 +606,25 @@ async fn mutable_pk_filter_does_not_resurrect_an_older_lake_version() {
     )
     .await;
     let table = catalog.get_table(&identifier).await.unwrap();
-    let batch = RecordBatch::try_new(
-        paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap(),
-        vec![
-            Arc::new(arrow::array::Int32Array::from(vec![1])),
-            Arc::new(arrow::array::Int32Array::from(vec![10])),
+    commit_changes(&table, &[(RowKind::UpdateAfter, vec![1, 10])]).await;
+    // Disjoint key ranges can run in parallel; both versions of key 1 must merge first.
+    let snapshot_id = commit_changes(
+        &table,
+        &[
+            (RowKind::Insert, vec![3, 30]),
+            (RowKind::Insert, vec![4, 30]),
         ],
     )
-    .unwrap();
-    let snapshot_id = commit_batch(&table, batch).await;
+    .await;
     let info = info("filtered_pk", true, HashMap::new());
-    let source = warehouse.source(&info);
+    let source = PaimonLakeSource::new(
+        &info,
+        &HashMap::from([
+            ("warehouse".into(), warehouse.location().into()),
+            ("paimon_read_parallelism".into(), "2".into()),
+        ]),
+    )
+    .unwrap();
     let filter = BoundPredicate::bind(
         Some(&fluss::predicate::col("value").gt(20)),
         info.row_type(),
@@ -632,7 +643,8 @@ async fn mutable_pk_filter_does_not_resurrect_an_older_lake_version() {
         .await
         .unwrap();
     let mut result = Vec::new();
-    for bucket in 0..2 {
+    assert!(tasks.len() > PK_BUCKETS as usize);
+    for bucket in 0..PK_BUCKETS {
         let splits: Vec<_> = tasks
             .iter()
             .filter(|task| task.bucket_id == bucket)
@@ -659,7 +671,7 @@ async fn mutable_pk_filter_does_not_resurrect_an_older_lake_version() {
             result.push(arrow::compute::filter_record_batch(&batch, &mask).unwrap());
         }
     }
-    assert_eq!(ids(&result), vec![2]);
+    assert_eq!(ids(&result), vec![2, 3, 4]);
 }
 
 #[tokio::test]
