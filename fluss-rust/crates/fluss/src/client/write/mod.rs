@@ -217,7 +217,7 @@ impl ResultHandle {
 
     /// Force-complete with an error if not already completed.
     pub(crate) fn fail(&self, error: client_broadcast::Error) {
-        self.receiver.fail(error);
+        self.receiver.complete_if_empty(Err(error));
     }
 
     pub async fn wait(&self) -> Result<BatchWriteResult, Error> {
@@ -235,19 +235,7 @@ impl ResultHandle {
     }
 
     fn resolve(batch_result: BatchWriteResult) -> Result<(), Error> {
-        batch_result.map_err(|e| match e {
-            client_broadcast::Error::WriteFailed { code, message } => Error::FlussAPIError {
-                api_error: crate::rpc::ApiError { code, message },
-            },
-            client_broadcast::Error::Client { message } => Error::UnexpectedError {
-                message,
-                source: None,
-            },
-            client_broadcast::Error::Dropped => Error::UnexpectedError {
-                message: "Fail to get write result because broadcast was dropped.".to_string(),
-                source: None,
-            },
-        })
+        batch_result.map_err(client_broadcast::Error::into_client_error)
     }
 }
 

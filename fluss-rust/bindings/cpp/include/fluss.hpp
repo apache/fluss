@@ -1842,6 +1842,8 @@ struct Configuration {
     // Cap (ms) for the delays of lookup_retry_backoff_ms after exponential growth, before +/-20%
     // jitter; must be >= lookup_retry_backoff_ms
     uint64_t lookup_retry_max_backoff_ms{1000};
+    // Allow an idempotent writer to recover with a new writer ID on OUT_OF_ORDER_SEQUENCE_EXCEPTION
+    bool writer_recover_on_out_of_order_sequence{false};
 };
 
 class Connection {

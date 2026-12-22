@@ -72,6 +72,24 @@ pub enum Error {
     Client { message: String },
 }
 
+impl Error {
+    pub(crate) fn into_client_error(self) -> crate::error::Error {
+        match self {
+            Error::WriteFailed { code, message } => crate::error::Error::FlussAPIError {
+                api_error: crate::rpc::ApiError { code, message },
+            },
+            Error::Client { message } => crate::error::Error::UnexpectedError {
+                message,
+                source: None,
+            },
+            Error::Dropped => crate::error::Error::UnexpectedError {
+                message: "Fail to get write result because broadcast was dropped.".to_string(),
+                source: None,
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct BroadcastOnceReceiver<T> {
     shared: Arc<Shared<T>>,
@@ -123,9 +141,23 @@ impl<T: Clone + Send + Sync> BroadcastOnceReceiver<T> {
         self.peek().expect("just got notified")
     }
 
-    /// Force-complete with an error if not already completed.
-    /// Used by `abort_batches` to fail in-flight handles that can't be
-    /// reached through `WriteBatch::complete`.
+    /// Force-complete with a value if not already completed.
+    /// Used by `ResultHandle::fail` so aborted in-flight batches publish the same
+    /// `BatchWriteResult` error as aborted queued batches.
+    pub(crate) fn complete_if_empty(&self, value: T) {
+        let result = Arc::new(Ok(value));
+        {
+            let mut data = self.shared.data.write();
+            if data.is_some() {
+                return;
+            }
+            *data = Some(Arc::clone(&result));
+        }
+        self.shared.notify_completion(result);
+    }
+
+    /// Test helper to force-complete with an error if not already completed.
+    #[cfg(test)]
     pub(crate) fn fail(&self, error: Error) {
         let result = Arc::new(Err(error));
         {

@@ -34,6 +34,7 @@ Complete API reference for the Fluss C++ client.
 | `writer_kv_backpressure_max_throttle_ms` | `uint64_t`  | `3000`               | Maximum per-bucket KV backpressure throttle in milliseconds                             |
 | `writer_bucket_no_key_assigner`       | `std::string` | `"sticky"`           | Bucket assignment strategy for tables without bucket keys: `"sticky"` or `"round_robin"` |
 | `writer_dynamic_create_partition_enabled` | `bool`    | `true`               | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PARTITION_NOT_EXISTS` |
+| `writer_recover_on_out_of_order_sequence` | `bool`    | `false`              | Recover an idempotent writer with a new writer ID when an idle bucket's state expires (`OUT_OF_ORDER_SEQUENCE_EXCEPTION`); requires idempotence enabled. See [Writer ID Recovery](#writer-id-recovery) |
 | `scanner_remote_log_prefetch_num`     | `size_t`      | `4`                  | Number of remote log segments to prefetch                                                |
 | `remote_file_download_thread_num`     | `size_t`      | `3`                  | Number of threads for remote log downloads                                               |
 | `scanner_remote_log_read_concurrency` | `size_t`      | `4`                  | Streaming read concurrency within a remote log file                                      |
@@ -56,6 +57,29 @@ Complete API reference for the Fluss C++ client.
 | `security_sasl_mechanism`             | `std::string` | `"PLAIN"`            | SASL mechanism (only `"PLAIN"` is supported)                                             |
 | `security_sasl_username`              | `std::string` | (empty)              | SASL username (required when protocol is `"sasl"`)                                       |
 | `security_sasl_password`              | `std::string` | (empty)              | SASL password (required when protocol is `"sasl"`)                                       |
+
+### Writer ID Recovery
+
+When `writer_recover_on_out_of_order_sequence` is `true` (and `writer_enable_idempotence` is `true`), the writer can allocate a new writer ID and replay pending batches when the next batch of a previously acknowledged bucket is rejected with `ErrorCode::OUT_OF_ORDER_SEQUENCE_EXCEPTION` (for example after idle writer state expires on the server).
+
+- **Recovery requires a known delivery outcome.** Only a bucket-level rejection of the next expected sequence can start recovery. A later batch's acknowledgement cannot confirm an earlier rejected batch. If an earlier write RPC might still reach the server, the writer can never switch IDs, even if a retry succeeds.
+- **A pre-append rejection can fail just one batch.** The writer can reclaim the rejected sequence if no previous attempt was uncertain and no later batch in that bucket has a sequence. This covers pre-send failures, request- or bucket-level `ErrorCode::DISK_WRITE_LOCKED` and `ErrorCode::HISTORICAL_PARTITION_THROTTLED`, and bucket validation failures such as `ErrorCode::RECORD_TOO_LARGE_EXCEPTION`, `ErrorCode::INVALID_TARGET_COLUMN`, `ErrorCode::TABLE_NOT_EXIST`, `ErrorCode::PARTITION_NOT_EXISTS` and `ErrorCode::AUTHORIZATION_EXCEPTION`.
+- **Recreating a table or partition affects only the stale batches.** Pending writes to the dropped table fail with `ErrorCode::TABLE_NOT_EXIST`. A retry targeting a replaced partition ID fails with `ErrorCode::PARTITION_NOT_EXISTS`. Other writes can continue, but aborting a sequenced batch for a dropped table permanently disables writer ID recovery.
+- **Check where a routing error occurred.** If the client reports `ErrorCode::INVALID_BUCKET_ROUTING` before sending fresh records because the bucket count changed, retry those records with the same writer. If the server returns `ErrorCode::INVALID_BUCKET_ROUTING`, the shared writer stops.
+- **A fatal error stops writes to every table on the same `Connection`.** Other terminal failures include a pre-append rejection with an already-sequenced successor, request-level errors other than `ErrorCode::DISK_WRITE_LOCKED` or `ErrorCode::HISTORICAL_PARTITION_THROTTLED`, `ErrorCode::UNKNOWN_SERVER_ERROR`, uncertain failures, exhausted retries and unrecoverable out-of-order errors. The writer stops without rolling back or renumbering sequences. Open a new `Connection` to resume writing. Avoid replaying records whose delivery outcome is unknown.
+- **Check each write** using `Wait()` on the returned handle. `Flush()` waits for pending batches to finish without reporting individual batch errors.
+
+```cpp
+fluss::Configuration config;
+config.bootstrap_servers = "127.0.0.1:9123";
+config.writer_enable_idempotence = true;
+config.writer_recover_on_out_of_order_sequence = true;
+fluss::Connection conn;
+fluss::Result result = fluss::Connection::Create(config, conn);
+if (!result.Ok()) {
+    // Handle connection error
+}
+```
 
 ## `Connection`
 

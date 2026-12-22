@@ -130,6 +130,48 @@ TEST(FfiConverterTest, WriterDynamicCreatePartitionConfiguration) {
     EXPECT_FALSE(fluss::utils::to_ffi_config(config).writer_dynamic_create_partition_enabled);
 }
 
+TEST(FfiConverterTest, WriterRecoverOnOutOfOrderSequenceConfiguration) {
+    fluss::Configuration config;
+    EXPECT_FALSE(config.writer_recover_on_out_of_order_sequence);
+    EXPECT_FALSE(fluss::utils::to_ffi_config(config).writer_recover_on_out_of_order_sequence);
+
+    config.writer_recover_on_out_of_order_sequence = true;
+    EXPECT_TRUE(fluss::utils::to_ffi_config(config).writer_recover_on_out_of_order_sequence);
+}
+
+TEST(FfiConverterTest, LegacyConfigAggregateInitialization) {
+    fluss::Configuration config{
+        "127.0.0.1:9123",
+        10 * 1024 * 1024,
+        "all",
+        10,
+        2 * 1024 * 1024,
+        true,
+        256 * 1024,
+        "sticky",
+        true,
+        4,
+        3,
+        4,
+        "",
+        500,
+        16 * 1024 * 1024,
+        1,
+        500,
+        1024 * 1024,
+        true,
+        100,
+        true,
+        1,
+    };
+    EXPECT_TRUE(config.writer_enable_idempotence);
+    EXPECT_EQ(config.writer_max_inflight_requests_per_bucket, 1u);
+    EXPECT_FALSE(config.writer_recover_on_out_of_order_sequence);
+    auto ffi = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(ffi.writer_max_inflight_requests_per_bucket, 1u);
+    EXPECT_FALSE(ffi.writer_recover_on_out_of_order_sequence);
+}
+
 // --- DataType value semantics ---
 
 TEST(DataTypeTest, DefaultNullable) { EXPECT_TRUE(DataType::Int().nullable()); }

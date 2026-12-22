@@ -69,6 +69,7 @@ defmodule Fluss.Config do
             writer_dynamic_batch_size_min: nil,
             writer_dynamic_create_partition_enabled: nil,
             writer_enable_idempotence: nil,
+            writer_recover_on_out_of_order_sequence: nil,
             writer_max_inflight_requests_per_bucket: nil,
             writer_request_max_size: nil,
             writer_retries: nil,
@@ -111,6 +112,7 @@ defmodule Fluss.Config do
           writer_dynamic_batch_size_min: non_neg_integer() | nil,
           writer_dynamic_create_partition_enabled: boolean() | nil,
           writer_enable_idempotence: boolean() | nil,
+          writer_recover_on_out_of_order_sequence: boolean() | nil,
           writer_max_inflight_requests_per_bucket: non_neg_integer() | nil,
           writer_request_max_size: non_neg_integer() | nil,
           writer_retries: non_neg_integer() | nil,
@@ -313,6 +315,34 @@ defmodule Fluss.Config do
   def set_writer_enable_idempotence(%__MODULE__{} = config, enabled)
       when is_boolean(enabled),
       do: %{config | writer_enable_idempotence: enabled}
+
+  @doc """
+  Enables or disables writer ID recovery on `:out_of_order_sequence_exception` after idle writer state
+  expires on the server (default `false`; requires idempotence enabled).
+
+  A write RPC that might still reach the server, or an aborted sequenced batch from a
+  dropped/recreated table, permanently blocks switching writer IDs for that writer even if a retry
+  succeeds. A later batch's ACK cannot confirm an earlier rejected batch. Proven pre-append
+  rejections fail only that batch when no prior attempt had an unknown delivery outcome and no
+  successor batch has already been sequenced on the same bucket so its tail sequence can be
+  reclaimed safely. Aborted batches for a dropped table (`:table_not_exist`) or a recreated
+  partition (`:partition_not_exists`) also fail only the affected batches.
+
+  If the client reports `:invalid_bucket_routing` before sending fresh records because the bucket
+  count changed, retry those records with the same writer. A server response with that error
+  stops the shared writer. Other terminal failures include pre-append rejections with an
+  already-sequenced successor, request-level errors other than `:disk_write_locked` or
+  `:historical_partition_throttled`, `:unknown_server_error`, uncertain failures, exhausted retries
+  and unrecoverable out-of-order errors. The shared writer stops across all buckets and
+  tables without rolling back or renumbering sequences. After a fatal error, open a new connection
+  and avoid blindly replaying records with unknown delivery outcomes. Inspect each write with
+  `Fluss.WriteHandle.wait/1` rather than relying on `flush/1` alone, which only waits for
+  completion.
+  """
+  @spec set_writer_recover_on_out_of_order_sequence(t(), boolean()) :: t()
+  def set_writer_recover_on_out_of_order_sequence(%__MODULE__{} = config, enabled)
+      when is_boolean(enabled),
+      do: %{config | writer_recover_on_out_of_order_sequence: enabled}
 
   @spec set_writer_max_inflight_requests_per_bucket(t(), non_neg_integer()) :: t()
   def set_writer_max_inflight_requests_per_bucket(%__MODULE__{} = config, n)

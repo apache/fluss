@@ -167,6 +167,17 @@ impl Config {
                             }
                         };
                     }
+                    "writer.recover-on-out-of-order-sequence" => {
+                        config.writer_recover_on_out_of_order_sequence = match value.as_str() {
+                            "true" => true,
+                            "false" => false,
+                            other => {
+                                return Err(FlussError::new_err(format!(
+                                    "Invalid value '{other}' for '{key}', expected 'true' or 'false'"
+                                )));
+                            }
+                        };
+                    }
                     "writer.max-inflight-requests-per-bucket" => {
                         config.writer_max_inflight_requests_per_bucket =
                             value.parse::<usize>().map_err(|e| {
@@ -491,6 +502,18 @@ impl Config {
     #[setter]
     fn set_writer_enable_idempotence(&mut self, enabled: bool) {
         self.inner.writer_enable_idempotence = enabled;
+    }
+
+    /// Get whether idempotent writes recover with a new writer ID on OutOfOrderSequenceException
+    #[getter]
+    fn writer_recover_on_out_of_order_sequence(&self) -> bool {
+        self.inner.writer_recover_on_out_of_order_sequence
+    }
+
+    /// Set whether idempotent writes recover with a new writer ID on OutOfOrderSequenceException
+    #[setter]
+    fn set_writer_recover_on_out_of_order_sequence(&mut self, enabled: bool) {
+        self.inner.writer_recover_on_out_of_order_sequence = enabled;
     }
 
     /// Get the max in-flight requests per bucket

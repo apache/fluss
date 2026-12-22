@@ -77,6 +77,18 @@ def test_writer_dynamic_create_partition_configuration():
         fluss.Config({"writer.dynamic-create-partition.enabled": "yes"})
 
 
+def test_writer_recover_on_out_of_order_sequence_configuration():
+    assert fluss.Config().writer_recover_on_out_of_order_sequence is False
+
+    config = fluss.Config({"writer.recover-on-out-of-order-sequence": "true"})
+    assert config.writer_recover_on_out_of_order_sequence is True
+    config.writer_recover_on_out_of_order_sequence = False
+    assert config.writer_recover_on_out_of_order_sequence is False
+
+    with pytest.raises(fluss.FlussError, match="expected 'true' or 'false'"):
+        fluss.Config({"writer.recover-on-out-of-order-sequence": "yes"})
+
+
 def test_scanner_log_check_crc_configuration():
     assert fluss.Config().scanner_log_check_crc is True
 

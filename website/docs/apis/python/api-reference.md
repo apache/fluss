@@ -27,6 +27,7 @@ Complete API reference for the Fluss Python client.
 | `writer_kv_backpressure_max_throttle_ms` | `writer.kv-backpressure.max-throttle-ms` | Get/set maximum per-bucket KV backpressure throttle in milliseconds (default `3000`) |
 | `writer_bucket_no_key_assigner`       | `writer.bucket.no-key-assigner`       | Get/set bucket assignment strategy (`"sticky"` or `"round_robin"`)                      |
 | `writer_dynamic_create_partition_enabled` | `writer.dynamic-create-partition.enabled` | Get/set whether a write creates a partition that doesn't exist yet (default `true`); when `false`, such writes fail with `ErrorCode.PARTITION_NOT_EXISTS` |
+| `writer_recover_on_out_of_order_sequence` | `writer.recover-on-out-of-order-sequence` | Get/set whether an idempotent writer recovers with a new writer ID when an idle bucket's state expires (default `false`; requires idempotence enabled). See [Writer ID Recovery](#writer-id-recovery) |
 | `scanner_remote_log_prefetch_num`     | `scanner.remote-log.prefetch-num`     | Get/set number of remote log segments to prefetch                                       |
 | `remote_file_download_thread_num`     | `remote-file.download-thread-num`     | Get/set number of threads for remote log downloads                                      |
 | `scanner_remote_log_read_concurrency` | `scanner.remote-log.read-concurrency` | Get/set streaming read concurrency within a remote log file                             |
@@ -50,6 +51,28 @@ Complete API reference for the Fluss Python client.
 | `security_sasl_mechanism`             | `security.sasl.mechanism`             | Get/set SASL mechanism (only `"PLAIN"` is supported)                                    |
 | `security_sasl_username`              | `security.sasl.username`              | Get/set SASL username (required when protocol is `"sasl"`)                              |
 | `security_sasl_password`              | `security.sasl.password`              | Get/set SASL password (required when protocol is `"sasl"`)                              |
+
+### Writer ID Recovery
+
+When `writer_recover_on_out_of_order_sequence` is `True` (with idempotence enabled), the writer can allocate a new writer ID and replay pending batches when the next batch of a previously acknowledged bucket is rejected with `fluss.ErrorCode.OUT_OF_ORDER_SEQUENCE_EXCEPTION` (for example after idle writer state expires on the server).
+
+- **Recovery requires a known delivery outcome.** Only a bucket-level rejection of the next expected sequence can start recovery. A later batch's acknowledgement cannot confirm an earlier rejected batch. If an earlier write RPC might still reach the server, the writer can never switch IDs, even if a retry succeeds.
+- **A pre-append rejection can fail just one batch.** The writer can reclaim the rejected sequence if no previous attempt was uncertain and no later batch in that bucket has a sequence. This covers pre-send failures, request- or bucket-level `fluss.ErrorCode.DISK_WRITE_LOCKED` and `fluss.ErrorCode.HISTORICAL_PARTITION_THROTTLED`, and bucket validation failures such as `fluss.ErrorCode.RECORD_TOO_LARGE_EXCEPTION`, `fluss.ErrorCode.INVALID_TARGET_COLUMN`, `fluss.ErrorCode.TABLE_NOT_EXIST`, `fluss.ErrorCode.PARTITION_NOT_EXISTS` and `fluss.ErrorCode.AUTHORIZATION_EXCEPTION`.
+- **Recreating a table or partition affects only the stale batches.** Pending writes to the dropped table fail with `fluss.ErrorCode.TABLE_NOT_EXIST`. A retry targeting a replaced partition ID fails with `fluss.ErrorCode.PARTITION_NOT_EXISTS`. Other writes can continue, but aborting a sequenced batch for a dropped table permanently disables writer ID recovery.
+- **Check where a routing error occurred.** If the client reports `fluss.ErrorCode.INVALID_BUCKET_ROUTING` before sending fresh records because the bucket count changed, retry those records with the same writer. If the server returns `fluss.ErrorCode.INVALID_BUCKET_ROUTING`, the shared writer stops.
+- **A fatal error stops writes to every table on the same `FlussConnection`.** Other terminal failures include a pre-append rejection with an already-sequenced successor, request-level errors other than `fluss.ErrorCode.DISK_WRITE_LOCKED` or `fluss.ErrorCode.HISTORICAL_PARTITION_THROTTLED`, `fluss.ErrorCode.UNKNOWN_SERVER_ERROR`, uncertain failures, exhausted retries and unrecoverable out-of-order errors. The writer stops without rolling back or renumbering sequences. Open a new `FlussConnection` to resume writing. Avoid replaying records whose delivery outcome is unknown.
+- **Check each write** using `await handle.wait()` on the returned handle. `await writer.flush()` waits for pending batches to finish without reporting individual batch errors.
+
+```python
+config = fluss.Config({"bootstrap.servers": "127.0.0.1:9123"})
+config.writer_recover_on_out_of_order_sequence = True
+conn = await fluss.FlussConnection.create(config)
+table = await conn.get_table(table_path)
+writer = table.new_append().create_writer()
+handle = writer.append(row)
+await writer.flush()
+await handle.wait()
+```
 
 ## `FlussConnection`
 

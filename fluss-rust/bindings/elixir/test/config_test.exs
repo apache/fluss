@@ -296,6 +296,14 @@ defmodule Fluss.ConfigTest do
     assert config.writer_enable_idempotence == false
   end
 
+  test "set_writer_recover_on_out_of_order_sequence/2 sets the recovery flag" do
+    config =
+      Fluss.Config.new("localhost:9123")
+      |> Fluss.Config.set_writer_recover_on_out_of_order_sequence(true)
+
+    assert config.writer_recover_on_out_of_order_sequence == true
+  end
+
   test "set_writer_max_inflight_requests_per_bucket/2 sets the inflight limit" do
     config =
       Fluss.Config.new("localhost:9123")
