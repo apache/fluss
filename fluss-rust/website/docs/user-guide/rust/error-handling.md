@@ -169,7 +169,7 @@ match result {
 
 ### Partition Not Found
 
-The partition does not exist on a partitioned table.
+The partition does not exist on a partitioned table (for example when `writer_dynamic_create_partition_enabled` is `false` for non-historical writes, when a partition retires while requests to it are already sent or in flight, or when the `__historical__` partition target itself is missing). For tables with `table.datalake.historical-partition.enabled = true`, confirmed expired partitions route to `__historical__` even when dynamic creation is `false`.
 
 ```rust
 use fluss::error::FlussError;

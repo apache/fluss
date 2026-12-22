@@ -18,10 +18,12 @@
 use crate::client::broadcast::{BatchWriteResult, BroadcastOnce};
 use crate::client::{Record, ResultHandle, WriteRecord};
 use crate::error::{Error, Result};
-use crate::metadata::{KvFormat, PhysicalTablePath};
+use crate::metadata::{HISTORICAL_PARTITION_VALUE, KvFormat, PhysicalTablePath};
 use crate::record::kv::KvRecordBatchBuilder;
-use crate::record::{ArrowBatchConfig, MemoryLogRecordsArrowBuilder};
-use crate::record::{NO_BATCH_SEQUENCE, NO_WRITER_ID};
+use crate::record::{
+    ArrowBatchConfig, MemoryLogRecordsArrowBuilder, NO_BATCH_SEQUENCE, NO_WRITER_ID,
+    rewrite_log_batch_writer_state,
+};
 use crate::{PartitionId, TableId};
 use bytes::Bytes;
 use std::cmp::max;
@@ -44,6 +46,10 @@ pub struct InnerWriteBatch {
     last_acked_sequence_at_send: i32,
     /// The bucket count the bucket id was computed with, or 0 before routing sets it.
     routing_bucket_count: i32,
+    /// Cached `__historical__` physical target path when this batch targets the table's internal
+    /// historical partition (`None` for normal writes). When `Some`, the original partition name
+    /// is taken from `physical_table_path`.
+    historical_target_path: Option<Arc<PhysicalTablePath>>,
 }
 
 impl InnerWriteBatch {
@@ -67,6 +73,7 @@ impl InnerWriteBatch {
             sequence_partition_id: None,
             last_acked_sequence_at_send: -1,
             routing_bucket_count: 0,
+            historical_target_path: None,
         }
     }
 
@@ -223,6 +230,55 @@ impl WriteBatch {
         self.inner_batch().physical_table_path()
     }
 
+    pub fn targets_historical_partition(&self) -> bool {
+        self.inner_batch().historical_target_path.is_some()
+    }
+
+    pub fn original_partition_name(&self) -> Option<&str> {
+        if self.targets_historical_partition() {
+            self.physical_table_path()
+                .get_partition_name()
+                .map(String::as_str)
+        } else {
+            None
+        }
+    }
+
+    pub fn write_target_path(&self) -> Arc<PhysicalTablePath> {
+        let inner = self.inner_batch();
+        Arc::clone(
+            inner
+                .historical_target_path
+                .as_ref()
+                .unwrap_or(&inner.physical_table_path),
+        )
+    }
+
+    pub(crate) fn reroute_to_historical_target(&mut self, target_path: Arc<PhysicalTablePath>) {
+        debug_assert!(
+            self.physical_table_path().get_partition_name().is_some(),
+            "A historical write batch must have an original partition name."
+        );
+        debug_assert_eq!(
+            target_path.get_partition_name().map(String::as_str),
+            Some(HISTORICAL_PARTITION_VALUE)
+        );
+        self.inner_batch_mut().historical_target_path = Some(target_path);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reroute_to_historical_partition(&mut self) {
+        let target_path = Arc::new(PhysicalTablePath::of_partitioned(
+            Arc::new(self.physical_table_path().get_table_path().clone()),
+            Some(HISTORICAL_PARTITION_VALUE.to_string()),
+        ));
+        self.reroute_to_historical_target(target_path);
+    }
+
+    pub(crate) fn clear_historical_partition(&mut self) {
+        self.inner_batch_mut().historical_target_path = None;
+    }
+
     pub fn table_id(&self) -> TableId {
         self.inner_batch().table_id()
     }
@@ -331,7 +387,11 @@ impl ArrowLogWriteBatch {
             .set_writer_state(writer_id, batch_base_sequence);
         self.write_batch.batch_sequence = batch_base_sequence;
         self.write_batch.writer_id = writer_id;
-        self.built_records = None;
+        // First build drains the Arrow column builders via finish(), so rewrite only the header
+        // fields and CRC in place on the cached bytes instead of dropping and rebuilding them.
+        if let Some(ref mut built) = self.built_records {
+            *built = rewrite_log_batch_writer_state(built, writer_id, batch_base_sequence);
+        }
     }
 
     pub fn build(&mut self) -> Result<Bytes> {
@@ -930,5 +990,170 @@ mod tests {
             appended2 > 500,
             "second batch should accept more records with updated ratio, got: {appended2}"
         );
+    }
+
+    #[test]
+    fn historical_partition_flags_and_target_path() {
+        let table_path = Arc::new(TablePath::new("db", "tbl"));
+        let original_path = Arc::new(PhysicalTablePath::of_partitioned(
+            Arc::clone(&table_path),
+            Some("20200101".to_string()),
+        ));
+        let expected_historical = Arc::new(PhysicalTablePath::of_partitioned(
+            table_path,
+            Some(HISTORICAL_PARTITION_VALUE.to_string()),
+        ));
+
+        let mut kv_batch = WriteBatch::Kv(KvWriteBatch::new(
+            1,
+            Arc::clone(&original_path),
+            1,
+            1,
+            1024,
+            KvFormat::COMPACTED,
+            None,
+            0,
+        ));
+        assert!(!kv_batch.targets_historical_partition());
+        assert_eq!(kv_batch.original_partition_name(), None);
+        assert_eq!(kv_batch.write_target_path(), original_path);
+
+        kv_batch.reroute_to_historical_partition();
+        assert!(kv_batch.targets_historical_partition());
+        assert_eq!(kv_batch.original_partition_name(), Some("20200101"));
+        assert_eq!(kv_batch.write_target_path(), expected_historical);
+
+        kv_batch.clear_historical_partition();
+        assert!(!kv_batch.targets_historical_partition());
+        assert_eq!(kv_batch.original_partition_name(), None);
+        assert_eq!(kv_batch.write_target_path(), original_path);
+
+        let row_type = RowType::with_data_types(vec![crate::metadata::DataTypes::int()]);
+        let mut arrow_batch = WriteBatch::ArrowLog(
+            ArrowLogWriteBatch::new(
+                2,
+                Arc::clone(&original_path),
+                1,
+                ArrowBatchConfig {
+                    schema_id: 1,
+                    row_type,
+                    stats_index_mapping: None,
+                    compression: crate::compression::ArrowCompressionInfo::from_conf(
+                        &std::collections::HashMap::new(),
+                    )
+                    .unwrap(),
+                    write_limit: 1024,
+                    compression_ratio_estimator: Arc::new(
+                        crate::compression::ArrowCompressionRatioEstimator::default(),
+                    ),
+                },
+                0,
+                false,
+            )
+            .unwrap(),
+        );
+        assert!(!arrow_batch.targets_historical_partition());
+        assert_eq!(arrow_batch.original_partition_name(), None);
+        assert_eq!(arrow_batch.write_target_path(), original_path);
+
+        arrow_batch.reroute_to_historical_partition();
+        assert!(arrow_batch.targets_historical_partition());
+        assert_eq!(arrow_batch.original_partition_name(), Some("20200101"));
+        assert_eq!(arrow_batch.write_target_path(), expected_historical);
+
+        arrow_batch.clear_historical_partition();
+        assert!(!arrow_batch.targets_historical_partition());
+        assert_eq!(arrow_batch.original_partition_name(), None);
+        assert_eq!(arrow_batch.write_target_path(), original_path);
+    }
+
+    #[test]
+    fn arrow_batch_set_writer_state_after_build_preserves_rows_and_updates_crc() {
+        for stats_index_mapping in [None, Some(vec![0])] {
+            let table_path = TablePath::new("db", "hist");
+            let original_path = Arc::new(PhysicalTablePath::of_partitioned(
+                Arc::new(table_path.clone()),
+                Some("20200102".to_string()),
+            ));
+            let schema = crate::metadata::Schema::builder()
+                .column("id", crate::metadata::DataTypes::int())
+                .column("dt", crate::metadata::DataTypes::string())
+                .build()
+                .unwrap();
+            let descriptor = crate::metadata::TableDescriptor::builder()
+                .schema(schema)
+                .partitioned_by(vec!["dt"])
+                .distributed_by(Some(1), vec![])
+                .build()
+                .unwrap();
+            let table_info = Arc::new(crate::metadata::TableInfo::of(
+                table_path, 1, 1, descriptor, 0, 0,
+            ));
+            let row_type = table_info.get_row_type().clone();
+            let mut batch = ArrowLogWriteBatch::new(
+                1,
+                Arc::clone(&original_path),
+                1,
+                ArrowBatchConfig {
+                    schema_id: 1,
+                    row_type: row_type.clone(),
+                    stats_index_mapping: stats_index_mapping.clone(),
+                    compression: crate::compression::ArrowCompressionInfo::from_conf(
+                        &std::collections::HashMap::new(),
+                    )
+                    .unwrap(),
+                    write_limit: 4096,
+                    compression_ratio_estimator: Arc::new(
+                        crate::compression::ArrowCompressionRatioEstimator::default(),
+                    ),
+                },
+                0,
+                false,
+            )
+            .unwrap();
+
+            let mut row = crate::row::GenericRow::new(2);
+            row.set_field(0, 7i32);
+            row.set_field(1, "20200102");
+            let record = WriteRecord::for_append(Arc::clone(&table_info), original_path, 1, &row);
+            assert!(batch.try_append(&record).unwrap().is_some());
+            batch.set_writer_state(42, 1);
+            batch.close();
+
+            let initial_bytes = batch.build().unwrap();
+            let read_context = crate::record::ReadContext::new(
+                crate::record::to_arrow_schema(&row_type).unwrap(),
+                Arc::new(row_type),
+                false,
+            );
+            let initial_log = crate::record::LogRecordBatch::new(initial_bytes);
+            initial_log.ensure_valid().unwrap();
+            assert_eq!(initial_log.batch_sequence(), 1);
+            assert_eq!(
+                initial_log.record_batch(&read_context).unwrap().num_rows(),
+                1
+            );
+
+            batch.set_writer_state(42, 0);
+            let rebuilt_bytes = batch.build().unwrap();
+            let rebuilt_log = crate::record::LogRecordBatch::new(rebuilt_bytes);
+            rebuilt_log.ensure_valid().unwrap();
+            assert_eq!(rebuilt_log.writer_id(), 42);
+            assert_eq!(rebuilt_log.batch_sequence(), 0);
+            let arrow_batch = rebuilt_log.record_batch(&read_context).unwrap();
+            assert_eq!(arrow_batch.num_rows(), 1);
+            let ids = arrow_batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow::array::Int32Array>()
+                .unwrap();
+            let dts = arrow_batch
+                .column(1)
+                .as_any()
+                .downcast_ref::<arrow::array::StringArray>()
+                .unwrap();
+            assert_eq!(ids.value(0), 7);
+            assert_eq!(dts.value(0), "20200102");
+        }
     }
 }

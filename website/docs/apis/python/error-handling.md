@@ -94,6 +94,7 @@ except fluss.FlussError as e:
 | `ErrorCode.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION`      | 28   | Wrote to server but with low ISR size     |
 | `ErrorCode.NOT_ENOUGH_REPLICAS_EXCEPTION`                   | 29   | Low ISR size at write time                |
 | `ErrorCode.LEADER_NOT_AVAILABLE_EXCEPTION`                  | 44   | No leader available for partition         |
+| `ErrorCode.HISTORICAL_PARTITION_THROTTLED`                  | 73   | Too many historical partition requests    |
 
 Client-side errors (`ErrorCode.CLIENT_ERROR`, code -2) always return `False` from `is_retriable`.
 
@@ -126,7 +127,7 @@ except fluss.FlussError as e:
 
 ### Partition Not Found
 
-Dropping a partition that doesn't exist, writing to one when `writer.dynamic-create-partition.enabled` is `false`, or a write already sent to a partition that was dropped meanwhile.
+Dropping a partition that doesn't exist, writing to one when `writer.dynamic-create-partition.enabled` is `false` (except expired partitions on tables with `table.datalake.historical-partition.enabled = true`, which route to `__historical__`), a write already sent or queued while requests to a retired partition are in flight, or when the `__historical__` target itself does not exist.
 
 ```python
 try:

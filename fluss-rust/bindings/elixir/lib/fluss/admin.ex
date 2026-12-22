@@ -24,7 +24,8 @@ defmodule Fluss.Admin do
   A partition spec maps partition columns (atoms or strings) to string values, e.g.
   `%{region: "EU"}`. A write to a partition that doesn't exist creates it, unless
   `Fluss.Config.set_writer_dynamic_create_partition_enabled/2` turns that off, in which case the
-  write fails with `:partition_not_exists`.
+  write fails with `:partition_not_exists` (except expired partitions on tables with
+  `table.datalake.historical-partition.enabled` set to `"true"`, which route to `__historical__`).
 
   `list_offsets/5` returns `%{bucket_id => offset}` for `:earliest`, `:latest` or
   `{:timestamp, milliseconds}`, the first offset at or after that time: the latest offset if

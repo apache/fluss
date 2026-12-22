@@ -124,7 +124,9 @@ pub struct Config {
     pub writer_bucket_no_key_assigner: NoKeyAssigner,
 
     /// Create a partition that a write targets but that does not exist yet.
-    /// When disabled, such writes fail with `PartitionNotExists`.
+    /// When disabled, such writes fail with `PartitionNotExists` (except expired partitions
+    /// on tables with `table.datalake.historical-partition.enabled = true`, which route to
+    /// `__historical__`).
     /// Default: true (matching Java `client.writer.dynamic-create-partition.enabled`).
     #[arg(
         long,
