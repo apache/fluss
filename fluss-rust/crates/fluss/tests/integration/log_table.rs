@@ -1971,7 +1971,7 @@ mod table_test {
                 "fixed_schema={fixed_schema}"
             );
 
-            // Before #4927 the server rejected projections that included a newly added column.
+            // Older servers reject projections of columns missing from historical batches.
             if server_predates_1_0() || fluss_test_cluster::fluss_version() == "1.0.0" {
                 continue;
             }
