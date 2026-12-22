@@ -646,11 +646,44 @@ Implements the `InternalRow` trait (see below).
 | `fn get_timestamp_ntz(&self, idx: usize, precision: u32) -> Result<TimestampNtz>`      | Get timestamp value                     |
 | `fn get_timestamp_ltz(&self, idx: usize, precision: u32) -> Result<TimestampLtz>`      | Get timestamp with local timezone value |
 | `fn get_bytes(&self, idx: usize) -> Result<&[u8]>`                                     | Get bytes value                         |
+| `fn get_variant(&self, idx: usize) -> Result<Variant<'_>>`                            | Borrow the encoded dictionary and value |
 | `fn get_binary(&self, idx: usize, length: usize) -> Result<&[u8]>`                     | Get fixed-length binary value           |
 | `fn get_char(&self, idx: usize, length: usize) -> Result<&str>`                        | Get fixed-length char value             |
 | `fn get_array(&self, idx: usize) -> Result<ArrayView<'_>>`                             | Get array value (zero-copy view)        |
 | `fn get_map(&self, idx: usize) -> Result<MapView<'_>>`                                 | Get map value (zero-copy view)          |
 | `fn get_row(&self, idx: usize) -> Result<RowView<'_>>`                                 | Get nested row value (zero-copy view)   |
+
+For `VARIANT`, check `is_null_at(idx)` for SQL NULL before calling
+`get_variant(idx)`. The returned value borrows the Parquet Variant `metadata`
+and `value` bytes. `get_field("x")?` and `get_element(0)?` return `None` for a
+missing child; an explicit JSON null returns `Some` with `is_null() == true`.
+
+```rust
+let scan = table.new_scan().project_by_name(&["id", "v:x", "v:x::INT"])?;
+let scanner = scan.create_log_scanner()?;
+```
+
+Record-mode log scans support top-level fields. Literal column names take
+precedence. Missing fields and failed casts yield SQL NULL. Batch and limit
+scans select whole columns. Arrow batches expose complete values as
+`arrow.parquet.variant` structs, even for shredded log data.
+
+To select the field even if the table has a column named `v:x`, use
+`project_fields`. Select duplicate output names by position.
+
+```rust
+use fluss::client::ScanProjection;
+let scan = table.new_scan().project_fields(&[
+    ScanProjection::column("id"),
+    ScanProjection::variant_field("v", "x"),
+    ScanProjection::variant_field_as("v", "x", DataTypes::int()),
+])?;
+```
+
+Use `Variant::new(metadata, value)` for borrowed buffers, `to_json()` for JSON
+text, and `from_bytes` / `to_bytes` for the COMPACTED field payload.
+Read VARIANT columns in ARROW logs and primary-key table values.
+Writing tables with VARIANT columns is not supported.
 
 The nested getters return borrowed views — `ArrayView`, `MapView`, `RowView`. Read elements directly through the `DataGetters` accessors, or call `try_into_binary()` (`try_into_generic()` for rows) for the owned binary form.
 
@@ -769,6 +802,7 @@ log_scanner.subscribe(0, latest).await?;
 | `DataTypes::double()`                            | `DataType` | 64-bit floating point              |
 | `DataTypes::string()`                            | `DataType` | Variable-length string             |
 | `DataTypes::bytes()`                             | `DataType` | Variable-length byte array         |
+| `DataTypes::variant()`                           | `DataType` | Parquet Variant value              |
 | `DataTypes::date()`                              | `DataType` | Date (days since epoch)            |
 | `DataTypes::time()`                              | `DataType` | Time (milliseconds since midnight) |
 | `DataTypes::timestamp()`                         | `DataType` | Timestamp without timezone         |

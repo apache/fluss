@@ -457,6 +457,7 @@ enum class TypeId {
     Array = 17,
     Map = 18,
     Row = 19,
+    Variant = 20,
 };
 
 class DataType {
@@ -473,6 +474,7 @@ class DataType {
     static DataType Double() { return DataType(TypeId::Double); }
     static DataType String() { return DataType(TypeId::String); }
     static DataType Bytes() { return DataType(TypeId::Bytes); }
+    static DataType Variant() { return DataType(TypeId::Variant); }
     static DataType Date() { return DataType(TypeId::Date); }
     static DataType Time(int32_t precision = 0) { return DataType(TypeId::Time, precision, 0); }
     static DataType Timestamp(int32_t precision = 6) {
@@ -785,6 +787,7 @@ struct TableInfo {
 
 namespace detail {
 struct ColumnInfo {
+    static constexpr size_t kAmbiguousIndex = std::numeric_limits<size_t>::max();
     size_t index;
     TypeId type_id;
 };
@@ -794,6 +797,9 @@ inline size_t ResolveColumn(const ColumnMap& map, const std::string& name) {
     auto it = map.find(name);
     if (it == map.end()) {
         throw std::runtime_error("Unknown column '" + name + "'");
+    }
+    if (it->second.index == ColumnInfo::kAmbiguousIndex) {
+        throw std::runtime_error("Ambiguous column '" + name + "'; use a column index");
     }
     return it->second.index;
 }
@@ -822,6 +828,7 @@ struct NamedGetters {
     std::pair<const uint8_t*, size_t> GetBytes(const std::string& n) const {
         return Self().GetBytes(Self().Resolve(n));
     }
+    auto GetVariant(const std::string& n) const { return Self().GetVariant(Self().Resolve(n)); }
     fluss::Date GetDate(const std::string& n) const { return Self().GetDate(Self().Resolve(n)); }
     fluss::Time GetTime(const std::string& n) const { return Self().GetTime(Self().Resolve(n)); }
     fluss::Timestamp GetTimestamp(const std::string& n) const {
@@ -860,6 +867,34 @@ struct PrefixData {
 };
 }  // namespace detail
 
+struct Variant;
+
+/// Borrowed Parquet Variant bytes. Both fields are binary and may contain zero bytes.
+struct VariantView {
+    std::string_view metadata;
+    std::string_view value;
+
+    /// Return an owned child. A missing key or a non-object yields std::nullopt;
+    /// a JSON null is a present value. Invalid encodings throw.
+    std::optional<Variant> GetField(std::string_view name) const;
+    /// Non-arrays and out-of-bounds indices yield std::nullopt.
+    std::optional<Variant> GetElement(size_t index) const;
+    /// Serialize a complete Variant; throws for an invalid encoding.
+    std::string ToJson() const;
+};
+
+/// An owned Parquet Variant. Use IsNull on the row for SQL NULL.
+struct Variant {
+    std::string metadata;
+    std::string value;
+
+    /// Parse one JSON value. Duplicate keys and trailing content are rejected.
+    static Variant FromJson(std::string_view json);
+    VariantView View() const& { return {metadata, value}; }
+    VariantView View() const&& = delete;
+    std::string ToJson() const { return View().ToJson(); }
+};
+
 /// One recursive handle for reading a complex (ARRAY / MAP / ROW) column value.
 /// `Navigate` with At/KeyAt/ValueAt/Field — each returns a child `Value`; read a
 /// leaf with the Get* methods (no index — the handle points at one value).
@@ -884,6 +919,9 @@ class Value {
     double GetFloat64() const;
     std::string GetString() const;
     std::vector<uint8_t> GetBytes() const;
+    /// Borrows both buffers from this Value. Check IsNull() for SQL NULL first.
+    VariantView GetVariant() const&;
+    VariantView GetVariant() const&& = delete;
     fluss::Date GetDate() const;
     fluss::Time GetTime() const;
     fluss::Timestamp GetTimestamp() const;
@@ -1152,6 +1190,9 @@ class RowView : public detail::NamedGetters<RowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows from the scan data retained by this row. Check IsNull first;
+    /// JSON null is a valid encoded value. Throws on SQL NULL or a type mismatch.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1171,6 +1212,7 @@ class RowView : public detail::NamedGetters<RowView> {
     using detail::NamedGetters<RowView>::GetFloat64;
     using detail::NamedGetters<RowView>::GetString;
     using detail::NamedGetters<RowView>::GetBytes;
+    using detail::NamedGetters<RowView>::GetVariant;
     using detail::NamedGetters<RowView>::GetDate;
     using detail::NamedGetters<RowView>::GetTime;
     using detail::NamedGetters<RowView>::GetTimestamp;
@@ -1211,6 +1253,8 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1230,6 +1274,7 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     using detail::NamedGetters<PrefixRowView>::GetFloat64;
     using detail::NamedGetters<PrefixRowView>::GetString;
     using detail::NamedGetters<PrefixRowView>::GetBytes;
+    using detail::NamedGetters<PrefixRowView>::GetVariant;
     using detail::NamedGetters<PrefixRowView>::GetDate;
     using detail::NamedGetters<PrefixRowView>::GetTime;
     using detail::NamedGetters<PrefixRowView>::GetTimestamp;
@@ -1650,6 +1695,8 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1669,6 +1716,7 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     using detail::NamedGetters<LookupResult>::GetFloat64;
     using detail::NamedGetters<LookupResult>::GetString;
     using detail::NamedGetters<LookupResult>::GetBytes;
+    using detail::NamedGetters<LookupResult>::GetVariant;
     using detail::NamedGetters<LookupResult>::GetDate;
     using detail::NamedGetters<LookupResult>::GetTime;
     using detail::NamedGetters<LookupResult>::GetTimestamp;
@@ -2099,6 +2147,29 @@ class UnionReadReader {
 };
 #endif
 
+/// Select literal columns and top-level VARIANT fields without name ambiguity.
+class ScanProjection {
+   public:
+    static ScanProjection Column(std::string column) {
+        return ScanProjection(std::move(column), std::nullopt, std::nullopt);
+    }
+    /// Missing fields and failed casts yield SQL NULL. Without a target,
+    /// an explicit JSON null remains a non-null VARIANT.
+    static ScanProjection VariantField(std::string column, std::string field,
+                                       std::optional<DataType> target = std::nullopt) {
+        return ScanProjection(std::move(column), std::move(field), std::move(target));
+    }
+
+   private:
+    friend class TableScan;
+    ScanProjection(std::string column, std::optional<std::string> field,
+                   std::optional<DataType> target)
+        : column_(std::move(column)), field_(std::move(field)), target_(std::move(target)) {}
+    std::string column_;
+    std::optional<std::string> field_;
+    std::optional<DataType> target_;
+};
+
 class TableScan {
    public:
     TableScan(const TableScan&) = delete;
@@ -2130,6 +2201,16 @@ class TableScan {
     Result CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out);
     Result CreateLogScanner(const ConsumerGroupOptions& group, const ConsumerOffsetOptions& options,
                             LogScanner& out);
+
+    /// Select literal columns and VARIANT fields for this scanner only. The list must
+    /// be nonempty and cannot be combined with ProjectByName or ProjectByIndex.
+    /// Name-based getters throw for duplicate output names. Use positions instead.
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields, LogScanner& out);
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                      const ConsumerGroupOptions& group, LogScanner& out);
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                      const ConsumerGroupOptions& group,
+                                      const ConsumerOffsetOptions& options, LogScanner& out);
 
     /// Creates a batch-mode log scanner that yields Arrow record batches.
     ///
@@ -2195,7 +2276,8 @@ class TableScan {
                                 const ConsumerOffsetOptions& options = {});
     Result DoCreateScanner(LogScanner& out, bool is_record_batch,
                            const ConsumerGroupOptions* group = nullptr,
-                           const ConsumerOffsetOptions& options = {});
+                           const ConsumerOffsetOptions& options = {},
+                           const std::vector<ScanProjection>* selections = nullptr);
     struct EncodedPredicate;
     EncodedPredicate EncodePredicate() const;
 #ifdef FLUSS_ENABLE_UNION_READ

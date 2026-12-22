@@ -223,7 +223,7 @@ fn bind_literal(field: &DataField, literal: &Literal) -> Result<Literal> {
         | (DataType::Time(_), Literal::Time(_))
         | (DataType::Timestamp(_), Literal::TimestampNtz(_))
         | (DataType::TimestampLTz(_), Literal::TimestampLtz(_)) => literal.clone(),
-        (DataType::Array(_) | DataType::Map(_) | DataType::Row(_), _) => {
+        (DataType::Array(_) | DataType::Map(_) | DataType::Row(_) | DataType::Variant(_), _) => {
             return Err(unsupported_column(field));
         }
         _ => return Err(mismatch(field, literal)),

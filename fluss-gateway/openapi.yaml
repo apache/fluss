@@ -218,6 +218,15 @@ components:
         type: object
       - additionalProperties: false
         properties:
+          type:
+            enum:
+            - VARIANT
+            type: string
+        required:
+        - type
+        type: object
+      - additionalProperties: false
+        properties:
           length:
             minimum: 0
             type: integer
@@ -866,6 +875,17 @@ components:
           type:
             enum:
             - BYTES
+            type: string
+        required:
+        - type
+        type: object
+      - additionalProperties: false
+        properties:
+          nullable:
+            type: boolean
+          type:
+            enum:
+            - VARIANT
             type: string
         required:
         - type

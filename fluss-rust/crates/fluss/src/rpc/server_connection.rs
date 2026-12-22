@@ -1061,7 +1061,7 @@ where
             .write(&mut buf)
             .map_err(|e| RequestFailure::NotSent(RpcError::WriteMessageError(e).into()))?;
         // write message body
-        msg.write(&mut buf)
+        msg.write_versioned(&mut buf, api_version)
             .map_err(|e| RequestFailure::NotSent(RpcError::WriteMessageError(e).into()))?;
 
         let (tx, rx) = channel();
@@ -2079,7 +2079,7 @@ mod tests {
                 min_version: 0,
                 max_version: 2,
             },
-            // Disjoint: server v5..v7, client v0 only → error
+            // Disjoint: server v5..v7, client v0..v1 → error
             PbApiVersion {
                 api_key: 1015,
                 min_version: 5,
@@ -2143,6 +2143,91 @@ mod tests {
                 .highest_available_version(ApiKey::FetchLog)
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn ordinary_fetch_log_preserves_projection_and_filter_across_versions() {
+        use crate::proto::{
+            FetchLogRequest, PbFetchLogReqForBucket, PbFetchLogReqForTable, PbPredicate,
+        };
+        use prost::Message;
+        let body = FetchLogRequest {
+            follower_server_id: -1,
+            tables_req: vec![PbFetchLogReqForTable {
+                table_id: 42,
+                projection_pushdown_enabled: true,
+                projected_fields: vec![2, 0],
+                buckets_req: vec![PbFetchLogReqForBucket {
+                    bucket_id: 3,
+                    fetch_offset: 19,
+                    ..Default::default()
+                }],
+                filter_schema_id: Some(7),
+                filter_predicate: Some(PbPredicate {
+                    leaf: Some(crate::proto::PbLeafPredicate {
+                        function: 6,
+                        field_id: 2,
+                        literals: vec![],
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let request = crate::rpc::message::FetchLogRequest::new(body.clone());
+        for (min, max) in [(0, 0), (0, 1), (1, 1)] {
+            let (conn, mut server) = duplex_conn(4096);
+            *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
+                api_key: 1015,
+                min_version: min,
+                max_version: max,
+            }]));
+            let _pending = conn.dispatch_request(&request).await.unwrap();
+            let frame = server.read_message(4096).await.unwrap();
+            assert_eq!(i16::from_be_bytes([frame[2], frame[3]]), max as i16);
+            assert_eq!(&frame[REQUEST_HEADER_LENGTH..], body.encode_to_vec());
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_log_sends_variant_hints_only_to_v1_peers() {
+        use crate::proto::{FetchLogRequest, PbFetchLogReqForTable, PbVariantFieldProjection};
+        use prost::Message;
+
+        let request = crate::rpc::message::FetchLogRequest::new(FetchLogRequest {
+            tables_req: vec![PbFetchLogReqForTable {
+                projection_pushdown_enabled: true,
+                projected_fields: vec![2],
+                variant_field_projections: vec![PbVariantFieldProjection {
+                    column_index: Some(2),
+                    field_names: vec!["city".into()],
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        // A retry against a newer peer must still carry the original hints.
+        for version in [0, 1] {
+            let (conn, mut server) = duplex_conn(4096);
+            *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
+                api_key: 1015,
+                min_version: 0,
+                max_version: version,
+            }]));
+            let _pending = conn.dispatch_request(&request).await.unwrap();
+            let frame = server.read_message(4096).await.unwrap();
+            assert_eq!(i16::from_be_bytes([frame[2], frame[3]]), version as i16);
+            let body = FetchLogRequest::decode(&frame[REQUEST_HEADER_LENGTH..]).unwrap();
+            let table = &body.tables_req[0];
+            assert!(table.projection_pushdown_enabled);
+            assert_eq!(table.projected_fields, [2]);
+            if version == 0 {
+                assert!(table.variant_field_projections.is_empty());
+            } else {
+                assert_eq!(table.variant_field_projections[0].field_names, ["city"]);
+            }
+        }
     }
 
     #[test]

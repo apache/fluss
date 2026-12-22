@@ -1087,7 +1087,11 @@ fn validate_additive_schema(row_type: &RowType, fields: &[paimon::spec::DataFiel
         || business_fields
             .iter()
             .zip(row_type.fields())
-            .any(|(lake, fluss)| lake.name() != fluss.name())
+            .any(|(lake, fluss)| {
+                lake.name() != fluss.name()
+                    || matches!(lake.data_type(), paimon::spec::DataType::Variant(_))
+                        != matches!(fluss.data_type(), DataType::Variant(_))
+            })
         || row_type.fields()[business_fields.len()..]
             .iter()
             .any(|field| !field.data_type().is_nullable())
