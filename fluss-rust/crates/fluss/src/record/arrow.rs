@@ -1784,6 +1784,19 @@ pub struct ArrowReader {
 }
 
 impl ArrowReader {
+    pub(super) fn columns(&self) -> &[crate::row::column_vector::TypedColumn] {
+        &self.batch.columns
+    }
+
+    pub(super) fn projected(
+        columns: Vec<crate::row::column_vector::TypedColumn>,
+        num_rows: usize,
+    ) -> Self {
+        Self {
+            batch: Arc::new(TypedBatch::projected(columns, num_rows)),
+        }
+    }
+
     pub fn new(record_batch: Arc<RecordBatch>, row_type: Arc<RowType>) -> Result<Self> {
         Self::new_with_fluss_row_type(record_batch, row_type, None)
     }
@@ -3351,6 +3364,25 @@ mod tests {
         assert_eq!(rx.get_variant(0)?.to_json()?, r#"{"a":1,"x":7}"#);
         assert_eq!(ry.get_variant(0)?.to_json()?, r#"{"a":1,"y":7}"#);
         assert_eq!(rx.get_record_batch().unwrap(), &ctx.record_batch(x)?);
+        Ok(())
+    }
+
+    #[test]
+    fn field_projection_preserves_shredded_dictionary_ids() -> Result<()> {
+        let (row, bytes) = shredded_ipc("x", &[2, 1, 2, 0, 2, 12, 42])?;
+        let plan = crate::record::VariantProjection::parse(&row, &["v:x", "id", "v:x::INT", "v"])?;
+        let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
+        let projected = plan
+            .variant
+            .unwrap()
+            .project(&ctx.row_reader(bytes.into())?)?;
+        // The empty key in the first dictionary must not prevent the cast.
+        assert_eq!(projected.read(0).get_int(2)?, 7);
+        let second = projected.read(1);
+        assert_eq!(second.get_variant(0)?.to_json()?, r#"{"z":42}"#);
+        assert_eq!(second.get_int(1)?, 41);
+        assert!(second.is_null_at(2)?);
+        assert_eq!(second.get_variant(3)?.to_json()?, r#"{"x":{"z":42}}"#);
         Ok(())
     }
 

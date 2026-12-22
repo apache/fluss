@@ -853,14 +853,26 @@ impl LogRecordBatch {
     }
 
     pub fn records(&self, read_context: &ReadContext) -> Result<LogRecordIterator> {
+        self.records_with_projection(read_context, None)
+    }
+
+    pub(crate) fn records_with_projection(
+        &self,
+        read_context: &ReadContext,
+        projection: Option<&super::VariantProjection>,
+    ) -> Result<LogRecordIterator> {
         self.ensure_header_complete()?;
         if self.record_count() == 0 {
             self.ensure_empty_record_payload()?;
             return Ok(LogRecordIterator::empty());
         }
         let (change_types, data) = self.read_records_data(read_context)?;
-        let arrow_reader = read_context.row_reader(data)?;
-        self.ensure_record_count(arrow_reader.row_count())?;
+        let reader = read_context.row_reader(data)?;
+        self.ensure_record_count(reader.row_count())?;
+        let arrow_reader = match projection {
+            Some(plan) => plan.project(&reader)?,
+            None => reader,
+        };
         let iterator = ArrowLogRecordIterator::new(
             arrow_reader,
             self.base_log_offset(),

@@ -253,6 +253,13 @@ mod ffi {
         child_count: u32,
     }
 
+    struct FfiScanProjection {
+        column: String,
+        is_field: bool,
+        field: String,
+        target: Vec<FfiTypeNode>,
+    }
+
     struct FfiVariantView<'a> {
         metadata: &'a [u8],
         value: &'a [u8],
@@ -677,6 +684,8 @@ mod ffi {
         fn create_scanner(
             self: &Table,
             column_indices: Vec<usize>,
+            column_names: Vec<String>,
+            fields: Vec<FfiScanProjection>,
             predicate_nodes: Vec<FfiPredicateNode>,
             batch: bool,
             group: FfiConsumerGroupOptions,
@@ -2232,24 +2241,6 @@ impl Table {
         )
     }
 
-    fn resolve_projected_columns(
-        &self,
-        indices: &[usize],
-    ) -> Result<Vec<fcore::metadata::Column>, String> {
-        let all_columns = self.table_info.get_schema().columns();
-        indices
-            .iter()
-            .map(|&i| {
-                all_columns.get(i).cloned().ok_or_else(|| {
-                    format!(
-                        "Invalid column index {i}: schema has {} columns",
-                        all_columns.len()
-                    )
-                })
-            })
-            .collect()
-    }
-
     fn new_append_writer(&self) -> ffi::FfiPtrResult {
         let _enter = RUNTIME.enter();
 
@@ -2273,6 +2264,8 @@ impl Table {
     fn create_scanner(
         &self,
         column_indices: Vec<usize>,
+        column_names: Vec<String>,
+        fields: Vec<ffi::FfiScanProjection>,
         predicate_nodes: Vec<ffi::FfiPredicateNode>,
         batch: bool,
         group: ffi::FfiConsumerGroupOptions,
@@ -2301,19 +2294,27 @@ impl Table {
                     Err(e) => return client_err_ptr(e),
                 };
 
-            let (projected_columns, scan) = if column_indices.is_empty() {
-                (self.table_info.get_schema().columns().to_vec(), scan)
+            let scan = if !fields.is_empty() {
+                let fields = fields
+                    .iter()
+                    .map(types::scan_projection)
+                    .collect::<anyhow::Result<Vec<_>>>();
+                match fields {
+                    Ok(fields) => scan.project_fields(&fields),
+                    Err(e) => return client_err_ptr(e.to_string()),
+                }
+            } else if !column_names.is_empty() {
+                scan.project_by_name(&column_names.iter().map(String::as_str).collect::<Vec<_>>())
+            } else if !column_indices.is_empty() {
+                scan.project(&column_indices)
             } else {
-                let cols = match self.resolve_projected_columns(&column_indices) {
-                    Ok(c) => c,
-                    Err(e) => return client_err_ptr(e),
-                };
-                let scan = match scan.project(&column_indices) {
-                    Ok(s) => s,
-                    Err(e) => return err_ptr_from_core(&e),
-                };
-                (cols, scan)
+                Ok(scan)
             };
+            let scan = match scan {
+                Ok(scan) => scan,
+                Err(e) => return err_ptr_from_core(&e),
+            };
+            let projected_columns = fcore::client::bindings::projected_columns(&scan);
 
             let scanner = if batch {
                 match scan.create_record_batch_log_scanner() {

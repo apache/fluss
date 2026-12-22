@@ -1969,6 +1969,23 @@ mod table_test {
         assert_eq!(data.value(1), object.value.as_ref());
         assert_eq!(data.value(2), mixed.value.as_ref());
         assert_eq!(data.value(4), &[0]);
+
+        let scanner = table
+            .new_scan()
+            .project_by_name(&["v:x::INT"])
+            .unwrap()
+            .create_log_scanner()
+            .unwrap();
+        scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+        let rows = poll_until_count(6, DEFAULT_POLL_TIMEOUT, Duration::from_secs(2), async |d| {
+            scanner.poll(d).await.unwrap().into_iter().collect()
+        })
+        .await;
+        let values: Vec<_> = rows
+            .iter()
+            .map(|r| (!r.row().is_null_at(0).unwrap()).then(|| r.row().get_int(0).unwrap()))
+            .collect();
+        assert_eq!(values, [None, Some(7), Some(22), None, None, Some(42)]);
         conn.get_admin()
             .unwrap()
             .drop_table(&path, false)

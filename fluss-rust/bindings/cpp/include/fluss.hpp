@@ -787,6 +787,7 @@ struct TableInfo {
 
 namespace detail {
 struct ColumnInfo {
+    static constexpr size_t kAmbiguousIndex = std::numeric_limits<size_t>::max();
     size_t index;
     TypeId type_id;
 };
@@ -796,6 +797,9 @@ inline size_t ResolveColumn(const ColumnMap& map, const std::string& name) {
     auto it = map.find(name);
     if (it == map.end()) {
         throw std::runtime_error("Unknown column '" + name + "'");
+    }
+    if (it->second.index == ColumnInfo::kAmbiguousIndex) {
+        throw std::runtime_error("Ambiguous column '" + name + "'; use a column index");
     }
     return it->second.index;
 }
@@ -2141,6 +2145,29 @@ class UnionReadReader {
 };
 #endif
 
+/// Select literal columns and top-level VARIANT fields without name ambiguity.
+class ScanProjection {
+   public:
+    static ScanProjection Column(std::string column) {
+        return ScanProjection(std::move(column), std::nullopt, std::nullopt);
+    }
+    /// Missing fields and failed casts yield SQL NULL. Without a target,
+    /// an explicit JSON null remains a non-null VARIANT.
+    static ScanProjection VariantField(std::string column, std::string field,
+                                       std::optional<DataType> target = std::nullopt) {
+        return ScanProjection(std::move(column), std::move(field), std::move(target));
+    }
+
+   private:
+    friend class TableScan;
+    ScanProjection(std::string column, std::optional<std::string> field,
+                   std::optional<DataType> target)
+        : column_(std::move(column)), field_(std::move(field)), target_(std::move(target)) {}
+    std::string column_;
+    std::optional<std::string> field_;
+    std::optional<DataType> target_;
+};
+
 class TableScan {
    public:
     TableScan(const TableScan&) = delete;
@@ -2172,6 +2199,16 @@ class TableScan {
     Result CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out);
     Result CreateLogScanner(const ConsumerGroupOptions& group, const ConsumerOffsetOptions& options,
                             LogScanner& out);
+
+    /// Select literal columns and VARIANT fields for this scanner only. The list must
+    /// be nonempty and cannot be combined with ProjectByName or ProjectByIndex.
+    /// Name-based getters throw for duplicate output names. Use positions instead.
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields, LogScanner& out);
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                      const ConsumerGroupOptions& group, LogScanner& out);
+    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                      const ConsumerGroupOptions& group,
+                                      const ConsumerOffsetOptions& options, LogScanner& out);
 
     /// Creates a batch-mode log scanner that yields Arrow record batches.
     ///
@@ -2237,7 +2274,8 @@ class TableScan {
                                 const ConsumerOffsetOptions& options = {});
     Result DoCreateScanner(LogScanner& out, bool is_record_batch,
                            const ConsumerGroupOptions* group = nullptr,
-                           const ConsumerOffsetOptions& options = {});
+                           const ConsumerOffsetOptions& options = {},
+                           const std::vector<ScanProjection>* selections = nullptr);
     struct EncodedPredicate;
     EncodedPredicate EncodePredicate() const;
 #ifdef FLUSS_ENABLE_UNION_READ
