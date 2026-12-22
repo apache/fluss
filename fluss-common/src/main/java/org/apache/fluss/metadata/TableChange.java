@@ -17,10 +17,14 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -45,7 +49,8 @@ public interface TableChange {
             DataType dataType,
             @Nullable String comment,
             ColumnPosition position) {
-        return new AddColumn(columnName, dataType, comment, position, null);
+        return new AddColumn(
+                Collections.emptyList(), columnName, dataType, comment, position, null);
     }
 
     /**
@@ -59,7 +64,8 @@ public interface TableChange {
             @Nullable String comment,
             ColumnPosition position,
             @Nullable AggFunction aggFunction) {
-        return new AddColumn(columnName, dataType, comment, position, aggFunction);
+        return new AddColumn(
+                Collections.emptyList(), columnName, dataType, comment, position, aggFunction);
     }
 
     /**
@@ -300,6 +306,7 @@ public interface TableChange {
      * </pre>
      */
     class AddColumn implements SchemaChange {
+        private final List<String> parentPath;
         private final String name;
         private final DataType dataType;
         private final @Nullable String comment;
@@ -308,16 +315,42 @@ public interface TableChange {
         private final ColumnPosition position;
 
         private AddColumn(
+                List<String> parentPath,
                 String name,
                 DataType dataType,
                 @Nullable String comment,
                 ColumnPosition position,
                 @Nullable AggFunction aggFunction) {
+            this.parentPath = parentPath;
             this.name = name;
             this.dataType = dataType;
             this.comment = comment;
             this.position = position;
             this.aggFunction = aggFunction;
+        }
+
+        /** Creates an internal ADD with a separate ROW path so dotted names remain literal. */
+        @Internal
+        public static AddColumn nested(
+                List<String> parentPath,
+                String name,
+                DataType dataType,
+                @Nullable String comment,
+                ColumnPosition position) {
+            checkArgument(!parentPath.isEmpty(), "A nested column requires a parent ROW.");
+            return new AddColumn(
+                    Collections.unmodifiableList(new ArrayList<>(parentPath)),
+                    name,
+                    dataType,
+                    comment,
+                    position,
+                    null);
+        }
+
+        /** Returns the parent ROW path, or an empty list for a top-level addition. */
+        @Internal
+        public List<String> getParentPath() {
+            return parentPath;
         }
 
         public String getName() {

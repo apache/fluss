@@ -860,6 +860,9 @@ public class ClientRpcMessageUtils {
     }
 
     public static PbAddColumn toPbAddColumn(TableChange.AddColumn addColumn) {
+        if (!addColumn.getParentPath().isEmpty()) {
+            throw new IllegalArgumentException("Admin does not support adding nested columns yet.");
+        }
         ColumnPositionType columnPositionType = ColumnPositionType.from(addColumn.getPosition());
 
         PbAddColumn pbAddColumn =
