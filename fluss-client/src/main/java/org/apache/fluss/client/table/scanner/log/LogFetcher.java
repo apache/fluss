@@ -253,12 +253,23 @@ public class LogFetcher implements Closeable {
      * have an in-flight fetch or pending fetch data.
      */
     public void sendFetches() {
-        checkAndUpdateMetadata(fetchableBuckets());
+        checkAndUpdateMetadata(fetchableBuckets(null));
         synchronized (this) {
             // Recompute after metadata update because response callbacks can populate the buffer.
             // Don't perform heavy I/O operations or synchronous waits here.
+            List<TableBucket> buffered = maxFetchWaitMs > 0 ? new ArrayList<>() : null;
             Map<Integer, FetchLogRequest> fetchRequestMap =
-                    prepareFetchLogRequests(fetchableBuckets());
+                    prepareFetchLogRequests(fetchableBuckets(buffered));
+            // Fetch peers now, but don't let a long poll occupy the leader's only request
+            // slot when a buffered bucket drains and needs its next batch.
+            if (buffered != null && !fetchRequestMap.isEmpty()) {
+                for (TableBucket bucket : buffered) {
+                    FetchLogRequest request = fetchRequestMap.get(getTableBucketLeader(bucket));
+                    if (request != null && logScannerStatus.getBucketOffset(bucket) != null) {
+                        request.setMaxWaitMs(0);
+                    }
+                }
+            }
             fetchRequestMap.forEach(
                     (nodeId, fetchLogRequest) -> {
                         LOG.debug("Adding pending request for node id {}", nodeId);
@@ -725,14 +736,8 @@ public class LogFetcher implements Closeable {
         return fetchLogRequests;
     }
 
-    private List<TableBucket> fetchableBuckets() {
-        // This is the set of buckets we have in our buffer
-        Set<TableBucket> exclude = logFetchBuffer.bufferedBuckets();
-
-        if (exclude == null) {
-            return Collections.emptyList();
-        }
-
+    private List<TableBucket> fetchableBuckets(@Nullable List<TableBucket> buffered) {
+        Set<TableBucket> exclude = logFetchBuffer.bufferedBuckets(buffered);
         return logScannerStatus.fetchableBuckets(tableBucket -> !exclude.contains(tableBucket));
     }
 
