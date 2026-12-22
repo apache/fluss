@@ -20,6 +20,9 @@ package org.apache.fluss.flink.tiering.source;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorLogFilter;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorUtils;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorsMismatchException;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.metadata.TableBucket;
@@ -27,13 +30,9 @@ import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.function.SupplierWithException;
 
-import org.roaringbitmap.longlong.LongIterator;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
-
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.time.Duration;
 import java.util.Map;
 import java.util.PrimitiveIterator;
@@ -49,9 +48,6 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  * Applies the deletion vectors of one split, which the bucket's leader serves and which decide
  * where the split ends. The log deletion vector filters the split's records, and the lake deletion
  * vectors become position deletes.
- *
- * <p>The bitmaps are deserialized here since the connector jar relocates their classes, so they
- * can't cross a module boundary.
  */
 final class DeletionVectorSplitHandler {
 
@@ -111,7 +107,12 @@ final class DeletionVectorSplitHandler {
             return false;
         }
         validateDeletionVectors(deletionVectors);
-        logFilter = createLogFilter(deletionVectors);
+        logFilter =
+                new DeletionVectorLogFilter(
+                        split.getTableBucket(),
+                        startingOffset(),
+                        deletionVectors.getLogEndOffset(),
+                        deletionVectors.getLogDeletionVector());
         lakeDeletionVectors = deletionVectors.getLakeDeletionVectors();
         stoppingOffset = deletionVectors.getLogEndOffset();
         return true;
@@ -168,32 +169,13 @@ final class DeletionVectorSplitHandler {
         }
     }
 
-    private DeletionVectorLogFilter createLogFilter(DeletionVectors deletionVectors)
-            throws DeletionVectorsMismatchException {
-        byte[] logDeletionVector = deletionVectors.getLogDeletionVector();
-        Roaring64Bitmap maskedOffsets =
-                logDeletionVector == null
-                        ? new Roaring64Bitmap()
-                        : deserialize("log deletion vector", logDeletionVector);
-        long start = startingOffset();
-        long end = deletionVectors.getLogEndOffset();
-        if (!maskedOffsets.isEmpty()
-                && (maskedOffsets.first() < start || maskedOffsets.last() >= end)) {
-            throw mismatch(
-                    String.format(
-                            "it masks offsets from %s to %s, outside [%s, %s)",
-                            maskedOffsets.first(), maskedOffsets.last(), start, end));
-        }
-        return new DeletionVectorLogFilter(split.getTableBucket(), maskedOffsets);
-    }
-
     /**
      * Returns whether to write a record of the split to the lake.
      *
      * @throws DeletionVectorsMismatchException if the log deletion vector masks a -U or a -D
      */
     boolean shouldWrite(ScanRecord record) throws DeletionVectorsMismatchException {
-        return checkNotNull(logFilter).shouldWrite(record.logOffset(), record.getChangeType());
+        return checkNotNull(logFilter).shouldKeep(record.logOffset(), record.getChangeType());
     }
 
     /**
@@ -208,38 +190,11 @@ final class DeletionVectorSplitHandler {
             throws IOException {
         checkNotNull(logFilter).validateMaskCoverage();
         for (Map.Entry<String, byte[]> entry : checkNotNull(lakeDeletionVectors).entrySet()) {
-            Roaring64Bitmap positions =
-                    deserialize("deletion vector of " + entry.getKey(), entry.getValue());
-            lakeWriterSupplier.get().writePositionDeletes(entry.getKey(), iterator(positions));
+            PrimitiveIterator.OfLong positions =
+                    DeletionVectorUtils.getPositions(
+                            split.getTableBucket(), entry.getKey(), entry.getValue());
+            lakeWriterSupplier.get().writePositionDeletes(entry.getKey(), positions);
         }
-    }
-
-    private Roaring64Bitmap deserialize(String what, byte[] bytes)
-            throws DeletionVectorsMismatchException {
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        if (bytes.length > 0) {
-            try {
-                bitmap.deserialize(ByteBuffer.wrap(bytes));
-            } catch (IOException | RuntimeException e) {
-                throw mismatch(String.format("its %s is not a bitmap (%s)", what, e));
-            }
-        }
-        return bitmap;
-    }
-
-    private static PrimitiveIterator.OfLong iterator(Roaring64Bitmap bitmap) {
-        LongIterator positions = bitmap.getLongIterator();
-        return new PrimitiveIterator.OfLong() {
-            @Override
-            public boolean hasNext() {
-                return positions.hasNext();
-            }
-
-            @Override
-            public long nextLong() {
-                return positions.next();
-            }
-        };
     }
 
     private DeletionVectorsMismatchException mismatch(String message) {
