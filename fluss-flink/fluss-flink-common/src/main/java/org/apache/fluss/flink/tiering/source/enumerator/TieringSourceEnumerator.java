@@ -513,6 +513,8 @@ public class TieringSourceEnumerator
         if (closed) {
             return null;
         }
+        // Retry leases left behind by a failed finish, failover, or earlier heartbeat.
+        retryPendingKvSnapshotLeaseReleases();
         Map<Long, TieringFinishInfo> currentFinishedTables = new HashMap<>(this.finishedTables);
         Map<Long, Long> currentFailedTableEpochs = new HashMap<>(this.failedTableEpochs);
         LakeTieringHeartbeatRequest tieringHeartbeatRequest =
@@ -737,6 +739,9 @@ public class TieringSourceEnumerator
                             e);
                 }
             }
+            // The enumerator is stateless: a restored instance creates a new lease id, so
+            // dropping the current lease on close cannot race with a restart that reuses it.
+            maybeDropKvSnapshotLease();
             IOUtils.closeQuietly(tieringMetrics, "tiering metrics");
             IOUtils.closeQuietly(rpcClient, "tiering RPC client");
             IOUtils.closeQuietly(flussAdmin, "Fluss admin client");
@@ -762,6 +767,13 @@ public class TieringSourceEnumerator
             }
         }
         if (bucketsToLease.isEmpty()) {
+            return;
+        }
+        if (flussAdmin == null) {
+            LOG.warn(
+                    "Skip acquiring kv snapshot lease for tiering table {} because the Fluss "
+                            + "admin client is not initialized.",
+                    tableId);
             return;
         }
         LOG.info(
@@ -822,10 +834,21 @@ public class TieringSourceEnumerator
      * for which acquire failed) are handled as no-ops.
      */
     private void maybeReleaseKvSnapshotLease(long tableId) {
-        Set<TableBucket> bucketsToRelease = leasedBucketsByTable.remove(tableId);
-        if (bucketsToRelease == null || bucketsToRelease.isEmpty()) {
+        // Keep the buckets tracked until the server confirms the release. Removing first
+        // would lose the retry set if releaseSnapshots fails transiently.
+        Set<TableBucket> tracked = leasedBucketsByTable.get(tableId);
+        if (tracked == null || tracked.isEmpty()) {
+            leasedBucketsByTable.remove(tableId);
             return;
         }
+        if (flussAdmin == null) {
+            LOG.warn(
+                    "Skip releasing kv snapshot lease for tiering table {} because the Fluss "
+                            + "admin client is not initialized.",
+                    tableId);
+            return;
+        }
+        Set<TableBucket> bucketsToRelease = new HashSet<>(tracked);
         LOG.info(
                 "Try to release kv snapshot lease {} for tiering table {} with {} buckets.",
                 kvSnapshotLeaseId,
@@ -836,23 +859,70 @@ public class TieringSourceEnumerator
                     .createKvSnapshotLease(kvSnapshotLeaseId, KV_SNAPSHOT_LEASE_DURATION_MS)
                     .releaseSnapshots(bucketsToRelease)
                     .get();
+            tracked.removeAll(bucketsToRelease);
+            if (tracked.isEmpty()) {
+                leasedBucketsByTable.remove(tableId);
+            }
         } catch (Exception e) {
             if (ExceptionUtils.findThrowable(e, UnsupportedVersionException.class).isPresent()) {
+                leasedBucketsByTable.remove(tableId);
                 LOG.warn(
                         "Failed to release kv snapshot lease for tiering table {} because the "
                                 + "server does not support kv snapshot lease API.",
                         tableId,
                         e);
             } else {
-                // Keep the buckets tracked so a later finish, failover, or close can retry.
-                // The server-side lease still expires if every retry fails.
-                leasedBucketsByTable
-                        .computeIfAbsent(tableId, id -> ConcurrentHashMap.newKeySet())
-                        .addAll(bucketsToRelease);
+                // Leave the buckets tracked. The next heartbeat retries tables that are no
+                // longer in flight; failover and close also retry.
                 LOG.error(
                         "Failed to release kv snapshot lease for tiering table {}. The buckets "
-                                + "stay tracked so a later release can retry.",
+                                + "stay tracked so the next heartbeat, failover, or close can retry.",
                         tableId,
+                        e);
+            }
+        }
+    }
+
+    /**
+     * Retry releasing leases for tables that are no longer being tiered. A finish or failover
+     * release can fail transiently; the following heartbeat is the next chance to retry before
+     * close.
+     */
+    private void retryPendingKvSnapshotLeaseReleases() {
+        for (Long tableId : new HashSet<>(leasedBucketsByTable.keySet())) {
+            if (!tieringTableEpochs.containsKey(tableId)) {
+                maybeReleaseKvSnapshotLease(tableId);
+            }
+        }
+    }
+
+    /**
+     * Best-effort drop of this job's kv snapshot lease. Called on enumerator close after the
+     * per-table releases, so snapshots held by a cancelled or failed-over job are not left until
+     * the lease expires.
+     */
+    private void maybeDropKvSnapshotLease() {
+        if (flussAdmin == null) {
+            return;
+        }
+        LOG.info("Dropping kv snapshot lease {} on enumerator close.", kvSnapshotLeaseId);
+        try {
+            flussAdmin
+                    .createKvSnapshotLease(kvSnapshotLeaseId, KV_SNAPSHOT_LEASE_DURATION_MS)
+                    .dropLease()
+                    .get();
+            leasedBucketsByTable.clear();
+        } catch (Exception e) {
+            if (ExceptionUtils.findThrowable(e, UnsupportedVersionException.class).isPresent()) {
+                LOG.warn(
+                        "Failed to drop kv snapshot lease {} because the server does not support "
+                                + "kv snapshot lease API.",
+                        kvSnapshotLeaseId,
+                        e);
+            } else {
+                LOG.warn(
+                        "Failed to drop kv snapshot lease {} on enumerator close.",
+                        kvSnapshotLeaseId,
                         e);
             }
         }

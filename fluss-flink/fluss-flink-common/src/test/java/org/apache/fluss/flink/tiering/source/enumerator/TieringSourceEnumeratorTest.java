@@ -84,6 +84,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
@@ -1359,6 +1360,70 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                 new UnsupportedVersionException("server has no kv snapshot lease API"), false);
     }
 
+    @Test
+    void testFailedReleaseRetriedOnNextHeartbeat() throws Throwable {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "tiering-lease-retry-heartbeat-test");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        int numSubtasks = 3;
+
+        upsertRow(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR, 0, 10);
+        triggerAndWaitSnapshot(tableId);
+
+        AtomicBoolean failRelease = new AtomicBoolean(true);
+        try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
+                new FlussMockSplitEnumeratorContext<>(numSubtasks)) {
+            TieringSourceEnumerator enumerator = createTieringSourceEnumerator(flussConf, context);
+            enumerator.start();
+
+            registerReaderAndHandleSplitRequests(context, enumerator, numSubtasks, 0);
+            waitUntilTieringTableSplitAssignmentReady(context, DEFAULT_BUCKET_NUM, 1000L);
+
+            assertThat(enumerator.getLeasedBucketsByTable()).containsOnlyKeys(tableId);
+            setFlussAdmin(enumerator, wrapAdmin(getFlussAdmin(enumerator), failRelease, null));
+
+            enumerator.handleSourceEvent(1, new FinishedTieringEvent(tableId));
+            // The finish path and the heartbeat it triggers both see the injected failure, so
+            // the buckets stay tracked for a later retry.
+            assertThat(enumerator.getLeasedBucketsByTable()).containsKey(tableId);
+
+            failRelease.set(false);
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        context.runPeriodicCallable(0);
+                        assertThat(enumerator.getLeasedBucketsByTable()).doesNotContainKey(tableId);
+                    });
+        }
+    }
+
+    @Test
+    void testCloseDropsKvSnapshotLease() throws Throwable {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "tiering-lease-close-drop-test");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        int numSubtasks = 3;
+
+        upsertRow(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR, 0, 10);
+        triggerAndWaitSnapshot(tableId);
+
+        AtomicBoolean dropped = new AtomicBoolean(false);
+        try (FlussMockSplitEnumeratorContext<FlinkTieringSplit> context =
+                new FlussMockSplitEnumeratorContext<>(numSubtasks)) {
+            TieringSourceEnumerator enumerator = createTieringSourceEnumerator(flussConf, context);
+            enumerator.start();
+
+            registerReaderAndHandleSplitRequests(context, enumerator, numSubtasks, 0);
+            waitUntilTieringTableSplitAssignmentReady(context, DEFAULT_BUCKET_NUM, 1000L);
+
+            assertThat(enumerator.getLeasedBucketsByTable()).containsOnlyKeys(tableId);
+            setFlussAdmin(enumerator, wrapAdmin(getFlussAdmin(enumerator), null, dropped));
+
+            enumerator.close();
+
+            assertThat(dropped).isTrue();
+            assertThat(enumerator.getLeasedBucketsByTable()).isEmpty();
+        }
+    }
+
     private void assertReleaseFailureTracking(Exception releaseFailure, boolean keepTracked)
             throws Exception {
         long tableId = 42L;
@@ -1382,11 +1447,76 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         }
     }
 
-    private static void setFlussAdmin(TieringSourceEnumerator enumerator, TestAdminAdapter admin)
+    private static void setFlussAdmin(TieringSourceEnumerator enumerator, Admin admin)
             throws Exception {
         Field adminField = TieringSourceEnumerator.class.getDeclaredField("flussAdmin");
         adminField.setAccessible(true);
         adminField.set(enumerator, admin);
+    }
+
+    private static Admin getFlussAdmin(TieringSourceEnumerator enumerator) throws Exception {
+        Field adminField = TieringSourceEnumerator.class.getDeclaredField("flussAdmin");
+        adminField.setAccessible(true);
+        return (Admin) adminField.get(enumerator);
+    }
+
+    /**
+     * Delegates to {@code delegate}, optionally failing {@code releaseSnapshots} while {@code
+     * failRelease} is true and recording {@code dropLease}.
+     */
+    private static Admin wrapAdmin(
+            Admin delegate, @Nullable AtomicBoolean failRelease, @Nullable AtomicBoolean dropped) {
+        return (Admin)
+                Proxy.newProxyInstance(
+                        Admin.class.getClassLoader(),
+                        new Class<?>[] {Admin.class},
+                        (proxy, method, args) -> {
+                            Object result = method.invoke(delegate, args);
+                            if (!method.getName().equals("createKvSnapshotLease")) {
+                                return result;
+                            }
+                            KvSnapshotLease lease = (KvSnapshotLease) result;
+                            return new KvSnapshotLease() {
+                                @Override
+                                public String leaseId() {
+                                    return lease.leaseId();
+                                }
+
+                                @Override
+                                public long leaseDurationMs() {
+                                    return lease.leaseDurationMs();
+                                }
+
+                                @Override
+                                public CompletableFuture<AcquireKvSnapshotLeaseResult>
+                                        acquireSnapshots(Map<TableBucket, Long> snapshotIds) {
+                                    return lease.acquireSnapshots(snapshotIds);
+                                }
+
+                                @Override
+                                public CompletableFuture<Void> renew() {
+                                    return lease.renew();
+                                }
+
+                                @Override
+                                public CompletableFuture<Void> releaseSnapshots(
+                                        Set<TableBucket> bucketsToRelease) {
+                                    if (failRelease != null && failRelease.get()) {
+                                        return failedFuture(
+                                                new RuntimeException("transient release failure"));
+                                    }
+                                    return lease.releaseSnapshots(bucketsToRelease);
+                                }
+
+                                @Override
+                                public CompletableFuture<Void> dropLease() {
+                                    if (dropped != null) {
+                                        dropped.set(true);
+                                    }
+                                    return lease.dropLease();
+                                }
+                            };
+                        });
     }
 
     /** Admin whose snapshot release fails with a caller-supplied exception. */
