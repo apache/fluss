@@ -17,6 +17,8 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
+import org.apache.fluss.utils.BytesUtils;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
@@ -28,8 +30,8 @@ final class DeletionVectorsTestUtils {
     private DeletionVectorsTestUtils() {}
 
     /**
-     * Returns the pending deletes in {@code store} in offset order, as {@link #describe} describes
-     * them, with each key named by {@code keyName}. It reads them a few at a time.
+     * Returns the pending deletes in {@code store} in offset order, each as {@link #describe}
+     * writes it.
      */
     static List<String> stored(PendingDeletesStore store, Function<byte[], String> keyName)
             throws IOException {
@@ -43,7 +45,7 @@ final class DeletionVectorsTestUtils {
                                 (offset, supersededVersionOffset, key) ->
                                         stored.add(
                                                 describe(
-                                                        keyName.apply(key),
+                                                        keyName.apply(BytesUtils.toArray(key)),
                                                         offset,
                                                         supersededVersionOffset)));
             } while (more);
@@ -51,10 +53,7 @@ final class DeletionVectorsTestUtils {
         return stored;
     }
 
-    /**
-     * Describes an update or delete of {@code key} at {@code offset} as {@code key@offset
-     * supersedes v}, where v is the version offset of the value it supersedes.
-     */
+    /** Returns {@code key@offset supersedes supersededVersionOffset}. */
     static String describe(String key, long offset, long supersededVersionOffset) {
         return key + "@" + offset + " supersedes " + supersededVersionOffset;
     }

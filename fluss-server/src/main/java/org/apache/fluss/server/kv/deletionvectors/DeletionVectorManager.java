@@ -32,14 +32,13 @@ import java.io.IOException;
 import java.util.List;
 
 /**
- * The deletion vector state of a primary key bucket on its leader: the pending deletes that each KV
- * flush writes to a local RocksDB. The RocksDB lives in the KV tablet's directory, shares the KV
- * tablet's block cache and write buffer manager, and closes with the tablet.
+ * The deletion vector state of a primary key bucket on its leader. Its local RocksDB is in the KV
+ * tablet's directory and closes with the tablet.
  */
 @Internal
 public final class DeletionVectorManager implements Closeable {
 
-    // the directory of the bucket's deletion vector state in its KV tablet's directory
+    // in the KV tablet's directory
     private static final String DIR_NAME = "deletion-vectors";
 
     private final PendingDeletesStore pendingDeletesStore;
@@ -51,8 +50,8 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /**
-     * Opens the deletion vector state of a bucket in its KV tablet's directory, using the KV
-     * tablet's block cache and write buffer manager if given.
+     * Opens the deletion vector state of a bucket, using the KV tablet's block cache and write
+     * buffer manager if given.
      */
     public static DeletionVectorManager open(
             File kvTabletDir,
@@ -66,13 +65,11 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /**
-     * Writes the updates and deletes among {@code entries}, which a KV flush is about to write, to
-     * the pending deletes, with the versions they supersede. Entries whose superseded version is
-     * not tracked, such as inserts, are left out. Writing the same entries again, as a retried
-     * flush does, changes nothing.
+     * Writes the pending deletes of the entries that a KV flush is about to write. Entries that
+     * supersede no version, such as inserts, have none. A retried flush can write them again.
      *
      * @throws StorageBackpressureException if RocksDB would delay or stall the write; nothing is
-     *     written, and the flush is retried
+     *     written
      */
     public void writePendingDeletes(List<KvEntry> entries) throws IOException {
         pendingDeletes.write(entries);
@@ -86,7 +83,6 @@ public final class DeletionVectorManager implements Closeable {
         return pendingDeletesStore;
     }
 
-    /** Closes the RocksDB; repeated calls do nothing. */
     @Override
     public void close() {
         pendingDeletesStore.close();

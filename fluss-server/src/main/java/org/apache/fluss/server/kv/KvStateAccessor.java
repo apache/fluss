@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvNamespace;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
@@ -104,6 +105,17 @@ public final class KvStateAccessor {
     }
 
     /**
+     * Returns the version offset in the value tag of the key's current value, or {@link
+     * KvPreWriteBuffer#NO_SUPERSEDED_VERSION} if the key has no value.
+     */
+    long lookupVersionOffset(Key key, KvValueLayout valueLayout) throws IOException {
+        KvStateLookupResult result = lookupLocal(key);
+        return result.isPresent()
+                ? valueLayout.readValueTag(result.value())
+                : KvPreWriteBuffer.NO_SUPERSEDED_VERSION;
+    }
+
+    /**
      * Looks up a decoded value from the prewrite buffer, then uses saved results or RocksDB on a
      * miss.
      *
@@ -148,10 +160,7 @@ public final class KvStateAccessor {
         preWriteBuffer.insert(key, value, logOffset);
     }
 
-    /**
-     * Adds an update mutation to the prewrite buffer, with the version offset of the value it
-     * replaces, or {@link KvPreWriteBuffer#NO_SUPERSEDED_VERSION} if it is not tracked.
-     */
+    /** Adds an update mutation to the prewrite buffer. */
     public void update(
             Key key, @Nullable byte[] value, long logOffset, long supersededVersionOffset) {
         if (historicalPartition) {
@@ -161,10 +170,7 @@ public final class KvStateAccessor {
         preWriteBuffer.update(key, value, logOffset, supersededVersionOffset);
     }
 
-    /**
-     * Adds a delete mutation to the prewrite buffer, with the version offset of the value it
-     * removes, or {@link KvPreWriteBuffer#NO_SUPERSEDED_VERSION} if it is not tracked.
-     */
+    /** Adds a delete mutation to the prewrite buffer. */
     public void delete(Key key, long logOffset, long supersededVersionOffset) {
         preWriteBuffer.delete(key, logOffset, supersededVersionOffset);
     }

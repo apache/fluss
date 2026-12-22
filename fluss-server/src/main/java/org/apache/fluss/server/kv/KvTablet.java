@@ -291,8 +291,7 @@ public final class KvTablet {
                     new ValueDecoder(schemaGetter, kvFormat, kvValueLayout);
             localValueDecoder = (key, value) -> fullRowValueDecoder.decodeValue(value);
             historicalLocalValueDecoder = historicalPartition ? fullRowValueDecoder : null;
-            // historical state tags values with their log offset, and deletion vectors read it as
-            // the version offset
+            // historical state and deletion vectors tag each value with its log offset
             this.stateValueEncoder =
                     historicalPartition || deletionVectorManager != null
                             ? valueEncoder::encodeValue
@@ -578,33 +577,32 @@ public final class KvTablet {
                 valueTagSpec == null || (!historicalPartition && !rowTtl.isPresent()),
                 "A value tag specification cannot be combined with historical offsets or row TTL");
         boolean deletionVectors = tableConfig.isDeletionVectorsEnabled();
-        // validation refuses deletion vectors on tables with historical partitions
-        checkState(
-                !deletionVectors || !historicalPartition,
-                "Table %s has deletion vectors, which its historical partition cannot keep.",
-                tablePath);
-        // validation and the coordinator give such a table the tagged layout
-        checkState(
-                !deletionVectors || kvValueLayout.hasValueTag(),
-                "Table %s has deletion vectors, but its KV value layout %s has no value tag for the"
-                        + " version offset of a value.",
-                tablePath,
-                kvValueLayout.version());
-        // row TTL or a tag specification would overwrite the version offset in the value tag
-        checkArgument(
-                !deletionVectors || (!rowTtl.isPresent() && valueTagSpec == null),
-                "Deletion vectors cannot be combined with row TTL or a value tag specification.");
-        checkArgument(
-                !deletionVectors || projectedValueCodec == null,
-                "Key-excluded KV values cannot carry version offsets.");
-        checkArgument(
-                kvValueLayout.hasValueTag()
-                        == (historicalPartition
-                                || valueTagSpec != null
-                                || rowTtl.isPresent()
-                                || deletionVectors),
-                "Tagged KV storage requires historical offsets, a value tag specification, row TTL,"
-                        + " or deletion vectors");
+        if (deletionVectors) {
+            checkState(
+                    !historicalPartition,
+                    "Table %s has deletion vectors, which its historical partition cannot keep.",
+                    tablePath);
+            checkState(
+                    kvValueLayout.hasValueTag(),
+                    "Table %s has deletion vectors, but its KV value layout %s has no value tag"
+                            + " for the version offset of a value.",
+                    tablePath,
+                    kvValueLayout.version());
+            checkArgument(
+                    !rowTtl.isPresent() && valueTagSpec == null,
+                    "Deletion vectors cannot be combined with row TTL or a value tag"
+                            + " specification.");
+            checkArgument(
+                    projectedValueCodec == null,
+                    "Key-excluded KV values cannot carry version offsets.");
+        } else {
+            boolean requiresValueTag =
+                    historicalPartition || valueTagSpec != null || rowTtl.isPresent();
+            checkArgument(
+                    kvValueLayout.hasValueTag() == requiresValueTag,
+                    "Tagged KV storage requires historical offsets, a value tag specification,"
+                            + " row TTL, or deletion vectors");
+        }
         @Nullable RowTtlTimestampProvider rowTtlTimestampProvider = null;
         @Nullable ToLongFunction<BinaryRow> valueTagProvider = null;
         AtomicLong historicalCleanupOffset = new AtomicLong(0L);
@@ -1457,22 +1455,27 @@ public final class KvTablet {
             ChangeType changeType,
             byte[] key,
             @Nullable byte[] value,
-            long logOffset) {
+            long logOffset)
+            throws IOException {
         KvPreWriteBuffer.Key stateKey = KvPreWriteBuffer.Key.of(key);
-        // a replayed entry's superseded version is not tracked, so it writes no pending delete
-        long superseded = KvPreWriteBuffer.NO_SUPERSEDED_VERSION;
         if (namespace != KvNamespace.DATA) {
             kvStateAccessor.putSystemRecord(stateKey, value, logOffset);
         } else if (changeType == ChangeType.DELETE && value == null) {
-            kvStateAccessor.delete(stateKey, logOffset, superseded);
+            kvStateAccessor.delete(stateKey, logOffset, supersededVersionOffset(stateKey));
         } else if (changeType == ChangeType.INSERT && value != null) {
             kvStateAccessor.insert(stateKey, value, logOffset);
         } else if (changeType == ChangeType.UPDATE_AFTER && value != null) {
-            kvStateAccessor.update(stateKey, value, logOffset, superseded);
+            kvStateAccessor.update(stateKey, value, logOffset, supersededVersionOffset(stateKey));
         } else {
             throw new IllegalArgumentException(
                     "Unsupported change type for putToPreWriteBuffer: " + changeType);
         }
+    }
+
+    private long supersededVersionOffset(KvPreWriteBuffer.Key key) throws IOException {
+        return deletionVectorManager == null
+                ? KvPreWriteBuffer.NO_SUPERSEDED_VERSION
+                : kvStateAccessor.lookupVersionOffset(key, kvValueLayout);
     }
 
     /**

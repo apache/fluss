@@ -50,10 +50,12 @@ class PendingDeletesTest {
 
     private @TempDir File tempDir;
     private PendingDeletesStore store;
+    private PendingDeletes pendingDeletes;
 
     @BeforeEach
     void beforeEach() throws Exception {
         store = PendingDeletesStore.open(new File(tempDir, "pending-deletes"), null, null);
+        pendingDeletes = new PendingDeletes(store);
     }
 
     @AfterEach
@@ -62,18 +64,16 @@ class PendingDeletesTest {
     }
 
     /**
-     * A flush writes its updates and deletes with the versions they supersede. Inserts supersede
-     * nothing, and an entry whose superseded version is not tracked, such as one replayed by
-     * recovery, is left out.
+     * A flush writes its updates and deletes with the versions they supersede. Entries that
+     * supersede none, such as inserts, are left out.
      */
     @Test
     void testWriteStoresTheUpdatesAndDeletesOfAFlush() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
         buffer.insert(key("b"), value("b"), 10);
-        buffer.update(key("b"), value("b"), 12, 10);
+        update("b", 12, 10);
         buffer.delete(key("b"), 13, 12);
-        buffer.update(key("c"), value("c"), 14, 4);
-        buffer.update(key("d"), value("d"), 15, NO_SUPERSEDED_VERSION);
+        update("c", 14, 4);
+        update("d", 15, NO_SUPERSEDED_VERSION);
         pendingDeletes.write(flush(16));
 
         assertThat(stored())
@@ -81,139 +81,121 @@ class PendingDeletesTest {
     }
 
     /**
-     * Applying the pending deletes below the high watermark puts a superseded version at or after
-     * the readable offset into the log deletion vector, and the key of an earlier one, in the lake,
-     * into the keys to delete from the lake. Pending deletes before the readable offset are in the
-     * lake snapshot already.
+     * Superseded versions at or after the readable offset go into the log deletion vector. For
+     * earlier ones, which are in the lake, the keys are returned.
      */
     @Test
     void testApplySplitsTheSupersededVersionsBetweenLogAndLake() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
         // in the lake snapshot
-        buffer.update(key("a"), value("a"), 8, 3);
+        update("a", 8, 3);
         // an update and a delete of versions in the log
-        buffer.update(key("b"), value("b"), 12, 10);
+        update("b", 12, 10);
         buffer.delete(key("b"), 13, 12);
         // of a version in the lake
-        buffer.update(key("c"), value("c"), 14, 4);
+        update("c", 14, 4);
         // above the high watermark
-        buffer.update(key("c"), value("c"), 20, 14);
+        update("c", 20, 14);
         pendingDeletes.write(flush(21));
 
-        List<ByteBuffer> keysToDeleteFromLake = new ArrayList<>();
-        pendingDeletes.applyUpTo(16, READABLE_OFFSET, keysToDeleteFromLake);
+        assertThat(pendingDeletes.applyCommittedDeletes(16, READABLE_OFFSET))
+                .containsExactly(ByteBuffer.wrap(key("c").get()));
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 12L);
-        assertThat(keysToDeleteFromLake).containsExactly(ByteBuffer.wrap(key("c").get()));
 
-        keysToDeleteFromLake.clear();
-        pendingDeletes.applyUpTo(21, READABLE_OFFSET, keysToDeleteFromLake);
+        assertThat(pendingDeletes.applyCommittedDeletes(21, READABLE_OFFSET)).isEmpty();
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 12L, 14L);
-        assertThat(keysToDeleteFromLake).isEmpty();
     }
 
     /** A flush written again, as a retried flush does, is stored and applied once. */
     @Test
     void testFlushWrittenAgainIsAppliedOnce() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
-        buffer.update(key("b"), value("b"), 12, 10);
-        buffer.update(key("e"), value("e"), 21, 15);
+        update("b", 12, 10);
+        update("e", 21, 15);
         List<KvEntry> flushed = flush(22);
         pendingDeletes.write(flushed);
-        pendingDeletes.applyUpTo(13, READABLE_OFFSET, null);
+        pendingDeletes.applyCommittedDeletes(13, READABLE_OFFSET);
 
         pendingDeletes.write(flushed);
-        List<ByteBuffer> keysToDeleteFromLake = new ArrayList<>();
-        pendingDeletes.applyUpTo(22, READABLE_OFFSET, keysToDeleteFromLake);
-        pendingDeletes.applyUpTo(22, READABLE_OFFSET, keysToDeleteFromLake);
+        assertThat(pendingDeletes.applyCommittedDeletes(22, READABLE_OFFSET)).isEmpty();
+        assertThat(pendingDeletes.applyCommittedDeletes(22, READABLE_OFFSET)).isEmpty();
         assertThat(stored()).containsExactly("b@12 supersedes 10", "e@21 supersedes 15");
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 15L);
-        assertThat(keysToDeleteFromLake).isEmpty();
     }
 
     /** Applying reads all the pending deletes, beyond one read batch. */
     @Test
     void testApplyReadsBeyondOneReadBatch() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
         int count = PendingDeletes.READ_BATCH + 100;
         for (int i = 1; i <= count; i++) {
-            buffer.update(key(String.format("k%05d", i)), value("v"), i, i - 1);
+            update("k" + i, i, i - 1);
         }
         pendingDeletes.write(flush(count + 1));
-        pendingDeletes.applyUpTo(count + 1, 0, null);
+        pendingDeletes.applyCommittedDeletes(count + 1, 0);
 
         assertThat(stored()).hasSize(count);
         assertThat(pendingDeletes.logDeletionVector()).hasSize(count);
     }
 
-    /**
-     * A newer lake snapshot holds the pending deletes and versions before its readable offset, so
-     * they are removed. A kept pending delete may still supersede a version the snapshot holds.
-     */
+    /** A kept pending delete may still supersede a version that the newer lake snapshot holds. */
     @Test
-    void testRetainFromRemovesThePendingDeletesBelowIt() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
-        buffer.update(key("a"), value("a"), 11, 10);
-        buffer.update(key("a"), value("a"), 13, 11);
-        buffer.update(key("b"), value("b"), 15, 12);
-        buffer.update(key("a"), value("a"), 16, 13);
+    void testCleanupBeforeANewerReadableOffset() throws Exception {
+        update("a", 11, 10);
+        update("a", 13, 11);
+        update("b", 15, 12);
+        update("a", 16, 13);
         pendingDeletes.write(flush(17));
-        pendingDeletes.applyUpTo(17, READABLE_OFFSET, null);
+        pendingDeletes.applyCommittedDeletes(17, READABLE_OFFSET);
 
-        pendingDeletes.retainFrom(13);
+        pendingDeletes.cleanupBefore(13);
         assertThat(stored())
                 .containsExactly("a@13 supersedes 11", "b@15 supersedes 12", "a@16 supersedes 13");
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(13L);
 
-        // nothing of the log deletion vector is below it: it stays
-        pendingDeletes.retainFrom(12);
+        // nothing is before it
+        pendingDeletes.cleanupBefore(12);
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(13L);
     }
 
-    /** A drop empties the list, in the store and on the heap, and the list can be built again. */
     @Test
-    void testDropEmptiesTheList() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
-        buffer.update(key("a"), value("a"), 12, 10);
-        buffer.update(key("b"), value("b"), 13, 11);
+    void testResetAllowsBuildingThePendingDeletesAgain() throws Exception {
+        update("a", 12, 10);
+        update("b", 13, 11);
         List<KvEntry> flushed = flush(14);
         pendingDeletes.write(flushed);
-        pendingDeletes.applyUpTo(14, READABLE_OFFSET, null);
+        pendingDeletes.applyCommittedDeletes(14, READABLE_OFFSET);
 
-        pendingDeletes.drop();
+        pendingDeletes.reset();
         assertThat(stored()).isEmpty();
         assertThat(pendingDeletes.logDeletionVector()).isEmpty();
 
-        // written again, the same pending deletes apply again
         pendingDeletes.write(flushed);
-        pendingDeletes.applyUpTo(14, READABLE_OFFSET, null);
+        pendingDeletes.applyCommittedDeletes(14, READABLE_OFFSET);
         assertThat(stored()).containsExactly("a@12 supersedes 10", "b@13 supersedes 11");
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 11L);
     }
 
-    /**
-     * A close waits for an open cursor instead of freeing the RocksDB under it, and calls after the
-     * close fail instead of reaching the closed RocksDB.
-     */
+    /** A close waits for an open cursor, and calls after the close fail. */
     @Test
     void testCloseWaitsForAnOpenCursorAndRejectsLaterCalls() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
-        buffer.update(key("a"), value("a"), 12, 10);
+        update("a", 12, 10);
         pendingDeletes.write(flush(13));
-        PendingDeletesStore.Cursor cursor = store.cursor(0, Long.MAX_VALUE);
         Thread closer = new Thread(store::close);
-        closer.start();
-        waitUntil(
-                () -> closer.getState() == Thread.State.WAITING,
-                Duration.ofMinutes(1),
-                "The close did not wait for the open cursor.");
+        try (PendingDeletesStore.Cursor cursor = store.cursor(0, Long.MAX_VALUE)) {
+            closer.start();
+            waitUntil(
+                    () -> closer.getState() == Thread.State.WAITING,
+                    Duration.ofMinutes(1),
+                    "The close did not wait for the open cursor.");
 
-        // the cursor still reads while the close waits
-        List<Long> read = new ArrayList<>();
-        assertThat(cursor.next(10, (offset, supersededVersionOffset, key) -> read.add(offset)))
-                .isTrue();
-        assertThat(read).containsExactly(12L);
-        cursor.close();
-        closer.join();
+            // the cursor still reads while the close waits
+            List<Long> read = new ArrayList<>();
+            assertThat(cursor.next(10, (offset, supersededVersionOffset, key) -> read.add(offset)))
+                    .isTrue();
+            assertThat(read).containsExactly(12L);
+        }
+        waitUntil(
+                () -> !closer.isAlive(),
+                Duration.ofMinutes(1),
+                "The close did not finish after the cursor was closed.");
 
         assertThatThrownBy(
                         () ->
@@ -229,15 +211,18 @@ class PendingDeletesTest {
     /** The store opens empty: the log has every change. */
     @Test
     void testStoreOpensEmpty() throws Exception {
-        PendingDeletes pendingDeletes = new PendingDeletes(store);
-        buffer.update(key("a"), value("a"), 12, 10);
-        buffer.update(key("b"), value("b"), 13, 11);
+        update("a", 12, 10);
+        update("b", 13, 11);
         pendingDeletes.write(flush(14));
         assertThat(stored()).hasSize(2);
         store.close();
 
         store = PendingDeletesStore.open(new File(tempDir, "pending-deletes"), null, null);
         assertThat(stored()).isEmpty();
+    }
+
+    private void update(String key, long offset, long supersededVersionOffset) {
+        buffer.update(key(key), value("v"), offset, supersededVersionOffset);
     }
 
     /** Returns the buffer's entries below {@code end}, as a KV flush prepares them. */

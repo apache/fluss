@@ -128,6 +128,7 @@ import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.NO_SUPERSEDED_VERSION;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
@@ -1159,23 +1160,28 @@ class KvTabletTest {
         kvTablet.putAsLeader(kvRecordBatch1, null);
 
         KvEntry kv1 =
-                KvEntry.of(
+                new KvEntry(
                         ChangeType.INSERT,
                         Key.of("k1".getBytes()),
                         valueOf(compactedRow(baseRowType, new Object[] {1, "v11"})),
-                        0);
+                        0,
+                        NO_SUPERSEDED_VERSION,
+                        null);
         KvEntry kv2 =
-                KvEntry.of(
+                new KvEntry(
                         ChangeType.INSERT,
                         Key.of("k2".getBytes()),
                         valueOf(compactedRow(baseRowType, new Object[] {2, "v21"})),
-                        1);
+                        1,
+                        NO_SUPERSEDED_VERSION,
+                        null);
         KvEntry kv3 =
-                KvEntry.of(
+                new KvEntry(
                         ChangeType.UPDATE_AFTER,
                         Key.of("k2".getBytes()),
                         valueOf(compactedRow(baseRowType, new Object[] {2, "v23"})),
                         3,
+                        NO_SUPERSEDED_VERSION,
                         kv2);
         List<KvEntry> expectedEntries = Arrays.asList(kv1, kv2, kv3);
         Map<Key, KvEntry> expectedMap = new HashMap<>();
@@ -1701,12 +1707,17 @@ class KvTabletTest {
         assertThat(kvTablet.getKvPreWriteBuffer().getMaxLSN()).isEqualTo(9);
     }
 
-    @Test
-    void testWalModeChangelogImageNoUpdateBefore() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testWalModeChangelogImageNoUpdateBefore(boolean deletionVectors) throws Exception {
         // WAL mode - no UPDATE_BEFORE. With default merge engine and full row update,
         // optimization converts INSERT to UPDATE_AFTER
         Map<String, String> config = new HashMap<>();
         config.put("table.changelog.image", "WAL");
+        if (deletionVectors) {
+            config.put(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true");
+            config.put(ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(), "2");
+        }
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, config);
         RowType rowType = DATA1_SCHEMA_PK.getRowType();
 
@@ -1764,8 +1775,16 @@ class KvTabletTest {
 
         // Verify KV store has correct final state
         assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k1".getBytes()))).isNotNull();
+        BinaryValue latest =
+                new BinaryValue(schemaId, compactedRow(rowType, new Object[] {2, "v22"}));
         assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k2".getBytes())))
-                .isEqualTo(valueOf(compactedRow(rowType, new Object[] {2, "v22"})));
+                .isEqualTo(
+                        Value.of(
+                                deletionVectors
+                                        ? ValueEncoder.forLayout(KvValueLayout.TAGGED)
+                                                .encodeValue(latest, 3L)
+                                        : ValueEncoder.forLayout(KvValueLayout.PLAIN)
+                                                .encodeValue(latest)));
     }
 
     @Test

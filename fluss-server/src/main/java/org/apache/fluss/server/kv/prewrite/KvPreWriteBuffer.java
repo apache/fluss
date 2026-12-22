@@ -89,10 +89,7 @@ import static org.apache.fluss.utils.UnsafeUtils.BYTE_ARRAY_BASE_OFFSET;
 @NotThreadSafe
 public class KvPreWriteBuffer {
 
-    /**
-     * The superseded version offset of an entry whose superseded version is not tracked: an insert,
-     * a write to a table without deletion vectors, or an entry replayed by recovery.
-     */
+    /** Marks an entry that supersedes no version, or whose table has no deletion vectors. */
     public static final long NO_SUPERSEDED_VERSION = -1L;
 
     // a mapping from the key to the kv-entry
@@ -137,8 +134,8 @@ public class KvPreWriteBuffer {
      * Delete a key-value pair with the given key.
      *
      * @param logSequenceNumber the log sequence number for the delete operation
-     * @param supersededVersionOffset the version offset of the value the delete removes, or {@link
-     *     #NO_SUPERSEDED_VERSION} if it is not tracked
+     * @param supersededVersionOffset the version offset of the removed value, or {@link
+     *     #NO_SUPERSEDED_VERSION}
      */
     public void delete(Key key, long logSequenceNumber, long supersededVersionOffset) {
         doPut(ChangeType.DELETE, key, Value.of(null), logSequenceNumber, supersededVersionOffset);
@@ -157,8 +154,8 @@ public class KvPreWriteBuffer {
      * Put a key-value pair.
      *
      * @param logSequenceNumber the log sequence number for the put operation
-     * @param supersededVersionOffset the version offset of the value the update replaces, or {@link
-     *     #NO_SUPERSEDED_VERSION} if it is not tracked
+     * @param supersededVersionOffset the version offset of the replaced value, or {@link
+     *     #NO_SUPERSEDED_VERSION}
      */
     public void update(
             Key key, @Nullable byte[] value, long logSequenceNumber, long supersededVersionOffset) {
@@ -404,7 +401,7 @@ public class KvPreWriteBuffer {
         private final Key key;
         private final Value value;
         private final long logSequenceNumber;
-        // the version offset of the value this entry replaces or removes, if it is tracked
+        // the version offset of the value this entry replaces or removes
         private final long supersededVersionOffset;
         private boolean endOfWalBatch;
 
@@ -418,21 +415,8 @@ public class KvPreWriteBuffer {
 
         private EntryState state = EntryState.ACTIVE;
 
-        public static KvEntry of(ChangeType changeType, Key key, Value value, long sequenceNumber) {
-            return new KvEntry(changeType, key, value, sequenceNumber, NO_SUPERSEDED_VERSION, null);
-        }
-
-        public static KvEntry of(
-                ChangeType changeType,
-                Key key,
-                Value value,
-                long sequenceNumber,
-                KvEntry previousEntry) {
-            return new KvEntry(
-                    changeType, key, value, sequenceNumber, NO_SUPERSEDED_VERSION, previousEntry);
-        }
-
-        private KvEntry(
+        @VisibleForTesting
+        public KvEntry(
                 ChangeType changeType,
                 Key key,
                 Value value,
@@ -464,10 +448,7 @@ public class KvPreWriteBuffer {
             return logSequenceNumber;
         }
 
-        /**
-         * Returns the version offset of the value this entry replaces or removes, or {@link
-         * #NO_SUPERSEDED_VERSION} if it is not tracked.
-         */
+        /** Returns the superseded version offset, or {@link #NO_SUPERSEDED_VERSION}. */
         public long getSupersededVersionOffset() {
             return supersededVersionOffset;
         }
@@ -494,6 +475,7 @@ public class KvPreWriteBuffer {
             }
             KvEntry kvEntry = (KvEntry) o;
             return logSequenceNumber == kvEntry.logSequenceNumber
+                    && supersededVersionOffset == kvEntry.supersededVersionOffset
                     && changeType == kvEntry.changeType
                     && Objects.equals(key, kvEntry.key)
                     && Objects.equals(value, kvEntry.value)
@@ -502,7 +484,8 @@ public class KvPreWriteBuffer {
 
         @Override
         public int hashCode() {
-            return Objects.hash(key, value, logSequenceNumber, previousEntry);
+            return Objects.hash(
+                    key, value, logSequenceNumber, supersededVersionOffset, previousEntry);
         }
 
         @Override
@@ -516,6 +499,8 @@ public class KvPreWriteBuffer {
                     + value
                     + ", lsn="
                     + logSequenceNumber
+                    + ", supersededVersionOffset="
+                    + supersededVersionOffset
                     + ", previous="
                     + previousEntry
                     + '}';

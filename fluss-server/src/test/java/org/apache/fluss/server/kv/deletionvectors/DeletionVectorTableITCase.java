@@ -62,11 +62,7 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/**
- * Tests the leaders of a table with deletion vectors. Values keep their version offsets through a
- * KV snapshot and a leader change, a new leader's changes record the versions they supersede from
- * the restored values, and lookups return the plain values.
- */
+/** Tests the version offsets of a table with deletion vectors through a leader change. */
 class DeletionVectorTableITCase {
 
     @RegisterExtension
@@ -87,7 +83,8 @@ class DeletionVectorTableITCase {
     private static final int KEYS = 4;
 
     private final TestTableNames tableNames = new TestTableNames();
-    // encodes keys the way the table does; the log replay on a new leader relies on it
+    private final KvRecordFactory records = KvRecordFactory.of(DATA1_ROW_TYPE);
+    // the table's own encoding, which a new leader's log replay uses
     private KeyEncoder keyEncoder;
 
     @Test
@@ -121,14 +118,15 @@ class DeletionVectorTableITCase {
 
         FLUSS_CLUSTER_EXTENSION.stopTabletServer(leader);
         try {
+            Replica newReplica = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tb);
+            int newLeader = newReplica.getLeaderId();
+            assertThat(newLeader).isNotEqualTo(leader);
             waitUntil(
-                    () -> FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb) != leader,
-                    Duration.ofMinutes(2),
-                    "No new leader after stopping tablet server " + leader);
-            int newLeader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
+                    () -> newReplica.getKvTablet() != null,
+                    Duration.ofMinutes(1),
+                    "The new leader did not open its KV tablet.");
             TabletServerGateway newGateway =
                     FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(newLeader);
-            Replica newReplica = leaderReplica(tb, newLeader);
             KvTablet restored = newReplica.getKvTablet();
             assertThat(restored.getKvValueLayout()).isSameAs(KvValueLayout.TAGGED);
             // the snapshot's values and the replayed log tail keep their versions
@@ -146,10 +144,7 @@ class DeletionVectorTableITCase {
         }
     }
 
-    /**
-     * Creates a primary key table with deletion vectors in the tagged layout, bypassing the
-     * validation that refuses such tables for now.
-     */
+    /** Creates the table without the validation that refuses deletion vectors for now. */
     private static long createTable(TablePath path) throws Exception {
         MetadataManager manager = FLUSS_CLUSTER_EXTENSION.getMetadataManager();
         manager.createDatabase(path.getDatabaseName(), DatabaseDescriptor.EMPTY, true);
@@ -173,24 +168,7 @@ class DeletionVectorTableITCase {
                 false);
     }
 
-    /** Returns the leader replica of {@code tb} on {@code leader}, once its KV tablet is open. */
-    private static Replica leaderReplica(TableBucket tb, int leader) {
-        Replica[] replica = new Replica[1];
-        waitUntil(
-                () -> {
-                    replica[0] = FLUSS_CLUSTER_EXTENSION.waitAndGetLeaderReplica(tb);
-                    return Integer.valueOf(leader).equals(replica[0].getLeaderId())
-                            && replica[0].getKvTablet() != null;
-                },
-                Duration.ofMinutes(1),
-                "The leader of " + tb + " has no KV");
-        return replica[0];
-    }
-
-    /**
-     * Asserts that each key's flushed value carries the expected version offset, or that the key
-     * has no value.
-     */
+    /** Asserts the version offset of each key's flushed value, null if the key has none. */
     private void assertVersions(Replica replica, @Nullable Long... versionOffsets)
             throws Exception {
         KvTablet kv = replica.getKvTablet();
@@ -210,17 +188,12 @@ class DeletionVectorTableITCase {
         }
     }
 
-    /**
-     * Returns the pending deletes the KV flushes of {@code kv} wrote, as {@link
-     * DeletionVectorsTestUtils#describe} describes them. {@link #assertVersions} waits for the
-     * flushes first.
-     */
+    /** Returns the pending deletes; {@link #assertVersions} waits for the flushes first. */
     private List<String> pendingDeletes(KvTablet kv) throws IOException {
         return DeletionVectorsTestUtils.stored(
                 kv.getDeletionVectorManager().pendingDeletesStore(), key -> "k" + keyIndex(key));
     }
 
-    /** Asserts that a lookup of each key returns its plain value, or nothing. */
     private void assertLookups(
             TabletServerGateway gateway, long tableId, @Nullable String... values)
             throws Exception {
@@ -249,11 +222,11 @@ class DeletionVectorTableITCase {
     }
 
     private KvRecord upsert(int k, String value) {
-        return KvRecordFactory.of(DATA1_ROW_TYPE).ofRecord(key(k), new Object[] {k, value});
+        return records.ofRecord(key(k), new Object[] {k, value});
     }
 
     private KvRecord delete(int k) {
-        return KvRecordFactory.of(DATA1_ROW_TYPE).ofRecord(key(k), null);
+        return records.ofRecord(key(k), null);
     }
 
     private static void put(TabletServerGateway gateway, long tableId, KvRecord... records)
