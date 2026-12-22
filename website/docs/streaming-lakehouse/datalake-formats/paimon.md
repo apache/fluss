@@ -380,7 +380,7 @@ For a datalake-enabled Fluss table with Paimon as the lake format, `ALTER TABLE 
 ## Data Type Mapping
 
 When integrating with Paimon, Fluss automatically converts between Fluss data types and Paimon data types.  
-The following table shows the mapping between [Fluss data types](../../table-design/data-types.md) and Paimon data types:
+The following table shows the mapping between [Fluss data types](../../table-design/data-types/overview.md) and Paimon data types:
 
 | Fluss Data Type                                                 | Paimon Data Type                                                |
 |-----------------------------------------------------------------|-----------------------------------------------------------------|

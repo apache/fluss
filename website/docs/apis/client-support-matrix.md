@@ -62,9 +62,10 @@ Client support for Fluss data types are as follows:
 | ARRAY\<t\>                                                        | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | MAP\<kt, vt\>                                                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | ROW\<n0 t0, n1 t1, ...\><br/>ROW\<n0 t0 'd0', n1 t1 'd1', ...\>   | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| [VARIANT](../table-design/data-types/variant.md) | ✔️ | | | |
 
 :::tip
-For more details, see [Data Types](../table-design/data-types.md).
+See [Data Type Summary](../table-design/data-types/overview.md) and [Data Type Mapping](../table-design/data-types/mapping.md).
 :::
 
 ## Admin Operations

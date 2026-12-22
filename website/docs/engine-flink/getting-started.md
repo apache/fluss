@@ -207,54 +207,16 @@ SELECT * FROM pk_table /*+ OPTIONS('scan.startup.mode' = 'earliest') */;
 ```
 
 ## Type Conversion
-Fluss's integration for Flink automatically converts between Flink and Fluss types.
 
 ### Fluss -> Apache Flink
 
-| Fluss         | Flink         |
-|---------------|---------------|
-| BOOLEAN       | BOOLEAN       |
-| TINYINT       | TINYINT       |
-| SMALLINT      | SMALLINT      |
-| INT           | INT           |
-| BIGINT        | BIGINT        |
-| FLOAT         | FLOAT         |
-| DOUBLE        | DOUBLE        |
-| CHAR          | CHAR          |
-| STRING        | STRING        |
-| DECIMAL       | DECIMAL       |
-| DATE          | DATE          |
-| TIME          | TIME          |
-| TIMESTAMP     | TIMESTAMP     |
-| TIMESTAMP_LTZ | TIMESTAMP_LTZ |
-| BYTES         | BYTES         |
-| ARRAY         | ARRAY         |
-| MAP           | MAP           |
-| ROW           | ROW           |
+See [Data Type Mapping](../table-design/data-types/mapping.md) for the Flink SQL
+type of each Fluss column. For semi-structured data, see how to
+[read and write VARIANT values](../table-design/data-types/variant.md#read-and-write-with-flink-sql)
+with Flink 2.2 and 2.3.
 
 ### Apache Flink -> Fluss
 
-| Flink         | Fluss                                         | 
-|---------------|-----------------------------------------------|
-| BOOLEAN       | BOOLEAN                                       |       
-| SMALLINT      | SMALLINT                                      |
-| INT           | INT                                           |
-| BIGINT        | BIGINT                                        |
-| FLOAT         | FLOAT                                         |
-| DOUBLE        | DOUBLE                                        |
-| CHAR          | CHAR                                          |
-| STRING        | STRING                                        |
-| DECIMAL       | DECIMAL                                       |
-| DATE          | DATE                                          |
-| TIME          | TIME                                          |
-| TIMESTAMP     | TIMESTAMP                                     |
-| TIMESTAMP_LTZ | TIMESTAMP_LTZ                                 |
-| BYTES         | BYTES                                         |
-| ARRAY         | ARRAY                                         |
-| MAP           | MAP                                           |
-| ROW           | ROW                                           |
-| VARCHAR       | Not supported, suggest to use STRING instead. |
-| VARBINARY     | Not supported, suggest to use BYTES instead.  |
-| INTERVAL      | Not supported                                 |
-| MULTISET      | Not supported                                 |
-| RAW           | Not supported                                 |
+Check the [Flink schema requirements](../table-design/data-types/mapping.md#apache-flink)
+before creating a table. For example, use `STRING` and `BYTES` for variable-length
+values.

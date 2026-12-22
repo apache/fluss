@@ -383,6 +383,9 @@ while (true) {
 }
 ```
 
+For a log table with a `VARIANT` column, use [`projectFields` with `ScanProjection.variantField`](../../table-design/data-types/variant.md#projecting-variant-fields-in-java-log-scans)
+to request individual top-level fields and optionally cast them to scalar types.
+
 #### Consumer Group Configuration
 
 For group IDs, automatic commits, and the starting position when a bucket has no committed
