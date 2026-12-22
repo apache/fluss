@@ -128,6 +128,7 @@ import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
 import static org.apache.fluss.testutils.LogRecordsAssert.assertThatLogRecords;
@@ -402,6 +403,7 @@ class KvTabletTest {
                 kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key)).get(0);
 
         flushAndWait(kvTablet, Long.MAX_VALUE);
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
         ByteArraySlice lookupValue = kvTablet.multiGet(Collections.singletonList(key)).get(0);
         ByteArraySlice prefixLookupValue = kvTablet.prefixLookup(key).get(0);
         ByteArraySlice limitScanValue = kvTablet.limitScan(1).get(0);
@@ -467,8 +469,7 @@ class KvTabletTest {
         clock.advanceTime(Duration.ofHours(2L));
         kvTablet.getRocksDBKv().getDb().compactRange();
 
-        assertThat(kvTablet.multiGet(Collections.singletonList("k1".getBytes())).get(0))
-                .isNotNull();
+        assertThat(readRawValue("k1")).isNotNull();
     }
 
     @Test
@@ -506,7 +507,7 @@ class KvTabletTest {
         clock.advanceTime(Duration.ofHours(2L));
         kvTablet.getRocksDBKv().getDb().compactRange();
 
-        assertThat(kvTablet.multiGet(Collections.singletonList(key.getBytes())).get(0)).isNull();
+        assertThat(readRawValue(key)).isNull();
     }
 
     @Test
@@ -542,7 +543,7 @@ class KvTabletTest {
         clock.advanceTime(Duration.ofHours(2L));
         kvTablet.getRocksDBKv().getDb().compactRange();
 
-        assertThat(kvTablet.multiGet(Collections.singletonList(key.getBytes())).get(0)).isNull();
+        assertThat(readRawValue(key)).isNull();
     }
 
     @Test
@@ -576,6 +577,7 @@ class KvTabletTest {
 
         kvTablet.getRocksDBKv().getDb().compactRange();
 
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
         List<ByteArraySlice> lookupValues =
                 kvTablet.multiGet(Arrays.asList(expiredKey.getBytes(), freshKey.getBytes()));
         assertThat(lookupValues.get(0)).isNull();
@@ -2108,9 +2110,10 @@ class KvTabletTest {
 
         assertThat(nativeWrites.get()).isEqualTo(2);
         assertThat(kvTablet.getFlushedLogOffset()).isEqualTo(flushOffset);
-        assertThat(kvTablet.getRowCount()).isEqualTo(recordCount);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(recordCount);
         assertThat(kvTablet.getKvPreWriteBuffer().pendingFlushBytes()).isEqualTo(0);
         assertThat(kvTablet.getFlushState()).isEqualTo(KvTablet.FlushState.IDLE);
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
         // Spot-check that data of every segment is readable from RocksDB.
         assertThat(
                         kvTablet.multiGet(
@@ -2190,9 +2193,10 @@ class KvTabletTest {
 
         assertThat(manualScheduler.retryDelaysMs).containsExactly(100L, 200L, 400L);
 
-        PreparedFlush preparedFlush = kvTablet.getKvPreWriteBuffer().prepareFlush(flushOffset);
-        kvTablet.setFlushState(KvTablet.FlushState.RUNNING);
-        kvTablet.completeScheduledFlush(preparedFlush);
+        kvTablet.requestFlush(flushOffset, NOPErrorHandler.INSTANCE);
+        kvTablet.requestFlushRetry();
+        kvTablet.runScheduledFlush();
+        assertThat(kvTablet.getFlushedLogOffset()).isEqualTo(flushOffset);
 
         kvTablet.setFlushState(KvTablet.FlushState.RUNNING);
         kvTablet.delayScheduledFlush(new StorageBackpressureException("test"));
@@ -2249,8 +2253,7 @@ class KvTabletTest {
                 ValueEncoder.encodeValue(
                         schemaId, compactedRow(baseRowType, new Object[] {1, "new"}));
         assertThat(kvTablet.getFlushedLogOffset()).isEqualTo(secondFlushOffset);
-        assertThat(kvTablet.multiGet(Collections.singletonList(key)).get(0).toByteArray())
-                .containsExactly(expectedValue);
+        assertThat(kvTablet.getRocksDBKv().get(key)).containsExactly(expectedValue);
         assertThat(kvTablet.getKvPreWriteBuffer().pendingFlushBytes()).isEqualTo(0);
         assertThat(kvTablet.getFlushState()).isEqualTo(KvTablet.FlushState.IDLE);
     }
@@ -2437,7 +2440,7 @@ class KvTabletTest {
         for (int i = 0; i < 100; i++) {
             keysToRead.add(String.valueOf(i).getBytes());
         }
-        List<ByteArraySlice> readValues = kvTablet.multiGet(keysToRead);
+        List<byte[]> readValues = readRawValues(kvTablet.getRocksDBKv(), keysToRead);
         assertThat(readValues).hasSize(100);
 
         // After reads: get latency must be tracked
@@ -2601,7 +2604,7 @@ class KvTabletTest {
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, new HashMap<>());
 
         // Initially row count should be 0
-        assertThat(kvTablet.getRowCount()).isEqualTo(0);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(0);
 
         // Insert 5 records
         for (int i = 1; i <= 5; i++) {
@@ -2613,7 +2616,7 @@ class KvTabletTest {
         flushAndWait(kvTablet, Long.MAX_VALUE);
 
         // Row count should be 5
-        assertThat(kvTablet.getRowCount()).isEqualTo(5);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(5);
 
         // Delete 2 records
         for (int i = 1; i <= 2; i++) {
@@ -2624,13 +2627,14 @@ class KvTabletTest {
         flushAndWait(kvTablet, Long.MAX_VALUE);
 
         // Row count should be 3
-        assertThat(kvTablet.getRowCount()).isEqualTo(3);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(3);
 
         kvTablet.close();
     }
 
     private byte[] readRawValue(String key) throws Exception {
-        return kvTablet.getRocksDBKv().multiGet(Collections.singletonList(key.getBytes())).get(0);
+        return readRawValues(kvTablet.getRocksDBKv(), Collections.singletonList(key.getBytes()))
+                .get(0);
     }
 
     private static void assertValueBodySlice(ByteArraySlice slice, byte[] expectedValue) {
@@ -2681,7 +2685,7 @@ class KvTabletTest {
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, new HashMap<>());
 
         // Initially row count should be 0
-        assertThat(kvTablet.getRowCount()).isEqualTo(0);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(0);
 
         // Insert a record
         KvRecordBatch batch1 =
@@ -2689,7 +2693,7 @@ class KvTabletTest {
                         kvRecordFactory.ofRecord("key1", new Object[] {1, "val1"}));
         kvTablet.putAsLeader(batch1, null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(1);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(1);
 
         // Update the same record (upsert) - row count should not change
         KvRecordBatch batch2 =
@@ -2697,7 +2701,7 @@ class KvTabletTest {
                         kvRecordFactory.ofRecord("key1", new Object[] {1, "val1_updated"}));
         kvTablet.putAsLeader(batch2, null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(1);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(1);
 
         // Insert another record
         KvRecordBatch batch3 =
@@ -2705,7 +2709,7 @@ class KvTabletTest {
                         kvRecordFactory.ofRecord("key2", new Object[] {2, "val2"}));
         kvTablet.putAsLeader(batch3, null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(2);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(2);
 
         kvTablet.close();
     }
@@ -2725,7 +2729,7 @@ class KvTabletTest {
         flushAndWait(kvTablet, Long.MAX_VALUE);
 
         // Getting row count should throw exception for WAL changelog mode
-        assertThatThrownBy(() -> kvTablet.getRowCount())
+        assertThatThrownBy(() -> kvTablet.getMaterializedRowCount())
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("Row count is disabled for this table");
 
@@ -2742,7 +2746,7 @@ class KvTabletTest {
         kvTablet.putAsLeader(batch, null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
 
-        assertThatThrownBy(() -> kvTablet.getRowCount())
+        assertThatThrownBy(() -> kvTablet.getMaterializedRowCount())
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("row TTL");
         assertThat(kvTablet.getTabletState().getRowCount()).isNull();
@@ -2755,7 +2759,7 @@ class KvTabletTest {
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, new HashMap<>());
 
         // Initially row count should be 0
-        assertThat(kvTablet.getRowCount()).isEqualTo(0);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(0);
 
         // Batch of mixed operations: insert 10 records
         List<KvRecord> records = new ArrayList<>();
@@ -2765,7 +2769,7 @@ class KvTabletTest {
         KvRecordBatch insertBatch = kvRecordBatchFactory.ofRecords(records);
         kvTablet.putAsLeader(insertBatch, null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(10);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(10);
 
         // Delete some, insert new ones, update existing ones in sequence
         // Delete keys 1-3
@@ -2775,7 +2779,7 @@ class KvTabletTest {
         }
         kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(deleteRecords), null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(7);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(7);
 
         // Insert new keys 11-15
         List<KvRecord> newRecords = new ArrayList<>();
@@ -2784,7 +2788,7 @@ class KvTabletTest {
         }
         kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(newRecords), null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(12);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(12);
 
         // Update existing key 4 - row count should not change
         KvRecordBatch updateBatch =
@@ -2792,7 +2796,7 @@ class KvTabletTest {
                         kvRecordFactory.ofRecord("key4", new Object[] {4, "val4_updated"}));
         kvTablet.putAsLeader(updateBatch, null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        assertThat(kvTablet.getRowCount()).isEqualTo(12);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(12);
 
         kvTablet.close();
     }
@@ -2818,7 +2822,7 @@ class KvTabletTest {
         TabletState stateAfterHighFlush = kvTablet.getTabletState();
         assertThat(stateAfterHighFlush.getFlushedLogOffset()).isEqualTo(highOffset);
         assertThat(stateAfterHighFlush.getRowCount()).isEqualTo(3L);
-        assertThat(kvTablet.getRowCount()).isEqualTo(3);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(3);
 
         long lowOffset = highOffset - 2;
         flushAndWait(kvTablet, lowOffset);
@@ -2826,18 +2830,24 @@ class KvTabletTest {
 
         assertThat(stateAfterLowFlush.getFlushedLogOffset()).isEqualTo(highOffset);
         assertThat(stateAfterLowFlush.getRowCount()).isEqualTo(3L);
-        assertThat(kvTablet.getRowCount()).isEqualTo(3);
+        assertThat(kvTablet.getMaterializedRowCount()).isEqualTo(3);
 
         kvTablet.close();
+    }
+
+    private void flushAndCommit() throws Exception {
+        flushAndWait(kvTablet, Long.MAX_VALUE);
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
     }
 
     @Test
     void testOpenScan_emptyBucket_returnsNullContext() throws Exception {
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, new HashMap<>());
+        kvTablet.finishRecovery(0L, null);
         OpenScanResult result = kvTablet.openScan("scanner-empty", -1L, 0L);
         assertThat(result).isNotNull();
         assertThat(result.getContext()).isNull();
-        assertThat(result.getLogOffset()).isGreaterThanOrEqualTo(0L);
+        assertThat(result.getLogOffset()).isZero();
     }
 
     @Test
@@ -2852,7 +2862,7 @@ class KvTabletTest {
                             String.valueOf(i).getBytes(), new Object[] {i, "v" + i}));
         }
         kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(rows), null);
-        flushAndWait(kvTablet, Long.MAX_VALUE);
+        flushAndCommit();
 
         OpenScanResult result = kvTablet.openScan("scanner-all", -1L, 0L);
         ScannerContext context = result.getContext();
@@ -2870,37 +2880,30 @@ class KvTabletTest {
         assertThat(count).isEqualTo(numRows);
     }
 
-    /** Snapshot isolation: rows written after openScan must not appear in the scan. */
     @Test
     void testOpenScan_snapshotIsolation() throws Exception {
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, new HashMap<>());
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(
+                        kvRecordFactory.ofRecord("a", new Object[] {1, "first"})),
+                null);
+        flushAndCommit();
 
-        List<KvRecord> initialRows =
-                Arrays.asList(
-                        kvRecordFactory.ofRecord("0".getBytes(), new Object[] {0, "v0"}),
-                        kvRecordFactory.ofRecord("1".getBytes(), new Object[] {1, "v1"}),
-                        kvRecordFactory.ofRecord("2".getBytes(), new Object[] {2, "v2"}));
-        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(initialRows), null);
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(
+                        kvRecordFactory.ofRecord("b", new Object[] {2, "second"})),
+                null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
 
-        ScannerContext context = kvTablet.openScan("scanner-snap", -1L, 0L).getContext();
-        assertThat(context).isNotNull();
-
-        List<KvRecord> lateRows =
-                Arrays.asList(
-                        kvRecordFactory.ofRecord("3".getBytes(), new Object[] {3, "v3"}),
-                        kvRecordFactory.ofRecord("4".getBytes(), new Object[] {4, "v4"}));
-        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(lateRows), null);
-        flushAndWait(kvTablet, Long.MAX_VALUE);
-
-        int count = 0;
-        while (context.isValid()) {
+        OpenScanResult result = kvTablet.openScan("scanner-snap", -1L, 0L);
+        try (ScannerContext context = result.getContext()) {
+            assertThat(result.getLogOffset()).isEqualTo(1L);
+            kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
+            assertThat(logTablet.getHighWatermark()).isEqualTo(2L);
+            assertThat(context.isValid()).isTrue();
             context.advance();
-            count++;
+            assertThat(context.isValid()).isFalse();
         }
-        context.close();
-
-        assertThat(count).isEqualTo(3);
     }
 
     @Test
@@ -2915,7 +2918,7 @@ class KvTabletTest {
                             String.valueOf(i).getBytes(), new Object[] {i, "v" + i}));
         }
         kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(rows), null);
-        flushAndWait(kvTablet, Long.MAX_VALUE);
+        flushAndCommit();
 
         long limit = 3L;
         ScannerContext context = kvTablet.openScan("scanner-limit", limit, 0L).getContext();
@@ -2941,7 +2944,7 @@ class KvTabletTest {
                         kvRecordFactory.ofRecord("1".getBytes(), new Object[] {1, "v1"}),
                         kvRecordFactory.ofRecord("2".getBytes(), new Object[] {2, "v2"}));
         kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(rows), null);
-        flushAndWait(kvTablet, Long.MAX_VALUE);
+        flushAndCommit();
 
         ScannerContext ctx1 = kvTablet.openScan("scanner-a", -1L, 0L).getContext();
         ScannerContext ctx2 = kvTablet.openScan("scanner-b", -1L, 0L).getContext();

@@ -23,7 +23,6 @@ import org.apache.fluss.exception.LookupLimitExceededException;
 import org.apache.fluss.metrics.Counter;
 import org.apache.fluss.metrics.Histogram;
 import org.apache.fluss.rocksdb.RocksDBOperationUtils;
-import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.server.kv.KvCloseMode;
 import org.apache.fluss.server.kv.KvVisibilityFilter;
 import org.apache.fluss.server.utils.ResourceGuard;
@@ -46,12 +45,14 @@ import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
@@ -209,19 +210,11 @@ public class RocksDBKv implements AutoCloseable {
         }
     }
 
-    public List<byte[]> multiGet(List<byte[]> keys) throws IOException {
-        try {
-            return db.multiGetAsList(keys);
-        } catch (RocksDBException e) {
-            throw new IOException("Fail to get keys.", e);
-        }
-    }
-
     /**
-     * Fixes a multi-get read view. The caller must serialize creation with tablet mutations and
-     * close, and close the returned lookup after use.
+     * Fixes a read view for lookups and scans. The caller must serialize creation with tablet
+     * mutations and close, and close the returned view after use.
      */
-    public MultiGetLookup openMultiGet() throws IOException {
+    public ReadView openReadView() throws IOException {
         ResourceGuard.Lease lease = rocksDBResourceGuard.acquireResource();
         Snapshot snapshot = null;
         ReadOptions readOptions = null;
@@ -229,10 +222,10 @@ public class RocksDBKv implements AutoCloseable {
             snapshot = db.getSnapshot();
             readOptions = new ReadOptions();
             readOptions.setSnapshot(snapshot);
-            return new MultiGetLookup(db, snapshot, readOptions, lease);
+            return new ReadView(snapshot, readOptions, lease);
         } catch (Throwable t) {
             try {
-                closeMultiGet(db, snapshot, readOptions, lease);
+                closeReadView(snapshot, readOptions, lease);
             } catch (Throwable closeFailure) {
                 t.addSuppressed(closeFailure);
             }
@@ -240,27 +233,137 @@ public class RocksDBKv implements AutoCloseable {
         }
     }
 
-    /** A single-owner multi-get view with a lease on its RocksDB instance. */
-    public static class MultiGetLookup implements AutoCloseable {
-        private final RocksDB db;
+    /** A fixed read view. Reads may overlap, but the owner must close it after all reads finish. */
+    public final class ReadView implements AutoCloseable {
         private final Snapshot snapshot;
         private final ReadOptions readOptions;
         private final ResourceGuard.Lease lease;
-        private boolean closed;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
 
-        private MultiGetLookup(
-                RocksDB db, Snapshot snapshot, ReadOptions readOptions, ResourceGuard.Lease lease) {
-            this.db = db;
+        private ReadView(Snapshot snapshot, ReadOptions readOptions, ResourceGuard.Lease lease) {
             this.snapshot = snapshot;
             this.readOptions = readOptions;
             this.lease = lease;
         }
 
-        /** Reads keys in input order from the view fixed when this lookup was opened. */
-        public List<byte[]> read(List<byte[]> keys) throws IOException {
-            if (closed) {
-                throw new IOException("Multi-get lookup is closed.");
+        private void checkOpen() throws IOException {
+            if (closed.get()) {
+                throw new IOException("Read view is closed.");
             }
+        }
+
+        /** Visits matching rows, failing if the nonzero candidate limit is exceeded. */
+        public void forEachPrefix(
+                byte[] prefixKey,
+                int maxCandidates,
+                @Nullable KvVisibilityFilter visibilityFilter,
+                EntryConsumer consumer)
+                throws IOException {
+            checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
+            checkOpen();
+            iteratePrefix(prefixKey, maxCandidates, 0, visibilityFilter, consumer);
+        }
+
+        /** Visits at most limit visible rows without advancing past the last one. */
+        public void forEachPrefixUpTo(
+                byte[] prefixKey,
+                int limit,
+                @Nullable KvVisibilityFilter visibilityFilter,
+                EntryConsumer consumer)
+                throws IOException {
+            checkOpen();
+            if (limit > 0) {
+                iteratePrefix(prefixKey, 0, limit, visibilityFilter, consumer);
+            }
+        }
+
+        private void iteratePrefix(
+                byte[] prefixKey,
+                int maxCandidates,
+                int limit,
+                @Nullable KvVisibilityFilter visibilityFilter,
+                EntryConsumer consumer)
+                throws IOException {
+            byte[] upperBound = prefixUpperBound(prefixKey);
+            Slice bound = null;
+            ReadOptions options = null;
+            RocksIterator iterator = null;
+            try {
+                if (upperBound != null) {
+                    bound = new Slice(upperBound);
+                }
+                options = new ReadOptions();
+                // Keep total-order seeks outside the extractor's domain. For in-domain seeks,
+                // prefixSameAsStart allows compatible SSTs to use their prefix filters.
+                options.setSnapshot(snapshot).setTotalOrderSeek(true).setPrefixSameAsStart(true);
+                if (bound != null) {
+                    options.setIterateUpperBound(bound);
+                }
+                iterator = db.newIterator(defaultColumnFamilyHandle, options);
+                iterator.seek(prefixKey);
+                int count = 0;
+                Supplier<byte[]> keySupplier = iterator::key;
+                while (iterator.isValid()) {
+                    byte[] value = null;
+                    if (visibilityFilter != null) {
+                        value = iterator.value();
+                        if (!visibilityFilter.isVisible(value)) {
+                            iterator.next();
+                            continue;
+                        }
+                    }
+                    if (maxCandidates > 0 && count == maxCandidates) {
+                        throw new LookupLimitExceededException(
+                                "The lookup candidate limit of "
+                                        + maxCandidates
+                                        + " was exceeded.");
+                    }
+                    consumer.accept(keySupplier, value == null ? iterator.value() : value);
+                    count++;
+                    if (count == limit) {
+                        return;
+                    }
+                    iterator.next();
+                }
+                iterator.status();
+            } catch (RocksDBException e) {
+                throw new IOException("Failed to iterate prefix lookup.", e);
+            } finally {
+                IOUtils.closeQuietly(iterator);
+                IOUtils.closeQuietly(options);
+                IOUtils.closeQuietly(bound);
+            }
+        }
+
+        /** Opens a session cursor. Close the cursor before releasing this view. */
+        public ScanCursor openScanCursor(@Nullable byte[] exclusiveUpperBound) throws IOException {
+            checkOpen();
+            Slice bound = null;
+            ReadOptions options = null;
+            RocksIterator iterator = null;
+            try {
+                if (exclusiveUpperBound != null) {
+                    bound = new Slice(exclusiveUpperBound);
+                }
+                options = new ReadOptions();
+                options.setSnapshot(snapshot);
+                if (bound != null) {
+                    options.setTotalOrderSeek(true).setIterateUpperBound(bound);
+                }
+                iterator = db.newIterator(defaultColumnFamilyHandle, options);
+                iterator.seekToFirst();
+                return new ScanCursor(iterator, options, bound);
+            } catch (Throwable t) {
+                IOUtils.closeQuietly(iterator);
+                IOUtils.closeQuietly(options);
+                IOUtils.closeQuietly(bound);
+                throw t;
+            }
+        }
+
+        /** Reads keys in input order from this snapshot. */
+        public List<byte[]> multiGet(List<byte[]> keys) throws IOException {
+            checkOpen();
             try {
                 return db.multiGetAsList(readOptions, keys);
             } catch (RocksDBException e) {
@@ -270,15 +373,13 @@ public class RocksDBKv implements AutoCloseable {
 
         @Override
         public void close() {
-            if (!closed) {
-                closed = true;
-                closeMultiGet(db, snapshot, readOptions, lease);
+            if (closed.compareAndSet(false, true)) {
+                closeReadView(snapshot, readOptions, lease);
             }
         }
     }
 
-    private static void closeMultiGet(
-            RocksDB db,
+    private void closeReadView(
             @Nullable Snapshot snapshot,
             @Nullable ReadOptions readOptions,
             ResourceGuard.Lease lease) {
@@ -296,168 +397,38 @@ public class RocksDBKv implements AutoCloseable {
         }
     }
 
-    /**
-     * Fixes a prefix lookup's read view without seeking. The caller must serialize creation with
-     * tablet mutations and close, and must close the returned lookup after use.
-     */
-    public PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
-        ResourceGuard.Lease lease = rocksDBResourceGuard.acquireResource();
-        Slice upperBoundSlice = null;
-        ReadOptions readOptions = null;
-        RocksIterator iterator = null;
-        try {
-            byte[] upperBound = prefixUpperBound(prefixKey);
-            if (upperBound != null) {
-                upperBoundSlice = new Slice(upperBound);
-            }
-            // Keep total-order seeks outside the extractor's domain. For in-domain seeks,
-            // prefixSameAsStart allows compatible SSTs to use their prefix filters.
-            readOptions = new ReadOptions().setTotalOrderSeek(true).setPrefixSameAsStart(true);
-            if (upperBoundSlice != null) {
-                readOptions.setIterateUpperBound(upperBoundSlice);
-            }
-            iterator = db.newIterator(defaultColumnFamilyHandle, readOptions);
-            return new PrefixLookup(
-                    prefixKey.clone(), iterator, readOptions, upperBoundSlice, lease);
-        } catch (Throwable t) {
-            IOUtils.closeQuietly(iterator);
-            IOUtils.closeQuietly(readOptions);
-            IOUtils.closeQuietly(upperBoundSlice);
-            lease.close();
-            throw t;
-        }
+    /** Consumes a stored key and value pair during a prefix lookup. */
+    @FunctionalInterface
+    public interface EntryConsumer {
+        /** The key supplier is valid only during this callback. */
+        void accept(Supplier<byte[]> keySupplier, byte[] value) throws IOException;
     }
 
-    /**
-     * A single-owner prefix read with a fixed iterator view and a lease on its RocksDB instance.
-     */
-    public static class PrefixLookup implements AutoCloseable {
-        private final byte[] prefixKey;
-        private final RocksIteratorWrapper iterator;
+    /** A scan iterator and the options and upper bound it borrows. */
+    public static final class ScanCursor implements Closeable {
+        private final RocksIterator iterator;
         private final ReadOptions readOptions;
-        // The upper bound must outlive the iterator and read options that reference it.
-        @Nullable private final Slice upperBoundSlice;
-        private final ResourceGuard.Lease lease;
-        private boolean closed;
+        @Nullable private final Slice upperBound;
+        private final AtomicBoolean closed = new AtomicBoolean(false);
 
-        private PrefixLookup(
-                byte[] prefixKey,
-                RocksIterator iterator,
-                ReadOptions readOptions,
-                @Nullable Slice upperBoundSlice,
-                ResourceGuard.Lease lease) {
-            this.prefixKey = prefixKey;
-            this.iterator = new RocksIteratorWrapper(iterator);
+        private ScanCursor(
+                RocksIterator iterator, ReadOptions readOptions, @Nullable Slice upperBound) {
+            this.iterator = iterator;
             this.readOptions = readOptions;
-            this.upperBoundSlice = upperBoundSlice;
-            this.lease = lease;
+            this.upperBound = upperBound;
         }
 
-        /** Seeks and collects values from the view fixed when this lookup was opened. */
-        public List<byte[]> readAll() throws IOException {
-            return readAll(0);
-        }
-
-        /**
-         * Seeks and collects values from the view fixed when this lookup was opened.
-         *
-         * @param maxCandidates maximum values per prefix, or 0 for an unbounded lookup
-         * @throws IllegalArgumentException if maxCandidates is negative
-         * @throws LookupLimitExceededException if another candidate exists beyond the limit
-         */
-        public List<byte[]> readAll(int maxCandidates) throws IOException {
-            List<byte[]> values = new ArrayList<>();
-            forEach(maxCandidates, (key, value) -> values.add(value));
-            return values;
-        }
-
-        /** Visits every matching entry, failing if a nonzero candidate limit is exceeded. */
-        public void forEach(int maxCandidates, EntryConsumer consumer) throws IOException {
-            forEach(maxCandidates, consumer, null);
-        }
-
-        /** Visits matching values accepted by the filter, subject to the candidate limit. */
-        public void forEach(
-                int maxCandidates,
-                EntryConsumer consumer,
-                @Nullable KvVisibilityFilter visibilityFilter)
-                throws IOException {
-            checkArgument(maxCandidates >= 0, "maxCandidates must be nonnegative.");
-            iterate(null, maxCandidates, consumer, visibilityFilter);
-        }
-
-        /** Visits at most the requested number of entries without advancing past them. */
-        public void forEachUpTo(int limit, EntryConsumer consumer) throws IOException {
-            forEachUpTo(limit, consumer, null);
-        }
-
-        /** Visits at most the requested number of values accepted by the filter. */
-        public void forEachUpTo(
-                int limit, EntryConsumer consumer, @Nullable KvVisibilityFilter visibilityFilter)
-                throws IOException {
-            iterate(limit, 0, consumer, visibilityFilter);
-        }
-
-        private void iterate(
-                @Nullable Integer limit,
-                int maxCandidates,
-                EntryConsumer consumer,
-                @Nullable KvVisibilityFilter visibilityFilter)
-                throws IOException {
-            if (closed) {
-                throw new IOException("Prefix lookup is closed.");
-            }
-            if (limit != null && limit <= 0) {
-                return;
-            }
-            try {
-                iterator.seek(prefixKey);
-                int count = 0;
-                Supplier<byte[]> keySupplier = iterator::key;
-                while (iterator.isValid() && (limit == null || count < limit)) {
-                    byte[] value = null;
-                    if (visibilityFilter != null) {
-                        value = iterator.value();
-                        if (!visibilityFilter.isVisible(value)) {
-                            iterator.next();
-                            continue;
-                        }
-                    }
-                    if (maxCandidates > 0 && count == maxCandidates) {
-                        throw new LookupLimitExceededException(
-                                "The lookup candidate limit of "
-                                        + maxCandidates
-                                        + " was exceeded.");
-                    }
-                    consumer.accept(keySupplier, value == null ? iterator.value() : value);
-                    count++;
-                    if (limit == null || count < limit) {
-                        iterator.next();
-                    }
-                }
-            } catch (RuntimeException e) {
-                if (e.getCause() instanceof RocksDBException) {
-                    throw new IOException("Failed to iterate prefix lookup.", e.getCause());
-                }
-                throw e;
-            }
-        }
-
-        /** Consumes a stored key and value pair during a prefix lookup. */
-        @FunctionalInterface
-        public interface EntryConsumer {
-            /** Processes the current value; its key supplier is valid only during this callback. */
-            void accept(Supplier<byte[]> keySupplier, byte[] value) throws IOException;
+        /** Returns the iterator owned by this cursor. */
+        public RocksIterator iterator() {
+            return iterator;
         }
 
         @Override
         public void close() {
-            if (!closed) {
-                closed = true;
+            if (closed.compareAndSet(false, true)) {
                 IOUtils.closeQuietly(iterator);
                 IOUtils.closeQuietly(readOptions);
-                IOUtils.closeQuietly(upperBoundSlice);
-                lease.close();
+                IOUtils.closeQuietly(upperBound);
             }
         }
     }

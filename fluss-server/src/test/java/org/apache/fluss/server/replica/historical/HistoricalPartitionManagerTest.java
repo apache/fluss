@@ -990,9 +990,9 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThat(recoveredKvTablet.getFlushedLogOffset())
                     .isEqualTo(replica.getLogHighWatermark());
             List<byte[]> recoveredValues = new ArrayList<>();
-            try (RocksDBKv.PrefixLookup lookup =
-                    recoveredKvTablet.getRocksDBKv().openPrefixLookup(new byte[0])) {
-                lookup.forEachUpTo(10, (key, value) -> recoveredValues.add(value));
+            try (RocksDBKv.ReadView view = recoveredKvTablet.getRocksDBKv().openReadView()) {
+                view.forEachPrefixUpTo(
+                        new byte[0], 10, null, (key, value) -> recoveredValues.add(value));
             }
             assertThat(recoveredValues).hasSize(2);
             // The lake-only value is not replayed locally; newer WAL values and tombstones are.
