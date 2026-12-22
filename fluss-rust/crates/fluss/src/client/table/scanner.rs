@@ -89,6 +89,37 @@ pub struct TableScan<'a> {
     filter: Option<PbPredicate>,
 }
 
+/// Internal bridge for language bindings that need the output layout before polling.
+#[doc(hidden)]
+pub mod bindings {
+    use super::{ScanColumns, TableScan};
+    use crate::metadata::Column;
+
+    pub fn projected_columns(scan: &TableScan<'_>) -> Vec<Column> {
+        let columns = scan.table_info.get_schema().columns();
+        match &scan.projected_fields {
+            None => columns.to_vec(),
+            Some(ScanColumns {
+                variant: Some(plan),
+                ..
+            }) => plan
+                .output
+                .fields()
+                .iter()
+                .map(|field| {
+                    let column = Column::new(field.name(), field.data_type().clone())
+                        .with_id(field.field_id());
+                    match &field.description {
+                        Some(comment) => column.with_comment(comment),
+                        None => column,
+                    }
+                })
+                .collect(),
+            Some(plan) => plan.indices.iter().map(|&i| columns[i].clone()).collect(),
+        }
+    }
+}
+
 impl<'a> TableScan<'a> {
     pub fn new(conn: &'a FlussConnection, table_info: TableInfo, metadata: Arc<Metadata>) -> Self {
         Self {
@@ -377,25 +408,6 @@ impl<'a> TableScan<'a> {
             });
         }
         Ok(())
-    }
-
-    /// Output columns for bindings that resolve names before polling.
-    #[doc(hidden)]
-    pub fn projected_columns(&self) -> Vec<crate::metadata::Column> {
-        let columns = self.table_info.get_schema().columns();
-        match &self.projected_fields {
-            None => columns.to_vec(),
-            Some(ScanColumns {
-                variant: Some(plan),
-                ..
-            }) => plan
-                .output
-                .fields()
-                .iter()
-                .map(|f| crate::metadata::Column::new(f.name(), f.data_type().clone()))
-                .collect(),
-            Some(plan) => plan.indices.iter().map(|&i| columns[i].clone()).collect(),
-        }
     }
 
     /// Projects columns by name. Record-mode log scans also accept a top-level
@@ -3166,6 +3178,31 @@ mod tests {
             builder.append(&record)?;
         }
         builder.build()
+    }
+
+    #[test]
+    fn binding_projection_preserves_literal_column_metadata() -> Result<()> {
+        let path = TablePath::new("db", "mixed");
+        let schema = Schema::builder()
+            .column("v", DataTypes::variant())
+            .column("v:x", DataTypes::int())
+            .with_comment("literal")
+            .build()?;
+        let descriptor = TableDescriptor::builder()
+            .schema(schema.clone())
+            .distributed_by(Some(1), vec![])
+            .build()?;
+        let metadata = Arc::new(Metadata::new_for_test(build_cluster_arc(&path, 1, 1)));
+        let conn = FlussConnection::new_for_test(metadata.clone());
+        let info = TableInfo::of(path, 1, 1, descriptor, 0, 0);
+        let scan = TableScan::new(&conn, info, metadata).project_fields(&[
+            ScanProjection::variant_field("v", "x"),
+            ScanProjection::column("v:x"),
+        ])?;
+        let columns = bindings::projected_columns(&scan);
+        assert_eq!(columns[0].id(), crate::metadata::UNKNOWN_COLUMN_ID);
+        assert_eq!(columns[1], schema.columns()[1]);
+        Ok(())
     }
 
     #[test]

@@ -855,8 +855,8 @@ scan.ProjectByName({"id", "v:x", "v:x::INT"});
 
 To select the field even if the table has a column named `v:x`, use
 `CreateLogScannerWithFields` on a scan without `ProjectByName` or
-`ProjectByIndex`. The selection applies only to the new scanner. Access
-fields with duplicate output names by position.
+`ProjectByIndex`. The selection applies only to the new scanner. Name-based
+getters throw for duplicate output names. Use column indexes instead.
 
 ```cpp
 using fluss::ScanProjection;

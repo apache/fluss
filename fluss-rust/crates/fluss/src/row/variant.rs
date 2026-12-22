@@ -86,7 +86,11 @@ impl<'a> VariantRef<'a> {
                 DataType::Date(_) if bytes[0] == 44 => {
                     return Ok(super::Date::new((parts.0 / 86400) as i32).into());
                 }
-                DataType::String(_) => (),
+                DataType::String(_) => {
+                    return Ok(super::variant_cast::temporal_string(bytes[0], parts)
+                        .map(Datum::from)
+                        .unwrap_or(Datum::Null));
+                }
                 _ => return Ok(Datum::Null),
             }
         }
@@ -123,13 +127,6 @@ impl<'a> Variant<'a> {
             metadata: metadata.into(),
             value: value.into(),
         })
-    }
-
-    /// Borrow a scalar as an Arrow value. Navigate containers using get_field
-    /// or get_element to preserve external field order and decimal widths.
-    pub fn as_parquet(&self) -> Result<parquet_variant::Variant<'_, '_>> {
-        binary::check_scalar_size(&self.value)?;
-        decode(&dictionary(&self.metadata, &self.value)?, &self.value)
     }
 
     pub(crate) fn validate_for_write(&self) -> Result<()> {

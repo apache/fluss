@@ -686,9 +686,6 @@ let scan = table.new_scan().project_fields(&[
 ])?;
 ```
 
-For external objects with UTF-16 field indexes or narrow high-scale decimals,
-use `get_field` or `get_element` before calling `as_parquet()` on a scalar.
-This preserves the stored bytes even when Arrow cannot borrow the whole object.
 Use `Variant::new(metadata, value)` for borrowed buffers, `to_json()` for JSON
 text, and `from_bytes` / `to_bytes` for the COMPACTED field payload.
 Read VARIANT columns in ARROW logs and primary-key table values.

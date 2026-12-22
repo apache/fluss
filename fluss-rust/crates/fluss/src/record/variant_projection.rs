@@ -458,8 +458,15 @@ mod tests {
             None,
         );
         let batch = RecordBatch::try_new(schema, vec![Arc::new(column)])?;
-        let plan =
-            VariantProjection::parse(&row, &["v:x::TIMESTAMP(6)", "v:x::TIMESTAMP_LTZ(9)", "v:x"])?;
+        let plan = VariantProjection::parse(
+            &row,
+            &[
+                "v:x::TIMESTAMP(6)",
+                "v:x::TIMESTAMP_LTZ(9)",
+                "v:x",
+                "v:x::STRING",
+            ],
+        )?;
         let reader = plan.variant.unwrap().project(&batch)?;
         for (i, v) in values.iter().enumerate() {
             let row = reader.read(i);
@@ -467,6 +474,17 @@ mod tests {
             assert_eq!(row.is_null_at(0)?, i < 3);
             assert_eq!(row.is_null_at(1)?, i < 3);
         }
+        // Java VariantCasts formats native timestamps beyond the SQL timestamp range.
+        assert_eq!(
+            reader.read(0).get_string(3)?,
+            "+294247-01-10 04:00:54.775807Z"
+        );
+        assert_eq!(
+            reader.read(1).get_string(3)?,
+            "-290308-12-21 19:59:05.224192"
+        );
+        assert!(reader.read(2).is_null_at(3)?);
+        assert_eq!(reader.read(3).get_string(3)?, "1969-12-31 23:59:59.999999Z");
         assert_eq!(
             reader
                 .read(3)

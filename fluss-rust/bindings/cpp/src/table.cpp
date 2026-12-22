@@ -2733,8 +2733,10 @@ Result LogScanner::Poll(int64_t timeout_ms, ScanRecords& out) {
     auto col_count = data->raw->sv_column_count();
     for (size_t i = 0; i < col_count; ++i) {
         auto name = data->raw->sv_column_name(i);
-        data->columns[std::string(name.data(), name.size())] = {
-            i, static_cast<TypeId>(data->raw->sv_column_type(i))};
+        auto [it, inserted] = data->columns.try_emplace(
+            std::string(name.data(), name.size()),
+            detail::ColumnInfo{i, static_cast<TypeId>(data->raw->sv_column_type(i))});
+        if (!inserted) it->second.index = detail::ColumnInfo::kAmbiguousIndex;
     }
     out.data_ = std::move(data);
     return utils::make_ok();

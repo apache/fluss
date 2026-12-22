@@ -228,6 +228,56 @@ fn parse_timestamp(text: &str) -> Option<(i64, i32)> {
     ))
 }
 
+// VariantCasts formats the physical value even outside the SQL timestamp range.
+// DATE uses DateTimeUtils.toLocalDate (Java int arithmetic); timestamps use
+// LocalDate.ofEpochDay, whose Gregorian cycles also extend to negative years.
+pub(super) fn temporal_string(tag: u8, (seconds, nanos): (i64, i32)) -> Option<String> {
+    use std::fmt::Write;
+
+    let days = seconds.div_euclid(86_400) as i32;
+    let julian = days.wrapping_add(2_440_588 + 32_044);
+    let (cycles, day) = if tag == 44 {
+        (julian / 146_097, julian % 146_097)
+    } else {
+        (julian.div_euclid(146_097), julian.rem_euclid(146_097))
+    };
+    let centuries = (day / 36524 + 1) * 3 / 4;
+    let day = day - centuries * 36524;
+    let leap_cycles = day / 1461;
+    let day = day % 1461;
+    let years = (day / 365 + 1) * 3 / 4;
+    let day = day - years * 365;
+    let month = (day * 5 + 308) / 153;
+    let day = day - (month + 2) * 153 / 5 + 123;
+    let year = cycles * 400 + centuries * 100 + leap_cycles * 4 + years - 4800 + month / 12;
+    let month = month % 12 + 1;
+    // LocalDate.of rejects invalid month/day pairs from overflowing DATE values.
+    if julian < 0 && tag == 44 {
+        civil::Date::new((year % 400) as i16, month as i8, day as i8).ok()?;
+    }
+    let mut out = match year {
+        ..0 => format!("-{:04}", -year),
+        0..=9999 => format!("{year:04}"),
+        _ => format!("+{year}"),
+    };
+    write!(out, "-{month:02}-{day:02}").unwrap();
+    if tag != 44 {
+        let time = seconds.rem_euclid(86_400);
+        let clock = civil::Time::new(
+            (time / 3600) as i8,
+            (time / 60 % 60) as i8,
+            (time % 60) as i8,
+            nanos,
+        )
+        .ok()?;
+        write!(out, " {clock}").unwrap();
+        if tag == 48 {
+            out.push('Z');
+        }
+    }
+    Some(out)
+}
+
 // LTZ permits the instants reached by the public boundary offsets ±14:59.
 pub(crate) fn timestamp((seconds, nanos): (i64, i32), target: &DataType) -> Datum<'static> {
     let (precision, extension) = match target {

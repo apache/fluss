@@ -787,6 +787,7 @@ struct TableInfo {
 
 namespace detail {
 struct ColumnInfo {
+    static constexpr size_t kAmbiguousIndex = std::numeric_limits<size_t>::max();
     size_t index;
     TypeId type_id;
 };
@@ -796,6 +797,9 @@ inline size_t ResolveColumn(const ColumnMap& map, const std::string& name) {
     auto it = map.find(name);
     if (it == map.end()) {
         throw std::runtime_error("Unknown column '" + name + "'");
+    }
+    if (it->second.index == ColumnInfo::kAmbiguousIndex) {
+        throw std::runtime_error("Ambiguous column '" + name + "'; use a column index");
     }
     return it->second.index;
 }
@@ -824,6 +828,7 @@ struct NamedGetters {
     std::pair<const uint8_t*, size_t> GetBytes(const std::string& n) const {
         return Self().GetBytes(Self().Resolve(n));
     }
+    auto GetVariant(const std::string& n) const { return Self().GetVariant(Self().Resolve(n)); }
     fluss::Date GetDate(const std::string& n) const { return Self().GetDate(Self().Resolve(n)); }
     fluss::Time GetTime(const std::string& n) const { return Self().GetTime(Self().Resolve(n)); }
     fluss::Timestamp GetTimestamp(const std::string& n) const {
@@ -1188,7 +1193,6 @@ class RowView : public detail::NamedGetters<RowView> {
     /// Borrows from the scan data retained by this row. Check IsNull first;
     /// JSON null is a valid encoded value. Throws on SQL NULL or a type mismatch.
     VariantView GetVariant(size_t idx) const;
-    VariantView GetVariant(const std::string& name) const { return GetVariant(Resolve(name)); }
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1208,6 +1212,7 @@ class RowView : public detail::NamedGetters<RowView> {
     using detail::NamedGetters<RowView>::GetFloat64;
     using detail::NamedGetters<RowView>::GetString;
     using detail::NamedGetters<RowView>::GetBytes;
+    using detail::NamedGetters<RowView>::GetVariant;
     using detail::NamedGetters<RowView>::GetDate;
     using detail::NamedGetters<RowView>::GetTime;
     using detail::NamedGetters<RowView>::GetTimestamp;
@@ -1250,7 +1255,6 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
     /// Borrows this result's buffers; check IsNull first for SQL NULL.
     VariantView GetVariant(size_t idx) const;
-    VariantView GetVariant(const std::string& name) const { return GetVariant(Resolve(name)); }
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1270,6 +1274,7 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     using detail::NamedGetters<PrefixRowView>::GetFloat64;
     using detail::NamedGetters<PrefixRowView>::GetString;
     using detail::NamedGetters<PrefixRowView>::GetBytes;
+    using detail::NamedGetters<PrefixRowView>::GetVariant;
     using detail::NamedGetters<PrefixRowView>::GetDate;
     using detail::NamedGetters<PrefixRowView>::GetTime;
     using detail::NamedGetters<PrefixRowView>::GetTimestamp;
@@ -1692,7 +1697,6 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
     /// Borrows this result's buffers; check IsNull first for SQL NULL.
     VariantView GetVariant(size_t idx) const;
-    VariantView GetVariant(const std::string& name) const { return GetVariant(Resolve(name)); }
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1712,6 +1716,7 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     using detail::NamedGetters<LookupResult>::GetFloat64;
     using detail::NamedGetters<LookupResult>::GetString;
     using detail::NamedGetters<LookupResult>::GetBytes;
+    using detail::NamedGetters<LookupResult>::GetVariant;
     using detail::NamedGetters<LookupResult>::GetDate;
     using detail::NamedGetters<LookupResult>::GetTime;
     using detail::NamedGetters<LookupResult>::GetTimestamp;
@@ -2199,7 +2204,7 @@ class TableScan {
 
     /// Select literal columns and VARIANT fields for this scanner only. The list must
     /// be nonempty and cannot be combined with ProjectByName or ProjectByIndex.
-    /// Access duplicate output names by position.
+    /// Name-based getters throw for duplicate output names. Use positions instead.
     Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields, LogScanner& out);
     Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
                                       const ConsumerGroupOptions& group, LogScanner& out);

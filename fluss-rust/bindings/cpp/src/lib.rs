@@ -2315,7 +2315,7 @@ impl Table {
                 Ok(scan) => scan,
                 Err(e) => return err_ptr_from_core(&e),
             };
-            let projected_columns = scan.projected_columns();
+            let projected_columns = fcore::client::bindings::projected_columns(&scan);
 
             let scanner = if batch {
                 match scan.create_record_batch_log_scanner() {
