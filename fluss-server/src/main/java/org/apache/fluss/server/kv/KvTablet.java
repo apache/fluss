@@ -82,6 +82,7 @@ import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.concurrent.Scheduler;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
 import io.github.fluss_contrib.rocksdb.Cache;
@@ -386,6 +387,7 @@ public final class KvTablet {
                 true,
                 null,
                 null,
+                null,
                 autoIncrementManager,
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
@@ -413,6 +415,7 @@ public final class KvTablet {
             RocksDBStatisticsRegistry statisticsRegistry,
             @Nullable RocksDBMemoryManager managedMemory,
             KvFlushScheduler kvFlushScheduler,
+            Scheduler deletionVectorScheduler,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
@@ -454,6 +457,7 @@ public final class KvTablet {
                         : null,
                 kvFlushScheduler,
                 false,
+                deletionVectorScheduler,
                 managedMemory,
                 flushCompleteListener,
                 autoIncrementManager,
@@ -508,6 +512,7 @@ public final class KvTablet {
                 kvFlushScheduler,
                 false,
                 null,
+                null,
                 flushCompleteListener,
                 autoIncrementManager,
                 clock,
@@ -537,6 +542,7 @@ public final class KvTablet {
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             KvFlushScheduler kvFlushScheduler,
             boolean closeFlushScheduler,
+            @Nullable Scheduler deletionVectorScheduler,
             @Nullable RocksDBMemoryManager managedMemory,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
@@ -651,7 +657,12 @@ public final class KvTablet {
                 // shares the KV's block cache and write buffer manager
                 deletionVectorManager =
                         DeletionVectorManager.open(
-                                kvTabletDir, kv.getBlockCache(), kv.getWriteBufferManager());
+                                tableBucket,
+                                kvTabletDir,
+                                kv.getBlockCache(),
+                                kv.getWriteBufferManager(),
+                                logTablet::getHighWatermark,
+                                deletionVectorScheduler);
             } catch (Throwable t) {
                 // the tablet wasn't created, so its RocksDB must not keep the directory locked
                 IOUtils.closeQuietly(kv);
@@ -753,6 +764,7 @@ public final class KvTablet {
                 null,
                 new KvFlushScheduler(serverConf),
                 true,
+                null,
                 null,
                 null,
                 autoIncrementManager,
@@ -1125,6 +1137,13 @@ public final class KvTablet {
     public void requestFlush(long exclusiveUpToLogOffset, FatalErrorHandler fatalErrorHandler) {
         asyncFatalErrorHandler = fatalErrorHandler;
         inWriteLock(kvLock, () -> requestFlushInternal(exclusiveUpToLogOffset));
+    }
+
+    /** Applies newly committed changes to the bucket's deletion vectors, if it has them. */
+    public void onHighWatermarkAdvanced() {
+        if (deletionVectorManager != null) {
+            deletionVectorManager.onHighWatermarkAdvanced();
+        }
     }
 
     /** Detaches or replaces the flush-complete listener set at construction time. */

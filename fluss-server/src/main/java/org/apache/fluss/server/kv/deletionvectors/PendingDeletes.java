@@ -20,13 +20,13 @@ package org.apache.fluss.server.kv.deletionvectors;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
+import org.apache.fluss.utils.BytesUtils;
 
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.io.IOException;
-import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -57,12 +57,23 @@ final class PendingDeletes {
         }
     }
 
-    // pending deletes read from the store at a time
-    static final int READ_BATCH = 4096;
+    /**
+     * Consecutive pending deletes, split by whether the versions they supersede are in the log or
+     * in the lake.
+     */
+    static final class Batch {
+        final Roaring64Bitmap offsetsInLog = new Roaring64Bitmap();
+        final List<byte[]> keysInLake = new ArrayList<>();
+        long endOffset;
+    }
+
+    static final int BATCH_SIZE = 4096;
 
     // the log offsets of the superseded versions at or after the readable offset
     private final Roaring64Bitmap logDeletionVector = new Roaring64Bitmap();
     private final PendingDeletesStore store;
+    // the lake snapshot holds the changes before it
+    private long readableOffset = 0;
     // the next log offset to scan for pending deletes
     private long nextOffsetToApply = 0;
 
@@ -86,54 +97,56 @@ final class PendingDeletes {
         store.write(pendingDeletes);
     }
 
-    /**
-     * Applies the pending deletes below {@code highWatermark} that are not applied yet. Returns the
-     * keys whose superseded versions are in the lake, to look up in the position index.
-     */
-    List<ByteBuffer> applyCommittedDeletes(long highWatermark, long readableOffset)
-            throws IOException {
-        List<ByteBuffer> keysInLake = new ArrayList<>();
-        // the lake snapshot already holds the pending deletes before its readable offset
-        long from = Math.max(nextOffsetToApply, readableOffset);
-        if (from < highWatermark) {
-            PendingDeletesStore.PendingDeleteSink apply =
-                    (offset, supersededVersionOffset, key) -> {
-                        if (supersededVersionOffset >= readableOffset) {
-                            logDeletionVector.addLong(supersededVersionOffset);
-                        } else {
-                            keysInLake.add(key.slice());
-                        }
-                    };
-            try (PendingDeletesStore.Cursor cursor = store.cursor(from, highWatermark)) {
-                boolean more;
-                do {
-                    more = cursor.next(READ_BATCH, apply);
-                } while (more);
-            }
+    /** Reads the next pending deletes below {@code highWatermark} that are not applied yet. */
+    Batch readNextBatch(long highWatermark) throws IOException {
+        Batch batch = new Batch();
+        boolean full =
+                store.read(
+                        nextOffsetToApply,
+                        highWatermark,
+                        BATCH_SIZE,
+                        (offset, supersededVersionOffset, key) -> {
+                            if (supersededVersionOffset >= readableOffset) {
+                                batch.offsetsInLog.addLong(supersededVersionOffset);
+                            } else {
+                                batch.keysInLake.add(BytesUtils.toArray(key));
+                            }
+                            batch.endOffset = offset + 1;
+                        });
+        if (!full) {
+            batch.endOffset = Math.max(nextOffsetToApply, highWatermark);
         }
-        nextOffsetToApply = Math.max(nextOffsetToApply, highWatermark);
-        return keysInLake;
+        return batch;
+    }
+
+    void apply(Batch batch) {
+        logDeletionVector.or(batch.offsetsInLog);
+        nextOffsetToApply = batch.endOffset;
     }
 
     /**
-     * Removes the pending deletes and the log deletion vector's offsets before a newer lake
-     * snapshot's readable offset. The snapshot holds them.
+     * Removes the pending deletes before a newer lake snapshot's readable offset. The others are
+     * applied again, since more of the versions they supersede are in the lake now.
      */
     void cleanupBefore(long readableOffset) throws IOException {
+        this.readableOffset = readableOffset;
+        resetProgress();
         store.deleteBelow(readableOffset);
-        if (!logDeletionVector.isEmpty() && logDeletionVector.first() < readableOffset) {
-            // starts at the first offset, to keep the range small
-            Roaring64Bitmap below = new Roaring64Bitmap();
-            below.addRange(logDeletionVector.first(), readableOffset);
-            logDeletionVector.andNot(below);
-        }
     }
 
     /** Clears the pending deletes, so they can be built again from the log. */
     void reset() throws IOException {
-        logDeletionVector.clear();
-        nextOffsetToApply = 0;
+        resetProgress();
         store.reset();
+    }
+
+    private void resetProgress() {
+        logDeletionVector.clear();
+        nextOffsetToApply = readableOffset;
+    }
+
+    long nextOffsetToApply() {
+        return nextOffsetToApply;
     }
 
     @VisibleForTesting

@@ -43,7 +43,7 @@ import java.util.stream.Stream;
  * first registration is for snapshot {@link #FIRST_SNAPSHOT}, and each later one is for the next
  * snapshot.
  */
-final class TestingRegisteredIndexDeltas {
+public final class TestingRegisteredIndexDeltas {
 
     private static final long FIRST_SNAPSHOT = 100L;
 
@@ -52,7 +52,7 @@ final class TestingRegisteredIndexDeltas {
     private long nextSnapshot = FIRST_SNAPSHOT;
     private long maxFileId = LakeIndexRegistration.NO_FILE_ID;
 
-    TestingRegisteredIndexDeltas(PositionIndexStore store) {
+    public TestingRegisteredIndexDeltas(PositionIndexStore store) {
         this.store = store;
     }
 
@@ -65,14 +65,14 @@ final class TestingRegisteredIndexDeltas {
         return new IndexBase(lastSnapshotId(), maxFileId);
     }
 
-    long lastSnapshotId() {
+    public long lastSnapshotId() {
         return registeredDeltas.isEmpty()
                 ? LakeIndexRegistration.EMPTY_LAKE
                 : registeredDeltas.get(registeredDeltas.size() - 1).getSnapshotId();
     }
 
     /** Registers the next snapshot with the delta of {@code registration}. */
-    RegisteredIndexDelta append(LakeIndexRegistration registration) {
+    public RegisteredIndexDelta append(LakeIndexRegistration registration) {
         RegisteredIndexDelta registeredDelta =
                 new RegisteredIndexDelta(
                         registration.getBaseSnapshotId(),
@@ -84,7 +84,7 @@ final class TestingRegisteredIndexDeltas {
     }
 
     /** Writes a delta with {@code parts} on the last snapshot, without registering it. */
-    LakeIndexRegistration writeDelta(StagedBucketDelta... parts) throws IOException {
+    public LakeIndexRegistration writeDelta(StagedBucketDelta... parts) throws IOException {
         try (IndexDeltaWriter delta = store.newDelta(base())) {
             for (StagedBucketDelta part : parts) {
                 delta.addStagedBucket(part);

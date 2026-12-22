@@ -62,7 +62,7 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests the version offsets of a table with deletion vectors through a leader change. */
+/** Tests a table with deletion vectors through a leader change. */
 class DeletionVectorTableITCase {
 
     @RegisterExtension
@@ -110,6 +110,7 @@ class DeletionVectorTableITCase {
         assertThat(kv.getKvValueLayout()).isSameAs(KvValueLayout.TAGGED);
         assertVersions(replica, 4L, null, 2L);
         assertThat(pendingDeletes(kv)).containsExactly("k1@4 supersedes 0", "k2@5 supersedes 1");
+        waitUntilLogDeletionVectorIs(kv, 0, 1);
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
 
         // only in the log after the snapshot: k3 updated (-U at 6, +U at 7), k4 inserted at 8
@@ -138,6 +139,8 @@ class DeletionVectorTableITCase {
             assertVersions(newReplica, 10L, null, 7L, 12L);
             assertThat(pendingDeletes(restored))
                     .containsExactly("k1@10 supersedes 4", "k4@12 supersedes 8");
+            // versions 0, 1 and 2, superseded before the leader change, are missing until #5303
+            waitUntilLogDeletionVectorIs(restored, 4, 8);
             assertLookups(newGateway, tableId, "a3", null, "c2", "d2");
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(leader);
@@ -192,6 +195,14 @@ class DeletionVectorTableITCase {
     private List<String> pendingDeletes(KvTablet kv) throws IOException {
         return DeletionVectorsTestUtils.stored(
                 kv.getDeletionVectorManager().pendingDeletesStore(), key -> "k" + keyIndex(key));
+    }
+
+    /** The pending deletes are applied in the background, once the high watermark passes them. */
+    private static void waitUntilLogDeletionVectorIs(KvTablet kv, long... offsets) {
+        waitUntil(
+                () -> Arrays.equals(kv.getDeletionVectorManager().logDeletionVector(), offsets),
+                Duration.ofMinutes(1),
+                "The log deletion vector did not become " + Arrays.toString(offsets));
     }
 
     private void assertLookups(

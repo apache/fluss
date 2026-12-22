@@ -51,6 +51,8 @@ import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
+import org.apache.fluss.utils.concurrent.FlussScheduler;
+import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.function.SupplierWithException;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -97,6 +99,8 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 public final class KvManager extends TabletManagerBase implements ServerReconfigurable {
 
     private static final Logger LOG = LoggerFactory.getLogger(KvManager.class);
+
+    private static final int DELETION_VECTOR_THREADS = 4;
 
     /**
      * Default global rate limiter with unlimited rate (Long.MAX_VALUE bytes per second).
@@ -174,6 +178,10 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
     @Nullable private final Cache sharedWriteBufferAccountingCache;
 
     private final KvFlushScheduler kvFlushScheduler;
+
+    // own threads, as a bucket catching up must not delay KV flushes or background tasks
+    private final Scheduler deletionVectorScheduler =
+            new FlussScheduler(DELETION_VECTOR_THREADS, true, "deletion-vectors-");
 
     private volatile boolean isShutdown = false;
 
@@ -258,6 +266,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             throw e;
         }
         this.kvFlushScheduler = createdFlushScheduler;
+        deletionVectorScheduler.startup();
         if (sharedBlockCache != null) {
             tabletServerMetricGroup.setSharedBlockCacheMetrics(
                     this::getSharedBlockCacheUsage,
@@ -523,6 +532,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         LOG.info("Shutting down KvManager with close mode {}.", closeMode);
         isShutdown = true;
         kvFlushScheduler.close();
+        IOUtils.closeQuietly(deletionVectorScheduler::shutdown);
         List<KvTablet> kvs = new ArrayList<>(currentKvs.values());
         closeTabletsConcurrently(
                         kvs, "kv-tablet-closing", kvTablet -> closeKvTablet(kvTablet, closeMode))
@@ -616,6 +626,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                     statisticsRegistry,
                                     managedMemory,
                                     kvFlushScheduler,
+                                    deletionVectorScheduler,
                                     flushCompleteListener,
                                     autoIncrementManager,
                                     clock,
@@ -804,6 +815,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         statisticsRegistry,
                         managedMemory,
                         kvFlushScheduler,
+                        deletionVectorScheduler,
                         flushCompleteListener,
                         autoIncrementManager,
                         clock,

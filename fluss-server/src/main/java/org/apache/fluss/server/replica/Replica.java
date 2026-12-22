@@ -1854,6 +1854,9 @@ public final class Replica {
         Optional<LogOffsetMetadata> oldWatermark =
                 leaderLog.maybeIncrementHighWatermark(newHighWatermark);
         if (oldWatermark.isPresent()) {
+            if (currentKv != null) {
+                currentKv.onHighWatermarkAdvanced();
+            }
             IndexReplicator replicator = indexReplicator.get();
             if (replicator != null) {
                 replicator.onHighWatermarkAdvanced();

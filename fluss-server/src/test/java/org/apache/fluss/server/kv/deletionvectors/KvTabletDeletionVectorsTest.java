@@ -88,6 +88,7 @@ import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorsTestUtils.applyNextBatch;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
@@ -177,7 +178,7 @@ class KvTabletDeletionVectorsTest {
 
         assertThat(flushedPendingDeletes()).isEqualTo(expected);
         // every superseded version is in the log, so no key is in the lake
-        assertThat(pendingDeletes.applyCommittedDeletes(log.localLogEndOffset(), 0)).isEmpty();
+        assertThat(applyNextBatch(pendingDeletes, log.localLogEndOffset())).isEmpty();
         assertThat(pendingDeletes.logDeletionVector())
                 .containsExactly(superseded.stream().mapToLong(Long::longValue).toArray());
 
@@ -350,7 +351,7 @@ class KvTabletDeletionVectorsTest {
                 Duration.ofMinutes(1),
                 "The flush did not reach the log end or pressure did not clear.");
         assertThat(failure.get()).isNull();
-        deletionVectors.pendingDeletes().applyCommittedDeletes(logEnd, 0);
+        applyNextBatch(deletionVectors.pendingDeletes(), logEnd);
         assertThat(deletionVectors.pendingDeletes().logDeletionVector()).containsExactly(0L);
     }
 
@@ -444,7 +445,7 @@ class KvTabletDeletionVectorsTest {
         open(tableConf, DATA1_SCHEMA_PK, kvDir);
         put(upsert(1, "v1"));
         kv.close();
-        DeletionVectorManager.open(kvDir, null, null).close();
+        DeletionVectorManager.open(log.getTableBucket(), kvDir, null, null, () -> 0, null).close();
     }
 
     private void put(KvRecord... changes) throws Exception {
