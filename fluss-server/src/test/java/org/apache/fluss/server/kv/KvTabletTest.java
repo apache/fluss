@@ -56,7 +56,10 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.rpc.entity.PutKvResultForBucket.RowResults;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
+import org.apache.fluss.rpc.protocol.WriteStatus;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.TestingSequenceGeneratorFactory;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.Key;
@@ -1681,14 +1684,24 @@ class KvTabletTest {
                         kvRecordFactory.ofRecord("k2".getBytes(), new Object[] {2, "v21"}),
                         kvRecordFactory.ofRecord("k2".getBytes(), new Object[] {2, "v23"}));
         KvRecordBatch kvRecordBatch = kvRecordBatchFactory.ofRecords(kvData1, writeId, 0);
-        kvTablet.putAsLeader(kvRecordBatch, null);
+        RowResults results =
+                kvTablet.putAsLeader(kvRecordBatch, null, MergeMode.DEFAULT, ReturnMode.OLD_ROW)
+                        .rows();
+        assertThat(results.statuses())
+                .containsExactly(
+                        WriteStatus.INSERTED.value(),
+                        WriteStatus.INSERTED.value(),
+                        WriteStatus.UPDATED.value());
+        assertThat(results.newRows()).isNull();
+        assertThat(results.oldRows()[0]).isNull();
+        assertThat(results.oldRows()[1]).isNull();
+        assertThat(results.oldRows()[2]).isNotEmpty();
         assertThat(kvTablet.getKvPreWriteBuffer().getMaxLSN()).isEqualTo(3);
 
-        // append a duplicated kv batch (with same writerId and batchSequenceId).
-        // This situation occurs when the client sends a KV batch of data to server, the server
-        // successfully ack the cdc log, but a network error occurs while returning the success
-        // response to client. The client will re-send this batch.
-        kvTablet.putAsLeader(kvRecordBatch, null);
+        KvTablet.PutResult duplicate =
+                kvTablet.putAsLeader(kvRecordBatch, null, MergeMode.DEFAULT, ReturnMode.NEW_ROW);
+        assertThat(duplicate.appendInfo().duplicated()).isTrue();
+        assertThat(duplicate.rows()).isNull();
         assertThat(kvTablet.getKvPreWriteBuffer().getMaxLSN()).isEqualTo(3);
 
         // append a duplicated kv batch again.
@@ -1947,7 +1960,17 @@ class KvTabletTest {
         initLogTabletAndKvTablet(DATA1_SCHEMA_PK, tableConfig);
 
         KvRecord record = kvRecordFactory.ofRecord("k1", new Object[] {1, "value"});
-        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(record, record), null);
+        RowResults results =
+                kvTablet.putAsLeader(
+                                kvRecordBatchFactory.ofRecords(record, record),
+                                null,
+                                MergeMode.DEFAULT,
+                                ReturnMode.NEW_ROW)
+                        .rows();
+        assertThat(results.statuses())
+                .containsExactly(WriteStatus.INSERTED.value(), WriteStatus.IGNORED.value());
+        assertThat(results.oldRows()).isNull();
+        assertThat(results.newRows()[1]).isEqualTo(results.newRows()[0]);
 
         int recordCount = 0;
         for (LogRecordBatch batch : readLogRecords().batches()) {

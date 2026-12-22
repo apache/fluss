@@ -53,6 +53,7 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.entity.NotifyKvSnapshotOffsetData;
@@ -249,7 +250,11 @@ final class ReplicaTest extends ReplicaTestBase {
         assertThatThrownBy(
                         () ->
                                 leader.putRecordsToLeader(
-                                        window.records(), null, MergeMode.DEFAULT, -1))
+                                        window.records(),
+                                        null,
+                                        MergeMode.DEFAULT,
+                                        -1,
+                                        ReturnMode.NONE))
                 .isInstanceOf(InvalidTableException.class);
         assertThat(flushedLeader.putIndexRecordsToLeader(flushedWindow)).isNotNull();
         flushAndWait(flushedLeader.getKvTablet(), flushedLeader.getLocalLogEndOffset());
@@ -680,7 +685,8 @@ final class ReplicaTest extends ReplicaTestBase {
                         kvRecordFactory.ofRecord("k1", new Object[] {1, "a"})),
                 null,
                 MergeMode.DEFAULT,
-                0);
+                0,
+                ReturnMode.NONE);
         assertThat(kvReplica.getLocalLogEndOffset()).isEqualTo(1);
         assertThat(kvReplica.getLogHighWatermark()).isEqualTo(0);
 
@@ -696,7 +702,8 @@ final class ReplicaTest extends ReplicaTestBase {
                         kvRecordFactory.ofRecord("k2", new Object[] {2, "b"})),
                 null,
                 MergeMode.DEFAULT,
-                0);
+                0,
+                ReturnMode.NONE);
         assertThat(kvReplica.getLocalLogEndOffset()).isEqualTo(2);
         assertThat(kvReplica.getLogHighWatermark()).isEqualTo(1);
 
@@ -708,7 +715,8 @@ final class ReplicaTest extends ReplicaTestBase {
                         kvRecordFactory.ofRecord("k3", new Object[] {3, "c"})),
                 null,
                 MergeMode.DEFAULT,
-                0);
+                0,
+                ReturnMode.NONE);
         assertThat(kvReplica.getLogHighWatermark()).isEqualTo(2);
     }
 
@@ -1964,7 +1972,9 @@ final class ReplicaTest extends ReplicaTestBase {
             Replica replica, KvRecordBatch kvRecords, int[] targetColumns) throws Exception {
         // Use DEFAULT mode as default for tests
         LogAppendInfo logAppendInfo =
-                replica.putRecordsToLeader(kvRecords, targetColumns, MergeMode.DEFAULT, 0);
+                replica.putRecordsToLeader(
+                                kvRecords, targetColumns, MergeMode.DEFAULT, 0, ReturnMode.NONE)
+                        .appendInfo();
         KvTablet kvTablet = checkNotNull(replica.getKvTablet());
         // flush to make data visible
         flushAndWait(kvTablet, replica.getLocalLogEndOffset());
@@ -2004,7 +2014,11 @@ final class ReplicaTest extends ReplicaTestBase {
     private void appendWithAllAcks(Replica replica) throws Exception {
         if (replica.isKvTable()) {
             replica.putRecordsToLeader(
-                    genKvRecordBatch(new Object[] {1, "a"}), null, MergeMode.DEFAULT, -1);
+                    genKvRecordBatch(new Object[] {1, "a"}),
+                    null,
+                    MergeMode.DEFAULT,
+                    -1,
+                    ReturnMode.NONE);
         } else {
             replica.appendRecordsToLeader(genMemoryLogRecordsByObject(DATA1), -1);
         }

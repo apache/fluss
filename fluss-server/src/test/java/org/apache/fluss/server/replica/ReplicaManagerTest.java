@@ -64,6 +64,7 @@ import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
@@ -590,6 +591,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                                 tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                                         null,
                                         MergeMode.DEFAULT,
+                                        ReturnMode.NONE,
                                         PUT_KV_VERSION,
                                         (result) -> {}))
                 .isInstanceOf(DiskWriteLockedException.class);
@@ -668,7 +670,6 @@ class ReplicaManagerTest extends ReplicaTestBase {
         TableBucket tb = new TableBucket(DATA1_TABLE_ID_PK, 1);
         makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, tb.getBucket());
 
-        // put kv records to kv store.
         CompletableFuture<List<PutKvResultForBucket>> future = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
                 20000,
@@ -676,11 +677,11 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 8));
 
-        // 2. test put with error acks, will throw exception.
         assertThatThrownBy(
                         () ->
                                 replicaManager.putRecordsToKv(
@@ -690,14 +691,12 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                                 tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                                         null,
                                         MergeMode.DEFAULT,
+                                        ReturnMode.NONE,
                                         PUT_KV_VERSION,
-                                        (result) -> {
-                                            // do nothing.
-                                        }))
+                                        ignored -> {}))
                 .isInstanceOf(InvalidRequiredAcksException.class)
                 .hasMessageContaining("Invalid required acks");
 
-        // 3. test put to unknown table bucket.
         TableBucket unknownTb = new TableBucket(10001, 0);
         future = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
@@ -706,6 +705,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(unknownTb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get())
@@ -735,6 +735,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
 
@@ -786,6 +787,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, oversizedBatch),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 apiVersion,
                 future::complete);
         List<PutKvResultForBucket> results = future.get();
@@ -818,6 +820,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                 data1, DATA1_KEY_TYPE, DATA1_ROW_TYPE, 100L, 0)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 5));
@@ -867,6 +870,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                 data2, DATA1_KEY_TYPE, DATA1_ROW_TYPE, 100L, 3)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         PutKvResultForBucket putKvResultForBucket = future.get().get(0);
@@ -909,6 +913,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                 data3, DATA1_KEY_TYPE, DATA1_ROW_TYPE, 100L, 1)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 8));
@@ -960,12 +965,12 @@ class ReplicaManagerTest extends ReplicaTestBase {
                     Collections.singletonMap(tb, genKvRecordBatch(deleteList)),
                     null,
                     MergeMode.DEFAULT,
+                    ReturnMode.NONE,
                     PUT_KV_VERSION,
                     future::complete);
             assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, i + 1));
         }
 
-        // 2. write a normal batch.
         future = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
                 20000,
@@ -973,6 +978,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 18));
@@ -1030,7 +1036,6 @@ class ReplicaManagerTest extends ReplicaTestBase {
         byte[] key1Bytes = keyEncoder.encodeKey(row(key1));
         verifyLookup(tb, key1Bytes, null);
 
-        // send one batch kv.
         CompletableFuture<List<PutKvResultForBucket>> future1 = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
                 20000,
@@ -1038,6 +1043,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future1::complete);
         assertThat(future1.get()).containsOnly(new PutKvResultForBucket(tb, 8));
@@ -1382,12 +1388,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                         Tuple2.of(new Object[] {1, "a", 2L}, new Object[] {1, "a", 2L, "value2"}),
                         Tuple2.of(new Object[] {1, "a", 3L}, new Object[] {1, "a", 3L, "value3"}),
                         Tuple2.of(new Object[] {2, "a", 4L}, new Object[] {2, "a", 4L, "value4"}));
-        // send one batch kv.
         CompletableFuture<List<PutKvResultForBucket>> future = new CompletableFuture<>();
         // ConfigOptions.CLIENT_WRITER_ACKS documents acks = 1 as completing after the leader
-        // appends to its local log; it does not require the local KV view to be materialized. The
-        // async-flush review explicitly preserved this contract:
-        // https://github.com/apache/fluss/pull/3463#discussion_r3652720767.
+        // appends to its local log; it does not require the local KV view to be materialized.
         // Use acks = -1 because this correctness test requires lookup-visible state. For KV
         // replicas, the high watermark cannot advance beyond the flushed KV offset.
         replicaManager.putRecordsToKv(
@@ -1396,6 +1399,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(keyType, rowType, data1)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 4));
@@ -1470,7 +1474,6 @@ class ReplicaManagerTest extends ReplicaTestBase {
         replicaManager.limitScan(tb, 1, future::complete);
         assertThat(future.get().getValues()).isEqualTo(builder.build());
 
-        // first, send one batch kv.
         CompletableFuture<List<PutKvResultForBucket>> future1 = new CompletableFuture<>();
         // Limit scan reads from RocksDB, so wait for the asynchronous KV flush to complete.
         replicaManager.putRecordsToKv(
@@ -1479,6 +1482,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future1::complete);
         assertThat(future1.get()).containsOnly(new PutKvResultForBucket(tb, 8));
@@ -1513,6 +1517,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tableBucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 putFuture::complete);
         PutKvResultForBucket putResult = putFuture.get().get(0);
@@ -1767,7 +1772,6 @@ class ReplicaManagerTest extends ReplicaTestBase {
         TableBucket tb = new TableBucket(DATA1_TABLE_ID_PK, 1);
         makeKvTableAsLeader(DATA1_TABLE_ID_PK, DATA1_TABLE_PATH_PK, tb.getBucket());
 
-        // put kv records to kv store as ack = -1, which will generate delayed write operation.
         CompletableFuture<List<PutKvResultForBucket>> future = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
                 300000,
@@ -1775,6 +1779,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 future::complete);
         assertThat(future.get()).containsOnly(new PutKvResultForBucket(tb, 8));
@@ -2000,6 +2005,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                                                                     Tuple2.of(key, value)))),
                                             null,
                                             MergeMode.DEFAULT,
+                                            ReturnMode.NONE,
                                             PUT_KV_VERSION,
                                             future::complete);
                                 } catch (Exception e) {
@@ -2075,17 +2081,15 @@ class ReplicaManagerTest extends ReplicaTestBase {
                             Tuple2.of(i + "k2", new Object[] {2, "b"})));
         }
 
-        // put one kv record batch for every bucket
         replicaManager.putRecordsToKv(
                 300000,
                 -1,
                 entriesPerBucket,
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
-                writeResultForBuckets -> {
-                    // do nothing
-                });
+                ignored -> {});
 
         List<CompletedSnapshot> completedSnapshots = new ArrayList<>();
         // wait until we get completed snapshots for all table buckets.
@@ -2122,10 +2126,9 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 entriesPerBucket,
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
-                writeResultForBuckets -> {
-                    // do nothing
-                });
+                ignored -> {});
 
         completedSnapshots.clear();
         // wait until we get completed snapshots for all table buckets.
@@ -2591,13 +2594,13 @@ class ReplicaManagerTest extends ReplicaTestBase {
     private void putRecords(Map<TableBucket, KvRecordBatch> kvRecordBatchPerBucket)
             throws Exception {
         CompletableFuture<List<PutKvResultForBucket>> writeFuture = new CompletableFuture<>();
-        // put kv record batch for every bucket
         replicaManager.putRecordsToKv(
                 300000,
                 -1,
                 kvRecordBatchPerBucket,
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 PUT_KV_VERSION,
                 writeFuture::complete);
         // wait the write ack
@@ -2739,7 +2742,6 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonList(
                         Tuple2.of(new Object[] {1, "a"}, new Object[] {1, "a", "value1"}));
 
-        // Test putKvRecords with old client version (version 0) - should fail
         short oldClientVersion = 0;
         CompletableFuture<List<PutKvResultForBucket>> putFuture = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
@@ -2748,6 +2750,7 @@ class ReplicaManagerTest extends ReplicaTestBase {
                 Collections.singletonMap(tb, genKvRecordBatch(keyType, rowType, data)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 oldClientVersion,
                 putFuture::complete);
         PutKvResultForBucket putResult = putFuture.get().get(0);

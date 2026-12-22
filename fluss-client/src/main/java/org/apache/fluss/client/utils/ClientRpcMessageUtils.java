@@ -147,6 +147,7 @@ import org.apache.fluss.rpc.messages.ReleaseKvSnapshotLeaseRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.utils.json.DataTypeJsonSerde;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
@@ -244,8 +245,14 @@ public class ClientRpcMessageUtils {
         KvWriteBatch firstBatch = (KvWriteBatch) readyWriteBatches.get(0).writeBatch();
         int[] targetColumns = firstBatch.getTargetColumns();
         MergeMode mergeMode = firstBatch.getMergeMode();
+        if (firstBatch.getReturnMode() != ReturnMode.NONE) {
+            request.setReturnMode(firstBatch.getReturnMode().value());
+        }
         for (int i = 1; i < readyWriteBatches.size(); i++) {
             KvWriteBatch currentBatch = (KvWriteBatch) readyWriteBatches.get(i).writeBatch();
+            if (currentBatch.getReturnMode() != firstBatch.getReturnMode()) {
+                throw new IllegalStateException("PutKv batches must share a return mode");
+            }
             int[] currentBatchTargetColumns = currentBatch.getTargetColumns();
             if (!Arrays.equals(targetColumns, currentBatchTargetColumns)) {
                 throw new IllegalStateException(

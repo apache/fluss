@@ -48,6 +48,7 @@ import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
@@ -655,6 +656,7 @@ public final class ConsumerGroupManager {
                 Collections.singletonMap(replica.getTableBucket(), batch),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 ApiKeys.PUT_KV.highestSupportedVersion,
                 result::complete);
         return result;

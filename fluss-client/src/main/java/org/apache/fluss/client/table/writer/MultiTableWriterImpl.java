@@ -41,6 +41,7 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
 
@@ -101,7 +102,7 @@ class MultiTableWriterImpl implements MultiTableWriter {
         }
 
         WriteCallback callback =
-                (bucket, logEndOffset, exception) -> {
+                (bucket, logEndOffset, rowResult, exception) -> {
                     if (exception == null) {
                         future.complete(new WriteResult());
                     } else {
@@ -484,7 +485,8 @@ class MultiTableWriterImpl implements MultiTableWriter {
                     encodeBucketKey(row, key),
                     kvWriteFormat,
                     null /*targetColumns*/,
-                    MergeMode.DEFAULT);
+                    MergeMode.DEFAULT,
+                    ReturnMode.NONE);
         }
 
         WriteRecord buildDeleteRecord(InternalRow row) {
@@ -496,7 +498,8 @@ class MultiTableWriterImpl implements MultiTableWriter {
                     encodeBucketKey(row, key),
                     kvWriteFormat,
                     null /*targetColumns*/,
-                    MergeMode.DEFAULT);
+                    MergeMode.DEFAULT,
+                    ReturnMode.NONE);
         }
 
         /**

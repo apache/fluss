@@ -95,6 +95,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests the ordering barrier between tentative routing and the resolved partition layout. */
 class BucketRoutingTest {
+    private static final WriteCallback NO_OP = (bucket, offset, rowResult, error) -> {};
     private static final PhysicalTablePath PATH =
             PhysicalTablePath.of(TablePath.of("db", "routing"), "p");
     private static final long PARTITION_ID = 42;
@@ -146,7 +147,7 @@ class BucketRoutingTest {
                 CompletableFuture<Exception> completion = new CompletableFuture<>();
                 accumulator.append(
                         record(table, format, 1, 1, newPath),
-                        (bucket, offset, error) -> completion.complete(error),
+                        (bucket, offset, rowResult, error) -> completion.complete(error),
                         metadata);
                 int bucketId = new HashBucketAssigner().assignBucket(new byte[] {1}, count);
                 WriteBatch batch = accumulator.getDequeOrThrow(newPath, bucketId).getFirst();
@@ -198,7 +199,7 @@ class BucketRoutingTest {
                     WriteRecord record = record(table, format, key, version);
                     accumulator.append(
                             record,
-                            (bucket, offset, error) -> {
+                            (bucket, offset, rowResult, error) -> {
                                 callbackCount.incrementAndGet();
                                 if (error == null) {
                                     completion.complete(value);
@@ -260,10 +261,7 @@ class BucketRoutingTest {
                 // Application retries reuse this accumulator and the resolved count.
                 for (int version = 1; version <= 2; version++) {
                     for (int key = 0; key < 12; key++) {
-                        accumulator.append(
-                                record(table, format, key, version),
-                                (bucket, offset, error) -> {},
-                                resolved);
+                        accumulator.append(record(table, format, key, version), NO_OP, resolved);
                     }
                 }
             } else {
@@ -273,8 +271,7 @@ class BucketRoutingTest {
 
             // Later writes use the same authoritative layout as the retried records.
             for (int key = 0; key < 12; key++) {
-                accumulator.append(
-                        record(table, format, key, 3), (bucket, offset, error) -> {}, resolved);
+                accumulator.append(record(table, format, key, 3), NO_OP, resolved);
             }
             Map<Integer, List<Integer>> versions = new HashMap<>();
             HashBucketAssigner assigner = new HashBucketAssigner();
@@ -331,8 +328,7 @@ class BucketRoutingTest {
         try {
             // Leave an empty high bucket queue behind. Empty queues must not fail a shrink.
             bucketAssigner.setBucketId(2);
-            accumulator.append(
-                    record(table, format, 0, 0), (bucket, offset, error) -> {}, Cluster.empty());
+            accumulator.append(record(table, format, 0, 0), NO_OP, Cluster.empty());
             accumulator.abortAllBatches(new RuntimeException("discard seed batch"));
             for (int i = 0; i < 12; i++) {
                 CompletableFuture<Exception> completion = new CompletableFuture<>();
@@ -340,7 +336,7 @@ class BucketRoutingTest {
                 bucketAssigner.setBucketId(highBucketHasRecords && i % 2 == 1 ? 2 : 0);
                 accumulator.append(
                         record(table, format, i, 1),
-                        (bucket, offset, error) -> completion.complete(error),
+                        (bucket, offset, rowResult, error) -> completion.complete(error),
                         Cluster.empty());
             }
             List<WriteBatch> originals = new ArrayList<>();
@@ -362,8 +358,7 @@ class BucketRoutingTest {
                 assertThat(accumulator.hasUnDrained()).isFalse();
                 assertThat(accumulator.hasIncomplete()).isFalse();
                 bucketAssigner.setBucketId(0);
-                accumulator.append(
-                        record(table, format, 0, 2), (bucket, offset, error) -> {}, resolved);
+                accumulator.append(record(table, format, 0, 2), NO_OP, resolved);
             } else {
                 assertThat(completions).allSatisfy(future -> assertThat(future).isNotDone());
             }
@@ -402,12 +397,12 @@ class BucketRoutingTest {
         try {
             accumulator.append(
                     record(table, WriteFormat.ARROW_LOG, 0, 1),
-                    (bucket, offset, error) -> rescaled.complete(error),
+                    (bucket, offset, rowResult, error) -> rescaled.complete(error),
                     Cluster.empty());
             accumulator.append(
                     WriteRecord.forArrowAppend(
                             table, otherPath, row(0, 1, "other"), new byte[] {0}),
-                    (bucket, offset, error) -> other.complete(error),
+                    (bucket, offset, rowResult, error) -> other.complete(error),
                     Cluster.empty());
             accumulator.ready(cluster(4, true));
             assertThat(rescaled.get(10, TimeUnit.SECONDS))
@@ -439,7 +434,7 @@ class BucketRoutingTest {
                 futures.add(future);
                 accumulator.append(
                         record(table, WriteFormat.INDEXED_LOG, key, 1),
-                        (bucket, offset, error) -> future.complete(error),
+                        (bucket, offset, rowResult, error) -> future.complete(error),
                         cluster(10, true));
             }
             for (int bucket = 0; bucket < 10; bucket++) {
@@ -477,9 +472,7 @@ class BucketRoutingTest {
 
             // The same accumulator routes new records with the current count.
             accumulator.append(
-                    record(table, WriteFormat.INDEXED_LOG, 0, 1),
-                    (bucket, offset, error) -> {},
-                    cluster(1, true));
+                    record(table, WriteFormat.INDEXED_LOG, 0, 1), NO_OP, cluster(1, true));
             assertThat(accumulator.getReadyDeque(PATH, 0)).hasSize(1);
             assertThat(accumulator.getReadyDeque(PATH, 0).peekFirst().getBucketCount())
                     .isEqualTo(1);
@@ -538,7 +531,7 @@ class BucketRoutingTest {
         try {
             accumulator.append(
                     WriteRecord.forArrowAppend(table, path, row(0, 1, "p"), null),
-                    (bucket, offset, error) -> {},
+                    NO_OP,
                     partialMetadata);
             assertThat(accumulator.getReadyDeque(path, 0).getFirst().getBucketCount()).isEqualTo(1);
         } finally {
@@ -569,7 +562,7 @@ class BucketRoutingTest {
                 completions.add(completion);
                 accumulator.append(
                         record(table, WriteFormat.COMPACTED_KV, key, 1),
-                        (bucket, offset, error) -> completion.complete(error),
+                        (bucket, offset, rowResult, error) -> completion.complete(error),
                         key == 0 ? tableMetadata : Cluster.empty());
             }
             for (int bucket = 0; bucket < 4; bucket++) {
@@ -616,7 +609,7 @@ class BucketRoutingTest {
             Cluster partialMetadata = cluster(4, false);
             accumulator.append(
                     record(table, WriteFormat.COMPACTED_KV, 0, 1),
-                    (bucket, offset, error) -> completion.complete(error),
+                    (bucket, offset, rowResult, error) -> completion.complete(error),
                     partialMetadata);
             assertThat(accumulator.ready(partialMetadata).readyNodes).isEmpty();
             assertThat(accumulator.getReadyDeque(PATH, 0)).isNull();
@@ -660,10 +653,7 @@ class BucketRoutingTest {
         RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.STICKY);
         Cluster resolved = cluster(2, true);
         try {
-            accumulator.append(
-                    record(table, WriteFormat.COMPACTED_LOG, 0, 1),
-                    (bucket, offset, error) -> {},
-                    resolved);
+            accumulator.append(record(table, WriteFormat.COMPACTED_LOG, 0, 1), NO_OP, resolved);
             int firstBucket =
                     accumulator.getDequeOrThrow(PATH, 0) != null
                                     && !accumulator.getDequeOrThrow(PATH, 0).isEmpty()
@@ -672,18 +662,12 @@ class BucketRoutingTest {
             Deque<WriteBatch> firstDeque = accumulator.getDequeOrThrow(PATH, firstBucket);
             assertThat(firstDeque).hasSize(1);
             WriteBatch firstBatch = firstDeque.getFirst();
-            accumulator.append(
-                    record(table, WriteFormat.COMPACTED_LOG, 0, 2),
-                    (bucket, offset, error) -> {},
-                    resolved);
+            accumulator.append(record(table, WriteFormat.COMPACTED_LOG, 0, 2), NO_OP, resolved);
             firstBatch.close();
             assertThat(readRows(firstBatch, table, WriteFormat.COMPACTED_LOG))
                     .extracting(row -> row.getInt(1))
                     .containsExactly(1, 2);
-            accumulator.append(
-                    record(table, WriteFormat.COMPACTED_LOG, 0, 3),
-                    (bucket, offset, error) -> {},
-                    resolved);
+            accumulator.append(record(table, WriteFormat.COMPACTED_LOG, 0, 3), NO_OP, resolved);
             assertThat(firstDeque).containsExactly(firstBatch);
             Deque<WriteBatch> nextDeque = accumulator.getDequeOrThrow(PATH, 1 - firstBucket);
             assertThat(nextDeque).hasSize(1);
@@ -708,9 +692,7 @@ class BucketRoutingTest {
         Cluster resolved = cluster(2, true);
         try {
             accumulator.append(
-                    record(table, WriteFormat.COMPACTED_LOG, 0, 1).withBucket(1),
-                    (bucket, offset, error) -> {},
-                    resolved);
+                    record(table, WriteFormat.COMPACTED_LOG, 0, 1).withBucket(1), NO_OP, resolved);
             Deque<WriteBatch> selected = accumulator.getDequeOrThrow(PATH, 1);
             assertThat(selected).hasSize(1);
             WriteBatch first = selected.getFirst();
@@ -726,9 +708,7 @@ class BucketRoutingTest {
             assertThat(accumulator.reEnqueue(drained)).isTrue();
 
             accumulator.append(
-                    record(table, WriteFormat.COMPACTED_LOG, 0, 2).withBucket(1),
-                    (bucket, offset, error) -> {},
-                    resolved);
+                    record(table, WriteFormat.COMPACTED_LOG, 0, 2).withBucket(1), NO_OP, resolved);
             assertThat(selected).hasSize(2);
             assertThat(selected).allSatisfy(batch -> assertThat(batch.bucketId()).isEqualTo(1));
             assertThat(accumulator.getDequeOrThrow(PATH, 0)).isNull();
@@ -758,7 +738,7 @@ class BucketRoutingTest {
                                     accumulator.append(
                                             record(noKeyTable, WriteFormat.COMPACTED_LOG, 0, 1)
                                                     .withBucket(-1),
-                                            (bucket, offset, error) -> {},
+                                            NO_OP,
                                             resolved))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(
@@ -766,7 +746,7 @@ class BucketRoutingTest {
                                     accumulator.append(
                                             record(noKeyTable, WriteFormat.COMPACTED_LOG, 0, 1)
                                                     .withBucket(2),
-                                            (bucket, offset, error) -> {},
+                                            NO_OP,
                                             resolved))
                     .isInstanceOf(IllegalArgumentException.class);
             int assigned = new HashBucketAssigner().assignBucket(new byte[] {0}, 2);
@@ -775,7 +755,7 @@ class BucketRoutingTest {
                                     keyedAccumulator.append(
                                             record(keyedTable, WriteFormat.COMPACTED_LOG, 0, 1)
                                                     .withBucket(1 - assigned),
-                                            (bucket, offset, error) -> {},
+                                            NO_OP,
                                             resolved))
                     .isInstanceOf(IllegalArgumentException.class);
             assertThat(accumulator.hasUnDrained()).isFalse();
@@ -801,7 +781,7 @@ class BucketRoutingTest {
             for (int version = 1; version <= 2; version++) {
                 accumulator.append(
                         record(table, WriteFormat.COMPACTED_KV, 0, version),
-                        (bucket, offset, error) -> {},
+                        NO_OP,
                         Cluster.empty());
                 accumulator.getDequeOrThrow(PATH, 0).peekLast().close();
             }
@@ -811,7 +791,7 @@ class BucketRoutingTest {
                                 try {
                                     accumulator.append(
                                             record(table, WriteFormat.COMPACTED_KV, 0, 3),
-                                            (bucket, offset, error) -> {},
+                                            NO_OP,
                                             resolved);
                                 } catch (Exception e) {
                                     throw new RuntimeException(e);
@@ -901,7 +881,7 @@ class BucketRoutingTest {
         try {
             accumulator.append(
                     record(table, WriteFormat.COMPACTED_KV, 0, 1),
-                    (bucket, offset, error) -> first.complete(error),
+                    (bucket, offset, rowResult, error) -> first.complete(error),
                     Cluster.empty());
             pauseAssignment.set(true);
             Future<?> append =
@@ -909,7 +889,8 @@ class BucketRoutingTest {
                             () -> {
                                 accumulator.append(
                                         record(table, WriteFormat.COMPACTED_KV, 0, 2),
-                                        (bucket, offset, error) -> second.complete(error),
+                                        (bucket, offset, rowResult, error) ->
+                                                second.complete(error),
                                         Cluster.empty());
                                 return null;
                             });
@@ -990,14 +971,11 @@ class BucketRoutingTest {
         try {
             accumulator.append(
                     record(table, WriteFormat.COMPACTED_KV, 0, 1),
-                    (bucket, offset, error) -> {},
+                    NO_OP,
                     initiallyResolved ? resolved : Cluster.empty());
             accumulator.ready(resolved);
             if (!initiallyResolved) {
-                accumulator.append(
-                        record(table, WriteFormat.COMPACTED_KV, 0, 1),
-                        (bucket, offset, error) -> {},
-                        resolved);
+                accumulator.append(record(table, WriteFormat.COMPACTED_KV, 0, 1), NO_OP, resolved);
             }
             Deque<WriteBatch> firstDeque = accumulator.getReadyDeque(PATH, firstBucket);
             Future<?> firstAppend;
@@ -1009,7 +987,7 @@ class BucketRoutingTest {
                                     firstThread.set(Thread.currentThread());
                                     accumulator.append(
                                             record(table, WriteFormat.COMPACTED_KV, 0, 2),
-                                            (bucket, offset, error) -> {},
+                                            NO_OP,
                                             resolved);
                                     return null;
                                 });
@@ -1025,10 +1003,7 @@ class BucketRoutingTest {
                 secondAppend =
                         executor.submit(
                                 () -> {
-                                    accumulator.append(
-                                            secondRecord,
-                                            (bucket, offset, error) -> {},
-                                            secondCluster);
+                                    accumulator.append(secondRecord, NO_OP, secondCluster);
                                     return null;
                                 });
                 secondAppend.get(10, TimeUnit.SECONDS);
@@ -1089,7 +1064,7 @@ class BucketRoutingTest {
                             () -> {
                                 accumulator.append(
                                         record(table, WriteFormat.COMPACTED_KV, 0, 1),
-                                        (bucket, offset, error) -> {},
+                                        NO_OP,
                                         resolved);
                                 return null;
                             });
@@ -1097,8 +1072,7 @@ class BucketRoutingTest {
             creatingBatch.get(10, TimeUnit.SECONDS);
             executor.submit(
                             () -> {
-                                accumulator.append(
-                                        secondRecord, (bucket, offset, error) -> {}, resolved);
+                                accumulator.append(secondRecord, NO_OP, resolved);
                                 return null;
                             })
                     .get(10, TimeUnit.SECONDS);
@@ -1153,10 +1127,7 @@ class BucketRoutingTest {
         CompletableFuture<Exception> completion = new CompletableFuture<>();
         AtomicReference<Thread> barrierThread = new AtomicReference<>();
         try {
-            accumulator.append(
-                    record(table, WriteFormat.COMPACTED_KV, 0, 1),
-                    (bucket, offset, error) -> {},
-                    resolved);
+            accumulator.append(record(table, WriteFormat.COMPACTED_KV, 0, 1), NO_OP, resolved);
             accumulator.getReadyDeque(PATH, 0).peekLast().close();
             pauseClock.set(true);
             Future<?> append =
@@ -1164,7 +1135,8 @@ class BucketRoutingTest {
                             () -> {
                                 accumulator.append(
                                         record(table, WriteFormat.COMPACTED_KV, 0, 2),
-                                        (bucket, offset, error) -> completion.complete(error),
+                                        (bucket, offset, rowResult, error) ->
+                                                completion.complete(error),
                                         resolved);
                                 return null;
                             });
@@ -1215,7 +1187,7 @@ class BucketRoutingTest {
                             () ->
                                     accumulator.append(
                                             record(table, WriteFormat.COMPACTED_KV, 0, 3),
-                                            (bucket, offset, error) -> {},
+                                            NO_OP,
                                             resolved))
                     .hasMessageContaining("Writer closed");
         } finally {

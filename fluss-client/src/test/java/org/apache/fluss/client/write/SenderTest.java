@@ -27,6 +27,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.DiskWriteLockedException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidBucketRoutingException;
@@ -37,6 +38,7 @@ import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TimeoutException;
 import org.apache.fluss.exception.TooManyPartitionsException;
 import org.apache.fluss.exception.UnknownWriterIdException;
+import org.apache.fluss.exception.WriteResultUnavailableException;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -54,6 +56,9 @@ import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
+import org.apache.fluss.rpc.protocol.WriteStatus;
 import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
@@ -497,7 +502,7 @@ final class SenderTest {
         accumulator.append(
                 WriteRecord.forUpsert(
                         tableInfo, partitionPath, row, key, key, WriteFormat.COMPACTED_KV, null),
-                (tableBucket, logEndOffset, error) -> future.complete(error),
+                (tableBucket, logEndOffset, rowResult, error) -> future.complete(error),
                 metadataUpdater.getCluster());
 
         // The cached layout shows one bucket, but only the coordinator decides if bucket 3 exists.
@@ -797,7 +802,7 @@ final class SenderTest {
     void testSimple() throws Exception {
         long offset = 0;
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tb1)).isEqualTo(1);
         finishRequest(tb1, 0, createProduceLogResponse(tb1, offset, 1));
@@ -832,9 +837,7 @@ final class SenderTest {
         TableBucket kvBucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
         CompletableFuture<Exception> future = new CompletableFuture<>();
         appendKvToAccumulator(
-                kvBucket,
-                compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}),
-                (tb, leo, e) -> future.complete(e));
+                kvBucket, compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}), completing(future));
 
         assertThatThrownBy(sender::run).isSameAs(error);
 
@@ -848,7 +851,7 @@ final class SenderTest {
                                 appendKvToAccumulator(
                                         kvBucket,
                                         compactedRow(DATA1_ROW_TYPE, new Object[] {2, "b"}),
-                                        (tb, leo, e) -> {}))
+                                        (tb, leo, rowResult, ignored) -> {}))
                 .isInstanceOf(FlussRuntimeException.class)
                 .hasMessage("Writer closed while send in progress");
     }
@@ -862,7 +865,7 @@ final class SenderTest {
         appendKvToAccumulator(
                 kvBucket,
                 compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}),
-                (tb, leo, e) -> {
+                (tb, leo, rowResult, e) -> {
                     callbackThread.set(Thread.currentThread());
                     resultFuture.complete(e);
                 });
@@ -911,7 +914,7 @@ final class SenderTest {
                         0);
         // do a successful retry.
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
         sender1.runOnce();
         assertThat(sender1.numOfInFlightBatches(tb1)).isEqualTo(1);
         long offset = 0;
@@ -923,7 +926,7 @@ final class SenderTest {
 
         // do an unsuccessful retry.
         CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future2));
         sender1.runOnce();
         assertThat(sender1.numOfInFlightBatches(tb1)).isEqualTo(1);
 
@@ -964,7 +967,7 @@ final class SenderTest {
     @Test
     void testCloseSenderBeforeAccumulatorDrain() throws Exception {
         // Append a record so there is an undrained batch.
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> {});
+        appendToAccumulator(tb1, row(1, "a"), (tb, leo, rowResult, error) -> {});
 
         // Sender begins to prepare write data.
         Cluster clusterSnapshot = metadataUpdater.getCluster();
@@ -1012,7 +1015,7 @@ final class SenderTest {
         sender = setupWithIdempotenceState();
 
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tb1)).isEqualTo(1);
         assertThat(accumulator.hasUnDrained()).isFalse();
@@ -1036,7 +1039,7 @@ final class SenderTest {
                         Integer.MAX_VALUE,
                         (int) Duration.ofHours(1).toMillis());
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
 
         // Closing the accumulator makes the batch ready, so the shutdown loop sends it.
         sender.initiateClose();
@@ -1073,11 +1076,11 @@ final class SenderTest {
     @Test
     void testForceCloseAbortsInFlightAndUndrainedBatches() throws Exception {
         CompletableFuture<Exception> inFlight = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> inFlight.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(inFlight));
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tb1)).isEqualTo(1);
         CompletableFuture<Exception> undrained = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(2, "b"), (tb, leo, e) -> undrained.complete(e));
+        appendToAccumulator(tb1, row(2, "b"), completing(undrained));
         assertThat(accumulator.hasUnDrained()).isTrue();
 
         sender.forceClose();
@@ -1097,7 +1100,7 @@ final class SenderTest {
     void testCanRetryWithoutIdempotence() throws Exception {
         // do a successful retry.
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tb1)).isEqualTo(1);
         assertThat(future.isDone()).isFalse();
@@ -1127,14 +1130,14 @@ final class SenderTest {
 
         // Send first ProduceLogRequest.
         CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future1));
         sender1.runOnce();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
         // Send second ProduceLogRequest.
         CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future2));
         sender1.runOnce();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(2);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
@@ -1167,7 +1170,7 @@ final class SenderTest {
 
         for (int i = 0; i < MAX_INFLIGHT_REQUEST_PER_BUCKET - 1; i++) {
             CompletableFuture<Exception> future = new CompletableFuture<>();
-            appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+            appendToAccumulator(tb1, row(1, "a"), completing(future));
             sender1.runOnce();
             assertThat(idempotenceManager.inflightBatchSize(tb1)).isEqualTo(i + 1);
             assertThat(idempotenceManager.canSendMoreRequests(tb1)).isTrue();
@@ -1175,7 +1178,7 @@ final class SenderTest {
 
         // add one batch to make the inflight request size equal to max.
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
         sender1.runOnce();
         assertThat(idempotenceManager.inflightBatchSize(tb1))
                 .isEqualTo(MAX_INFLIGHT_REQUEST_PER_BUCKET);
@@ -1183,7 +1186,7 @@ final class SenderTest {
 
         // add one more batch, it will not be drained from accumulator.
         CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future1));
         sender1.runOnce();
         assertThat(idempotenceManager.inflightBatchSize(tb1))
                 .isEqualTo(MAX_INFLIGHT_REQUEST_PER_BUCKET);
@@ -1211,7 +1214,7 @@ final class SenderTest {
         // 1. send five batches first to full MAX_INFLIGHT_REQUEST_PER_BUCKET.
         for (int i = 0; i < MAX_INFLIGHT_REQUEST_PER_BUCKET; i++) {
             CompletableFuture<Exception> future = new CompletableFuture<>();
-            appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+            appendToAccumulator(tb1, row(1, "a"), completing(future));
             assertThat(idempotenceManager.canSendMoreRequests(tb1)).isTrue();
             sender.runOnce(); // runOnce to send request.
         }
@@ -1221,7 +1224,7 @@ final class SenderTest {
         // 2. try to append more data into accumulator, it will not be drained from accumulator.
         for (int i = 0; i < 1000; i++) {
             CompletableFuture<Exception> future = new CompletableFuture<>();
-            appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+            appendToAccumulator(tb1, row(1, "a"), completing(future));
         }
         // No batches can be drained from accumulator as the inflight request size is max in
         // IdempotenceManager.
@@ -1249,7 +1252,7 @@ final class SenderTest {
             // empty.
             for (int j = 0; j < 50; j++) {
                 CompletableFuture<Exception> future = new CompletableFuture<>();
-                appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+                appendToAccumulator(tb1, row(1, "a"), completing(future));
             }
 
             // already have five batches in idempotenceManager inflight batches.
@@ -1282,19 +1285,19 @@ final class SenderTest {
 
         // Send first ProduceLogRequest.
         CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future1));
         sender1.runOnce();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
         // Send second ProduceLogRequest.
         CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future2));
         sender1.runOnce();
 
         // Send third ProduceLogRequest.
         CompletableFuture<Exception> future3 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future3.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future3));
         sender1.runOnce();
 
         // finish batch one with retriable error.
@@ -1304,7 +1307,7 @@ final class SenderTest {
 
         // Queue the forth request, it shouldn't sent until the first 3 complete.
         CompletableFuture<Exception> future4 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future4.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future4));
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
         finishIdempotentProduceLogRequest(
@@ -1388,7 +1391,8 @@ final class SenderTest {
     private CompletableFuture<Exception> sendLogRecord(TableBucket bucket, int value)
             throws Exception {
         CompletableFuture<Exception> result = new CompletableFuture<>();
-        appendToAccumulator(bucket, row(value, "a"), (tb, offset, error) -> result.complete(error));
+        appendToAccumulator(
+                bucket, row(value, "a"), (tb, offset, rowResult, error) -> result.complete(error));
         sender.runOnce();
         return result;
     }
@@ -1602,14 +1606,14 @@ final class SenderTest {
 
         // first finish second ProduceLogRequest with success.
         CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future1));
         sender1.runOnce();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(1);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
 
         // Send second ProduceLogRequest.
         CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future2.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future2));
         sender1.runOnce();
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(2);
         assertThat(idempotenceManager.lastAckedBatchSequence(tb1)).isNotPresent();
@@ -1640,7 +1644,7 @@ final class SenderTest {
         assertThat(idempotenceManager.nextSequence(tb1)).isEqualTo(0);
 
         CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future1));
         sender1.runOnce();
         finishIdempotentProduceLogRequest(0, tb1, 0, createProduceLogResponse(tb1, 0L, 1L));
         sender1.runOnce();
@@ -1654,7 +1658,7 @@ final class SenderTest {
     void testSendWhenDestinationIsNullInMetadata() throws Exception {
         long offset = 0;
         CompletableFuture<Exception> future = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future));
 
         int leaderNode = metadataUpdater.leaderFor(DATA1_TABLE_PATH, tb1);
         // now, remove leader node ,so that send destination
@@ -1715,12 +1719,9 @@ final class SenderTest {
         TableBucket secondTableBucket = new TableBucket(DATA2_TABLE_ID, 0);
         CompletableFuture<Exception> firstFuture = new CompletableFuture<>();
         CompletableFuture<Exception> secondFuture = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> firstFuture.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(firstFuture));
         appendToAccumulator(
-                secondTableInfo,
-                secondTableBucket,
-                row(2, "b"),
-                (tb, leo, e) -> secondFuture.complete(e));
+                secondTableInfo, secondTableBucket, row(2, "b"), completing(secondFuture));
 
         sender.runOnce();
         assertThat(pendingWriteRequestTableIds(tb1))
@@ -1762,7 +1763,7 @@ final class SenderTest {
                         key,
                         WriteFormat.COMPACTED_KV,
                         null),
-                (tb, leo, e) -> future.complete(e),
+                completing(future),
                 metadataUpdater.getCluster());
         sender.runOnce();
         finishRequest(tableBucket, 0, createPutKvResponse(tableBucket, SCHEMA_NOT_EXIST));
@@ -1776,6 +1777,73 @@ final class SenderTest {
         assertThat(future.get()).isNull();
     }
 
+    @ParameterizedTest
+    @ValueSource(
+            strings = {"NONE", "DUPLICATE_SEQUENCE_EXCEPTION", "OUT_OF_ORDER_SEQUENCE_EXCEPTION"})
+    void testCommittedWriteWithoutResults(Errors error) throws Exception {
+        IdempotenceManager manager = createIdempotenceManager(true);
+        sender = setupWithIdempotenceState(manager);
+        sender.runOnce();
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
+        CompletableFuture<Exception> first = sendKvRecord(ReturnMode.STATUS_ONLY);
+        int lastCommitted = 0;
+        if (error == Errors.OUT_OF_ORDER_SEQUENCE_EXCEPTION) {
+            acknowledgeStatusWrite(bucket, 1, 2L);
+            lastCommitted = 1;
+        }
+        finishRequest(
+                bucket,
+                0,
+                error != Errors.NONE
+                        ? createPutKvResponse(bucket, error)
+                        : createPutKvResponse(bucket, 1L));
+        assertThat(first.get()).isInstanceOf(WriteResultUnavailableException.class);
+        assertNextWriteSucceeds(manager, bucket, lastCommitted);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"STATUS_ONLY,1,true", "STATUS_ONLY,99,false", "OLD_ROW,1,false", "NEW_ROW,1,false"})
+    void testMalformedCommittedResults(ReturnMode mode, int code, boolean extraStatus)
+            throws Exception {
+        IdempotenceManager manager = createIdempotenceManager(true);
+        sender = setupWithIdempotenceState(manager);
+        sender.runOnce();
+        TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
+        CompletableFuture<Exception> first = sendKvRecord(mode);
+        PutKvResponse malformed = createPutKvResponse(bucket, 1L);
+        malformed
+                .getBucketsRespAt(0)
+                .setRowStatuses(extraStatus ? new int[] {code, 2} : new int[] {code});
+        finishRequest(bucket, 0, malformed);
+        assertThat(first.get()).isInstanceOf(CorruptMessageException.class);
+        assertNextWriteSucceeds(manager, bucket, 0);
+    }
+
+    private CompletableFuture<Exception> sendKvRecord(ReturnMode mode) throws Exception {
+        PhysicalTablePath path = PhysicalTablePath.of(DATA1_TABLE_INFO_PK.getTablePath());
+        CompletableFuture<Exception> result =
+                appendKvRecord(DATA1_TABLE_INFO_PK, path, 1, metadataUpdater.getCluster(), mode);
+        sender.runOnce();
+        return result;
+    }
+
+    private void assertNextWriteSucceeds(
+            IdempotenceManager manager, TableBucket bucket, int lastCommitted) throws Exception {
+        assertThat(manager.lastAckedBatchSequence(bucket)).hasValue(lastCommitted);
+        assertThat(sender.numOfInFlightBatches(bucket)).isZero();
+        acknowledgeStatusWrite(bucket, 0, lastCommitted + 2L);
+        assertThat(manager.lastAckedBatchSequence(bucket)).hasValue(lastCommitted + 1);
+    }
+
+    private void acknowledgeStatusWrite(TableBucket bucket, int index, long offset)
+            throws Exception {
+        CompletableFuture<Exception> result = sendKvRecord(ReturnMode.STATUS_ONLY);
+        PutKvResponse response = createPutKvResponse(bucket, offset);
+        response.getBucketsRespAt(0).setRowStatuses(new int[] {WriteStatus.UPDATED.value()});
+        finishRequest(bucket, index, response);
+        assertThat(result).isCompletedWithValue(null);
+    }
+
     @Test
     void testPutKvPressureResponseAppliesBucketThrottle() throws Exception {
         TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID_PK, 0);
@@ -1783,7 +1851,7 @@ final class SenderTest {
         appendKvToAccumulator(
                 tableBucket,
                 compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}),
-                (tb, leo, e) -> future.complete(e));
+                completing(future));
 
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tableBucket)).isEqualTo(1);
@@ -1856,7 +1924,7 @@ final class SenderTest {
         appendKvToAccumulator(
                 tableBucket,
                 compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}),
-                (tb, leo, e) -> future.complete(e));
+                completing(future));
 
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tableBucket)).isEqualTo(1);
@@ -1944,7 +2012,7 @@ final class SenderTest {
         appendKvToAccumulator(
                 tableBucket,
                 compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}),
-                (tb, leo, e) -> future.complete(e));
+                completing(future));
 
         sender.runOnce();
         assertThat(sender.numOfInFlightBatches(tableBucket)).isEqualTo(1);
@@ -1989,12 +2057,12 @@ final class SenderTest {
         appendKvToAccumulator(
                 firstTableBucket,
                 compactedRow(DATA1_ROW_TYPE, new Object[] {1, "a"}),
-                (tb, leo, e) -> firstFuture.complete(e));
+                completing(firstFuture));
         appendKvToAccumulator(
                 secondTableInfo,
                 secondTableBucket,
                 compactedRow(DATA1_ROW_TYPE, new Object[] {2, "b"}),
-                (tb, leo, e) -> secondFuture.complete(e));
+                completing(secondFuture));
 
         sender.runOnce();
         assertThat(pendingWriteRequestTableIds(tb1))
@@ -2049,7 +2117,7 @@ final class SenderTest {
     @ValueSource(booleans = {false, true})
     void testSendWhenTableIdChanges(boolean diskRejected) throws Exception {
         CompletableFuture<Exception> future1 = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "a"), (tb, leo, e) -> future1.complete(e));
+        appendToAccumulator(tb1, row(1, "a"), completing(future1));
         if (diskRejected) {
             sender.runOnce();
             failRequest(tb1, 0, new DiskWriteLockedException("disk full"));
@@ -2079,8 +2147,7 @@ final class SenderTest {
                                 DATA1_TABLE_PATH, DATA1_TABLE_ID, newTableInfo.getTableId()));
 
         CompletableFuture<Exception> future2 = new CompletableFuture<>();
-        appendToAccumulator(
-                newTableInfo, newTableBucket, row(1, "a"), (tb, leo, e) -> future2.complete(e));
+        appendToAccumulator(newTableInfo, newTableBucket, row(1, "a"), completing(future2));
         sender.runOnce();
         finishRequest(newTableBucket, 0, createProduceLogResponse(newTableBucket, 0, 1));
         assertThat(future2.get()).isNull();
@@ -2092,14 +2159,17 @@ final class SenderTest {
             throws Exception {
         CompletableFuture<Exception> completion = new CompletableFuture<>();
         if (batchRegistered) {
-            appendToAccumulator(tb1, row(1, "pending"), (tb, leo, e) -> completion.complete(e));
+            appendToAccumulator(tb1, row(1, "pending"), completing(completion));
         }
         TooManyPartitionsException failure =
                 new TooManyPartitionsException("Partition limit reached");
         sender.recordFatalError(failure);
         assertThat(sender.isRunning()).isFalse();
         assertThat(sender.getFatalError()).isSameAs(failure);
-        assertThatThrownBy(() -> appendToAccumulator(tb1, row(1, "late"), (tb, leo, e) -> {}))
+        assertThatThrownBy(
+                        () ->
+                                appendToAccumulator(
+                                        tb1, row(1, "late"), (tb, leo, rowResult, error) -> {}))
                 .hasMessageContaining("Writer closed");
         sender.runOnce();
         if (batchRegistered) {
@@ -2115,18 +2185,21 @@ final class SenderTest {
         CompletableFuture<Exception> first = new CompletableFuture<>();
         CompletableFuture<Exception> inflight = new CompletableFuture<>();
         CompletableFuture<Exception> queued = new CompletableFuture<>();
-        appendToAccumulator(tb1, row(1, "v1"), (tb, leo, e) -> first.complete(e));
+        appendToAccumulator(tb1, row(1, "v1"), completing(first));
         sender.runOnce();
-        appendToAccumulator(tb2, row(2, "other bucket"), (tb, leo, e) -> inflight.complete(e));
+        appendToAccumulator(tb2, row(2, "other bucket"), completing(inflight));
         sender.runOnce();
-        appendToAccumulator(tb1, row(1, "v2"), (tb, leo, e) -> queued.complete(e));
+        appendToAccumulator(tb1, row(1, "v2"), completing(queued));
         TestTabletServerGateway secondGateway =
                 (TestTabletServerGateway)
                         metadataUpdater.newTabletServerClientForNode(
                                 metadataUpdater.leaderFor(DATA1_TABLE_PATH, tb2));
         finishRequest(tb1, 0, createProduceLogResponse(tb1, Errors.INVALID_BUCKET_ROUTING));
         assertThat(sender.isRunning()).isFalse();
-        assertThatThrownBy(() -> appendToAccumulator(tb1, row(1, "retry"), (tb, leo, e) -> {}))
+        assertThatThrownBy(
+                        () ->
+                                appendToAccumulator(
+                                        tb1, row(1, "retry"), (tb, leo, rowResult, error) -> {}))
                 .hasMessageContaining("Writer closed");
         // A success arriving after rejection but before sender cleanup must not complete v2.
         secondGateway.response(0, createProduceLogResponse(tb2, 0, 1));
@@ -2181,6 +2254,16 @@ final class SenderTest {
     private CompletableFuture<Exception> appendKvRecord(
             TableInfo tableInfo, PhysicalTablePath physicalTablePath, int id, Cluster cluster)
             throws Exception {
+        return appendKvRecord(tableInfo, physicalTablePath, id, cluster, ReturnMode.NONE);
+    }
+
+    private CompletableFuture<Exception> appendKvRecord(
+            TableInfo tableInfo,
+            PhysicalTablePath physicalTablePath,
+            int id,
+            Cluster cluster,
+            ReturnMode mode)
+            throws Exception {
         accumulator.checkAndCacheHistoricalPartitionEnabled(tableInfo);
         BinaryRow row =
                 compactedRow(
@@ -2201,8 +2284,10 @@ final class SenderTest {
                         key,
                         key,
                         WriteFormat.COMPACTED_KV,
-                        null),
-                (tableBucket, logEndOffset, error) -> future.complete(error),
+                        null,
+                        MergeMode.DEFAULT,
+                        mode),
+                (tableBucket, logEndOffset, rowResult, error) -> future.complete(error),
                 cluster);
         return future;
     }
@@ -2248,6 +2333,10 @@ final class SenderTest {
                         null),
                 writeCallback,
                 metadataUpdater.getCluster());
+    }
+
+    private static WriteCallback completing(CompletableFuture<? super Exception> future) {
+        return (bucket, offset, rowResult, error) -> future.complete(error);
     }
 
     private TestTabletServerGateway node1Gateway() {
@@ -2724,7 +2813,7 @@ final class SenderTest {
         accumulator.append(
                 WriteRecord.forArrowAppend(
                         info, original, row(1, original.getPartitionName()), null),
-                (tb, offset, error) -> result.complete(error),
+                (tb, offset, rowResult, error) -> result.complete(error),
                 metadataUpdater.getCluster());
         return result;
     }
@@ -2736,10 +2825,12 @@ final class SenderTest {
             appendKvToAccumulator(
                     bucket,
                     compactedRow(DATA1_ROW_TYPE, new Object[] {key, "a"}),
-                    (tb, offset, error) -> result.complete(error));
+                    (tb, offset, rowResult, error) -> result.complete(error));
         } else {
             appendToAccumulator(
-                    bucket, row(key, "a"), (tb, offset, error) -> result.complete(error));
+                    bucket,
+                    row(key, "a"),
+                    (tb, offset, rowResult, error) -> result.complete(error));
         }
         return result;
     }

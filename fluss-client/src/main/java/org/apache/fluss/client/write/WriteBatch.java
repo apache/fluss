@@ -200,7 +200,7 @@ public abstract class WriteBatch {
                 physicalTablePath,
                 bucketId,
                 exception);
-        completeFutureAndFireCallbacks(null, -1, exception);
+        completeFutureAndFireCallbacks(null, -1, exception, null);
     }
 
     public boolean sequenceHasBeenReset() {
@@ -284,12 +284,16 @@ public abstract class WriteBatch {
 
     /** Complete the batch successfully (for log batches without offset tracking). */
     public boolean complete() {
-        return done(null, -1, null);
+        return done(null, -1, null, null);
     }
 
     /** Complete the batch successfully with bucket and log end offset info (for KV batches). */
-    public boolean complete(TableBucket bucket, long logEndOffset) {
-        return done(bucket, logEndOffset, null);
+    public boolean complete(@Nullable TableBucket bucket, long logEndOffset) {
+        return done(bucket, logEndOffset, null, null);
+    }
+
+    boolean complete(TableBucket bucket, long logEndOffset, List<WriteRowResult> rowResults) {
+        return done(bucket, logEndOffset, null, rowResults);
     }
 
     /**
@@ -298,29 +302,35 @@ public abstract class WriteBatch {
      */
     public boolean completeExceptionally(Exception exception) {
         checkNotNull(exception);
-        return done(null, -1, exception);
+        return done(null, -1, exception, null);
     }
 
     private void completeFutureAndFireCallbacks(
             @Nullable TableBucket resultBucket,
             long resultLogEndOffset,
-            @Nullable Exception exception) {
+            @Nullable Exception exception,
+            @Nullable List<WriteRowResult> rowResults) {
         // execute callbacks with result info (for KV batches that track log end offsets)
         // Callbacks may complete other batches on this thread, which must not clear this marker.
         boolean wasInCallback = IN_CALLBACK.get();
         IN_CALLBACK.set(true);
         try {
-            callbacks.forEach(
-                    callback -> {
-                        try {
-                            callback.onCompletion(resultBucket, resultLogEndOffset, exception);
-                        } catch (Exception e) {
-                            LOG.error(
-                                    "Error executing user-provided callback on message for table path '{}'",
-                                    physicalTablePath,
-                                    e);
-                        }
-                    });
+            for (int index = 0; index < callbacks.size(); index++) {
+                try {
+                    callbacks
+                            .get(index)
+                            .onCompletion(
+                                    resultBucket,
+                                    resultLogEndOffset,
+                                    rowResults == null ? null : rowResults.get(index),
+                                    exception);
+                } catch (Exception e) {
+                    LOG.error(
+                            "Error executing user-provided callback on message for table path '{}'",
+                            physicalTablePath,
+                            e);
+                }
+            }
         } finally {
             if (!wasInCallback) {
                 IN_CALLBACK.remove();
@@ -402,7 +412,8 @@ public abstract class WriteBatch {
     private boolean done(
             @Nullable TableBucket resultBucket,
             long resultLogEndOffset,
-            @Nullable Exception batchException) {
+            @Nullable Exception batchException,
+            @Nullable List<WriteRowResult> rowResults) {
         final FinalState tryFinalState =
                 (batchException == null) ? FinalState.SUCCEEDED : FinalState.FAILED;
         if (tryFinalState == FinalState.SUCCEEDED) {
@@ -412,7 +423,8 @@ public abstract class WriteBatch {
         }
 
         if (finalState.compareAndSet(null, tryFinalState)) {
-            completeFutureAndFireCallbacks(resultBucket, resultLogEndOffset, batchException);
+            completeFutureAndFireCallbacks(
+                    resultBucket, resultLogEndOffset, batchException, rowResults);
             return true;
         }
 

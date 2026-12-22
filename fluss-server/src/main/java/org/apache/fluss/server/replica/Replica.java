@@ -59,6 +59,7 @@ import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.SequenceIDCounter;
 import org.apache.fluss.server.TabletManagerBase.TabletType;
@@ -1484,10 +1485,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
+                        throw notLocalLeader();
                     }
                     // Primary-key writes must go through PUT_KV so the log and local KV state are
                     // updated together. PRODUCE_LOG is only valid for append-only tables.
@@ -1540,20 +1538,26 @@ public final class Replica {
                 });
     }
 
-    public LogAppendInfo putRecordsToLeader(
+    private NotLeaderOrFollowerException notLocalLeader() {
+        return new NotLeaderOrFollowerException(
+                String.format(
+                        "Leader not local for bucket %s on tabletServer %d",
+                        tableBucket, localTabletServerId));
+    }
+
+    /** Writes to the leader, optionally collecting per-record outcomes. */
+    public KvTablet.PutResult putRecordsToLeader(
             KvRecordBatch kvRecords,
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
-            int requiredAcks)
+            int requiredAcks,
+            ReturnMode returnMode)
             throws Exception {
         return inReadLock(
                 leaderIsrUpdateLock,
                 () -> {
                     if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
+                        throw notLocalLeader();
                     }
                     if (tableInfo.isIndexTable()) {
                         throw new InvalidTableException("PutKv cannot target an index table.");
@@ -1567,9 +1571,9 @@ public final class Replica {
                     KvTablet kv = this.kvTablet;
                     checkNotNull(
                             kv, "KvTablet for the replica to put kv records shouldn't be null.");
-                    LogAppendInfo logAppendInfo;
+                    KvTablet.PutResult result;
                     try {
-                        logAppendInfo = kv.putAsLeader(kvRecords, targetColumns, mergeMode);
+                        result = kv.putAsLeader(kvRecords, targetColumns, mergeMode, returnMode);
                     } catch (IOException e) {
                         LOG.error("Error while putting records to {}", tableBucket, e);
                         fatalErrorHandler.onFatalError(e);
@@ -1578,7 +1582,7 @@ public final class Replica {
                     }
                     // we may need to increment high watermark.
                     maybeIncrementLeaderHW(logTablet, clock.milliseconds());
-                    return logAppendInfo;
+                    return result;
                 });
     }
 
@@ -1589,10 +1593,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
+                        throw notLocalLeader();
                     }
                     if (indexReplicationApplier == null) {
                         throw new InvalidTableException("PutIndex requires an index table.");
@@ -1729,10 +1730,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
+                        throw notLocalLeader();
                     }
                     if (!isHistoricalPartition()) {
                         throw new InvalidPartitionException(

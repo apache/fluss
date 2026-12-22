@@ -19,6 +19,7 @@ package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 
 import javax.annotation.Nullable;
 
@@ -27,8 +28,8 @@ import javax.annotation.Nullable;
  * Table.
  *
  * <p>{@link Upsert} objects are immutable and can be shared between threads. Refinement methods,
- * like {@link #partialUpdate(int[])} and {@link #mergeMode(MergeMode)}, create new Upsert
- * instances.
+ * like {@link #partialUpdate(int[])}, {@link #mergeMode(MergeMode)}, and {@link
+ * #returnMode(ReturnMode)}, create new Upsert instances.
  *
  * @since 0.6
  */
@@ -98,9 +99,21 @@ public interface Upsert {
     Upsert mergeMode(MergeMode mode);
 
     /**
+     * Selects per-mutation results (default NONE). Not supported for typed or historical writes. A
+     * deduplicated retry can fail with {@link
+     * org.apache.fluss.exception.WriteResultUnavailableException} even though the write committed.
+     *
+     * @param returnMode the status and row images to return per mutation
+     * @return a new Upsert instance with the specified return mode
+     * @since 1.1
+     */
+    Upsert returnMode(ReturnMode returnMode);
+
+    /**
      * Create a new {@link UpsertWriter} using {@code InternalRow} with the optional {@link
-     * #partialUpdate(String...)} and {@link #mergeMode(MergeMode)} information to upsert, retract,
-     * and delete data in a Primary Key Table.
+     * #partialUpdate(String...)}, {@link #mergeMode(MergeMode)}, and {@link
+     * #returnMode(ReturnMode)} information to upsert, retract, and delete data in a Primary Key
+     * Table.
      */
     UpsertWriter createWriter();
 

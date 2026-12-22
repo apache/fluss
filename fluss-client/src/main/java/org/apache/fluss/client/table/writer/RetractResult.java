@@ -20,6 +20,7 @@ package org.apache.fluss.client.table.writer;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 
 import javax.annotation.Nullable;
 
@@ -35,6 +36,7 @@ public class RetractResult {
 
     private final @Nullable TableBucket bucket;
     private final long logEndOffset;
+    private final @Nullable RowChange rowChange;
 
     /**
      * Creates a result with bucket and log end offset information.
@@ -44,8 +46,28 @@ public class RetractResult {
      *     record to be written
      */
     public RetractResult(@Nullable TableBucket bucket, long logEndOffset) {
+        this(bucket, logEndOffset, null);
+    }
+
+    /**
+     * Creates a result with an optional row change.
+     *
+     * @since 1.1
+     */
+    public RetractResult(
+            @Nullable TableBucket bucket, long logEndOffset, @Nullable RowChange rowChange) {
         this.bucket = bucket;
         this.logEndOffset = logEndOffset;
+        this.rowChange = rowChange;
+    }
+
+    /**
+     * Returns the mutation outcome, or null when using {@link ReturnMode#NONE}.
+     *
+     * @since 1.1
+     */
+    public @Nullable RowChange getRowChange() {
+        return rowChange;
     }
 
     /**
@@ -85,16 +107,25 @@ public class RetractResult {
             return false;
         }
         RetractResult that = (RetractResult) o;
-        return logEndOffset == that.logEndOffset && Objects.equals(bucket, that.bucket);
+        return logEndOffset == that.logEndOffset
+                && Objects.equals(bucket, that.bucket)
+                && Objects.equals(rowChange, that.rowChange);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(bucket, logEndOffset);
+        return Objects.hash(bucket, logEndOffset, rowChange);
     }
 
     @Override
     public String toString() {
-        return "RetractResult{" + "bucket=" + bucket + ", logEndOffset=" + logEndOffset + '}';
+        return "RetractResult{"
+                + "bucket="
+                + bucket
+                + ", logEndOffset="
+                + logEndOffset
+                + ", rowChange="
+                + rowChange
+                + '}';
     }
 }

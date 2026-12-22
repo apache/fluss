@@ -226,7 +226,9 @@ final class SenderWriterIdRecoveryTest {
 
         CompletableFuture<Exception> healthy = new CompletableFuture<>();
         appendToAccumulator(
-                healthyBucket, row(3, "a"), (tb, offset, error) -> healthy.complete(error));
+                healthyBucket,
+                row(3, "a"),
+                (tb, offset, rowResult, error) -> healthy.complete(error));
         // The first wait starts the single deadline of this recovery attempt.
         sender.wakeup();
         sender.runOnce();
@@ -320,7 +322,7 @@ final class SenderWriterIdRecoveryTest {
         bucketAssigner.setBucketId(0);
         accumulator.append(
                 WriteRecord.forArrowAppend(info, path, row(id, path.getPartitionName()), null),
-                (tb, offset, error) -> result.complete(error),
+                (tb, offset, rowResult, error) -> result.complete(error),
                 metadataUpdater.getCluster());
         return result;
     }
@@ -495,7 +497,8 @@ final class SenderWriterIdRecoveryTest {
     private CompletableFuture<Exception> sendLogRecord(TableBucket bucket, int value)
             throws Exception {
         CompletableFuture<Exception> result = new CompletableFuture<>();
-        appendToAccumulator(bucket, row(value, "a"), (tb, offset, error) -> result.complete(error));
+        appendToAccumulator(
+                bucket, row(value, "a"), (tb, offset, rowResult, error) -> result.complete(error));
         sender.runOnce();
         return result;
     }

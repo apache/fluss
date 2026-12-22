@@ -59,7 +59,9 @@ public enum ApiKeys {
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
     // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
     //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
-    PUT_KV(1016, 0, 4, PUBLIC),
+    // Version 5: Supports return_mode in PutKvRequest and row_statuses, new_rows and old_rows
+    //            in PbPutKvRespForBucket.
+    PUT_KV(1016, 0, 5, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -154,6 +156,9 @@ public enum ApiKeys {
 
     /** First CREATE_TABLE version supporting secondary indexes. */
     public static final short CREATE_TABLE_INDEXES_MIN_VERSION = 1;
+
+    /** First PUT_KV version supporting per-record results. */
+    public static final short PUT_KV_RETURN_MODE_VERSION = 5;
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;

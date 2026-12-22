@@ -68,11 +68,13 @@ import org.apache.fluss.rpc.messages.PbPutKvRespForBucket;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.ProduceLogResponse;
 import org.apache.fluss.rpc.messages.PutIndexRequest;
+import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.rpc.messages.ScanKvRequest;
 import org.apache.fluss.rpc.messages.ScanKvResponse;
 import org.apache.fluss.rpc.messages.StopReplicaRequest;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.log.ListOffsetsParam;
@@ -576,6 +578,21 @@ public class TabletServiceITCase {
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
         TabletServerGateway leaderGateWay =
                 FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
+        PutKvRequest unknown =
+                newPutKvRequest(tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE));
+        unknown.setReturnMode(99);
+        assertThatThrownBy(() -> leaderGateWay.putKv(unknown).get())
+                .hasRootCauseInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("Unknown return_mode: 99");
+
+        PutKvRequest historical =
+                newPutKvRequest(tableId, 0, 1, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE));
+        historical.setReturnMode(ReturnMode.STATUS_ONLY.value());
+        historical.getBucketsReqAt(0).setOriginalPartitionName("dt=2026-01-01");
+        assertThatThrownBy(() -> leaderGateWay.putKv(historical).get())
+                .hasRootCauseInstanceOf(InvalidRequestException.class)
+                .hasMessageContaining("return_mode");
+
         // 1. send one batch kv.
         assertPutKvResponse(
                 leaderGateWay

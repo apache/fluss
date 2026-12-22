@@ -23,6 +23,7 @@ import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
@@ -72,6 +73,7 @@ final class DelayedWriteTest extends ReplicaTestBase {
                 Collections.singletonMap(bucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ReturnMode.NONE,
                 (short) 1,
                 result::complete);
         waitUntil(

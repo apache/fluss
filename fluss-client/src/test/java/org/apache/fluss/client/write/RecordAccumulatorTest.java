@@ -57,6 +57,7 @@ import org.apache.fluss.rpc.RpcClient;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.UnpooledByteBufAllocator;
 import org.apache.fluss.utils.CloseableIterator;
 import org.apache.fluss.utils.ExponentialBackoff;
@@ -149,7 +150,7 @@ class RecordAccumulatorTest {
                     DATA1_PHYSICAL_TABLE_PATH, DATA1_TABLE_ID, 3, node2.id(), serverNodes);
 
     private final WriteCallback writeCallback =
-            (bucket, offset, exception) -> {
+            (bucket, offset, rowResult, exception) -> {
                 if (exception != null) {
                     throw new RuntimeException(exception);
                 }
@@ -214,7 +215,7 @@ class RecordAccumulatorTest {
             accum.append(
                     WriteRecord.forArrowAppend(
                             DATA1_TABLE_INFO, DATA1_PHYSICAL_TABLE_PATH, row(1, "a"), null),
-                    (bucket, offset, exception) -> {},
+                    (bucket, offset, rowResult, exception) -> {},
                     cluster);
 
             long heapMemory = ((Number) heapMemoryUsed.getValue()).longValue();
@@ -608,12 +609,12 @@ class RecordAccumulatorTest {
             bucketAssigner.setBucketId(tb1.getBucket());
             accum.append(
                     createRecord(row),
-                    (bucket, offset, exception) -> completedFuture.complete(exception),
+                    (bucket, offset, rowResult, exception) -> completedFuture.complete(exception),
                     cluster);
             bucketAssigner.setBucketId(tb2.getBucket());
             accum.append(
                     createRecord(row),
-                    (bucket, offset, exception) -> abortedFuture.complete(exception),
+                    (bucket, offset, rowResult, exception) -> abortedFuture.complete(exception),
                     cluster);
 
             List<ReadyWriteBatch> batches =
@@ -808,7 +809,8 @@ class RecordAccumulatorTest {
                                 key,
                                 WriteFormat.COMPACTED_KV,
                                 null,
-                                MergeMode.DEFAULT)
+                                MergeMode.DEFAULT,
+                                ReturnMode.NONE)
                         : WriteRecord.forUpsert(
                                 DATA1_TABLE_INFO_PK,
                                 DATA1_PHYSICAL_TABLE_PATH_PK,
@@ -817,7 +819,8 @@ class RecordAccumulatorTest {
                                 key,
                                 WriteFormat.COMPACTED_KV,
                                 null,
-                                MergeMode.DEFAULT);
+                                MergeMode.DEFAULT,
+                                ReturnMode.NONE);
         WriteRecord retract =
                 WriteRecord.forRetract(
                         DATA1_TABLE_INFO_PK,
@@ -827,7 +830,8 @@ class RecordAccumulatorTest {
                         key,
                         WriteFormat.COMPACTED_KV,
                         null,
-                        MergeMode.DEFAULT);
+                        MergeMode.DEFAULT,
+                        ReturnMode.NONE);
         WriteRecord delete =
                 useMutationType
                         ? WriteRecord.forMutation(
@@ -839,7 +843,8 @@ class RecordAccumulatorTest {
                                 key,
                                 WriteFormat.COMPACTED_KV,
                                 null,
-                                MergeMode.DEFAULT)
+                                MergeMode.DEFAULT,
+                                ReturnMode.NONE)
                         : WriteRecord.forDelete(
                                 DATA1_TABLE_INFO_PK,
                                 DATA1_PHYSICAL_TABLE_PATH_PK,
@@ -847,7 +852,8 @@ class RecordAccumulatorTest {
                                 key,
                                 WriteFormat.COMPACTED_KV,
                                 null,
-                                MergeMode.DEFAULT);
+                                MergeMode.DEFAULT,
+                                ReturnMode.NONE);
         if (useMutationType && !precedingLegacyUpsert) {
             assertThat(upsert.getMutationType()).isEqualTo(MutationType.UPSERT);
             assertThat(retract.getMutationType()).isEqualTo(MutationType.RETRACT);
@@ -876,7 +882,8 @@ class RecordAccumulatorTest {
                                 key,
                                 WriteFormat.COMPACTED_KV,
                                 null,
-                                MergeMode.DEFAULT)
+                                MergeMode.DEFAULT,
+                                ReturnMode.NONE)
                         : upsert;
         List<WriteRecord> records = new ArrayList<>();
         records.add(first);
@@ -1522,7 +1529,7 @@ class RecordAccumulatorTest {
         bucketAssigner.setBucketId(bucket);
         accum.append(
                 createRecord(indexedRow(DATA1_ROW_TYPE, new Object[] {1, "a"})),
-                (tb, offset, error) -> {},
+                (tb, offset, rowResult, error) -> {},
                 cluster);
     }
 
@@ -1662,7 +1669,8 @@ class RecordAccumulatorTest {
                 key,
                 WriteFormat.COMPACTED_KV,
                 null,
-                MergeMode.DEFAULT);
+                MergeMode.DEFAULT,
+                ReturnMode.NONE);
     }
 
     private void drainAndDeallocate(RecordAccumulator accum, Cluster cluster) throws Exception {

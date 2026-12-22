@@ -20,8 +20,11 @@ package org.apache.fluss.client.table.writer;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 
 import javax.annotation.Nullable;
+
+import java.util.Objects;
 
 /**
  * The result of upserting a record ({@link UpsertWriter#upsert(InternalRow)}).
@@ -33,6 +36,7 @@ public class UpsertResult {
 
     private final @Nullable TableBucket bucket;
     private final long logEndOffset;
+    private final @Nullable RowChange rowChange;
 
     /**
      * Creates a result with bucket and log end offset information.
@@ -42,8 +46,28 @@ public class UpsertResult {
      *     record to be written
      */
     public UpsertResult(@Nullable TableBucket bucket, long logEndOffset) {
+        this(bucket, logEndOffset, null);
+    }
+
+    /**
+     * Creates a result with an optional row change.
+     *
+     * @since 1.1
+     */
+    public UpsertResult(
+            @Nullable TableBucket bucket, long logEndOffset, @Nullable RowChange rowChange) {
         this.bucket = bucket;
         this.logEndOffset = logEndOffset;
+        this.rowChange = rowChange;
+    }
+
+    /**
+     * Returns the mutation outcome, or null when using {@link ReturnMode#NONE}.
+     *
+     * @since 1.1
+     */
+    public @Nullable RowChange getRowChange() {
+        return rowChange;
     }
 
     /**
@@ -72,5 +96,39 @@ public class UpsertResult {
     /** Creates an empty result (for testing purposes). */
     public static UpsertResult empty() {
         return new UpsertResult(null, -1);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (o == null || getClass() != o.getClass()) {
+            return false;
+        }
+        UpsertResult that = (UpsertResult) o;
+        return logEndOffset == that.logEndOffset
+                && Objects.equals(bucket, that.bucket)
+                && Objects.equals(rowChange, that.rowChange);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public int hashCode() {
+        return Objects.hash(bucket, logEndOffset, rowChange);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public String toString() {
+        return "UpsertResult{"
+                + "bucket="
+                + bucket
+                + ", logEndOffset="
+                + logEndOffset
+                + ", rowChange="
+                + rowChange
+                + '}';
     }
 }

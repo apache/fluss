@@ -1316,6 +1316,7 @@ public final class RecordAccumulator {
                         outputView,
                         writeRecord.getTargetColumns(),
                         writeRecord.getMergeMode(),
+                        writeRecord.getReturnMode(),
                         isHistoricalPartition,
                         writeRecord.hasMutationType(),
                         clock.milliseconds());

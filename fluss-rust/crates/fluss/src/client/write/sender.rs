@@ -1913,6 +1913,7 @@ mod tests {
                 log_end_offset: None,
                 pressure: Some(0.5),
                 original_partition_name: None,
+                ..Default::default()
             }],
         };
         sender

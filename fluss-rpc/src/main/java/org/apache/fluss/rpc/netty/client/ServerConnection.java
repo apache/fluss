@@ -49,6 +49,7 @@ import org.apache.fluss.rpc.protocol.ApiManager;
 import org.apache.fluss.rpc.protocol.ApiMethod;
 import org.apache.fluss.rpc.protocol.FetchLogRequestCompat;
 import org.apache.fluss.rpc.protocol.MessageCodec;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.rpc.protocol.UpdateMetadataRequestCompat;
 import org.apache.fluss.security.auth.ClientAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.bootstrap.Bootstrap;
@@ -512,6 +513,20 @@ final class ServerConnection {
                 throw new UnsupportedVersionException(
                         "Historical partition writes require PRODUCE_LOG version "
                                 + HISTORICAL_PRODUCE_LOG_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
+        }
+
+        if (apiKey == ApiKeys.PUT_KV && version < ApiKeys.PUT_KV_RETURN_MODE_VERSION) {
+            PutKvRequest put = (PutKvRequest) rawRequest;
+            if (put.hasReturnMode() && put.getReturnMode() != ReturnMode.NONE.value()) {
+                throw new UnsupportedVersionException(
+                        "return_mode requires PUT_KV version "
+                                + ApiKeys.PUT_KV_RETURN_MODE_VERSION
                                 + " or newer, but server "
                                 + node
                                 + " negotiated version "

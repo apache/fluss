@@ -165,7 +165,7 @@ public class IndexedLogWriteBatchTest {
             CompletableFuture<Void> future = new CompletableFuture<>();
             logProducerBatch.tryAppend(
                     createWriteRecord(),
-                    (bucket, offset, exception) -> {
+                    (bucket, offset, rowResult, exception) -> {
                         if (exception != null) {
                             future.completeExceptionally(exception);
                         } else {
@@ -207,13 +207,13 @@ public class IndexedLogWriteBatchTest {
         assertThat(
                         inner.tryAppend(
                                 createWriteRecord(),
-                                (bucket, offset, exception) ->
+                                (bucket, offset, rowResult, exception) ->
                                         inCallback.add(WriteBatch.isInCallback())))
                 .isTrue();
         assertThat(
                         outer.tryAppend(
                                 createWriteRecord(),
-                                (bucket, offset, exception) -> {
+                                (bucket, offset, rowResult, exception) -> {
                                     inner.complete();
                                     inCallback.add(WriteBatch.isInCallback());
                                 }))
@@ -265,7 +265,7 @@ public class IndexedLogWriteBatchTest {
     }
 
     private WriteCallback newWriteCallback() {
-        return (bucket, offset, exception) -> {
+        return (bucket, offset, rowResult, exception) -> {
             if (exception != null) {
                 throw new RuntimeException(exception);
             }

@@ -199,7 +199,7 @@ public class CompactedLogWriteBatchTest {
             CompletableFuture<Void> future = new CompletableFuture<>();
             logProducerBatch.tryAppend(
                     createWriteRecord(),
-                    (bucket, offset, exception) -> {
+                    (bucket, offset, rowResult, exception) -> {
                         if (exception != null) {
                             future.completeExceptionally(exception);
                         } else {
@@ -295,7 +295,7 @@ public class CompactedLogWriteBatchTest {
     }
 
     private WriteCallback newWriteCallback() {
-        return (bucket, offset, exception) -> {
+        return (bucket, offset, rowResult, exception) -> {
             if (exception != null) {
                 throw new RuntimeException(exception);
             }

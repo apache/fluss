@@ -271,6 +271,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -1771,11 +1772,29 @@ public class ServerRpcMessageUtils {
                 if (pressure > 0f) {
                     putKvBucket.setPressure(pressure);
                 }
+                PutKvResultForBucket.RowResults results = bucketResult.getRowResults();
+                if (results != null) {
+                    putKvBucket.setRowStatuses(results.statuses());
+                    appendRowImages(results.oldRows(), putKvBucket::addOldRow);
+                    appendRowImages(results.newRows(), putKvBucket::addNewRow);
+                }
             }
             putKvRespForBucketList.add(putKvBucket);
         }
         putKvResponse.addAllBucketsResps(putKvRespForBucketList);
         return putKvResponse;
+    }
+
+    private static void appendRowImages(@Nullable byte[][] rows, Supplier<PbValue> valueSupplier) {
+        if (rows == null) {
+            return;
+        }
+        for (byte[] row : rows) {
+            PbValue value = valueSupplier.get();
+            if (row != null) {
+                value.setValues(row);
+            }
+        }
     }
 
     public static LimitScanResponse makeLimitScanResponse(LimitScanResultForBucket bucketResult) {

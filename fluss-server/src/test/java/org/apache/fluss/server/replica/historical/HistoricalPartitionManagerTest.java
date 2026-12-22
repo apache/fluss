@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.rpc.protocol.ReturnMode;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
@@ -460,7 +461,11 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
             assertThatThrownBy(
                             () ->
                                     replica.putRecordsToLeader(
-                                            insertBatch, null, MergeMode.DEFAULT, 1))
+                                            insertBatch,
+                                            null,
+                                            MergeMode.DEFAULT,
+                                            1,
+                                            ReturnMode.NONE))
                     .isInstanceOf(InvalidPartitionException.class);
         }
     }
