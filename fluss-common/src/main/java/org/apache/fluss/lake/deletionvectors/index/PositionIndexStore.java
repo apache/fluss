@@ -19,6 +19,7 @@
 package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
@@ -44,6 +45,10 @@ import java.util.Objects;
  * <p>A delta turns the index of one snapshot into the index of the next, and never changes once it
  * is complete. The index of a snapshot is its registered deltas applied in order. Reads throw
  * instead of treating missing data as empty.
+ *
+ * <p>A checkpoint is one bucket's full index at a registration, so the registrations before it can
+ * be dropped. Everything is found by name: a registration names its delta manifest, and a
+ * checkpoint lives under the delta of its registration.
  */
 @Internal
 public interface PositionIndexStore {
@@ -60,18 +65,24 @@ public interface PositionIndexStore {
      */
     IndexDeltaWriter newDelta(IndexBase base);
 
-    /** Reads the delta manifest at {@code manifest}, and throws if it does not exist. */
+    /**
+     * Reads the delta manifest at {@code manifest}, and throws if it does not exist.
+     *
+     * @throws IllegalArgumentException if {@code manifest} is not the path of a delta manifest of
+     *     this store, such as one of another table
+     */
     RowPosDeltaManifest readDeltaManifest(String manifest) throws IOException;
 
     /**
      * Downloads one bucket's part of a registered delta into a new directory under {@code
      * localDir}. The part is empty if the delta does not touch the bucket. A missing file throws,
-     * and so does a delta whose base is not the snapshot the entry names as its parent.
+     * and so does a delta whose base is not the snapshot the registered delta names as its parent.
      *
      * @param localDir the directory to download under, such as next to the RocksDB instance that
      *     ingests the files, so ingestion moves them instead of copying
      */
-    LocalBucketDelta downloadBucket(ChainEntry entry, TableBucket bucket, File localDir)
+    LocalBucketDelta downloadBucket(
+            RegisteredIndexDelta registeredDelta, TableBucket bucket, File localDir)
             throws IOException;
 
     /** Deletes a staged part. */
@@ -82,6 +93,43 @@ public interface PositionIndexStore {
      * registration names may be deleted. Deleting a delta that does not exist does nothing.
      */
     void deleteDelta(String manifest) throws IOException;
+
+    // ------------------------------------------------------------------------------------------
+    // Checkpoints
+    // ------------------------------------------------------------------------------------------
+
+    /**
+     * Returns the bucket's checkpoint at the registration of {@code registeredDelta}, or null if
+     * there is no complete one this release can read. It reads one file and never lists the store.
+     */
+    @Nullable
+    IndexCheckpoint getCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
+            throws IOException;
+
+    /**
+     * Downloads a checkpoint into a new directory under {@code localDir}. Throws if a file is
+     * missing.
+     *
+     * @param localDir the directory to download under, such as next to the RocksDB instance that
+     *     ingests the files, so ingestion moves them instead of copying
+     */
+    LocalBucketCheckpoint readCheckpoint(IndexCheckpoint checkpoint, File localDir)
+            throws IOException;
+
+    /**
+     * Stores the bucket's full index at the registration {@code registeredDelta}, unless there is a
+     * checkpoint already. A checkpoint is written once and never replaced or deleted, even an
+     * incomplete one; a later registration gets a new checkpoint instead.
+     *
+     * @param localIndexSst the SST of the index, or null for an empty index
+     * @param dataFileNamesById the data files the index uses, by their file ids
+     */
+    void writeCheckpoint(
+            RegisteredIndexDelta registeredDelta,
+            TableBucket bucket,
+            @Nullable File localIndexSst,
+            Map<Long, String> dataFileNamesById)
+            throws IOException;
 
     // ------------------------------------------------------------------------------------------
     // Writers and values
@@ -235,12 +283,12 @@ public interface PositionIndexStore {
     }
 
     /** A registered delta from one snapshot to the next, by the path of its delta manifest. */
-    final class ChainEntry {
+    final class RegisteredIndexDelta {
         private final long parentSnapshotId;
         private final long snapshotId;
         private final String manifest;
 
-        public ChainEntry(long parentSnapshotId, long snapshotId, String manifest) {
+        public RegisteredIndexDelta(long parentSnapshotId, long snapshotId, String manifest) {
             this.parentSnapshotId = parentSnapshotId;
             this.snapshotId = snapshotId;
             this.manifest = manifest;
@@ -261,10 +309,10 @@ public interface PositionIndexStore {
 
         @Override
         public boolean equals(Object o) {
-            if (!(o instanceof ChainEntry)) {
+            if (!(o instanceof RegisteredIndexDelta)) {
                 return false;
             }
-            ChainEntry e = (ChainEntry) o;
+            RegisteredIndexDelta e = (RegisteredIndexDelta) o;
             return parentSnapshotId == e.parentSnapshotId
                     && snapshotId == e.snapshotId
                     && manifest.equals(e.manifest);
@@ -324,6 +372,86 @@ public interface PositionIndexStore {
         /** Returns the data files the delta removes. */
         public List<String> getRemovedFiles() {
             return removedFiles;
+        }
+
+        /** Deletes the local SSTs. */
+        @Override
+        public void close() {
+            if (localDir != null) {
+                FileUtils.deleteDirectoryQuietly(localDir);
+            }
+        }
+    }
+
+    /** A bucket's complete checkpoint: its full index at the registration of a delta. */
+    final class IndexCheckpoint {
+        private final RegisteredIndexDelta registeredDelta;
+        // the directory of the checkpoint, under its bucket
+        private final FsPath dir;
+        // the manifest read when the checkpoint was found
+        private final RowPosCheckpointManifest manifest;
+
+        IndexCheckpoint(
+                RegisteredIndexDelta registeredDelta,
+                FsPath dir,
+                RowPosCheckpointManifest manifest) {
+            this.registeredDelta = registeredDelta;
+            this.dir = dir;
+            this.manifest = manifest;
+        }
+
+        /** Returns the registration the checkpoint is at. */
+        public RegisteredIndexDelta getRegisteredDelta() {
+            return registeredDelta;
+        }
+
+        /** Returns the snapshot of the registration the checkpoint is at. */
+        public long getSnapshotId() {
+            return registeredDelta.getSnapshotId();
+        }
+
+        FsPath getDir() {
+            return dir;
+        }
+
+        RowPosCheckpointManifest getManifest() {
+            return manifest;
+        }
+
+        @Override
+        public String toString() {
+            return "checkpoint@" + registeredDelta.getSnapshotId() + " (" + dir + ")";
+        }
+    }
+
+    /** A bucket's checkpoint, downloaded into a local directory it owns. */
+    final class LocalBucketCheckpoint implements Closeable {
+        @Nullable private final File localDir;
+        private final List<String> localSstPaths;
+        private final Map<Long, String> dataFileNamesById;
+
+        /**
+         * Creates a downloaded checkpoint.
+         *
+         * @param localDir the directory of the local SSTs, deleted on close; null if there are none
+         */
+        LocalBucketCheckpoint(
+                @Nullable File localDir,
+                List<String> localSstPaths,
+                Map<Long, String> dataFileNamesById) {
+            this.localDir = localDir;
+            this.localSstPaths = localSstPaths;
+            this.dataFileNamesById = dataFileNamesById;
+        }
+
+        /** Returns the local SSTs to ingest, none for an empty index. */
+        public List<String> getLocalSstPaths() {
+            return localSstPaths;
+        }
+
+        /** Returns the data files the index uses, by their file ids. */
+        public Map<Long, String> getDataFileNamesById() {
+            return dataFileNamesById;
         }
 
         /** Deletes the local SSTs. */

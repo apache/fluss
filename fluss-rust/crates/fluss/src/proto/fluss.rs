@@ -2325,9 +2325,12 @@ pub struct PbLakeTableSnapshotMetadata {
     /// 2. If not set, the system defaults to a "Single Snapshot Retention" policy, keeping only the snapshot specified in this request.
     #[prost(int64, optional, tag = "5")]
     pub earliest_snapshot_id_to_keep: ::core::option::Option<i64>,
-    /// The position index recovery manifest of a table with deletion vectors.
+    /// The path of the delta manifest of the position index delta that leads to this snapshot, for a
+    /// table with deletion vectors.
     #[prost(string, optional, tag = "6")]
-    pub index_manifest: ::core::option::Option<::prost::alloc::string::String>,
+    pub position_index_delta_manifest_path: ::core::option::Option<
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct PbLakeTableSnapshotInfo {

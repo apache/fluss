@@ -1671,8 +1671,9 @@ message PbLakeTableSnapshotMetadata {
   // 1. If set, the system will keep all snapshots in the range [earliest_snapshot_id_to_keep, current_snapshot_id].
   // 2. If not set, the system defaults to a "Single Snapshot Retention" policy, keeping only the snapshot specified in this request.
   optional int64 earliest_snapshot_id_to_keep = 5;
-  // The position index recovery manifest of a table with deletion vectors.
-  optional string index_manifest = 6;
+  // The path of the delta manifest of the position index delta that leads to this snapshot, for a
+  // table with deletion vectors.
+  optional string position_index_delta_manifest_path = 6;
 }
 
 message PbLakeTableSnapshotInfo {

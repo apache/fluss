@@ -32,6 +32,11 @@ import javax.annotation.Nullable;
  * rowPos/deltas/{deltaId}/[{partitionId}/]{bucket}/sst_N.sst  key -> varint(fileId) varint(pos)
  * rowPos/deltas/{deltaId}/[{partitionId}/]rowpos.manifest     manifest per partition
  * rowPos/deltas/{deltaId}/rowpos-delta.manifest               written last
+ * rowPos/checkpoints/[{partitionId}/]{bucket}/{deltaId}/      the bucket's index at the
+ *                                                             registration of the delta:
+ *                                                             {attempt}.sst per writer attempt,
+ *                                                             and rowpos-checkpoint.manifest,
+ *                                                             written last
  * </pre>
  *
  * <p>Stage and delta ids are random, so a retry never writes to the directory of an earlier
@@ -40,6 +45,7 @@ import javax.annotation.Nullable;
 final class IndexLayout {
 
     private static final String ROW_POS_DIR = "rowPos";
+    private static final String CHECKPOINTS_DIR = "checkpoints";
 
     /** The format version of staged SSTs, which the staged part records. */
     static final int STAGED_FORMAT_VERSION = 1;
@@ -56,6 +62,21 @@ final class IndexLayout {
 
     FsPath deltaDir(long deltaId) {
         return new FsPath(rowPosDir, "deltas/" + deltaId);
+    }
+
+    /**
+     * The directory of a bucket's checkpoint at the registration of the delta whose manifest is at
+     * {@code deltaManifest}.
+     *
+     * @throws IllegalArgumentException if {@code deltaManifest} is not a delta manifest of this
+     *     store
+     */
+    FsPath checkpointDir(TableBucket bucket, String deltaManifest) {
+        long deltaId = parseAndValidateDeltaId(deltaManifest);
+        Long partitionId = bucket.getPartitionId();
+        String partition = partitionId == null ? "" : partitionId + "/";
+        return new FsPath(
+                rowPosDir, CHECKPOINTS_DIR + "/" + partition + bucket.getBucket() + "/" + deltaId);
     }
 
     FsPath deltaManifestPath(long deltaId) {
@@ -77,7 +98,7 @@ final class IndexLayout {
      * @throws IllegalArgumentException if {@code manifest} is not a delta manifest of this store,
      *     such as one of another table
      */
-    long deltaIdOf(String manifest) {
+    long parseAndValidateDeltaId(String manifest) {
         FsPath path = new FsPath(manifest);
         FsPath dir = path.getParent();
         Long deltaId = dir == null ? null : Longs.tryParse(dir.getName());

@@ -21,10 +21,10 @@ package org.apache.fluss.lake.deletionvectors.index;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.ChainEntry;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
 import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
@@ -62,6 +62,7 @@ import java.util.concurrent.Executors;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas.stage;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
@@ -165,7 +166,7 @@ class FlussPositionIndexStoreTest {
             writer.removeFile("old3.parquet");
             removes = writer.finish();
         }
-        ChainEntry registered =
+        RegisteredIndexDelta registered =
                 register(
                         writeDelta(
                                 BASE,
@@ -206,7 +207,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testEmptyDeltaKeepsTheMaxFileIdAndReadsEmpty() throws Exception {
-        ChainEntry registered = register(writeDelta(BASE, 9));
+        RegisteredIndexDelta registered = register(writeDelta(BASE, 9));
 
         assertThat(store.readDeltaManifest(registered.getManifest()).getMaxFileId()).isEqualTo(9);
         assertThat(store.downloadBucket(registered, B0, dl())).isSameAs(LocalBucketDelta.EMPTY);
@@ -231,11 +232,11 @@ class FlussPositionIndexStoreTest {
                 writeDelta(
                         BASE,
                         41,
-                        stage(B0, BASE, "a", "a.parquet", 0),
-                        stage(B1, BASE, "a", "b.parquet", 0));
+                        stage(store, B0, BASE, "a", "a.parquet", 0),
+                        stage(store, B1, BASE, "a", "b.parquet", 0));
 
         assertThat(registration.getMaxFileId()).isEqualTo(43);
-        ChainEntry registered = register(registration);
+        RegisteredIndexDelta registered = register(registration);
         assertThat(addedFiles(registered, B0, B1))
                 .containsOnly(entry(42L, "a.parquet"), entry(43L, "b.parquet"));
     }
@@ -246,7 +247,7 @@ class FlussPositionIndexStoreTest {
         TableBucket[] buckets = new TableBucket[16];
         for (int b = 0; b < buckets.length; b++) {
             buckets[b] = new TableBucket(TABLE_ID, b);
-            parts.add(stage(buckets[b], BASE, "a", b + ".parquet", 0));
+            parts.add(stage(store, buckets[b], BASE, "a", b + ".parquet", 0));
         }
         ExecutorService pool = Executors.newFixedThreadPool(8);
         LakeIndexRegistration registration;
@@ -270,7 +271,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testDeltaRefusesAPartStagedOnAnotherBase() throws Exception {
-        StagedBucketDelta staged = stage(B0, BASE, "a", "a.parquet", 0);
+        StagedBucketDelta staged = stage(store, B0, BASE, "a", "a.parquet", 0);
 
         try (IndexDeltaWriter delta =
                 store.newDelta(new IndexBase(BASE + 1, LakeIndexRegistration.NO_FILE_ID))) {
@@ -283,7 +284,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testDeltaRefusesABucketTwiceAndChangesAfterFinish() throws Exception {
-        StagedBucketDelta staged = stage(B0, BASE, "a", "a.parquet", 0);
+        StagedBucketDelta staged = stage(store, B0, BASE, "a", "a.parquet", 0);
 
         try (IndexDeltaWriter delta = store.newDelta(BASE_WITHOUT_FILES)) {
             delta.addStagedBucket(staged);
@@ -291,7 +292,7 @@ class FlussPositionIndexStoreTest {
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining("already has");
             delta.finish();
-            StagedBucketDelta other = stage(B1, BASE, "a", "b.parquet", 0);
+            StagedBucketDelta other = stage(store, B1, BASE, "a", "b.parquet", 0);
             assertThatThrownBy(() -> delta.addStagedBucket(other))
                     .isInstanceOf(IllegalStateException.class)
                     .hasMessageContaining("is finished");
@@ -320,7 +321,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testClosingAnUnfinishedDeltaDeletesItsFiles() throws Exception {
-        StagedBucketDelta staged = stage(B0, BASE, "a", "a.parquet", 0);
+        StagedBucketDelta staged = stage(store, B0, BASE, "a", "a.parquet", 0);
 
         IndexDeltaWriter delta = store.newDelta(BASE_WITHOUT_FILES);
         delta.addStagedBucket(staged);
@@ -334,7 +335,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testEachDeltaHasADirectoryOfItsOwnAndTheStagedPartStays() throws Exception {
-        StagedBucketDelta staged = stage(B0, BASE, "a", "a.parquet", 0);
+        StagedBucketDelta staged = stage(store, B0, BASE, "a", "a.parquet", 0);
 
         LakeIndexRegistration first = writeDelta(BASE, LakeIndexRegistration.NO_FILE_ID, staged);
         // a retry publishes the staged part again, to another directory
@@ -355,12 +356,12 @@ class FlussPositionIndexStoreTest {
     @Test
     void testEachDownloadHasADirectoryOfItsOwn() throws Exception {
         // both deltas name their SST sst_0.sst
-        ChainEntry first = register(writeSingleBucketDelta());
-        ChainEntry second =
-                new ChainEntry(
+        RegisteredIndexDelta first = register(writeSingleBucketDelta());
+        RegisteredIndexDelta second =
+                new RegisteredIndexDelta(
                         BASE + 1,
                         BASE + 2,
-                        writeDelta(BASE + 1, 1, stage(B0, BASE + 1, "a", "b.parquet", 0))
+                        writeDelta(BASE + 1, 1, stage(store, B0, BASE + 1, "a", "b.parquet", 0))
                                 .getManifest());
         File localDir = dl();
 
@@ -383,7 +384,7 @@ class FlussPositionIndexStoreTest {
     @Test
     void testReadingADeltaRegisteredOnAnotherBaseFails() throws Exception {
         LakeIndexRegistration registration = writeSingleBucketDelta();
-        ChainEntry wrongBase = new ChainEntry(7, 8, registration.getManifest());
+        RegisteredIndexDelta wrongBase = new RegisteredIndexDelta(7, 8, registration.getManifest());
 
         assertThatThrownBy(() -> store.downloadBucket(wrongBase, B0, dl()))
                 .isInstanceOf(IOException.class)
@@ -392,7 +393,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testMissingDataOfARegisteredDeltaFailsTheRead() throws Exception {
-        ChainEntry registered = register(writeSingleBucketDelta());
+        RegisteredIndexDelta registered = register(writeSingleBucketDelta());
         Path deltaDir = localPath(registered.getManifest()).getParent();
         File localDir = dl();
 
@@ -413,7 +414,7 @@ class FlussPositionIndexStoreTest {
 
     @Test
     void testPartitionManifestWithoutATouchedBucketFailsTheRead() throws Exception {
-        ChainEntry registered = register(writeSingleBucketDelta());
+        RegisteredIndexDelta registered = register(writeSingleBucketDelta());
         Path partitionManifest =
                 localPath(registered.getManifest()).resolveSibling("rowpos.manifest");
         Files.write(
@@ -440,7 +441,9 @@ class FlussPositionIndexStoreTest {
         assertThatThrownBy(
                         () ->
                                 other.downloadBucket(
-                                        new ChainEntry(BASE, BASE + 1, manifest), B0, dl()))
+                                        new RegisteredIndexDelta(BASE, BASE + 1, manifest),
+                                        B0,
+                                        dl()))
                 .isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> other.deleteDelta(manifest))
                 .isInstanceOf(IllegalArgumentException.class);
@@ -449,7 +452,7 @@ class FlussPositionIndexStoreTest {
     @Test
     void testDeltaManifestOfAnUnfinishedDeltaIsNotFound() throws Exception {
         try (IndexDeltaWriter delta = store.newDelta(BASE_WITHOUT_FILES)) {
-            delta.addStagedBucket(stage(B0, BASE, "a", "a.parquet", 0));
+            delta.addStagedBucket(stage(store, B0, BASE, "a", "a.parquet", 0));
             List<Path> deltas = list(root.resolve("rowPos/deltas"));
             assertThat(deltas).hasSize(1);
             String manifest =
@@ -471,8 +474,8 @@ class FlussPositionIndexStoreTest {
                     writeDelta(
                             BASE,
                             LakeIndexRegistration.NO_FILE_ID,
-                            stage(B0, BASE, "k1", "a.parquet", 0),
-                            stage(B1, BASE, "k2", "b.parquet", 0));
+                            stage(store, B0, BASE, "k1", "a.parquet", 0),
+                            stage(store, B1, BASE, "k2", "b.parquet", 0));
 
             String deltaDir = localPath(registration.getManifest()).getParent().toString();
             List<String> writes =
@@ -497,7 +500,7 @@ class FlussPositionIndexStoreTest {
         TestFileSystem.recordWrites(true);
         TestFileSystem.recordLists(true);
         try {
-            ChainEntry registered = register(writeSingleBucketDelta());
+            RegisteredIndexDelta registered = register(writeSingleBucketDelta());
             try (LocalBucketDelta data = store.downloadBucket(registered, B0, dl())) {
                 assertThat(data.getLocalSsts()).hasSize(1);
             }
@@ -546,20 +549,6 @@ class FlussPositionIndexStoreTest {
     // helpers
     // ------------------------------------------------------------------------------------------
 
-    /**
-     * Stages a part of {@code bucket} with one key at position {@code pos} of data file {@code
-     * file}.
-     */
-    private StagedBucketDelta stage(
-            TableBucket bucket, long baseSnapshotId, String key, String file, long pos)
-            throws IOException {
-        try (StagedBucketWriter writer = store.stageBucket(bucket, baseSnapshotId)) {
-            writer.put(bytes(key), new FilePos(0, pos));
-            writer.addFile(0, file);
-            return writer.finish();
-        }
-    }
-
     /** Stages a part of {@code bucket} that changes nothing. */
     private StagedBucketDelta stageNothing(TableBucket bucket) throws IOException {
         try (StagedBucketWriter writer = store.stageBucket(bucket, BASE)) {
@@ -580,19 +569,19 @@ class FlussPositionIndexStoreTest {
 
     /** Writes a delta on {@code BASE} with one key of {@code B0} in data file a.parquet. */
     private LakeIndexRegistration writeSingleBucketDelta() throws IOException {
-        return writeDelta(BASE, 0, stage(B0, BASE, "a", "a.parquet", 0));
+        return writeDelta(BASE, 0, stage(store, B0, BASE, "a", "a.parquet", 0));
     }
 
-    /** Returns the chain entry of the delta registered as the snapshot after its base. */
-    private static ChainEntry register(LakeIndexRegistration registration) {
-        return new ChainEntry(
+    /** Returns the registered delta of a delta registered as the snapshot after its base. */
+    private static RegisteredIndexDelta register(LakeIndexRegistration registration) {
+        return new RegisteredIndexDelta(
                 registration.getBaseSnapshotId(),
                 registration.getBaseSnapshotId() + 1,
                 registration.getManifest());
     }
 
     /** Returns the data files the delta adds to the buckets, by their file ids. */
-    private Map<Long, String> addedFiles(ChainEntry registered, TableBucket... buckets)
+    private Map<Long, String> addedFiles(RegisteredIndexDelta registered, TableBucket... buckets)
             throws IOException {
         Map<Long, String> added = new HashMap<>();
         for (TableBucket bucket : buckets) {

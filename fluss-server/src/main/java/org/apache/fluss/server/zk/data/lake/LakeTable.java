@@ -21,6 +21,7 @@ package org.apache.fluss.server.zk.data.lake;
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.IOUtils;
@@ -107,7 +108,7 @@ public class LakeTable {
     }
 
     @Nullable
-    private LakeSnapshotMetadata getLakeSnapshotMetadata(long snapshotId) {
+    LakeSnapshotMetadata getLakeSnapshotMetadata(long snapshotId) {
         if (lakeSnapshotMetadatas != null) {
             for (LakeSnapshotMetadata lakeSnapshotMetadata : lakeSnapshotMetadatas) {
                 if (lakeSnapshotMetadata.snapshotId == snapshotId) {
@@ -222,13 +223,36 @@ public class LakeTable {
         // will be null if we don't now the readable offsets for this snapshot
         @Nullable private final FsPath readableOffsetsFilePath;
 
+        // the position index delta that leads to this snapshot, for a table with deletion vectors;
+        // null for other tables
+        @Nullable private final LakeIndexRegistration indexRegistration;
+
         public LakeSnapshotMetadata(
                 long snapshotId,
                 FsPath tieredOffsetsFilePath,
                 @Nullable FsPath readableOffsetsFilePath) {
+            this(snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, null);
+        }
+
+        /**
+         * Creates the metadata of a snapshot, registered with the position index delta {@code
+         * indexRegistration} if it is not null.
+         */
+        public LakeSnapshotMetadata(
+                long snapshotId,
+                FsPath tieredOffsetsFilePath,
+                @Nullable FsPath readableOffsetsFilePath,
+                @Nullable LakeIndexRegistration indexRegistration) {
             this.snapshotId = snapshotId;
             this.tieredOffsetsFilePath = tieredOffsetsFilePath;
             this.readableOffsetsFilePath = readableOffsetsFilePath;
+            this.indexRegistration = indexRegistration;
+        }
+
+        /** Returns this snapshot registered with the position index delta {@code registration}. */
+        public LakeSnapshotMetadata withIndexRegistration(LakeIndexRegistration registration) {
+            return new LakeSnapshotMetadata(
+                    snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, registration);
         }
 
         public long getSnapshotId() {
@@ -241,6 +265,14 @@ public class LakeTable {
 
         public FsPath getReadableOffsetsFilePath() {
             return readableOffsetsFilePath;
+        }
+
+        /**
+         * Returns the position index delta that leads to this snapshot, or null if there is none.
+         */
+        @Nullable
+        public LakeIndexRegistration getIndexRegistration() {
+            return indexRegistration;
         }
 
         /**
@@ -282,12 +314,14 @@ public class LakeTable {
             LakeSnapshotMetadata that = (LakeSnapshotMetadata) o;
             return snapshotId == that.snapshotId
                     && Objects.equals(tieredOffsetsFilePath, that.tieredOffsetsFilePath)
-                    && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath);
+                    && Objects.equals(readableOffsetsFilePath, that.readableOffsetsFilePath)
+                    && Objects.equals(indexRegistration, that.indexRegistration);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath);
+            return Objects.hash(
+                    snapshotId, tieredOffsetsFilePath, readableOffsetsFilePath, indexRegistration);
         }
     }
 
