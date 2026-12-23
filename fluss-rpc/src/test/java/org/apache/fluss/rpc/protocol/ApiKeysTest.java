@@ -55,7 +55,7 @@ class ApiKeysTest {
 
     @Test
     void testCreateAndAlterTableVersions() {
-        assertThat(ApiKeys.CREATE_TABLE.highestSupportedVersion).isEqualTo((short) 1);
+        assertThat(ApiKeys.CREATE_TABLE.highestSupportedVersion).isEqualTo((short) 2);
         assertThat(ApiKeys.ALTER_TABLE.highestSupportedVersion).isEqualTo((short) 1);
     }
 

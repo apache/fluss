@@ -20,6 +20,7 @@ package org.apache.fluss.flink.utils;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.catalog.TestSchemaResolver;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.Schema.SequenceGroup;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -50,9 +51,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.flink.table.api.DataTypes.INT;
 import static org.apache.flink.table.api.DataTypes.VARBINARY;
 import static org.apache.flink.table.api.DataTypes.VARCHAR;
 import static org.apache.fluss.flink.FlinkConnectorOptions.BUCKET_KEY;
@@ -427,6 +430,122 @@ public class FlinkConversionsTest {
         customProperties.put(ConfigOptions.CLIENT_WRITER_BUFFER_MEMORY_SIZE.key(), "64mb");
         customProperties.put(ConfigOptions.CLIENT_WRITER_BATCH_TIMEOUT.key(), "32s");
         assertThat(flussTable.getCustomProperties()).containsExactlyEntriesOf(customProperties);
+    }
+
+    private static TableDescriptor toFlussTableWithOptions(Map<String, String> options) {
+        ResolvedSchema schema =
+                new ResolvedSchema(
+                        Arrays.asList(
+                                Column.physical("k", INT().notNull()),
+                                Column.physical("a", INT()),
+                                Column.physical("b", INT()),
+                                Column.physical("c", INT()),
+                                Column.physical("g1", INT()),
+                                Column.physical("g2", INT()),
+                                Column.physical("g3", INT())),
+                        Collections.emptyList(),
+                        UniqueConstraint.primaryKey("PK_k", Collections.singletonList("k")));
+        return toFlussTableWithOptions(schema, options);
+    }
+
+    @Test
+    void testSequenceGroupsRoundTrip() {
+        Map<String, String> options = new LinkedHashMap<>();
+        options.put("fields. g3 , g2 .sequence-group", " b , a ");
+        options.put("fields.g1.sequence-group", "c");
+        TableDescriptor table = toFlussTableWithOptions(options);
+        List<SequenceGroup> groups = table.getSchema().getSequenceGroups();
+        assertThat(FlinkConversions.parseSequenceGroups(Collections.emptyMap())).isEmpty();
+        assertThat(FlinkConversions.parseSequenceGroups(options)).containsExactlyElementsOf(groups);
+        assertThat(groups).hasSize(2);
+        assertThat(groups.get(0).getSequenceColumnNames()).containsExactly("g1");
+        assertThat(groups.get(1).getSequenceColumnNames()).containsExactly("g3", "g2");
+        assertThat(groups.get(1).getProtectedColumnNames()).containsExactly("b", "a");
+        assertThat(table.getCustomProperties()).isEmpty();
+
+        Map<String, String> normalized = toFlinkOptions(table);
+        assertThat(normalized)
+                .containsEntry("fields.g1.sequence-group", "c")
+                .containsEntry("fields.g3,g2.sequence-group", "b,a")
+                .doesNotContainKey("fields. g3 , g2 .sequence-group");
+        assertThat(toFlussTableWithOptions(normalized).getSchema().getSequenceGroups())
+                .isEqualTo(groups);
+    }
+
+    @Test
+    void testInvalidSequenceGroupOptions() {
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.parseSequenceGroups(
+                                        Collections.singletonMap("fields.g1.sequence-group", null)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("fields.g1.sequence-group")
+                .hasMessageContaining("protected columns");
+        assertThatThrownBy(
+                        () ->
+                                FlinkConversions.parseSequenceGroups(
+                                        Collections.singletonMap("fields.g1,.sequence-group", "a")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("sequence columns");
+        assertRejected(Collections.singletonMap("fields..sequence-group", "a"), "sequence columns");
+        assertRejected(
+                Collections.singletonMap("fields.g1,.sequence-group", "a"), "sequence columns");
+        assertRejected(
+                Collections.singletonMap("fields.g1.sequence-group", "a, ,b"), "protected columns");
+        Map<String, String> options = new HashMap<>();
+        options.put("fields.g1.sequence-group", "a");
+        options.put("fields. g1 .sequence-group", "b");
+        assertRejected(options, "g1");
+    }
+
+    private static void assertRejected(Map<String, String> options, String message) {
+        assertThatThrownBy(() -> toFlussTableWithOptions(options))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(message);
+    }
+
+    @Test
+    void testLegacyCustomPropertyDoesNotDeclareSequenceGroup() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder(toFlussTableWithOptions(Collections.emptyMap()))
+                        .customProperty("fields.g1.sequence-group", "a")
+                        .customProperty("fields.sequence-group", "custom")
+                        .build();
+        assertThat(toFlinkOptions(descriptor))
+                .containsEntry("fields.sequence-group", "custom")
+                .doesNotContainKey("fields.g1.sequence-group");
+    }
+
+    @Test
+    void testSequenceGroupWithAmbiguousColumnName() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                org.apache.fluss.metadata.Schema.newBuilder()
+                                        .column("k", DataTypes.INT())
+                                        .column("g", DataTypes.INT())
+                                        .column("a,b", DataTypes.INT())
+                                        .primaryKey("k")
+                                        .sequenceGroup("g", "a,b")
+                                        .build())
+                        .distributedBy(1, "k")
+                        .build();
+        assertThatThrownBy(() -> toFlinkOptions(descriptor))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("a,b");
+    }
+
+    private static Map<String, String> toFlinkOptions(TableDescriptor flussTable) {
+        TableInfo tableInfo =
+                TableInfo.of(
+                        TablePath.of("db", "t"),
+                        1L,
+                        1,
+                        flussTable.withBucketCount(1),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        0L,
+                        0L);
+        return FlinkConversions.toFlinkTable(tableInfo).getOptions();
     }
 
     @Test

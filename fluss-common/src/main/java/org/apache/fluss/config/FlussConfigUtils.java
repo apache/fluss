@@ -36,6 +36,8 @@ public class FlussConfigUtils {
 
     public static final Map<String, ConfigOption<?>> TABLE_OPTIONS;
     public static final Map<String, ConfigOption<?>> CLIENT_OPTIONS;
+    public static final String SEQUENCE_GROUP_OPTION_PREFIX = "fields.";
+    public static final String SEQUENCE_GROUP_OPTION_SUFFIX = ".sequence-group";
     public static final String TABLE_PREFIX = "table.";
     public static final String CLIENT_PREFIX = "client.";
     public static final String CLIENT_SECURITY_PREFIX = "client.security.";
@@ -68,6 +70,15 @@ public class FlussConfigUtils {
                         ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE.key(),
                         ConfigOptions.TABLE_STATISTICS_COLUMNS.key(),
                         ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED.key());
+    }
+
+    /** Returns whether the option declares a sequence group. */
+    public static boolean isSequenceGroupOption(String key) {
+        return key.length()
+                        >= SEQUENCE_GROUP_OPTION_PREFIX.length()
+                                + SEQUENCE_GROUP_OPTION_SUFFIX.length()
+                && key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX)
+                && key.endsWith(SEQUENCE_GROUP_OPTION_SUFFIX);
     }
 
     public static boolean isTableStorageConfig(String key) {

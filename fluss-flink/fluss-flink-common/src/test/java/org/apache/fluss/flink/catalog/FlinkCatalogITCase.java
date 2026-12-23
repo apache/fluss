@@ -384,6 +384,19 @@ abstract class FlinkCatalogITCase {
                     .isInstanceOf(CatalogException.class)
                     .hasMessageContaining("secondary-index.idx.");
         }
+
+        for (String change :
+                Arrays.asList(
+                        "set ('fields.ts.sequence-group' = 'b')",
+                        "reset ('fields.ts.sequence-group')")) {
+            assertThatThrownBy(
+                            () ->
+                                    tEnv.executeSql(
+                                            "alter table test_alter_table_append_only " + change))
+                    .rootCause()
+                    .isInstanceOf(CatalogException.class)
+                    .hasMessageContaining("fields.ts.sequence-group");
+        }
     }
 
     @Test

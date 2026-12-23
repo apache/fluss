@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
@@ -31,6 +32,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.server.entity.TablePropertyChanges;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
@@ -116,6 +118,34 @@ class MetadataManagerTest {
     @AfterEach
     void afterEach() {
         ZOO_KEEPER_EXTENSION.getCustomExtension().cleanupRoot();
+    }
+
+    @Test
+    void testAlterUnrelatedPropertyWithLegacySequenceGroupOption() {
+        String legacyKey = "fields.id.sequence-group";
+        // Simulate metadata persisted before the option was reserved.
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "legacy_options");
+        TableDescriptor legacy =
+                TableDescriptor.builder(TABLE_DESCRIPTOR)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .customProperty(legacyKey, "dt")
+                        .build();
+        metadataManager.createTable(path, remoteDataDir, legacy, null, false);
+        TablePropertyChanges.Builder changes = TablePropertyChanges.builder();
+        changes.setCustomProperty("owner", "new-owner");
+        metadataManager.alterTableProperties(
+                path,
+                Collections.emptyList(),
+                changes.build(),
+                false,
+                null,
+                (current, updated) -> {},
+                (current, updated) -> {},
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
+
+        assertThat(metadataManager.getTableRegistration(path).customProperties)
+                .containsEntry(legacyKey, "dt")
+                .containsEntry("owner", "new-owner");
     }
 
     @Test

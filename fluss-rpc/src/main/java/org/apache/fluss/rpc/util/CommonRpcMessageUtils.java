@@ -19,6 +19,7 @@ package org.apache.fluss.rpc.util;
 
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
@@ -53,6 +54,8 @@ import org.apache.fluss.security.acl.ResourceFilter;
 import org.apache.fluss.security.acl.ResourceType;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 
+import javax.annotation.Nullable;
+
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -66,18 +69,16 @@ import java.util.stream.Collectors;
  */
 public class CommonRpcMessageUtils {
 
-    /**
-     * Returns whether the request declares secondary indexes, leaving malformed JSON to the server.
-     */
-    public static boolean hasSecondaryIndexes(CreateTableRequest request) {
+    /** Returns the schema for version checks, leaving missing or malformed JSON to the server. */
+    @Nullable
+    public static Schema getCreateTableSchema(CreateTableRequest request) {
         if (!request.hasTableJson()) {
-            return false;
+            return null;
         }
         try {
-            TableDescriptor tableDescriptor = TableDescriptor.fromJsonBytes(request.getTableJson());
-            return !tableDescriptor.getSchema().getIndexes().isEmpty();
+            return TableDescriptor.fromJsonBytes(request.getTableJson()).getSchema();
         } catch (RuntimeException ignored) {
-            return false;
+            return null;
         }
     }
 

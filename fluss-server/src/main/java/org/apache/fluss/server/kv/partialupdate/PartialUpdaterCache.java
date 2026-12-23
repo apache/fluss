@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.Schema;
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
 
+import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.time.Duration;
@@ -45,15 +46,27 @@ public class PartialUpdaterCache {
                         .build();
     }
 
-    // TODO: extend to tableId and schemaId when the cache is shared across all tables
+    /**
+     * Returns the cached updater for the schema and target columns, creating it if necessary.
+     *
+     * @param targetColumns the column indexes to update, or {@code null} for a full-row write
+     */
     public PartialUpdater getOrCreatePartialUpdater(
-            KvFormat kvFormat, short schemaId, Schema schema, int[] targetColumns) {
+            KvFormat kvFormat,
+            short schemaId,
+            Schema schema,
+            @Nullable int[] targetColumns,
+            boolean enforceSequenceGroups) {
+        // TODO: extend to tableId and schemaId when the cache is shared across all tables
         return rowPartialUpdaters.get(
-                getPartialUpdaterKey(targetColumns, schemaId),
-                k -> new PartialUpdater(kvFormat, schemaId, schema, targetColumns));
+                getPartialUpdaterKey(targetColumns, schemaId, enforceSequenceGroups),
+                k ->
+                        new PartialUpdater(
+                                kvFormat, schemaId, schema, targetColumns, enforceSequenceGroups));
     }
 
-    private String getPartialUpdaterKey(int[] targetColumns, int schemaId) {
-        return schemaId + "_" + Arrays.toString(targetColumns);
+    private String getPartialUpdaterKey(
+            @Nullable int[] targetColumns, int schemaId, boolean enforceSequenceGroups) {
+        return schemaId + "_" + enforceSequenceGroups + "_" + Arrays.toString(targetColumns);
     }
 }

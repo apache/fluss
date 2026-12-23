@@ -2527,4 +2527,98 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
      * version. The Flink 2.3-specific subclass overrides it to actually flip the option off.
      */
     protected void disableSinkRequireOnConflict() {}
+
+    @Test
+    void testSequenceGroupFullAndPartialWrites() throws Exception {
+        disableSinkRequireOnConflict();
+        String table = tableNames.tableName("sequence_groups");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + table
+                        + " (k INT NOT NULL PRIMARY KEY NOT ENFORCED, pay_status STRING, pay_time BIGINT,"
+                        + " ship_status STRING, ship_time BIGINT) WITH ("
+                        + "'fields.pay_time.sequence-group' = 'pay_status',"
+                        + "'fields.ship_time.sequence-group' = 'ship_status')");
+        try (CloseableIterator<Row> ddl = tEnv.executeSql("SHOW CREATE TABLE " + table).collect()) {
+            assertThat(ddl.next().getField(0).toString())
+                    .contains(
+                            "'fields.pay_time.sequence-group' = 'pay_status'",
+                            "'fields.ship_time.sequence-group' = 'ship_status'");
+        }
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        "INSERT INTO "
+                                                + table
+                                                + " (k, pay_status) VALUES (1, 'paid')"))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("sequence group");
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        "INSERT INTO " + table + " (k, pay_time) VALUES (1, 100)"))
+                .isInstanceOf(ValidationException.class)
+                .hasMessageContaining("sequence group");
+
+        String insert = "INSERT INTO " + table;
+        String select = "SELECT * FROM " + table;
+        tEnv.executeSql(
+                        insert
+                                + " VALUES (1, 'ignored', CAST(NULL AS BIGINT), 'ignored', CAST(NULL AS BIGINT))")
+                .await();
+        try (CloseableIterator<Row> rows = tBatchEnv.executeSql(select).collect()) {
+            assertThat(rows.hasNext()).isFalse();
+        }
+
+        tEnv.executeSql(insert + " VALUES (1, 'pending', 100, 'packed', 100)").await();
+        try (CloseableIterator<Row> changes =
+                tEnv.executeSql(select + " /*+ OPTIONS('scan.startup.mode' = 'earliest') */")
+                        .collect()) {
+            assertResultsIgnoreOrder(
+                    changes, Collections.singletonList("+I[1, pending, 100, packed, 100]"), false);
+
+            tEnv.executeSql(insert + " VALUES (1, 'paid', 200, 'stale', 99)").await();
+            assertResultsIgnoreOrder(
+                    changes,
+                    Arrays.asList(
+                            "-U[1, pending, 100, packed, 100]", "+U[1, paid, 200, packed, 100]"),
+                    false);
+            tEnv.executeSql(insert + " VALUES (1, 'stale', 199, 'shipped', 300)").await();
+            assertResultsIgnoreOrder(
+                    changes,
+                    Arrays.asList(
+                            "-U[1, paid, 200, packed, 100]", "+U[1, paid, 200, shipped, 300]"),
+                    false);
+
+            String pay = insert + " (k, pay_status, pay_time) VALUES ";
+            tEnv.executeSql(pay + "(1, 'refunded', 201)").await();
+            assertResultsIgnoreOrder(
+                    changes,
+                    Arrays.asList(
+                            "-U[1, paid, 200, shipped, 300]", "+U[1, refunded, 201, shipped, 300]"),
+                    false);
+            tEnv.executeSql(pay + "(1, 'stale', 200)").await();
+            tEnv.executeSql(insert + " (k, ship_status, ship_time) VALUES (1, 'delivered', 301)")
+                    .await();
+            assertResultsIgnoreOrder(
+                    changes,
+                    Arrays.asList(
+                            "-U[1, refunded, 201, shipped, 300]",
+                            "+U[1, refunded, 201, delivered, 301]"),
+                    false);
+        }
+
+        // Groups keep arbitrating across ADD COLUMN: stale sequences are rejected while the newly
+        // added ungrouped column accepts its incoming value.
+        tEnv.executeSql("ALTER TABLE " + table + " ADD (extra STRING)");
+        assertResultsIgnoreOrder(
+                tBatchEnv.executeSql(select).collect(),
+                Collections.singletonList("+I[1, refunded, 201, delivered, 301, null]"),
+                true);
+        tEnv.executeSql(insert + " VALUES (1, 'stale', 200, 'stale', 300, 'x')").await();
+        assertResultsIgnoreOrder(
+                tBatchEnv.executeSql(select).collect(),
+                Collections.singletonList("+I[1, refunded, 201, delivered, 301, x]"),
+                true);
+    }
 }

@@ -24,12 +24,15 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link SchemaJsonSerde}. */
 public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
@@ -154,6 +157,10 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                         Schema.fromJsonBytes(SCHEMA_JSON_0.getBytes(StandardCharsets.UTF_8))
                                 .getIndexes())
                 .isEmpty();
+        assertThat(
+                        Schema.fromJsonBytes(SCHEMA_JSON_0.getBytes(StandardCharsets.UTF_8))
+                                .getSequenceGroups())
+                .isEmpty();
         assertThat(new String(SCHEMA_0.toJsonBytes(), StandardCharsets.UTF_8))
                 .isEqualTo(SCHEMA_JSON_0);
     }
@@ -207,6 +214,50 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                         .build();
         byte[] json = JsonSerdeUtils.writeValueAsBytes(schema, SchemaJsonSerde.INSTANCE);
         assertEquals(JsonSerdeUtils.readValue(json, SchemaJsonSerde.INSTANCE), schema);
+    }
+
+    @Test
+    void testSequenceGroupsRoundTrip() {
+        String[] protectedColumns = {"c", "b"};
+        Schema schema =
+                Schema.newBuilder()
+                        .fromSchema(SCHEMA_1)
+                        .column("ts", DataTypes.INT())
+                        .column("x", DataTypes.INT())
+                        .column("y", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .sequenceGroup("ts", protectedColumns)
+                        .sequenceGroup(Arrays.asList("y", "x"), Collections.singletonList("v"))
+                        .build();
+        protectedColumns[0] = "changed";
+        Schema restored = Schema.fromJsonBytes(schema.toJsonBytes());
+        assertThat(restored).isEqualTo(schema);
+        assertThat(restored.getSequenceGroups().get(0).getProtectedColumnNames())
+                .containsExactly("c", "b");
+        assertThat(restored.getSequenceGroups().get(1).getSequenceColumnNames())
+                .containsExactly("y", "x");
+    }
+
+    @ParameterizedTest
+    @CsvSource(
+            delimiter = '|',
+            value = {
+                "{} | sequence_groups",
+                "[null] | sequence_groups",
+                "[{}] | sequence_column_names",
+                "[{\"sequence_column_names\":null}] | sequence_column_names",
+                "[{\"sequence_column_names\":1}] | sequence_column_names",
+                "[{\"sequence_column_names\":[1]}] | sequence_column_names",
+                "[{\"sequence_column_names\":[\"b\"]}] | protected_column_names",
+                "[{\"sequence_column_names\":[\"b\"],\"protected_column_names\":null}] | protected_column_names",
+                "[{\"sequence_column_names\":[\"b\"],\"protected_column_names\":1}] | protected_column_names",
+                "[{\"sequence_column_names\":[\"b\"],\"protected_column_names\":[1]}] | protected_column_names"
+            })
+    void testMalformedSequenceGroups(String groups, String field) {
+        String json = "{\"columns\":[],\"sequence_groups\":" + groups + "}";
+        assertThatThrownBy(() -> Schema.fromJsonBytes(json.getBytes(StandardCharsets.UTF_8)))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(field);
     }
 
     @Test

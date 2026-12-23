@@ -19,6 +19,7 @@ package org.apache.fluss.flink.utils;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOption;
+import org.apache.fluss.config.FlussConfigUtils;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.Password;
 import org.apache.fluss.flink.adapter.CatalogMaterializedTableAdapter;
@@ -139,6 +140,7 @@ public class FlinkConversions {
 
         Schema schema = tableInfo.getSchema();
         SecondaryIndexOptions.write(schema, newOptions);
+        SequenceGroupOptions.write(schema, newOptions);
 
         // convert aggregation functions to flink options
         for (Schema.Column column : schema.getColumns()) {
@@ -147,6 +149,7 @@ public class FlinkConversions {
                         column.getName(), column.getAggFunction().get(), newOptions);
             }
         }
+
         List<String> physicalColumns = schema.getColumnNames();
         int columnCount =
                 physicalColumns.size()
@@ -264,6 +267,8 @@ public class FlinkConversions {
                 }
             }
         }
+
+        SequenceGroupOptions.addToSchema(catalogBaseTable.getOptions(), schemBuilder);
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
         if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {
@@ -811,6 +816,19 @@ public class FlinkConversions {
     }
 
     /**
+     * Parses the sequence groups declared in the table options. The key lists the sequence columns
+     * ordering the group and the value lists the columns it protects:
+     *
+     * <pre>
+     * 'fields.g1.sequence-group' = 'a,b'
+     * 'fields.g2,g3.sequence-group' = 'c'
+     * </pre>
+     */
+    public static List<Schema.SequenceGroup> parseSequenceGroups(Map<String, String> options) {
+        return SequenceGroupOptions.parse(options);
+    }
+
+    /**
      * Add a column to the schema builder with optional aggregation function.
      *
      * @param schemaBuilder the schema builder
@@ -852,6 +870,7 @@ public class FlinkConversions {
         // properties.
         customProperties.remove(BUCKET_KEY.key());
         customProperties.remove(BUCKET_NUMBER.key());
+        customProperties.keySet().removeIf(FlussConfigUtils::isSequenceGroupOption);
         return customProperties;
     }
 }

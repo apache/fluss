@@ -22,11 +22,13 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
+import org.apache.flink.table.runtime.connector.sink.SinkRuntimeProviderContext;
 import org.apache.flink.table.types.logical.IntType;
 import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
@@ -34,6 +36,7 @@ import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -101,6 +104,27 @@ class FlinkTableSinkTest {
                 .hasMessageContaining("client.writer.enable-idempotence");
     }
 
+    @Test
+    void testSequenceGroupPartialUpdateValidationAndCopy() {
+        Schema.SequenceGroup group =
+                new Schema.SequenceGroup(
+                        Arrays.asList("major", "minor"), Collections.singletonList("value"));
+        DynamicTableSink copy =
+                createPkTableSink(false, false, null, new Configuration(), group).copy();
+
+        for (int[][] split : new int[][][] {{{0}, {1}}, {{0}, {1}, {2}}, {{0}, {2}, {3}}}) {
+            assertThatThrownBy(
+                            () ->
+                                    copy.getSinkRuntimeProvider(
+                                            new SinkRuntimeProviderContext(false, split)))
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessageContaining("sequence group");
+        }
+        copy.getSinkRuntimeProvider(
+                new SinkRuntimeProviderContext(false, new int[][] {{0}, {1}, {2}, {3}}));
+        copy.getSinkRuntimeProvider(new SinkRuntimeProviderContext(false, new int[][] {{0}, {4}}));
+    }
+
     private static FlinkTableSink createPkTableSink(
             boolean sinkIgnoreDelete, boolean enableRetract) {
         return createPkTableSink(sinkIgnoreDelete, enableRetract, MergeEngineType.AGGREGATION);
@@ -115,13 +139,20 @@ class FlinkTableSinkTest {
             boolean sinkIgnoreDelete,
             boolean enableRetract,
             MergeEngineType mergeEngine,
-            Configuration flussConfig) {
+            Configuration flussConfig,
+            Schema.SequenceGroup... sequenceGroups) {
         return new FlinkTableSink(
                 TablePath.of("test_db", "test_table"),
                 flussConfig,
                 RowType.of(
-                        new LogicalType[] {new IntType(), new IntType(), new IntType()},
-                        new String[] {"id", "value", "other"}),
+                        new LogicalType[] {
+                            new IntType(),
+                            new IntType(),
+                            new IntType(),
+                            new IntType(),
+                            new IntType()
+                        },
+                        new String[] {"id", "value", "major", "minor", "other"}),
                 new int[] {0}, // primary key on first column
                 Collections.emptyList(),
                 true, // streaming
@@ -133,6 +164,7 @@ class FlinkTableSinkTest {
                 new ArrayList<>(),
                 DistributionMode.BUCKET,
                 null, // producerId
-                enableRetract);
+                enableRetract,
+                Arrays.asList(sequenceGroups));
     }
 }
