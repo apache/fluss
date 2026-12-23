@@ -254,6 +254,18 @@ INSERT INTO fluss_order_with_lake VALUES
 SELECT SUM(total_price) AS total_revenue FROM fluss_order_with_lake;
 ```
 
+## Aggregation Pushdown
+
+A `COUNT(*)` over a whole Log Table or Primary Key Table is answered from the row count that the Fluss servers maintain, without scanning any records:
+
+```sql title="Spark SQL"
+SELECT COUNT(*) FROM log_table;
+```
+
+:::note
+The row count is only used when it matches what the query reads. Queries with a `WHERE` clause or `GROUP BY`, [time-range reads](#time-range-batch-read), [lake-enabled tables](#lake-enabled-tables-union-read), [read optimized mode](#read-optimized-mode), and Primary Key Tables with `'table.changelog.image' = 'WAL'` or `table.kv.ttl` scan the table as before.
+:::
+
 ## Time-Range Batch Read
 
 A time-range batch read returns the data written to Fluss within a `[start, end)` time window (left-closed, right-open on the commit timestamp). This is the building block for incremental pipelines, e.g. an hourly job that reads only the rows written in the past hour.
