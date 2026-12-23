@@ -16,7 +16,7 @@ Complete API reference for the Fluss Rust client.
 | `writer_enable_idempotence` | `bool` | `true` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. |
 | `writer_max_inflight_requests_per_bucket` | `usize` | `5` | Maximum concurrent requests per bucket for idempotent writes. |
 | `writer_retry_backoff_ms` | `u64` | `100` | Initial delay in ms before retrying a batch rejected with a retriable error. |
-| `writer_retry_max_backoff_ms` | `u64` | `1000` | Upper bound in ms for exponential retry backoff. |
+| `writer_retry_max_backoff_ms` | `u64` | `1000` | Exponential backoff cap in ms **before** ±20% jitter. With the default cap of 1,000 ms, the actual delay can approach 1,200 ms. |
 | `writer_buffer_memory_size` | `usize` | `67108864` | Write buffer in bytes shared across the connection (64 MiB). Must fit at least one batch. |
 | `writer_buffer_wait_timeout_ms` | `u64` | `u64::MAX` | Maximum wait for free buffer space in ms. Zero fails immediately if full. |
 | `writer_batch_size`                   | `i32`           | `2097152` (2 MB)   | Batch size for writes in bytes. Upper bound when dynamic sizing is on; fixed batch size when off. |

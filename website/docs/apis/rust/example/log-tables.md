@@ -97,7 +97,13 @@ for record in records {
 
 Instead of starting at `EARLIEST_OFFSET` on every run, subscribe with the same group
 ID and bucket each time. Disable periodic commits to save the next offset only after
-`process_all` succeeds:
+`process_all` succeeds.
+
+Use `std::result::Result<(), Box<dyn std::error::Error>>` as the enclosing function's
+return type. Unlike the [quickstart](./index.md), this example uses `?` with both
+scanner errors and `OffsetCommitError` from `commit_sync()`. If adapting the
+quickstart, end `main` with `conn.close(Duration::from_secs(5)).await?;` followed
+by `Ok(())`.
 
 ```rust
 let mut group = fluss::client::ConsumerGroupOptions::new("events-reader");
@@ -117,18 +123,19 @@ scanner.close().await?;
 
 This loop stops after one nonempty poll. On the first run, bucket 0 starts at the
 earliest retained record. Run it again with `events-reader` to resume at the next
-offset. See [Consumer Groups](./consumer-groups.md) for continuous processing,
-partial commits and automatic commits.
+offset. The [restart example in Consumer Groups](./consumer-groups.md#resuming-from-committed-offsets)
+creates a new scanner and prints the first offset it reads.
 
 ### Choosing a Start Position
 
-**Subscribe from special offsets:**
+Choose one of the following subscriptions before polling.
+
+**Earliest or explicit offset:**
 
 ```rust
-use fluss::client::EARLIEST_OFFSET;
-
-log_scanner.subscribe(0, EARLIEST_OFFSET).await?;  // from earliest
-log_scanner.subscribe(0, 42).await?;                // from specific offset
+log_scanner.subscribe(0, EARLIEST_OFFSET).await?;
+// Or start at a specific retained offset:
+// log_scanner.subscribe(0, 42).await?;
 ```
 
 **Subscribe from latest offset (only new records):**
@@ -158,21 +165,19 @@ for bucket_id in 0..num_buckets {
 ```rust
 use std::collections::HashMap;
 
-let mut bucket_offsets = HashMap::new();
-bucket_offsets.insert(0, 0i64);
-bucket_offsets.insert(1, 100i64);
+let bucket_offsets: HashMap<_, _> = (0..table.get_table_info().get_num_buckets())
+    .map(|bucket_id| (bucket_id, EARLIEST_OFFSET))
+    .collect();
 log_scanner.subscribe_buckets(&bucket_offsets).await?;
 ```
 
 **Unsubscribe from a bucket:**
 
 ```rust
-// Non-partitioned tables
-log_scanner.unsubscribe(bucket_id).await?;
-
-// Partitioned tables
-log_scanner.unsubscribe_partition(partition_id, bucket_id).await?;
+log_scanner.unsubscribe(0).await?;
 ```
+
+For a partitioned table, use the [partition ID and bucket ID](./partitioned-tables.md#reading-from-partitioned-log-tables).
 
 ## Reading After a Schema Change
 
@@ -250,11 +255,9 @@ batches. The application owns these offsets independently of consumer groups.
 
 ```rust
 use fluss::client::FollowLogEvent;
-use fluss::metadata::TableBucket;
-use std::collections::HashMap;
 
-let bucket = TableBucket::new(table.get_table_info().table_id, 0);
-let mut reader = table.new_scan().create_follow_log_reader(HashMap::from([(bucket, 50)]))?;
+let bucket = fluss::metadata::TableBucket::new(table.get_table_info().table_id, 0);
+let mut reader = table.new_scan().create_follow_log_reader([(bucket, 50)].into())?;
 while let Some(event) = reader.next_event().await? {
     match event {
         FollowLogEvent::Data { batches, next_offsets } => {
@@ -306,7 +309,7 @@ instead of subscribing. It issues one request; poll it with `next_batch` until
 it returns `None`.
 
 ```rust
-let bucket = TableBucket::new(table.get_table_info().table_id, 0);
+let bucket = fluss::metadata::TableBucket::new(table.get_table_info().table_id, 0);
 let mut scanner = table.new_scan().limit(10)?.create_bucket_batch_scanner(bucket)?;
 
 while let Some(batch) = scanner.next_batch().await? {

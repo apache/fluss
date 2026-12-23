@@ -38,11 +38,30 @@ await writer.flush()
 # Per-record acknowledgment
 handle = writer.append({"id": 3, "name": "Charlie", "score": 91.0})
 await handle.wait()
+```
 
-# Bulk writes
-writer.write_arrow(pa_table)          # PyArrow Table
-writer.write_arrow_batch(record_batch) # PyArrow RecordBatch
-writer.write_pandas(df)                # Pandas DataFrame
+### Bulk Writes
+
+Use `table.arrow_schema` so Arrow preserves the table's `INT` and `FLOAT` column
+types. Each call below appends different rows.
+
+```python
+import pandas as pd
+
+pa_table = pa.Table.from_pydict(
+    {"id": [4, 5], "name": ["Diana", "Evan"], "score": [93.5, 88.0]},
+    schema=table.arrow_schema,
+)
+writer.write_arrow(pa_table)
+
+record_batch = pa.RecordBatch.from_pydict(
+    {"id": [6, 7], "name": ["Fiona", "George"], "score": [92.0, 89.5]},
+    schema=table.arrow_schema,
+)
+await writer.write_arrow_batch(record_batch).wait()
+
+df = pd.DataFrame({"id": [8, 9], "name": ["Hana", "Ivan"], "score": [96.0, 90.5]})
+writer.write_pandas(df)
 await writer.flush()
 ```
 
@@ -69,9 +88,11 @@ arrow_table = await scanner.to_arrow()
 df = arrow_table.to_pandas()
 ```
 
-If you only need a DataFrame, use `await scanner.to_pandas()` **instead** of
-`to_arrow()`. Both calls read from the scanner's current position. Calling them
-in sequence does not read the same rows twice.
+If you only need a DataFrame, use `await scanner.to_pandas()` instead of
+`await scanner.to_arrow()`. Both calls unsubscribe each bucket as it finishes.
+Calling `await scanner.to_pandas()` after `await scanner.to_arrow()` on the same
+scanner raises `No buckets subscribed` unless you subscribe again. To convert
+the rows you already read, use `arrow_table.to_pandas()` as shown above.
 
 ### Continuous Polling
 
@@ -152,7 +173,8 @@ Do not poll or change subscriptions on this scanner while the reader is active.
 
 ### Unsubscribing
 
-To stop consuming from a bucket, use `unsubscribe()`:
+During [continuous polling](#continuous-polling), call `unsubscribe()` on the active
+scanner to stop reading a bucket:
 
 ```python
 scanner.unsubscribe(bucket_id=0)

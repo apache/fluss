@@ -11,7 +11,7 @@ Fluss has a rich set of features and native data types available to users. The f
 
 These data operations are available under TableAppend, TableScan, TableUpsert and TableLookup interfaces.
 
-| Table Type   | Operations                 | [Java Client](./java/index.md)      | Rust Client | Python Client | C++ Client |
+| Table Type   | Operations                 | [Java Client](./java/index.md) | [Rust Client](./rust/api-reference.md) | [Python Client](./python/api-reference.md) | [C++ Client](./cpp/api-reference.md) |
 |--------------|----------------------------|-------------------------------------|-------------|---------------|------------|
 | Log          | Append                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Log          | Typed Append               | ✔️                                  |             |               |            |
@@ -45,7 +45,7 @@ For more details, see [Table Overview](../table-design/overview.mdx).
 
 Client support for Fluss data types are as follows:
 
-| DataType                                                          | [Java Client](./java/index.md)      | Rust Client | Python Client | C++ Client |
+| DataType                                                          | [Java Client](./java/index.md) | [Rust Client](./rust/data-types.md) | [Python Client](./python/data-types.md) | [C++ Client](./cpp/data-types.md) |
 |-------------------------------------------------------------------|-------------------------------------|-------------|---------------|------------|
 | BOOLEAN                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | TINYINT                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
@@ -78,7 +78,7 @@ For more details, see [Data Types](../table-design/data-types.md).
 
 Admin operations are available under FlussAdmin interface.
 
-| Entity    | Operations             | [Java Client](./java/index.md)      | Rust Client | Python Client | C++ Client |
+| Entity    | Operations             | [Java Client](./java/index.md) | [Rust Client](./rust/example/admin-operations.md) | [Python Client](./python/example/admin-operations.md) | [C++ Client](./cpp/example/admin-operations.md) |
 |-----------|------------------------|-------------------------------------|-------------|---------------|------------|
 | Database  | CreateDatabase         | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Database  | DropDatabase           | ✔️                                  | ✔️          | ✔️            | ✔️         |
@@ -124,7 +124,7 @@ Admin operations are available under FlussAdmin interface.
 
 ## Data Lake Formats
 
-| Format  | [Java Client](./java/index.md) | Rust Client | Python Client | C++ Client |
+| Format  | [Java Client](./java/index.md) | [Rust Client](./rust/api-reference.md) | [Python Client](./python/api-reference.md) | [C++ Client](./cpp/api-reference.md) |
 |---------|-------------------------------------|-------------|---------------|------------|
 | Iceberg | ✔️                                  |             |               |            |
 | Lance   | ✔️                                  | ✔️          |               |            |

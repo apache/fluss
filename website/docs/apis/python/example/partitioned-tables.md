@@ -69,16 +69,29 @@ if starts:
     print(await scanner.to_pandas())
 ```
 
-To read just one bucket instead, use
-`scanner.subscribe_partition(partition_id, bucket_id, fluss.EARLIEST_OFFSET)`.
-
 ### Unsubscribing
 
-To stop consuming from a specific partition bucket, use `unsubscribe_partition()`:
+The one-shot `to_pandas()` call above removes completed subscriptions. To stop
+reading one partition bucket while keeping the others active, start a continuous
+scan with the same `starts` mapping. This example unsubscribes one pair after the
+first nonempty poll.
 
 ```python
-scanner.unsubscribe_partition(partition_id, bucket_id)
+if starts:
+    scanner = await table.new_scan().create_record_batch_log_scanner()
+    scanner.subscribe_partition_buckets(starts)
+    partition_id, bucket_id = next(iter(starts))
+    while True:
+        batch = await scanner.poll_arrow(timeout_ms=5000)
+        if batch.num_rows:
+            print(batch)
+            scanner.unsubscribe_partition(partition_id, bucket_id)
+            break
 ```
+
+Continue polling the same scanner for any remaining buckets. To subscribe to just
+one pair on a fresh scanner, use
+`scanner.subscribe_partition(partition_id, bucket_id, fluss.EARLIEST_OFFSET)`.
 
 ## Partitioned Primary Key Tables
 

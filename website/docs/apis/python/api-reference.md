@@ -17,7 +17,7 @@ Complete API reference for the Fluss Python client.
 | `writer_enable_idempotence` | `writer.enable-idempotence` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. Default: `true`. |
 | `writer_max_inflight_requests_per_bucket` | `writer.max-inflight-requests-per-bucket` | Maximum concurrent requests per bucket for idempotent writes. Default: `5`. |
 | `writer_retry_backoff_ms` | `writer.retry-backoff-ms` | Initial delay in ms before retrying a batch rejected with a retriable error. Default: `100`. |
-| `writer_retry_max_backoff_ms` | `writer.retry-max-backoff-ms` | Upper bound in ms for exponential retry backoff. Default: `1000`. |
+| `writer_retry_max_backoff_ms` | `writer.retry-max-backoff-ms` | Exponential backoff cap in ms **before** ±20% jitter. With the default cap of 1,000 ms, the actual delay can approach 1,200 ms. |
 | `writer_buffer_memory_size` | `writer.buffer.memory-size` | Write buffer in bytes shared across the connection (64 MiB). Must fit at least one batch. Default: `67108864`. |
 | `writer_buffer_wait_timeout_ms` | `writer.buffer.wait-timeout-ms` | Maximum wait for free buffer space in ms. Zero fails immediately if full. Default: unlimited. |
 | `writer_batch_size`                   | `writer.batch-size`                   | Get/set write batch size in bytes. Upper bound when dynamic sizing is on; fixed batch size when off |

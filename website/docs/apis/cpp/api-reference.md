@@ -19,12 +19,12 @@ Complete API reference for the Fluss C++ client.
 |---------------------------------------|---------------|----------------------|------------------------------------------------------------------------------------------|
 | `bootstrap_servers`                   | `std::string` | `"127.0.0.1:9123"`   | Coordinator server address                                                               |
 | `writer_request_max_size`             | `int32_t`     | `10485760` (10 MB)   | Maximum request size in bytes                                                            |
-| `writer_acks`                         | `std::string` | `"all"`              | Acknowledgment setting (`"all"`, `"0"`, `"1"`, or `"-1"`)                                |
+| `writer_acks`                         | `std::string` | `"all"`              | Idempotent writes (the default) require `"all"` or `"-1"`. Disable idempotence to use `"0"` or `"1"`. |
 | `writer_retries`                      | `int32_t`     | `INT32_MAX`          | Number of retries on failure                                                             |
 | `writer_enable_idempotence` | `bool` | `true` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. |
 | `writer_max_inflight_requests_per_bucket` | `size_t` | `5` | Maximum concurrent requests per bucket for idempotent writes. |
 | `writer_retry_backoff_ms` | `uint64_t` | `100` | Initial delay in ms before retrying a batch rejected with a retriable error. |
-| `writer_retry_max_backoff_ms` | `uint64_t` | `1000` | Upper bound in ms for exponential retry backoff. |
+| `writer_retry_max_backoff_ms` | `uint64_t` | `1000` | Exponential backoff cap in ms **before** ±20% jitter. With the default cap of 1,000 ms, the actual delay can approach 1,200 ms. |
 | `writer_batch_size`                   | `int32_t`     | `2097152` (2 MB)     | Batch size for writes in bytes. Upper bound when dynamic sizing is on; fixed batch size when off |
 | `writer_dynamic_batch_size_enabled`   | `bool`        | `true`               | Enable per-table dynamic batch sizing: target grows 10% above 80% fill, shrinks 5% below 50% |
 | `writer_dynamic_batch_size_min`       | `int32_t`     | `262144` (256 KB)    | Lower bound for the dynamic batch size estimator (ignored when disabled)                 |
@@ -313,7 +313,9 @@ retry in application logic outside the callback.
 ### Write guarantees and recovery
 
 A callback reports the result after the SDK's internal retries, under the configured
-acknowledgment policy. For example, `writer_acks = "0"` does not wait for a server acknowledgment.
+acknowledgment policy. For log appends, `writer_acks = "0"` lets the leader
+respond after the local append without waiting for replication. The SDK still
+waits for the RPC response before reporting success.
 A failed write may already have reached the server. Neither the error nor `IsRetriable()`
 guarantees that resubmission is safe. A new `Append` is a new write even with SDK idempotence.
 To retry, retain the input, capture an operation ID by value, and deduplicate by that ID.

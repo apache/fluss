@@ -28,7 +28,7 @@ admin.create_table(&table_path, &table_descriptor, true).await?;
 ## Upserting Records
 
 ```rust
-use fluss::row::{GenericRow, InternalRow};
+use fluss::row::GenericRow;
 
 let table = conn.get_table(&table_path).await?;
 let table_upsert = table.new_upsert()?;
@@ -71,10 +71,11 @@ upsert_writer.flush().await?;
 
 ## Partial Updates
 
-Update only specific columns while preserving others.
+Update only specific columns while preserving others. Select the columns by
+index as shown below, or replace the first line with
+`let partial_upsert = table_upsert.partial_update_with_column_names(&["id", "age"])?;`.
 
 ```rust
-// By column indices
 let partial_upsert = table_upsert.partial_update(Some(vec![0, 2]))?;
 let partial_writer = partial_upsert.create_writer()?;
 
@@ -85,10 +86,6 @@ row.set_field(2, 27i64);   // age (will be updated)
 
 partial_writer.upsert(&row)?;
 partial_writer.flush().await?;
-
-// By column names
-let partial_upsert = table_upsert.partial_update_with_column_names(&["id", "age"])?;
-let partial_writer = partial_upsert.create_writer()?;
 ```
 
 ## Using Auto-Increment Columns
@@ -99,6 +96,8 @@ Create a partial-update writer that omits `uid_int`. A full-row writer is reject
 even if you intend to pass a null value.
 
 ```rust
+use fluss::row::DataGetters;
+
 let schema = Schema::builder()
     .column("uid", DataTypes::string())
     .column("region", DataTypes::string())
@@ -109,9 +108,9 @@ let schema = Schema::builder()
 let path = TablePath::new("fluss", "user_ids");
 let descriptor = TableDescriptor::builder().schema(schema).build()?;
 admin.create_table(&path, &descriptor, false).await?;
-let table = conn.get_table(&path).await?;
+let user_ids_table = conn.get_table(&path).await?;
 
-let writer = table.new_upsert()?
+let writer = user_ids_table.new_upsert()?
     .partial_update_with_column_names(&["uid", "region"])?
     .create_writer()?;
 let mut row = GenericRow::new(3);
@@ -121,7 +120,7 @@ writer.upsert(&row)?.await?;
 
 let mut key = GenericRow::new(1);
 key.set_field(0, "alice");
-let lookuper = table.new_lookup()?.create_lookuper()?;
+let lookuper = user_ids_table.new_lookup()?.create_lookuper()?;
 let result = lookuper.lookup(&key).await?;
 if let Some(row) = result.get_single_row()? {
     println!("uid_int={}", row.get_long(2)?);
@@ -131,6 +130,8 @@ if let Some(row) = result.get_single_row()? {
 See the [complete example](https://github.com/apache/fluss/blob/main/fluss-rust/crates/examples/src/example_auto_increment_table.rs) for multiple keys.
 
 ## Looking Up Records
+
+Look up the integer key `1` in the original `users` table.
 
 ```rust
 let lookuper = table.new_lookup()?.create_lookuper()?;
@@ -172,7 +173,7 @@ to stream CDC events. Each `ScanRecord` carries a `ChangeType`:
 
 ```rust
 use fluss::client::EARLIEST_OFFSET;
-use fluss::row::DataGetters;
+use fluss::row::DataGetters as _;
 use std::time::Duration;
 
 let table = conn.get_table(&table_path).await?;
