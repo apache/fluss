@@ -17,8 +17,9 @@
 
 package org.apache.fluss.spark.utils
 
+import org.apache.fluss.metadata.LogFormat
 import org.apache.fluss.predicate.{CompoundPredicate, LeafPredicate, Predicate => FlussPredicate, PredicateBuilder}
-import org.apache.fluss.row.{BinaryString, Decimal, TimestampLtz, TimestampNtz}
+import org.apache.fluss.row.{BinaryString, Decimal, GenericRow, TimestampLtz, TimestampNtz}
 import org.apache.fluss.types.{DataField, DataType => FlussDataType, DataTypes, RowType}
 
 import org.apache.spark.sql.connector.expressions.{Expression, Expressions, Literal, NamedReference}
@@ -211,6 +212,26 @@ class SparkPredicateConverterTest extends AnyFunSuite {
     val predicate = convert(pred("=", ref("tsLtz"), lit(JLong.valueOf(micros), TimestampType)))
     val expected = new PredicateBuilder(rowType).equal(8, TimestampLtz.fromEpochMicros(micros))
     assertThat(predicate).isEqualTo(expected)
+  }
+
+  test("second precision follows the storage format on both sides of the epoch") {
+    val schema = rowTypeOf("ts" -> DataTypes.TIMESTAMP(0))
+    val arrow = new SparkPredicateConverter(schema, Some(LogFormat.ARROW))
+    val compact = new SparkPredicateConverter(schema, Some(LogFormat.COMPACTED))
+    val equalsZero = pred("=", ref("ts"), lit(0L, TimestampNTZType))
+    val equalsMinusOne = pred("=", ref("ts"), lit(-1000000L, TimestampNTZType))
+    def row(micros: Long): GenericRow = GenericRow.of(TimestampNtz.fromMicros(micros))
+    val zero = arrow.convert(equalsZero).get
+    val negative = arrow.convert(equalsMinusOne).get
+    assert(zero.test(row(-999000L)) && zero.test(row(999999L)))
+    assert(!zero.test(row(-999001L)) && !zero.test(row(1000000L)))
+    assert(negative.test(row(-1999000L)) && negative.test(row(-999001L)))
+    assert(!negative.test(row(-1999001L)) && !negative.test(row(-999000L)))
+    val compactZero = compact.convert(equalsZero).get
+    assert(compactZero.test(row(999L)) && !compactZero.test(row(1000L)))
+    // Data predicates operate on the serialized row, without expansion of the partition name.
+    assertThat(SparkPredicateConverter.convert(schema, equalsZero).get)
+      .isEqualTo(new PredicateBuilder(schema).equal(0, TimestampNtz.fromMillis(0L)))
   }
 
   test("Unknown column returns None") {

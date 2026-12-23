@@ -21,8 +21,10 @@ import org.apache.fluss.client.table.Table
 import org.apache.fluss.client.table.writer.{AppendResult, AppendWriter, TableWriter, UpsertResult, UpsertWriter}
 import org.apache.fluss.config.Configuration
 import org.apache.fluss.metadata.TablePath
+import org.apache.fluss.spark.catalog.SparkPartitionCodec
 import org.apache.fluss.spark.row.SparkAsFlussRow
 import org.apache.fluss.spark.utils.FlussConnectionCache
+import org.apache.fluss.types.{DataField, DataTypeFamily}
 import org.apache.fluss.utils.IOUtils
 
 import org.apache.spark.internal.Logging
@@ -32,6 +34,8 @@ import org.apache.spark.sql.types.StructType
 
 import java.io.IOException
 import java.util.concurrent.CompletableFuture
+
+import scala.collection.JavaConverters._
 
 /**
  * A fluss implementation of Spark [[WriterCommitMessage]]. Fluss, as a service, accepts data and
@@ -49,6 +53,7 @@ abstract class FlussDataWriter[T](
 
   private var connectionLease: FlussConnectionCache.Lease = _
   private var openedTable: Table = _
+  private var timestampPartitions = Array.empty[(Int, DataField)]
   private var closed = false
   private var committed = false
 
@@ -56,6 +61,12 @@ abstract class FlussDataWriter[T](
     val (lease, acquiredTable) = FlussConnectionCache.acquireWithTable(flussConfig, tablePath)
     connectionLease = lease
     openedTable = acquiredTable
+    val info = acquiredTable.getTableInfo
+    timestampPartitions = info.getPartitionKeys.asScala.iterator
+      .map(info.getRowType.getField)
+      .filter(_.getType.is(DataTypeFamily.TIMESTAMP))
+      .map(field => info.getRowType.getFieldIndex(field.getName) -> field)
+      .toArray
     openedTable
   }
 
@@ -72,6 +83,14 @@ abstract class FlussDataWriter[T](
     committed = false
     checkAsyncException()
 
+    // The writer derives the partition name before serialization can truncate the value.
+    var i = 0
+    while (i < timestampPartitions.length) {
+      val (index, field) = timestampPartitions(i)
+      if (!record.isNullAt(index))
+        SparkPartitionCodec.validateTimestamp(field, record.getLong(index))
+      i += 1
+    }
     writeRow(flussRow.replace(record)).whenComplete {
       (_, exception) =>
         if (exception != null) {

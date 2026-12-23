@@ -18,7 +18,7 @@
 package org.apache.fluss.spark
 
 import org.apache.fluss.config.ConfigOptions
-import org.apache.fluss.exception.InvalidAlterTableException
+import org.apache.fluss.exception.{InvalidAlterTableException, InvalidPartitionException}
 import org.apache.fluss.metadata._
 import org.apache.fluss.types.{DataTypes, RowType}
 
@@ -261,6 +261,158 @@ class SparkCatalogTest extends FlussSparkTestBase {
 
   test("Catalog: set/remove table properties") {
     modifyTablePropertiesWithCheck()
+  }
+
+  test("Partition: NULL cannot create or drop the default value of a NOT NULL key") {
+    val table = scopedTableName("null_partitions")
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, pt INT NOT NULL) PARTITIONED BY (pt)")
+      intercept[InvalidPartitionException] {
+        sql(s"ALTER TABLE $table ADD PARTITION (pt = NULL)")
+      }
+      assert(admin.listPartitionInfos(createTablePath(table)).get().isEmpty)
+      sql(s"ALTER TABLE $table ADD PARTITION (pt = 0)")
+      intercept[InvalidPartitionException] {
+        sql(s"ALTER TABLE $table DROP IF EXISTS PARTITION (pt = NULL)")
+      }
+      checkAnswer(sql(s"SHOW PARTITIONS $table"), Seq(Row("pt=0")))
+    }
+  }
+
+  test("Partition: ADD IF NOT EXISTS and DROP respect existing physical encodings") {
+    Seq(
+      ("BOOLEAN", "TRUE", "true"),
+      ("INT", "01", "1"),
+      ("DOUBLE", "Infinity", "'Infinity'"),
+      ("FLOAT", "123456790", "'123456790'"),
+      ("DOUBLE", "1_0E23", "'1e23'"),
+      ("DOUBLE", "5_684341886080802E-14", "'5.684341886080802E-14'")
+    )
+      .foreach {
+        case (dataType, raw, literal) =>
+          val table = scopedTableName("legacy_" + dataType.toLowerCase(java.util.Locale.ROOT))
+          val path = createTablePath(table)
+          withTable(table) {
+            sql(s"CREATE TABLE $table (id INT, pt $dataType) PARTITIONED BY (pt)")
+            admin.createPartition(path, new PartitionSpec(Map("pt" -> raw).asJava), false).get()
+            sql(s"ALTER TABLE $table ADD IF NOT EXISTS PARTITION (pt = $literal)")
+            assert(
+              admin.listPartitionInfos(path).get().asScala.map(_.getPartitionName).toList == List(
+                raw))
+            sql(s"ALTER TABLE $table DROP PARTITION (pt = $literal)")
+            assert(admin.listPartitionInfos(path).get().isEmpty)
+          }
+      }
+  }
+
+  test("Partition: signed zero aliases must both reach the DROP ambiguity check") {
+    val table = scopedTableName("signed_zero")
+    val path = createTablePath(table)
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, pt DOUBLE) PARTITIONED BY (pt)")
+      Seq("0_0", "-0_0").foreach {
+        raw => admin.createPartition(path, new PartitionSpec(Map("pt" -> raw).asJava), false).get()
+      }
+      intercept[InvalidPartitionException](sql(s"ALTER TABLE $table DROP PARTITION (pt = 0)"))
+      assert(admin.listPartitionInfos(path).get().size() == 2)
+    }
+  }
+
+  test("Partition: predicate scans read tables containing legacy Spark date names") {
+    val table = scopedTableName("legacy_dates")
+    val path = createTablePath(table)
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, dt DATE) PARTITIONED BY (dt)")
+      admin.createPartition(path, new PartitionSpec(Map("dt" -> "20454").asJava), false).get()
+      sql(s"INSERT INTO $table VALUES (1, DATE '2026-01-02'), (2, DATE '2026-01-03')")
+      checkAnswer(sql(s"SELECT id FROM $table WHERE dt = DATE '2026-01-02'"), Seq(Row(1)))
+      sql(s"ALTER TABLE $table DROP PARTITION (dt = DATE '2026-01-01')")
+      assert(admin.listPartitionInfos(path).get().size() == 2)
+    }
+  }
+
+  test("Partition: DATE DDL and writes use the same partition with reordered keys") {
+    val table = scopedTableName("date_partitions")
+    val path = createTablePath(table)
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, dt DATE, region STRING) PARTITIONED BY (region, dt)")
+      val spec = "dt = DATE '2026-01-01', region = 'east'"
+      sql(s"ALTER TABLE $table ADD PARTITION ($spec)")
+      sql(s"ALTER TABLE $table ADD IF NOT EXISTS PARTITION ($spec)")
+      sql(
+        s"INSERT INTO $table VALUES (1, DATE '2026-01-01', 'east'), (2, DATE '2026-01-02', 'west')")
+      checkAnswer(
+        sql(s"SHOW PARTITIONS $table PARTITION (dt = DATE '2026-01-01')"),
+        Seq(Row("dt=2026-01-01/region=east")))
+      assert(
+        admin.listPartitionInfos(path).get().asScala.map(_.getPartitionName).toSet ==
+          Set("east$2026-01-01", "west$2026-01-02"))
+      sql(s"ALTER TABLE $table DROP PARTITION ($spec)")
+      sql(s"ALTER TABLE $table DROP IF EXISTS PARTITION ($spec)")
+      checkAnswer(sql(s"SHOW PARTITIONS $table"), Seq(Row("dt=2026-01-02/region=west")))
+    }
+  }
+
+  test("Partition: timestamp DDL preserves microseconds and session time zone semantics") {
+    val table = scopedTableName("timestamp_partitions")
+    withSQLConf("spark.sql.session.timeZone" -> "Asia/Shanghai") {
+      withTable(table) {
+        sql(
+          s"CREATE TABLE $table (id INT, ntz TIMESTAMP_NTZ, ltz TIMESTAMP_LTZ) PARTITIONED BY (ntz, ltz)")
+        val spec = "ntz = '1969-12-31 23:59:59.999999', ltz = '1970-01-01 08:00:00.123456'"
+        sql(s"ALTER TABLE $table ADD PARTITION ($spec)")
+        val partitions = admin.listPartitionInfos(createTablePath(table)).get().asScala
+        assert(
+          partitions.map(_.getPartitionName).toList ==
+            List("1969-12-31-23-59-59_999999$1970-01-01-00-00-00_123456"))
+        assert(sql(s"SHOW PARTITIONS $table PARTITION ($spec)").collect().length == 1)
+        sql(s"ALTER TABLE $table DROP PARTITION ($spec)")
+        assert(admin.listPartitionInfos(createTablePath(table)).get().isEmpty)
+      }
+    }
+  }
+
+  test("Partition: targeted DDL detects only nanosecond partitions in the same microsecond") {
+    val table = scopedTableName("nanosecond_partitions")
+    val path = createTablePath(table)
+    withTable(table) {
+      val schema = Schema
+        .newBuilder()
+        .column("id", DataTypes.INT())
+        .column("region", DataTypes.STRING())
+        .column("ts", DataTypes.TIMESTAMP(9))
+        .build()
+      createFlussTable(
+        path,
+        TableDescriptor
+          .builder()
+          .schema(schema)
+          .partitionedBy("region", "ts")
+          .distributedBy(1)
+          .build())
+      val other =
+        new PartitionSpec(Map("region" -> "east", "ts" -> "1970-01-01-00-00-00_123457789").asJava)
+      admin.createPartition(path, other, false).get()
+      val spec = "region = 'east', ts = '1970-01-01 00:00:00.123456'"
+      sql(s"ALTER TABLE $table ADD PARTITION ($spec)")
+      assert(sql(s"SHOW PARTITIONS $table PARTITION ($spec)").collect().length == 1)
+      sql(s"ALTER TABLE $table DROP PARTITION ($spec)")
+      assert(
+        admin.listPartitionInfos(path).get().asScala.map(_.getPartitionSpec).toList == List(other))
+
+      // Spark resolves this literal to .123457 before calling the connector.
+      val nanos = "region = 'east', ts = '1970-01-01 00:00:00.123457789'"
+      sql(s"ALTER TABLE $table ADD IF NOT EXISTS PARTITION ($nanos)")
+      assert(admin.listPartitionInfos(path).get().size() == 1)
+      val exact =
+        new PartitionSpec(Map("region" -> "east", "ts" -> "1970-01-01-00-00-00_123457").asJava)
+      admin.createPartition(path, exact, false).get()
+      intercept[InvalidPartitionException](sql(s"ALTER TABLE $table DROP PARTITION ($nanos)"))
+      assert(
+        admin.listPartitionInfos(path).get().asScala.map(_.getPartitionSpec).toSet == Set(
+          other,
+          exact))
+    }
   }
 
   test("Partition: show partitions") {
