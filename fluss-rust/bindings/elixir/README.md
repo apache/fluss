@@ -32,11 +32,11 @@ Fluss.AppendWriter.append(writer, [1_700_000_000, "hello"])
 
 scanner = Fluss.LogScanner.new!(table)
 :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
-:ok = Fluss.LogScanner.poll(scanner, 5_000)
+{:ok, ref} = Fluss.LogScanner.poll(scanner, 5_000)
 
 receive do
-  {:fluss_records, records} ->
-    for record <- records, do: IO.inspect(record[:row])
+  {:fluss_records, ^ref, %Fluss.ScanRecords{records: records}} ->
+    for {_bucket, rows} <- records, record <- rows, do: IO.inspect(record.row)
 end
 ```
 
