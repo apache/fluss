@@ -55,6 +55,7 @@ For format-specific configuration, see:
 |--------|------|---------|-------------|
 | `table.datalake.enabled` | Boolean | false | Enable lakehouse storage for this table |
 | `table.datalake.freshness` | Duration | 3min | Maximum lag between Fluss and data lake table |
+| `table.datalake.tiering.group` | String | `default` | Tiering group of the table. Only tiering services subscribed to the group through `lake.tiering.groups` are assigned the table |
 | `table.datalake.format` | String | - | Data lake format (paimon, iceberg, hudi, lance). Inherits from cluster config |
 | `table.datalake.auto-compaction` | Boolean | false | Auto-trigger compaction in the data lake |
 | `table.datalake.auto-expire-snapshot` | Boolean | false | Auto-expire snapshots in the data lake |
@@ -75,6 +76,7 @@ CREATE TABLE my_table (
 | Option | Type | Default | Description |
 |--------|------|---------|-------------|
 | `lake.tiering.auto-expire-snapshot` | Boolean | false | Auto-trigger snapshot expiration on commit, even if `table.datalake.auto-expire-snapshot` is false |
+| `lake.tiering.groups` | List | `default` | Comma-separated tiering groups this tiering service subscribes to. The service only receives tables whose `table.datalake.tiering.group` is one of these groups |
 | `lake.tiering.partition.mark-done.enabled` | Boolean | false | Enable [partition mark-done](../../streaming-lakehouse/tiering-service.md#partition-mark-done) using the actual lake table's options |
 | `lake.tiering.io.tmp.dirs` | String | Flink temporary directories | Local directories used for temporary I/O files. If not configured, a `fluss` child directory under each Flink temporary directory is used. Separate multiple directories with commas or the system path separator |
 | `lake.tiering.commit-thread-num` | Integer | 2 | Number of threads used to commit tables concurrently. Must be positive |

@@ -63,6 +63,7 @@ public class ConfigOptions {
 
     public static final int KV_FORMAT_VERSION_2 = 2;
     public static final int CURRENT_KV_FORMAT_VERSION = KV_FORMAT_VERSION_2;
+    public static final String DEFAULT_TIERING_GROUP = "default";
 
     @Internal
     public static final String[] PARENT_FIRST_LOGGING_PATTERNS =
@@ -2643,6 +2644,16 @@ public class ConfigOptions {
                                     + "Based on this target freshness, the Fluss service automatically moves data from the Fluss table and updates to the datalake table, so that the data in the datalake table is kept up to date within this target. "
                                     + "If the data does not need to be as fresh, you can specify a longer target freshness time to reduce costs.");
 
+    public static final ConfigOption<String> TABLE_DATALAKE_TIERING_GROUP =
+            key("table.datalake.tiering.group")
+                    .stringType()
+                    .defaultValue(DEFAULT_TIERING_GROUP)
+                    .withDescription(
+                            "The tiering group of the lake table. The table is only assigned to tiering services that "
+                                    + "subscribe to its group via 'lake.tiering.groups'. A group name can contain only "
+                                    + "letters, digits, '_' and '-'. Defaults to 'default'. This option can be changed "
+                                    + "with ALTER TABLE SET or reset to the default with ALTER TABLE RESET.");
+
     public static final ConfigOption<Boolean> TABLE_DATALAKE_AUTO_COMPACTION =
             key("table.datalake.auto-compaction")
                     .booleanType()
@@ -3478,6 +3489,16 @@ public class ConfigOptions {
                                     + "even if "
                                     + ConfigOptions.TABLE_DATALAKE_AUTO_EXPIRE_SNAPSHOT
                                     + " is false.");
+
+    public static final ConfigOption<List<String>> LAKE_TIERING_GROUPS =
+            key("lake.tiering.groups")
+                    .stringType()
+                    .asList()
+                    .defaultValues(DEFAULT_TIERING_GROUP)
+                    .withDescription(
+                            "The tiering groups this tiering service subscribes to, separated by commas. "
+                                    + "The service is only assigned lake tables whose 'table.datalake.tiering.group' "
+                                    + "is one of these groups. Defaults to 'default'.");
 
     public static final ConfigOption<Boolean> LAKE_TIERING_PARTITION_MARK_DONE_ENABLED =
             key("lake.tiering.partition.mark-done.enabled")

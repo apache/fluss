@@ -1534,6 +1534,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 lakeTableTieringManager.updateTableLakeFreshness(
                         newTableInfo.getTableId(), newFreshness.toMillis());
             }
+            // Check if tiering group has changed
+            String oldTieringGroup = oldTableInfo.getTableConfig().getDataLakeTieringGroup();
+            String newTieringGroup = newTableInfo.getTableConfig().getDataLakeTieringGroup();
+            if (!Objects.equals(oldTieringGroup, newTieringGroup)) {
+                lakeTableTieringManager.updateTableTieringGroup(
+                        newTableInfo.getTableId(), newTieringGroup);
+            }
         }
 
         AutoPartitionStrategy oldAutoPartitionStrategy =

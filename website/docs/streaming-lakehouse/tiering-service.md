@@ -82,6 +82,7 @@ The following `--lake.tiering.*` options are set when starting the tiering job:
 |--------|------|---------|-------------|
 | `lake.tiering.auto-expire-snapshot` | Boolean | false | Auto-trigger snapshot expiration on commit |
 | `lake.tiering.partition.mark-done.enabled` | Boolean | false | Enable [partition mark-done](#partition-mark-done) using the actual lake table's options |
+| `lake.tiering.groups` | List | `default` | Comma-separated tiering groups this tiering service subscribes to. The service only receives tables whose `table.datalake.tiering.group` is one of these groups |
 | `lake.tiering.io.tmp.dirs` | String | Flink temporary directories | Local directories used for temporary I/O files. If not configured, a `fluss` child directory under each Flink temporary directory is used. Separate multiple directories with commas or the system path separator |
 | `lake.tiering.commit-thread-num` | Integer | 2 | Number of threads used to commit tables concurrently. Must be positive |
 
@@ -93,6 +94,7 @@ The following `table.datalake.*` options are configured per table when creating 
 |--------|------|---------|-------------|
 | `table.datalake.enabled` | Boolean | false | Enable lakehouse storage for this table |
 | `table.datalake.freshness` | Duration | 3min | Maximum lag between Fluss and lake data |
+| `table.datalake.tiering.group` | String | `default` | Tiering group of the table. The table is only assigned to tiering services subscribed to this group through `lake.tiering.groups` |
 | `table.datalake.auto-compaction` | Boolean | false | Auto-trigger compaction in the data lake |
 | `table.datalake.auto-expire-snapshot` | Boolean | false | Auto-expire snapshots in the data lake |
 

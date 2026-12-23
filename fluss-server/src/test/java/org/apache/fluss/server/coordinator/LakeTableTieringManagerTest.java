@@ -38,10 +38,12 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 
 import static org.apache.fluss.server.coordinator.LakeTableTieringManager.TIERING_SERVICE_TIMEOUT_MS;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -453,14 +455,140 @@ class LakeTableTieringManagerTest {
         assertThat(tableTieringManager.requestTable()).isNull();
     }
 
+    @Test
+    void testRequestTableRoutesByTieringGroup() {
+        long realtimeTableId = 1L;
+        TablePath realtimePath = TablePath.of("db", "realtime_table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(realtimeTableId, realtimePath, Duration.ofSeconds(10), "realtime"));
+        long defaultTableId = 2L;
+        TablePath defaultPath = TablePath.of("db", "default_table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(defaultTableId, defaultPath, Duration.ofSeconds(10), null));
+
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntil(
+                () -> tableTieringManager.getPendingTablesCount() == 2,
+                Duration.ofSeconds(10),
+                "Wait for tables to enter pending state timeout");
+
+        // a service without a group only receives default-group tables
+        assertThat(tableTieringManager.requestTable())
+                .isEqualTo(new LakeTieringTableInfo(defaultTableId, defaultPath, 1));
+        assertThat(tableTieringManager.requestTable()).isNull();
+
+        // only the service subscribed to the group receives the realtime table
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("batch"))).isNull();
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("realtime")))
+                .isEqualTo(new LakeTieringTableInfo(realtimeTableId, realtimePath, 1));
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("realtime")))
+                .isNull();
+        assertThat(tableTieringManager.getPendingTablesCount()).isZero();
+    }
+
+    @Test
+    void testRequestTablePrefersEarlierSubscribedGroups() {
+        long batchTableId = 1L;
+        TablePath batchPath = TablePath.of("db", "batch_table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(batchTableId, batchPath, Duration.ofSeconds(10), "batch"));
+        long realtimeTableId = 2L;
+        TablePath realtimePath = TablePath.of("db", "realtime_table");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(realtimeTableId, realtimePath, Duration.ofSeconds(10), "realtime"));
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntil(
+                () -> tableTieringManager.getPendingTablesCount() == 2,
+                Duration.ofSeconds(10),
+                "Wait for tables to enter pending state timeout");
+
+        List<String> subscribedGroups = Arrays.asList("realtime", "batch");
+        assertThat(tableTieringManager.requestTable(subscribedGroups))
+                .isEqualTo(new LakeTieringTableInfo(realtimeTableId, realtimePath, 1));
+        assertThat(tableTieringManager.requestTable(subscribedGroups))
+                .isEqualTo(new LakeTieringTableInfo(batchTableId, batchPath, 1));
+        assertThat(tableTieringManager.requestTable(subscribedGroups)).isNull();
+    }
+
+    @Test
+    void testUpdateTieringGroupMovesPendingTable() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table1");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(tableId, tablePath, Duration.ofSeconds(10), "realtime"));
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntil(
+                () ->
+                        tableTieringManager.getTableState(tableId)
+                                == LakeTableTieringManager.TieringState.Pending,
+                Duration.ofSeconds(10),
+                "Wait for table to enter pending state timeout");
+
+        tableTieringManager.updateTableTieringGroup(tableId, "batch");
+        assertThat(tableTieringManager.getTableTieringGroup(tableId)).isEqualTo("batch");
+
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("realtime")))
+                .isNull();
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("batch")))
+                .isEqualTo(new LakeTieringTableInfo(tableId, tablePath, 1));
+    }
+
+    @Test
+    void testUpdateTieringGroupBeforePending() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table1");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(tableId, tablePath, Duration.ofSeconds(10), "realtime"));
+        tableTieringManager.updateTableTieringGroup(tableId, "batch");
+
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntil(
+                () ->
+                        tableTieringManager.getTableState(tableId)
+                                == LakeTableTieringManager.TieringState.Pending,
+                Duration.ofSeconds(10),
+                "Wait for table to enter pending state timeout");
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("realtime")))
+                .isNull();
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("batch")))
+                .isEqualTo(new LakeTieringTableInfo(tableId, tablePath, 1));
+    }
+
+    @Test
+    void testRemoveTableClearsPendingGroupEntry() {
+        long tableId = 1L;
+        TablePath tablePath = TablePath.of("db", "table1");
+        tableTieringManager.addNewLakeTable(
+                createTableInfo(tableId, tablePath, Duration.ofSeconds(10), "realtime"));
+        manualClock.advanceTime(Duration.ofSeconds(10));
+        waitUntil(
+                () -> tableTieringManager.getPendingTablesCount() == 1,
+                Duration.ofSeconds(10),
+                "Wait for table to enter pending state timeout");
+
+        tableTieringManager.removeLakeTable(tableId);
+        assertThat(tableTieringManager.getPendingTablesCount()).isZero();
+        assertThat(tableTieringManager.getTableTieringGroup(tableId)).isNull();
+        assertThat(tableTieringManager.requestTable(Collections.singletonList("realtime")))
+                .isNull();
+    }
+
     private TableInfo createTableInfo(long tableId, TablePath tablePath, Duration freshness) {
-        TableDescriptor tableDescriptor =
+        return createTableInfo(tableId, tablePath, freshness, null);
+    }
+
+    private TableInfo createTableInfo(
+            long tableId, TablePath tablePath, Duration freshness, String tieringGroup) {
+        TableDescriptor.Builder descriptorBuilder =
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("c1", DataTypes.INT()).build())
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                         .property(ConfigOptions.TABLE_DATALAKE_FRESHNESS, freshness)
-                        .distributedBy(1)
-                        .build();
+                        .distributedBy(1);
+        if (tieringGroup != null) {
+            descriptorBuilder.property(ConfigOptions.TABLE_DATALAKE_TIERING_GROUP, tieringGroup);
+        }
+        TableDescriptor tableDescriptor = descriptorBuilder.build();
 
         return TableInfo.of(
                 tablePath,

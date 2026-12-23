@@ -21,11 +21,16 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.ReadableConfig;
 
+import javax.annotation.Nullable;
+
 import java.util.Optional;
+import java.util.regex.Pattern;
 
 /** Utility methods for resolving external lake table metadata. */
 @Internal
 public final class LakeTableUtil {
+
+    private static final Pattern TIERING_GROUP_PATTERN = Pattern.compile("[A-Za-z0-9_-]{1,128}");
 
     private LakeTableUtil() {}
 
@@ -64,5 +69,10 @@ public final class LakeTableUtil {
     /** Returns whether the change affects the physical lake destination, including its branch. */
     public static boolean isLakeTablePathChange(TableChange tableChange) {
         return getLakeTablePathOptionKey(tableChange).isPresent();
+    }
+
+    /** Returns whether the given value is a valid tiering group name. */
+    public static boolean isValidTieringGroup(@Nullable String group) {
+        return group != null && TIERING_GROUP_PATTERN.matcher(group).matches();
     }
 }

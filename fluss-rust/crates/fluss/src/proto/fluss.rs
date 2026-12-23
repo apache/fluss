@@ -1144,6 +1144,11 @@ pub struct LakeTieringHeartbeatRequest {
     /// The capabilities of the tiering service, e.g. "deletion-vectors".
     #[prost(string, repeated, tag = "7")]
     pub tiering_capabilities: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// The tiering groups this tiering service subscribes to. Only lake tables whose
+    /// 'table.datalake.tiering.group' is one of these groups may be assigned to the service.
+    /// Empty means the default tiering group for backward compatibility.
+    #[prost(string, repeated, tag = "8")]
+    pub tiering_groups: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct LakeTieringHeartbeatResponse {

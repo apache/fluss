@@ -1915,7 +1915,10 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         }
 
         if (request.hasRequestTable() && request.isRequestTable()) {
-            LakeTieringTableInfo lakeTieringTableInfo = lakeTableTieringManager.requestTable();
+            LakeTieringTableInfo lakeTieringTableInfo =
+                    request.getTieringGroupsCount() == 0
+                            ? lakeTableTieringManager.requestTable()
+                            : lakeTableTieringManager.requestTable(request.getTieringGroupsList());
             if (lakeTieringTableInfo != null) {
                 heartbeatResponse
                         .setTieringTable()

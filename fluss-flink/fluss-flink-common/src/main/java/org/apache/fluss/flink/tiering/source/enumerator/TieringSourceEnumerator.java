@@ -37,6 +37,7 @@ import org.apache.fluss.flink.tiering.source.state.TieringSourceEnumeratorState;
 import org.apache.fluss.lake.committer.TieringStats;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.TieringTableValidator;
+import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -113,6 +114,7 @@ public class TieringSourceEnumerator
 
     private final Configuration flussConf;
     private final Configuration lakeTieringConfig;
+    private final List<String> tieringGroups;
     private final SplitEnumeratorContext<FlinkTieringSplit> context;
     private final LakeTieringFactory<?, ?> lakeTieringFactory;
     private final ScheduledExecutorService timerService;
@@ -184,6 +186,8 @@ public class TieringSourceEnumerator
             ScheduledExecutorService timerService) {
         this.flussConf = flussConf;
         this.lakeTieringConfig = lakeTieringConfig;
+        this.tieringGroups =
+                parseTieringGroups(lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_GROUPS));
         this.context = context;
         this.lakeTieringFactory = lakeTieringFactory;
         this.timerService = timerService;
@@ -230,11 +234,12 @@ public class TieringSourceEnumerator
         try {
             LakeTieringHeartbeatResponse heartbeatResponse =
                     waitHeartbeatResponse(
-                            coordinatorGateway.lakeTieringHeartbeat(basicHeartBeat()));
+                            coordinatorGateway.lakeTieringHeartbeat(basicHeartBeat(tieringGroups)));
             this.flussCoordinatorEpoch = heartbeatResponse.getCoordinatorEpoch();
             LOG.info(
                     "Register Tiering Service to Fluss Coordinator(epoch={}) success.",
                     flussCoordinatorEpoch);
+            LOG.info("This tiering service subscribes to tiering groups {}.", tieringGroups);
 
         } catch (Exception e) {
             LOG.error("Register Tiering Service failed due to ", e);
@@ -468,7 +473,7 @@ public class TieringSourceEnumerator
         Map<Long, Long> currentFailedTableEpochs = new HashMap<>(this.failedTableEpochs);
         LakeTieringHeartbeatRequest tieringHeartbeatRequest =
                 tieringTableHeartBeat(
-                        basicHeartBeat(),
+                        basicHeartBeat(tieringGroups),
                         this.tieringTableEpochs,
                         currentFinishedTables,
                         currentFailedTableEpochs,
@@ -665,7 +670,7 @@ public class TieringSourceEnumerator
                     waitHeartbeatResponse(
                             coordinatorGateway.lakeTieringHeartbeat(
                                     tieringTableHeartBeat(
-                                            basicHeartBeat(),
+                                            basicHeartBeat(tieringGroups),
                                             Collections.emptyMap(),
                                             currentFinishedTables,
                                             currentFailedTableEpochs,
@@ -680,12 +685,38 @@ public class TieringSourceEnumerator
         }
     }
 
+    @VisibleForTesting
+    static List<String> parseTieringGroups(List<String> configuredGroups) {
+        if (configuredGroups.isEmpty()) {
+            throw new IllegalArgumentException(
+                    String.format(
+                            "'%s' must contain at least one tiering group.",
+                            ConfigOptions.LAKE_TIERING_GROUPS.key()));
+        }
+        List<String> groups = new ArrayList<>(configuredGroups.size());
+        for (String configuredGroup : configuredGroups) {
+            String group = configuredGroup.trim();
+            if (!LakeTableUtil.isValidTieringGroup(group)) {
+                throw new IllegalArgumentException(
+                        String.format(
+                                "The value '%s' of option '%s' is invalid. A tiering group must be 1 to 128 characters long and contain only letters, digits, '_' or '-'.",
+                                configuredGroup, ConfigOptions.LAKE_TIERING_GROUPS.key()));
+            }
+            if (!groups.contains(group)) {
+                groups.add(group);
+            }
+        }
+        return Collections.unmodifiableList(groups);
+    }
+
     /** A helper class to build heartbeat request. */
     @VisibleForTesting
     static class HeartBeatHelper {
 
-        static LakeTieringHeartbeatRequest basicHeartBeat() {
-            return new LakeTieringHeartbeatRequest();
+        static LakeTieringHeartbeatRequest basicHeartBeat(List<String> tieringGroups) {
+            LakeTieringHeartbeatRequest heartbeatRequest = new LakeTieringHeartbeatRequest();
+            heartbeatRequest.addAllTieringGroups(tieringGroups);
+            return heartbeatRequest;
         }
 
         static LakeTieringHeartbeatRequest heartBeatWithRequestNewTieringTable(

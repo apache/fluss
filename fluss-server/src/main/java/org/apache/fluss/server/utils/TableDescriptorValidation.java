@@ -35,6 +35,7 @@ import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.KvFormat;
+import org.apache.fluss.metadata.LakeTableUtil;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
@@ -155,6 +156,7 @@ public class TableDescriptorValidation {
         checkTableLakeFormatMatchesCluster(tableConf, clusterDataLakeFormat);
         checkCustomLakePathSupported(tableConf, clusterDataLakeFormat);
         checkLakeBranchSupported(tableConf, clusterDataLakeFormat);
+        checkTieringGroup(tableConf);
         checkDeletionVectors(tableDescriptor, tableConf, clusterDataLakeFormat);
     }
 
@@ -296,6 +298,16 @@ public class TableDescriptorValidation {
         String branch = tableConf.get(ConfigOptions.TABLE_DATALAKE_BRANCH);
         if (branch.trim().isEmpty()) {
             throw new InvalidConfigException("'table.datalake.branch' must not be empty.");
+        }
+    }
+
+    private static void checkTieringGroup(Configuration tableConf) {
+        String group = tableConf.get(ConfigOptions.TABLE_DATALAKE_TIERING_GROUP);
+        if (!LakeTableUtil.isValidTieringGroup(group)) {
+            throw new InvalidConfigException(
+                    String.format(
+                            "The value '%s' of option '%s' is invalid. A tiering group must be 1 to 128 characters long and contain only letters, digits, '_' or '-'.",
+                            group, ConfigOptions.TABLE_DATALAKE_TIERING_GROUP.key()));
         }
     }
 

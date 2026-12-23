@@ -187,6 +187,11 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_DATALAKE_FRESHNESS);
     }
 
+    /** Gets the tiering group of the lake table. */
+    public String getDataLakeTieringGroup() {
+        return config.get(ConfigOptions.TABLE_DATALAKE_TIERING_GROUP);
+    }
+
     /** Whether auto compaction is enabled. */
     public boolean isDataLakeAutoCompaction() {
         return config.get(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION);

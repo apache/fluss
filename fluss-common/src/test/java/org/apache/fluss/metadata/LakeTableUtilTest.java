@@ -22,6 +22,8 @@ import org.apache.fluss.config.Configuration;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
+
 import static org.assertj.core.api.Assertions.assertThat;
 
 class LakeTableUtilTest {
@@ -80,5 +82,25 @@ class LakeTableUtilTest {
                                         ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true")))
                 .isFalse();
         assertThat(LakeTableUtil.isLakeTablePathChange(TableChange.dropColumn("c1"))).isFalse();
+    }
+
+    @Test
+    void testIsValidTieringGroup() {
+        assertThat(LakeTableUtil.isValidTieringGroup("realtime")).isTrue();
+        assertThat(LakeTableUtil.isValidTieringGroup("tenant_A-1")).isTrue();
+        assertThat(
+                        LakeTableUtil.isValidTieringGroup(
+                                String.join("", Collections.nCopies(128, "a"))))
+                .isTrue();
+
+        assertThat(LakeTableUtil.isValidTieringGroup(null)).isFalse();
+        assertThat(LakeTableUtil.isValidTieringGroup("")).isFalse();
+        assertThat(
+                        LakeTableUtil.isValidTieringGroup(
+                                String.join("", Collections.nCopies(129, "a"))))
+                .isFalse();
+        assertThat(LakeTableUtil.isValidTieringGroup("a b")).isFalse();
+        assertThat(LakeTableUtil.isValidTieringGroup("realtime,batch")).isFalse();
+        assertThat(LakeTableUtil.isValidTieringGroup("realtime/batch")).isFalse();
     }
 }

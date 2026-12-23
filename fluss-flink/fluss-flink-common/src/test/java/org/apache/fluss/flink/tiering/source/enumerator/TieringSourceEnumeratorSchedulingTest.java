@@ -22,6 +22,7 @@ import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringSplitGenerator;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
@@ -51,6 +52,7 @@ import java.io.IOException;
 import java.lang.reflect.Field;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
@@ -358,6 +360,48 @@ class TieringSourceEnumeratorSchedulingTest {
         }
     }
 
+    @Test
+    void testHeartbeatCarriesConfiguredTieringGroups() throws Exception {
+        Configuration lakeTieringConfig =
+                Configuration.fromMap(
+                        Collections.singletonMap(
+                                ConfigOptions.LAKE_TIERING_GROUPS.key(), "realtime,batch"));
+        try (Fixture fixture = new Fixture(lakeTieringConfig)) {
+            fixture.requestTable();
+            assertThat(fixture.claims()).hasSize(1);
+            assertThat(fixture.claims().get(0).getTieringGroupsList())
+                    .containsExactly("realtime", "batch");
+        }
+    }
+
+    @Test
+    void testHeartbeatDefaultsToDefaultTieringGroup() throws Exception {
+        try (Fixture fixture = new Fixture()) {
+            fixture.requestTable();
+            assertThat(fixture.claims()).hasSize(1);
+            assertThat(fixture.claims().get(0).getTieringGroupsList())
+                    .containsExactly(ConfigOptions.DEFAULT_TIERING_GROUP);
+        }
+    }
+
+    @Test
+    void testParseTieringGroups() {
+        assertThat(
+                        TieringSourceEnumerator.parseTieringGroups(
+                                Arrays.asList(" realtime ", "batch", "realtime")))
+                .containsExactly("realtime", "batch");
+        assertThatThrownBy(
+                        () -> TieringSourceEnumerator.parseTieringGroups(Collections.emptyList()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.LAKE_TIERING_GROUPS.key());
+        assertThatThrownBy(() -> TieringSourceEnumerator.parseTieringGroups(Arrays.asList("")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.LAKE_TIERING_GROUPS.key());
+        assertThatThrownBy(() -> TieringSourceEnumerator.parseTieringGroups(Arrays.asList("a b")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.LAKE_TIERING_GROUPS.key());
+    }
+
     private static TieringSplit splitFor(TableInfo table) {
         return new TieringLogSplit(
                 table.getTablePath(), new TableBucket(table.getTableId(), 0), null, 0, 1);
@@ -378,18 +422,27 @@ class TieringSourceEnumeratorSchedulingTest {
             this(1);
         }
 
+        private Fixture(Configuration lakeTieringConfig) {
+            this(1, new MetricListener(), lakeTieringConfig);
+        }
+
         private Fixture(int parallelism) {
             this(parallelism, new MetricListener());
         }
 
         private Fixture(int parallelism, MetricListener metricListener) {
+            this(parallelism, metricListener, new Configuration());
+        }
+
+        private Fixture(
+                int parallelism, MetricListener metricListener, Configuration lakeTieringConfig) {
             this.context = new TestingContext(parallelism, metricListener);
             when(gateway.lakeTieringHeartbeat(any()))
                     .thenAnswer(invocation -> respondToHeartbeat(invocation.getArgument(0)));
             enumerator =
                     new TieringSourceEnumerator(
                             new Configuration(),
-                            new Configuration(),
+                            lakeTieringConfig,
                             context,
                             new TestingLakeTieringFactory(),
                             30_000L,

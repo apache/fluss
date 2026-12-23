@@ -976,6 +976,63 @@ class TableDescriptorValidationTest {
                 .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key());
     }
 
+    @Test
+    void testTieringGroupValidation() {
+        String key = ConfigOptions.TABLE_DATALAKE_TIERING_GROUP.key();
+        assertThatCode(() -> validate(pkTableWithProperty(key, "realtime"), null))
+                .doesNotThrowAnyException();
+        assertThatCode(() -> validate(pkTableWithProperty(key, "tenant_A-1"), null))
+                .doesNotThrowAnyException();
+
+        TableInfo defaultGroupTable =
+                TableInfo.of(
+                        TablePath.of("db", "t"),
+                        1L,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(TestData.DATA1_SCHEMA_PK)
+                                .distributedBy(3)
+                                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
+                                .build(),
+                        "file://remote",
+                        1L,
+                        1L);
+        assertThat(defaultGroupTable.getTableConfig().getDataLakeTieringGroup())
+                .isEqualTo(ConfigOptions.DEFAULT_TIERING_GROUP);
+
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, ""), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "realtime,batch"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, "a b"), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+        String tooLongGroup = String.join("", Collections.nCopies(129, "a"));
+        assertThatThrownBy(() -> validate(pkTableWithProperty(key, tooLongGroup), null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(key);
+
+        TableInfo lakeTable =
+                TableInfo.of(
+                        TablePath.of("db", "lake"),
+                        2L,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(TestData.DATA1_SCHEMA_PK)
+                                .distributedBy(3)
+                                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
+                                .build(),
+                        "file://remote",
+                        1L,
+                        1L);
+        assertThatCode(() -> validateAlterTableProperties(lakeTable, Collections.singleton(key)))
+                .doesNotThrowAnyException();
+    }
+
     private static void validate(TableDescriptor tableDescriptor, DataLakeFormat dataLakeFormat) {
         TableDescriptorValidation.validateTableDescriptor(tableDescriptor, 100, dataLakeFormat);
     }

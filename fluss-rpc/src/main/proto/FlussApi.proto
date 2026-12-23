@@ -863,6 +863,10 @@ message LakeTieringHeartbeatRequest {
   repeated int64 force_finished_tables = 5;
   // The capabilities of the tiering service, e.g. "deletion-vectors".
   repeated string tiering_capabilities = 7;
+  // The tiering groups this tiering service subscribes to. Only lake tables whose
+  // 'table.datalake.tiering.group' is one of these groups may be assigned to the service.
+  // Empty means the default tiering group for backward compatibility.
+  repeated string tiering_groups = 8;
 }
 
 message LakeTieringHeartbeatResponse {

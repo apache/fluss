@@ -18,6 +18,7 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FencedTieringEpochException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -45,6 +46,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.GuardedBy;
 
 import java.util.ArrayDeque;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -116,12 +118,16 @@ public class LakeTableTieringManager implements AutoCloseable {
     private final Timer lakeTieringScheduleTimer;
     private final ScheduledExecutorService lakeTieringServiceTimeoutChecker;
     private final Clock clock;
-    private final Queue<Long> pendingTieringTables;
+    // tiering group -> pending table ids waiting for a tiering service subscribed to the group
+    private final Map<String, Queue<Long>> pendingTieringTablesByGroup;
     private final LakeTieringExpiredOperationReaper expirationReaper;
 
     // the tiering state of the table to be tiered,
     // from table_id -> tiering state
     private final Map<Long, TieringState> tieringStates;
+
+    // table_id -> tiering group
+    private final Map<Long, String> tableTieringGroups;
 
     // table_id -> table path
     private final Map<Long, TablePath> tablePaths;
@@ -175,8 +181,9 @@ public class LakeTableTieringManager implements AutoCloseable {
         this.lakeTieringScheduleTimer = lakeTieringScheduleTimer;
         this.lakeTieringServiceTimeoutChecker = lakeTieringServiceTimeoutChecker;
         this.clock = clock;
-        this.pendingTieringTables = new ArrayDeque<>();
+        this.pendingTieringTablesByGroup = new HashMap<>();
         this.tieringStates = new HashMap<>();
+        this.tableTieringGroups = new HashMap<>();
         this.liveTieringTableIds = new HashMap<>();
         this.tablePaths = new HashMap<>();
         this.tableLakeFreshness = new HashMap<>();
@@ -197,7 +204,7 @@ public class LakeTableTieringManager implements AutoCloseable {
     private void registerMetrics() {
         tieringMetricGroup.gauge(
                 MetricNames.LAKE_TIERING_PENDING_TABLES_COUNT,
-                () -> inReadLock(lock, pendingTieringTables::size));
+                () -> inReadLock(lock, this::getPendingTablesCountUnsafe));
         tieringMetricGroup.gauge(
                 MetricNames.LAKE_TIERING_RUNNING_TABLES_COUNT,
                 () -> inReadLock(lock, liveTieringTableIds::size));
@@ -236,6 +243,7 @@ public class LakeTableTieringManager implements AutoCloseable {
         tablePaths.put(tableId, tableInfo.getTablePath());
         tableLakeFreshness.put(
                 tableId, tableInfo.getTableConfig().getDataLakeFreshness().toMillis());
+        tableTieringGroups.put(tableId, tableInfo.getTableConfig().getDataLakeTieringGroup());
         lastTieringResult.put(tableId, LastTieringResult.initial(lastTieredTime));
         tableTierEpoch.put(tableId, 0L);
 
@@ -343,6 +351,13 @@ public class LakeTableTieringManager implements AutoCloseable {
                     tieringStates.remove(tableId);
                     liveTieringTableIds.remove(tableId);
                     tableTierEpoch.remove(tableId);
+                    String tieringGroup = tableTieringGroups.remove(tableId);
+                    if (tieringGroup != null) {
+                        Queue<Long> queue = pendingTieringTablesByGroup.get(tieringGroup);
+                        if (queue != null) {
+                            queue.remove(tableId);
+                        }
+                    }
                     // Remove and cancel the delayed tiering task if present
                     DelayedTiering delayedTiering = delayedTieringByTableId.remove(tableId);
                     if (delayedTiering != null) {
@@ -393,6 +408,45 @@ public class LakeTableTieringManager implements AutoCloseable {
                 });
     }
 
+    public void updateTableTieringGroup(long tableId, String newTieringGroup) {
+        inWriteLock(
+                lock,
+                () -> {
+                    String currentTieringGroup = tableTieringGroups.get(tableId);
+                    if (currentTieringGroup == null) {
+                        // the table is not a lake table or has been dropped, skip update
+                        LOG.warn(
+                                "Cannot update tiering group for table {} as it's not tracked by lake tiering manager.",
+                                tableId);
+                        return;
+                    }
+
+                    if (currentTieringGroup.equals(newTieringGroup)) {
+                        return;
+                    }
+
+                    tableTieringGroups.put(tableId, newTieringGroup);
+                    LOG.info(
+                            "Updated tiering group for table {} from '{}' to '{}'.",
+                            tableId,
+                            currentTieringGroup,
+                            newTieringGroup);
+
+                    // If the table is waiting for a tiering service, move it to the queue of the
+                    // new group so a service subscribed to the new group can pick it up.
+                    if (tieringStates.get(tableId) == TieringState.Pending) {
+                        Queue<Long> oldQueue = pendingTieringTablesByGroup.get(currentTieringGroup);
+                        if (oldQueue != null) {
+                            oldQueue.remove(tableId);
+                        }
+
+                        pendingTieringTablesByGroup
+                                .computeIfAbsent(newTieringGroup, k -> new ArrayDeque<>())
+                                .add(tableId);
+                    }
+                });
+    }
+
     @VisibleForTesting
     protected void checkTieringServiceTimeout() {
         inWriteLock(
@@ -422,22 +476,36 @@ public class LakeTableTieringManager implements AutoCloseable {
 
     @Nullable
     public LakeTieringTableInfo requestTable() {
+        return requestTable(Collections.singletonList(ConfigOptions.DEFAULT_TIERING_GROUP));
+    }
+
+    @Nullable
+    public LakeTieringTableInfo requestTable(Collection<String> groups) {
         return inWriteLock(
                 lock,
                 () -> {
-                    Long tableId = pendingTieringTables.poll();
-                    // now no any pending table, return directly
-                    if (tableId == null) {
-                        return null;
+                    for (String group : groups) {
+                        Queue<Long> pendingTables = pendingTieringTablesByGroup.get(group);
+                        while (pendingTables != null && !pendingTables.isEmpty()) {
+                            Long tableId = pendingTables.poll();
+                            TablePath tablePath = tablePaths.get(tableId);
+                            // the table has been dropped, skip it
+                            if (tablePath == null) {
+                                continue;
+                            }
+
+                            // the table has moved to another tiering group, skip it
+                            if (!group.equals(tableTieringGroups.get(tableId))) {
+                                continue;
+                            }
+
+                            doHandleStateChange(tableId, TieringState.Tiering);
+                            long tieringEpoch = tableTierEpoch.get(tableId);
+                            return new LakeTieringTableInfo(tableId, tablePath, tieringEpoch);
+                        }
                     }
-                    TablePath tablePath = tablePaths.get(tableId);
-                    // the table has been dropped, request again
-                    if (tablePath == null) {
-                        return requestTable();
-                    }
-                    doHandleStateChange(tableId, TieringState.Tiering);
-                    long tieringEpoch = tableTierEpoch.get(tableId);
-                    return new LakeTieringTableInfo(tableId, tablePath, tieringEpoch);
+
+                    return null;
                 });
     }
 
@@ -612,7 +680,12 @@ public class LakeTableTieringManager implements AutoCloseable {
             case Pending:
                 // increase tiering epoch and initialize the heartbeat of the tiering table
                 tableTierEpoch.computeIfPresent(tableId, (t, v) -> v + 1);
-                pendingTieringTables.add(tableId);
+                pendingTieringTablesByGroup
+                        .computeIfAbsent(
+                                tableTieringGroups.getOrDefault(
+                                        tableId, ConfigOptions.DEFAULT_TIERING_GROUP),
+                                k -> new ArrayDeque<>())
+                        .add(tableId);
                 pendingEnterTime.put(tableId, clock.milliseconds());
                 break;
             case Tiering:
@@ -824,7 +897,23 @@ public class LakeTableTieringManager implements AutoCloseable {
 
     @VisibleForTesting
     int getPendingTablesCount() {
-        return inReadLock(lock, pendingTieringTables::size);
+        return inReadLock(lock, this::getPendingTablesCountUnsafe);
+    }
+
+    @GuardedBy("lock")
+    private int getPendingTablesCountUnsafe() {
+        int pendingTables = 0;
+        for (Queue<Long> queue : pendingTieringTablesByGroup.values()) {
+            pendingTables += queue.size();
+        }
+
+        return pendingTables;
+    }
+
+    @VisibleForTesting
+    @Nullable
+    String getTableTieringGroup(long tableId) {
+        return inReadLock(lock, () -> tableTieringGroups.get(tableId));
     }
 
     @VisibleForTesting
