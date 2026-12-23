@@ -74,43 +74,41 @@ gateway.cluster.default.connect-timeout: 10s
 # Use plaintext or sasl. SASL requires both service account and service secret.
 gateway.cluster.default.connection.security.protocol: plaintext
 
-# Service mode shares one connection authenticated with the configured service
-# account. It is the only supported mode today; user mode is reserved for
-# per-caller identity propagation and is rejected at startup.
+# Service shares one connection. User mode requires verified HTTP credentials,
+# SASL/PLAIN and a Fluss proxy grant for the service account.
 gateway.cluster.default.connection.identity-mode: service
 
 # Configure both values when the Fluss cluster requires SASL/PLAIN.
 # gateway.cluster.default.connection.service.account: gateway-service
 # gateway.cluster.default.connection.service.secret: change-me
 
-# Reserved for the unsupported connection.identity-mode: user.
-# gateway.cluster.default.connection.max: 512
-# gateway.cluster.default.connection.idle-timeout: 10m
+# Each cluster counts cached connections and pending dials. At capacity, a new
+# user can take an idle connection's slot while the old connection drains.
+gateway.cluster.default.connection.max: 512
+gateway.cluster.default.connection.idle-timeout: 10m
 
 #==============================================================================
 # HTTP Caller Authentication
 #==============================================================================
 
-# Only trust mode is implemented today. The password, token, and trusted-header
-# values are reserved for the caller-authentication follow-up and do not protect
-# requests in this release. Trust mode is suitable only for local development or
-# a deployment protected by a trusted network boundary.
+# Use trust (anonymous access), password (HTTP Basic), or a registered HTTP
+# authenticator. In trust mode, omit Authorization or send one valid Basic
+# header. The username is unverified. Other schemes return HTTP 401.
+# Protect credentials with TLS at the ingress and secure the hop to the Gateway.
 gateway.security.authentication: trust
 
-# Reserved password-mode user table.
-# gateway.security.users: alice:change-me
-
-# Reserved token-mode token table.
-# gateway.security.tokens: change-me:alice
-
-# Reserved trusted-header-mode header name.
-# gateway.security.trusted-header.name: x-forwarded-user
+# Only for password mode. Use comma-separated username:bcrypt:<hash> or
+# username:password entries. Prefer setting credentials through
+# FLUSS_GATEWAY__SECURITY__PASSWORD__CREDENTIALS.
+# gateway.security.password.credentials: "alice:bcrypt:<hash>"
 
 #==============================================================================
 # Request Admission
 #==============================================================================
 
-# Maximum number of concurrent metadata requests accessing Fluss.
+# Header authentication runs before the concurrency checks.
+# Each slot covers the upload and handler execution.
+# Metadata reads and DDL share this limit. Writes use a separate limit below.
 gateway.rest.metadata.max-concurrent-requests: 16
 
 gateway.rest.write.max-rows: 10000

@@ -184,7 +184,7 @@ pub struct PartitionsResponse {
 }
 
 /// Metadata routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<RestState> {
+pub fn routes() -> OpenApiRouter<Arc<RestState>> {
     OpenApiRouter::new()
         .routes(routes!(describe_table))
         .route_layer(middleware::from_fn(reject_query_parameters))
@@ -220,7 +220,7 @@ pub fn routes() -> OpenApiRouter<RestState> {
     )
 )]
 pub(crate) async fn list_databases(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path(cluster): Path<String>,
     request: Request,
 ) -> Response {
@@ -266,7 +266,7 @@ pub(crate) async fn list_databases(
     )
 )]
 pub(crate) async fn list_tables(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -314,7 +314,7 @@ pub(crate) async fn list_tables(
     )
 )]
 pub(crate) async fn describe_table(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
@@ -360,7 +360,7 @@ pub(crate) async fn describe_table(
     )
 )]
 pub(crate) async fn list_partitions(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {

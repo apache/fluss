@@ -42,6 +42,7 @@ use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 const UNKNOWN_COMPLETION: &str = "write completion is unknown; a retry may duplicate this row";
 
@@ -79,9 +80,14 @@ impl NativeFlussBackend {
         first_failure.map_or(Ok(()), Err)
     }
 
-    /// Runs one idle scan for every configured cluster.
-    pub(crate) async fn clean_expired_connections(&self) {
-        join_all(self.caches.values().map(ConnectionCache::clean_expired)).await;
+    /// Drives all cluster cleaners as part of the Gateway's shutdown lifecycle.
+    pub(crate) async fn run_connection_cleaner(&self, shutdown: &CancellationToken) {
+        join_all(
+            self.caches
+                .values()
+                .map(|cache| cache.run_cleaner(shutdown)),
+        )
+        .await;
     }
 
     fn cache_for(&self, ctx: &RequestContext) -> GatewayResult<&ConnectionCache<NativeConnector>> {
@@ -175,8 +181,8 @@ impl FlussBackend for NativeFlussBackend {
         self.caches.keys().cloned().collect()
     }
 
-    fn has_cluster(&self, id: &str) -> bool {
-        ClusterId::try_from(id).is_ok_and(|id| self.caches.contains_key(&id))
+    fn resolve_cluster(&self, id: &str) -> Option<&ClusterId> {
+        self.caches.get_key_value(id).map(|(id, _)| id)
     }
 
     async fn list_databases(&self, ctx: &RequestContext) -> GatewayResult<Vec<String>> {
@@ -491,9 +497,9 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["alpha", "zeta"]
         );
-        assert!(backend.has_cluster("alpha"));
+        assert_eq!(backend.resolve_cluster("alpha").unwrap().as_str(), "alpha");
         for unknown in ["beta", "Not A Cluster", ""] {
-            assert!(!backend.has_cluster(unknown), "{unknown:?}");
+            assert!(backend.resolve_cluster(unknown).is_none(), "{unknown:?}");
         }
 
         let ctx = RequestContext::for_test("beta", Duration::from_secs(5));

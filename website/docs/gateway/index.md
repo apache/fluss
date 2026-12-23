@@ -33,8 +33,8 @@ To run the Gateway as a binary distribution or container, see
 | Partition DDL | Add and drop partitions |
 | Records | Batch append, upsert, partial update, and delete |
 
-The 1.0 preview does not support HTTP caller authentication, end-user identity
-propagation, primary-key or prefix lookup, log scans, or other record reads.
+The Gateway does not support primary-key or prefix lookup, log scans, or
+other record reads.
 
 ## Before you start
 
@@ -54,18 +54,86 @@ for all settings and defaults.
 
 ### Security
 
-The 1.0 preview implements only `trust` mode: the REST listener does not
-authenticate callers or terminate TLS. `password`, `token`, and
-`trusted-header` are reserved values and do not protect requests.
+The default `trust` mode admits requests anonymously when the `Authorization`
+header is absent or a valid Basic header has an empty username. Any supplied
+username, including `anonymous`, is an unverified name in this mode.
+Other schemes (including Bearer), malformed credentials and
+duplicate `Authorization` headers return HTTP 401. Use `trust` only on a
+trusted network.
 
-Deploy the Gateway behind an authenticated ingress that terminates TLS. The
-container listens on `0.0.0.0`; restrict access to both the REST and Prometheus
-ports with network controls.
+To require HTTP Basic on all `/v1` endpoints, including OpenAPI and cluster
+discovery, configure `gateway.yaml` as follows.
 
-The Gateway uses one shared service connection per Fluss cluster. With
-SASL/PLAIN, Fluss authorizes every request as the configured service account;
-the HTTP caller identity is not forwarded. Grant the service account only the
-required permissions and keep its credentials out of images and source control.
+```yaml
+gateway.security.authentication: password
+gateway.security.password.credentials: 'alice:bcrypt:<bcrypt-hash>,bob:bcrypt:<bcrypt-hash>'
+```
+
+Replace the placeholders with bcrypt hashes (cost 4–14, passwords up to
+72 bytes). The built-in table accepts up to 1,024 comma-separated entries.
+For local testing it also accepts `username:password`. Keep credentials in a
+mounted secret or inject `FLUSS_GATEWAY__SECURITY__PASSWORD__CREDENTIALS`.
+
+Use `curl --user alice http://127.0.0.1:8080/v1/clusters` to enter the password
+at the prompt. Missing or invalid credentials return HTTP 401 with a Basic
+challenge. Health, readiness, and the separate metrics listener remain public.
+
+Custom distributions implement and [register an `HttpAuthenticator`](https://github.com/apache/fluss/blob/main/fluss-gateway/README.md#custom-http-authenticators)
+in their binary. To enable it, set `gateway.security.authentication` to the
+value returned by `HttpAuthenticator::name()` and omit
+`gateway.security.password.credentials`. Registration
+alone leaves the default `trust` mode in effect. The authenticator can inspect the HTTP
+method, URI, headers and direct peer address. Handlers read the request body
+after authentication and admission.
+
+At DEBUG level, Gateway access logs include the verified `caller` and request
+ID in both identity modes. If an authenticator maps the caller to a different
+Fluss user, the log also includes `mapped_user`. These fields remain available
+when validation or admission rejects an authenticated request, including
+HTTP 429 from a full concurrency group. Requests in `trust` mode and requests
+that fail authentication omit the caller.
+
+The Gateway serves HTTP and logs a warning when it listens on a non-loopback
+address. Terminate TLS at the ingress and protect the hop to the Gateway.
+
+#### Forwarding the verified user to Fluss
+
+By default, `service` mode shares one connection per cluster. To apply Fluss
+ACLs to the verified caller for metadata, DDL, and writes, enable `password`
+or a registered authenticator and configure the cluster for
+[impersonation](../security/authentication.md#impersonation).
+
+```yaml
+gateway.cluster.default.connection.security.protocol: sasl
+gateway.cluster.default.connection.service.account: gateway
+gateway.cluster.default.connection.service.secret: <service-secret>
+gateway.cluster.default.connection.identity-mode: user
+```
+
+Grant `gateway` permission to act as the target users on the Fluss listener
+and assign the required ACLs to those users. The Gateway authenticates to
+Fluss with its service credentials and sends the verified Fluss user name as
+the SASL authorization ID. It rejects the service account itself as a target
+and never falls back to that account. Fluss forbids impersonating a super
+user even with an explicit proxy grant. A failed SASL handshake, including
+a missing proxy grant, returns HTTP 500. ACL denials for metadata and DDL requests
+return HTTP 403. For batch writes, [check each entry](#check-write-results).
+A denied write can surface as `backend` or `timeout`. If Fluss denies writer
+initialization, later writes on the same connection can fail with `unavailable`.
+
+Fluss uses `User:ANONYMOUS` for plaintext connections. If a verified caller's
+name matches that principal under `security.acl.principal.ignore-case`, map
+the caller to a distinct Fluss user to keep their ACLs separate.
+
+In `user` mode, each Gateway instance caches one connection per logical cluster
+and verified Fluss user. Callers mapped to the same user share its permissions
+and connection. Cached connections and pending dials count toward `connection.max`
+(default 512 per cluster). The Gateway checks for idle connections every
+30 seconds and when a new user needs a slot in a full cache. A connection
+is eligible for removal when no request holds it and its last acquisition
+was at least `connection.idle-timeout` ago (default 10 minutes). Removed
+connections drain in the background. If no slot is available, the new user
+receives HTTP 429.
 
 ### Health checks
 

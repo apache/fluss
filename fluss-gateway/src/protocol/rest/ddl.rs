@@ -35,12 +35,13 @@ use fluss::metadata::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::sync::Arc;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 /// DDL routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<RestState> {
+pub fn routes() -> OpenApiRouter<Arc<RestState>> {
     OpenApiRouter::new()
         .routes(routes!(create_database))
         .routes(routes!(drop_database))
@@ -172,7 +173,7 @@ pub struct CreatePartitionBody {
     )
 )]
 pub(crate) async fn create_database(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path(cluster): Path<String>,
     request: Request,
 ) -> Response {
@@ -218,7 +219,7 @@ pub(crate) async fn create_database(
     )
 )]
 pub(crate) async fn drop_database(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -261,7 +262,7 @@ pub(crate) async fn drop_database(
     )
 )]
 pub(crate) async fn create_table(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database)): Path<(String, String)>,
     request: Request,
 ) -> Response {
@@ -320,7 +321,7 @@ pub(crate) async fn create_table(
     )
 )]
 pub(crate) async fn alter_table(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
@@ -362,7 +363,7 @@ pub(crate) async fn alter_table(
     )
 )]
 pub(crate) async fn drop_table(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
@@ -407,7 +408,7 @@ pub(crate) async fn drop_table(
     )
 )]
 pub(crate) async fn create_partition(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
@@ -465,7 +466,7 @@ pub(crate) async fn create_partition(
     )
 )]
 pub(crate) async fn drop_partition(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table, partition)): Path<(String, String, String, String)>,
     request: Request,
 ) -> Response {

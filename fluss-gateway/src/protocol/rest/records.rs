@@ -20,18 +20,15 @@
 
 use crate::backend::context::RequestContext;
 use crate::backend::types::ClusterId;
-use crate::backend::unknown_cluster;
 use crate::backend::{FlussBackend, WriteRequest, WriteResult};
 use crate::error::{ErrorEnvelope, ErrorKind, GatewayError, GatewayResult};
 use crate::observability;
 use crate::protocol::rest::codec::{RowDecodeError, RowShape, SchemaDecoder};
 use crate::protocol::rest::{
-    RestState, error_response, json_response, request_context, request_id,
+    RestState, collect_body, error_response, json_response, request_id, resolve_cluster,
     validate_json_content_type,
 };
-use axum::body::Bytes;
-use axum::extract::{FromRequest, Path, Request, State};
-use axum::http::StatusCode;
+use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use fluss::TableId;
 use fluss::metadata::{TableInfo, TablePath};
@@ -46,7 +43,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 /// Records routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<RestState> {
+pub fn routes() -> OpenApiRouter<Arc<RestState>> {
     OpenApiRouter::new().routes(routes!(write_records))
 }
 
@@ -497,7 +494,7 @@ pub struct WriteResponse {
     )
 )]
 pub(crate) async fn write_records(
-    State(state): State<RestState>,
+    State(state): State<Arc<RestState>>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
@@ -517,11 +514,7 @@ async fn run_write(
     validate_json_content_type(request.headers())?;
     ensure_json_acceptable(request.headers())?;
 
-    let cluster_id = ClusterId::try_from(cluster).map_err(|_| unknown_cluster(cluster))?;
-    if !state.backend.has_cluster(cluster_id.as_str()) {
-        return Err(unknown_cluster(cluster));
-    }
-    let ctx = request_context(cluster_id, &request);
+    let (backend, ctx) = resolve_cluster(state, &request, cluster)?;
 
     let body = collect_body(request).await?;
     state.write_rate.admit(body.len())?;
@@ -544,15 +537,15 @@ async fn run_write(
     let path = TablePath::new(database, table);
     let write_request = decode_batch(
         &ctx,
-        state.backend.as_ref(),
-        state.schemas.as_ref(),
+        backend.as_ref(),
+        &state.schemas,
         &path,
         &entries,
         partial_update_columns,
     )
     .await?;
 
-    let result = state.backend.write(&ctx, write_request).await?;
+    let result = backend.write(&ctx, write_request).await?;
 
     observability::write_bytes(ctx.cluster_id().as_str(), body.len() as u64);
     if !result.failures.is_empty() {
@@ -571,17 +564,6 @@ async fn run_write(
         );
     }
     json_response(&shape_response(&entries, result))
-}
-
-/// Applies the router's byte cap while reading, including bodies without Content-Length.
-async fn collect_body(request: Request) -> Result<Bytes, GatewayError> {
-    Bytes::from_request(request, &()).await.map_err(|error| {
-        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            GatewayError::limit_exceeded("the request body exceeds the byte limit")
-        } else {
-            GatewayError::invalid_argument(format!("the request body is unreadable: {error}"))
-        }
-    })
 }
 
 /// Validates the entry envelope and lifts each row object out as raw bytes.
@@ -660,7 +642,7 @@ mod tests {
     use crate::backend::fake::FakeFlussBackend;
     use crate::backend::fake::{log_table_info, users_table_info};
     use crate::protocol::rest::{RestOptions, test_support};
-    use axum::body::Body;
+    use axum::body::{Body, Bytes};
     use axum::http::{Request as HttpRequest, StatusCode};
     use fluss::metadata::{DataType, JsonSerde, Schema, TableDescriptor};
     use http_body_util::BodyExt;
@@ -974,11 +956,29 @@ mod tests {
         let backend = catalog();
         let mut options = test_support::test_options();
         options.max_body_bytes = 256;
+        options.write_max_concurrent_requests = 1;
         let app = app_with(Arc::clone(&backend), options);
+        let upload = |body| {
+            app.clone().oneshot(
+                HttpRequest::post(USERS)
+                    .header("content-type", "application/json")
+                    .body(body)
+                    .unwrap(),
+            )
+        };
+
+        // Each failed upload must release the only write slot for the next request.
+        let chunks = [Ok("partial"), Err(std::io::Error::other("interrupted"))];
+        let interrupted = Body::from_stream(futures_util::stream::iter(chunks));
+        assert_eq!(
+            upload(interrupted).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert!(backend.writes().is_empty());
         for (size, status) in [
-            (256, StatusCode::OK),
             (257, StatusCode::PAYLOAD_TOO_LARGE),
             (4096, StatusCode::PAYLOAD_TOO_LARGE),
+            (256, StatusCode::OK),
         ] {
             let mut body = br#"{"entries":[{"id":"e1","upsert":{"id":1}}]}"#.to_vec();
             body.resize(size, b' ');
@@ -989,18 +989,7 @@ mod tests {
                 counter.fetch_add(1, Ordering::Relaxed);
                 Ok::<_, std::convert::Infallible>(chunk)
             }));
-            let response = app
-                .clone()
-                .oneshot(
-                    HttpRequest::builder()
-                        .method("POST")
-                        .uri(USERS)
-                        .header("content-type", "application/json")
-                        .body(Body::from_stream(stream))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
+            let response = upload(Body::from_stream(stream)).await.unwrap();
             assert_eq!(response.status(), status, "body size {size}");
             assert!(
                 read.load(Ordering::Relaxed) <= 3,
@@ -1013,7 +1002,7 @@ mod tests {
             }
             assert_eq!(
                 backend.writes().len(),
-                1,
+                usize::from(status == StatusCode::OK),
                 "only the boundary-sized body is written"
             );
         }

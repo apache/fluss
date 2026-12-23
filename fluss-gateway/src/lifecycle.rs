@@ -26,29 +26,39 @@
 //! no work that another instance would have to pick up.
 
 use crate::backend::client::NativeFlussBackend;
-use crate::backend::connection::CLEANUP_INTERVAL;
-use crate::config::GatewayConfig;
+use crate::config::{
+    self, CliOverrides, ConfigError, GatewayConfig, PASSWORD_MODE, ResolvedAuthentication,
+    TRUST_MODE,
+};
 use crate::error::{GatewayError, panic_message};
 use crate::observability;
 use crate::protocol::rest;
+use crate::protocol::rest::auth::{HttpAuthState, HttpAuthenticator};
 use axum::Router;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use futures_util::FutureExt;
 use hyper::server::conn::http1;
+use hyper::service::{Service, service_fn};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use hyper_util::service::TowerToHyperService;
 use metrics_exporter_prometheus::PrometheusHandle;
+use std::collections::BTreeMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
+use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-type RunError = Box<dyn std::error::Error + Send + Sync>;
+/// An error starting or running a Gateway.
+pub type RunError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Named terminal result from one process-owned asynchronous subsystem.
 struct TaskExit {
@@ -199,6 +209,18 @@ impl RunningGateway {
         self.finish(None).await
     }
 
+    async fn wait_for_shutdown(mut self) -> Result<(), RunError> {
+        let unexpected_exit = tokio::select! {
+            biased;
+            result = self.tasks.join_next() => Some(unexpected_task_detail(result)),
+            _ = shutdown_signal() => {
+                log::info!("shutdown signal received");
+                None
+            }
+        };
+        self.finish(unexpected_exit).await
+    }
+
     async fn finish(mut self, unexpected_exit: Option<String>) -> Result<(), RunError> {
         let shutdown_started = Instant::now();
         self.readiness.begin_quiescing();
@@ -247,35 +269,115 @@ impl RunningGateway {
     }
 }
 
+type HttpAuthenticatorFactory =
+    Box<dyn FnOnce() -> Result<Box<dyn HttpAuthenticator>, RunError> + Send>;
+
+/// Configures the HTTP authenticators available at Gateway startup.
+#[derive(Default)]
+pub struct GatewayBuilder {
+    authenticators: BTreeMap<&'static str, HttpAuthenticatorFactory>,
+}
+
+impl GatewayBuilder {
+    /// Creates a builder with the built-in trust and password modes.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a factory under [`HttpAuthenticator::name`].
+    /// Only the selected factory runs, once before the listeners bind.
+    pub fn register_authenticator<A, F>(mut self, create: F) -> Result<Self, ConfigError>
+    where
+        A: HttpAuthenticator + 'static,
+        F: FnOnce() -> Result<A, RunError> + Send + 'static,
+    {
+        let name = A::name();
+        self.validate_authenticator_name(name)?;
+        self.authenticators
+            .insert(name, Box::new(move || Ok(Box::new(create()?))));
+        Ok(self)
+    }
+
+    fn validate_authenticator_name(&self, name: &str) -> Result<(), ConfigError> {
+        let valid = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+        if name.is_empty() || !name.bytes().all(valid) {
+            return Err(ConfigError::invalid("invalid authenticator name"));
+        }
+        if matches!(name, TRUST_MODE | PASSWORD_MODE) || self.authenticators.contains_key(name) {
+            return Err(ConfigError::invalid(format!(
+                "authenticator {name:?} is already registered"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Loads and validates configuration without initializing any plugins.
+    pub fn load_config(
+        &self,
+        path: Option<&Path>,
+        env: &BTreeMap<String, String>,
+        cli: &CliOverrides,
+    ) -> Result<GatewayConfig, ConfigError> {
+        let config = config::read(path, env, cli)?;
+        config.validate_with(|name| self.authenticators.get(name))?;
+        Ok(config)
+    }
+
+    /// Starts a Gateway with the selected authenticator shared across requests.
+    pub async fn start(mut self, config: GatewayConfig) -> Result<RunningGateway, RunError> {
+        let mode = config.validate_with(|name| self.authenticators.remove(name))?;
+        let authenticator: Option<Box<dyn HttpAuthenticator>> = match mode {
+            ResolvedAuthentication::Trust => None,
+            ResolvedAuthentication::Password(authenticator) => Some(Box::new(authenticator)),
+            ResolvedAuthentication::Registered(create) => Some(create().map_err(|_| {
+                // Authenticator errors can contain private configuration.
+                ConfigError::invalid(format!(
+                    "could not initialize authenticator {:?}",
+                    config.security.authentication
+                ))
+            })?),
+        };
+        start_internal(config, HttpAuthState::new(authenticator)?).await
+    }
+
+    /// Runs the shared CLI until shutdown. Configuration errors exit with 2 and runtime failures with 1.
+    pub async fn run_cli(self) -> ExitCode {
+        let result = async {
+            let config = config::read_cli()?;
+            observability::init_logging();
+            self.start(config).await?.wait_for_shutdown().await
+        }
+        .await;
+        match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) if error.is::<ConfigError>() => {
+                eprintln!("fluss-gateway: {error}");
+                ExitCode::from(2)
+            }
+            Err(error) => {
+                log::error!("fluss-gateway failed: {error}");
+                ExitCode::FAILURE
+            }
+        }
+    }
+}
+
 /// Runs the gateway until a process shutdown signal or any process-owned task exits unexpectedly.
 pub async fn run(config: GatewayConfig) -> Result<(), RunError> {
-    let mut gateway = start(config).await?;
-    let unexpected_exit = tokio::select! {
-        biased;
-        result = gateway.tasks.join_next() => {
-            Some(unexpected_task_detail(result))
-        }
-        _ = shutdown_signal() => {
-            log::info!("shutdown signal received");
-            None
-        }
-    };
-    gateway.finish(unexpected_exit).await
+    start(config).await?.wait_for_shutdown().await
 }
 
 /// Validates the complete configuration, then binds listeners and starts serving without requiring Fluss to be
 /// available.
 pub async fn start(config: GatewayConfig) -> Result<RunningGateway, RunError> {
-    config.validate()?;
-    let backend = Arc::new(NativeFlussBackend::from_config(&config));
-    start_internal(config, backend).await
+    GatewayBuilder::new().start(config).await
 }
 
-/// Binds the listeners, installs the router, and spawns every process-owned task.
 async fn start_internal(
     config: GatewayConfig,
-    backend: Arc<NativeFlussBackend>,
+    authentication: HttpAuthState,
 ) -> Result<RunningGateway, RunError> {
+    let backend = Arc::new(NativeFlussBackend::from_config(&config));
     log::debug!("effective configuration: {}", config.redacted_debug());
     for warning in config.warnings() {
         log::warn!("{warning}");
@@ -302,6 +404,7 @@ async fn start_internal(
     let router = rest::build(
         &config.server.rest,
         &config.request_limits,
+        authentication,
         backend.clone(),
         &readiness,
         local_addr,
@@ -313,13 +416,10 @@ async fn start_internal(
     let cleaner_backend = backend.clone();
     let cleaner_shutdown = shutdown.clone();
     spawn_named(&mut tasks, "connection cleaner", async move {
-        let mut interval = tokio::time::interval(CLEANUP_INTERVAL);
-        loop {
-            tokio::select! {
-                () = cleaner_shutdown.cancelled() => return Ok(()),
-                _ = interval.tick() => cleaner_backend.clean_expired_connections().await,
-            }
-        }
+        cleaner_backend
+            .run_connection_cleaner(&cleaner_shutdown)
+            .await;
+        Ok(())
     });
     spawn_named(
         &mut tasks,
@@ -431,7 +531,7 @@ async fn serve(
     let graceful = hyper_util::server::graceful::GracefulShutdown::new();
     let mut connections = JoinSet::new();
     loop {
-        let socket = tokio::select! {
+        let (socket, peer) = tokio::select! {
             biased;
             _ = shutdown.cancelled() => break,
             socket = accept_with_retry(&listener) => socket,
@@ -443,7 +543,11 @@ async fn serve(
         builder
             .timer(TokioTimer::new())
             .header_read_timeout(header_read_timeout);
-        let service = TowerToHyperService::new(router.clone());
+        let router = TowerToHyperService::new(router.clone());
+        let service = service_fn(move |mut request| {
+            request.extensions_mut().insert(ConnectInfo(peer));
+            router.call(request)
+        });
         // The non-upgradeable connection is what `graceful.watch` accepts; the gateway has no
         // upgrade-based protocol.
         let connection = graceful.watch(builder.serve_connection(TokioIo::new(socket), service));
@@ -483,10 +587,12 @@ async fn serve(
 /// The retry loop lives inside this future, as it does in `axum::serve`'s `Listener::accept`, so a
 /// signal arriving during the backoff cancels the wait rather than having to outlast it; both
 /// awaited operations are cancellation-safe.
-async fn accept_with_retry(listener: &tokio::net::TcpListener) -> tokio::net::TcpStream {
+async fn accept_with_retry(
+    listener: &tokio::net::TcpListener,
+) -> (tokio::net::TcpStream, SocketAddr) {
     loop {
         match listener.accept().await {
-            Ok((socket, _remote)) => return socket,
+            Ok(connection) => return connection,
             Err(error) => handle_accept_error(error).await,
         }
     }
@@ -624,6 +730,14 @@ mod tests {
     use crate::error::ErrorKind;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn rejects_reserved_and_invalid_authenticator_names() {
+        let builder = GatewayBuilder::new();
+        for name in ["trust", "password", "", " invalid "] {
+            assert!(builder.validate_authenticator_name(name).is_err());
+        }
+    }
+
     struct DropGuard(Arc<AtomicUsize>);
 
     impl Drop for DropGuard {
@@ -746,11 +860,8 @@ mod tests {
         let mut config = GatewayConfig::default();
         config.server.rest.bind_address = "127.0.0.1:0".parse().expect("valid address");
         config.server.metrics.enabled = false;
-        let backend = Arc::new(NativeFlussBackend::from_config(&config));
-
-        let gateway = start_internal(config, backend.clone())
-            .await
-            .expect("the gateway starts");
+        let gateway = start(config).await.expect("the gateway starts");
+        let backend = gateway.backend.clone();
         gateway.shutdown().await.expect("clean shutdown");
 
         let context = RequestContext::for_test("default", Duration::from_secs(1));

@@ -21,13 +21,15 @@ mod support;
 
 use fluss::client::FlussConnection;
 use fluss::config::Config;
-use fluss::metadata::{DataTypes, Schema, TableBucket, TableDescriptor, TablePath};
+use fluss::metadata::{
+    AclInfo, DataTypes, OperationType, PermissionType, ResourceType, Schema, TableBucket,
+    TableDescriptor, TablePath,
+};
 use fluss::row::{DataGetters, GenericRow};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
-use support::{Api, ChildGuard, await_http_ok, binary, free_port};
+use support::{Api, ChildGuard, await_http_ok, binary, free_port, write_config};
 
 const DATABASE: &str = "gateway_e2e";
 const TABLE: &str = "events";
@@ -36,6 +38,8 @@ const KV_TABLE: &str = "profiles";
 const JOURNEY_DATABASE: &str = "gateway_e2e_journey";
 const SERVICE_ACCOUNT: &str = "admin";
 const SERVICE_SECRET: &str = "admin-secret";
+const UPSERT_PROFILE: &str =
+    r#"{"entries":[{"id":"p1","upsert":{"id":1,"name":"service","note":null}}]}"#;
 
 /// A detached Docker cluster managed through the same helper used by the other language bindings.
 ///
@@ -71,6 +75,12 @@ impl FlussCluster {
             .args(["start", "--name"])
             .arg(&cluster.name)
             .arg("--sasl")
+            .arg("--cluster-config")
+            .arg(serde_json::json!({
+                "security.sasl.listener.name.client.plain.proxy-users": format!("{SERVICE_ACCOUNT}:alice;bob"),
+                "authorizer.enabled": "true",
+                "super.users": format!("User:{SERVICE_ACCOUNT}"),
+            }).to_string())
             .args(["--port", &port.to_string()])
             .output()
             .expect("start the Fluss test cluster helper");
@@ -122,97 +132,57 @@ fn stop_cluster(helper: &Path, name: &str) -> std::io::Result<std::process::Outp
     Command::new(helper).args(["stop", "--name", name]).output()
 }
 
-/// Finds the SASL and plaintext host-port pairs for the coordinator and single tablet server.
-fn free_cluster_port_pair() -> u16 {
-    for _ in 0..100 {
-        let candidate = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a candidate port");
-        let port = candidate.local_addr().expect("candidate address").port();
-        drop(candidate);
-        let Some(sasl_tablet) = port.checked_add(1) else {
-            continue;
-        };
-        let Some(plaintext_coordinator) = port.checked_add(100) else {
-            continue;
-        };
-        let Some(plaintext_tablet) = port.checked_add(101) else {
-            continue;
-        };
-        let mut reservations = Vec::new();
-        for candidate in [port, sasl_tablet, plaintext_coordinator, plaintext_tablet] {
-            match std::net::TcpListener::bind(("127.0.0.1", candidate)) {
-                Ok(listener) => reservations.push(listener),
-                Err(_) => break,
-            }
-        }
-        if reservations.len() == 4 {
-            return port;
-        }
-    }
-    panic!("failed to find the four ports for a SASL Fluss test cluster");
+fn free_cluster_port() -> u16 {
+    // Keep both Docker listener pairs below the usual ephemeral port range during startup.
+    let start = 10_000 + 2 * (std::process::id() % 10_000) as u16;
+    (start..start + 100)
+        .step_by(2)
+        .find(|&port| {
+            [port, port + 1, port + 100, port + 101]
+                .into_iter()
+                .all(|p| std::net::TcpListener::bind(("127.0.0.1", p)).is_ok())
+        })
+        .expect("four available ports for the SASL Fluss test cluster")
 }
 
-/// Writes the production Gateway configuration that points its default cluster at the test cluster.
-fn write_gateway_config(
-    directory: &tempfile::TempDir,
-    port: u16,
+async fn start_gateway(
     bootstrap_servers: &str,
     security_protocol: &str,
-) -> std::path::PathBuf {
-    let path = directory.path().join("gateway.yaml");
-    let mut file = std::fs::File::create(&path).expect("create gateway config");
-    writeln!(file, "gateway.rest.listen: 127.0.0.1:{port}").expect("write REST listener");
-    writeln!(file, "gateway.metrics.enabled: false").expect("disable metrics listener");
-    writeln!(
-        file,
-        "gateway.cluster.default.bootstrap.servers: {bootstrap_servers}"
-    )
-    .expect("write Fluss bootstrap servers");
-    writeln!(
-        file,
-        "gateway.cluster.default.connection.security.protocol: {security_protocol}"
-    )
-    .expect("write Fluss security protocol");
-    if security_protocol == "sasl" {
-        writeln!(
-            file,
-            "gateway.cluster.default.connection.service.account: {SERVICE_ACCOUNT}"
-        )
-        .expect("write Gateway service account");
-        writeln!(
-            file,
-            "gateway.cluster.default.connection.service.secret: {SERVICE_SECRET}"
-        )
-        .expect("write Gateway service secret");
-    }
-    path
-}
-
-async fn assert_metadata_apis(
-    bootstrap_servers: &str,
-    security_protocol: &str,
-    catalog_journey: bool,
-) {
-    let gateway_port = free_port();
-    let directory = tempfile::tempdir().expect("temporary Gateway config directory");
-    let config = write_gateway_config(
-        &directory,
-        gateway_port,
-        bootstrap_servers,
-        security_protocol,
+    identity_mode: &str,
+) -> (ChildGuard, Api) {
+    let port = free_port();
+    let mut settings = format!(
+        "gateway.cluster.default.bootstrap.servers: {bootstrap_servers}\n\
+         gateway.cluster.default.connection.security.protocol: {security_protocol}\n\
+         gateway.cluster.default.connection.identity-mode: {identity_mode}\n"
     );
-    let child = binary()
-        .arg("--config")
-        .arg(config)
-        .spawn()
-        .expect("start the Gateway binary");
-    let mut gateway = ChildGuard(child);
-    let base = format!("http://127.0.0.1:{gateway_port}");
+    if security_protocol == "sasl" {
+        settings.push_str(&format!(
+            "gateway.security.authentication: password\n\
+             gateway.security.password.credentials: alice:http-secret,bob:other-secret,carol:no-proxy\n\
+             gateway.cluster.default.connection.service.account: {SERVICE_ACCOUNT}\n\
+             gateway.cluster.default.connection.service.secret: {SERVICE_SECRET}"
+        ));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let config = write_config(&dir, port, &settings);
+    let gateway = ChildGuard(binary().arg("--config").arg(config).spawn().unwrap());
+    let api = Api::new(format!("http://127.0.0.1:{port}"));
     assert!(
-        await_http_ok(&format!("{base}/ready"), Duration::from_secs(15)).await,
+        await_http_ok(&api.url("/ready"), Duration::from_secs(15)).await,
         "Gateway becomes ready"
     );
+    (gateway, api)
+}
 
-    let api = Api::new(base);
+async fn assert_metadata_apis(bootstrap_servers: &str, security_protocol: &str) {
+    let (mut gateway, api) = start_gateway(bootstrap_servers, security_protocol, "service").await;
+    let api = if security_protocol == "sasl" {
+        assert_eq!(api.get("/v1/clusters").await.status(), 401);
+        api.basic_auth("bob", "other-secret")
+    } else {
+        api
+    };
     assert_eq!(
         api.get_ok("/v1/clusters").await,
         serde_json::json!({"clusters": ["default"]})
@@ -232,8 +202,13 @@ async fn assert_metadata_apis(
             .await,
         serde_json::json!({"tables": [LOG_TABLE, TABLE, KV_TABLE]})
     );
-    if catalog_journey {
+    if security_protocol == "sasl" {
         assert_catalog_journey(&api).await;
+        // Bob has only DESCRIBE on this table. Service mode writes as the Gateway account.
+        let records =
+            format!("/v1/clusters/default/databases/{DATABASE}/tables/{KV_TABLE}/records");
+        let result = api.post_json_text_ok(&records, UPSERT_PROFILE).await;
+        assert_eq!(result["success_count"], 1, "{result}");
     }
 
     gateway.send_sigterm();
@@ -411,35 +386,26 @@ async fn assert_catalog_journey(api: &Api) {
 }
 
 /// Writes over HTTP and reads back with the native client.
-async fn assert_write_apis(
-    bootstrap_servers: &str,
-    security_protocol: &str,
-    connection: &FlussConnection,
-) {
-    let gateway_port = free_port();
-    let directory = tempfile::tempdir().expect("temporary Gateway config directory");
-    let config = write_gateway_config(
-        &directory,
-        gateway_port,
-        bootstrap_servers,
-        security_protocol,
-    );
-    let child = binary()
-        .arg("--config")
-        .arg(config)
-        .spawn()
-        .expect("start the Gateway binary");
-    let mut gateway = ChildGuard(child);
-    let base = format!("http://127.0.0.1:{gateway_port}");
-    assert!(
-        await_http_ok(&format!("{base}/ready"), Duration::from_secs(15)).await,
-        "Gateway becomes ready"
-    );
-    let api = Api::new(base);
+async fn assert_write_apis(bootstrap_servers: &str, connection: &FlussConnection) {
+    let (mut gateway, anonymous) = start_gateway(bootstrap_servers, "sasl", "user").await;
+    let api = anonymous.basic_auth("alice", "http-secret");
+    let bob = anonymous.basic_auth("bob", "other-secret");
+    let tables = format!("/v1/clusters/default/databases/{DATABASE}/tables");
+    // A verified caller without a proxy grant must never use the service connection.
+    let carol = anonymous.basic_auth("carol", "no-proxy");
+    assert_eq!(carol.get(&tables).await.status(), 500);
+    let (status, _, denied) = bob
+        .post(
+            "/v1/clusters/default/databases",
+            &serde_json::json!({"database":"denied"}),
+        )
+        .await;
+    assert_eq!(status, 403, "{denied}");
+    assert_eq!(denied["error"]["code"], "unauthorized");
 
     let appended = api
         .post_json_text_ok(
-            &format!("/v1/clusters/default/databases/{DATABASE}/tables/{LOG_TABLE}/records"),
+            &format!("{tables}/{LOG_TABLE}/records"),
             r#"{"entries":[
                 {"id":"a1","append":{"ts":"1700000000000","message":"first"}},
                 {"id":"a2","append":{"ts":"1700000000001","message":"second"}}
@@ -448,8 +414,13 @@ async fn assert_write_apis(
         .await;
     assert_eq!(appended["success_count"], 2, "{appended}");
 
+    assert_eq!(
+        bob.get(&format!("{tables}/{LOG_TABLE}")).await.status(),
+        403
+    );
+
     // Upsert rows, then delete one.
-    let records = format!("/v1/clusters/default/databases/{DATABASE}/tables/{KV_TABLE}/records");
+    let records = format!("{tables}/{KV_TABLE}/records");
     let upserted = api
         .post_json_text_ok(
             &records,
@@ -463,6 +434,11 @@ async fn assert_write_apis(
         )
         .await;
     assert_eq!(upserted["success_count"], 5, "{upserted}");
+
+    // The native writer can report ACL denials differently during initialization and writes.
+    let denied = bob.post_json_text_ok(&records, UPSERT_PROFILE).await;
+    assert_eq!(denied["success_count"], 0, "{denied}");
+    assert_eq!(denied["error_count"], 1, "{denied}");
 
     let deleted = api
         .post_json_text_ok(&records, r#"{"entries":[{"id":"d1","delete":{"id":3}}]}"#)
@@ -670,7 +646,7 @@ async fn assert_kv_rows_reached_fluss(connection: &FlussConnection) {
 
 #[tokio::test]
 async fn metadata_apis_support_plaintext_and_sasl_fluss_clusters() {
-    let cluster = tokio::task::spawn_blocking(|| FlussCluster::start(free_cluster_port_pair()))
+    let cluster = tokio::task::spawn_blocking(|| FlussCluster::start(free_cluster_port()))
         .await
         .expect("cluster startup task");
 
@@ -739,9 +715,44 @@ async fn metadata_apis_support_plaintext_and_sasl_fluss_clusters() {
         .await
         .expect("create the KV table");
 
-    assert_metadata_apis(&cluster.plaintext_bootstrap_servers, "plaintext", false).await;
-    assert_metadata_apis(&cluster.sasl_bootstrap_servers, "sasl", true).await;
-    assert_write_apis(&cluster.sasl_bootstrap_servers, "sasl", &connection).await;
+    let describe = AclInfo {
+        principal_type: "User".into(),
+        principal_name: "ANONYMOUS".into(),
+        resource_type: ResourceType::Table,
+        resource_name: "*".into(),
+        host: "*".into(),
+        operation_type: OperationType::Describe,
+        permission_type: PermissionType::Allow,
+    };
+    let table = |user: &str, name: &str, operation_type| AclInfo {
+        principal_name: user.into(),
+        resource_name: TablePath::new(DATABASE, name).to_string(),
+        operation_type,
+        ..describe.clone()
+    };
+    let grants = vec![
+        AclInfo {
+            resource_type: ResourceType::Database,
+            resource_name: DATABASE.into(),
+            ..describe.clone()
+        },
+        describe.clone(),
+        table("alice", LOG_TABLE, OperationType::All),
+        table("alice", KV_TABLE, OperationType::All),
+        table("alice", "recreated_profiles", OperationType::All),
+        table("bob", KV_TABLE, OperationType::Describe),
+    ];
+    let results = admin.create_acls(grants).await.unwrap();
+    assert!(
+        results
+            .iter()
+            .all(|r| r.error.as_ref().is_none_or(|e| e.code == 0)),
+        "{results:?}"
+    );
+
+    assert_metadata_apis(&cluster.plaintext_bootstrap_servers, "plaintext").await;
+    assert_metadata_apis(&cluster.sasl_bootstrap_servers, "sasl").await;
+    assert_write_apis(&cluster.sasl_bootstrap_servers, &connection).await;
 
     connection
         .close(Duration::from_secs(10))
