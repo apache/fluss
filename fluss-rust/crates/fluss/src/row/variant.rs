@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-pub(crate) mod binary;
+mod binary;
 use super::{Datum, Variant};
 use crate::error::{Error, Result};
 use binary::{Action, Container, visit};
 use parquet_variant::{Variant as Value, VariantMetadata};
 use parquet_variant_json::VariantToJson;
+use std::io::Write;
 
 fn invalid(message: impl ToString) -> Error {
     Error::IllegalArgument {
@@ -31,42 +32,6 @@ fn invalid(message: impl ToString) -> Error {
 impl<'a> From<Variant<'a>> for Datum<'a> {
     fn from(v: Variant<'a>) -> Self {
         Datum::Variant(v)
-    }
-}
-
-// One validated dictionary and root index per input row, shared by
-// all fields in a projection. Child buffers retain their original bytes.
-pub(crate) struct VariantRef<'a> {
-    metadata: &'a [u8],
-    md: VariantMetadata<'a>,
-    root: Option<Container<'a>>,
-}
-
-impl<'a> VariantRef<'a> {
-    pub(crate) fn new(metadata: &'a [u8], bytes: &'a [u8]) -> Result<Self> {
-        let md = dictionary(metadata, bytes)?;
-        let root = binary::inspect(&md, bytes, &mut Action::Read)?;
-        Ok(Self { metadata, md, root })
-    }
-
-    pub(crate) fn field(&self, name: &str) -> Result<Option<&'a [u8]>> {
-        match &self.root {
-            Some(obj) if obj.is_object() => {
-                let child = obj.field(&self.md, name)?;
-                if let Some(bytes) = child {
-                    visit(&self.md, bytes, &mut Action::Read)?;
-                }
-                Ok(child)
-            }
-            _ => Ok(None),
-        }
-    }
-
-    fn child(&self, bytes: &'a [u8]) -> Variant<'a> {
-        Variant {
-            metadata: self.metadata.into(),
-            value: bytes.into(),
-        }
     }
 }
 
@@ -93,12 +58,6 @@ impl<'a> Variant<'a> {
         })
     }
 
-    pub(crate) fn validate_for_write(&self) -> Result<()> {
-        let md = dictionary(&self.metadata, &self.value)?;
-        visit(&md, &self.value, &mut Action::Write)?;
-        Ok(())
-    }
-
     /// Decode one COMPACTED field, excluding the enclosing row's length prefix.
     pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
         let (prefix, body) = bytes
@@ -112,7 +71,8 @@ impl<'a> Variant<'a> {
 
     /// Encode one COMPACTED field, excluding the enclosing row's length prefix.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
-        self.validate_for_write()?;
+        // Copying a borrowed value must preserve all Parquet types we can read.
+        Variant::new(&self.metadata, &self.value)?;
         let mut bytes = Vec::with_capacity(4 + self.metadata.len() + self.value.len());
         bytes.extend_from_slice(&(self.metadata.len() as u32).to_le_bytes());
         bytes.extend_from_slice(&self.metadata);
@@ -135,8 +95,25 @@ impl<'a> Variant<'a> {
 
     /// Missing fields and non-object inputs return None. JSON null is a value.
     pub fn get_field(&self, name: &str) -> Result<Option<Variant<'_>>> {
-        let view = VariantRef::new(&self.metadata, &self.value)?;
-        Ok(view.field(name)?.map(|bytes| view.child(bytes)))
+        let md = dictionary(&self.metadata, &self.value)?;
+        let Some(object) = binary::inspect(&md, &self.value, &mut Action::Read)? else {
+            return Ok(None);
+        };
+        if !object.is_object() {
+            return Ok(None);
+        }
+        object
+            .field(&md, name)?
+            .map(|bytes| self.child(&md, bytes))
+            .transpose()
+    }
+
+    fn child<'b>(&'b self, md: &VariantMetadata<'_>, bytes: &'b [u8]) -> Result<Variant<'b>> {
+        visit(md, bytes, &mut Action::Read)?;
+        Ok(Variant {
+            metadata: self.metadata.as_ref().into(),
+            value: bytes.into(),
+        })
     }
 
     /// Return None for a non-array or an index outside the array.
@@ -144,11 +121,7 @@ impl<'a> Variant<'a> {
     pub fn get_element(&self, index: usize) -> Result<Option<Variant<'_>>> {
         let md = binary::dictionary_view(&self.metadata, &self.value)?;
         if let Some(bytes) = Container::element(&self.value, index)? {
-            visit(&md, bytes, &mut Action::Read)?;
-            return Ok(Some(Variant {
-                metadata: self.metadata.as_ref().into(),
-                value: bytes.into(),
-            }));
+            return self.child(&md, bytes).map(Some);
         }
         // A malformed raw view must not look like a missing element.
         visit(&md, &self.value, &mut Action::Read)?;
@@ -159,20 +132,45 @@ impl<'a> Variant<'a> {
 // Preserve decimal scale and quote non-finite floats, including nested values.
 fn append_json(value: Value<'_, '_>, out: &mut Vec<u8>) -> Result<()> {
     match value {
-        Value::Decimal4(_)
-        | Value::Decimal8(_)
-        | Value::Decimal16(_)
-        | Value::Double(_)
-        | Value::Float(_) => {
-            let text = super::variant_cast::string(&value)
-                .ok_or_else(|| invalid("Invalid VARIANT scalar"))?;
-            if matches!(text.as_str(), "NaN" | "Infinity" | "-Infinity") {
-                serde_json::to_writer(out, &text).map_err(invalid)?;
-            } else {
-                out.extend_from_slice(text.as_bytes());
-            }
+        Value::Decimal4(_) | Value::Decimal8(_) | Value::Decimal16(_) => {
+            let d = value
+                .as_decimal16()
+                .ok_or_else(|| invalid("Invalid VARIANT decimal"))?;
+            let decimal = bigdecimal::BigDecimal::new(d.integer().into(), d.scale().into());
+            out.extend_from_slice(decimal.to_plain_string().as_bytes());
         }
+        Value::Float(f) => append_float(f, out)?,
+        Value::Double(f) => append_float(f, out)?,
+        // parquet-variant-json 59.0 drops leading zeroes from fractional seconds.
+        Value::Time(t) => write!(out, r#""{t}""#)?,
         _ => value.to_json(out)?,
+    }
+    Ok(())
+}
+
+fn append_float<T: Copy + Into<f64> + std::fmt::Debug + std::fmt::UpperExp>(
+    value: T,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let f = value.into();
+    if f.is_nan() {
+        out.extend_from_slice(br#""NaN""#);
+    } else if f.is_infinite() {
+        out.extend_from_slice(if f > 0. {
+            br#""Infinity""#
+        } else {
+            br#""-Infinity""#
+        });
+    } else if f.abs() >= 1e7 || f != 0. && f.abs() < 1e-3 {
+        // Java uses upper-case exponents and always prints a fractional digit.
+        let formatted = format!("{value:E}");
+        if formatted.contains('.') {
+            out.extend_from_slice(formatted.as_bytes());
+        } else {
+            out.extend_from_slice(formatted.replace('E', ".0E").as_bytes());
+        }
+    } else {
+        write!(out, "{value:?}")?;
     }
     Ok(())
 }
@@ -296,6 +294,31 @@ mod tests {
         let reordered = Variant::new(md, &[2, 2, 0, 1, 2, 0, 4, 12, 9, 12, 1])?;
         assert_eq!(reordered.get_field("a")?.unwrap().value.as_ref(), &[12, 1]);
         assert!(Variant::new(md, &[2, 2, 0, 1, 2, 2, 4, 12, 9, 12, 1]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parquet_time_preserves_fractional_leading_zeros() -> Result<()> {
+        // Parquet TIME is in microseconds, even for values below a millisecond.
+        for (micros, expected) in [(1_i64, "00:00:00.000001"), (1000, "00:00:00.001")] {
+            let bytes = [&[68][..], &micros.to_le_bytes()].concat();
+            let time = Variant::new(&[17, 0, 0], &bytes)?;
+            assert_eq!(time.to_json()?, format!(r#""{expected}""#));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn compacted_copy_preserves_external_parquet_values() -> Result<()> {
+        // An array containing a UUID, as in an Arrow batch from a lake reader.
+        let bytes = [
+            3, 1, 0, 17, 80, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        ];
+        let array = Variant::new(&[17, 0, 0], &bytes)?;
+        let encoded = array.to_bytes()?;
+        assert_eq!(&encoded[7..], bytes);
+        let copied = Variant::from_bytes(&encoded)?;
+        assert_eq!(copied.get_element(0)?.unwrap().value.as_ref(), &bytes[4..]);
         Ok(())
     }
 

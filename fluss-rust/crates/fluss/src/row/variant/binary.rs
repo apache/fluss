@@ -57,7 +57,7 @@ fn truncated() -> crate::error::Error {
     invalid("Truncated VARIANT container")
 }
 
-pub(crate) struct Container<'a> {
+pub(super) struct Container<'a> {
     ids: &'a [u8],
     id_width: usize,
     offsets: &'a [u8],
@@ -126,7 +126,7 @@ impl<'a> Container<'a> {
         Ok(Some(array.payload.get(range).ok_or_else(truncated)?))
     }
 
-    pub(crate) fn new(bytes: &'a [u8]) -> Result<Self> {
+    fn new(bytes: &'a [u8]) -> Result<Self> {
         let mut result = Self::parse_header(bytes)?;
         let count = result.len();
         if result.offset(0) != 0 || (0..count).any(|i| result.offset(i) >= result.offset(i + 1)) {
@@ -157,25 +157,25 @@ impl<'a> Container<'a> {
         uint(&self.offsets[i * self.width..(i + 1) * self.width])
     }
 
-    pub(crate) fn is_object(&self) -> bool {
+    pub(super) fn is_object(&self) -> bool {
         self.id_width != 0
     }
 
-    pub(crate) fn len(&self) -> usize {
+    fn len(&self) -> usize {
         self.offsets.len() / self.width - 1
     }
 
-    pub(crate) fn id(&self, i: usize) -> u32 {
+    fn id(&self, i: usize) -> u32 {
         uint(&self.ids[i * self.id_width..(i + 1) * self.id_width]) as u32
     }
 
-    pub(crate) fn name<'m>(&self, md: &VariantMetadata<'m>, i: usize) -> Result<&'m str> {
+    fn name<'m>(&self, md: &VariantMetadata<'m>, i: usize) -> Result<&'m str> {
         Ok(md.get(self.id(i) as usize)?)
     }
 
     // Root lookup is only performed on a validated index. Flink may have
     // used UTF-16 order instead of unsigned UTF-8 for nested objects.
-    pub(crate) fn field(&self, md: &VariantMetadata<'_>, name: &str) -> Result<Option<&'a [u8]>> {
+    pub(super) fn field(&self, md: &VariantMetadata<'_>, name: &str) -> Result<Option<&'a [u8]>> {
         let (mut start, mut end) = (0, self.len());
         while start < end {
             let mid = start + (end - start) / 2;
@@ -194,7 +194,7 @@ impl<'a> Container<'a> {
         Ok(None)
     }
 
-    pub(crate) fn child(&self, i: usize) -> &'a [u8] {
+    fn child(&self, i: usize) -> &'a [u8] {
         let end = self
             .ends
             .as_ref()
@@ -203,7 +203,7 @@ impl<'a> Container<'a> {
     }
 }
 
-pub(crate) fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Result<Value<'m, 'v>> {
+fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Result<Value<'m, 'v>> {
     // The physical width constrains the coefficient, not the scale. Widen
     // only the parsed number; raw projections retain the original encoding.
     let expanded = match bytes {
@@ -248,7 +248,6 @@ fn check_scalar_size(bytes: &[u8]) -> Result<()> {
 
 pub(super) enum Action<'a> {
     Read,
-    Write,
     Json(&'a mut Vec<u8>),
 }
 
@@ -302,16 +301,12 @@ pub(super) fn inspect<'a>(
     if kind < 2 {
         check_scalar_size(bytes)?;
         match action {
-            Action::Write if matches!(bytes[0], 68 | 72 | 76 | 80) => {
-                return Err(invalid("Unsupported Fluss VARIANT primitive"));
-            }
             Action::Json(out) if matches!(bytes[0], 44 | 48 | 52) => {
                 append_temporal_json(bytes, out)?
             }
             Action::Json(out) => super::append_json(decode(md, bytes)?, out)?,
-            // Native temporal values use the full wire range, including values
-            // outside chrono. Only strings and decimals need content checks.
-            _ if kind == 1 || matches!(bytes[0], 32 | 36 | 40 | 64) => {
+            // Native dates and timestamps use the full wire range, beyond chrono.
+            _ if kind == 1 || matches!(bytes[0], 32 | 36 | 40 | 64 | 68) => {
                 decode(md, bytes)?;
             }
             _ => {}
@@ -343,13 +338,9 @@ pub(super) fn inspect<'a>(
 
 // Java can write deep values. Keep one cursor per open container instead of
 // recursing on the thread stack or allocating an entry for every sibling.
-pub(super) fn visit<'a>(
-    md: &VariantMetadata<'_>,
-    bytes: &'a [u8],
-    action: &mut Action<'_>,
-) -> Result<Option<Container<'a>>> {
+pub(super) fn visit(md: &VariantMetadata<'_>, bytes: &[u8], action: &mut Action<'_>) -> Result<()> {
     let Some(mut current) = inspect(md, bytes, action)? else {
-        return Ok(None);
+        return Ok(());
     };
     let mut parents = Vec::new();
     let mut index = 0;
@@ -372,7 +363,7 @@ pub(super) fn visit<'a>(
         }
         if index == current.len() {
             let Some(parent) = parents.pop() else {
-                return Ok(Some(current));
+                return Ok(());
             };
             (current, index) = parent;
             continue;
