@@ -27,6 +27,7 @@ import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -65,6 +66,7 @@ import java.util.Map;
 
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
+import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
@@ -83,6 +85,58 @@ import static org.assertj.core.api.Assertions.tuple;
 class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     private final TestTableNames tableNames = new TestTableNames();
+
+    @Test
+    void testListBucketOffsetsAfterPartitionRecreation() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "offsets_by_partition_id");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_SCHEMA)
+                        .distributedBy(1)
+                        .partitionedBy("b")
+                        .build();
+        long tableId = createTable(path, descriptor, true);
+        PartitionSpec spec = newPartitionSpec("b", "p1");
+        OffsetSpec latest = new OffsetSpec.LatestSpec();
+
+        admin.createPartition(path, spec, false).get();
+        long oldId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+        FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, oldId);
+        TableBucket oldBucket = new TableBucket(tableId, oldId, 0);
+        assertThat(
+                        admin.listBucketOffsets(path, Collections.singleton(oldBucket), latest)
+                                .bucketResult(oldBucket)
+                                .get())
+                .isEqualTo(
+                        admin.listOffsets(path, "p1", Collections.singleton(0), latest)
+                                .bucketResult(0)
+                                .get());
+
+        admin.dropPartition(path, spec, false).get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilPartitionsDropped(path, Collections.singletonList("p1"));
+        admin.createPartition(path, spec, false).get();
+        long newId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+        assertThat(newId).isNotEqualTo(oldId);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, newId);
+        waitUntil(
+                () ->
+                        FLUSS_CLUSTER_EXTENSION.getTabletServers().stream()
+                                .noneMatch(
+                                        server ->
+                                                server.getMetadataCache()
+                                                        .getPhysicalTablePath(oldId)
+                                                        .isPresent()),
+                Duration.ofSeconds(30),
+                "Tablet servers still have metadata for the dropped partition");
+
+        TableBucket newBucket = new TableBucket(tableId, newId, 0);
+        ListBucketOffsetsResult result =
+                admin.listBucketOffsets(
+                        path, Arrays.asList(oldBucket, newBucket), new OffsetSpec.EarliestSpec());
+        assertThatThrownBy(() -> result.bucketResult(oldBucket).get())
+                .hasCauseInstanceOf(PartitionNotExistException.class);
+        assertThat(result.bucketResult(newBucket).get()).isZero();
+    }
 
     @Test
     void testListPartitionInfos() throws Exception {

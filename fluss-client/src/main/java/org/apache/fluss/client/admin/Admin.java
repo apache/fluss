@@ -707,6 +707,29 @@ public interface Admin extends AutoCloseable {
             OffsetSpec offsetSpec);
 
     /**
+     * Lists offsets for buckets of one table, which may span multiple partitions. Duplicate buckets
+     * are queried once. An empty collection returns an empty result without contacting the server.
+     *
+     * <p>If metadata lookup reports a missing partition, only its buckets fail with {@link
+     * PartitionNotExistException}. Use {@link ListBucketOffsetsResult#bucketResult(TableBucket)} to
+     * read other buckets independently. A replacement partition with the same name has a different
+     * ID. Table lookup and authorization failures apply to the whole request.
+     *
+     * @param tablePath the table that owns all requested buckets
+     * @param buckets the buckets to query, including partition IDs for a partitioned table
+     * @param offsetSpec the earliest, latest, or timestamp-based offset to fetch
+     * @return the individual bucket results and their aggregate
+     * @throws IllegalArgumentException if the table ID or partitioning does not match the table
+     * @throws UnsupportedOperationException if this implementation does not support batch lookup
+     * @since 1.1
+     */
+    default ListBucketOffsetsResult listBucketOffsets(
+            TablePath tablePath, Collection<TableBucket> buckets, OffsetSpec offsetSpec) {
+        throw new UnsupportedOperationException(
+                "Listing offsets by table bucket is not supported.");
+    }
+
+    /**
      * Alters the committed offsets of a consumer group for the given table buckets.
      *
      * <p>This method is useful for resetting offsets, e.g. re-playing or skipping records. The
