@@ -20,15 +20,18 @@ package org.apache.fluss.server.replica;
 import org.apache.fluss.metadata.TableBucket;
 
 /**
- * Observes local replica transitions asynchronously in order. Recheck ownership before using a
- * replica because a later transition may already have taken place.
+ * Observes local replica transitions for {@code sys.consumer_offsets} synchronously while {@link
+ * ReplicaManager} holds its replica state lock.
+ *
+ * <p>Listeners must only perform lightweight, non-blocking work, such as enqueueing an event for
+ * their own event processor. They must not block or call back into {@link ReplicaManager}.
  */
 public interface ReplicaLeadershipListener {
-    /** A leader epoch was activated locally. */
-    void onBecomeLeader(TableBucket bucket);
+    /** The local replica became leader for the given epoch. */
+    void onBecomeLeader(TableBucket bucket, int leaderEpoch);
 
-    /** A follower started a new leader epoch. */
-    void onBecomeFollower(TableBucket bucket);
+    /** The local replica became a follower for the given leader epoch. */
+    void onBecomeFollower(TableBucket bucket, int leaderEpoch);
 
     /** A hosted replica was stopped, with or without local deletion. */
     void onStopReplica(TableBucket bucket);

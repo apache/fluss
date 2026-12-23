@@ -18,10 +18,13 @@
 package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaInfo;
+import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
@@ -29,6 +32,7 @@ import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.AlterTableResponse;
 import org.apache.fluss.rpc.messages.UpdateMetadataRequest;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.coordinator.SchemaUpdate;
@@ -37,6 +41,7 @@ import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
+import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
@@ -221,6 +226,65 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
                 .isEqualTo(ConsumerOffsetSchema.getTableSchema());
         publishUpdates(old);
         assertThat(tableManager.ensureTableAsync()).isSameAs(retried);
+    }
+
+    @Test
+    void testWritesWaitForReplicaSchemaAfterUpgrade() throws Exception {
+        int legacyId =
+                zkClient.registerFirstSchema(
+                        SystemTables.CONSUMER_OFFSETS, ConsumerOffsetSchemaTest.legacySchema());
+        GroupId groupId = GroupId.of("upgrading");
+        int bucketId = new ConsumerOffsetSchema().bucketFor(groupId, TEST_ROUTING_BUCKET_COUNT);
+        makeKvTableAsLeader(TABLE_ID, SystemTables.CONSUMER_OFFSETS, bucketId);
+
+        // Discovery sees the completed ALTER before UpdateMetadata reaches the local leader.
+        zkClient.registerSchema(
+                SystemTables.CONSUMER_OFFSETS, ConsumerOffsetSchema.getTableSchema(), legacyId + 1);
+        CompletableFuture<TableInfo> upgraded = tableManager.ensureTableAsync();
+        executor.triggerAll();
+        Replica replica = tableManager.validateGroupId(groupId);
+        TableBucket source = new TableBucket(1L, 0);
+        ConsumerGroupMetadataRecord marker = ConsumerGroupMetadataRecord.simple(groupId);
+        assertThatThrownBy(() -> tableManager.persistGroupMetadata(marker).join())
+                .hasCauseInstanceOf(ConsumerGroupOwnerLoadingException.class);
+        assertThat(
+                        tableManager.handleCommitConsumerOffsets(
+                                groupId,
+                                replica,
+                                Collections.singletonMap(
+                                        source, new ConsumerOffsetAndMetadata(10L, null))))
+                .isCompletedWithValue(
+                        Collections.singletonMap(source, Errors.CONSUMER_GROUP_OWNER_LOADING));
+        assertThat(
+                        tableManager.handleDeleteConsumerOffsets(
+                                groupId, replica, Collections.singletonList(source)))
+                .isCompletedWithValue(
+                        Collections.singletonMap(source, Errors.CONSUMER_GROUP_OWNER_LOADING));
+
+        publishUpdates(new TableMetadata(upgraded.join(), Collections.emptyList()));
+        assertThat(tableManager.persistGroupMetadata(marker))
+                .succeedsWithin(Duration.ofSeconds(10));
+    }
+
+    @Test
+    void testWriteRejectsReplacedReplicaWithSameSchemaId() throws Exception {
+        zkClient.registerFirstSchema(
+                SystemTables.CONSUMER_OFFSETS, ConsumerOffsetSchema.getTableSchema());
+        TableInfo original = metadataManager.getTable(SystemTables.CONSUMER_OFFSETS);
+        publishUpdates(new TableMetadata(original, Collections.emptyList()));
+        GroupId groupId = GroupId.of("recreated");
+        int bucketId = new ConsumerOffsetSchema().bucketFor(groupId, TEST_ROUTING_BUCKET_COUNT);
+        makeKvTableAsLeader(TABLE_ID, SystemTables.CONSUMER_OFFSETS, bucketId);
+        Replica replica = tableManager.validateGroupId(groupId);
+
+        publishUpdates(
+                new TableMetadata(withTableId(original, TABLE_ID + 1), Collections.emptyList()));
+        TableBucket source = new TableBucket(1L, 0);
+        assertThat(
+                        tableManager.handleDeleteConsumerOffsets(
+                                groupId, replica, Collections.singletonList(source)))
+                .isCompletedWithValue(
+                        Collections.singletonMap(source, Errors.CONSUMER_GROUP_OWNER_LOADING));
     }
 
     @Test
