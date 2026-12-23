@@ -51,9 +51,7 @@ append_writer.append(&row)?.await?;
 
 ## Reading from Log Tables
 
-For a scanner that restores its position after a restart, see
-[Consumer offsets](../api-reference.md#consumer-offsets). The example below reads
-one bucket from the beginning of the retained log.
+Read bucket 0 from the beginning of the retained log:
 
 ```rust
 use fluss::client::EARLIEST_OFFSET;
@@ -94,6 +92,35 @@ for record in records {
     );
 }
 ```
+
+### Resuming from Committed Offsets
+
+Instead of starting at `EARLIEST_OFFSET` on every run, subscribe with the same group
+ID and bucket each time. Disable periodic commits to save the next offset only after
+`process_all` succeeds:
+
+```rust
+let mut group = fluss::client::ConsumerGroupOptions::new("events-reader");
+group.auto_commit_enabled = false;
+let scanner = table.new_scan().with_consumer_group(group)?.create_log_scanner()?;
+scanner.subscribe_from_committed(0)?;
+loop {
+    let records = scanner.poll(Duration::from_secs(5)).await?;
+    if !records.is_empty() {
+        process_all(&records)?;
+        scanner.commit_sync().await?;
+        break;
+    }
+}
+scanner.close().await?;
+```
+
+This loop stops after one nonempty poll. On the first run, bucket 0 starts at the
+earliest retained record. Run it again with `events-reader` to resume at the next
+offset. See [Consumer Groups](./consumer-groups.md) for continuous processing,
+partial commits and automatic commits.
+
+### Choosing a Start Position
 
 **Subscribe from special offsets:**
 
@@ -146,6 +173,103 @@ log_scanner.unsubscribe(bucket_id).await?;
 // Partitioned tables
 log_scanner.unsubscribe_partition(partition_id, bucket_id).await?;
 ```
+
+## Reading After a Schema Change
+
+Suppose a log table with `id` and `name` gains a nullable `age` column. Open the
+table after the change. By default, the scanner returns three columns, with nulls
+for `age` in older rows. To inspect each batch with its original columns instead:
+
+```rust
+let table = conn.get_table(&table_path).await?;
+let scanner = table.new_scan()
+    .with_fixed_schema(false)
+    .create_record_batch_log_scanner()?;
+scanner.subscribe(0, EARLIEST_OFFSET).await?;
+for batch in scanner.poll(Duration::from_secs(5)).await? {
+    println!("schema={}, columns={}", batch.schema_id(), batch.batch().num_columns());
+}
+```
+
+`schema_id()` always identifies the source log schema. A projection fixes the output
+columns even when `with_fixed_schema(false)` is set. Limit scans on log tables require
+a fixed schema.
+
+## Reading a Bounded Range
+
+For a backfill, supply one range per bucket. This example reads offsets 40 through
+49 from bucket 0 of a non-partitioned table. Choose offsets within the retained log.
+
+```rust
+use fluss::client::BoundedLogReadRange;
+use fluss::metadata::TableBucket;
+
+let bucket = TableBucket::new(table.get_table_info().table_id, 0);
+let range = BoundedLogReadRange {
+    bucket: bucket.clone(),
+    starting_offset: 40,
+    stopping_offset: 50,
+};
+let mut reader = table.new_scan().create_bounded_log_reader(vec![range]).await?;
+while let Some(batch) = reader.next_batch().await? {
+    println!("{}..={}", batch.base_offset(), batch.last_offset());
+}
+```
+
+For an Arrow log table, you can also resolve a time window to offsets per bucket.
+These Unix timestamps in milliseconds select the first hour of 2024 UTC by commit
+time, excluding the end. Start with a fresh scanner without subscriptions.
+
+```rust
+use fluss::client::RecordBatchLogReader;
+
+let scanner = table.new_scan().create_record_batch_log_scanner()?;
+let mut reader = RecordBatchLogReader::new_between_timestamps(
+    scanner, &admin, &[bucket], 1_704_067_200_000, 1_704_070_800_000,
+).await?;
+loop {
+    let result = reader.collect_all_batches_with_timeout(Duration::from_secs(5)).await?;
+    for batch in result.batches {
+        println!("{} rows", batch.num_records());
+    }
+    if result.complete {
+        break;
+    }
+}
+```
+
+A timeout can return batches without finishing the range. Process those batches
+and continue with the same reader. Use `next_batch()` for large ranges to avoid
+collecting many batches in memory.
+
+## Following a Log
+
+To follow the 40–49 offset range without a gap, start at its exclusive stop,
+50. A follow reader takes concrete next offsets and returns progress with the
+batches. The application owns these offsets independently of consumer groups.
+
+```rust
+use fluss::client::FollowLogEvent;
+use fluss::metadata::TableBucket;
+use std::collections::HashMap;
+
+let bucket = TableBucket::new(table.get_table_info().table_id, 0);
+let mut reader = table.new_scan().create_follow_log_reader(HashMap::from([(bucket, 50)]))?;
+while let Some(event) = reader.next_event().await? {
+    match event {
+        FollowLogEvent::Data { batches, next_offsets } => {
+            apply_and_checkpoint(batches, next_offsets).await?;
+        }
+        FollowLogEvent::PartitionsDropped(positions) => retire_buckets(positions).await?,
+        _ => return Err("Unexpected follow event".into()),
+    }
+}
+```
+
+`apply_and_checkpoint` must apply every batch before saving the supplied positions,
+even when no rows were visible. For primary key changelogs, `batch.change_types()`
+identifies each row's change. `retire_buckets` removes dropped partitions from
+the checkpoint. A dropped partition may still have had unread data.
 
 ## Column Projection
 

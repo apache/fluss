@@ -111,6 +111,49 @@ table.NewUpsert()
     .CreateWriter(partial_writer_idx);
 ```
 
+## Using Auto-Increment Columns
+
+Use a string key such as `uid` to look up a numeric ID assigned by the server.
+In this separate table, `uid_int` is a non-key `BIGINT` column (`INT` also works).
+Create a partial-update writer that omits `uid_int`. A full-row writer is rejected,
+even if you intend to pass a null value.
+
+```cpp
+auto schema = fluss::Schema::NewBuilder()
+    .AddColumn("uid", fluss::DataType::String())
+    .AddColumn("region", fluss::DataType::String())
+    .AddColumn("uid_int", fluss::DataType::BigInt())
+    .SetPrimaryKeys({"uid"})
+    .SetAutoIncrementColumn("uid_int")
+    .Build();
+fluss::TablePath path("fluss", "user_ids");
+auto descriptor = fluss::TableDescriptor::NewBuilder().SetSchema(schema).Build();
+Check(admin.CreateTable(path, descriptor, false));
+fluss::Table table;
+Check(conn.GetTable(path, table));
+
+fluss::UpsertWriter writer;
+Check(table.NewUpsert().PartialUpdateByName({"uid", "region"}).CreateWriter(writer));
+auto row = table.NewRow();
+row.Set("uid", std::string("alice"));
+row.Set("region", std::string("eu"));
+fluss::WriteResult pending;
+Check(writer.Upsert(row, pending));
+Check(pending.Wait());
+
+auto key = table.NewRow();
+key.Set("uid", std::string("alice"));
+fluss::Lookuper lookuper;
+Check(table.NewLookup().CreateLookuper(lookuper));
+fluss::LookupResult result;
+Check(lookuper.Lookup(key, result));
+if (result.Found()) {
+    std::cout << "uid_int=" << result.GetInt64("uid_int") << std::endl;
+}
+```
+
+See the [complete example](https://github.com/apache/fluss/blob/main/fluss-rust/bindings/cpp/examples/auto_increment_example.cpp) for multiple keys.
+
 ## Looking Up Records
 
 ```cpp
@@ -161,7 +204,7 @@ Check(log_scanner.Close());
 An empty poll does not mark the end of the changelog. Keep polling until the application
 clears `running`. [`Check`](./index.md) stops on SDK errors.
 
-With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only `+U` on update. To resume from a group's saved position, see [Consumer offset management](../api-reference.md#consumer-offset-management).
+With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only `+U` on update. To resume from a group's saved position, see [Consumer Groups](./consumer-groups.md).
 
 ## Limit Scan
 

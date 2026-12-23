@@ -59,4 +59,4 @@ async fn main() -> Result<()> {
 
 The first `?` checks submission. Awaiting the returned future checks the write outcome.
 For multiple buckets and continuous reads, see [Log Tables](./log-tables.md) and
-[Consumer offsets](../api-reference.md#consumer-offsets).
+[Consumer Groups](./consumer-groups.md).

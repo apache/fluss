@@ -73,5 +73,5 @@ int main() {
 
 `Append` checks submission and `Wait` checks the final write result. For many writes,
 use [callbacks](../api-reference.md#writecallback) to avoid waiting after each row.
-A poll can time out without returning a record. See [Consuming with Consumer Groups](./log-tables.md#consuming-with-consumer-groups)
+A poll can time out without returning a record. See [Consumer Groups](./consumer-groups.md)
 for a loop that resumes after a restart.

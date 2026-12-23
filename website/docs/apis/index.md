@@ -16,6 +16,8 @@ For another cluster, use its bootstrap address and authentication settings.
 | Python | [pip](./python/installation.md) | [Write and read](./python/example/index.md) | [Python API](./python/api-reference.md) |
 | C++ | [CMake](./cpp/installation.md) | [Write and read](./cpp/example/index.md) | [C++ API](./cpp/api-reference.md) |
 
+For the Rust-based Elixir binding, see the [Elixir quickstart](https://github.com/apache/fluss/blob/main/fluss-rust/bindings/elixir/README.md#quick-start).
+
 Compare supported types and operations in the [client support matrix](./client-support-matrix.md).
 
 ## Choose a read pattern
@@ -28,7 +30,8 @@ offsets or the latest offsets when the read starts.
 | --- | --- | --- | --- | --- |
 | Stream log records | [Scanner](./java/index.md#scanner) | [Log tables](./rust/example/log-tables.md) | [Continuous polling](./python/example/log-tables.md#continuous-polling) | [Log tables](./cpp/example/log-tables.md) |
 | Look up a primary key | [Lookup](./java/index.md#lookup) | [Lookup](./rust/example/primary-key-tables.md#looking-up-records) | [Primary key tables](./python/example/primary-key-tables.md) | [Primary key tables](./cpp/example/primary-key-tables.md) |
-| Read a bounded result | [Batch scan](./java/index.md#batch-scan--full-primary-key-table) | [Log reader](./rust/api-reference.md#recordbatchlogreader) | [Arrow or pandas](./python/example/log-tables.md#batch-read-one-shot) | [Log reader](./cpp/example/log-tables.md#bounded-arrow-recordbatch-reading) |
+| Read a bounded result | [Batch scan](./java/index.md#batch-scan--full-primary-key-table) | [Log reader](./rust/example/log-tables.md#reading-a-bounded-range) | [Arrow or pandas](./python/example/log-tables.md#batch-read-one-shot) | [Log reader](./cpp/example/log-tables.md#bounded-arrow-recordbatch-reading) |
+| Resume after a restart | [Consumer groups](./java/index.md#consumer-group-configuration) | [Consumer groups](./rust/example/consumer-groups.md) | [Save progress per bucket](./python/example/log-tables.md#saving-progress-per-bucket) | [Consumer groups](./cpp/example/consumer-groups.md) |
 
 ## Key Concepts
 
@@ -43,7 +46,7 @@ offsets or the latest offsets when the read starts.
 Java provides [blocking and asynchronous operations](./java/index.md#working-operations).
 Rust uses Tokio, Python uses asyncio, and C++ manages its own Tokio runtime.
 
-When resuming a consumer group, commit the **next** offset for each bucket.
+To resume a consumer group later, commit the **next** offset for each bucket.
 [Java](./java/index.md#consumer-group-configuration) and [Rust](./rust/api-reference.md#consumer-offsets) support
 periodic commits. Rust enables them by default; [C++](./cpp/api-reference.md#consumer-offset-management)
 defaults to manual commits. Assign each bucket to one active reader when managing subscriptions yourself.

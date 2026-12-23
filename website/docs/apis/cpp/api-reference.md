@@ -21,6 +21,10 @@ Complete API reference for the Fluss C++ client.
 | `writer_request_max_size`             | `int32_t`     | `10485760` (10 MB)   | Maximum request size in bytes                                                            |
 | `writer_acks`                         | `std::string` | `"all"`              | Acknowledgment setting (`"all"`, `"0"`, `"1"`, or `"-1"`)                                |
 | `writer_retries`                      | `int32_t`     | `INT32_MAX`          | Number of retries on failure                                                             |
+| `writer_enable_idempotence` | `bool` | `true` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. |
+| `writer_max_inflight_requests_per_bucket` | `size_t` | `5` | Maximum concurrent requests per bucket for idempotent writes. |
+| `writer_retry_backoff_ms` | `uint64_t` | `100` | Initial delay in ms before retrying a batch rejected with a retriable error. |
+| `writer_retry_max_backoff_ms` | `uint64_t` | `1000` | Upper bound in ms for exponential retry backoff. |
 | `writer_batch_size`                   | `int32_t`     | `2097152` (2 MB)     | Batch size for writes in bytes. Upper bound when dynamic sizing is on; fixed batch size when off |
 | `writer_dynamic_batch_size_enabled`   | `bool`        | `true`               | Enable per-table dynamic batch sizing: target grows 10% above 80% fill, shrinks 5% below 50% |
 | `writer_dynamic_batch_size_min`       | `int32_t`     | `262144` (256 KB)    | Lower bound for the dynamic batch size estimator (ignored when disabled)                 |
@@ -161,6 +165,8 @@ Complete API reference for the Fluss C++ client.
 | `CreateLookuper(Lookuper& out) -> Result` | Create a lookuper for point lookups |
 
 ## Bounded and streaming UnionRead
+
+See the [UnionRead example](./example/union-read.md) for a bounded read and the transition to streaming.
 
 Capture a boundary with `Table::CaptureUnionReadContext`, or pass the boundary bytes
 captured by the Java or Rust SDK for the same table. Apply projection and filtering
@@ -621,7 +627,7 @@ bucket before reading; independent partition lookups are issued concurrently.
 
 Pass `ConsumerGroupOptions` to `CreateLogScanner` or `CreateRecordBatchLogScanner` to
 save and restore offsets for manually assigned buckets. A committed offset identifies the
-**next** record to read. See [Consuming with Consumer Groups](./example/log-tables.md#consuming-with-consumer-groups)
+**next** record to read. See [Consumer Groups](./example/consumer-groups.md)
 for the poll and commit loop.
 
 | Task | Example | Behavior |
@@ -648,7 +654,7 @@ For an expired position, see [Recovering a consumer group](./error-handling.md#r
 ### Automatic commits and offset management
 
 C++ scanners use manual commits by default. Set `ConsumerOffsetOptions::auto_commit_enabled`
-to `true` to [enable automatic commits](./example/log-tables.md#automatic-offset-commits).
+to `true` to [enable automatic commits](./example/consumer-groups.md#automatic-offset-commits).
 The default `auto_commit_interval_ms` is 5000.
 
 When the interval expires, the next `Poll` enqueues the current positions without waiting for the

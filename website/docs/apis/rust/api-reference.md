@@ -13,6 +13,12 @@ Complete API reference for the Fluss Rust client.
 | `writer_request_max_size`             | `i32`           | `10485760` (10 MB) | Maximum request size in bytes                                                        |
 | `writer_acks`                         | `String`        | `"all"`            | Acknowledgment setting (`"all"` waits for all replicas)                              |
 | `writer_retries`                      | `i32`           | `i32::MAX`         | Number of retries on failure                                                         |
+| `writer_enable_idempotence` | `bool` | `true` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. |
+| `writer_max_inflight_requests_per_bucket` | `usize` | `5` | Maximum concurrent requests per bucket for idempotent writes. |
+| `writer_retry_backoff_ms` | `u64` | `100` | Initial delay in ms before retrying a batch rejected with a retriable error. |
+| `writer_retry_max_backoff_ms` | `u64` | `1000` | Upper bound in ms for exponential retry backoff. |
+| `writer_buffer_memory_size` | `usize` | `67108864` | Write buffer in bytes shared across the connection (64 MiB). Must fit at least one batch. |
+| `writer_buffer_wait_timeout_ms` | `u64` | `u64::MAX` | Maximum wait for free buffer space in ms. Zero fails immediately if full. |
 | `writer_batch_size`                   | `i32`           | `2097152` (2 MB)   | Batch size for writes in bytes. Upper bound when dynamic sizing is on; fixed batch size when off. |
 | `writer_dynamic_batch_size_enabled`   | `bool`          | `true`             | Enable per-table dynamic batch sizing: target grows 10% above 80% fill, shrinks 5% below 50%, clamped to `[writer_dynamic_batch_size_min, writer_batch_size]` |
 | `writer_dynamic_batch_size_min`       | `i32`           | `262144` (256 KB)  | Lower bound for the dynamic batch size estimator (ignored when `writer_dynamic_batch_size_enabled` is `false`) |
@@ -79,6 +85,8 @@ Complete API reference for the Fluss Rust client.
 | `async fn create_table(&self, table_path: &TablePath, descriptor: &TableDescriptor, ignore_if_exists: bool) -> Result<()>` | Create a table                                                              |
 | `async fn drop_table(&self, table_path: &TablePath, ignore_if_not_exists: bool) -> Result<()>`                             | Drop a table                                                                |
 | `async fn get_table_info(&self, table_path: &TablePath) -> Result<TableInfo>`                                              | Get table metadata                                                          |
+| `async fn alter_table(&self, table_path: &TablePath, ignore_if_not_exists: bool, changes: AlterTableChanges) -> Result<()>` | Apply table changes. |
+| `async fn get_table_stats(&self, table_id: TableId, buckets_req: Vec<BucketStatsRequest>, target_columns: Vec<i32>) -> Result<TableStats>` | Request statistics for selected buckets and columns. |
 | `async fn get_table_schema(&self, table_path: &TablePath, schema_id: Option<i32>) -> Result<SchemaInfo>`                   | Get a table's schema by id, or the latest schema when `schema_id` is `None` |
 | `async fn list_tables(&self, database_name: &str) -> Result<Vec<String>>`                                                  | List tables in a database                                                   |
 | `async fn table_exists(&self, table_path: &TablePath) -> Result<bool>`                                                     | Check if a table exists                                                     |
@@ -99,11 +107,28 @@ Complete API reference for the Fluss Rust client.
 | `async fn list_offsets(&self, table_path: &TablePath, bucket_ids: &[i32], offset_spec: OffsetSpec) -> Result<HashMap<i32, i64>>`                                 | Get offsets for buckets               |
 | `async fn list_partition_offsets(&self, table_path: &TablePath, partition_name: &str, bucket_ids: &[i32], offset_spec: OffsetSpec) -> Result<HashMap<i32, i64>>` | Get offsets for a partition's buckets |
 
+### KV Snapshot Operations
+
+| Method | Description |
+| --- | --- |
+| `get_latest_kv_snapshots(table_path, partition_name).await` | Find the latest [snapshot per bucket](./example/primary-key-tables.md#reading-a-kv-snapshot). Pass `None` for a non-partitioned table. |
+| `list_kv_snapshots(table_id, partition_id).await` | List active snapshots. |
+| `get_kv_snapshot_metadata(table_id, partition_id, bucket_id, snapshot_id).await` | Get metadata for one snapshot. |
+
 ### Lake Operations
 
 | Method                                                                                     |  Description                 |
 |--------------------------------------------------------------------------------------------|------------------------------|
 | `async fn get_latest_lake_snapshot(&self, table_path: &TablePath) -> Result<LakeSnapshot>` | Get the latest lake snapshot |
+| `get_lake_snapshot(table_path, snapshot_id, readable).await` | Get lake snapshot information for the requested ID and readability setting. |
+
+### ACL Operations
+
+| Method | Description |
+| --- | --- |
+| `async fn create_acls(&self, acls: Vec<AclInfo>) -> Result<Vec<CreateAclResult>>` | Check the result of each ACL creation. |
+| `async fn list_acls(&self, acl_filter: AclFilter) -> Result<Vec<AclInfo>>` | List matching ACLs. |
+| `async fn drop_acls(&self, acl_filters: Vec<AclFilter>) -> Result<Vec<DropAclsFilterResult>>` | Inspect each filter's deletion results. |
 
 ### Cluster Operations
 
@@ -128,6 +153,7 @@ type, such as bootstrap endpoints.
 
 | Method                                        | Description                             |
 |-----------------------------------------------|-----------------------------------------|
+| `async fn create_kv_snapshot_reader(&self, bucket: TableBucket, snapshot_id: SnapshotId) -> Result<KvSnapshotReader>` | Open a specific [KV snapshot](./example/primary-key-tables.md#reading-a-kv-snapshot) with the `kv-snapshot` feature. |
 | `fn get_table_info(&self) -> &TableInfo`      | Get table metadata                      |
 | `fn new_append(&self) -> Result<TableAppend>` | Create an append builder for log tables |
 | `fn new_scan(&self) -> TableScan<'_>`         | Create a scan builder                   |
@@ -161,6 +187,8 @@ series are shared by `AppendWriter` (log tables) and `UpsertWriter` (PK tables).
 
 | Method                                                                      | Description                             |
 |-----------------------------------------------------------------------------|-----------------------------------------|
+| `fn with_fixed_schema(self, fixed_schema: bool) -> Self` | Align log batches to the scanner schema (default `true`). [Schema evolution](./example/log-tables.md#reading-after-a-schema-change) |
+| `fn with_consumer_group(self, options: ConsumerGroupOptions) -> Result<Self>` | Configure [consumer group](./example/consumer-groups.md) offsets for a log scanner. |
 | `fn project(self, indices: &[usize]) -> Result<Self>`                       | Project columns by index                |
 | `fn project_by_name(self, names: &[&str]) -> Result<Self>`                  | Project columns by name                 |
 | `fn limit(self, n: i32) -> Result<Self>`                                    | Set a row limit (enables `create_bucket_batch_scanner`; rejected by log scanners) |
@@ -168,6 +196,7 @@ series are shared by `AppendWriter` (log tables) and `UpsertWriter` (PK tables).
 | `fn create_log_scanner(self) -> Result<LogScanner>`                         | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `ChangeType`) |
 | `fn create_record_batch_log_scanner(self) -> Result<RecordBatchLogScanner>` | Create an Arrow batch-based log scanner (log tables only — no per-record change types) |
 | `async fn create_bounded_log_reader(self, ranges: Vec<BoundedLogReadRange>) -> Result<RecordBatchLogReader>` | Read frozen ranges of an append log or a primary-key changelog. Use `ScanBatch::change_types` for CDC. |
+| `fn create_follow_log_reader(self, offsets: HashMap<TableBucket, i64>) -> Result<FollowLogReader>` | [Follow buckets](./example/log-tables.md#following-a-log) from concrete next offsets, retaining changelog change types. |
 | `fn create_bucket_batch_scanner(self, bucket: TableBucket) -> Result<LimitBatchScanner>` | Bounded scan of one bucket (requires `limit`; runs on first `next_batch`) |
 
 ## `LogScanner`
@@ -209,45 +238,7 @@ Single-consumer: overlapping `poll` calls on handles that share state, or `poll`
 
 Both log scanner types support persisted offsets for manually assigned buckets. Rust enables
 periodic commits by default. For manual commits, disable them before creating the scanner.
-This loop resumes bucket 0 and commits only after the application processes the poll result:
-
-```rust
-use fluss::client::ConsumerGroupOptions;
-
-let mut group = ConsumerGroupOptions::new("orders-worker");
-group.auto_commit_enabled = false;
-let scanner = table.new_scan()
-    .with_consumer_group(group)?
-    .create_log_scanner()?;
-scanner.subscribe_from_committed(0)?;
-while running() {
-    let records = scanner.poll(std::time::Duration::from_secs(5)).await?;
-    if records.is_empty() {
-        continue;
-    }
-    process_all(&records)?;
-    scanner.commit_sync().await?;
-}
-scanner.close().await?;
-```
-
-`running` and `process_all` are application functions. The enclosing function must handle
-both scanner errors and `OffsetCommitError`, for example by returning
-`Result<(), Box<dyn std::error::Error>>` from the standard library.
-
-If a poll returned offsets 40–49 and only 40 and 41 succeeded, **replace** the whole-poll
-commit with an explicit next offset. Resume from 42 before processing later records:
-
-```rust
-use fluss::client::OffsetAndMetadata;
-use fluss::metadata::TableBucket;
-use std::collections::HashMap;
-
-let bucket = TableBucket::new(table.get_table_info().table_id, 0);
-let offsets = HashMap::from([(bucket, OffsetAndMetadata::new(42))]);
-scanner.commit_offsets_sync(offsets).await?;
-scanner.subscribe(0, 42).await?;
-```
+See [Consumer Groups](./example/consumer-groups.md) for a processing loop, partial commits and offset queries.
 
 | Method | Contract |
 | --- | --- |
@@ -544,6 +535,7 @@ writer.append(&row)?.await?;
 | `fn builder() -> SchemaBuilder`                | Create a schema builder                  |
 | `fn columns(&self) -> &[Column]`               | Get all columns                          |
 | `fn primary_key(&self) -> Option<&PrimaryKey>` | Get primary key (None if no primary key) |
+| `fn auto_increment_col_names(&self) -> &Vec<String>` | Get the auto-increment column names, if any. |
 | `fn column_names(&self) -> Vec<&str>`          | Get all column names                     |
 | `fn primary_key_indexes(&self) -> Vec<usize>`  | Get primary key column indices           |
 
@@ -552,7 +544,8 @@ writer.append(&row)?.await?;
 | Method                                               |  Description            |
 |------------------------------------------------------|-------------------------|
 | `fn column(name: &str, data_type: DataType) -> Self` | Add a column            |
-| `fn primary_key(keys: Vec<&str>) -> Self`            | Set primary key columns |
+| `fn primary_key<I, S>(self, column_names: I) -> Result<Self> where I: IntoIterator<Item = S>, S: Into<String>` | Set primary key columns |
+| `fn enable_auto_increment(self, column_name: impl Into<String>) -> Result<Self>` | Generate values for one non-key `INT` or `BIGINT` column. See [Auto-increment columns](./example/primary-key-tables.md#using-auto-increment-columns). |
 | `fn build() -> Result<Schema>`                       | Build the schema        |
 
 ## `SchemaInfo`

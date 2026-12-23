@@ -60,6 +60,34 @@ partial_writer.upsert({"id": 1, "age": 27})  # only updates age
 await partial_writer.flush()
 ```
 
+## Using Auto-Increment Columns
+
+Use a string key such as `uid` to look up a numeric ID assigned by the server.
+In this separate table, `uid_int` is a non-key `BIGINT` column (`INT` also works).
+Create a partial-update writer that omits `uid_int`. A full-row writer is rejected,
+even if you intend to pass a null value.
+
+```python
+schema = fluss.Schema(
+    pa.schema([("uid", pa.string()), ("region", pa.string()), ("uid_int", pa.int64())]),
+    primary_keys=["uid"],
+    auto_increment_column="uid_int",
+)
+path = fluss.TablePath("fluss", "user_ids")
+await admin.create_table(path, fluss.TableDescriptor(schema), ignore_if_exists=False)
+table = await conn.get_table(path)
+
+writer = table.new_upsert().partial_update_by_name(["uid", "region"]).create_writer()
+await writer.upsert({"uid": "alice", "region": "eu"}).wait()
+
+lookuper = table.new_lookup().create_lookuper()
+row = await lookuper.lookup({"uid": "alice"})
+if row is not None:
+    print(row["uid_int"])
+```
+
+See the [complete example](https://github.com/apache/fluss/blob/main/fluss-rust/bindings/python/example/auto_increment_table.py) for multiple keys.
+
 ## Subscribing to the Changelog (CDC)
 
 Every primary key table maintains a changelog of its row-level changes. Read it with a record-mode scanner — the same API used for [log tables](./log-tables.md) — to stream CDC events. Each `ScanRecord` carries a `change_type`: `+I` (insert), `-U` / `+U` (the old and new images of an update), and `-D` (delete, carrying the old row).

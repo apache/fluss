@@ -14,6 +14,12 @@ Complete API reference for the Fluss Python client.
 | `writer_request_max_size`             | `writer.request-max-size`             | Get/set max request size in bytes                                                       |
 | `writer_acks`                         | `writer.acks`                         | Get/set acknowledgment setting (`"all"` for all replicas)                               |
 | `writer_retries`                      | `writer.retries`                      | Get/set number of retries on failure                                                    |
+| `writer_enable_idempotence` | `writer.enable-idempotence` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. Default: `true`. |
+| `writer_max_inflight_requests_per_bucket` | `writer.max-inflight-requests-per-bucket` | Maximum concurrent requests per bucket for idempotent writes. Default: `5`. |
+| `writer_retry_backoff_ms` | `writer.retry-backoff-ms` | Initial delay in ms before retrying a batch rejected with a retriable error. Default: `100`. |
+| `writer_retry_max_backoff_ms` | `writer.retry-max-backoff-ms` | Upper bound in ms for exponential retry backoff. Default: `1000`. |
+| `writer_buffer_memory_size` | `writer.buffer.memory-size` | Write buffer in bytes shared across the connection (64 MiB). Must fit at least one batch. Default: `67108864`. |
+| `writer_buffer_wait_timeout_ms` | `writer.buffer.wait-timeout-ms` | Maximum wait for free buffer space in ms. Zero fails immediately if full. Default: unlimited. |
 | `writer_batch_size`                   | `writer.batch-size`                   | Get/set write batch size in bytes. Upper bound when dynamic sizing is on; fixed batch size when off |
 | `writer_dynamic_batch_size_enabled`   | `writer.dynamic-batch-size.enabled`   | Get/set whether the per-table dynamic batch size estimator is enabled (default `true`)  |
 | `writer_dynamic_batch_size_min`       | `writer.dynamic-batch-size-min`       | Get/set the lower bound for the dynamic batch size estimator (default 256 KB; ignored when disabled) |
@@ -110,6 +116,7 @@ Supports `async with` statement (async context manager).
 
 | Method                                                   |  Description                                                        |
 |----------------------------------------------------------|---------------------------------------------------------------------|
+| `.with_fixed_schema(fixed_schema: bool) -> TableScan` | Align log batches to the scanner schema. Defaults to `False`; projections always use a fixed schema. |
 | `.project(indices) -> TableScan`                         | Project columns by index                                            |
 | `.project_by_name(names) -> TableScan`                   | Project columns by name                                             |
 | `.limit(n) -> TableScan`                                 | Set a positive row limit (enables `create_bucket_batch_scanner`; rejected by log scanners) |
@@ -243,8 +250,8 @@ Builder for creating a `PrefixLookuper`. Obtain via `TableLookup.lookup_by(colum
 | `.unsubscribe_partition(partition_id, bucket_id)`             | Unsubscribe from a partition bucket                                              |
 | `await .poll(timeout_ms) -> ScanRecords`                      | Poll individual records (record scanner only)                                    |
 | `await .poll_arrow(timeout_ms) -> pa.Table`                   | Poll as Arrow Table (batch scanner only)                                         |
-| `await .poll_record_batch(timeout_ms) -> list[RecordBatch]`   | Poll batches with metadata (batch scanner only)                                  |
-| `.to_arrow_batch_reader() -> pa.RecordBatchReader`            | Lazy Arrow RecordBatchReader reading until latest offsets (batch scanner only)    |
+| `await .poll_record_batch(timeout_ms) -> list[RecordBatch]`   | Poll batches with [per-bucket offsets](./example/log-tables.md#saving-progress-per-bucket) and schema IDs (batch scanner only)                                  |
+| `.to_arrow_batch_reader() -> pa.RecordBatchReader`            | [Blocking reader](./example/log-tables.md#reading-one-arrow-batch-at-a-time) up to the latest offsets at creation (batch scanner only). |
 | `await .to_arrow() -> pa.Table`                               | Read all subscribed data as Arrow Table (batch scanner only)                     |
 | `await .to_pandas() -> pd.DataFrame`                          | Read all subscribed data as DataFrame (batch scanner only)                       |
 
@@ -339,10 +346,11 @@ for record in scan_records:
 no single timestamp, which is the case for a limit scan because it merges several
 log batches into one Arrow batch.
 
-`.schema_id` is the ID of the schema the log batch was written with. It can differ
-from the schema of the batch's columns, because by default the scanner aligns every
-batch to the table schema it was created with. It is `fluss.NO_SCHEMA_ID` (`-1`)
-for a limit scan, which merges several log batches into one.
+`.schema_id` identifies the schema used to write the log batch. By default,
+unprojected `poll_record_batch()` results can retain different write-time schemas.
+With a projection or [`with_fixed_schema(True)`](./example/log-tables.md#reading-after-a-schema-change),
+the returned columns can differ from the source schema. A limit scan combines batches
+and reports `fluss.NO_SCHEMA_ID` (`-1`).
 
 ## `Schema`
 

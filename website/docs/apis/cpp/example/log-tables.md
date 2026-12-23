@@ -144,112 +144,40 @@ for (size_t i = 0; i < batches.Size(); ++i) {
         auto arrow_batch = batch->GetArrowRecordBatch();
         std::cout << "Batch " << i << ": " << arrow_batch->num_rows() << " rows"
                   << ", partition_id=" << batch->GetPartitionId()
-                  << ", bucket_id=" << batch->GetBucketId() << std::endl;
+                  << ", bucket_id=" << batch->GetBucketId()
+                  << ", source_schema=" << batch->GetSchemaId()
+                  << ", columns=" << arrow_batch->num_columns() << std::endl;
     }
 }
 ```
+
+After adding a nullable column, reopen the table and create a new scanner. Older
+batches keep their original `GetSchemaId()`, but the returned Arrow data includes
+the new column with null values for those rows.
 
 <a id="resuming-a-consumer-group"></a>
 
 ## Consuming with Consumer Groups
 
-Assign each bucket to one reader in the group. In this example, the reader owns bucket 0
-of the non-partitioned table `orders`. Its first poll starts at the group's committed
-offset, or at the earliest available offset if the group has never committed for this bucket.
-
-### Manual Offset Commits
-
-C++ uses manual commits by default. Process the entire poll result before calling
-`CommitSync()` to save the next offset.
-
-```cpp
-fluss::ConsumerGroupOptions group{"orders-worker"};
-fluss::LogScanner scanner;
-Check(orders.NewScan().CreateLogScanner(group, scanner));
-const fluss::TableBucket orders_0{orders.GetTableInfo().table_id, 0, std::nullopt};
-Check(scanner.SubscribeFromCommitted({orders_0}));
-
-while (running) {
-    fluss::ScanRecords records;
-    Check(scanner.Poll(5000, records));
-    if (records.IsEmpty()) {
-        continue;
-    }
-
-    ProcessAll(records);
-    auto committed = scanner.CommitSync();
-    if (!committed.Ok()) {
-        ReportCommitFailure(committed);
-        break;
-    }
-}
-Check(scanner.Close());
-```
-
-`running` is the application's run flag. [`Check`](./index.md) stops on an SDK error.
-`ProcessAll` must finish processing every record or throw before the commit.
-After a successful commit, a new scanner using the same group and bucket resumes
-at the **next** offset.
-
-To choose a start position explicitly, replace `SubscribeFromCommitted` with
-`scanner.Subscribe(0, 42)` to read bucket 0 starting at offset 42.
-For a partitioned table, supply the partition ID as the third field of `TableBucket` instead
-of `std::nullopt`. To start at an explicit offset on a single partitioned table, use
-`scanner.SubscribePartitionBuckets(partition_id, bucket_id, start_offset)`.
-
+<a id="manual-offset-commits"></a>
 <a id="committing-a-partially-processed-batch"></a>
-
-### Committing Partially Processed Records
-
-Suppose the poll returned offsets 40–49 and you need to stop after processing 40 and 41.
-Replace the processing and commit block inside the loop with the following.
-`Process` is an application function that throws on failure.
-
-```cpp
-int64_t next_offset = 0;
-size_t processed = 0;
-for (const auto& record : records) {
-    Process(record);
-    next_offset = record.offset + 1;
-    if (++processed == 2) {
-        break;
-    }
-}
-const fluss::OffsetAndMetadata next{next_offset, std::nullopt};
-auto committed = scanner.CommitSync({fluss::ConsumerOffset{orders_0, next}});
-if (!committed.Ok()) {
-    ReportCommitFailure(committed);
-}
-break;
-```
-
-This example subscribes to one bucket. For multiple buckets, track the next offset
-separately for each one. An explicit commit does not rewind the current scanner.
-After a successful commit, restart with `SubscribeFromCommitted` to read from 42.
-
-`ReportCommitFailure` is application code. Check `committed.result` for request errors
-and `committed.buckets` for individual outcomes before deciding whether to retry.
-See [Consumer offset management](../api-reference.md#consumer-offset-management).
-
+<a id="committing-partially-processed-records"></a>
 <a id="enabling-automatic-commits"></a>
+<a id="automatic-offset-commits"></a>
 
-### Automatic Offset Commits
-
-To commit periodically, replace the scanner creation line in the
-[manual commit example](#manual-offset-commits) with the following and remove
-the per-poll `CommitSync()` block:
+Use `SubscribeFromCommitted` instead of a fixed starting offset to resume bucket 0
+of the non-partitioned table after a restart:
 
 ```cpp
-fluss::ConsumerOffsetOptions options;
-options.auto_commit_enabled = true;
-options.auto_commit_interval_ms = 1000;
-Check(orders.NewScan().CreateLogScanner(group, options, scanner));
+fluss::ConsumerGroupOptions group{"events-reader"};
+fluss::LogScanner scanner;
+Check(table.NewScan().CreateLogScanner(group, scanner));
+Check(scanner.SubscribeFromCommitted({{table.GetTableInfo().table_id, 0, std::nullopt}}));
 ```
 
-Finish processing the entire result before polling again. The next poll after the
-interval expires submits the current positions. To confirm the final positions on
-shutdown, check the result of `CommitSync()` before `Close()`. Keep manual commits
-if processing can finish out of order.
+C++ uses manual commits by default. See [Consumer Groups](./consumer-groups.md)
+for the processing loop, [partial commits](./consumer-groups.md#committing-partially-processed-records)
+and [automatic commits](./consumer-groups.md#automatic-offset-commits).
 
 ## Filter Pushdown
 

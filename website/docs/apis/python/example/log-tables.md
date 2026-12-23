@@ -106,6 +106,50 @@ while True:
 
 If you do not need the bucket ID, iterate directly over `scan_records`.
 
+### Saving Progress per Bucket
+
+Use `poll_record_batch()` when you need both Arrow data and the source offsets.
+The application supplies three functions: `process_batch` handles the rows, `load_offset` returns `None` for
+a new bucket, and `save_offset` persists the next offset for this table and bucket.
+
+```python
+scanner = await table.new_scan().with_fixed_schema(True).create_record_batch_log_scanner()
+table_id = table.get_table_info().table_id
+saved = await load_offset(table_id, 0)
+scanner.subscribe(0, fluss.EARLIEST_OFFSET if saved is None else saved)
+
+while True:
+    for item in await scanner.poll_record_batch(timeout_ms=5000):
+        print(item.bucket.bucket_id, item.base_offset, item.last_offset, item.schema_id)
+        await process_batch(item.batch)
+        await save_offset(item.bucket.table_id, item.bucket.bucket_id, item.last_offset + 1)
+```
+
+If `process_batch` fails, stop and resume from the saved offset. A failure between
+processing and saving can replay a batch. For partitioned tables, include the partition
+ID in the key as well.
+
+### Reading One Arrow Batch at a Time
+
+To read up to the latest offsets captured at reader creation without loading the
+whole result into memory, use `to_arrow_batch_reader()`. Both creating and iterating
+the reader block, so move both operations off the asyncio event loop:
+
+```python
+import asyncio
+
+def read_batches(scanner):
+    with scanner.to_arrow_batch_reader() as reader:
+        for batch in reader:
+            print(batch.num_rows)
+
+scanner = await table.new_scan().with_fixed_schema(True).create_record_batch_log_scanner()
+scanner.subscribe(0, fluss.EARLIEST_OFFSET)
+await asyncio.to_thread(read_batches, scanner)
+```
+
+Do not poll or change subscriptions on this scanner while the reader is active.
+
 ### Unsubscribing
 
 To stop consuming from a bucket, use `unsubscribe()`:
@@ -126,6 +170,24 @@ latest = offsets[0]
 scanner = await table.new_scan().create_record_batch_log_scanner()
 scanner.subscribe(bucket_id=0, start_offset=latest)
 ```
+
+## Reading After a Schema Change
+
+Suppose a log table gains a nullable `age` column after records with `id` and `name`
+have been written. With no projection, `poll_record_batch()` can return older batches
+with two columns and newer ones with three. To always read three columns, open the
+table after the change and enable a fixed schema:
+
+```python
+table = await conn.get_table(table_path)
+scanner = await table.new_scan().with_fixed_schema(True).create_record_batch_log_scanner()
+scanner.subscribe(0, fluss.EARLIEST_OFFSET)
+for item in await scanner.poll_record_batch(timeout_ms=5000):
+    print(item.schema_id, item.batch.schema.names)
+```
+
+Older rows have a null `age`. The source `schema_id` stays unchanged. Projecting
+columns also fixes the output schema, even with `with_fixed_schema(False)`.
 
 ## Column Projection
 
