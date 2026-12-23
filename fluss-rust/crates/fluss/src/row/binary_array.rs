@@ -66,6 +66,7 @@ pub fn calculate_fix_length_part_size(element_type: &DataType) -> usize {
         | DataType::String(_)
         | DataType::Binary(_)
         | DataType::Bytes(_)
+        | DataType::Variant(_)
         | DataType::Decimal(_)
         | DataType::Timestamp(_)
         | DataType::TimestampLTz(_)
@@ -87,6 +88,7 @@ fn is_variable_length_type(dt: &DataType) -> bool {
         | DataType::String(_)
         | DataType::Binary(_)
         | DataType::Bytes(_)
+        | DataType::Variant(_)
         | DataType::Array(_)
         | DataType::Map(_)
         | DataType::Row(_) => true,
@@ -822,6 +824,9 @@ impl DataGetters for FlussArray {
     }
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         FlussArray::get_binary(self, pos)
+    }
+    fn get_variant(&self, pos: usize) -> Result<crate::row::Variant<'_>> {
+        crate::row::Variant::from_bytes(self.get_binary(pos)?)
     }
 
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {

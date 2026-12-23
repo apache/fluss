@@ -195,6 +195,13 @@ impl<'a> CompactedRowDeserializer<'a> {
                         (Datum::TimestampLtz(timestamp_ltz), next)
                     }
                 }
+                DataType::Variant(_) => {
+                    let (bytes, next) = reader.read_bytes(cursor)?;
+                    (
+                        Datum::Variant(crate::row::Variant::from_bytes(bytes)?),
+                        next,
+                    )
+                }
                 DataType::Array(_) => {
                     let (bytes, next) = reader.read_bytes(cursor)?;
                     (Datum::Array(FlussArray::from_bytes(bytes)?), next)

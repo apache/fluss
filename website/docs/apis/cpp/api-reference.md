@@ -371,6 +371,36 @@ When using `table.NewRow()`, the `Set()` method auto-routes to the correct type 
 
 ## `RowView`
 
+For `TypeId::Variant`, use `GetVariant(index)` or `GetVariant(name)` on a scan
+row or lookup result after checking `IsNull`. The returned `VariantView`
+borrows two binary `std::string_view` fields, `metadata` and `value`. Keep the
+row, lookup result or owning `Value` alive while using them. `GetField` and
+`GetElement` return owned children. A missing child yields `std::nullopt`;
+JSON null is a present value whose `ToJson()` returns `"null"`.
+
+```cpp
+auto scan = table.NewScan();
+scan.ProjectByName({"id", "v:x", "v:x::INT"});
+```
+
+To select the field even if the table has a column named `v:x`, use
+`ProjectFields`. Select duplicate output names by position.
+
+```cpp
+using fluss::ScanProjection;
+scan.ProjectFields({ScanProjection::Column("id"),
+                    ScanProjection::VariantField("v", "x"),
+                    ScanProjection::VariantField("v", "x", fluss::DataType::Int())});
+```
+
+Use `CreateLogScanner` for top-level field projections. Literal column names
+take precedence. Missing fields and failed casts yield SQL NULL. Batch and
+limit scans select whole columns. Arrow batches expose `arrow.parquet.variant`
+structs, reconstructing complete values from shredded Arrow logs.
+Read VARIANT columns in ARROW and COMPACTED logs and primary-key table values.
+COMPACTED logs use client-side projection and do not support filter pushdown.
+Appending to COMPACTED logs and writing VARIANT columns are not supported.
+
 Read-only row view for scan results. Provides zero-copy access to string and bytes data. `RowView` shares ownership of the underlying scan data via reference counting, so it can safely outlive the `ScanRecords` that produced it.
 
 :::note string_view Lifetime

@@ -308,6 +308,8 @@ opendal@0.55.0
 openssl-probe@0.2.1
 parking_lot@0.12.5
 parking_lot_core@0.9.12
+parquet-variant@59.2.0
+parquet-variant-json@59.2.0
 parse-display@0.10.0
 percent-encoding@2.3.2
 pin-project-lite@0.2.17

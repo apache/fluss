@@ -61,6 +61,7 @@ impl FieldGetter {
                 len: t.length(),
             },
             DataType::Bytes(_) => InnerFieldGetter::Bytes { pos },
+            DataType::Variant(_) => InnerFieldGetter::Variant { pos },
             DataType::TinyInt(_) => InnerFieldGetter::TinyInt { pos },
             DataType::SmallInt(_) => InnerFieldGetter::SmallInt { pos },
             DataType::Int(_) => InnerFieldGetter::Int { pos },
@@ -172,6 +173,9 @@ pub enum InnerFieldGetter {
         /// owned `GenericRow` for `Datum::Row`.
         row_type: RowType,
     },
+    Variant {
+        pos: usize,
+    },
 }
 
 impl InnerFieldGetter {
@@ -182,6 +186,7 @@ impl InnerFieldGetter {
             InnerFieldGetter::Bool { pos } => Datum::from(row.get_boolean(*pos)?),
             InnerFieldGetter::Binary { pos, len } => Datum::from(row.get_binary(*pos, *len)?),
             InnerFieldGetter::Bytes { pos } => Datum::from(row.get_bytes(*pos)?),
+            InnerFieldGetter::Variant { pos } => Datum::Variant(row.get_variant(*pos)?),
             InnerFieldGetter::TinyInt { pos } => Datum::from(row.get_byte(*pos)?),
             InnerFieldGetter::SmallInt { pos } => Datum::from(row.get_short(*pos)?),
             InnerFieldGetter::Int { pos } => Datum::from(row.get_int(*pos)?),
@@ -218,6 +223,7 @@ impl InnerFieldGetter {
             | Self::Bool { pos }
             | Self::Binary { pos, .. }
             | Self::Bytes { pos }
+            | Self::Variant { pos }
             | Self::TinyInt { pos }
             | Self::SmallInt { pos, .. }
             | Self::Int { pos }

@@ -1877,6 +1877,128 @@ mod table_test {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires FLUSS_JAVA_CLASSPATH with a VARIANT-capable Java client"]
+    async fn read_java_variant_across_column_addition() {
+        for format in ["ARROW", "COMPACTED"] {
+            check_java_variant_across_column_addition(format).await;
+        }
+    }
+
+    async fn check_java_variant_across_column_addition(format: &str) {
+        let bootstrap = std::env::var("FLUSS_BOOTSTRAP_SERVERS").unwrap_or_else(|_| {
+            get_shared_cluster()
+                .plaintext_bootstrap_servers()
+                .to_owned()
+        });
+        let path = TablePath::new(
+            "fluss",
+            format!("variant_{}", uuid::Uuid::new_v4().simple()),
+        );
+        let status = std::process::Command::new("java")
+            .args([
+                "--add-opens=java.base/java.nio=ALL-UNNAMED",
+                "--class-path",
+                &std::env::var("FLUSS_JAVA_CLASSPATH").unwrap(),
+                concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/integration/VariantInterop.java"
+                ),
+                &bootstrap,
+                path.database(),
+                path.table(),
+                format,
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "Java VARIANT writer failed: {status}");
+
+        let conn = FlussConnection::new(Config {
+            bootstrap_servers: bootstrap,
+            ..Config::default()
+        })
+        .await
+        .unwrap();
+        let table = conn.get_table(&path).await.unwrap();
+        let scanner = table.new_scan().create_log_scanner().unwrap();
+        scanner.subscribe(0, EARLIEST_OFFSET).await.unwrap();
+        let rows = poll_until_count(6, DEFAULT_POLL_TIMEOUT, Duration::from_secs(2), async |d| {
+            scanner.poll(d).await.unwrap().into_iter().collect()
+        })
+        .await;
+        assert_eq!(rows.len(), 6);
+        for (id, record) in rows.iter().enumerate() {
+            assert_eq!(record.row().get_int(0).unwrap(), id as i32);
+            assert_eq!(record.row().is_null_at(1).unwrap(), id == 0 || id == 3);
+        }
+        let object = rows[1].row().get_variant(1).unwrap();
+        assert_eq!(object.metadata.as_ref(), &[17, 1, 0, 1, b'x']);
+        assert_eq!(object.value.as_ref(), &[2, 1, 0, 0, 2, 12, 7]);
+        let mixed = rows[2].row().get_variant(1).unwrap();
+        assert_eq!(mixed.metadata.as_ref(), &[17, 2, 0, 1, 2, b'a', b'x']);
+        assert_eq!(
+            mixed.value.as_ref(),
+            &[2, 2, 0, 1, 0, 8, 10, 3, 2, 0, 2, 3, 12, 10, 0, 12, 22]
+        );
+        assert_eq!(rows[4].row().get_variant(1).unwrap().value.as_ref(), &[0]);
+
+        let scanner = table
+            .new_scan()
+            .project(&[1])
+            .unwrap()
+            .create_record_batch_log_scanner()
+            .unwrap();
+        // Start after the schema change: older Arrow batches may omit the projected column.
+        scanner.subscribe(0, 1).await.unwrap();
+        let batches = collect_batches(&scanner, 5).await;
+        let batch = arrow::compute::concat_batches(
+            &batches[0].batch().schema(),
+            batches.iter().map(ScanBatch::batch),
+        )
+        .unwrap();
+        assert_eq!(
+            batch.schema().field(0).extension_type_name(),
+            Some("arrow.parquet.variant")
+        );
+        let values = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<StructArray>()
+            .unwrap();
+        assert_eq!(values.null_count(), 1);
+        assert!(values.is_null(2));
+        let data = values
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<arrow::array::BinaryArray>()
+            .unwrap();
+        assert_eq!(data.value(0), object.value.as_ref());
+        assert_eq!(data.value(1), mixed.value.as_ref());
+        assert_eq!(data.value(3), &[0]);
+        let scanner = table
+            .new_scan()
+            .project_by_name(&["v:x::INT"])
+            .unwrap()
+            .create_log_scanner()
+            .unwrap();
+        scanner.subscribe(0, 1).await.unwrap();
+        let rows = poll_until_count(5, DEFAULT_POLL_TIMEOUT, Duration::from_secs(2), async |d| {
+            scanner.poll(d).await.unwrap().into_iter().collect()
+        })
+        .await;
+        let values: Vec<_> = rows
+            .iter()
+            .map(|r| (!r.row().is_null_at(0).unwrap()).then(|| r.row().get_int(0).unwrap()))
+            .collect();
+        assert_eq!(values, [Some(7), Some(22), None, None, Some(42)]);
+        conn.get_admin()
+            .unwrap()
+            .drop_table(&path, false)
+            .await
+            .unwrap();
+    }
+
     /// Each Arrow batch reports the schema ID it was written with, even when a
     /// fixed-schema scan aligns its columns to a newer schema.
     #[tokio::test]

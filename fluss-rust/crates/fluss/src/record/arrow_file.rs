@@ -111,29 +111,27 @@ impl FileReadPlan {
         &self,
         length: usize,
         mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
+        logical: &Schema,
+        columns: Option<&[usize]>,
     ) -> Result<Bytes> {
-        if length < 8 {
-            return Err(invalid_metadata().into());
-        }
-        let mut prefix = [0; 8];
-        read(0, &mut prefix)?;
-        if LittleEndian::read_u32(&prefix[..4]) != u32::MAX {
-            return Err(invalid_metadata().into());
-        }
-        let metadata_size = LittleEndian::read_u32(&prefix[4..]) as usize;
-        let body_start = metadata_size
-            .checked_add(7)
-            .map(|size| size & !7)
-            .and_then(|size| size.checked_add(8))
-            .ok_or_else(invalid_metadata)?;
-        if metadata_size == 0 || body_start > length {
-            return Err(invalid_metadata().into());
-        }
-        let mut data = vec![0; body_start];
-        data[..8].copy_from_slice(&prefix);
-        read(8, &mut data[8..8 + metadata_size])?;
-        let message = root_as_message(&data[8..8 + metadata_size])
-            .map_err(|error| ParseError(error.to_string()))?;
+        let mut data = Self::header(length, &mut read)?;
+        let first = root_as_message(&data[8..]).map_err(|_| invalid_metadata())?;
+        let (plan, start);
+        let (layout, message) = if let Some(schema) = first.header_as_schema() {
+            // Recompute the buffer mask before any body reads: typed children shift
+            // the indexes of every column following the shredded one.
+            let physical = super::variant::physical_schema(schema, logical)?;
+            plan = Self::new(&physical, columns).ok_or_else(invalid_metadata)?;
+            start = data.len();
+            let batch = Self::header(length - start, |offset, buf| read(start + offset, buf))?;
+            data.extend_from_slice(&batch);
+            let second = root_as_message(&data[start + 8..]).map_err(|_| invalid_metadata())?;
+            (&plan, second)
+        } else {
+            start = 0;
+            (self, first)
+        };
+        let body_start = data.len();
         let batch = message
             .header_as_record_batch()
             .ok_or_else(invalid_metadata)?;
@@ -142,7 +140,7 @@ impl FileReadPlan {
         if body_length > length - body_start {
             return Err(invalid_metadata().into());
         }
-        self.validate_layout(&batch)?;
+        layout.validate_layout(&batch)?;
         // The verified FlatBuffer vector is inside `data`. Rebase its buffer
         // descriptors and body length in our private copy to decode a compact body with
         // the original nodes, compression and source-column indexes.
@@ -151,11 +149,11 @@ impl FileReadPlan {
             .vtable()
             .get(arrow::ipc::Message::VT_BODYLENGTH) as usize;
         let body_length_offset =
-            (body_length_slot != 0).then(|| 8 + message._tab.loc() + body_length_slot);
+            (body_length_slot != 0).then(|| start + 8 + message._tab.loc() + body_length_slot);
         let descriptors_offset = buffers.bytes().as_ptr() as usize - data.as_ptr() as usize;
         let mut descriptors = Vec::with_capacity(buffers.len());
         let mut compact_size = 0usize;
-        for (buffer, &keep) in buffers.iter().zip(&self.selected) {
+        for (buffer, &keep) in buffers.iter().zip(&layout.selected) {
             let (offset, size) = ipc_buffer_range(buffer, body_length)?;
             let target = compact_size;
             if keep {
@@ -184,5 +182,32 @@ impl FileReadPlan {
             }
         }
         Ok(Bytes::from(data))
+    }
+
+    fn header(
+        length: usize,
+        mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
+    ) -> Result<Vec<u8>> {
+        if length < 8 {
+            return Err(invalid_metadata().into());
+        }
+        let mut prefix = [0; 8];
+        read(0, &mut prefix)?;
+        if LittleEndian::read_u32(&prefix[..4]) != u32::MAX {
+            return Err(invalid_metadata().into());
+        }
+        let metadata_size = LittleEndian::read_u32(&prefix[4..]) as usize;
+        let body_start = metadata_size
+            .checked_add(7)
+            .map(|size| size & !7)
+            .and_then(|size| size.checked_add(8))
+            .ok_or_else(invalid_metadata)?;
+        if metadata_size == 0 || body_start > length {
+            return Err(invalid_metadata().into());
+        }
+        let mut data = vec![0; body_start];
+        data[..8].copy_from_slice(&prefix);
+        read(8, &mut data[8..8 + metadata_size])?;
+        Ok(data)
     }
 }

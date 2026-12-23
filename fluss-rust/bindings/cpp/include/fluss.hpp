@@ -33,6 +33,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // Forward declare Arrow classes to avoid including heavy Arrow headers in header
@@ -457,6 +458,7 @@ enum class TypeId {
     Array = 17,
     Map = 18,
     Row = 19,
+    Variant = 20,
 };
 
 class DataType {
@@ -473,6 +475,7 @@ class DataType {
     static DataType Double() { return DataType(TypeId::Double); }
     static DataType String() { return DataType(TypeId::String); }
     static DataType Bytes() { return DataType(TypeId::Bytes); }
+    static DataType Variant() { return DataType(TypeId::Variant); }
     static DataType Date() { return DataType(TypeId::Date); }
     static DataType Time(int32_t precision = 0) { return DataType(TypeId::Time, precision, 0); }
     static DataType Timestamp(int32_t precision = 6) {
@@ -860,6 +863,34 @@ struct PrefixData {
 };
 }  // namespace detail
 
+struct Variant;
+
+/// Borrowed Parquet Variant bytes. Both fields are binary and may contain zero bytes.
+struct VariantView {
+    std::string_view metadata;
+    std::string_view value;
+
+    /// Return an owned child. A missing key or a non-object yields std::nullopt;
+    /// a JSON null is a present value. Invalid encodings throw.
+    std::optional<Variant> GetField(std::string_view name) const;
+    /// Non-arrays and out-of-bounds indices yield std::nullopt.
+    std::optional<Variant> GetElement(size_t index) const;
+    /// Serialize a complete Variant; throws for an invalid encoding.
+    std::string ToJson() const;
+};
+
+/// An owned Parquet Variant. Use IsNull on the row for SQL NULL.
+struct Variant {
+    std::string metadata;
+    std::string value;
+
+    /// Parse one JSON value. Duplicate keys and trailing content are rejected.
+    static Variant FromJson(std::string_view json);
+    VariantView View() const& { return {metadata, value}; }
+    VariantView View() const&& = delete;
+    std::string ToJson() const { return View().ToJson(); }
+};
+
 /// One recursive handle for reading a complex (ARRAY / MAP / ROW) column value.
 /// `Navigate` with At/KeyAt/ValueAt/Field — each returns a child `Value`; read a
 /// leaf with the Get* methods (no index — the handle points at one value).
@@ -884,6 +915,9 @@ class Value {
     double GetFloat64() const;
     std::string GetString() const;
     std::vector<uint8_t> GetBytes() const;
+    /// Borrows both buffers from this Value. Check IsNull() for SQL NULL first.
+    VariantView GetVariant() const&;
+    VariantView GetVariant() const&& = delete;
     fluss::Date GetDate() const;
     fluss::Time GetTime() const;
     fluss::Timestamp GetTimestamp() const;
@@ -1152,6 +1186,10 @@ class RowView : public detail::NamedGetters<RowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows from the scan data retained by this row. Check IsNull first;
+    /// JSON null is a valid encoded value. Throws on SQL NULL or a type mismatch.
+    VariantView GetVariant(size_t idx) const;
+    VariantView GetVariant(const std::string& name) const { return GetVariant(Resolve(name)); }
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1211,6 +1249,9 @@ class PrefixRowView : public detail::NamedGetters<PrefixRowView> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
+    VariantView GetVariant(const std::string& name) const { return GetVariant(Resolve(name)); }
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -1650,6 +1691,9 @@ class LookupResult : public detail::NamedGetters<LookupResult> {
     double GetFloat64(size_t idx) const;
     std::string_view GetString(size_t idx) const;
     std::pair<const uint8_t*, size_t> GetBytes(size_t idx) const;
+    /// Borrows this result's buffers; check IsNull first for SQL NULL.
+    VariantView GetVariant(size_t idx) const;
+    VariantView GetVariant(const std::string& name) const { return GetVariant(Resolve(name)); }
     fluss::Date GetDate(size_t idx) const;
     fluss::Time GetTime(size_t idx) const;
     fluss::Timestamp GetTimestamp(size_t idx) const;
@@ -2099,6 +2143,29 @@ class UnionReadReader {
 };
 #endif
 
+/// Select literal columns and top-level VARIANT fields without name ambiguity.
+class ScanProjection {
+   public:
+    static ScanProjection Column(std::string column) {
+        return ScanProjection(std::move(column), std::nullopt, std::nullopt);
+    }
+    /// Missing fields and failed casts yield SQL NULL. Without a target,
+    /// an explicit JSON null remains a non-null VARIANT.
+    static ScanProjection VariantField(std::string column, std::string field,
+                                       std::optional<DataType> target = std::nullopt) {
+        return ScanProjection(std::move(column), std::move(field), std::move(target));
+    }
+
+   private:
+    friend class TableScan;
+    ScanProjection(std::string column, std::optional<std::string> field,
+                   std::optional<DataType> target)
+        : column_(std::move(column)), field_(std::move(field)), target_(std::move(target)) {}
+    std::string column_;
+    std::optional<std::string> field_;
+    std::optional<DataType> target_;
+};
+
 class TableScan {
    public:
     TableScan(const TableScan&) = delete;
@@ -2111,6 +2178,8 @@ class TableScan {
     TableScan& ProjectByIndex(std::vector<size_t> column_indices);
     /// Replaces the projection by name, with the same empty-list semantics as ProjectByIndex.
     TableScan& ProjectByName(std::vector<std::string> column_names);
+    /// Field selections require CreateLogScanner. Use indexes for duplicate output names.
+    TableScan& ProjectFields(std::vector<ScanProjection> selections);
 
     /// Replaces the scan predicate. Use Filter(a.And(b)) to require both conditions.
     /// Arrow log scans may return non-matching rows; UnionRead returns exact matches.
@@ -2186,10 +2255,9 @@ class TableScan {
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    struct Projection {
-        std::vector<size_t> indices;
-        std::vector<std::string> names;
-    };
+    using Projection = std::variant<std::monostate, std::vector<size_t>, std::vector<std::string>,
+                                    std::vector<ScanProjection>>;
+    std::vector<std::string_view> ProjectionNames() const;
     std::vector<size_t> ResolveProjection() const;
     Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group,
                                 const ConsumerOffsetOptions& options = {});
@@ -2205,7 +2273,7 @@ class TableScan {
 #endif
 
     ffi::Table* table_{nullptr};
-    std::optional<Projection> projection_;
+    Projection projection_;
     std::optional<Predicate> predicate_;
     std::optional<int32_t> limit_;
 };

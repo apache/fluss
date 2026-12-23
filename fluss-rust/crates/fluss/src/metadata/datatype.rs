@@ -44,6 +44,7 @@ pub enum DataType {
     Array(ArrayType),
     Map(MapType),
     Row(RowType),
+    Variant(VariantType),
 }
 
 impl DataType {
@@ -68,6 +69,7 @@ impl DataType {
             DataType::Map(v) => v.nullable,
             DataType::Row(v) => v.nullable,
             DataType::Bytes(v) => v.nullable,
+            DataType::Variant(v) => v.nullable,
         }
     }
 
@@ -133,6 +135,7 @@ impl DataType {
             DataType::Map(v) => DataType::Map(v.as_non_nullable()),
             DataType::Row(v) => DataType::Row(v.as_non_nullable()),
             DataType::Bytes(v) => DataType::Bytes(v.as_non_nullable()),
+            DataType::Variant(v) => DataType::Variant(v.as_non_nullable()),
         }
     }
 
@@ -151,6 +154,7 @@ impl DataType {
             DataType::Date(_) => matches!(other, DataType::Date(_)),
             DataType::String(_) => matches!(other, DataType::String(_)),
             DataType::Bytes(_) => matches!(other, DataType::Bytes(_)),
+            DataType::Variant(_) => matches!(other, DataType::Variant(_)),
             DataType::Char(a) => {
                 matches!(other, DataType::Char(b) if a.length() == b.length())
             }
@@ -209,6 +213,7 @@ impl Display for DataType {
             DataType::Timestamp(v) => write!(f, "{v}"),
             DataType::TimestampLTz(v) => write!(f, "{v}"),
             DataType::Bytes(v) => write!(f, "{v}"),
+            DataType::Variant(v) => write!(f, "{v}"),
             DataType::Binary(v) => write!(f, "{v}"),
             DataType::Array(v) => write!(f, "{v}"),
             DataType::Map(v) => write!(f, "{v}"),
@@ -876,6 +881,42 @@ impl Display for BytesType {
     }
 }
 
+/// A semi-structured value encoded using the Parquet Variant binary format.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct VariantType {
+    nullable: bool,
+}
+
+impl Default for VariantType {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VariantType {
+    pub const fn new() -> Self {
+        Self::with_nullable(true)
+    }
+
+    pub const fn with_nullable(nullable: bool) -> Self {
+        Self { nullable }
+    }
+
+    pub fn as_non_nullable(&self) -> Self {
+        Self::with_nullable(false)
+    }
+}
+
+impl Display for VariantType {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        write!(f, "VARIANT")?;
+        if !self.nullable {
+            write!(f, " NOT NULL")?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct BinaryType {
     nullable: bool,
@@ -1146,6 +1187,11 @@ pub struct DataTypes;
 impl DataTypes {
     pub fn binary(length: usize) -> DataType {
         DataType::Binary(BinaryType::new(length))
+    }
+
+    /// A nullable Parquet VARIANT value.
+    pub const fn variant() -> DataType {
+        DataType::Variant(VariantType::new())
     }
 
     pub const fn bytes() -> DataType {

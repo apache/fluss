@@ -179,6 +179,10 @@ impl<'a> DataGetters for CompactedRow<'a> {
         self.decoded_row()?.get_bytes(pos)
     }
 
+    fn get_variant(&self, pos: usize) -> Result<crate::row::Variant<'_>> {
+        self.decoded_row()?.get_variant(pos)
+    }
+
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {
         self.decoded_row()?.get_array(pos)
     }
