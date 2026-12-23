@@ -135,6 +135,98 @@ mod sasl_auth_test {
     }
 
     #[tokio::test]
+    async fn test_write_after_init_writer_denied() {
+        let cluster = scopeguard::guard(
+            FlussTestingClusterBuilder::new_with_cluster_conf(
+                "writer-authorization",
+                &HashMap::from([
+                    ("authorizer.enabled".into(), "true".into()),
+                    ("super.users".into(), "User:admin".into()),
+                ]),
+            )
+            .with_port(20323)
+            .with_sasl(vec![
+                (SASL_USERNAME.into(), SASL_PASSWORD.into()),
+                ("alice".into(), "alice-secret".into()),
+            ])
+            .build()
+            .await,
+            |cluster| cluster.stop(),
+        );
+        wait_for_cluster_ready_with_sasl(&cluster).await;
+        let root = cluster
+            .get_fluss_connection_with_sasl(SASL_USERNAME, SASL_PASSWORD)
+            .await;
+        let admin = root.get_admin().unwrap();
+        let denied = TablePath::new("fluss", "describe_only");
+        let allowed = TablePath::new("fluss", "writable");
+        let descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("id", DataTypes::int())
+                    .build()
+                    .unwrap(),
+            )
+            .distributed_by(Some(1), vec![])
+            .build()
+            .unwrap();
+        let mut grants = Vec::new();
+        for (path, operation_type) in [
+            (&denied, OperationType::Describe),
+            (&allowed, OperationType::Write),
+        ] {
+            admin.create_table(path, &descriptor, false).await.unwrap();
+            grants.push(AclInfo {
+                resource_name: path.to_string(),
+                resource_type: ResourceType::Table,
+                principal_name: "alice".into(),
+                principal_type: "User".into(),
+                host: "*".into(),
+                operation_type,
+                permission_type: PermissionType::Allow,
+            });
+        }
+        let results = admin.create_acls(grants).await.unwrap();
+        assert_eq!(results.len(), 2);
+        for result in results {
+            assert!(result.error.is_none_or(|error| error.code == 0));
+        }
+
+        let connection = cluster
+            .get_fluss_connection_with_sasl("alice", "alice-secret")
+            .await;
+        let user_admin = connection.get_admin().unwrap();
+        let append = async |path: &TablePath| {
+            wait_for_table_ready(&user_admin, path).await;
+            let table = connection.get_table(path).await.unwrap();
+            let writer = table.new_append().unwrap().create_writer().unwrap();
+            let ack = writer
+                .append_arrow_batch(arrow::array::record_batch!(("id", Int32, [1])).unwrap())
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(30), ack)
+                .await
+                .unwrap_or_else(|_| panic!("write to {path} did not complete"))
+        };
+
+        // Wait for the denial before submitting the allowed table. InitWriter succeeds
+        // if any table in the request grants WRITE.
+        let error = append(&denied).await.unwrap_err();
+        assert_eq!(
+            error.api_error(),
+            Some(FlussError::AuthorizationException),
+            "{error}"
+        );
+        append(&allowed).await.unwrap();
+        for (path, end) in [(&denied, 0), (&allowed, 1)] {
+            let offsets = admin
+                .list_offsets(path, &[0], OffsetSpec::Latest)
+                .await
+                .unwrap();
+            assert_eq!(offsets[&0], end, "{path}");
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "requires a fixed server image containing SASL proxy authorization (#3857)"]
     async fn test_sasl_proxy_authorization() {
         let cluster_conf = HashMap::from([

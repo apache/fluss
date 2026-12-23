@@ -217,7 +217,7 @@ impl ResultHandle {
 
     /// Force-complete with an error if not already completed.
     pub(crate) fn fail(&self, error: client_broadcast::Error) {
-        self.receiver.fail(error);
+        self.receiver.complete(Ok(Err(error)));
     }
 
     pub async fn wait(&self) -> Result<BatchWriteResult, Error> {
@@ -476,9 +476,11 @@ mod callback_tests {
 
         let batch = BroadcastOnce::default();
         let rx = register(future(&batch));
-        batch.receiver().fail(client_broadcast::Error::Client {
-            message: "abort".into(),
-        });
+        batch
+            .receiver()
+            .complete(Err(client_broadcast::Error::Client {
+                message: "abort".into(),
+            }));
         assert!(
             rx.recv()
                 .unwrap()

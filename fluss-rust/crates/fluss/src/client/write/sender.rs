@@ -272,13 +272,18 @@ impl Sender {
         Ok(())
     }
 
-    fn maybe_abort_batches(&self, error: &crate::error::Error) {
-        if self.accumulator.has_incomplete() {
-            warn!("Aborting write batches due to fatal error: {error}");
-            self.accumulator.abort_batches(broadcast::Error::Client {
+    fn abort_on_init_failure(&self, error: Error) {
+        let batch_error = match error {
+            Error::FlussAPIError { api_error } => broadcast::Error::WriteFailed {
+                code: api_error.code,
+                message: api_error.message,
+            },
+            _ => broadcast::Error::Client {
                 message: format!("Writer ID allocation failed: {error}"),
-            });
-        }
+            },
+        };
+        self.accumulator.abort_batches(batch_error);
+        self.in_flight_batches.lock().clear();
     }
 
     /// Fully synchronous drain: `ready()` → `drain()` → enqueue ordered requests.
@@ -1493,8 +1498,8 @@ impl Sender {
                     match result {
                         Ok(()) => need_drain = true,
                         Err(e) => {
-                            warn!("Failed to allocate writer ID after retries: {e}");
-                            self.maybe_abort_batches(&e);
+                            warn!("Failed to allocate writer ID, aborting pending batches: {e}");
+                            self.abort_on_init_failure(e);
                         }
                     }
                 }
@@ -1650,6 +1655,7 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
 
+    mod init_writer;
     mod partition_creation;
 
     fn disabled_idempotence() -> Arc<IdempotenceManager> {
@@ -2550,7 +2556,7 @@ mod tests {
         )
     }
 
-    /// ApiVersions reply covering the handshake plus both write APIs.
+    /// ApiVersions reply covering the handshake, both write APIs and InitWriter.
     fn api_versions_response() -> ApiVersionsResponse {
         let version = |api_key| PbApiVersion {
             api_key,
@@ -2558,7 +2564,7 @@ mod tests {
             max_version: 0,
         };
         ApiVersionsResponse {
-            api_versions: vec![version(1000), version(1014), version(1016)],
+            api_versions: vec![version(1000), version(1014), version(1016), version(1026)],
             server_type: Some(ServerType::TabletServer.to_type_id()),
         }
     }
