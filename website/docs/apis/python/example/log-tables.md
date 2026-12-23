@@ -66,20 +66,15 @@ scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)}
 
 # Reads everything up to current latest offset, then returns
 arrow_table = await scanner.to_arrow()
-df = arrow_table.to_pandas()
+df = await scanner.to_pandas()
 ```
-
-If you only need a DataFrame, use `await scanner.to_pandas()` **instead** of
-`to_arrow()`. Both calls read from the scanner's current position. Calling them
-in sequence does not read the same rows twice.
 
 ### Continuous Polling
 
-Choose one of the following loops. An empty poll means no rows arrived within the
-timeout. Keep polling for later data.
+Use `poll_arrow()` or `poll()` in a loop for streaming consumption:
 
 ```python
-# Batch scanner: poll bucket 0 as Arrow tables.
+# Batch scanner: poll as Arrow Tables
 scanner = await table.new_scan().create_record_batch_log_scanner()
 scanner.subscribe(bucket_id=0, start_offset=fluss.EARLIEST_OFFSET)
 
@@ -87,24 +82,22 @@ while True:
     result = await scanner.poll_arrow(timeout_ms=5000)
     if result.num_rows > 0:
         print(result.to_pandas())
-```
 
-For offsets and change types, use a record scanner:
-
-```python
-num_buckets = table.get_table_info().num_buckets
+# Record scanner: poll individual records
 scanner = await table.new_scan().create_log_scanner()
 scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)})
 
 while True:
     scan_records = await scanner.poll(timeout_ms=5000)
 
+    for record in scan_records:
+        print(f"offset={record.offset}, change={record.change_type.short_string()}, row={record.row}")
+
+    # Or per-bucket access (dict-like)
     for bucket, records in scan_records.items():
         for record in records:
-            print(bucket.bucket_id, record.offset, record.change_type.short_string(), record.row)
+            print(f"bucket={bucket.bucket_id}, offset={record.offset}, row={record.row}")
 ```
-
-If you do not need the bucket ID, iterate directly over `scan_records`.
 
 ### Unsubscribing
 
@@ -142,7 +135,7 @@ batches that cannot match. Enable statistics on the table first:
 
 ```python
 descriptor = fluss.TableDescriptor(
-    schema,
+    fluss.Schema(schema),
     properties={"table.statistics.columns": "*"},
 )
 ```
@@ -159,11 +152,7 @@ scanner.subscribe_buckets({0: fluss.EARLIEST_OFFSET})
 records = await scanner.poll(1000)
 # Pruning is batch-granular, so a kept batch can still contain rows that do
 # not match. Re-apply the predicate on the rows you receive.
-matching = [
-    r.row for r in records
-    if r.row["id"] is not None and r.row["id"] >= 200
-    and r.row["name"] is not None and r.row["name"].startswith("high")
-]
+matching = [r.row for r in records if r.row["id"] >= 200]
 ```
 
 Filters work with projection, including on a column that is not projected:

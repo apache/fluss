@@ -63,34 +63,22 @@ mvn clean install -DskipTests -T 1C
 
 ## Building the Rust client (fluss-rust)
 
-The Rust client and examples live in `fluss-rust/crates/`; the Python, C++ and Elixir
-bindings are under `fluss-rust/bindings/`. Use rustup with the toolchain selected by
-`fluss-rust/rust-toolchain.toml`. Regular builds use the checked-in protocol types.
-When `fluss-rpc/src/main/proto/FlussApi.proto` changes, install `protoc`, run
-`fluss-rust/crates/fluss/regen.sh` and commit the regenerated code.
-
-Run the following commands from `fluss-rust/`:
+The Rust client, language bindings, and examples live under `fluss-rust/` and build with Cargo. You need **Rust** (the toolchain pinned in `fluss-rust/rust-toolchain.toml`, currently 1.85+). The code generated from the canonical `fluss-rpc/src/main/proto/FlussApi.proto` is checked in, so **protoc** is only needed when the proto changes — run `fluss-rust/crates/fluss/regen.sh` and commit the result.
 
 ```bash
-cargo build --locked -p fluss-rs
-cargo test -p fluss-rs --lib
-# Filter by test name, for example:
-cargo test -p fluss-rs --lib consumer_group
+cd fluss-rust
+cargo build --workspace --all-targets    # build everything
+cargo test --workspace                    # unit tests
 ```
 
-To include the examples and bindings, install the binding prerequisites below, then run
-`cargo build --workspace --all-targets` and `cargo test --workspace`.
-
-The integration tests use Docker. To run the Rust client suite:
+Integration tests start a Fluss cluster via Docker:
 
 ```bash
-RUST_TEST_THREADS=1 cargo test -p fluss-rs --features integration_tests --test test_fluss
+RUST_TEST_THREADS=1 cargo test --features integration_tests --workspace
 ```
 
-### Python bindings
-
-With Python 3.9+ and [uv](https://docs.astral.sh/uv/), build the test cluster helper
-and the local extension before running pytest:
+The Python and C++ bindings build on top of the Rust crate. For the Python
+integration tests, build the cluster helper first (requires Docker):
 
 ```bash
 cargo build -p fluss-test-cluster
@@ -100,28 +88,20 @@ uv run --no-sync maturin develop --uv
 uv run --no-sync pytest test/ -v
 ```
 
-To use an existing test cluster instead of starting one, set
-`FLUSS_BOOTSTRAP_SERVERS=127.0.0.1:9123` for the pytest command. Set
-`FLUSS_SASL_BOOTSTRAP_SERVERS` separately if the SASL listener uses another address.
+To use an existing test cluster instead, set `FLUSS_BOOTSTRAP_SERVERS=127.0.0.1:9123`
+for the pytest command.
 
-### C++ bindings
-
-Install the [C++ build prerequisites](https://fluss.apache.org/docs/next/apis/cpp/installation/).
-From `fluss-rust/`, enable the test target and run CTest:
+Build the C++ bindings from the repository root:
 
 ```bash
-cargo build -p fluss-test-cluster
-cmake -S bindings/cpp -B bindings/cpp/build -DFLUSS_ENABLE_TESTING=ON
-cmake --build bindings/cpp/build
-ctest --test-dir bindings/cpp/build --output-on-failure
+cd fluss-rust/bindings/cpp && cmake -B build && cmake --build build              # C++
 ```
 
-### Formatting and license checks
-
-Install [cargo-deny](https://embarkstudios.github.io/cargo-deny/) with
-`cargo install cargo-deny --locked`. From `fluss-rust/`, run:
+Install [cargo-deny](https://embarkstudios.github.io/cargo-deny/) with `cargo install cargo-deny --locked`.
+Before pushing, run the same checks CI does:
 
 ```bash
+cd fluss-rust
 cargo fmt --all -- --check
 cargo clippy --all-targets --workspace -- -D warnings
 cargo deny check licenses

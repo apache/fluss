@@ -53,31 +53,29 @@ await writer.flush()
 
 ## Reading
 
-A change to `bucket.num` affects new partitions. Use each partition's own bucket
-count to read all of its buckets, including those created with an older setting.
+Use `subscribe_partition()` or `subscribe_partition_buckets()` instead of `subscribe()`:
 
 ```python
-partition_infos = await admin.list_partition_infos(table_path)
 scanner = await table.new_scan().create_record_batch_log_scanner()
-starts = {
-    (p.partition_id, bucket): fluss.EARLIEST_OFFSET
-    for p in partition_infos
-    for bucket in range(p.bucket_count)
-}
-if starts:
-    scanner.subscribe_partition_buckets(starts)
-    print(await scanner.to_pandas())
-```
 
-To read just one bucket instead, use
-`scanner.subscribe_partition(partition_id, bucket_id, fluss.EARLIEST_OFFSET)`.
+# Subscribe to individual partitions
+for p in partition_infos:
+    scanner.subscribe_partition(partition_id=p.partition_id, bucket_id=0, start_offset=fluss.EARLIEST_OFFSET)
+
+# Or batch-subscribe
+scanner.subscribe_partition_buckets({
+    (p.partition_id, 0): fluss.EARLIEST_OFFSET for p in partition_infos
+})
+
+print(await scanner.to_pandas())
+```
 
 ### Unsubscribing
 
 To stop consuming from a specific partition bucket, use `unsubscribe_partition()`:
 
 ```python
-scanner.unsubscribe_partition(partition_id, bucket_id)
+scanner.unsubscribe_partition(partition_id=partition_infos[0].partition_id, bucket_id=0)
 ```
 
 ## Partitioned Primary Key Tables

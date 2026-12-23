@@ -57,43 +57,45 @@ writer.Flush();
 
 ### Reading from Partitioned Log Tables
 
-Use the bucket count of **each partition**. Older partitions can have fewer or more
-buckets than a new partition after a change to `bucket.num`. This example subscribes to
-every bucket of the partitions returned by `ListPartitionInfos`. [`Check`](./index.md)
-stops on an SDK error.
+For partitioned tables, use partition-aware subscribe methods.
 
 ```cpp
 fluss::Table table;
-Check(conn.GetTable(table_path, table));
-std::vector<fluss::PartitionInfo> partition_infos;
-Check(admin.ListPartitionInfos(table_path, partition_infos));
+conn.GetTable(table_path, table);
 
 fluss::LogScanner scanner;
-Check(table.NewScan().CreateLogScanner(scanner));
+table.NewScan().CreateLogScanner(scanner);
+
+// Subscribe to individual partitions
+for (const auto& pi : partition_infos) {
+    scanner.SubscribePartitionBuckets(pi.partition_id, 0, 0);
+}
+
+fluss::ScanRecords records;
+scanner.Poll(5000, records);
+
+for (const auto& rec : records) {
+    std::cout << "bucket_id=" << rec.bucket_id
+              << " offset=" << rec.offset << std::endl;
+}
+
+// Or batch-subscribe to all partitions at once
+fluss::LogScanner batch_scanner;
+table.NewScan().CreateLogScanner(batch_scanner);
+
 std::vector<fluss::PartitionBucketSubscription> subs;
 for (const auto& pi : partition_infos) {
-    for (int32_t b = 0; b < pi.bucket_count; ++b) {
-        subs.push_back({pi.partition_id, b, fluss::EARLIEST_OFFSET});
-    }
+    subs.push_back({pi.partition_id, 0, 0});
 }
-if (!subs.empty()) {
-    Check(scanner.SubscribePartitionBuckets(subs));
-    fluss::ScanRecords records;
-    Check(scanner.Poll(5000, records));
-    for (size_t i = 0; i < records.BucketCount(); ++i) {
-        auto view = records.BucketAt(i);
-        for (const auto& rec : view) {
-            std::cout << "partition=" << view.Bucket().partition_id.value()
-                      << " bucket=" << view.Bucket().bucket_id
-                      << " offset=" << rec.offset << '\n';
-        }
-    }
-}
+batch_scanner.SubscribePartitionBuckets(subs);
 ```
 
-For a single bucket, use `scanner.SubscribePartitionBuckets(partition_id, bucket_id, fluss::EARLIEST_OFFSET)`.
-To stop receiving its records, call `scanner.UnsubscribePartition(partition_id, bucket_id)`.
-For continuous consumption, discover and subscribe to new partitions separately.
+**Unsubscribe from a partition bucket:**
+
+```cpp
+// Stop receiving records from a specific partition bucket
+scanner.UnsubscribePartition(partition_infos[0].partition_id, 0);
+```
 
 ### Managing Partitions
 
@@ -166,7 +168,7 @@ writer.Flush();
 
 Lookup requires all primary key columns including partition columns.
 
-For changes rather than the current row, use a [record-mode changelog scanner](./primary-key-tables.md#subscribing-to-the-changelog-cdc) with the partition subscriptions above.
+> **Note:** Scanning partitioned primary key tables is not supported. Use lookup operations instead.
 
 ```cpp
 fluss::Lookuper lookuper;

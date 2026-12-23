@@ -85,7 +85,7 @@ for partition_info in &partitions {
     let partition_id = partition_info.get_partition_id();
     let num_buckets = partition_info.get_bucket_count();
     for bucket_id in 0..num_buckets {
-        log_scanner.subscribe_partition(partition_id, bucket_id, fluss::client::EARLIEST_OFFSET).await?;
+        log_scanner.subscribe_partition(partition_id, bucket_id, 0).await?;
     }
 }
 
@@ -226,4 +226,4 @@ if let Some(row) = result.get_single_row()? {
 
 See [Prefix Lookup — Partitioned Table](./prefix-lookup.md#partitioned-table) for details and a full runnable example.
 
-For changes rather than the current row, use a [record-mode changelog scanner](./primary-key-tables.md#subscribing-to-the-changelog-cdc) with [partition subscriptions](#reading-from-partitioned-log-tables).
+> **Note:** Scanning partitioned primary key tables is not supported. Use lookup operations instead.

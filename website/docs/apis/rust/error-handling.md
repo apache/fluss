@@ -86,10 +86,12 @@ Some errors are transient, where the server may be temporarily unavailable, mid-
 `Error::is_retriable()` is available directly on any `Error` value. `RpcError` is always retriable; `FlussAPIError` delegates to the server error code; all other variants return `false`.
 
 ```rust
-match writer.append(&row)?.await {
+use fluss::error::Error;
+
+match writer.append(&row) {
     Ok(_) => {}
     Err(ref e) if e.is_retriable() => {
-        // A retry may succeed. Deduplicate if the original write took effect.
+        // Transient failure — safe to retry
     }
     Err(e) => {
         // Permanent failure — log and abort
@@ -223,8 +225,7 @@ position, which may be inside a batch. `next_offset` is present only when the cl
 confirm the batch boundary ahead of the scan position. Schema lookup failures and I/O errors
 on downloaded log files follow the fetch error path.
 
-For migration guidance for existing `Error` matches, see the
-[Rust upgrade notes](./upgrade-notes.md).
+See [Upgrade Notes](upgrade-notes.md) for changes to existing `Error` matches.
 
 ```rust
 use fluss::error::Error;

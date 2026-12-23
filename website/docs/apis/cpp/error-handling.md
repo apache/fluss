@@ -120,18 +120,15 @@ See `fluss::ErrorCode` in `fluss.hpp` for the full list of named constants.
 
 ## Retry Logic
 
-`IsRetriable()` indicates that retrying may succeed. A lost response can hide a successful write.
-See [Write guarantees and recovery](./api-reference.md#write-guarantees-and-recovery) before resubmitting.
+Some errors are transient, where the server may be temporarily unavailable, mid-election, or under load. `IsRetriable()` can be used for deciding to to retry an operation rather than treating the error as permanent.
+
+`ErrorCode::IsRetriable(int32_t code)` is a static helper available directly on the error code:
 
 ```cpp
-fluss::WriteResult pending;
-fluss::Result result = writer.Append(row, pending);
-if (result.Ok()) {
-    result = pending.Wait();
-}
+fluss::Result result = writer.Append(row);
 if (!result.Ok()) {
     if (result.IsRetriable()) {
-        // A retry may succeed. Deduplicate if the original write took effect.
+        // Transient failure — safe to retry
     } else {
         // Permanent failure — log and abort
         std::cerr << "Fatal error (code " << result.error_code
@@ -144,7 +141,7 @@ if (!result.Ok()) {
 
 ```cpp
 if (fluss::ErrorCode::IsRetriable(result.error_code)) {
-    // Apply the same retry policy.
+    // retry
 }
 ```
 
@@ -170,7 +167,7 @@ if (fluss::ErrorCode::IsRetriable(result.error_code)) {
 | `ErrorCode::STORAGE_BACKPRESSURE_EXCEPTION`             | 72   | KV storage engine backpressure            |
 | `ErrorCode::HISTORICAL_PARTITION_THROTTLED`             | 73   | Too many historical partition requests    |
 
-`CLIENT_ERROR` (-2) is not retriable. For `QUEUE_FULL` (-3), poll completed async lookups before retrying the rejected submission.
+Client-side errors (`ErrorCode::CLIENT_ERROR`, code -2) always return `false` from `IsRetriable()`.
 
 ## Common Error Scenarios
 

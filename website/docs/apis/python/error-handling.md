@@ -67,11 +67,10 @@ Some errors are transient, where the server may be temporarily unavailable, mid-
 import fluss
 
 try:
-    handle = writer.append(row)
-    await handle.wait()
+    await writer.append(row)
 except fluss.FlussError as e:
     if e.is_retriable:
-        # A retry may succeed. Deduplicate if the original write took effect.
+        # Transient failure — safe to retry
         pass
     else:
         # Permanent failure — log and abort
