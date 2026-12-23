@@ -46,11 +46,20 @@ public class DeltaConfig {
     /** The root path that holds one directory per Delta table: {@code warehouse/db/table}. */
     public static final String WAREHOUSE = "warehouse";
 
+    /**
+     * The number of rows a lake writer buffers before it writes them out as Parquet files. Each
+     * flush writes at least one file, so a larger value gives fewer and bigger files at the cost of
+     * memory.
+     */
+    public static final String WRITE_BATCH_SIZE = "write.batch-size";
+
     /** The engine name recorded in the {@code commitInfo} of every Delta commit. */
     public static final String ENGINE_INFO = "Apache-Fluss";
 
     /** The Delta domain that keeps the snapshot properties of the latest Fluss tiering commit. */
     public static final String FLUSS_DOMAIN = "fluss.tiering";
+
+    static final int DEFAULT_WRITE_BATCH_SIZE = 100_000;
 
     private DeltaConfig() {}
 
@@ -64,6 +73,20 @@ public class DeltaConfig {
             warehouse = warehouse.substring(0, warehouse.length() - 1);
         }
         return warehouse + "/" + tablePath.getDatabaseName() + "/" + tablePath.getTableName();
+    }
+
+    /** Returns the write batch size, a table custom property wins over the cluster option. */
+    public static int writeBatchSize(Configuration options, Map<String, String> tableProperties) {
+        String value = tableProperties.get(WRITE_BATCH_SIZE);
+        if (value == null) {
+            value = options.toMap().get(WRITE_BATCH_SIZE);
+        }
+        int batchSize = value == null ? DEFAULT_WRITE_BATCH_SIZE : Integer.parseInt(value);
+        if (batchSize <= 0) {
+            throw new IllegalArgumentException(
+                    WRITE_BATCH_SIZE + " must be positive, but is " + batchSize);
+        }
+        return batchSize;
     }
 
     /** Creates a Delta Kernel engine backed by Hadoop file systems. */

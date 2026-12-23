@@ -19,7 +19,9 @@ package org.apache.fluss.lake.delta;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.lake.delta.tiering.DeltaLakeTieringFactory;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
+import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.TablePath;
 
 import org.junit.jupiter.api.Test;
@@ -50,9 +52,11 @@ class DeltaLakeStorageTest {
     void testCreateLakeTieringFactory() {
         LakeStorage lakeStorage = new DeltaLakeStorage(new Configuration());
 
-        assertThatThrownBy(lakeStorage::createLakeTieringFactory)
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("not supported yet");
+        LakeTieringFactory<?, ?> lakeTieringFactory = lakeStorage.createLakeTieringFactory();
+
+        assertThat(lakeTieringFactory).isInstanceOf(DeltaLakeTieringFactory.class);
+        assertThat(lakeTieringFactory.getWriteResultSerializer()).isNotNull();
+        assertThat(lakeTieringFactory.getCommittableSerializer()).isNotNull();
     }
 
     @Test
