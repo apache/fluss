@@ -19,12 +19,13 @@ use super::arrow::VARIANT_EXTENSION;
 use crate::error::{Error, Result};
 use crate::row::variant::{Container, dictionary as parse_dictionary};
 use arrow::array::{
-    Array, ArrayRef, AsArray, BinaryBuilder, RecordBatch, RecordBatchOptions, StructArray,
+    Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, RecordBatch, RecordBatchOptions,
+    StructArray,
 };
 use arrow::datatypes::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
 use parquet_variant::VariantMetadata;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 fn invalid(message: &str) -> Error {
     Error::corrupt_message(format!("Invalid VARIANT storage: {message}"))
@@ -56,7 +57,7 @@ pub(crate) fn storage_indices(fields: &Fields) -> Result<(usize, usize)> {
     binary_indices(fields)
 }
 
-fn binary_indices(fields: &Fields) -> Result<(usize, usize)> {
+pub(crate) fn binary_indices(fields: &Fields) -> Result<(usize, usize)> {
     let (metadata_index, metadata) = fields
         .find("metadata")
         .ok_or_else(|| invalid("missing metadata"))?;
@@ -165,25 +166,20 @@ pub(super) fn physical_schema(ipc: arrow::ipc::Schema<'_>, logical: &Schema) -> 
     Ok(Arc::new(Schema::new(fields)))
 }
 
-pub(super) fn restore(
-    batch: RecordBatch,
-    logical: &SchemaRef,
-    columns: Option<&[usize]>,
-) -> Result<RecordBatch> {
-    let schema = match columns {
-        Some(indices) => Arc::new(logical.project(indices)?),
-        None => logical.clone(),
-    };
+pub(crate) fn needs_restore(field: &Field, column: &dyn Array) -> bool {
+    field.extension_type_name() == Some(VARIANT_EXTENSION)
+        && field.data_type() != column.data_type()
+}
+
+pub(crate) fn restore(batch: RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     let (_, mut arrays, count) = batch.into_parts();
     for (field, column) in schema.fields.iter().zip(&mut arrays) {
-        if field.extension_type_name() == Some(VARIANT_EXTENSION)
-            && field.data_type() != column.data_type()
-        {
+        if needs_restore(field, column.as_ref()) {
             *column = restore_column(column.as_struct(), children(field)?)?;
         }
     }
     Ok(RecordBatch::try_new_with_options(
-        schema,
+        schema.clone(),
         arrays,
         &RecordBatchOptions::new().with_row_count(Some(count)),
     )?)
@@ -262,8 +258,6 @@ fn encode_object(entries: &mut [(&str, u32, &[u8])], out: &mut Vec<u8>) -> Resul
 }
 
 fn restore_column(array: &StructArray, fields: &Fields) -> Result<ArrayRef> {
-    // Java identifies the children by name, including the fallback/typed pair.
-    // Resolve their positions once per batch after validating the storage schema.
     let metadata = array.column_by_name("metadata").unwrap();
     let residual = array.column_by_name("value").unwrap();
     let Some(typed) = array.column_by_name("typed_value") else {
@@ -275,27 +269,11 @@ fn restore_column(array: &StructArray, fields: &Fields) -> Result<ArrayRef> {
     };
     let metadata = metadata.as_binary::<i32>();
     let residual = residual.as_binary::<i32>();
-    let typed = typed.as_struct();
-    let selected: Vec<_> = typed
-        .fields()
-        .iter()
-        .zip(typed.columns())
-        .map(|(field, column)| {
-            let pair = column.as_struct();
-            (
-                field.name().as_str(),
-                pair,
-                pair.column_by_name("value").unwrap().as_binary::<i32>(),
-                pair.column_by_name("typed_value").unwrap(),
-            )
-        })
-        .collect();
+    let shredded = Shredded::new(typed.as_struct().clone());
     let mut values = BinaryBuilder::new();
     let mut dictionaries = BinaryBuilder::new();
-    let mut ranges = Vec::with_capacity(selected.len());
-    let mut scalars = Vec::new();
+    let mut scratch = Scratch::default();
     let mut encoded = Vec::new();
-    let mut extra = Vec::new();
     for i in 0..array.len() {
         if array.is_null(i) {
             values.append_null();
@@ -306,17 +284,141 @@ fn restore_column(array: &StructArray, fields: &Fields) -> Result<ArrayRef> {
             return Err(invalid("missing metadata"));
         }
         let dictionary = metadata.value(i);
-        if typed.is_null(i) {
-            if residual.is_null(i) {
-                return Err(invalid("missing value"));
-            }
+        if let Some(value) = shredded.unshredded(residual, i)? {
             dictionaries.append_value(dictionary);
-            values.append_value(residual.value(i));
-            continue;
+            values.append_value(value);
+        } else {
+            let extra = shredded.encode(metadata, residual, i, &mut scratch, &mut encoded)?;
+            dictionaries.append_value(extra.as_deref().unwrap_or(dictionary));
+            values.append_value(&encoded);
         }
+    }
+    Ok(Arc::new(StructArray::try_new(
+        fields.clone(),
+        vec![Arc::new(dictionaries.finish()), Arc::new(values.finish())],
+        array.nulls().cloned(),
+    )?))
+}
 
+#[derive(Default)]
+struct Scratch<'a> {
+    extra: Vec<&'a str>,
+    scalars: Vec<u8>,
+    ranges: Vec<(&'a str, u32, std::ops::Range<usize>)>,
+}
+
+#[derive(Debug)]
+struct Restored {
+    metadata: Option<Vec<u8>>,
+    value: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct Selected {
+    name: String,
+    id: Option<u32>,
+    pair: ArrayRef,
+    fallback: BinaryArray,
+    scalar: ArrayRef,
+}
+
+#[derive(Debug)]
+pub(crate) struct Shredded {
+    typed: StructArray,
+    // IDs are valid only for rows with the same dictionary as the first lookup.
+    selected: OnceLock<(usize, Vec<Selected>)>,
+    // Lazily allocated, shared by all row views. C++ borrows the result even
+    // after the next getter, so a single reusable row buffer would be invalid.
+    rows: OnceLock<Vec<OnceLock<Restored>>>,
+}
+
+impl Shredded {
+    pub(crate) fn new(typed: StructArray) -> Self {
+        Self {
+            typed,
+            selected: OnceLock::new(),
+            rows: OnceLock::new(),
+        }
+    }
+
+    fn unshredded<'a>(&self, residual: &'a BinaryArray, i: usize) -> Result<Option<&'a [u8]>> {
+        if self.typed.is_valid(i) {
+            return Ok(None);
+        }
+        if residual.is_null(i) {
+            return Err(invalid("missing value"));
+        }
+        Ok(Some(residual.value(i)))
+    }
+
+    pub(crate) fn get<'a>(
+        &'a self,
+        metadata: &'a BinaryArray,
+        residual: &'a BinaryArray,
+        i: usize,
+    ) -> Result<(&'a [u8], &'a [u8])> {
+        let dictionary = metadata.value(i);
+        if let Some(value) = self.unshredded(residual, i)? {
+            return Ok((dictionary, value));
+        }
+        let slots = self
+            .rows
+            .get_or_init(|| (0..self.typed.len()).map(|_| OnceLock::new()).collect());
+        let row = if let Some(row) = slots[i].get() {
+            row
+        } else {
+            // As in CompactedRow, install a successful decode without caching
+            // errors or requiring unstable OnceLock::get_or_try_init.
+            let mut value = Vec::new();
+            let metadata =
+                self.encode(metadata, residual, i, &mut Scratch::default(), &mut value)?;
+            slots[i].get_or_init(|| Restored { metadata, value })
+        };
+        Ok((row.metadata.as_deref().unwrap_or(dictionary), &row.value))
+    }
+
+    fn encode<'a>(
+        &'a self,
+        metadata: &BinaryArray,
+        residual: &BinaryArray,
+        i: usize,
+        scratch: &mut Scratch<'a>,
+        encoded: &mut Vec<u8>,
+    ) -> Result<Option<Vec<u8>>> {
+        let dictionary = metadata.value(i);
         let md = parse_dictionary(dictionary, residual.value(i))?;
-        let mut entries = Vec::with_capacity(selected.len());
+        let (first, fields) = self.selected.get_or_init(|| {
+            let fields = self
+                .typed
+                .fields()
+                .iter()
+                .zip(self.typed.columns())
+                .map(|(field, pair)| {
+                    let children = pair.as_struct();
+                    let fallback = children.column_by_name("value").unwrap();
+                    Selected {
+                        name: field.name().clone(),
+                        id: md.get_entry(field.name()).map(|e| e.0),
+                        pair: pair.clone(),
+                        fallback: fallback.as_binary::<i32>().clone(),
+                        scalar: children.column_by_name("typed_value").unwrap().clone(),
+                    }
+                })
+                .collect();
+            (i, fields)
+        });
+        let Scratch {
+            extra,
+            scalars,
+            ranges,
+        } = scratch;
+        extra.clear();
+        scalars.clear();
+        ranges.clear();
+        ranges.reserve(fields.len());
+        scalars.reserve(9 * fields.len());
+        let same = metadata.value(*first) == dictionary;
+        let mut entries = Vec::with_capacity(fields.len());
         if residual.is_valid(i) {
             let bytes = residual.value(i);
             if bytes.first().is_none_or(|tag| tag & 3 != 2) {
@@ -327,24 +429,27 @@ fn restore_column(array: &StructArray, fields: &Fields) -> Result<ArrayRef> {
                 entries.push((obj.name(&md, k)?, obj.id(k), obj.child(k)));
             }
         }
-        extra.clear();
-        scalars.clear();
-        ranges.clear();
-        for &(name, pair, fallback, scalar) in &selected {
-            if pair.is_null(i) {
+
+        for field in fields {
+            let name = field.name.as_str();
+            let fallback = &field.fallback;
+            let scalar = &field.scalar;
+            if field.pair.is_null(i) {
                 return Err(invalid("missing field struct"));
             }
             if fallback.is_null(i) && scalar.is_null(i) {
                 continue;
             }
-            let id = match md.get_entry(name) {
-                Some((id, _)) => id,
-                None => {
-                    let id = md.len() + extra.len();
-                    extra.push(name);
-                    id as u32
-                }
+            let id = if same {
+                field.id
+            } else {
+                md.get_entry(name).map(|e| e.0)
             };
+            let id = id.unwrap_or_else(|| {
+                let id = md.len() + extra.len();
+                extra.push(name);
+                id as u32
+            });
             if fallback.is_valid(i) {
                 if scalar.is_valid(i) {
                     return Err(invalid("field has both value and typed_value"));
@@ -352,32 +457,29 @@ fn restore_column(array: &StructArray, fields: &Fields) -> Result<ArrayRef> {
                 entries.push((name, id, fallback.value(i)));
             } else {
                 let start = scalars.len();
-                append_scalar(&mut scalars, scalar, i)?;
+                append_scalar(scalars, scalar, i)?;
                 ranges.push((name, id, start..scalars.len()));
             }
         }
+        let has_binary = !entries.is_empty();
         entries.extend(
             ranges
                 .drain(..)
                 .map(|(name, id, r)| (name, id, &scalars[r])),
         );
-        encode_object(&mut entries, &mut encoded)?;
-        let extended;
-        let dictionary = if extra.is_empty() {
-            dictionary
+        encode_object(&mut entries, encoded)?;
+        let extended = if extra.is_empty() {
+            None
         } else {
-            extended = extend_dictionary(&md, &extra)?;
-            &extended
+            Some(extend_dictionary(&md, extra)?)
         };
-        crate::row::Variant::new(dictionary, &encoded)?;
-        dictionaries.append_value(dictionary);
-        values.append_value(&encoded);
+        // Arrow already checked the typed scalars. Only the opaque fallback
+        // and residual bytes can contain malformed nested values.
+        if has_binary {
+            crate::row::Variant::new(extended.as_deref().unwrap_or(dictionary), encoded)?;
+        }
+        Ok(extended)
     }
-    Ok(Arc::new(StructArray::try_new(
-        fields.clone(),
-        vec![Arc::new(dictionaries.finish()), Arc::new(values.finish())],
-        array.nulls().cloned(),
-    )?))
 }
 
 fn append_scalar(out: &mut Vec<u8>, array: &ArrayRef, row: usize) -> Result<()> {

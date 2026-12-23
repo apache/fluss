@@ -67,10 +67,11 @@ impl ColumnarRow {
         self.row_id
     }
 
-    /// Returns the source `RecordBatch`, or `None` for a nested cursor
-    /// (from [`DataGetters::get_row`]), which has no batch of its own.
+    /// Returns the logical batch, reconstructing shredded columns on first use.
+    /// Returns `None` for nested cursors or if reconstruction fails. Use
+    /// `get_variant` to inspect the error for an individual row.
     pub fn get_record_batch(&self) -> Option<&RecordBatch> {
-        self.batch.record_batch.as_ref()
+        self.batch.record_batch()
     }
 
     /// Resolves the column at `pos`, bounds-checking `row_id` first — the

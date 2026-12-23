@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::arrow::ipc_buffer_range;
+use super::arrow::{DecodePlan, Header, IpcData, ipc_buffer_range};
 use crate::error::Result;
 use arrow::array::layout;
 use arrow::datatypes::{DataType, Schema};
@@ -111,28 +111,21 @@ impl FileReadPlan {
         &self,
         length: usize,
         mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
-        logical: &Schema,
-        columns: Option<&[usize]>,
-    ) -> Result<Bytes> {
+        decoder: &DecodePlan,
+    ) -> Result<IpcData> {
         let mut data = Self::header(length, &mut read)?;
-        let first = root_as_message(&data[8..]).map_err(|_| invalid_metadata())?;
-        let (plan, start);
-        let (layout, message) = if let Some(schema) = first.header_as_schema() {
-            if first.bodyLength() != 0 {
-                return Err(invalid_metadata().into());
+        let (physical, start, message) = match decoder.header(&data)? {
+            Header::Schema(plan) => {
+                let start = data.len();
+                data = Self::header(length - start, |offset, buf| read(start + offset, buf))?;
+                let message = root_as_message(&data[8..]).map_err(|_| invalid_metadata())?;
+                (Some(plan), start, message)
             }
-            // Recompute the buffer mask before any body reads: typed children shift
-            // the indexes of every column following the shredded one.
-            let physical = super::variant::physical_schema(schema, logical)?;
-            plan = Self::new(&physical, columns).ok_or_else(invalid_metadata)?;
-            start = data.len();
-            let batch = Self::header(length - start, |offset, buf| read(start + offset, buf))?;
-            data.extend_from_slice(&batch);
-            let second = root_as_message(&data[start + 8..]).map_err(|_| invalid_metadata())?;
-            (&plan, second)
-        } else {
-            start = 0;
-            (self, first)
+            Header::Batch(message, _) => (None, 0, message),
+        };
+        let layout = match &physical {
+            Some(plan) => plan.file.as_ref().ok_or_else(invalid_metadata)?,
+            None => self,
         };
         let body_start = data.len();
         let batch = message
@@ -140,7 +133,7 @@ impl FileReadPlan {
             .ok_or_else(invalid_metadata)?;
         let buffers = batch.buffers().ok_or_else(invalid_metadata)?;
         let body_length = usize::try_from(message.bodyLength()).map_err(|_| invalid_metadata())?;
-        if body_length > length - body_start {
+        if body_length > length - start - body_start {
             return Err(invalid_metadata().into());
         }
         layout.validate_layout(&batch)?;
@@ -152,7 +145,7 @@ impl FileReadPlan {
             .vtable()
             .get(arrow::ipc::Message::VT_BODYLENGTH) as usize;
         let body_length_offset =
-            (body_length_slot != 0).then(|| start + 8 + message._tab.loc() + body_length_slot);
+            (body_length_slot != 0).then(|| 8 + message._tab.loc() + body_length_slot);
         let descriptors_offset = buffers.bytes().as_ptr() as usize - data.as_ptr() as usize;
         let mut descriptors = Vec::with_capacity(buffers.len());
         let mut compact_size = 0usize;
@@ -175,16 +168,19 @@ impl FileReadPlan {
         }
         for (index, (offset, size, target)) in descriptors.into_iter().enumerate() {
             let buffer = arrow::ipc::Buffer::new(target as i64, size as i64);
-            let start = descriptors_offset + index * std::mem::size_of::<arrow::ipc::Buffer>();
-            data[start..start + buffer.0.len()].copy_from_slice(&buffer.0);
+            let pos = descriptors_offset + index * std::mem::size_of::<arrow::ipc::Buffer>();
+            data[pos..pos + buffer.0.len()].copy_from_slice(&buffer.0);
             if size != 0 {
                 read(
-                    body_start + offset,
+                    start + body_start + offset,
                     &mut data[body_start + target..body_start + target + size],
                 )?;
             }
         }
-        Ok(Bytes::from(data))
+        Ok(IpcData {
+            bytes: Bytes::from(data),
+            physical,
+        })
     }
 
     fn header(

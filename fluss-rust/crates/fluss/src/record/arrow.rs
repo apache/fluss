@@ -47,7 +47,7 @@ use std::{
     cell::Cell,
     collections::HashMap,
     io::{Cursor, Write},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use super::log_record_batch::*;
@@ -665,25 +665,26 @@ fn ipc_header(data: &[u8]) -> Result<(arrow::ipc::Message<'_>, usize)> {
     Ok((message, body_start))
 }
 
-/// A shredded batch prefixes its RecordBatch with a physical schema scoped to this batch.
 fn parse_ipc_message(
     data: &Bytes,
 ) -> Result<(
     arrow::ipc::RecordBatch<'_>,
     Buffer,
     arrow::ipc::MetadataVersion,
-    Option<arrow::ipc::Schema<'_>>,
 )> {
-    let (mut message, mut body_start) = ipc_header(data)?;
-    let physical = message.header_as_schema();
-    if physical.is_some() {
-        if message.bodyLength() != 0 || body_start > data.len() {
-            return Err(ParseError("Unexpected Arrow schema body".into()).into());
-        }
-        let (batch, header_len) = ipc_header(&data[body_start..])?;
-        body_start += header_len;
-        message = batch;
-    }
+    let (message, body_start) = ipc_header(data)?;
+    batch_body(data, message, body_start)
+}
+
+fn batch_body<'a>(
+    data: &Bytes,
+    message: arrow::ipc::Message<'a>,
+    body_start: usize,
+) -> Result<(
+    arrow::ipc::RecordBatch<'a>,
+    Buffer,
+    arrow::ipc::MetadataVersion,
+)> {
     let batch_metadata = message
         .header_as_record_batch()
         .ok_or_else(|| ParseError("Not a record batch".into()))?;
@@ -699,7 +700,7 @@ fn parse_ipc_message(
     // Slicing the `Bytes` bumps a refcount; `Buffer::from(&[u8])` would copy.
     let body_buffer = Buffer::from(data.slice(body_start..body_start + body_length));
 
-    Ok((batch_metadata, body_buffer, message.version(), physical))
+    Ok((batch_metadata, body_buffer, message.version()))
 }
 
 /// Drops what does not change how a value is read: nested field names, which
@@ -1268,11 +1269,70 @@ pub struct ReadContext {
 }
 
 #[derive(Clone)]
-struct DecodePlan {
+pub(super) struct DecodePlan {
+    // No allocation or lock for readers that only encounter plain IPC batches.
+    physical: OnceLock<Arc<arc_swap::ArcSwapOption<PhysicalPlan>>>,
     file_read_plan: Option<super::arrow_file::FileReadPlan>,
     schema: SchemaRef,
     columns: Option<Vec<usize>>,
     alignment: Option<Arc<[i32]>>,
+}
+
+pub(super) struct PhysicalPlan {
+    // Copy only the schema message: retaining a Bytes slice would pin the whole fetch.
+    header: Box<[u8]>,
+    schema: SchemaRef,
+    pub(super) file: Option<super::arrow_file::FileReadPlan>,
+}
+
+pub(super) enum Header<'a> {
+    Schema(Arc<PhysicalPlan>),
+    Batch(arrow::ipc::Message<'a>, usize),
+}
+
+impl DecodePlan {
+    pub(super) fn header<'a>(&self, data: &'a [u8]) -> Result<Header<'a>> {
+        // Layouts can change without a table schema change, even between adjacent batches.
+        if let Some(plan) = self.physical.get().and_then(|last| last.load_full()) {
+            if data.starts_with(&plan.header) {
+                return Ok(Header::Schema(plan));
+            }
+        }
+        let (message, len) = ipc_header(data)?;
+        let Some(ipc) = message.header_as_schema() else {
+            return Ok(Header::Batch(message, len));
+        };
+        if message.bodyLength() != 0 || len > data.len() {
+            return Err(ParseError("Unexpected Arrow schema body".into()).into());
+        }
+        let schema = super::variant::physical_schema(ipc, &self.schema)?;
+        let plan = Arc::new(PhysicalPlan {
+            header: data[..len].into(),
+            file: super::arrow_file::FileReadPlan::new(&schema, self.columns.as_deref()),
+            schema,
+        });
+        self.physical
+            .get_or_init(Default::default)
+            .store(Some(plan.clone()));
+        Ok(Header::Schema(plan))
+    }
+}
+
+// A selective file read has already consumed the schema. Keep its plan with the
+// compacted data even if another bucket replaces the context's cached layout.
+#[derive(Clone)]
+pub(crate) struct IpcData {
+    pub(super) bytes: Bytes,
+    pub(super) physical: Option<Arc<PhysicalPlan>>,
+}
+
+impl From<Bytes> for IpcData {
+    fn from(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            physical: None,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -1294,6 +1354,7 @@ impl ReadContext {
             projection: None,
             fluss_row_type: None,
             decode_plan: DecodePlan {
+                physical: OnceLock::new(),
                 file_read_plan: None,
                 schema: arrow_schema,
                 columns: None,
@@ -1384,6 +1445,7 @@ impl ReadContext {
                 }),
             "schema alignment source and target types must match"
         );
+        self.decode_plan.physical = OnceLock::new();
         self.decode_plan.columns = None;
         let schema_alignment = if is_from_remote {
             let source_projection: Vec<_> = schema_alignment
@@ -1476,6 +1538,7 @@ impl ReadContext {
             }),
             fluss_row_type: None,
             decode_plan: DecodePlan {
+                physical: OnceLock::new(),
                 file_read_plan: super::arrow_file::FileReadPlan::new(&schema, columns.as_deref()),
                 schema,
                 columns,
@@ -1526,32 +1589,54 @@ impl ReadContext {
         &self,
         length: usize,
         read: impl FnMut(usize, &mut [u8]) -> Result<()>,
-    ) -> Result<Option<Bytes>> {
+    ) -> Result<Option<IpcData>> {
         self.decode_plan
             .file_read_plan
             .as_ref()
-            .map(|plan| {
-                plan.read(
-                    length,
-                    read,
-                    &self.decode_plan.schema,
-                    self.decode_plan.columns.as_deref(),
-                )
-            })
+            .map(|plan| plan.read(length, read, &self.decode_plan))
             .transpose()
     }
 
-    pub(crate) fn record_batch(&self, data: Bytes) -> Result<RecordBatch> {
-        let (batch_metadata, body_buffer, version, physical) = parse_ipc_message(&data)?;
+    pub(crate) fn record_batch(&self, data: impl Into<IpcData>) -> Result<RecordBatch> {
+        let (batch, logical) = self.decode(data.into())?;
+        match logical {
+            Some(schema) => super::variant::restore(batch, schema),
+            None => Ok(batch),
+        }
+    }
+
+    pub(super) fn row_reader(&self, data: IpcData) -> Result<ArrowReader> {
+        let (batch, logical) = self.decode(data)?;
+        let row_type = self.fluss_row_type.as_ref().unwrap_or(&self.row_type);
+        let typed = TypedBatch::from_scan(&batch, row_type, logical)?;
+        Ok(ArrowReader {
+            batch: Arc::new(typed),
+        })
+    }
+
+    // Both APIs align the physical columns first. Only the batch API needs
+    // the logical VARIANT representation before returning to the caller.
+    fn decode(&self, data: IpcData) -> Result<(RecordBatch, Option<&SchemaRef>)> {
         let plan = &self.decode_plan;
-        let schema = match physical {
-            Some(schema) => super::variant::physical_schema(schema, &plan.schema)?,
-            None => {
-                if let Some(file) = &plan.file_read_plan {
-                    file.validate_layout(&batch_metadata)?;
+        let bytes = &data.bytes;
+        let (physical, (batch_metadata, body_buffer, version)) = match data.physical {
+            Some(prepared) => (Some(prepared), parse_ipc_message(bytes)?),
+            None => match plan.header(bytes)? {
+                Header::Schema(prepared) => {
+                    let (batch, offset) = ipc_header(&bytes[prepared.header.len()..])?;
+                    let body = batch_body(bytes, batch, prepared.header.len() + offset)?;
+                    (Some(prepared), body)
                 }
-                plan.schema.clone()
+                Header::Batch(batch, offset) => (None, batch_body(bytes, batch, offset)?),
+            },
+        };
+        let schema = if let Some(layout) = &physical {
+            layout.schema.clone()
+        } else {
+            if let Some(file) = &plan.file_read_plan {
+                file.validate_layout(&batch_metadata)?;
             }
+            plan.schema.clone()
         };
         let batch = read_record_batch(
             &body_buffer,
@@ -1561,17 +1646,25 @@ impl ReadContext {
             plan.columns.as_deref(),
             &version,
         )?;
-        let record_batch = if physical.is_some() {
-            super::variant::restore(batch, &plan.schema, plan.columns.as_deref())?
+        let batch = if let Some(mapping) = &plan.alignment {
+            let mut target = self.target_schema.clone();
+            if physical.is_some() {
+                // Keep the physical columns, filling missing ones with typed NULLs.
+                let mut fields = target.fields.to_vec();
+                for (field, &index) in fields.iter_mut().zip(mapping.iter()) {
+                    if index != UNEXIST_MAPPING {
+                        *field = batch.schema_ref().fields[index as usize].clone();
+                    }
+                }
+                target = Arc::new(arrow_schema::Schema::new(fields));
+            }
+            align_record_batch_to_schema(batch, target, mapping)?
         } else {
             batch
         };
-        match &self.decode_plan.alignment {
-            Some(alignment) => {
-                align_record_batch_to_schema(record_batch, self.target_schema.clone(), alignment)
-            }
-            None => Ok(record_batch),
-        }
+        let logical = (physical.is_some() && batch.schema_ref() != &self.target_schema)
+            .then_some(&self.target_schema);
+        Ok((batch, logical))
     }
 }
 
@@ -2589,7 +2682,7 @@ mod tests {
             "read {bytes_read} of {} bytes",
             data.len()
         );
-        assert!(selected.len() < data.len() / 10);
+        assert!(selected.bytes.len() < data.len() / 10);
         Ok(())
     }
 
@@ -2787,7 +2880,7 @@ mod tests {
             ],
         )?;
         let data = encode_projection_batch(&batch, Some(CompressionType::ZSTD))?;
-        let (metadata, body, _, _) = parse_ipc_message(&data)?;
+        let (metadata, body, _) = parse_ipc_message(&data)?;
         let buffers = metadata.buffers().unwrap();
         let buffer = buffers.get(buffers.len() - 1);
         let start = data.len() - body.len() + buffer.offset() as usize;
@@ -3138,10 +3231,8 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn remote_projection_restores_shredded_variant_and_following_column() -> Result<()> {
-        use arrow::array::{AsArray, BinaryArray, Int8Array, Int32Array};
-
+    fn shredded_ipc(key: &str, fallback: &[u8]) -> Result<(RowType, Bytes)> {
+        use arrow::array::{BinaryArray, Int8Array, Int32Array};
         let row = RowType::with_data_types_and_field_names(
             vec![DataTypes::variant(), DataTypes::int()],
             vec!["v", "id"],
@@ -3164,14 +3255,11 @@ mod tests {
             ),
             field(
                 "value",
-                Arc::new(BinaryArray::from(vec![
-                    None,
-                    Some(&[2, 1, 2, 0, 2, 12, 42][..]),
-                ])),
+                Arc::new(BinaryArray::from(vec![None, Some(fallback)])),
                 true,
             ),
         ]);
-        let typed = StructArray::from(vec![field("x", Arc::new(x), false)]);
+        let typed = StructArray::from(vec![field(key, Arc::new(x), false)]);
         // An unsorted dictionary may contain an empty field name, as in Flink.
         let dictionary = &[1, 3, 0, 1, 2, 2, b'a', b'x'][..];
         // The second dictionary omits x. Its duplicate names are legal when
@@ -3206,7 +3294,71 @@ mod tests {
         )?;
         let mut out = StreamWriter::try_new(Vec::new(), batch.schema_ref())?;
         out.write(&batch)?;
-        let bytes = out.get_ref();
+        Ok((row, Bytes::copy_from_slice(out.get_ref())))
+    }
+
+    #[test]
+    fn row_scan_defers_only_the_requested_variant() -> Result<()> {
+        // The second row has both a readable id and a truncated fallback.
+        let (row, bytes) = shredded_ipc("x", &[20])?;
+        let schema = to_arrow_schema(&row)?;
+        let ctx = ReadContext::with_projection_pushdown(
+            schema,
+            Arc::new(row.project(&[1, 0])?),
+            vec![1, 0],
+            false,
+        )?;
+        let reader = ctx.row_reader(bytes.clone().into())?;
+        let bad = reader.read(1);
+        assert_eq!(bad.get_int(0)?, 41);
+        assert!(!bad.is_null_at(1)?);
+        let good = reader.read(0);
+        let value = good.get_variant(1)?;
+        assert_eq!(value.to_json()?, r#"{"a":1,"x":7}"#);
+        assert!(bad.get_variant(1).is_err());
+        assert_eq!(value.value.as_ptr(), good.get_variant(1)?.value.as_ptr());
+        assert!(ctx.record_batch(bytes).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn projected_file_keeps_its_layout_when_another_batch_arrives() -> Result<()> {
+        let (row, first) = shredded_ipc("x", &[0])?;
+        let (_, second) = shredded_ipc("y", &[0])?;
+        let ctx = ReadContext::with_projection_pushdown(
+            to_arrow_schema(&row)?,
+            Arc::new(row.project(&[0])?),
+            vec![0],
+            true,
+        )?;
+        let project = |bytes: &Bytes| -> Result<_> {
+            Ok(ctx
+                .read_projected_ipc(bytes.len(), |start, buf| {
+                    buf.copy_from_slice(&bytes[start..start + buf.len()]);
+                    Ok(())
+                })?
+                .unwrap())
+        };
+        let x = project(&first)?;
+        let again = project(&first)?;
+        assert!(Arc::ptr_eq(
+            x.physical.as_ref().unwrap(),
+            again.physical.as_ref().unwrap()
+        ));
+        let y = project(&second)?;
+        let rx = ctx.row_reader(x.clone())?.read(0);
+        let ry = ctx.row_reader(y)?.read(0);
+        assert_eq!(rx.get_variant(0)?.to_json()?, r#"{"a":1,"x":7}"#);
+        assert_eq!(ry.get_variant(0)?.to_json()?, r#"{"a":1,"y":7}"#);
+        assert_eq!(rx.get_record_batch().unwrap(), &ctx.record_batch(x)?);
+        Ok(())
+    }
+
+    #[test]
+    fn remote_projection_restores_shredded_variant_and_following_column() -> Result<()> {
+        use arrow::array::AsArray;
+        let (row, bytes) = shredded_ipc("x", &[2, 1, 2, 0, 2, 12, 42])?;
+        let schema = to_arrow_schema(&row)?;
         for pos in [0, 1] {
             let ctx = ReadContext::with_projection_pushdown(
                 schema.clone(),
@@ -3228,13 +3380,19 @@ mod tests {
                     .column_by_name("metadata")
                     .unwrap()
                     .as_binary::<i32>();
-                assert_eq!(metadata.value(0), dictionary);
+                assert_eq!(metadata.value(0), &[1, 3, 0, 1, 2, 2, b'a', b'x']);
                 let values = restored.column_by_name("value").unwrap().as_binary::<i32>();
                 assert_eq!(values.value(0), &[2, 2, 0, 1, 0, 2, 4, 12, 1, 12, 7]);
                 let value = crate::row::Variant::new(metadata.value(1), values.value(1))?;
                 assert_eq!(value.to_json()?, r#"{"x":{"z":42}}"#);
             } else {
-                assert_eq!(result.column(0), batch.column(1));
+                assert_eq!(
+                    result
+                        .column(0)
+                        .as_primitive::<arrow::datatypes::Int32Type>()
+                        .values(),
+                    &[40, 41]
+                );
             }
         }
         Ok(())
