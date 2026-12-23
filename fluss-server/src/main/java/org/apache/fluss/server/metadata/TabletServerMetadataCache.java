@@ -30,7 +30,6 @@ import org.apache.fluss.metadata.TablePartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.tablet.TabletServer;
-import org.apache.fluss.server.utils.AsyncListenerRegistry;
 
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
@@ -44,7 +43,6 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -62,8 +60,6 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 public class TabletServerMetadataCache implements ServerMetadataCache {
 
     private final Lock metadataLock = new ReentrantLock();
-    private final AsyncListenerRegistry<MetadataChangeListener> changeListeners =
-            new AsyncListenerRegistry<>(metadataLock);
 
     @GuardedBy("metadataLock")
     private final Roaring64Bitmap retiredTableIds = new Roaring64Bitmap();
@@ -93,16 +89,6 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
     /** Returns the routing snapshot, also used to fence in-flight cache-aside loads. */
     public ServerMetadataSnapshot getSnapshot() {
         return serverMetadataSnapshot;
-    }
-
-    /** Registers a listener for subsequent table and partition layout changes. */
-    public void registerMetadataChangeListener(MetadataChangeListener listener) {
-        changeListeners.register(listener);
-    }
-
-    /** Stops new notifications to the listener. Queued callbacks may still run. */
-    public void unregisterMetadataChangeListener(MetadataChangeListener listener) {
-        changeListeners.unregister(listener);
     }
 
     /** Captures routing and table properties under the update lock for this request. */
@@ -534,10 +520,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     partitionTombstones,
                                     indexes);
                     tablePropertyCache = tableProperties.build();
-                    publishSnapshot(
-                            newSnapshot,
-                            clusterMetadata.getTableMetadataList(),
-                            clusterMetadata.getPartitionMetadataList());
+                    serverMetadataSnapshot = newSnapshot;
                     return deletedTableIds;
                 });
     }
@@ -716,10 +699,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     partitionTombstones,
                                     indexes);
                     tablePropertyCache = tableProperties.build();
-                    publishSnapshot(
-                            newSnapshot,
-                            Collections.singletonList(tableMetadata),
-                            Collections.emptyList());
+                    serverMetadataSnapshot = newSnapshot;
                 });
     }
 
@@ -820,79 +800,8 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     currentSnapshot.getTableTopologyByTableId(),
                                     currentSnapshot.getPartitionTombstones(),
                                     currentSnapshot.getIndexes());
-                    publishSnapshot(
-                            newSnapshot,
-                            Collections.emptyList(),
-                            Collections.singletonList(partitionMetadata));
+                    serverMetadataSnapshot = newSnapshot;
                 });
-    }
-
-    @GuardedBy("metadataLock")
-    private void publishSnapshot(
-            ServerMetadataSnapshot next,
-            List<TableMetadata> tables,
-            List<PartitionMetadata> partitions) {
-        ServerMetadataSnapshot previous = serverMetadataSnapshot;
-        serverMetadataSnapshot = next;
-        if (changeListeners.isEmpty()) {
-            return;
-        }
-
-        // Compare only touched entries after fencing stale updates. Cache-aside loads can
-        // publish a new generation before the coordinator's update arrives.
-        Set<TablePath> paths = new HashSet<>();
-        for (TableMetadata table : tables) {
-            TableInfo info = table.getTableInfo();
-            TablePath path = info.getTablePath();
-            if (DELETED_TABLE_PATH.equals(path)) {
-                path = previous.getTablePath(info.getTableId()).orElse(null);
-            }
-            if (path == null) {
-                continue;
-            }
-            Long oldId = previous.getTableIdByPath().get(path);
-            Long newId = next.getTableIdByPath().get(path);
-            if (!Objects.equals(oldId, newId)
-                    || (newId != null
-                            && !Objects.equals(
-                                    previous.getTableTopologyByTableId().get(oldId),
-                                    next.getTableTopologyByTableId().get(newId)))) {
-                paths.add(path);
-            }
-        }
-        for (PartitionMetadata partition : partitions) {
-            long tableId = partition.getTableId();
-            TablePath path = next.getTablePath(tableId).orElse(null);
-            if (path == null || paths.contains(path)) {
-                continue;
-            }
-            long id = partition.getPartitionId();
-            PhysicalTablePath physicalPath =
-                    DELETED_PARTITION_NAME.equals(partition.getPartitionName())
-                            ? previous.getPhysicalTablePath(id).orElse(null)
-                            : PhysicalTablePath.of(path, partition.getPartitionName());
-            TablePartition key = new TablePartition(tableId, id);
-            if (physicalPath != null
-                    && (!previous.getPartitionId(physicalPath)
-                                    .equals(next.getPartitionId(physicalPath))
-                            || !Objects.equals(
-                                    previous.getPartitionBucketCount(key),
-                                    next.getPartitionBucketCount(key)))) {
-                paths.add(path);
-            }
-        }
-        if (!paths.isEmpty()) {
-            Set<Long> ids = new HashSet<>();
-            for (TablePath path : paths) {
-                previous.getTableId(path).ifPresent(ids::add);
-                next.getTableId(path).ifPresent(ids::add);
-            }
-            changeListeners.enqueue(
-                    listener ->
-                            listener.onMetadataChanged(
-                                    Collections.unmodifiableSet(paths),
-                                    Collections.unmodifiableSet(ids)));
-        }
     }
 
     private boolean isStaleTable(long tableId, TablePath path, Map<TablePath, Long> tableIds) {

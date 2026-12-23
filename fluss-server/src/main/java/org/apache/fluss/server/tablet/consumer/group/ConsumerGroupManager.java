@@ -203,9 +203,10 @@ public final class ConsumerGroupManager {
     @Nullable
     private static TableInfo getInitializedTableOrNull(
             @Nullable CompletableFuture<TableInfo> current) {
-        return current == null
-                ? null
-                : current.handle((tableInfo, error) -> tableInfo).getNow(null);
+        if (current == null || !current.isDone() || current.isCompletedExceptionally()) {
+            return null;
+        }
+        return current.getNow(null);
     }
 
     private TableInfo getInitializedTableOrThrow() {
@@ -849,11 +850,14 @@ public final class ConsumerGroupManager {
         }
     }
 
-    private static KvRecordBatchBuilder createBatchBuilder(Replica replica) {
+    private KvRecordBatchBuilder createBatchBuilder(Replica replica) {
+        TableInfo initialized = getInitializedTableOrThrow();
         SchemaInfo schema = replica.getLatestSchemaInfo();
-        // ALTER completes before UpdateMetadata necessarily reaches the bucket leader. Never
-        // tag a twelve-column compacted row with the old schema's shorter null bitmap.
-        if (schema == null || !schema.getSchema().equals(ConsumerOffsetSchema.getTableSchema())) {
+        // ALTER can complete before the replica receives UpdateMetadata. Schema IDs are scoped
+        // to a table, so match both IDs against the schema validated during initialization.
+        if (schema == null
+                || replica.getTableBucket().getTableId() != initialized.getTableId()
+                || schema.getSchemaId() != initialized.getSchemaId()) {
             throw new ConsumerGroupOwnerLoadingException(
                     "Waiting for the consumer-offset schema on " + replica.getTableBucket());
         }
