@@ -20,40 +20,12 @@
 //! It is the whole protocol-neutral description of one request: who asked, which cluster, how long
 //! there is left, and whether the caller is still waiting. Nothing in it outlives the call.
 
+use crate::auth::GatewayPrincipal;
 use crate::backend::types::ClusterId;
 use crate::error::{GatewayError, GatewayResult};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
-
-/// The caller identity produced by the Gateway authenticator.
-///
-/// A principal describes only the client-to-Gateway request. It is deliberately not hashable and
-/// carries no Fluss connection identity: the native backend maps it immediately before choosing a
-/// connection when user identity mode is implemented.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Principal {
-    name: Arc<str>,
-    attributes: Arc<BTreeMap<String, Vec<String>>>,
-}
-
-impl Principal {
-    pub fn new(name: impl Into<Arc<str>>, attributes: BTreeMap<String, Vec<String>>) -> Self {
-        Self {
-            name: name.into(),
-            attributes: Arc::new(attributes),
-        }
-    }
-
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    pub fn attributes(&self) -> &BTreeMap<String, Vec<String>> {
-        &self.attributes
-    }
-}
 
 /// One request's deadline, cancellation signal, principal, and cluster.
 #[derive(Clone, Debug)]
@@ -64,9 +36,7 @@ pub struct RequestContext {
     deadline: Instant,
     /// Cancelled when the caller goes away or the process drains.
     cancellation: CancellationToken,
-    /// `None` means the request has not been authenticated. It is not represented by a reserved
-    /// principal name, so a real caller named `anonymous` remains unambiguous.
-    principal: Option<Principal>,
+    principal: GatewayPrincipal,
 }
 
 impl RequestContext {
@@ -75,7 +45,7 @@ impl RequestContext {
         cluster_id: ClusterId,
         deadline: Instant,
         cancellation: CancellationToken,
-        principal: Option<Principal>,
+        principal: GatewayPrincipal,
     ) -> Self {
         Self {
             request_id: request_id.into(),
@@ -130,9 +100,9 @@ impl RequestContext {
         &self.cancellation
     }
 
-    /// The authenticated caller, once authentication is implemented.
-    pub fn principal(&self) -> Option<&Principal> {
-        self.principal.as_ref()
+    /// The caller admitted by the Gateway, including anonymous callers in trust mode.
+    pub fn principal(&self) -> &GatewayPrincipal {
+        &self.principal
     }
 
     pub fn cluster_id(&self) -> &ClusterId {
@@ -151,8 +121,14 @@ impl RequestContext {
             ClusterId::try_from(cluster).expect("valid test cluster ID"),
             Instant::now() + budget,
             CancellationToken::new(),
-            None,
+            GatewayPrincipal::anonymous(),
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_principal(mut self, principal: GatewayPrincipal) -> Self {
+        self.principal = principal;
+        self
     }
 }
 
@@ -168,29 +144,6 @@ fn expired() -> GatewayError {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
-
-    #[test]
-    fn an_authenticated_principal_is_distinct_from_an_unauthenticated_request() {
-        let principal = Principal::new(
-            "anonymous",
-            BTreeMap::from([("tenant".to_string(), vec!["sales".to_string()])]),
-        );
-        let ctx = RequestContext::new(
-            "request",
-            ClusterId::try_from("default").unwrap(),
-            Instant::now() + Duration::from_secs(1),
-            CancellationToken::new(),
-            Some(principal),
-        );
-
-        assert_eq!(ctx.principal().unwrap().name(), "anonymous");
-        assert_eq!(ctx.principal().unwrap().attributes()["tenant"], ["sales"]);
-        assert!(
-            RequestContext::for_test("default", Duration::from_secs(1))
-                .principal()
-                .is_none()
-        );
-    }
 
     /// The three outcomes `run` has to keep apart, and the fact that the operation is abandoned in two
     /// of them rather than left running.

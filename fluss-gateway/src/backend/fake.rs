@@ -170,7 +170,7 @@ impl FakeFlussBackend {
         mutation: Option<FakeCall>,
         answer: impl FnOnce(&FakeState) -> GatewayResult<T>,
     ) -> GatewayResult<T> {
-        if !self.has_cluster(ctx.cluster_id().as_str()) {
+        if self.resolve_cluster(ctx.cluster_id().as_str()).is_none() {
             return Err(unknown_cluster(ctx.cluster_id().as_str()));
         }
         let mut state = self.state();
@@ -299,8 +299,8 @@ impl FlussBackend for FakeFlussBackend {
         self.clusters.clone()
     }
 
-    fn has_cluster(&self, id: &str) -> bool {
-        self.clusters.iter().any(|cluster| cluster.as_str() == id)
+    fn resolve_cluster(&self, id: &str) -> Option<&ClusterId> {
+        self.clusters.iter().find(|cluster| cluster.as_str() == id)
     }
 
     async fn list_databases(&self, ctx: &RequestContext) -> GatewayResult<Vec<String>> {

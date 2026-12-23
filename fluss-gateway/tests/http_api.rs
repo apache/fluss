@@ -22,44 +22,113 @@
 
 mod support;
 
-use fluss_gateway::lifecycle::RunningGateway;
-use support::{Api, start_gateway};
+use async_trait::async_trait;
+use fluss_gateway::GatewayBuilder;
+use fluss_gateway::auth::{AuthenticationError, GatewayPrincipal, Secret};
+use fluss_gateway::config::{ConfigDuration, GatewayConfig};
+use fluss_gateway::lifecycle::{RunningGateway, start};
+use fluss_gateway::protocol::rest::auth::{Challenge, HttpAuthContext, HttpAuthenticator};
+use support::{Api, write_config};
+
+fn gateway_config() -> GatewayConfig {
+    let mut config = GatewayConfig::default();
+    config.server.rest.bind_address = "127.0.0.1:0".parse().unwrap();
+    config.server.metrics.enabled = false;
+    config
+}
 
 /// One in-process gateway plus a client bound to its address.
-async fn gateway() -> (RunningGateway, Api) {
-    let gateway = start_gateway().await;
+async fn gateway(config: GatewayConfig) -> (RunningGateway, Api) {
+    let gateway = start(config).await.expect("gateway starts");
     let api = Api::new(format!("http://{}", gateway.local_addr()));
     (gateway, api)
 }
 
 #[tokio::test]
-async fn health_and_ready_answer_over_the_real_listener() {
-    let (gateway, api) = gateway().await;
-
-    let health = api.get_ok("/health").await;
+async fn trust_accepts_optional_basic_credentials_without_loading_plugins() {
+    let gateway = GatewayBuilder::new()
+        .register_authenticator(|| -> Result<Directory, _> { panic!("unselected factory ran") })
+        .unwrap()
+        .start(gateway_config())
+        .await
+        .unwrap();
+    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    api.get_ok("/v1/clusters").await;
+    api.basic_auth("alice", "ignored")
+        .get_ok("/v1/clusters")
+        .await;
+    let forwarded = api.auth("Bearer", "token");
+    assert_eq!(forwarded.get("/v1/clusters").await.status(), 401);
+    let health = forwarded.get_ok("/health").await;
     assert_eq!(health["status"], "ok");
     assert!(health["uptime_ms"].is_u64(), "{health}");
-    assert_eq!(api.get_ok("/ready").await["status"], "ready");
+    assert_eq!(forwarded.get_ok("/ready").await["status"], "ready");
 
     gateway.shutdown().await.expect("clean shutdown");
 }
 
 #[tokio::test]
-async fn the_openapi_document_is_served_and_generated_from_the_router() {
-    let (gateway, api) = gateway().await;
+async fn password_authentication_matches_the_openapi_contract() {
+    let mut config = gateway_config();
+    config.security.authentication = "password".into();
+    let password = "x".repeat(72);
+    let hash = bcrypt::hash(&password, 4).unwrap();
+    config.security.password_credentials = Some(Secret::new(format!(
+        "anonymous:p:a:ss,bob:bcrypt:{hash},用户:密:码"
+    )));
+    let (gateway, api) = gateway(config).await;
+    let head = api.request(reqwest::Method::HEAD, "/v1/clusters");
+    assert_eq!(head.send().await.unwrap().status(), 401);
+    let document = api
+        .basic_auth("anonymous", "p:a:ss")
+        .get_ok("/v1/openapi.json")
+        .await;
+    assert_eq!(document["security"], serde_json::json!([{"basicAuth": []}]));
 
-    let document = api.get_ok("/v1/openapi.json").await;
-    assert_eq!(document["openapi"], "3.1.0");
-    assert_eq!(document["info"]["license"]["name"], "Apache-2.0");
-    assert!(document["paths"]["/health"]["get"].is_object());
-    assert!(document["components"]["schemas"]["ErrorEnvelope"].is_object());
+    for (path, item) in document["paths"].as_object().unwrap() {
+        for (method, operation) in item.as_object().unwrap() {
+            let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
+            let response = api.request(method, path).send().await.unwrap();
+            if matches!(path.as_str(), "/health" | "/ready") {
+                assert_eq!(response.status(), 200, "{path}");
+                continue;
+            }
+            assert_eq!(response.status(), 401, "{path}");
+            assert_eq!(
+                response.headers()["www-authenticate"],
+                "Basic realm=\"fluss-gateway\", charset=\"UTF-8\""
+            );
+            for status in ["401", "403", "429", "500", "503"] {
+                assert!(
+                    operation["responses"][status].is_object(),
+                    "{path} {status}"
+                );
+            }
+        }
+    }
+
+    for (user, password, expected) in [
+        ("bob", password.as_str(), 200),
+        ("bob", &format!("{password}x"), 401),
+        ("bob", "wrong", 401),
+        ("unknown", &password, 401),
+        ("用户", "密:码", 200),
+        ("anonymous", "wrong", 401),
+        ("anonymous", "", 401),
+        ("", "secret", 401),
+    ] {
+        let response = api.basic_auth(user, password).get("/v1/clusters").await;
+        assert_eq!(response.status(), expected);
+        let body = response.text().await.unwrap();
+        assert!(password.is_empty() || !body.contains(password));
+    }
 
     gateway.shutdown().await.expect("clean shutdown");
 }
 
 #[tokio::test]
 async fn an_unknown_route_returns_the_shared_error_envelope() {
-    let (gateway, api) = gateway().await;
+    let (gateway, api) = gateway(gateway_config()).await;
 
     let response = api.get("/v1/nope").await;
     assert_eq!(response.status(), 404);
@@ -80,13 +149,25 @@ async fn an_unknown_route_returns_the_shared_error_envelope() {
 /// Without explicit buckets the exporter emits pre-computed summary quantiles instead, which do not.
 #[tokio::test]
 async fn metrics_endpoint_exports_histograms_and_gateway_identity() {
-    let gateway = support::start_gateway_with_metrics().await;
-    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    let mut config = gateway_config();
+    config.server.metrics.enabled = true;
+    config.server.metrics.bind_address = config.server.rest.bind_address;
+    config.server.gateway_id = Some("gateway-production".into());
+    config.server.instance_id = Some("gateway-1".into());
+    config.server.host = Some("192.0.2.10".into());
+    let (gateway, api) = gateway(config).await;
     let metrics_address = gateway
         .metrics_addr()
         .expect("the metrics listener is bound");
 
     api.get_ok("/health").await;
+    // A local pagination error also exercises cluster labeling without a live backend.
+    let response = api
+        .get("/v1/clusters/%64efault/databases?max_results=0")
+        .await;
+    assert_eq!(response.status(), 400);
+    let unknown = api.get("/v1/clusters/Not%20A%20Cluster/databases").await;
+    assert_eq!(unknown.status(), 404);
     metrics::counter!("test_external_component_requests_total").increment(1);
     let exposition = Api::new(format!("http://{metrics_address}"))
         .get("/metrics")
@@ -118,6 +199,17 @@ async fn metrics_endpoint_exports_histograms_and_gateway_identity() {
             .any(|line| line.starts_with("test_external_component_requests_total")),
         "external component metric is exported: {exposition}"
     );
+    for (code, cluster) in [(400, "default"), (404, "unknown")] {
+        assert!(
+            samples.iter().any(|line| {
+                line.starts_with("fluss_gateway_rest_requests_total")
+                    && line.contains(r#"operation="/v1/clusters/{cluster}/databases""#)
+                    && line.contains(&format!(r#"code="{code}""#))
+                    && line.contains(&format!(r#"cluster="{cluster}""#))
+            }),
+            "missing cluster label {cluster} for HTTP {code}"
+        );
+    }
     for sample in samples {
         for label in identity_labels {
             assert!(sample.contains(label), "missing {label}: {sample}");
@@ -135,7 +227,7 @@ async fn metrics_endpoint_exports_histograms_and_gateway_identity() {
 async fn an_oversized_body_is_rejected_with_413_and_never_429() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let (gateway, _api) = gateway().await;
+    let gateway = start(gateway_config()).await.unwrap();
     let address = gateway.local_addr();
 
     let mut stream = tokio::net::TcpStream::connect(address)
@@ -176,20 +268,13 @@ async fn an_oversized_body_is_rejected_with_413_and_never_429() {
 /// This is the property that lets a gateway be deployed before, or independently of, its clusters.
 #[tokio::test]
 async fn metadata_discovery_serves_while_fluss_is_unreachable() {
-    use fluss_gateway::config::{ConfigDuration, GatewayConfig};
-
-    let mut config = GatewayConfig::default();
-    config.server.rest.bind_address = "127.0.0.1:0".parse().expect("valid");
-    config.server.metrics.enabled = false;
+    let mut config = gateway_config();
     // Port 1 has no listener, so every connection attempt fails fast.
     let cluster = config.clusters.get_mut("default").expect("default cluster");
     cluster.bootstrap_servers = "127.0.0.1:1".to_string();
     cluster.connect_timeout = ConfigDuration::from_millis(200);
 
-    let gateway = fluss_gateway::lifecycle::start(config)
-        .await
-        .expect("the gateway starts without Fluss");
-    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    let (gateway, api) = gateway(config).await;
 
     // Discovery is a configuration echo: the ID array carries no reachability field.
     assert_eq!(
@@ -214,18 +299,6 @@ async fn metadata_discovery_serves_while_fluss_is_unreachable() {
     gateway.shutdown().await.expect("clean shutdown");
 }
 
-/// A gateway with a short header read timeout, for the connection-level tests.
-async fn short_header_timeout_gateway() -> fluss_gateway::lifecycle::RunningGateway {
-    let mut config = fluss_gateway::config::GatewayConfig::default();
-    config.server.rest.bind_address = "127.0.0.1:0".parse().expect("valid");
-    config.server.metrics.enabled = false;
-    config.server.rest.header_read_timeout =
-        fluss_gateway::config::ConfigDuration::from_millis(300);
-    fluss_gateway::lifecycle::start(config)
-        .await
-        .expect("gateway starts")
-}
-
 /// A connection that never completes a request head is closed, and none of these heads negotiates
 /// HTTP/2. The per-request deadline cannot defend here, as it runs only after a complete head; the
 /// plain http1 builder starts its timer at connection setup, so a silent socket is covered too, and
@@ -234,7 +307,9 @@ async fn short_header_timeout_gateway() -> fluss_gateway::lifecycle::RunningGate
 async fn connections_without_a_complete_head_are_closed_and_never_upgraded() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let gateway = short_header_timeout_gateway().await;
+    let mut config = gateway_config();
+    config.server.rest.header_read_timeout = ConfigDuration::from_millis(300);
+    let gateway = start(config).await.unwrap();
     for (case, head) in [
         ("a silent connection", b"".as_slice()),
         ("half a request head", b"GET /heal".as_slice()),
@@ -269,10 +344,141 @@ async fn connections_without_a_complete_head_are_closed_and_never_upgraded() {
 
 #[tokio::test]
 async fn draining_rejects_guarded_routes_but_keeps_health_answering() {
-    let gateway = support::start_gateway().await;
-    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    let (gateway, api) = gateway(gateway_config()).await;
     gateway.begin_shutdown();
     assert_eq!(api.get("/health").await.status(), 200);
     assert_eq!(api.get("/ready").await.status(), 503);
     assert_eq!(api.get("/v1/openapi.json").await.status(), 503);
+}
+
+struct Directory(&'static str, &'static str);
+
+#[async_trait]
+impl HttpAuthenticator for Directory {
+    fn name() -> &'static str {
+        "directory"
+    }
+
+    async fn authenticate(
+        &self,
+        request: &HttpAuthContext<'_>,
+    ) -> Result<GatewayPrincipal, AuthenticationError> {
+        assert_eq!(request.method, "GET");
+        assert!(request.uri.path().starts_with("/v1/"));
+        assert!(request.peer_addr.unwrap().ip().is_loopback());
+        match request.credentials(self.0)? {
+            "valid" => GatewayPrincipal::mapped("directory-reader", "catalog-reader"),
+            "invalid" => GatewayPrincipal::verified(""),
+            "denied" => Err(AuthenticationError::Forbidden),
+            "busy" => Err(AuthenticationError::ResourceExhausted),
+            "offline" => Err(AuthenticationError::Unavailable),
+            _ => Err(AuthenticationError::Unauthenticated),
+        }
+    }
+
+    fn challenge(&self) -> Challenge<'_> {
+        Challenge {
+            scheme: self.0,
+            parameters: self.1,
+        }
+    }
+}
+
+#[tokio::test]
+async fn registered_authenticator_is_selected_by_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = write_config(
+        &dir,
+        0,
+        "gateway.security.authentication: directory\n\
+         gateway.cluster.default.connection.identity-mode: user\n\
+         gateway.cluster.default.connection.security.protocol: sasl\n\
+         gateway.cluster.default.connection.service.account: catalog-reader\n\
+         gateway.cluster.default.connection.service.secret: service-secret",
+    );
+    let registered = GatewayBuilder::new()
+        .register_authenticator(|| Ok(Directory("Example", r#"realm="catalog""#)))
+        .unwrap();
+    let config = registered
+        .load_config(Some(&file), &Default::default(), &Default::default())
+        .unwrap();
+    let gateway = registered.start(config).await.unwrap();
+    let api = Api::new(format!("http://{}", gateway.local_addr()));
+    let caller = |credential| api.auth("Example", credential);
+    let document = caller("valid").get_ok("/v1/openapi.json").await;
+    assert_eq!(document["security"], serde_json::json!([{"httpAuth": []}]));
+    assert_eq!(
+        document["components"]["securitySchemes"]["httpAuth"]["scheme"],
+        "example"
+    );
+    // A verified caller cannot impersonate the Gateway service account.
+    let response = caller("valid")
+        .request(reqwest::Method::GET, "/v1/clusters/default/databases")
+        .header("x-forwarded-for", "192.0.2.1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 403);
+    for (credential, expected) in [
+        ("wrong", 401),
+        ("denied", 403),
+        ("busy", 429),
+        ("invalid", 500),
+        ("offline", 503),
+        ("valid", 200),
+    ] {
+        let response = caller(credential).get("/v1/clusters").await;
+        assert_eq!(response.status(), expected, "{credential}");
+        if matches!(expected, 429 | 503) {
+            assert!(response.headers().contains_key("retry-after"));
+        }
+        if expected == 401 {
+            assert_eq!(
+                response.headers()["www-authenticate"],
+                r#"Example realm="catalog""#
+            );
+            assert_eq!(
+                response.json::<serde_json::Value>().await.unwrap()["error"]["code"],
+                "unauthenticated"
+            );
+        }
+    }
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn invalid_registrations_and_initialization_errors_are_rejected() {
+    let mut config = gateway_config();
+    config.security.authentication = Directory::name().into();
+    let create = || Ok(Directory("Example", ""));
+    let registered = || {
+        GatewayBuilder::new()
+            .register_authenticator(create)
+            .unwrap()
+    };
+    assert!(registered().register_authenticator(create).is_err());
+    assert!(GatewayBuilder::new().start(config.clone()).await.is_err());
+
+    for (authenticator, expected) in [
+        (Err("private details".into()), Directory::name()),
+        (Ok(Directory("", "")), "challenge"),
+        (Ok(Directory("bad:scheme", "")), "challenge"),
+        (
+            Ok(Directory("Example", "\r\nx-extra: injected")),
+            "challenge",
+        ),
+    ] {
+        let result = GatewayBuilder::new()
+            .register_authenticator(move || authenticator)
+            .unwrap()
+            .start(config.clone())
+            .await;
+        let error = result.err().unwrap().to_string();
+        assert!(
+            error.contains(expected) && !error.contains("private details"),
+            "{error}"
+        );
+    }
+    config.security.password_credentials = Some(Secret::new("alice:secret"));
+    assert!(registered().start(config).await.is_err());
 }

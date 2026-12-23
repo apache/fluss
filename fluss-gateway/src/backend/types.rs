@@ -18,23 +18,23 @@
 //! Protocol-neutral identifiers of the backend component.
 
 use crate::error::GatewayError;
+use std::borrow::Borrow;
 use std::fmt;
 use std::sync::Arc;
 
-/// Validated cluster identifier, shared by configuration, the registry, and the protocol adapters.
-///
-/// Parsing a caller-supplied ID here means an unconfigured or malformed cluster reaches the registry
-/// as a value it can look up, never as a raw string that could be interpolated somewhere else. The
-/// accepted shape is the one configuration validation enforces, so a request can only name a cluster
-/// that an operator could have configured.
-///
-/// Backed by an `Arc<str>` because every request clones the ID into its context and its pool key.
+/// Validated cluster identifier shared by the routing table and request contexts.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClusterId(Arc<str>);
 
 impl ClusterId {
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+impl Borrow<str> for ClusterId {
+    fn borrow(&self) -> &str {
+        self.as_str()
     }
 }
 

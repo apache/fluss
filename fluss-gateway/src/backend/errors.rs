@@ -158,12 +158,11 @@ fn map_api_error(what: &str, api_error: FlussError) -> Option<GatewayError> {
         FlussError::UnsupportedVersion => GatewayError::unsupported(format!(
             "Fluss does not support the request while trying to {what}"
         )),
-        // TODO: Map caller authorization failures to 403 when fluss-rs supports user mode.
         FlussError::AuthenticateException => {
             GatewayError::backend(format!("Fluss rejected the gateway while trying to {what}"))
         }
         FlussError::AuthorizationException => {
-            GatewayError::backend(format!("Fluss denied the gateway while trying to {what}"))
+            GatewayError::unauthorized(format!("Fluss denied permission to {what}"))
         }
         _ => return None,
     })
@@ -266,8 +265,8 @@ pub(crate) mod tests {
             ),
             (
                 api_failure(FlussError::AuthorizationException),
-                ErrorKind::Backend,
-                "backend",
+                ErrorKind::Unauthorized,
+                "unauthorized",
             ),
             (
                 api_failure(FlussError::InvalidConfigException),
