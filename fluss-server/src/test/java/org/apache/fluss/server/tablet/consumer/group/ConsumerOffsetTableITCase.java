@@ -29,20 +29,19 @@ import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.LogFormat;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
-import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
+import org.apache.fluss.record.KvRecordTestUtils.PKBasedKvRecordFactory;
 import org.apache.fluss.rpc.gateway.AdminGateway;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsRequest;
-import org.apache.fluss.rpc.messages.PutKvResponse;
+import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
@@ -58,11 +57,16 @@ import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
 import java.util.Arrays;
-import java.util.Collections;
+import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
-import java.util.concurrent.TimeUnit;
 
+import static java.util.Collections.singletonMap;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig.OFFSET_COMMIT_REQUIRED_ACKS;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.LEGACY_SCHEMA;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.managedGroup;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createTable;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newCreateTableRequest;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequest;
@@ -125,56 +129,27 @@ class ConsumerOffsetTableITCase {
 
     @Test
     void testOnlineEvolutionAndGroupMetadataPersistence() throws Exception {
-        Schema legacy = ConsumerOffsetSchemaTest.legacySchema();
-        long tableId =
-                createTable(
-                        cluster,
-                        SystemTables.CONSUMER_OFFSETS,
-                        TableDescriptor.builder(newConsumerOffsetTableDescriptor())
-                                .schema(legacy)
-                                .property(ConfigOptions.TABLE_CHANGELOG_IMAGE, ChangelogImage.WAL)
-                                .build());
+        TableDescriptor descriptor =
+                TableDescriptor.builder(newConsumerOffsetTableDescriptor())
+                        .schema(LEGACY_SCHEMA)
+                        .property(ConfigOptions.TABLE_CHANGELOG_IMAGE, ChangelogImage.WAL)
+                        .build();
+        long tableId = createTable(cluster, SystemTables.CONSUMER_OFFSETS, descriptor);
         TableBucket bucket = new TableBucket(tableId, 0);
         cluster.waitUntilAllReplicaReady(bucket);
         TabletServer server = cluster.getTabletServerById(cluster.waitAndGetLeader(bucket));
         Replica replica = server.getReplicaManager().getReplicaOrException(bucket);
-        assertThat(replica.getLatestSchemaInfo().getSchema()).isEqualTo(legacy);
+        TabletServerGateway gateway = cluster.newTabletServerClientForNode(server.getServerId());
+        assertThat(replica.getLatestSchemaInfo().getSchema()).isEqualTo(LEGACY_SCHEMA);
         int legacyId = replica.getLatestSchemaInfo().getSchemaId();
         GroupId simple = GroupId.of("legacy-group");
         TableBucket source = new TableBucket(42L, 0);
-        ConsumerOffsetSchema codec = new ConsumerOffsetSchema();
-        KvRecordFactory rows = KvRecordFactory.of(legacy.getRowType());
-        KvRecordBatch batch =
-                KvRecordBatchFactory.of(legacyId)
-                        .ofRecords(
-                                rows.ofRecord(
-                                        codec.encodeGroupMetadataKey(simple),
-                                        new Object[] {
-                                            2, simple.getGroupId(), -1L, -1L, -1, -1L, null
-                                        }),
-                                rows.ofRecord(
-                                        codec.encodeOffsetKey(simple, 42L, null, 0),
-                                        new Object[] {
-                                            1, simple.getGroupId(), 42L, -1L, 0, 15L, "old"
-                                        }));
-        TabletServerGateway gateway = cluster.newTabletServerClientForNode(server.getServerId());
-        PutKvResponse put =
-                gateway.putKv(
-                                newPutKvRequest(
-                                        tableId,
-                                        0,
-                                        ConsumerOffsetTableConfig.OFFSET_COMMIT_REQUIRED_ACKS,
-                                        batch))
-                        .get(30, TimeUnit.SECONDS);
-        assertThat(put.getBucketsRespsList())
-                .singleElement()
-                .satisfies(result -> assertThat(result.hasErrorCode()).isFalse());
-        flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+        writeLegacyOffsets(gateway, replica, legacyId, simple, source);
 
         // Listing goes directly to every tablet server without owner discovery.
         assertThat(
                         gateway.listConsumerGroups(new ListConsumerGroupsRequest())
-                                .get(30, TimeUnit.SECONDS)
+                                .get(30, SECONDS)
                                 .getGroupsList())
                 .extracting(group -> group.getGroupId())
                 .containsExactly(simple.getGroupId());
@@ -190,51 +165,37 @@ class ConsumerOffsetTableITCase {
                 Duration.ofSeconds(30),
                 () -> assertThat(replica.getLatestSchemaInfo()).isEqualTo(updated.getSchemaInfo()));
 
-        ConsumerGroupManager manager =
-                new ConsumerGroupManager(
-                        server.getServerId(),
-                        server.getReplicaManager(),
-                        ConsumerOffsetTableConfig.from(clusterConfiguration()),
-                        cluster.getZooKeeperClient(),
-                        cluster.getMetadataManager(),
-                        server.getMetadataCache(),
-                        new TabletServerMetadataProvider(
-                                cluster.getZooKeeperClient(),
-                                cluster.getMetadataManager(),
-                                server.getMetadataCache()),
-                        cluster.newCoordinatorClient(INTERNAL_LISTENER),
-                        Runnable::run);
-        assertThat(manager.ensureTableAsync().get(30, TimeUnit.SECONDS).getSchemaInfo())
+        ConsumerGroupManager manager = newGroupManager(server);
+        assertThat(manager.ensureTableAsync().get(30, SECONDS).getSchemaInfo())
                 .isEqualTo(updated.getSchemaInfo());
         ConsumerGroupMetadataRecord marker = ConsumerGroupMetadataRecord.simple(simple);
         assertThat(manager.scanGroupMetadata(replica)).containsExactly(marker);
-        assertThat(manager.handleGetConsumerOffsets(simple, replica, null).get())
+        assertThat(manager.handleGetConsumerOffsets(simple, replica, null).get(30, SECONDS))
                 .containsEntry(source, new ConsumerOffsetAndMetadata(15L, "old"));
 
         GroupId managed = GroupId.of("managed-group");
-        ConsumerGroupMetadataRecord record = ConsumerOffsetSchemaTest.managedGroup(managed);
+        ConsumerGroupMetadataRecord record = managedGroup(managed);
         long before = replica.getLogTablet().localLogEndOffset();
-        manager.persistGroupMetadata(record).get(30, TimeUnit.SECONDS);
+        manager.persistGroupMetadata(record).get(30, SECONDS);
         assertThat(replica.getLogTablet().localLogEndOffset()).isEqualTo(before + 1);
         flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
         assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, record);
 
         // Exercise both a seven-column previous value and a managed assignment in the KV merger.
         ConsumerOffsetAndMetadata offset = new ConsumerOffsetAndMetadata(25L, "new");
-        for (GroupId group : Arrays.asList(simple, managed)) {
+        Map<TableBucket, ConsumerOffsetAndMetadata> offsets = singletonMap(source, offset);
+        List<GroupId> groups = Arrays.asList(simple, managed);
+        for (GroupId group : groups) {
             assertThat(
-                            manager.handleCommitConsumerOffsets(
-                                            group,
-                                            replica,
-                                            Collections.singletonMap(source, offset))
-                                    .get(30, TimeUnit.SECONDS))
+                            manager.handleCommitConsumerOffsets(group, replica, offsets)
+                                    .get(30, SECONDS))
                     .containsEntry(source, Errors.NONE);
         }
         flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
-        assertThat(manager.handleGetConsumerOffsets(simple, replica, null).get())
-                .containsEntry(source, offset);
-        assertThat(manager.handleGetConsumerOffsets(managed, replica, null).get())
-                .containsEntry(source, offset);
+        for (GroupId group : groups) {
+            assertThat(manager.handleGetConsumerOffsets(group, replica, null).get(30, SECONDS))
+                    .containsEntry(source, offset);
+        }
         assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, record);
         assertThat(manager.handleListConsumerGroups())
                 .containsExactlyInAnyOrder(simple.getGroupId(), managed.getGroupId());
@@ -261,6 +222,52 @@ class ConsumerOffsetTableITCase {
         ensureConsumerOffsetTable(GroupId.of("group-before-external-idempotent-create"));
         assertSystemTableCreationRejected(
                 externalGateway, SystemTables.CONSUMER_OFFSETS, tableDescriptor, true);
+    }
+
+    private static void writeLegacyOffsets(
+            TabletServerGateway gateway,
+            Replica replica,
+            int schemaId,
+            GroupId group,
+            TableBucket source)
+            throws Exception {
+        PKBasedKvRecordFactory rows =
+                PKBasedKvRecordFactory.of(
+                        LEGACY_SCHEMA.getRowType(), LEGACY_SCHEMA.getPrimaryKeyIndexes());
+        Object[] marker = {2, group.getGroupId(), -1L, -1L, -1, -1L, null};
+        Object[] offset = {
+            1, group.getGroupId(), source.getTableId(), -1L, source.getBucket(), 15L, "old"
+        };
+        KvRecordBatch batch =
+                KvRecordBatchFactory.of(schemaId)
+                        .ofRecords(rows.ofRecord(marker), rows.ofRecord(offset));
+        TableBucket bucket = replica.getTableBucket();
+        PutKvRequest request =
+                newPutKvRequest(
+                        bucket.getTableId(),
+                        bucket.getBucket(),
+                        OFFSET_COMMIT_REQUIRED_ACKS,
+                        batch);
+        assertThat(gateway.putKv(request).get(30, SECONDS).getBucketsRespsList())
+                .extracting(result -> result.hasErrorCode())
+                .containsExactly(false);
+        flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+    }
+
+    private ConsumerGroupManager newGroupManager(TabletServer server) {
+        return new ConsumerGroupManager(
+                server.getServerId(),
+                server.getReplicaManager(),
+                ConsumerOffsetTableConfig.from(clusterConfiguration()),
+                cluster.getZooKeeperClient(),
+                cluster.getMetadataManager(),
+                server.getMetadataCache(),
+                new TabletServerMetadataProvider(
+                        cluster.getZooKeeperClient(),
+                        cluster.getMetadataManager(),
+                        server.getMetadataCache()),
+                cluster.newCoordinatorClient(INTERNAL_LISTENER),
+                Runnable::run);
     }
 
     private void ensureConsumerOffsetTable(GroupId groupId) throws Exception {

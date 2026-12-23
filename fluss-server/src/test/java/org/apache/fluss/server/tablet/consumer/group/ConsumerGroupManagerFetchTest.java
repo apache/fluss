@@ -18,115 +18,74 @@
 package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.metadata.GroupId;
-import org.apache.fluss.metadata.SchemaInfo;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.record.TestingSchemaGetter;
-import org.apache.fluss.row.compacted.CompactedRow;
-import org.apache.fluss.row.encode.ValueDecoder;
-import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.utils.ByteArraySlice;
 
 import org.junit.jupiter.api.Test;
 
-import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
+import static java.util.Arrays.asList;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.encodedOffset;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.legacyValue;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.valueDecoder;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.entry;
 
 /** Tests for the consumer-offset fetch path. */
 class ConsumerGroupManagerFetchTest {
 
-    private static final short OLD_SCHEMA_ID = 1;
-    private static final short NEW_SCHEMA_ID = 2;
+    private static final GroupId GROUP_ID = GroupId.of("group-1");
+
+    private final Map<TableBucket, ConsumerOffsetAndMetadata> offsets = new LinkedHashMap<>();
 
     @Test
-    void testReadSelectedOffsetsPreservesOrderAndReturnsNoOffset() throws Exception {
-        String groupId = "group-1";
-        TableBucket committedBucket = new TableBucket(10L, 3);
-        TableBucket missingBucket = new TableBucket(10L, 1);
-        Map<TableBucket, ConsumerOffsetAndMetadata> offsets = new LinkedHashMap<>();
+    void testReadSelectedOffsetsPreservesOrderAndReturnsNoOffset() {
+        TableBucket committed = new TableBucket(10L, 3);
+        TableBucket missing = new TableBucket(10L, 1);
         ConsumerGroupManager.populateSelectedOffsets(
-                Arrays.asList(committedBucket, missingBucket),
-                Arrays.asList(
-                        ByteArraySlice.wrap(
-                                encodedOffset(groupId, committedBucket, 42L, "metadata")),
-                        null),
+                asList(committed, missing),
+                asList(encodedOffset(GROUP_ID, committed, 42L, "metadata"), null),
                 valueDecoder(),
                 offsets);
 
-        assertThat(offsets.keySet()).containsExactly(committedBucket, missingBucket);
-        assertThat(offsets.get(committedBucket).getOffset()).isEqualTo(42L);
-        assertThat(offsets.get(committedBucket).getMetadata().toString()).isEqualTo("metadata");
-        assertThat(offsets.get(missingBucket)).isNull();
+        assertThat(offsets)
+                .containsExactly(
+                        entry(committed, new ConsumerOffsetAndMetadata(42L, "metadata")),
+                        entry(missing, null));
     }
 
     @Test
-    void testReadAllOffsetsRestoresPartitionedAndNonPartitionedBuckets() throws Exception {
-        String groupId = "group-1";
+    void testReadAllOffsetsRestoresPartitionedAndNonPartitionedBuckets() {
         TableBucket nonPartitioned = new TableBucket(10L, 0);
         TableBucket partitioned = new TableBucket(11L, 7L, 1);
-        Map<TableBucket, ConsumerOffsetAndMetadata> offsets = new LinkedHashMap<>();
         ConsumerGroupManager.populateAllOffsets(
-                Arrays.asList(
-                        ByteArraySlice.wrap(encodedOffset(groupId, nonPartitioned, 10L, "")),
-                        ByteArraySlice.wrap(encodedOffset(groupId, partitioned, 20L, "p"))),
+                asList(
+                        encodedOffset(GROUP_ID, nonPartitioned, 10L, ""),
+                        encodedOffset(GROUP_ID, partitioned, 20L, "p")),
                 valueDecoder(),
                 offsets);
 
-        assertThat(new ArrayList<>(offsets.keySet())).containsExactly(nonPartitioned, partitioned);
-        assertThat(offsets.get(nonPartitioned).getOffset()).isEqualTo(10L);
-        assertThat(offsets.get(partitioned).getOffset()).isEqualTo(20L);
+        assertThat(offsets)
+                .containsExactly(
+                        entry(nonPartitioned, new ConsumerOffsetAndMetadata(10L, "")),
+                        entry(partitioned, new ConsumerOffsetAndMetadata(20L, "p")));
     }
 
     @Test
     void testReadAllOffsetsSupportsMixedSchemaVersions() {
-        String groupId = "group-1";
         TableBucket oldBucket = new TableBucket(10L, 0);
         TableBucket newBucket = new TableBucket(11L, 1);
-        Map<TableBucket, ConsumerOffsetAndMetadata> offsets = new LinkedHashMap<>();
+        byte[] legacy = legacyValue(1, GROUP_ID.getGroupId(), 10L, -1L, 0, 10L, "old");
         ConsumerGroupManager.populateAllOffsets(
-                Arrays.asList(
-                        ByteArraySlice.wrap(
-                                ValueEncoder.encodeValue(
-                                        OLD_SCHEMA_ID,
-                                        compactedRow(
-                                                ConsumerOffsetSchemaTest.legacySchema()
-                                                        .getRowType(),
-                                                new Object[] {
-                                                    1, groupId, 10L, -1L, 0, 10L, "old"
-                                                }))),
-                        ByteArraySlice.wrap(encodedOffset(groupId, newBucket, 20L, "new"))),
+                asList(ByteArraySlice.wrap(legacy), encodedOffset(GROUP_ID, newBucket, 20L, "new")),
                 valueDecoder(),
                 offsets);
 
-        assertThat(offsets.keySet()).containsExactly(oldBucket, newBucket);
-        assertThat(offsets.get(oldBucket).getOffset()).isEqualTo(10L);
-        assertThat(offsets.get(oldBucket).getMetadata().toString()).isEqualTo("old");
-        assertThat(offsets.get(newBucket).getOffset()).isEqualTo(20L);
-        assertThat(offsets.get(newBucket).getMetadata().toString()).isEqualTo("new");
-    }
-
-    private static ValueDecoder valueDecoder() {
-        TestingSchemaGetter schemaGetter =
-                new TestingSchemaGetter(OLD_SCHEMA_ID, ConsumerOffsetSchemaTest.legacySchema());
-        schemaGetter.updateLatestSchemaInfo(
-                new SchemaInfo(ConsumerOffsetSchema.getTableSchema(), NEW_SCHEMA_ID));
-        return ConsumerOffsetSchema.createValueDecoder(schemaGetter);
-    }
-
-    private static byte[] encodedOffset(
-            String groupId, TableBucket tableBucket, long offset, String metadata) {
-        CompactedRow row =
-                new ConsumerOffsetSchema()
-                        .encodeOffsetRow(
-                                GroupId.of(groupId),
-                                tableBucket.getTableId(),
-                                tableBucket.getPartitionId(),
-                                tableBucket.getBucket(),
-                                new ConsumerOffsetAndMetadata(offset, metadata));
-        return ValueEncoder.encodeValue(NEW_SCHEMA_ID, row);
+        assertThat(offsets)
+                .containsExactly(
+                        entry(oldBucket, new ConsumerOffsetAndMetadata(10L, "old")),
+                        entry(newBucket, new ConsumerOffsetAndMetadata(20L, "new")));
     }
 }
