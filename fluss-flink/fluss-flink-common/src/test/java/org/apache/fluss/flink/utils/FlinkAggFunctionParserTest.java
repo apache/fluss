@@ -29,6 +29,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -302,5 +303,74 @@ class FlinkAggFunctionParserTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("distinct")
                 .hasMessageContaining("must be 'true' or 'false'");
+    }
+
+    @Test
+    void testParseFunctionNormalizesWhitespaceHyphensAndLocale() {
+        Configuration whitespaceOptions = new Configuration();
+        whitespaceOptions.setString("fields.tags.agg", " listagg ");
+        whitespaceOptions.setString("fields.tags.listagg.delimiter", ";");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction(
+                                "tags", DataTypes.STRING(), whitespaceOptions))
+                .contains(AggFunctions.LISTAGG(";"));
+
+        Configuration hyphenOptions = new Configuration();
+        hyphenOptions.setString("fields.events.agg", "last-n");
+        hyphenOptions.setString("fields.events.last-n.size", "3");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction(
+                                "events", DataTypes.ARRAY(DataTypes.STRING()), hyphenOptions))
+                .contains(AggFunctions.LAST_N(3));
+
+        // Parameter keys using hyphenated or uppercase function segments match canonical agg names.
+        Configuration canonicalAggWithHyphenParam = new Configuration();
+        canonicalAggWithHyphenParam.setString("fields.events.agg", "last_n");
+        canonicalAggWithHyphenParam.setString("fields.events.last-n.size", "4");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction(
+                                "events",
+                                DataTypes.ARRAY(DataTypes.STRING()),
+                                canonicalAggWithHyphenParam))
+                .contains(AggFunctions.LAST_N(4));
+
+        Configuration uppercaseParamKey = new Configuration();
+        uppercaseParamKey.setString("fields.events.agg", "last_n");
+        uppercaseParamKey.setString("fields.events.LAST_N.size", "5");
+        assertThat(
+                        FlinkAggFunctionParser.parseAggFunction(
+                                "events", DataTypes.ARRAY(DataTypes.STRING()), uppercaseParamKey))
+                .contains(AggFunctions.LAST_N(5));
+
+        Configuration duplicateParamKeys = new Configuration();
+        duplicateParamKeys.setString("fields.events.agg", "last_n");
+        duplicateParamKeys.setString("fields.events.last_n.size", "3");
+        duplicateParamKeys.setString("fields.events.LAST_N.size", "5");
+        assertThatThrownBy(
+                        () ->
+                                FlinkAggFunctionParser.parseAggFunction(
+                                        "events",
+                                        DataTypes.ARRAY(DataTypes.STRING()),
+                                        duplicateParamKeys))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Duplicate parameter 'size'");
+
+        assertThat(FlinkAggFunctionParser.isAggOption("fields.col. sum .param")).isFalse();
+        assertThat(FlinkAggFunctionParser.isAggOption("fields.col.sum .param")).isFalse();
+        assertThat(FlinkAggFunctionParser.isAggOption("fields.col. sum.param")).isFalse();
+
+        Locale previousLocale = Locale.getDefault();
+        Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+        try {
+            Configuration localeOptions = new Configuration();
+            localeOptions.setString("fields.tags.agg", "LISTAGG");
+            localeOptions.setString("fields.tags.listagg.delimiter", "|");
+            assertThat(
+                            FlinkAggFunctionParser.parseAggFunction(
+                                    "tags", DataTypes.STRING(), localeOptions))
+                    .contains(AggFunctions.LISTAGG("|"));
+        } finally {
+            Locale.setDefault(previousLocale);
+        }
     }
 }

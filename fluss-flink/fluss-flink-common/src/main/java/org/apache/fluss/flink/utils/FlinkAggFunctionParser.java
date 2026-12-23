@@ -31,6 +31,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -57,16 +58,143 @@ public class FlinkAggFunctionParser {
     private static final String AGG_SUFFIX = ".agg";
     private static final String IGNORE_RETRACT_SUFFIX = ".ignore-retract";
 
+    /** Returns the option key configuring the aggregation function for {@code columnName}. */
+    public static String aggFunctionKey(String columnName) {
+        return AGG_PREFIX + columnName + AGG_SUFFIX;
+    }
+
+    /** Whether an option configures a column aggregation function ({@code fields.<col>.agg}). */
+    public static boolean isAggFunctionOption(String key) {
+        return key.startsWith(AGG_PREFIX)
+                && key.endsWith(AGG_SUFFIX)
+                && key.length() > AGG_PREFIX.length() + AGG_SUFFIX.length();
+    }
+
+    /** Returns the field named by an aggregation function option. */
+    public static String aggFunctionColumn(String key) {
+        return key.substring(AGG_PREFIX.length(), key.length() - AGG_SUFFIX.length());
+    }
+
     /** Whether an option configures field-level retract behavior. */
     public static boolean isIgnoreRetractOption(String key) {
         return key.startsWith(AGG_PREFIX)
                 && key.endsWith(IGNORE_RETRACT_SUFFIX)
-                && key.length() > AGG_PREFIX.length() + IGNORE_RETRACT_SUFFIX.length();
+                && key.length() > AGG_PREFIX.length() + IGNORE_RETRACT_SUFFIX.length()
+                && parseAggParameterOption(key) == null;
     }
 
     /** Returns the field named by an ignore-retract option. */
     public static String ignoreRetractColumn(String key) {
         return key.substring(AGG_PREFIX.length(), key.length() - IGNORE_RETRACT_SUFFIX.length());
+    }
+
+    /**
+     * Whether an option configures a column aggregation function, its parameters, or field-level
+     * retract behavior.
+     */
+    public static boolean isAggOption(String key) {
+        return isAggFunctionOption(key)
+                || isIgnoreRetractOption(key)
+                || parseAggParameterOption(key) != null;
+    }
+
+    /**
+     * Validates that all aggregation-related {@code fields.*} options belong to known non-primary
+     * key physical columns on an aggregation merge-engine table and match each column's configured
+     * aggregation function.
+     */
+    public static void validateAggOptions(
+            Configuration options,
+            boolean isAggregationEngine,
+            Set<String> physicalColumns,
+            Set<String> primaryKeyColumns,
+            Map<String, AggFunctionType> configuredFunctions) {
+        for (String key : options.keySet()) {
+            String column = null;
+            AggParameterOption paramOption = null;
+            if (isAggFunctionOption(key)) {
+                column = aggFunctionColumn(key);
+            } else if (isIgnoreRetractOption(key)) {
+                column = ignoreRetractColumn(key);
+            } else {
+                paramOption = parseAggParameterOption(key);
+                if (paramOption != null) {
+                    column = paramOption.columnName;
+                }
+            }
+            if (column == null) {
+                continue;
+            }
+            if (!isAggregationEngine || !physicalColumns.contains(column)) {
+                throw new IllegalArgumentException(
+                        "Option '" + key + "' requires a known aggregation table column.");
+            }
+            if (primaryKeyColumns.contains(column)) {
+                throw new IllegalArgumentException(
+                        "Cannot set option '" + key + "' for primary key column '" + column + "'.");
+            }
+            if (paramOption != null) {
+                if (AggFunctions.PARAM_IGNORE_RETRACT.equals(paramOption.paramName)) {
+                    throw new IllegalArgumentException(
+                            "Use '"
+                                    + AGG_PREFIX
+                                    + column
+                                    + IGNORE_RETRACT_SUFFIX
+                                    + "' for the field retract rule.");
+                }
+                AggFunctionType configuredType = configuredFunctions.get(column);
+                if (configuredType != paramOption.functionType) {
+                    throw new IllegalArgumentException(
+                            "Option '"
+                                    + key
+                                    + "' does not match the aggregation function configured for column '"
+                                    + column
+                                    + "'.");
+                }
+            }
+        }
+    }
+
+    @Nullable
+    private static AggParameterOption parseAggParameterOption(String key) {
+        if (!key.startsWith(AGG_PREFIX) || isAggFunctionOption(key)) {
+            return null;
+        }
+        String rest = key.substring(AGG_PREFIX.length());
+        int firstDot = rest.indexOf('.');
+        while (firstDot > 0) {
+            int secondDot = rest.indexOf('.', firstDot + 1);
+            if (secondDot < 0) {
+                break;
+            }
+            if (secondDot < rest.length() - 1) {
+                String funcSegment = rest.substring(firstDot + 1, secondDot);
+                if (funcSegment.equals(funcSegment.trim())) {
+                    AggFunctionType functionType = AggFunctionType.fromString(funcSegment);
+                    if (functionType != null) {
+                        return new AggParameterOption(
+                                rest.substring(0, firstDot),
+                                functionType,
+                                rest.substring(secondDot + 1));
+                    }
+                }
+            }
+            firstDot = rest.indexOf('.', firstDot + 1);
+        }
+        return null;
+    }
+
+    private static final class AggParameterOption {
+        private final String columnName;
+        private final AggFunctionType functionType;
+        private final String paramName;
+
+        private AggParameterOption(
+                String columnName, AggFunctionType functionType, String paramName) {
+            this.columnName = columnName;
+            this.functionType = functionType;
+            this.paramName = paramName;
+        }
     }
 
     /**
@@ -78,7 +206,7 @@ public class FlinkAggFunctionParser {
             String columnName, DataType dataType, Configuration options) {
 
         // Check column-level configuration: fields.<column>.agg
-        String columnFuncKey = AGG_PREFIX + columnName + AGG_SUFFIX;
+        String columnFuncKey = aggFunctionKey(columnName);
         String ignoreRetractKey = AGG_PREFIX + columnName + IGNORE_RETRACT_SUFFIX;
         boolean hasIgnoreRetract = options.containsKey(ignoreRetractKey);
         if (!options.containsKey(columnFuncKey) && !hasIgnoreRetract) {
@@ -101,13 +229,11 @@ public class FlinkAggFunctionParser {
                     : Optional.empty();
         }
 
-        // convert to lower case for consistent parameter option key
-        String funcName = options.getString(columnFuncKey, null).toLowerCase();
-        AggFunctionType type = parseAggFunctionType(funcName, columnName);
+        String rawFuncName = options.getString(columnFuncKey, null);
+        AggFunctionType type = parseAggFunctionType(rawFuncName, columnName);
 
         // Collect column-level parameters: fields.<column>.<function_name>.*
-        Map<String, String> params =
-                collectParameters(AGG_PREFIX + columnName + "." + funcName + ".", options);
+        Map<String, String> params = collectParameters(columnName, type, options);
         if (params.containsKey(AggFunctions.PARAM_IGNORE_RETRACT)) {
             throw new IllegalArgumentException(
                     "Use '" + ignoreRetractKey + "' for the field retract rule.");
@@ -134,7 +260,7 @@ public class FlinkAggFunctionParser {
     public static void formatAggFunctionToOptions(
             String columnName, AggFunction aggFunction, Map<String, String> options) {
         // Set function name
-        String funcKey = AGG_PREFIX + columnName + AGG_SUFFIX;
+        String funcKey = aggFunctionKey(columnName);
         // funcName has already in lower case
         String funcName = aggFunction.getType().toString();
         options.put(funcKey, funcName);
@@ -190,26 +316,30 @@ public class FlinkAggFunctionParser {
     }
 
     /**
-     * Collect parameters with given prefix.
-     *
-     * <p>For prefix "fields.tags.listagg.", collects:
-     *
-     * <ul>
-     *   <li>fields.tags.listagg.delimiter → delimiter
-     *   <li>fields.tags.listagg.xxx → xxx
-     * </ul>
+     * Collect parameters matching {@code columnName} and {@code functionType} using the same option
+     * key parsing rules as validation and custom-property stripping.
      */
     @VisibleForTesting
-    static Map<String, String> collectParameters(String prefix, Configuration options) {
+    static Map<String, String> collectParameters(
+            String columnName, AggFunctionType functionType, Configuration options) {
         Map<String, String> params = new HashMap<>();
 
         for (String key : options.keySet()) {
-            if (key.startsWith(prefix)) {
-                String paramName = key.substring(prefix.length());
-                String paramValue = options.getString(key, null);
-                if (paramValue != null) {
-                    params.put(paramName, paramValue);
-                }
+            AggParameterOption paramOption = parseAggParameterOption(key);
+            if (paramOption == null
+                    || !columnName.equals(paramOption.columnName)
+                    || functionType != paramOption.functionType) {
+                continue;
+            }
+            String paramValue = options.getString(key, null);
+            if (paramValue != null
+                    && params.putIfAbsent(paramOption.paramName, paramValue) != null) {
+                throw new IllegalArgumentException(
+                        "Duplicate parameter '"
+                                + paramOption.paramName
+                                + "' for aggregation function on column '"
+                                + columnName
+                                + "'.");
             }
         }
 

@@ -755,7 +755,7 @@ public class FlinkCatalog extends AbstractCatalog {
             }
             if (key != null
                     && (ALTER_DISALLOW_OPTIONS.contains(key)
-                            || FlinkAggFunctionParser.isIgnoreRetractOption(key)
+                            || FlinkAggFunctionParser.isAggOption(key)
                             || key.startsWith(SECONDARY_INDEX_PREFIX))) {
                 throw new CatalogException(
                         "The option '" + key + "' is not supported to alter yet.");
