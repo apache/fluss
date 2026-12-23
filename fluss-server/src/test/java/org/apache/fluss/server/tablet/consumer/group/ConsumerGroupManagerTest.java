@@ -60,9 +60,13 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.SCHEMA_ID;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.encodedOffset;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.valueDecoder;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.NO_LEADER;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -75,7 +79,6 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
     private static final long OFFSETS_TABLE_ID = 100L;
     private static final int OTHER_SERVER_ID = TABLET_SERVER_ID + 1;
     private static final TableBucket SOURCE_BUCKET = new TableBucket(1L, 0);
-    private static final short SCHEMA_ID = 1;
 
     private LakeCatalogDynamicLoader lakeCatalogLoader;
     private MetadataManager metadataManager;
@@ -94,18 +97,7 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
         lakeCatalogLoader = new LakeCatalogDynamicLoader(conf, null, true);
         metadataManager = new MetadataManager(zkClient, conf, lakeCatalogLoader);
         offsetsTableInfo = metadataManager.getTable(SystemTables.CONSUMER_OFFSETS);
-        groupManager =
-                new ConsumerGroupManager(
-                        TABLET_SERVER_ID,
-                        replicaManager,
-                        ConsumerOffsetTableConfig.from(conf),
-                        zkClient,
-                        metadataManager,
-                        serverMetadataCache,
-                        new TabletServerMetadataProvider(
-                                zkClient, metadataManager, serverMetadataCache),
-                        testCoordinatorGateway,
-                        Runnable::run);
+        groupManager = newGroupManager(Runnable::run);
         groupManager.ensureTableAsync().join();
         offsetsTableBucket =
                 new TableBucket(
@@ -130,16 +122,7 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
     void testListConsumerGroupsDoesNotInitializeOffsetTable() {
         AtomicInteger initializationTasks = new AtomicInteger();
         ConsumerGroupManager uninitializedManager =
-                new ConsumerGroupManager(
-                        TABLET_SERVER_ID,
-                        replicaManager,
-                        ConsumerOffsetTableConfig.from(conf),
-                        zkClient,
-                        metadataManager,
-                        serverMetadataCache,
-                        new TabletServerMetadataProvider(
-                                zkClient, metadataManager, serverMetadataCache),
-                        testCoordinatorGateway,
+                newGroupManager(
                         task -> {
                             initializationTasks.incrementAndGet();
                             task.run();
@@ -271,19 +254,34 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
         GroupId groupId = GroupId.of("group-1");
         TableBucket first = new TableBucket(1L, 0);
         TableBucket second = new TableBucket(1L, 1);
+        ConsumerOffsetSchema schema = new ConsumerOffsetSchema();
+        CompactedRow marker = schema.encodeGroupMetadataRow(groupId);
         List<byte[]> keys =
                 groupManager.encodeOffsetRowKeys(
                         groupId,
                         Arrays.asList(
-                                encodedGroupMetadata(groupId),
-                                encodedOffset(groupId, first),
-                                encodedOffset(groupId, second)),
+                                ByteArraySlice.wrap(ValueEncoder.encodeValue(SCHEMA_ID, marker)),
+                                encodedOffset(groupId, first, -1L, ""),
+                                encodedOffset(groupId, second, -1L, "")),
                         valueDecoder());
 
         assertThat(keys)
                 .containsExactly(
-                        new ConsumerOffsetSchema().encodeOffsetKey(groupId, 1L, null, 0),
-                        new ConsumerOffsetSchema().encodeOffsetKey(groupId, 1L, null, 1));
+                        schema.encodeOffsetKey(groupId, 1L, null, 0),
+                        schema.encodeOffsetKey(groupId, 1L, null, 1));
+    }
+
+    private ConsumerGroupManager newGroupManager(Executor executor) {
+        return new ConsumerGroupManager(
+                TABLET_SERVER_ID,
+                replicaManager,
+                ConsumerOffsetTableConfig.from(conf),
+                zkClient,
+                metadataManager,
+                serverMetadataCache,
+                new TabletServerMetadataProvider(zkClient, metadataManager, serverMetadataCache),
+                testCoordinatorGateway,
+                executor);
     }
 
     private void cacheLeader(@Nullable Integer leaderId) {
@@ -313,27 +311,5 @@ class ConsumerGroupManagerTest extends ReplicaTestBase {
         assertThat(result)
                 .succeedsWithin(Duration.ofSeconds(10))
                 .isEqualTo(Collections.singletonMap(SOURCE_BUCKET, expectedError));
-    }
-
-    private static ValueDecoder valueDecoder() {
-        return ConsumerOffsetSchema.createValueDecoder(
-                new TestingSchemaGetter(SCHEMA_ID, ConsumerOffsetSchema.getTableSchema()));
-    }
-
-    private static ByteArraySlice encodedGroupMetadata(GroupId groupId) {
-        CompactedRow row = new ConsumerOffsetSchema().encodeGroupMetadataRow(groupId);
-        return ByteArraySlice.wrap(ValueEncoder.encodeValue(SCHEMA_ID, row));
-    }
-
-    private static ByteArraySlice encodedOffset(GroupId groupId, TableBucket tableBucket) {
-        CompactedRow row =
-                new ConsumerOffsetSchema()
-                        .encodeOffsetRow(
-                                groupId,
-                                tableBucket.getTableId(),
-                                tableBucket.getPartitionId(),
-                                tableBucket.getBucket(),
-                                new ConsumerOffsetAndMetadata(-1L, ""));
-        return ByteArraySlice.wrap(ValueEncoder.encodeValue(SCHEMA_ID, row));
     }
 }

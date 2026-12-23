@@ -19,6 +19,7 @@ package org.apache.fluss.server.replica;
 
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.rpc.entity.ResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.entity.StopReplicaData;
@@ -61,15 +62,8 @@ class ReplicaLeadershipListenerTest extends ReplicaTestBase {
                 OFFSETS_BUCKET.getTableId(),
                 Collections.singletonList(ConsumerOffsetSchema.getBucketKeyColumn()),
                 Collections.emptyMap());
-        RecordingListener failing =
-                new RecordingListener() {
-                    /** {@inheritDoc} */
-                    @Override
-                    public void onBecomeLeader(TableBucket bucket, int leaderEpoch) {
-                        super.onBecomeLeader(bucket, leaderEpoch);
-                        throw new IllegalStateException("Listener failed");
-                    }
-                };
+        RecordingListener failing = new RecordingListener();
+        failing.failOnLeader = true;
         RecordingListener listener = new RecordingListener();
         replicaManager.registerReplicaLeadershipListener(failing);
         replicaManager.registerReplicaLeadershipListener(listener);
@@ -77,14 +71,14 @@ class ReplicaLeadershipListenerTest extends ReplicaTestBase {
 
         Thread caller = Thread.currentThread();
         Tuple first = tuple("leader", OFFSETS_BUCKET, LEADER.leaderEpoch(), caller);
-        notifyRole(OFFSETS_PATH, OFFSETS_BUCKET, LEADER, Errors.NONE);
+        notifyOffsetsRole(LEADER, Errors.NONE);
         assertThat(listener.events).containsExactly(first);
         replicaManager.unregisterReplicaLeadershipListener(failing);
 
-        notifyRole(OFFSETS_PATH, OFFSETS_BUCKET, LEADER, Errors.NONE);
-        notifyRole(OFFSETS_PATH, OFFSETS_BUCKET, FOLLOWER, Errors.NONE);
-        notifyRole(OFFSETS_PATH, OFFSETS_BUCKET, FOLLOWER, Errors.NONE);
-        notifyRole(OFFSETS_PATH, OFFSETS_BUCKET, LEADER, Errors.FENCED_LEADER_EPOCH_EXCEPTION);
+        notifyOffsetsRole(LEADER, Errors.NONE);
+        notifyOffsetsRole(FOLLOWER, Errors.NONE);
+        notifyOffsetsRole(FOLLOWER, Errors.NONE);
+        notifyOffsetsRole(LEADER, Errors.FENCED_LEADER_EPOCH_EXCEPTION);
         stop(OFFSETS_BUCKET, LEADER.leaderEpoch(), Errors.FENCED_LEADER_EPOCH_EXCEPTION);
         Tuple second = tuple("follower", OFFSETS_BUCKET, FOLLOWER.leaderEpoch(), caller);
         assertThat(listener.events).containsExactly(first, second);
@@ -115,6 +109,10 @@ class ReplicaLeadershipListenerTest extends ReplicaTestBase {
         assertThat(listener.events).isEmpty();
     }
 
+    private void notifyOffsetsRole(LeaderAndIsr role, Errors expected) {
+        notifyRole(OFFSETS_PATH, OFFSETS_BUCKET, role, expected);
+    }
+
     private void notifyRole(
             PhysicalTablePath path, TableBucket bucket, LeaderAndIsr role, Errors expected) {
         NotifyLeaderAndIsrData data =
@@ -123,10 +121,7 @@ class ReplicaLeadershipListenerTest extends ReplicaTestBase {
         replicaManager.becomeLeaderOrFollower(
                 INITIAL_COORDINATOR_EPOCH,
                 Collections.singletonList(data),
-                results ->
-                        assertThat(results)
-                                .extracting(r -> r.getError().error())
-                                .containsExactly(expected));
+                results -> assertResult(results, expected));
     }
 
     private void stop(TableBucket bucket, int leaderEpoch, Errors expected) {
@@ -135,19 +130,24 @@ class ReplicaLeadershipListenerTest extends ReplicaTestBase {
                 Collections.singletonList(
                         new StopReplicaData(
                                 bucket, true, false, INITIAL_COORDINATOR_EPOCH, leaderEpoch)),
-                results ->
-                        assertThat(results)
-                                .extracting(r -> r.getError().error())
-                                .containsExactly(expected));
+                results -> assertResult(results, expected));
     }
 
-    private static class RecordingListener implements ReplicaLeadershipListener {
+    private static void assertResult(List<? extends ResultForBucket> results, Errors expected) {
+        assertThat(results).extracting(r -> r.getError().error()).containsExactly(expected);
+    }
+
+    private static final class RecordingListener implements ReplicaLeadershipListener {
         private final List<Tuple> events = new ArrayList<>();
+        private boolean failOnLeader;
 
         /** {@inheritDoc} */
         @Override
         public void onBecomeLeader(TableBucket bucket, int leaderEpoch) {
             events.add(tuple("leader", bucket, leaderEpoch, Thread.currentThread()));
+            if (failOnLeader) {
+                throw new IllegalStateException("Listener failed");
+            }
         }
 
         /** {@inheritDoc} */
