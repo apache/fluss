@@ -1220,6 +1220,40 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     }
 
     @Test
+    void testDeleteStmtWithoutPrimaryKeyCondition() throws Exception {
+        String tableName = tableNames.tableName("pk_table_general_delete_test");
+        tBatchEnv.executeSql(
+                String.format(
+                        "create table %s ("
+                                + " a int not null,"
+                                + " b bigint, "
+                                + " c string,"
+                                + " primary key (a) not enforced"
+                                + ")",
+                        tableName));
+        List<String> insertValues =
+                Arrays.asList(
+                        "(1, 3501, 'Beijing')",
+                        "(2, 3502, 'Shanghai')",
+                        "(3, 3503, 'Berlin')",
+                        "(4, 3504, 'Seattle')");
+        tBatchEnv
+                .executeSql(
+                        String.format(
+                                "INSERT INTO %s(a,b,c) VALUES %s",
+                                tableName, String.join(", ", insertValues)))
+                .await();
+
+        // the condition does not match the primary key, so Flink cannot push it down
+        tBatchEnv.executeSql("DELETE FROM " + tableName + " WHERE b >= 3503").await();
+
+        CloseableIterator<Row> rowIter =
+                tBatchEnv.executeSql(String.format("select * from %s", tableName)).collect();
+        List<String> expectedRows = Arrays.asList("+I[1, 3501, Beijing]", "+I[2, 3502, Shanghai]");
+        assertResultsIgnoreOrder(rowIter, expectedRows, true);
+    }
+
+    @Test
     void testBatchDeleteAndUpdateStmtOnPartialPK() throws Exception {
         // test primary-key table
         String t1 = "t1";
