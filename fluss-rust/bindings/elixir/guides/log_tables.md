@@ -47,7 +47,13 @@ defmodule MyApp.EventsConsumer do
   def init({admin, table}) do
     info = Fluss.Admin.get_table_info!(admin, "my_db", "events")
     scanner = Fluss.LogScanner.new!(table)
-    buckets = Map.new(0..(info.num_buckets - 1), &{&1, Fluss.earliest_offset()})
+    # Same keys as next_offsets, so merging replaces a bucket's offset.
+    buckets =
+      Map.new(0..(info.num_buckets - 1), fn bucket ->
+        {%Fluss.TableBucket{table_id: info.table_id, partition_id: nil, bucket_id: bucket},
+         Fluss.earliest_offset()}
+      end)
+
     :ok = Fluss.LogScanner.subscribe_buckets(scanner, buckets)
     {:ok, poll(%{scanner: scanner, offsets: buckets})}
   end

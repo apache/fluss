@@ -35,6 +35,10 @@ defmodule Fluss.LogScannerTest do
            "expected a map %{bucket => offset}"},
           {fn -> LogScanner.subscribe_buckets(@scanner, %{0 => nil}) end, "expected the offset"},
           {fn -> LogScanner.subscribe_buckets(@scanner, %URI{}) end, "expected a map"},
+          {fn ->
+             bucket = %Fluss.TableBucket{table_id: 1, partition_id: nil, bucket_id: 0}
+             LogScanner.subscribe_buckets(@scanner, %{0 => 1, bucket => 2})
+           end, "expected each bucket once"},
           {fn -> LogScanner.subscribe_partition(@scanner, "1", 0, earliest) end,
            "expected the partition id"},
           {fn -> LogScanner.subscribe_partition_buckets(@scanner, %{0 => 0}) end,

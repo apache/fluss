@@ -204,7 +204,15 @@ defmodule Fluss.LogScanner do
 
   defp validate_offsets_map!(offsets, _shape, validate_key)
        when is_map(offsets) and not is_struct(offsets) do
-    Map.new(offsets, fn {key, offset} -> {validate_key.(key), validate_offset!(offset)} end)
+    validated =
+      Map.new(offsets, fn {key, offset} -> {validate_key.(key), validate_offset!(offset)} end)
+
+    # A bucket given as a number and as a %Fluss.TableBucket{} would keep only one offset.
+    if map_size(validated) != map_size(offsets) do
+      raise ArgumentError, "expected each bucket once, got: #{inspect(offsets)}"
+    end
+
+    validated
   end
 
   defp validate_offsets_map!(offsets, shape, _validate_key) do
