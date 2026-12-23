@@ -90,7 +90,6 @@ fluss-rust/
 │   ├── python/               # Python binding (PyO3)
 │   ├── cpp/                  # C++ binding (FFI + header)
 │   └── elixir/               # Elixir binding (Rustler NIF)
-├── website/                  # Docusaurus documentation site
 ├── docs/                     # Supplementary documentation
 └── scripts/                  # Release & version management
 ```
@@ -285,10 +284,10 @@ FLUSS_IMAGE=fluss FLUSS_VERSION=c2448838dd2cb3999fcbec29d6b28d9bae2fb649 \
 
 ## Documentation
 
-- **[User Guide](https://fluss.apache.org/docs/apis/)** — Full documentation for Rust, Python, C++, and Elixir clients
+- **[User Guide](https://fluss.apache.org/docs/apis/)** — Java, Rust, Python, and C++ client documentation
 - **[API Docs (docs.rs)](https://docs.rs/fluss-rs/)** — Rust crate API reference
 - **[Development Guide](DEVELOPMENT.md)** — Build, test, and contribute
-- **[Release Guide](website/docs/release/create-release.md)** — How to create an official release
+- **[Release Guide](../website/community/how-to-release/creating-a-fluss-release.mdx)** — How to create an official release
 
 ---
 

@@ -77,13 +77,27 @@ Integration tests start a Fluss cluster via Docker:
 RUST_TEST_THREADS=1 cargo test --features integration_tests --workspace
 ```
 
-The Python and C++ bindings build on top of the Rust crate:
+The Python and C++ bindings build on top of the Rust crate. For the Python
+integration tests, build the cluster helper first (requires Docker):
 
 ```bash
-cd fluss-rust/bindings/python && uv sync --extra dev && uv run maturin develop   # Python
+cargo build -p fluss-test-cluster
+cd bindings/python
+uv sync --extra dev --no-install-project
+uv run --no-sync maturin develop --uv
+uv run --no-sync pytest test/ -v
+```
+
+To use an existing test cluster instead, set `FLUSS_BOOTSTRAP_SERVERS=127.0.0.1:9123`
+for the pytest command.
+
+Build the C++ bindings from the repository root:
+
+```bash
 cd fluss-rust/bindings/cpp && cmake -B build && cmake --build build              # C++
 ```
 
+Install [cargo-deny](https://embarkstudios.github.io/cargo-deny/) with `cargo install cargo-deny --locked`.
 Before pushing, run the same checks CI does:
 
 ```bash

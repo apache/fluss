@@ -17,6 +17,7 @@ Complete API reference for the Fluss Rust client.
 | `writer_dynamic_batch_size_enabled`   | `bool`          | `true`             | Enable per-table dynamic batch sizing: target grows 10% above 80% fill, shrinks 5% below 50%, clamped to `[writer_dynamic_batch_size_min, writer_batch_size]` |
 | `writer_dynamic_batch_size_min`       | `i32`           | `262144` (256 KB)  | Lower bound for the dynamic batch size estimator (ignored when `writer_dynamic_batch_size_enabled` is `false`) |
 | `writer_batch_timeout_ms`             | `i64`           | `100`              | Maximum time in ms to wait for a writer batch to fill up before sending              |
+| `writer_kv_backpressure_max_throttle_ms` | `u64`         | `3000`             | Maximum per-bucket KV backpressure throttle in milliseconds                          |
 | `writer_bucket_no_key_assigner`       | `NoKeyAssigner` | `sticky`           | Bucket assignment strategy for tables without bucket keys: `sticky` or `round_robin` |
 | `writer_dynamic_create_partition_enabled` | `bool`     | `true`             | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PartitionNotExists` |
 | `scanner_remote_log_prefetch_num`     | `usize`         | `4`                | Number of remote log segments to prefetch                                            |
@@ -36,12 +37,19 @@ Complete API reference for the Fluss Rust client.
 | `lookup_max_retries`                  | `i32`           | `i32::MAX`         | Maximum number of times a lookup is resent after a retriable error. Waiting for a bucket's leader is not a retry, so this is not a lookup timeout |
 | `lookup_retry_backoff_ms`             | `u64`           | `100`              | Initial delay in ms before a lookup that failed with a retriable error is resent, doubling with each retry of that lookup; also before a bucket without a known leader is refreshed again, doubling with each refresh of that bucket and shared by its lookups. ±20% jitter; `0` resends and refreshes immediately |
 | `lookup_retry_max_backoff_ms`         | `u64`           | `1000`             | Cap in ms for the lookup retry delay and the refresh delay of a bucket without a known leader, applied before jitter; must be >= `lookup_retry_backoff_ms` |
-| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, API negotiation and SASL authentication |
+| `connect_timeout_ms`                  | `u64`           | `15000`            | Connection establishment timeout in milliseconds, including TCP connect, TLS handshake, API negotiation and authentication |
 | `connection_max_idle_time_ms`         | `u64`           | `600000` (10 min)  | Idle cached connections are closed after this many milliseconds, failing the requests still waiting on them with a retriable error; `0` disables closing idle connections |
-| `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default) or `sasl` for SASL auth                                        |
+| `security_protocol`                   | `String`        | `"PLAINTEXT"`      | `PLAINTEXT` (default), `sasl` for SASL auth, or `mTLS` to authenticate with the client certificate. Other values are rejected |
 | `security_sasl_mechanism`             | `String`        | `"PLAIN"`          | SASL mechanism (only `PLAIN` is supported)                                           |
 | `security_sasl_username`              | `String`        | (empty)            | SASL username (required when protocol is `sasl`)                                     |
 | `security_sasl_password`              | `String`        | (empty)            | SASL password (required when protocol is `sasl`)                                     |
+| `security_sasl_authorization_id`       | `Option<String>` | `None`            | SASL/PLAIN effective user; requires a server-side proxy grant. Unset or empty uses the authenticated user |
+| `security_ssl_enabled`                 | `bool`           | `false`           | Connect over TLS. Must match the server listener                                     |
+| `security_ssl_ca_path`                 | `Option<String>` | `None`            | PEM file with the CA certificates that sign the server certificates. Unset uses the system trust store |
+| `security_ssl_certificate_path`        | `Option<String>` | `None`            | PEM file with the client certificate chain, for mTLS. Set together with `security_ssl_key_path` |
+| `security_ssl_key_path`                | `Option<String>` | `None`            | PEM file with one unencrypted PKCS#8 client private key (`BEGIN PRIVATE KEY`), for mTLS |
+| `security_ssl_enabled_protocols`       | `String`         | `"TLSv1.2,TLSv1.3"` | Comma-separated TLS versions the client accepts: `TLSv1.2`, `TLSv1.3` or both     |
+| `security_ssl_endpoint_identification_algorithm` | `String` | `"https"`       | `https` checks that the server certificate is valid for the host name or IP address the client connects to. Empty skips that check; the certificate chain is still verified |
 
 ## `FlussConnection`
 
@@ -156,8 +164,10 @@ series are shared by `AppendWriter` (log tables) and `UpsertWriter` (PK tables).
 | `fn project(self, indices: &[usize]) -> Result<Self>`                       | Project columns by index                |
 | `fn project_by_name(self, names: &[&str]) -> Result<Self>`                  | Project columns by name                 |
 | `fn limit(self, n: i32) -> Result<Self>`                                    | Set a row limit (enables `create_bucket_batch_scanner`; rejected by log scanners) |
+| `fn filter(self, predicate: Predicate) -> Result<Self>`                     | Push a predicate down to log scanners; whole batches are pruned by statistics, and returned batches can still hold non-matching rows (see [Filter Pushdown](example/filter-pushdown.md); rejected by `create_bucket_batch_scanner`) |
 | `fn create_log_scanner(self) -> Result<LogScanner>`                         | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `ChangeType`) |
 | `fn create_record_batch_log_scanner(self) -> Result<RecordBatchLogScanner>` | Create an Arrow batch-based log scanner (log tables only — no per-record change types) |
+| `async fn create_bounded_log_reader(self, ranges: Vec<BoundedLogReadRange>) -> Result<RecordBatchLogReader>` | Read frozen ranges of an append log or a primary-key changelog. Use `ScanBatch::change_types` for CDC. |
 | `fn create_bucket_batch_scanner(self, bucket: TableBucket) -> Result<LimitBatchScanner>` | Bounded scan of one bucket (requires `limit`; runs on first `next_batch`) |
 
 ## `LogScanner`
@@ -313,10 +323,26 @@ Unlike `RecordBatchLogScanner` which polls indefinitely, this reader stops autom
 |-------------------------------------------------------------------------------------------------------------|----------------------------------------------------------|
 | `async fn new_until_latest(scanner: RecordBatchLogScanner, admin: &FlussAdmin) -> Result<Self>`              | Read until the latest offsets at time of creation         |
 | `fn new_until_offsets(scanner: RecordBatchLogScanner, stopping_offsets: HashMap<TableBucket, i64>) -> Result<Self>` | Read until custom stopping offsets per bucket             |
+| `async fn new_from_ranges(scanner: RecordBatchLogScanner, ranges: Vec<BoundedLogReadRange>) -> Result<Self>` | Subscribe and read explicit per-bucket offset ranges |
+| `async fn new_between_timestamps(scanner: RecordBatchLogScanner, admin: &FlussAdmin, buckets: &[TableBucket], starting_timestamp_ms: i64, stopping_timestamp_ms: i64) -> Result<Self>` | Resolve and read a timestamp range per bucket |
 | `async fn next_batch(&mut self) -> Result<Option<ScanBatch>>`                                                | Get the next batch with bucket/offset metadata, or `None` when all buckets caught up |
+| `async fn next_batch_with_timeout(&mut self, timeout: Duration) -> Result<RecordBatchReadOutcome>`           | Get a batch, timeout, or completion without exhausting the reader |
 | `async fn collect_all_batches(&mut self) -> Result<Vec<ScanBatch>>`                                          | Drain all batches (with metadata) until stopping offsets are satisfied |
+| `async fn collect_all_batches_with_timeout(&mut self, timeout: Duration) -> Result<BoundedCollectOutcome>`   | Drain batches using one whole-operation timeout budget |
 | `fn schema(&self) -> SchemaRef`                                                                              | Arrow schema for produced batches                        |
 | `fn to_record_batch_reader(self, handle: tokio::runtime::Handle) -> SyncRecordBatchLogReader`                | Sync adapter implementing `arrow::RecordBatchReader` (see below) |
+
+`new_from_ranges` requires a scanner without existing subscriptions. It validates table identity,
+partition mode, duplicate and out-of-range bucket ids, range ordering, and non-negative stopping
+offsets before subscribing. `new_until_offsets` requires one stopping offset for every scanner
+subscription; starting offsets must be non-negative or `EARLIEST_OFFSET`. Timestamp offset lookups
+for independent partitions are issued concurrently.
+
+`collect_all_batches_with_timeout` returns batches collected before the budget expires and sets
+`BoundedCollectOutcome::complete` to indicate whether every stopping offset was reached. Once the
+budget is exhausted, it does not wait for additional scanner data, but it still drains buffered
+batches and observes completion before reporting an incomplete result. An already-complete reader
+therefore returns `complete = true` even with a zero timeout.
 
 ## `SyncRecordBatchLogReader`
 
@@ -334,8 +360,8 @@ thread that belongs to the same runtime** — nested `block_on` panics. Prefer
 `RecordBatchLogReader::next_batch` in async Rust code; use this adapter only at
 sync/FFI boundaries.
 
-Bucket and offset metadata carried by `ScanBatch` is **dropped** here, because
-the Arrow trait contract yields plain `RecordBatch`. If you need offsets or
+Bucket, offset, and change-type metadata carried by `ScanBatch` is **dropped** here, because
+the Arrow trait contract yields plain `RecordBatch`. If you need offsets, change types, or
 bucket identity per batch, use `next_batch` instead.
 
 | Method                                                          | Description                                      |
@@ -387,8 +413,9 @@ existing key emits `-U` then `+U`; the `WAL` mode emits only `+U`.
 | Method                                                                   | Description                       |
 |--------------------------------------------------------------------------|-----------------------------------|
 | `fn count(&self) -> usize`                                               | Number of records                 |
-| `fn is_empty(&self) -> bool`                                             | Whether the result set is empty   |
+| `fn is_empty(&self) -> bool`                                             | True if no bucket returned records or advanced   |
 | `fn records(&self, bucket: &TableBucket) -> &[ScanRecord]`               | Get records for a specific bucket |
+| `fn consumed_up_to_offset(&self, bucket: &TableBucket) -> Option<i64>` | Exclusive offset consumed in this poll; can advance even if the bucket returned no records |
 | `fn records_by_buckets(&self) -> &HashMap<TableBucket, Vec<ScanRecord>>` | Get all records grouped by bucket |
 
 `ScanRecords` also implements `IntoIterator`, so you can iterate over all records directly:
@@ -406,6 +433,7 @@ for record in records {
 | `fn bucket(&self) -> &TableBucket`  | Bucket this batch belongs to      |
 | `fn batch(&self) -> &RecordBatch`   | Arrow RecordBatch data            |
 | `fn base_offset(&self) -> i64`      | First record offset               |
+| `fn change_types(&self) -> Option<&[ChangeType]>` | One change type per CDC row; absent for append-only batches |
 | `fn last_offset(&self) -> i64`      | Last record offset                |
 | `fn commit_timestamp(&self) -> i64` | Commit time in epoch milliseconds |
 | `fn schema_id(&self) -> i32`      | Schema ID from the source log batch |
@@ -476,7 +504,7 @@ close, and lookups left unfinished when the close times out fail with `Error::Lo
 Usage:
 
 ```rust
-// Fire-and-forget (batched)
+// Fire-and-forget (batched), flush() doesn't return the error of a failed write
 writer.append(&row)?;
 writer.flush().await?;
 

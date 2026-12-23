@@ -117,7 +117,11 @@ match writer.append(&row) {
 | `FlussError::StorageException`               | 26   | Transient storage error                   |
 | `FlussError::NotEnoughReplicasAfterAppendException` | 28 | Wrote to server but with low ISR size |
 | `FlussError::NotEnoughReplicasException`     | 29   | Low ISR size at write time                |
-| `FlussError::LeaderNotAvailableException`    | 44   | No leader available for partition         |
+| `FlussError::LeaderNotAvailableException`    | 44   | No leader available for bucket            |
+| `FlussError::NotCoordinatorLeaderException`  | 65   | Coordinator is not the leader             |
+| `FlussError::DiskWriteLocked`                | 70   | Data disk reached the write limit         |
+| `FlussError::StorageBackpressureException`   | 72   | KV storage engine backpressure            |
+| `FlussError::HistoricalPartitionThrottled`   | 73   | Too many historical partition requests    |
 
 All other `Error` variants (e.g. `RowConvertError`, `IllegalArgument`, `UnsupportedOperation`) always return `false` from `is_retriable()`.
 
@@ -221,8 +225,7 @@ position, which may be inside a batch. `next_offset` is present only when the cl
 confirm the batch boundary ahead of the scan position. Schema lookup failures and I/O errors
 on downloaded log files follow the fetch error path.
 
-For migration guidance for existing `Error` matches, see the
-[Rust upgrade notes](https://clients.fluss.apache.org/user-guide/rust/upgrade-notes).
+See [Upgrade Notes](upgrade-notes.md) for changes to existing `Error` matches.
 
 ```rust
 use fluss::error::Error;

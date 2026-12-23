@@ -34,7 +34,6 @@ header:
     - 'DISCLAIMER'
     - 'fluss-rust/bindings/python/fluss/py.typed'
     - 'fluss-rust/**/mix.lock'
-    - 'fluss-rust/website/**'
     - '**/*.md'
     - 'fluss-rust/**/DEPENDENCIES.*.tsv'
     - 'fluss-rust/**/*.env'
