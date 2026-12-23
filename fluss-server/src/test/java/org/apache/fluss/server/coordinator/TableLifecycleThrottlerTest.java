@@ -356,6 +356,102 @@ class TableLifecycleThrottlerTest {
         assertThat(manager.getPendingDropCount()).isZero();
     }
 
+    @Test
+    void testLiveDropsPrioritizedOverResumeDrops() {
+        TableLifecycleThrottler manager = newThrottler();
+
+        // Startup resume drops fill the queue; first resume drop is admitted immediately.
+        manager.submitPartitionDropForResume(83L, 1001L, null);
+        manager.submitPartitionDropForResume(83L, 1002L, null);
+        manager.submitPartitionDropForResume(83L, 1003L, null);
+
+        // Live auto-partition drops arrive while resume backlog is queued.
+        manager.submitPartitionDrop(78L, 2001L, "p2001");
+        manager.submitPartitionDrop(78L, 2002L, "p2002");
+
+        assertThat(eventManager.summaries())
+                .containsExactly("ResumeDropEvent{tableId=83, partitionId=1001}");
+        assertThat(manager.getPendingDropCount()).isEqualTo(4);
+
+        // Once the in-flight resume drop settles, live drops must be admitted ahead of queued
+        // resume drops, preserving FIFO order within each priority lane.
+        manager.onPartitionDropDeferred(new TablePartition(83L, 1001L));
+        assertThat(eventManager.summaries())
+                .containsExactly(
+                        "ResumeDropEvent{tableId=83, partitionId=1001}", "partition:78:2001:p2001");
+
+        manager.onPartitionDropCompleted(new TablePartition(78L, 2001L));
+        assertThat(eventManager.summaries())
+                .containsExactly(
+                        "ResumeDropEvent{tableId=83, partitionId=1001}",
+                        "partition:78:2001:p2001",
+                        "partition:78:2002:p2002");
+
+        manager.onPartitionDropCompleted(new TablePartition(78L, 2002L));
+        assertThat(eventManager.summaries())
+                .containsExactly(
+                        "ResumeDropEvent{tableId=83, partitionId=1001}",
+                        "partition:78:2001:p2001",
+                        "partition:78:2002:p2002",
+                        "ResumeDropEvent{tableId=83, partitionId=1002}");
+
+        manager.onPartitionDropDeferred(new TablePartition(83L, 1002L));
+        assertThat(eventManager.summaries())
+                .containsExactly(
+                        "ResumeDropEvent{tableId=83, partitionId=1001}",
+                        "partition:78:2001:p2001",
+                        "partition:78:2002:p2002",
+                        "ResumeDropEvent{tableId=83, partitionId=1002}",
+                        "ResumeDropEvent{tableId=83, partitionId=1003}");
+        assertThat(manager.getPendingDropCount()).isZero();
+    }
+
+    @Test
+    void testLiveDropPromotesPendingResumeDropWithoutDuplicate() {
+        TableLifecycleThrottler manager = newThrottler();
+
+        manager.submitPartitionDropForResume(83L, 1001L, null);
+        manager.submitPartitionDropForResume(83L, 1002L, null);
+        manager.submitPartitionDropForResume(78L, 2001L, null);
+
+        // Live drop for the same target promotes (78, 2001) ahead of (83, 1002) without duplicate.
+        manager.submitPartitionDrop(78L, 2001L, "p2001");
+        assertThat(manager.getPendingDropCount()).isEqualTo(2);
+
+        manager.onPartitionDropDeferred(new TablePartition(83L, 1001L));
+        assertThat(eventManager.summaries())
+                .containsExactly(
+                        "ResumeDropEvent{tableId=83, partitionId=1001}", "partition:78:2001:p2001");
+
+        manager.onPartitionDropCompleted(new TablePartition(78L, 2001L));
+        assertThat(eventManager.summaries())
+                .containsExactly(
+                        "ResumeDropEvent{tableId=83, partitionId=1001}",
+                        "partition:78:2001:p2001",
+                        "ResumeDropEvent{tableId=83, partitionId=1002}");
+    }
+
+    @Test
+    void testDeferredDropReleasesOnlyMatchingInflightSlot() {
+        TableLifecycleThrottler manager = newThrottler();
+
+        manager.submitTableDrop(10L, false, false, false);
+        manager.submitPartitionDrop(20L, 200L, "p200");
+
+        // Mismatched calls must be no-ops.
+        manager.onTableDropDeferred(99L);
+        manager.onPartitionDropDeferred(new TablePartition(20L, 200L));
+        assertThat(manager.getInflightCount()).isOne();
+        assertThat(manager.getPendingDropCount()).isOne();
+
+        // Matching deferred release immediately admits the next pending drop.
+        manager.onTableDropDeferred(10L);
+        assertThat(eventManager.summaries())
+                .containsExactly("table:10:auto=false:lake=false", "partition:20:200:p200");
+        assertThat(manager.getInflightCount()).isOne();
+        assertThat(manager.getPendingDropCount()).isZero();
+    }
+
     // ------------------------------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------------------------------
