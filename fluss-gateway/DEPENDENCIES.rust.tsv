@@ -156,6 +156,8 @@ openssl-probe@0.2.1	X									X
 ordered-float@5.3.0										X
 parking_lot@0.12.5	X									X
 parking_lot_core@0.9.12	X									X
+parquet-variant@59.2.0	X
+parquet-variant-json@59.2.0	X
 parse-display@0.10.0	X									X
 parse-display-derive@0.10.0	X									X
 paste@1.0.15	X									X

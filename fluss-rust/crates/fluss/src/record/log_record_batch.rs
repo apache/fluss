@@ -19,8 +19,8 @@
 //! `LogRecordBatchFormat` / `DefaultLogRecordBatch`.
 //!
 //! A batch on the wire is `[header][statistics (V1 only)][change types][records
-//! data]`, where the records data is an Arrow IPC payload that is encoded and
-//! decoded in [`super::arrow`]. The versions here (`LOG_MAGIC_VALUE_*`) are
+//! data]` for Arrow; COMPACTED batches encode the change type inside each
+//! length-prefixed row. The versions here (`LOG_MAGIC_VALUE_*`) are
 //! versions of this Fluss framing and are unrelated to the Arrow IPC format
 //! version.
 
@@ -777,8 +777,11 @@ impl LogRecordBatch {
         Ok(header_size + statistics_length as usize)
     }
 
-    /// Reads change types and the Arrow payload without loading file-backed statistics.
-    fn read_records_data(&self, context: &ReadContext) -> Result<(BatchChangeTypes, Bytes)> {
+    /// Decode the payload without loading file-backed statistics.
+    fn decode_record_batch(
+        &self,
+        context: &ReadContext,
+    ) -> Result<(RecordBatch, BatchChangeTypes)> {
         let records_offset = self.records_data_offset()?;
         let size = self.data_len();
         let body_len = size.checked_sub(records_offset).ok_or_else(|| Error::UnexpectedError {
@@ -799,6 +802,14 @@ impl LogRecordBatch {
                 None => Ok(self.data.slice(offset..offset + length)),
             }
         };
+        if let Some(decoder) = &context.compacted {
+            return decoder.decode(
+                &read_range(records_offset, body_len)?,
+                count,
+                self.is_append_only(),
+                &context.row_type_arc(),
+            );
+        }
         let (change_types, arrow_offset) = if self.is_append_only() {
             (
                 BatchChangeTypes::Uniform(ChangeType::AppendOnly),
@@ -827,16 +838,22 @@ impl LogRecordBatch {
             (BatchChangeTypes::PerRecord(changes), records_offset + count)
         };
         let arrow_len = size - arrow_offset;
-        if let Some(file) = &self.file {
+        let projected = if let Some(file) = &self.file {
             let mut source = file.source.lock();
             let start = source.base_offset + file.position + arrow_offset;
-            if let Some(data) = context.read_projected_ipc(arrow_len, |offset, buffer| {
+            context.read_projected_ipc(arrow_len, |offset, buffer| {
                 source.read_at((start + offset) as u64, buffer)
-            })? {
-                return Ok((change_types, data));
-            }
-        }
-        Ok((change_types, read_range(arrow_offset, arrow_len)?))
+            })?
+        } else {
+            None
+        };
+        let data = match projected {
+            Some(data) => data,
+            None => read_range(arrow_offset, arrow_len)?,
+        };
+        let record_batch = context.record_batch(data)?;
+        self.ensure_record_count(record_batch.num_rows())?;
+        Ok((record_batch, change_types))
     }
 
     fn ensure_record_count(&self, arrow_row_count: usize) -> Result<()> {
@@ -853,17 +870,28 @@ impl LogRecordBatch {
     }
 
     pub fn records(&self, read_context: &ReadContext) -> Result<LogRecordIterator> {
+        self.records_with_projection(read_context, None)
+    }
+
+    pub(crate) fn records_with_projection(
+        &self,
+        read_context: &ReadContext,
+        projection: Option<&super::VariantProjection>,
+    ) -> Result<LogRecordIterator> {
         self.ensure_header_complete()?;
         if self.record_count() == 0 {
             self.ensure_empty_record_payload()?;
             return Ok(LogRecordIterator::empty());
         }
         let (record_batch, change_types) = self.decode_record_batch(read_context)?;
-        let arrow_reader = ArrowReader::new_with_fluss_row_type(
-            Arc::new(record_batch),
-            read_context.row_type_arc(),
-            read_context.fluss_row_type().cloned(),
-        )?;
+        let arrow_reader = match projection {
+            Some(plan) => plan.project(&record_batch)?,
+            None => ArrowReader::new_with_fluss_row_type(
+                Arc::new(record_batch),
+                read_context.row_type_arc(),
+                read_context.fluss_row_type().cloned(),
+            )?,
+        };
         let iterator = ArrowLogRecordIterator::new(
             arrow_reader,
             self.base_log_offset(),
@@ -907,16 +935,6 @@ impl LogRecordBatch {
             ));
         }
         Ok(())
-    }
-
-    fn decode_record_batch(
-        &self,
-        read_context: &ReadContext,
-    ) -> Result<(RecordBatch, BatchChangeTypes)> {
-        let (changes, arrow_data) = self.read_records_data(read_context)?;
-        let record_batch = read_context.record_batch(arrow_data)?;
-        self.ensure_record_count(record_batch.num_rows())?;
-        Ok((record_batch, changes))
     }
 }
 

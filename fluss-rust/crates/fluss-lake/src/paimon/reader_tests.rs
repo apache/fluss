@@ -385,6 +385,66 @@ async fn open_counted(
 }
 
 #[tokio::test]
+async fn reads_shredded_variant_snapshot_as_fluss_variant() {
+    use arrow::array::{BinaryArray, StructArray};
+    use fluss::row::{ColumnarRow, DataGetters};
+    use paimon::variant::GenericVariant;
+
+    let (warehouse, catalog) = Warehouse::new().await;
+    let id = Identifier::new("logical", "events");
+    let schema = paimon::spec::Schema::builder()
+        .column("v", PaimonType::Variant(paimon::spec::VariantType::new()))
+        .option("bucket", "-1")
+        .option("file.format", "parquet")
+        .option(
+            "parquet.variant.shreddingSchema",
+            r#"{"type":"ROW","fields":[{"name":"v","type":{"type":"ROW","fields":[{"name":"x","type":"BIGINT"}]}}]}"#,
+        )
+        .build()
+        .unwrap();
+    catalog.create_table(&id, schema, false).await.unwrap();
+    let table = catalog.get_table(&id).await.unwrap();
+    let source = paimon::arrow::build_target_arrow_schema(table.schema().fields()).unwrap();
+    let ArrowType::Struct(fields) = source.field(0).data_type() else {
+        unreachable!()
+    };
+    let json = r#"{"x":42,"y":"residual"}"#;
+    let data = [json, "null", "null"].map(|s| GenericVariant::parse_json(s).unwrap());
+    let column = StructArray::new(
+        fields.clone(),
+        vec![
+            Arc::new(BinaryArray::from_iter_values(
+                data.iter().map(GenericVariant::value),
+            )),
+            Arc::new(BinaryArray::from_iter_values(
+                data.iter().map(GenericVariant::metadata),
+            )),
+        ],
+        Some(vec![true, true, false].into()),
+    );
+    let batch = RecordBatch::try_new(source, vec![Arc::new(column)]).unwrap();
+    let snapshot = commit_batch(&table, batch).await;
+    let target = Schema::builder()
+        .column("v", DataTypes::variant())
+        .build()
+        .unwrap();
+    let info = unpartitioned_info("events", target, 1, HashMap::new());
+    let batches = read(&warehouse.source(&info), &info, snapshot, false)
+        .await
+        .unwrap();
+    let expected = fluss::record::to_arrow_schema(info.row_type()).unwrap();
+    assert_eq!(batches[0].schema(), expected);
+    let batch = concat_batches(&expected, &batches).unwrap();
+    let mut row =
+        ColumnarRow::new(Arc::new(batch), Arc::new(info.row_type().clone()), 0, None).unwrap();
+    assert_eq!(row.get_variant(0).unwrap().to_json().unwrap(), json);
+    row.set_row_id(1);
+    assert!(row.get_variant(0).unwrap().is_null());
+    row.set_row_id(2);
+    assert!(row.is_null_at(0).unwrap());
+}
+
+#[tokio::test]
 async fn mapped_snapshot_reads_external_files_and_keeps_frozen_schema() {
     let (warehouse, catalog) = Warehouse::new().await;
     let schema = || {

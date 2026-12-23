@@ -16,15 +16,13 @@
 // under the License.
 
 use crate::proto::FetchLogResponse;
-use crate::rpc::frame::ReadError;
-
 use crate::rpc::api_key::ApiKey;
-use crate::rpc::frame::WriteError;
+use crate::rpc::api_version::ApiVersion;
+use crate::rpc::frame::{ReadError, WriteError};
 use crate::rpc::message::{ReadType, RequestBody, WriteType};
-use crate::{impl_read_type, impl_write_type, proto};
-use prost::Message;
-
+use crate::{impl_read_type, proto};
 use bytes::{Buf, BufMut};
+use prost::Message;
 
 #[allow(dead_code)]
 const LOG_FETCH_MAX_BYTES: i32 = 16 * 1024 * 1024;
@@ -51,5 +49,32 @@ impl RequestBody for FetchLogRequest {
     const API_KEY: ApiKey = ApiKey::FetchLog;
 }
 
-impl_write_type!(FetchLogRequest);
+impl<W: BufMut> WriteType<W> for FetchLogRequest {
+    fn write(&self, writer: &mut W) -> Result<(), WriteError> {
+        self.inner_request
+            .encode(writer)
+            .map_err(|e| WriteError::TooLarge {
+                size: e.required_capacity(),
+            })
+    }
+
+    fn write_versioned(&self, writer: &mut W, version: ApiVersion) -> Result<(), WriteError> {
+        if version >= ApiVersion(1)
+            || self
+                .inner_request
+                .tables_req
+                .iter()
+                .all(|table| table.variant_field_projections.is_empty())
+        {
+            return self.write(writer);
+        }
+        // v0 needs the complete VARIANT column. Retain the hints for retries on a v1 peer.
+        let mut request = self.inner_request.clone();
+        for table in &mut request.tables_req {
+            table.variant_field_projections.clear();
+        }
+        Self::new(request).write(writer)
+    }
+}
+
 impl_read_type!(FetchLogResponse);

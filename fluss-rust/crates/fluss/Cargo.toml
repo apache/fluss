@@ -46,6 +46,8 @@ kv-snapshot = ["dep:rocksdb"]
 [dependencies]
 arrow = { workspace = true }
 arrow-schema = "59.0.0"
+parquet-variant = "59.0.0"
+parquet-variant-json = "59.0.0"
 bitvec = "1"
 byteorder = "1.5"
 futures = "0.3"
@@ -55,7 +57,7 @@ linked-hash-map = "0.5.6"
 prost = "0.14"
 rand = "0.9.3"
 serde = { workspace = true, features = ["rc"] }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 thiserror = "1.0"
 log = { version = "0.4", features = ["kv_std"] }
 metrics = { workspace = true }

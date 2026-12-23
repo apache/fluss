@@ -23,14 +23,20 @@ use std::collections::HashMap;
 
 mod arrow;
 mod arrow_file;
+mod compacted;
 mod error;
 pub mod kv;
 mod log_record_batch;
+pub(crate) mod shredding;
 mod statistics;
+mod variant;
+pub(crate) mod variant_projection;
+pub(crate) use variant_projection::{ScanColumns, VariantProjection};
 
 pub(crate) use statistics::is_supported_statistics_type;
 
 pub use arrow::*;
+pub(crate) use compacted::{CompactedLogDecoder, CompactedLogEncoder, CompactedLogRows};
 pub(crate) use log_record_batch::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

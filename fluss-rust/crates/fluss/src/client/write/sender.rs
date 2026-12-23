@@ -737,7 +737,7 @@ impl Sender {
         let first_batch = &request_batches.first().unwrap().write_batch;
 
         let request = match first_batch {
-            WriteBatch::ArrowLog(_) => {
+            WriteBatch::ArrowLog(_) | WriteBatch::CompactedLog(_) => {
                 let req = ProduceLogRequest::new(table_id, acks, timeout_ms, request_batches)?;
                 WriteRequest::ProduceLog(req)
             }
@@ -745,10 +745,9 @@ impl Sender {
                 let target_columns = kv_write_batch.target_columns();
                 for batch in request_batches.iter().skip(1) {
                     match &batch.write_batch {
-                        WriteBatch::ArrowLog(_) => {
+                        WriteBatch::ArrowLog(_) | WriteBatch::CompactedLog(_) => {
                             return Err(UnexpectedError {
-                                message: "Expecting KvWriteBatch but found ArrowLogWriteBatch"
-                                    .to_string(),
+                                message: "Expecting a KV batch but found a log batch".to_string(),
                                 source: None,
                             });
                         }

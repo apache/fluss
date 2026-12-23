@@ -932,6 +932,7 @@ impl TableDescriptor {
 pub enum LogFormat {
     ARROW,
     INDEXED,
+    COMPACTED,
 }
 
 impl Display for LogFormat {
@@ -943,6 +944,7 @@ impl Display for LogFormat {
             LogFormat::INDEXED => {
                 write!(f, "INDEXED")?;
             }
+            LogFormat::COMPACTED => f.write_str("COMPACTED")?,
         }
         Ok(())
     }
@@ -953,6 +955,7 @@ impl LogFormat {
         match s.to_uppercase().as_str() {
             "ARROW" => Ok(LogFormat::ARROW),
             "INDEXED" => Ok(LogFormat::INDEXED),
+            "COMPACTED" => Ok(LogFormat::COMPACTED),
             _ => Err(Error::invalid_table(format!("Unknown log format: {s}"))),
         }
     }

@@ -26,7 +26,7 @@ use crate::row::column::ColumnarRow;
 use crate::row::column_vector::TypedColumn;
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
 use crate::row::view::{ArrayView, MapView, RowView};
-use crate::row::{DataGetters, InternalArray, InternalMap};
+use crate::row::{DataGetters, InternalArray, InternalMap, Variant};
 use std::sync::Arc;
 
 /// A slice of an element `TypedColumn` representing one `ARRAY` cell.
@@ -128,6 +128,9 @@ impl DataGetters for ColumnarArray<'_> {
     }
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         self.element.get_bytes(self.absolute_index(pos)?)
+    }
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        self.element.get_variant(self.absolute_index(pos)?)
     }
 
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {

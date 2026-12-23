@@ -39,8 +39,10 @@ use std::sync::Arc;
 
 /// Resolves `ReadContext` per schema version to support schema evolution.
 pub(crate) struct ReadContextResolver {
+    pub(super) variant_projection: Option<crate::record::VariantProjection>,
     /// Schema ID at scanner creation time.
     initial_schema_id: i16,
+    compacted: bool,
     /// ReadContexts keyed by schema_id. Contains both local and remote contexts.
     contexts: RwLock<HashMap<i16, ResolvedContexts>>,
     /// When Some, projection is active and schema is pinned to the initial one.
@@ -76,6 +78,7 @@ impl ReadContextResolver {
         remote_context: Arc<ReadContext>,
         projected_fields: Option<Vec<usize>>,
     ) -> Self {
+        let compacted = local_context.compacted.is_some();
         let mut map = HashMap::new();
         map.insert(
             initial_schema_id,
@@ -86,8 +89,10 @@ impl ReadContextResolver {
         );
         Self {
             initial_schema_id,
+            compacted,
             contexts: RwLock::new(map),
             projected_fields,
+            variant_projection: None,
             schema_getter: None,
             fixed_target: None,
             check_crc: true,
@@ -106,7 +111,7 @@ impl ReadContextResolver {
     }
 
     pub(crate) fn may_prune_remote_file(&self, schema_id: i16) -> bool {
-        if self.fixed_target.is_none() && self.projected_fields.is_none() {
+        if self.compacted || (self.fixed_target.is_none() && self.projected_fields.is_none()) {
             return false;
         }
         // An uncached write schema may omit or add source columns during alignment.
@@ -115,7 +120,7 @@ impl ReadContextResolver {
     }
 
     fn is_server_projected(&self, is_remote: bool) -> bool {
-        !is_remote && self.projected_fields.is_some()
+        !self.compacted && !is_remote && self.projected_fields.is_some()
     }
 
     pub fn with_schema_getter(mut self, schema_getter: Arc<ClientSchemaGetter>) -> Self {
@@ -189,7 +194,6 @@ impl ReadContextResolver {
         }
 
         let source_row_type = schema.row_type();
-        let source_arrow_schema = to_arrow_schema(source_row_type)?;
         let source_row_type_arc = Arc::new(source_row_type.clone());
         let fixed_target = self
             .fixed_target
@@ -213,6 +217,24 @@ impl ReadContextResolver {
             .map(|(_, row_type, _)| row_type.clone())
             .unwrap_or(source_row_type_arc);
 
+        // COMPACTED records always contain the full write-time row, regardless
+        // of whether they came from a TabletServer or a remote log file.
+        if self.compacted {
+            let context = Arc::new(ReadContext::compacted(
+                source_row_type,
+                output_row_type,
+                fixed_target.map(|(_, _, mapping)| mapping),
+            )?);
+            self.contexts.write().insert(
+                schema_id,
+                ResolvedContexts {
+                    local: context.clone(),
+                    remote: context,
+                },
+            );
+            return Ok(());
+        }
+        let source_arrow_schema = to_arrow_schema(source_row_type)?;
         let mut local_context =
             ReadContext::new(source_arrow_schema.clone(), output_row_type.clone(), false)
                 .with_fluss_row_type(output_row_type.clone());
@@ -269,6 +291,70 @@ mod tests {
     use crate::metadata::{DataTypes, Schema};
     use crate::record::{ReadContext, to_arrow_schema};
     use std::sync::Arc;
+
+    #[test]
+    fn compacted_historical_changelog_projects_added_columns_and_inline_change_types() -> Result<()>
+    {
+        use crate::record::{
+            BatchHeaderFields, ChangeType, LogRecordBatch, RECORD_BATCH_HEADER_SIZE,
+            write_batch_header_fields,
+        };
+        use crate::row::DataGetters;
+
+        let source = Schema::builder().column("id", DataTypes::int()).build()?;
+        let target = Schema::builder()
+            .column("id", DataTypes::int())
+            .column("v", DataTypes::variant())
+            .build()?;
+        let fields = vec![1, 0];
+        let output = Arc::new(target.row_type().project(&fields)?);
+        let context = Arc::new(ReadContext::compacted(
+            target.row_type(),
+            output,
+            Some(Arc::from([1, 0])),
+        )?);
+        let resolver = ReadContextResolver::new(1, context.clone(), context, Some(fields))
+            .with_fixed_schema(&target);
+        assert!(resolver.resolve(0, false).is_none());
+        resolver.register_schema(0, &source)?;
+        let context = resolver.resolve(0, false).unwrap();
+        assert!(context.project_fields_in_order().is_none());
+        // The V0 changelog stores an attribute before each row (no Arrow change vector).
+        let mut bytes = vec![0; RECORD_BATCH_HEADER_SIZE];
+        bytes.extend_from_slice(&[3, 0, 0, 0, 2, 0, 10, 3, 0, 0, 0, 3, 0, 20]);
+        write_batch_header_fields(
+            &mut bytes,
+            BatchHeaderFields {
+                base_log_offset: 7,
+                magic: 0,
+                schema_id: 0,
+                writer_id: -1,
+                batch_sequence: -1,
+                record_count: 2,
+                statistics_length: 0,
+            },
+        )?;
+        bytes[crate::record::ATTRIBUTES_OFFSET] = 0;
+        let records = LogRecordBatch::new(bytes.into())
+            .records(&context)?
+            .map(|r| {
+                Ok((
+                    r.offset(),
+                    *r.change_type(),
+                    r.row().is_null_at(0)?,
+                    r.row().get_int(1)?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        assert_eq!(
+            records,
+            [
+                (7, ChangeType::UpdateBefore, true, 10),
+                (8, ChangeType::UpdateAfter, true, 20)
+            ]
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn fixed_schema_captures_projected_target() -> Result<()> {

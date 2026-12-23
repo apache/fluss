@@ -135,6 +135,8 @@ inline DataType scalar_node_to_data_type(const ffi::FfiTypeNode& node) {
             return DataType::String();
         case TypeId::Bytes:
             return DataType::Bytes();
+        case TypeId::Variant:
+            return DataType::Variant();
         case TypeId::Date:
             return DataType::Date();
         case TypeId::Time:
@@ -267,6 +269,14 @@ inline ffi::FfiConfig to_ffi_config(const Configuration& config) {
     ffi_config.lookup_max_retries = config.lookup_max_retries;
     ffi_config.lookup_retry_backoff_ms = config.lookup_retry_backoff_ms;
     ffi_config.lookup_retry_max_backoff_ms = config.lookup_retry_max_backoff_ms;
+    ffi_config.writer_variant_shredding_enabled = config.writer_variant_shredding_enabled;
+    ffi_config.writer_variant_shredding_presence_threshold =
+        config.writer_variant_shredding_presence_threshold;
+    ffi_config.writer_variant_shredding_type_consistency_threshold =
+        config.writer_variant_shredding_type_consistency_threshold;
+    ffi_config.writer_variant_shredding_max_fields = config.writer_variant_shredding_max_fields;
+    ffi_config.writer_variant_shredding_min_sample_size =
+        config.writer_variant_shredding_min_sample_size;
     return ffi_config;
 }
 
