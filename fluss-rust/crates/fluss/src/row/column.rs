@@ -27,7 +27,7 @@ use crate::row::column_vector::{TypedBatch, TypedColumn};
 use crate::row::columnar::{ColumnarArray, ColumnarMap};
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
 use crate::row::view::{ArrayView, MapView, RowView};
-use crate::row::{DataGetters, Decimal, InternalRow};
+use crate::row::{DataGetters, Decimal, InternalRow, Variant};
 use arrow::array::{Array, RecordBatch};
 use std::sync::Arc;
 
@@ -175,6 +175,9 @@ impl DataGetters for ColumnarRow {
     }
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         self.column(pos)?.get_bytes(self.row_id)
+    }
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        self.column(pos)?.get_variant(self.row_id)
     }
 
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {

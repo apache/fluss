@@ -24,6 +24,7 @@ pub mod view;
 
 pub(crate) mod datum;
 mod decimal;
+mod variant;
 
 pub(crate) mod aligned;
 pub mod binary;
@@ -96,6 +97,14 @@ pub trait DataGetters: Send + Sync {
     fn get_timestamp_ltz(&self, pos: usize, precision: u32) -> Result<TimestampLtz>;
     fn get_binary(&self, pos: usize, length: usize) -> Result<&[u8]>;
     fn get_bytes(&self, pos: usize) -> Result<&[u8]>;
+
+    /// Borrows the encoded VARIANT. Check [`Self::is_null_at`] first for SQL NULL;
+    /// JSON null is a non-null value with its own encoding.
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        Err(IllegalArgument {
+            message: format!("get_variant not supported at position {pos}"),
+        })
+    }
 
     fn get_array(&self, pos: usize) -> Result<view::ArrayView<'_>> {
         Err(IllegalArgument {
@@ -293,6 +302,18 @@ impl<'a> DataGetters for GenericRow<'a> {
             Datum::Blob(b) => Ok(b.as_ref()),
             other => Err(IllegalArgument {
                 message: format!("type mismatch at position {pos}: expected Bytes, got {other:?}"),
+            }),
+        }
+    }
+
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        match self.get_value(pos)? {
+            Datum::Variant(v) => Ok(Variant {
+                metadata: v.metadata.as_ref().into(),
+                value: v.value.as_ref().into(),
+            }),
+            _ => Err(IllegalArgument {
+                message: format!("type mismatch at position {pos}: expected VARIANT"),
             }),
         }
     }

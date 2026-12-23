@@ -22,8 +22,8 @@
 use crate::error::Error::IllegalArgument;
 use crate::error::{Error, Result};
 use crate::metadata::{DataType, RowType};
-use crate::row::Decimal;
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz};
+use crate::row::{Decimal, Variant};
 use arrow::array::{
     Array, BinaryArray, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, ListArray, MapArray,
@@ -86,6 +86,11 @@ pub(crate) enum TypedColumn {
     String(StringArray),
     Binary(FixedSizeBinaryArray),
     Bytes(BinaryArray),
+    Variant {
+        array: StructArray,
+        metadata: Arc<BinaryArray>,
+        value: Arc<BinaryArray>,
+    },
     /// Companion `i64` is the Arrow scale, extracted once at build.
     Decimal(Decimal128Array, i64),
     Date(Date32Array),
@@ -210,6 +215,15 @@ impl TypedColumn {
             }
             DataType::Binary(_) => Ok(Self::Binary(downcast(array, "FixedSizeBinaryArray")?)),
             DataType::Bytes(_) => Ok(Self::Bytes(downcast(array, "BinaryArray")?)),
+            DataType::Variant(_) => {
+                let array: StructArray = downcast(array, "StructArray")?;
+                let (metadata, value) = crate::record::variant::storage_indices(array.fields())?;
+                Ok(Self::Variant {
+                    metadata: Arc::new(downcast(array.column(metadata).as_ref(), "BinaryArray")?),
+                    value: Arc::new(downcast(array.column(value).as_ref(), "BinaryArray")?),
+                    array,
+                })
+            }
             DataType::Decimal(_) => {
                 let arr: Decimal128Array = downcast(array, "Decimal128Array")?;
                 let arrow_scale = match arr.data_type() {
@@ -264,6 +278,7 @@ impl TypedColumn {
             Self::String(a) => a,
             Self::Binary(a) => a,
             Self::Bytes(a) => a,
+            Self::Variant { array, .. } => array,
             Self::Decimal(a, _) => a,
             Self::Date(a) => a,
             Self::Time(t) => t.as_array(),
@@ -418,6 +433,31 @@ impl TypedColumn {
             Self::Bytes(a) => Ok(a.value(row_id)),
             _ => Err(self.type_mismatch("BYTES")),
         }
+    }
+
+    pub(crate) fn get_variant(&self, row_id: usize) -> Result<Variant<'_>> {
+        let (metadata, value) = self.variant_buffers(row_id)?;
+        Ok(Variant {
+            metadata: metadata.into(),
+            value: value.into(),
+        })
+    }
+
+    pub(crate) fn variant_buffers(&self, row_id: usize) -> Result<(&[u8], &[u8])> {
+        let Self::Variant {
+            array,
+            metadata,
+            value,
+        } = self
+        else {
+            return Err(self.type_mismatch("VARIANT"));
+        };
+        if array.is_null(row_id) || metadata.is_null(row_id) || value.is_null(row_id) {
+            return Err(IllegalArgument {
+                message: format!("Missing VARIANT data at row {row_id}"),
+            });
+        }
+        Ok((metadata.value(row_id), value.value(row_id)))
     }
 
     pub(crate) fn get_decimal(&self, row_id: usize, precision: u32, scale: u32) -> Result<Decimal> {

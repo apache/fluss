@@ -3560,6 +3560,10 @@ mod array_reader {
         }
         let map_err = |e: fcore::error::Error| e.to_string();
         Ok(match elem_type {
+            DT::Variant(_) => {
+                Datum::Variant(fcore::row::DataGetters::get_variant(arr, element).map_err(map_err)?)
+                    .into_owned()
+            }
             DT::Boolean(_) => Datum::Bool(arr.get_boolean(element).map_err(map_err)?),
             DT::TinyInt(_) => Datum::Int8(arr.get_byte(element).map_err(map_err)?),
             DT::SmallInt(_) => Datum::Int16(arr.get_short(element).map_err(map_err)?),

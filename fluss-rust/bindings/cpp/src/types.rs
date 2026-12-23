@@ -46,6 +46,7 @@ pub const DATA_TYPE_BINARY: i32 = 16;
 pub const DATA_TYPE_ARRAY: i32 = 17;
 pub const DATA_TYPE_MAP: i32 = 18;
 pub const DATA_TYPE_ROW: i32 = 19;
+pub const DATA_TYPE_VARIANT: i32 = 20;
 
 fn ffi_column_to_core_data_type(col: &ffi::FfiColumn) -> Result<DataType> {
     let mut cursor = 0usize;
@@ -128,6 +129,7 @@ fn scalar_to_core(data_type: i32, precision: u32, scale: u32, nullable: bool) ->
         DATA_TYPE_DOUBLE => DataTypes::double(),
         DATA_TYPE_STRING => DataTypes::string(),
         DATA_TYPE_BYTES => DataTypes::bytes(),
+        DATA_TYPE_VARIANT => DataTypes::variant(),
         DATA_TYPE_DATE => DataTypes::date(),
         DATA_TYPE_TIME => DataTypes::time_with_precision(precision),
         DATA_TYPE_TIMESTAMP => DataTypes::timestamp_with_precision(precision),
@@ -217,6 +219,7 @@ pub fn core_data_type_to_ffi(dt: &DataType) -> i32 {
         DataType::Array(_) => DATA_TYPE_ARRAY,
         DataType::Map(_) => DATA_TYPE_MAP,
         DataType::Row(_) => DATA_TYPE_ROW,
+        DataType::Variant(_) => DATA_TYPE_VARIANT,
     }
 }
 
@@ -672,6 +675,10 @@ fn resolve_datum<'a>(
             _ => Datum::String(Cow::Borrowed(cow.as_ref())),
         },
         Datum::Blob(cow) => Datum::Blob(Cow::Borrowed(cow.as_ref())),
+        Datum::Variant(v) => Datum::Variant(fcore::row::Variant {
+            metadata: v.metadata.as_ref().into(),
+            value: v.value.as_ref().into(),
+        }),
         Datum::Decimal(d) => Datum::Decimal(d.clone()),
         Datum::Date(d) => Datum::Date(*d),
         Datum::Time(t) => Datum::Time(*t),
@@ -723,8 +730,8 @@ pub fn field_to_owned_datum(
     if row.is_null_at(field)? {
         return Ok(Datum::Null);
     }
-
     Ok(match col.data_type() {
+        DataType::Variant(_) => Datum::Variant(row.get_variant(field)?).into_owned(),
         fcore::metadata::DataType::Boolean(_) => Datum::Bool(row.get_boolean(field)?),
         fcore::metadata::DataType::TinyInt(_) => Datum::Int8(row.get_byte(field)?),
         fcore::metadata::DataType::SmallInt(_) => Datum::Int16(row.get_short(field)?),

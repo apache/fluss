@@ -81,6 +81,8 @@ pub enum Datum<'a> {
     Map(FlussMap),
     #[display("{0:?}")]
     Row(Box<GenericRow<'a>>),
+    #[display("{0:?}")]
+    Variant(Variant<'a>),
 }
 
 impl Datum<'_> {
@@ -184,6 +186,10 @@ impl<'a> Datum<'a> {
             Datum::Array(a) => Datum::Array(a),
             Datum::Map(m) => Datum::Map(m),
             Datum::Row(boxed) => Datum::Row(Box::new(boxed.into_owned())),
+            Datum::Variant(v) => Datum::Variant(Variant {
+                metadata: Cow::Owned(v.metadata.into_owned()),
+                value: Cow::Owned(v.value.into_owned()),
+            }),
         }
     }
 }
@@ -1090,6 +1096,24 @@ impl Datum<'_> {
                     message: "Builder type mismatch for TimestampLtz".to_string(),
                 });
             }
+            Datum::Variant(v) => {
+                let b = builder
+                    .as_any_mut()
+                    .downcast_mut::<StructBuilder>()
+                    .ok_or_else(|| RowConvertError {
+                        message: "Expected VARIANT StructBuilder".into(),
+                    })?;
+                let (metadata, value) = crate::record::variant::storage_indices(b.fields())?;
+                for (index, bytes) in [(metadata, &v.metadata), (value, &v.value)] {
+                    b.field_builder::<BinaryBuilder>(index)
+                        .ok_or_else(|| RowConvertError {
+                            message: "Expected VARIANT binary child".into(),
+                        })?
+                        .append_value(bytes.as_ref());
+                }
+                b.append(true);
+                return Ok(());
+            }
             Datum::Array(arr) => {
                 return append_fluss_array_to_list_builder(arr, builder, fluss_type, arrow_type);
             }
@@ -1271,6 +1295,15 @@ impl<'a> From<&'a [u8]> for Datum<'a> {
     fn from(bytes: &'a [u8]) -> Datum<'a> {
         Datum::Blob(Blob::from(bytes))
     }
+}
+
+/// A Parquet Variant value. SQL NULL is represented by [`Datum::Null`].
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub struct Variant<'a> {
+    /// The field-name dictionary, including its header.
+    pub metadata: Blob<'a>,
+    /// The encoded value, including its type tag (also for JSON null).
+    pub value: Blob<'a>,
 }
 
 const UNIX_EPOCH_DAY: jiff::civil::Date = jiff::civil::date(1970, 1, 1);

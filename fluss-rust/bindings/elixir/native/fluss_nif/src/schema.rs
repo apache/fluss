@@ -99,6 +99,11 @@ fn from_fluss_type(dt: &metadata::DataType) -> Result<DataType, Error> {
         metadata::DataType::Double(_) => DataType::Double,
         metadata::DataType::String(_) => DataType::String,
         metadata::DataType::Bytes(_) => DataType::Bytes,
+        metadata::DataType::Variant(_) => {
+            return Err(Error::UnsupportedOperation {
+                message: "VARIANT is not supported by the Elixir client".into(),
+            });
+        }
         metadata::DataType::Date(_) => DataType::Date,
         metadata::DataType::Time(_) => DataType::Time,
         metadata::DataType::Timestamp(_) => DataType::Timestamp,

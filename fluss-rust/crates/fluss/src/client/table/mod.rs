@@ -84,6 +84,34 @@ impl<'a> FlussTable<'a> {
         }
     }
 
+    fn check_write_support(&self) -> Result<()> {
+        use crate::metadata::DataType;
+
+        fn contains_variant(ty: &DataType) -> bool {
+            match ty {
+                DataType::Variant(_) => true,
+                DataType::Array(array) => contains_variant(array.get_element_type()),
+                DataType::Map(map) => {
+                    contains_variant(map.key_type()) || contains_variant(map.value_type())
+                }
+                DataType::Row(row) => row.field_types().any(contains_variant),
+                _ => false,
+            }
+        }
+
+        if self
+            .table_info
+            .row_type()
+            .field_types()
+            .any(contains_variant)
+        {
+            return Err(Error::UnsupportedOperation {
+                message: "Writing tables with VARIANT columns is not supported".into(),
+            });
+        }
+        Ok(())
+    }
+
     pub fn new_append(&self) -> Result<TableAppend> {
         if self.has_primary_key {
             return Err(Error::UnsupportedOperation {
@@ -91,6 +119,7 @@ impl<'a> FlussTable<'a> {
                     .to_string(),
             });
         }
+        self.check_write_support()?;
         Ok(TableAppend::new(
             self.table_path.clone(),
             Arc::new(self.table_info.clone()),
@@ -171,6 +200,7 @@ impl<'a> FlussTable<'a> {
             });
         }
 
+        self.check_write_support()?;
         Ok(TableUpsert::new(
             self.table_path.clone(),
             self.table_info.clone(),

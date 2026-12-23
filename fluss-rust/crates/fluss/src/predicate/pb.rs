@@ -82,7 +82,7 @@ fn literal_type_code(field: &DataField) -> Result<i32> {
         DataType::TimestampLTz(_) => 13,
         DataType::Binary(_) => 14,
         DataType::Bytes(_) => 15,
-        DataType::Array(_) | DataType::Map(_) | DataType::Row(_) => {
+        DataType::Array(_) | DataType::Map(_) | DataType::Row(_) | DataType::Variant(_) => {
             return Err(unsupported_column(field));
         }
     })
@@ -220,7 +220,7 @@ fn to_pb_literal(field: &DataField, literal: &Literal) -> Result<PbLiteralValue>
             }
             _ => return Err(mismatch(field, literal)),
         },
-        DataType::Array(_) | DataType::Map(_) | DataType::Row(_) => {
+        DataType::Array(_) | DataType::Map(_) | DataType::Row(_) | DataType::Variant(_) => {
             return Err(unsupported_column(field));
         }
     }

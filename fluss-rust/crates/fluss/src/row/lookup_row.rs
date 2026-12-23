@@ -121,6 +121,9 @@ impl<'a> DataGetters for LookupRow<'a> {
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         delegate!(self, get_bytes, pos)
     }
+    fn get_variant(&self, pos: usize) -> Result<crate::row::Variant<'_>> {
+        delegate!(self, get_variant, pos)
+    }
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {
         delegate!(self, get_array, pos)
     }

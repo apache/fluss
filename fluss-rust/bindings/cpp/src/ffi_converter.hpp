@@ -135,6 +135,8 @@ inline DataType scalar_node_to_data_type(const ffi::FfiTypeNode& node) {
             return DataType::String();
         case TypeId::Bytes:
             return DataType::Bytes();
+        case TypeId::Variant:
+            return DataType::Variant();
         case TypeId::Date:
             return DataType::Date();
         case TypeId::Time:

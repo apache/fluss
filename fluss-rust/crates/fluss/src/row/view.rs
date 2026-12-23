@@ -30,7 +30,7 @@ use crate::row::column::ColumnarRow;
 use crate::row::column_vector::{TimeColumn, TimestampColumn, TypedColumn};
 use crate::row::columnar::{ColumnarArray, ColumnarMap};
 use crate::row::datum::{Date, Time, TimestampLtz, TimestampNtz, internal_row_to_owned_generic};
-use crate::row::{DataGetters, GenericRow, InternalArray, InternalMap, InternalRow};
+use crate::row::{DataGetters, GenericRow, InternalArray, InternalMap, InternalRow, Variant};
 use arrow::array::Array;
 use arrow::datatypes::DataType as ArrowDataType;
 
@@ -121,6 +121,9 @@ impl DataGetters for ArrayView<'_> {
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         delegate_array_view!(DataGetters, self.get_bytes(pos))
     }
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        delegate_array_view!(DataGetters, self.get_variant(pos))
+    }
 
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {
         delegate_array_view!(DataGetters, self.get_array(pos))
@@ -194,6 +197,7 @@ fn fluss_type_of(col: &TypedColumn) -> Result<DataType> {
         TypedColumn::Double(_) => DataTypes::double(),
         TypedColumn::String(_) => DataTypes::string(),
         TypedColumn::Bytes(_) => DataTypes::bytes(),
+        TypedColumn::Variant { .. } => DataTypes::variant(),
         TypedColumn::Binary(a) => DataTypes::binary(a.value_length() as usize),
         TypedColumn::Decimal(a, _) => {
             let (p, s) = match a.data_type() {
@@ -292,6 +296,7 @@ fn write_view_elements_into(
                 writer.write_binary_bytes(i, view.get_binary(i, t.length())?);
             }
             DataType::Bytes(_) => writer.write_binary_bytes(i, view.get_bytes(i)?),
+            DataType::Variant(_) => writer.write_binary_bytes(i, &view.get_variant(i)?.to_bytes()?),
             DataType::Decimal(d) => {
                 let dec = view.get_decimal(i, d.precision() as usize, d.scale() as usize)?;
                 writer.write_decimal(i, &dec, d.precision());
@@ -435,6 +440,9 @@ impl DataGetters for RowView<'_> {
     }
     fn get_bytes(&self, pos: usize) -> Result<&[u8]> {
         delegate_row_view!(DataGetters, self.get_bytes(pos))
+    }
+    fn get_variant(&self, pos: usize) -> Result<Variant<'_>> {
+        delegate_row_view!(DataGetters, self.get_variant(pos))
     }
 
     fn get_array(&self, pos: usize) -> Result<ArrayView<'_>> {
@@ -581,6 +589,28 @@ mod tests {
         assert_eq!(dispatched.size(), 2);
         assert_eq!(dispatched.key_array().get_string(0).unwrap(), "x");
         assert_eq!(dispatched.value_array().get_int(1).unwrap(), 200);
+    }
+
+    #[test]
+    fn materializes_an_array_of_rows_with_variant() -> Result<()> {
+        let element = DataTypes::row(vec![DataTypes::field("v", DataTypes::variant())]);
+        let mut array = FlussArrayWriter::new(1, &element);
+        let value = Variant::new(&[17, 1, 0, 1, b'x'], &[2, 1, 0, 0, 2, 12, 42])?;
+        array.write_row(0, &GenericRow::from_data(vec![value.clone()]))?;
+        let row_type = Arc::new(RowType::with_data_types(vec![DataTypes::array(
+            element.clone(),
+        )]));
+        let mut builder = crate::record::RowAppendRecordBatchBuilder::new(&row_type)?;
+        builder.append(&GenericRow::from_data(vec![Datum::Array(
+            array.complete()?,
+        )]))?;
+        let row = ColumnarRow::new(builder.build_arrow_record_batch()?, row_type, 0, None)?;
+        let binary = row.get_array(0)?.try_into_binary()?;
+        let DataType::Row(fields) = element else {
+            unreachable!()
+        };
+        assert_eq!(binary.get_row(0, &fields)?.get_variant(0)?, value);
+        Ok(())
     }
 
     #[test]

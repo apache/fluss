@@ -46,6 +46,8 @@ kv-snapshot = ["dep:rocksdb"]
 [dependencies]
 arrow = { workspace = true }
 arrow-schema = "59.0.0"
+parquet-variant = "59.0.0"
+parquet-variant-json = "59.0.0"
 bitvec = "1"
 byteorder = "1.5"
 futures = "0.3"

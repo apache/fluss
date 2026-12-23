@@ -27,6 +27,7 @@ mod error;
 pub mod kv;
 mod log_record_batch;
 mod statistics;
+pub(crate) mod variant;
 
 pub(crate) use statistics::is_supported_statistics_type;
 
