@@ -1,0 +1,400 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.lake.delta;
+
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.TableAlreadyExistException;
+import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
+import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
+import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableChange;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.types.DataTypes;
+
+import io.delta.kernel.Snapshot;
+import io.delta.kernel.TableManager;
+import io.delta.kernel.engine.Engine;
+import io.delta.kernel.utils.CloseableIterable;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+
+import java.io.File;
+import java.util.Arrays;
+import java.util.Collections;
+
+import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.BUCKET_NUM;
+import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.creatingFlussTable;
+import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.logTableDescriptor;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Tests for {@link DeltaLakeCatalog}. */
+class DeltaLakeCatalogTest {
+
+    private @TempDir File tempWarehouseDir;
+    private Configuration configuration;
+    private Engine engine;
+
+    @BeforeEach
+    void beforeEach() {
+        configuration = new Configuration();
+        configuration.setString(DeltaConfig.WAREHOUSE, tempWarehouseDir.toString());
+        engine = DeltaConfig.createEngine(configuration);
+    }
+
+    @Test
+    void testCreateTable() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "create");
+        TableDescriptor base = logTableDescriptor(false);
+        // a custom property without the delta. prefix is mirrored like the Fluss options
+        TableDescriptor descriptor =
+                base.withProperties(
+                        base.getProperties(), Collections.singletonMap("owner", "fluss-team"));
+
+        catalog.createTable(tablePath, descriptor, new TestingLakeCatalogContext());
+        Snapshot snapshot =
+                TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                        .build(engine);
+        assertThat(snapshot.getVersion()).isEqualTo(0L);
+        assertThat(snapshot.getSchema().fieldNames()).containsExactly("a", "b", "c", "tags", "ts");
+        assertThat(snapshot.getProtocol().getWriterFeatures()).contains("domainMetadata");
+        // Fluss properties are mirrored with the fluss. prefix, like Paimon and Iceberg do
+        assertThat(snapshot.getTableProperties())
+                .containsEntry("fluss." + ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true")
+                .containsEntry("fluss.owner", "fluss-team")
+                .doesNotContainKeys(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "owner");
+
+        // creating the same table again is a no-op
+        catalog.createTable(tablePath, descriptor, new TestingLakeCatalogContext());
+        assertThat(
+                        TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                                .build(engine)
+                                .getVersion())
+                .isEqualTo(0L);
+
+        // but a different schema at the same path fails
+        TableDescriptor otherSchema =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("x", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath, otherSchema, new TestingLakeCatalogContext()))
+                .isInstanceOf(TableAlreadyExistException.class);
+    }
+
+    @Test
+    void testCreateUnsupportedTables() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+
+        TableDescriptor pkTable =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("a", DataTypes.INT())
+                                        .primaryKey("a")
+                                        .build())
+                        .distributedBy(1)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "pk"),
+                                        pkTable,
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("primary key");
+
+        TableDescriptor bytesPartition =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("a", DataTypes.INT())
+                                        .column("p", DataTypes.BYTES())
+                                        .build())
+                        .partitionedBy("p")
+                        .distributedBy(1)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "bytes_partition"),
+                                        bytesPartition,
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("doesn't support partition key 'p' of type BYTES");
+
+        TableDescriptor timeColumn =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("t", DataTypes.TIME()).build())
+                        .distributedBy(1)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "time"),
+                                        timeColumn,
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("TIME");
+
+        TableDescriptor autoCompaction =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION, true)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "auto_compaction"),
+                                        autoCompaction,
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key());
+    }
+
+    @Test
+    void testCreateTableOnExistingTableWithoutDomainMetadata() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "no_domain_metadata");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .build();
+        TableManager.buildCreateTableTransaction(
+                        DeltaConfig.tablePath(configuration, tablePath),
+                        FlussDataTypeToDeltaDataType.toDeltaSchema(
+                                descriptor.getSchema().getRowType()),
+                        "external")
+                .build(engine)
+                .commit(engine, CloseableIterable.emptyIterable());
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath, descriptor, new TestingLakeCatalogContext()))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("domainMetadata");
+    }
+
+    @Test
+    void testCreateFlussTableReusesEmptyTable() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "create_retry");
+        TableDescriptor descriptor = logTableDescriptor(false);
+
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+        // a retry finds the empty table left by the first attempt
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+        assertThat(
+                        TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                                .build(engine)
+                                .getVersion())
+                .isEqualTo(0L);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "delta.columnMapping.mode, name",
+        "delta.columnMapping.mode, id",
+        "delta.enableIcebergCompatV2, true"
+    })
+    void testCreateTableRejectsColumnMapping(String key, String value) {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "column_mapping");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .customProperty(key, value)
+                        .build();
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath, descriptor, new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("column mapping");
+        assertThat(new File(DeltaConfig.tablePath(configuration, tablePath))).doesNotExist();
+    }
+
+    @Test
+    void testAlterTableProperties() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "alter_properties");
+        catalog.createTable(tablePath, logTableDescriptor(false), new TestingLakeCatalogContext());
+
+        String freshnessKey = "fluss." + ConfigOptions.TABLE_DATALAKE_FRESHNESS.key();
+        String enabledKey = "fluss." + ConfigOptions.TABLE_DATALAKE_ENABLED.key();
+
+        // Fluss-side options are mirrored as fluss.* in one metadata-only commit, a key set and
+        // reset in the same request is not written
+        catalog.alterTable(
+                tablePath,
+                Arrays.asList(
+                        TableChange.set(ConfigOptions.TABLE_DATALAKE_FRESHNESS.key(), "1min"),
+                        TableChange.reset(ConfigOptions.TABLE_DATALAKE_FRESHNESS.key()),
+                        TableChange.set(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "false"),
+                        TableChange.set("owner", "fluss-team")),
+                new TestingLakeCatalogContext());
+        Snapshot snapshot =
+                TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                        .build(engine);
+        assertThat(snapshot.getVersion()).isEqualTo(1L);
+        assertThat(snapshot.getTableProperties())
+                .containsEntry(enabledKey, "false")
+                .containsEntry("fluss.owner", "fluss-team")
+                .doesNotContainKey(freshnessKey);
+        // the metadata-only commit keeps the table feature the committer relies on
+        assertThat(snapshot.getProtocol().getWriterFeatures()).contains("domainMetadata");
+
+        // reset removes the mirrored property, a set after reset keeps the last value
+        catalog.alterTable(
+                tablePath,
+                Arrays.asList(
+                        TableChange.reset("owner"),
+                        TableChange.reset(ConfigOptions.TABLE_DATALAKE_FRESHNESS.key()),
+                        TableChange.set(ConfigOptions.TABLE_DATALAKE_FRESHNESS.key(), "3min")),
+                new TestingLakeCatalogContext());
+        snapshot =
+                TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                        .build(engine);
+        assertThat(snapshot.getVersion()).isEqualTo(2L);
+        assertThat(snapshot.getTableProperties())
+                .containsEntry(freshnessKey, "3min")
+                .containsEntry(enabledKey, "false")
+                .doesNotContainKey("fluss.owner");
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        TablePath.of("fluss", "missing"),
+                                        Collections.singletonList(
+                                                TableChange.set(
+                                                        ConfigOptions.TABLE_DATALAKE_FRESHNESS
+                                                                .key(),
+                                                        "1min")),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(TableNotExistException.class);
+    }
+
+    @Test
+    void testAlterTableDeltaProperties() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "alter_delta_properties");
+        String retentionKey = "delta.logRetentionDuration";
+        String retention = "interval 7 days";
+        catalog.createTable(
+                tablePath,
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .customProperty(retentionKey, retention)
+                        .build(),
+                new TestingLakeCatalogContext());
+
+        // replayed when datalake is enabled together with a property createTable already applied,
+        // nothing to mirror so no commit is made
+        catalog.alterTable(
+                tablePath,
+                Arrays.asList(
+                        TableChange.set(retentionKey, retention),
+                        TableChange.reset("delta.checkpointInterval")),
+                new TestingLakeCatalogContext());
+        assertThat(
+                        TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                                .build(engine)
+                                .getVersion())
+                .isEqualTo(0L);
+
+        for (TableChange change :
+                Arrays.asList(
+                        TableChange.set(retentionKey, "interval 8 days"),
+                        TableChange.reset(retentionKey),
+                        TableChange.set("delta.checkpointInterval", "5"))) {
+            assertThatThrownBy(
+                            () ->
+                                    catalog.alterTable(
+                                            tablePath,
+                                            Collections.singletonList(change),
+                                            new TestingLakeCatalogContext()))
+                    .isInstanceOf(InvalidAlterTableException.class)
+                    .hasMessageContaining("delta.");
+        }
+    }
+
+    @Test
+    void testAlterTableRejectsUnsupportedChanges() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "alter_unsupported");
+        catalog.createTable(tablePath, logTableDescriptor(false), new TestingLakeCatalogContext());
+
+        for (TableChange change :
+                Arrays.asList(
+                        TableChange.addColumn(
+                                "d", DataTypes.INT(), null, TableChange.ColumnPosition.last()),
+                        TableChange.dropColumn("a"),
+                        TableChange.set(ConfigOptions.TABLE_DATALAKE_TABLE_NAME.key(), "other"),
+                        TableChange.reset(ConfigOptions.TABLE_DATALAKE_DATABASE_NAME.key()),
+                        TableChange.set(
+                                ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "TRUE"))) {
+            assertThatThrownBy(
+                            () ->
+                                    catalog.alterTable(
+                                            tablePath,
+                                            Collections.singletonList(change),
+                                            new TestingLakeCatalogContext()))
+                    .isInstanceOf(InvalidAlterTableException.class);
+        }
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        tablePath,
+                                        Collections.singletonList(
+                                                TableChange.modifyBucketCount(BUCKET_NUM + 1)),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(UnsupportedOperationException.class);
+
+        // disabling auto-compaction is accepted and mirrored like any other Fluss option
+        catalog.alterTable(
+                tablePath,
+                Collections.singletonList(
+                        TableChange.set(
+                                ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "false")),
+                new TestingLakeCatalogContext());
+        assertThat(
+                        TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                                .build(engine)
+                                .getTableProperties())
+                .containsEntry(
+                        "fluss." + ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "false");
+    }
+}

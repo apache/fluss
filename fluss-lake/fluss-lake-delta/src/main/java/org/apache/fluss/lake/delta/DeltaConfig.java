@@ -1,0 +1,70 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one or more
+ * contributor license agreements.  See the NOTICE file distributed with
+ * this work for additional information regarding copyright ownership.
+ * The ASF licenses this file to You under the Apache License, Version 2.0
+ * (the "License"); you may not use this file except in compliance with
+ * the License.  You may obtain a copy of the License at
+ *
+ *    http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+package org.apache.fluss.lake.delta;
+
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.metadata.TablePath;
+
+import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.engine.Engine;
+
+import java.util.Map;
+
+/**
+ * Options of the Delta Lake storage.
+ *
+ * <p>The options come from the {@code datalake.delta.*} cluster options with the prefix removed.
+ * {@code warehouse} is required. All options are also passed to the Hadoop configuration of the
+ * Delta Kernel engine, so file system options such as {@code fs.s3a.endpoint} can be set the same
+ * way.
+ */
+public class DeltaConfig {
+
+    /** The root path that holds one directory per Delta table: {@code warehouse/db/table}. */
+    public static final String WAREHOUSE = "warehouse";
+
+    /** The engine name recorded in the {@code commitInfo} of every Delta commit. */
+    public static final String ENGINE_INFO = "Apache-Fluss";
+
+    /** The Delta domain that keeps the snapshot properties of the latest Fluss tiering commit. */
+    public static final String FLUSS_DOMAIN = "fluss.tiering";
+
+    private DeltaConfig() {}
+
+    /** Returns the path of the Delta table for the given Fluss table. */
+    public static String tablePath(Configuration options, TablePath tablePath) {
+        String warehouse = options.toMap().get(WAREHOUSE);
+        if (warehouse == null) {
+            throw new IllegalArgumentException("Missing required option " + WAREHOUSE);
+        }
+        while (warehouse.endsWith("/")) {
+            warehouse = warehouse.substring(0, warehouse.length() - 1);
+        }
+        return warehouse + "/" + tablePath.getDatabaseName() + "/" + tablePath.getTableName();
+    }
+
+    /** Creates a Delta Kernel engine backed by Hadoop file systems. */
+    public static Engine createEngine(Configuration options) {
+        org.apache.hadoop.conf.Configuration hadoopConf =
+                new org.apache.hadoop.conf.Configuration();
+        for (Map.Entry<String, String> entry : options.toMap().entrySet()) {
+            hadoopConf.set(entry.getKey(), entry.getValue());
+        }
+        return DefaultEngine.create(hadoopConf);
+    }
+}
