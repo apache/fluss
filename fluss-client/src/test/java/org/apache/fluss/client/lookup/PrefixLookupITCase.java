@@ -277,10 +277,13 @@ class PrefixLookupITCase {
                                         + "[b, c] in order.",
                                 table.getTableInfo().getTablePath(), columns);
             }
-            assertThatThrownBy(
-                            () -> table.newLookup().lookupBy("a", "b", "c", "d").createLookuper())
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("Please use primary key lookup");
+            // The full primary key in any order is a primary key lookup, not a prefix lookup.
+            for (List<String> columns :
+                    Arrays.asList(
+                            Arrays.asList("a", "b", "c", "d"), Arrays.asList("d", "b", "a", "c"))) {
+                assertThat(table.newLookup().lookupBy(columns).createLookuper())
+                        .isInstanceOf(PrimaryKeyLookuper.class);
+            }
         }
     }
 
