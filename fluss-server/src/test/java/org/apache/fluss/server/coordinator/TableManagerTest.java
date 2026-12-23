@@ -460,6 +460,129 @@ class TableManagerTest {
         assertThat(coordinatorContext.getAllReplicasForPartition(tableId, partitionId)).isEmpty();
     }
 
+    @Test
+    void testDeferThrottlerWhenLiveReplicasFinishAndOfflineReplicaRemains() throws Exception {
+        long tableId = zookeeperClient.getTableIdAndIncrement();
+        TableAssignment assignment = createAssignment();
+        zookeeperClient.registerTableAssignment(tableId, assignment);
+        coordinatorContext.registerTable(
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        tableId,
+                        0,
+                        DATA1_TABLE_DESCRIPTOR,
+                        DEFAULT_REMOTE_DATA_DIR,
+                        System.currentTimeMillis(),
+                        System.currentTimeMillis()));
+        tableManager.onCreateNewTable(DATA1_TABLE_PATH, tableId, assignment);
+
+        // Take server 0 offline before deletion starts.
+        int offlineServerId = 0;
+        coordinatorContext.removeLiveTabletServer(offlineServerId);
+
+        // Queue tableId and a second pending drop through the throttler.
+        lifecycleThrottler.submitTableDropForResume(tableId);
+        lifecycleThrottler.submitPartitionDrop(999L, 888L, "p888");
+        assertThat(lifecycleThrottler.getInflightCount()).isOne();
+        assertThat(lifecycleThrottler.getPendingDropCount()).isOne();
+
+        coordinatorContext.queueTableDeletion(Collections.singleton(tableId));
+        tableManager.onDeleteTable(tableId);
+
+        // While live replicas on servers 1 and 2 are still ReplicaDeletionStarted, the throttler
+        // slot stays occupied.
+        assertThat(lifecycleThrottler.getInflightCount()).isOne();
+        assertThat(lifecycleThrottler.getPendingDropCount()).isOne();
+
+        // Mark live replicas as ReplicaDeletionSuccessful; only server 0 remains
+        // ReplicaDeletionIneligible.
+        for (TableBucketReplica replica : getReplicas(tableId, assignment)) {
+            if (replica.getReplica() != offlineServerId) {
+                coordinatorContext.putReplicaState(replica, ReplicaDeletionSuccessful);
+            }
+        }
+        tableManager.resumeDeletions();
+
+        // Throttler slot is immediately released and the queued drop (999, 888) is admitted.
+        assertThat(lifecycleThrottler.getPendingDropCount()).isZero();
+        assertThat(lifecycleThrottler.getInflightCount()).isOne();
+        // Table deletion remains tracked in coordinatorContext so it completes when server 0
+        // returns.
+        assertThat(coordinatorContext.isTableQueuedForDeletion(tableId)).isTrue();
+        zookeeperClient.deleteTableAssignment(tableId);
+    }
+
+    @Test
+    void testDeferThrottlerImmediatelyWhenAllReplicasOnOfflineServers() throws Exception {
+        long tableId = zookeeperClient.getTableIdAndIncrement();
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0)).build();
+        zookeeperClient.registerTableAssignment(tableId, assignment);
+        coordinatorContext.registerTable(
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        tableId,
+                        0,
+                        DATA1_TABLE_DESCRIPTOR,
+                        DEFAULT_REMOTE_DATA_DIR,
+                        System.currentTimeMillis(),
+                        System.currentTimeMillis()));
+        tableManager.onCreateNewTable(DATA1_TABLE_PATH, tableId, assignment);
+
+        // All replicas of this table live on server 0, which goes offline.
+        coordinatorContext.removeLiveTabletServer(0);
+
+        lifecycleThrottler.submitTableDropForResume(tableId);
+        lifecycleThrottler.submitPartitionDrop(999L, 889L, "p889");
+        assertThat(lifecycleThrottler.getPendingDropCount()).isOne();
+
+        coordinatorContext.queueTableDeletion(Collections.singleton(tableId));
+        tableManager.onDeleteTable(tableId);
+
+        // No live RPC can be sent, so onDeleteTable must immediately defer and admit (999, 889).
+        assertThat(lifecycleThrottler.getPendingDropCount()).isZero();
+        assertThat(lifecycleThrottler.getInflightCount()).isOne();
+        zookeeperClient.deleteTableAssignment(tableId);
+    }
+
+    @Test
+    void testDeferThrottlerWhenLastLiveServerDiesMidDeletion() throws Exception {
+        long tableId = zookeeperClient.getTableIdAndIncrement();
+        TableAssignment assignment =
+                TableAssignment.builder().add(0, BucketAssignment.of(0, 1)).build();
+        zookeeperClient.registerTableAssignment(tableId, assignment);
+        coordinatorContext.registerTable(
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        tableId,
+                        0,
+                        DATA1_TABLE_DESCRIPTOR,
+                        DEFAULT_REMOTE_DATA_DIR,
+                        System.currentTimeMillis(),
+                        System.currentTimeMillis()));
+        tableManager.onCreateNewTable(DATA1_TABLE_PATH, tableId, assignment);
+
+        lifecycleThrottler.submitTableDropForResume(tableId);
+        lifecycleThrottler.submitPartitionDrop(999L, 890L, "p890");
+        assertThat(lifecycleThrottler.getPendingDropCount()).isOne();
+
+        coordinatorContext.queueTableDeletion(Collections.singleton(tableId));
+        tableManager.onDeleteTable(tableId);
+
+        // Server 1 completes deletion; server 0 then dies while its replica is still
+        // ReplicaDeletionStarted.
+        coordinatorContext.putReplicaState(
+                new TableBucketReplica(new TableBucket(tableId, 0), 1), ReplicaDeletionSuccessful);
+        coordinatorContext.removeLiveTabletServer(0);
+        tableManager.failReplicaDeletion(0);
+
+        // failReplicaDeletion leaves no active RPCs, so the throttler slot must be released
+        // immediately.
+        assertThat(lifecycleThrottler.getPendingDropCount()).isZero();
+        assertThat(lifecycleThrottler.getInflightCount()).isOne();
+        zookeeperClient.deleteTableAssignment(tableId);
+    }
+
     private TableAssignment createAssignment() {
         return TableAssignment.builder()
                 .add(0, BucketAssignment.of(0, 1, 2))

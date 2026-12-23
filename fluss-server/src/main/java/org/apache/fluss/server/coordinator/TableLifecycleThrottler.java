@@ -94,9 +94,19 @@ public class TableLifecycleThrottler implements AutoCloseable {
 
     private final Lock lock = new ReentrantLock();
 
-    /** Pending drops waiting to be admitted into the coordinator event queue. */
+    /**
+     * Pending live drops (watcher / auto-partition / user-initiated) waiting to be admitted. Live
+     * drops are always prioritized ahead of startup resume drops so historical reconciliation
+     * backlog cannot starve active auto-partition expiration.
+     */
     @GuardedBy("lock")
-    private final Deque<PendingDrop> pendingDrops = new ArrayDeque<>();
+    private final Deque<PendingDrop> pendingLiveDrops = new ArrayDeque<>();
+
+    /**
+     * Pending startup-resume drops waiting to be admitted once {@link #pendingLiveDrops} drains.
+     */
+    @GuardedBy("lock")
+    private final Deque<PendingDrop> pendingResumeDrops = new ArrayDeque<>();
 
     /** The currently in-flight drop, or {@code null} if nothing is in-flight. */
     @GuardedBy("lock")
@@ -201,6 +211,21 @@ public class TableLifecycleThrottler implements AutoCloseable {
      * DeletionSuccessful} state. Releases the in-flight slot and admits the next pending drop.
      */
     public void onPartitionDropCompleted(TablePartition tablePartition) {
+        releaseInflightPartition(tablePartition, false);
+    }
+
+    /**
+     * Called by {@link TableManager} when all live-server deletion RPCs for a partition have
+     * settled and only replicas on offline tablet servers ({@code ReplicaDeletionIneligible})
+     * remain. Releases the in-flight slot immediately so subsequent drops are not blocked waiting
+     * for {@link #inflightTimeoutMs}; the remaining offline replicas will be retried when their
+     * tablet servers come back via {@link TableManager#resumeReplicaDeletion(int)}.
+     */
+    public void onPartitionDropDeferred(TablePartition tablePartition) {
+        releaseInflightPartition(tablePartition, true);
+    }
+
+    private void releaseInflightPartition(TablePartition tablePartition, boolean deferred) {
         PendingDrop next =
                 inLock(
                         lock,
@@ -217,11 +242,23 @@ public class TableLifecycleThrottler implements AutoCloseable {
                                     || p.partitionId != tablePartition.getPartitionId()) {
                                 return null;
                             }
-                            LOG.debug(
-                                    "Partition drop completed: {} after {}ms; pending={}",
-                                    tablePartition,
-                                    clock.milliseconds() - currentInflight.submittedAtMs,
-                                    pendingDrops.size());
+                            long elapsed = clock.milliseconds() - currentInflight.submittedAtMs;
+                            int pendingCount = pendingLiveDrops.size() + pendingResumeDrops.size();
+                            if (deferred) {
+                                LOG.info(
+                                        "Partition drop {} deferred after {}ms because remaining "
+                                                + "replicas are on offline tablet servers; "
+                                                + "releasing throttler slot (pending={}).",
+                                        tablePartition,
+                                        elapsed,
+                                        pendingCount);
+                            } else {
+                                LOG.debug(
+                                        "Partition drop completed: {} after {}ms; pending={}",
+                                        tablePartition,
+                                        elapsed,
+                                        pendingCount);
+                            }
                             currentInflight = null;
                             return admitNext();
                         });
@@ -233,6 +270,20 @@ public class TableLifecycleThrottler implements AutoCloseable {
      * DeletionSuccessful} state. Releases the in-flight slot and admits the next pending drop.
      */
     public void onTableDropCompleted(long tableId) {
+        releaseInflightTable(tableId, false);
+    }
+
+    /**
+     * Called by {@link TableManager} when all live-server deletion RPCs for a table have settled
+     * and only replicas on offline tablet servers ({@code ReplicaDeletionIneligible}) remain.
+     * Releases the in-flight slot immediately so subsequent drops are not blocked waiting for
+     * {@link #inflightTimeoutMs}.
+     */
+    public void onTableDropDeferred(long tableId) {
+        releaseInflightTable(tableId, true);
+    }
+
+    private void releaseInflightTable(long tableId, boolean deferred) {
         PendingDrop next =
                 inLock(
                         lock,
@@ -248,11 +299,23 @@ public class TableLifecycleThrottler implements AutoCloseable {
                             if (t.tableId != tableId) {
                                 return null;
                             }
-                            LOG.debug(
-                                    "Table drop completed: tableId={} after {}ms; pending={}",
-                                    tableId,
-                                    clock.milliseconds() - currentInflight.submittedAtMs,
-                                    pendingDrops.size());
+                            long elapsed = clock.milliseconds() - currentInflight.submittedAtMs;
+                            int pendingCount = pendingLiveDrops.size() + pendingResumeDrops.size();
+                            if (deferred) {
+                                LOG.info(
+                                        "Table drop tableId={} deferred after {}ms because "
+                                                + "remaining replicas are on offline tablet "
+                                                + "servers; releasing throttler slot (pending={}).",
+                                        tableId,
+                                        elapsed,
+                                        pendingCount);
+                            } else {
+                                LOG.debug(
+                                        "Table drop completed: tableId={} after {}ms; pending={}",
+                                        tableId,
+                                        elapsed,
+                                        pendingCount);
+                            }
                             currentInflight = null;
                             return admitNext();
                         });
@@ -272,34 +335,43 @@ public class TableLifecycleThrottler implements AutoCloseable {
                         () -> {
                             // Deduplicate: skip if the same target is already in-flight or pending.
                             // This prevents stale resume drops from accumulating when
-                            // resumeDeletions()
-                            // is called while the original watcher-triggered drop is still in
-                            // progress.
-                            if (isDuplicate(drop)) {
-                                LOG.debug("Skipping duplicate drop submission: {}", drop);
+                            // resumeDeletions() is called while the original watcher-triggered
+                            // drop is still in progress. If a live drop arrives for a target
+                            // currently queued only for resume, promote it to the live queue.
+                            if (currentInflight != null
+                                    && currentInflight.drop.hasSameTarget(drop)) {
+                                LOG.debug("Skipping duplicate in-flight drop submission: {}", drop);
                                 return null;
                             }
-                            pendingDrops.add(drop);
+                            if (containsTarget(pendingLiveDrops, drop)) {
+                                LOG.debug("Skipping duplicate pending live drop: {}", drop);
+                                return null;
+                            }
+                            if (drop.isForResume()) {
+                                if (containsTarget(pendingResumeDrops, drop)) {
+                                    LOG.debug("Skipping duplicate pending resume drop: {}", drop);
+                                    return null;
+                                }
+                                pendingResumeDrops.add(drop);
+                            } else {
+                                pendingResumeDrops.removeIf(drop::hasSameTarget);
+                                pendingLiveDrops.add(drop);
+                            }
                             LOG.debug(
-                                    "Submitted drop: {}; pending={} inflight={}",
+                                    "Submitted drop: {}; pendingLive={} pendingResume={} inflight={}",
                                     drop,
-                                    pendingDrops.size(),
+                                    pendingLiveDrops.size(),
+                                    pendingResumeDrops.size(),
                                     currentInflight != null);
                             return admitNext();
                         });
         executeUntilBlocked(toExecute);
     }
 
-    /**
-     * Returns {@code true} if a drop targeting the same table/partition is already tracked. Must be
-     * called under lock.
-     */
+    /** Returns {@code true} if {@code queue} contains a drop targeting the same table/partition. */
     @GuardedBy("lock")
-    private boolean isDuplicate(PendingDrop drop) {
-        if (currentInflight != null && currentInflight.drop.hasSameTarget(drop)) {
-            return true;
-        }
-        for (PendingDrop pending : pendingDrops) {
+    private boolean containsTarget(Deque<PendingDrop> queue, PendingDrop drop) {
+        for (PendingDrop pending : queue) {
             if (pending.hasSameTarget(drop)) {
                 return true;
             }
@@ -308,18 +380,22 @@ public class TableLifecycleThrottler implements AutoCloseable {
     }
 
     /**
-     * If nothing is in-flight, pulls the next pending drop and marks it as in-flight. Must be
-     * called under lock.
+     * If nothing is in-flight, pulls the next pending drop (live drops before startup-resume drops)
+     * and marks it as in-flight. Must be called under lock.
      *
      * @return the drop to execute outside the lock, or {@code null} if nothing was admitted.
      */
     @GuardedBy("lock")
     @Nullable
     private PendingDrop admitNext() {
-        if (currentInflight != null || pendingDrops.isEmpty()) {
+        if (currentInflight != null) {
             return null;
         }
-        PendingDrop next = pendingDrops.poll();
+        PendingDrop next =
+                !pendingLiveDrops.isEmpty() ? pendingLiveDrops.poll() : pendingResumeDrops.poll();
+        if (next == null) {
+            return null;
+        }
         currentInflight = new InflightDrop(next, clock.milliseconds());
         return next;
     }
@@ -390,7 +466,7 @@ public class TableLifecycleThrottler implements AutoCloseable {
 
     @VisibleForTesting
     int getPendingDropCount() {
-        return inLock(lock, pendingDrops::size);
+        return inLock(lock, () -> pendingLiveDrops.size() + pendingResumeDrops.size());
     }
 
     @Override
@@ -416,6 +492,9 @@ public class TableLifecycleThrottler implements AutoCloseable {
         default boolean isFireAndForget() {
             return false;
         }
+
+        /** Whether this drop was submitted for coordinator-startup resume reconciliation. */
+        boolean isForResume();
 
         /**
          * Returns {@code true} if this drop targets the same table or partition as {@code other}.
@@ -451,6 +530,11 @@ public class TableLifecycleThrottler implements AutoCloseable {
             } else {
                 eventManager.put(new DropPartitionEvent(tableId, partitionId, partitionName));
             }
+        }
+
+        @Override
+        public boolean isForResume() {
+            return forResume;
         }
 
         @Override
@@ -515,6 +599,11 @@ public class TableLifecycleThrottler implements AutoCloseable {
                 eventManager.put(
                         new DropTableEvent(tableId, isAutoPartitionTable, isDataLakeEnabled));
             }
+        }
+
+        @Override
+        public boolean isForResume() {
+            return forResume;
         }
 
         @Override
