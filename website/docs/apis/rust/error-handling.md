@@ -86,12 +86,10 @@ Some errors are transient, where the server may be temporarily unavailable, mid-
 `Error::is_retriable()` is available directly on any `Error` value. `RpcError` is always retriable; `FlussAPIError` delegates to the server error code; all other variants return `false`.
 
 ```rust
-use fluss::error::Error;
-
-match writer.append(&row) {
+match writer.append(&row)?.await {
     Ok(_) => {}
     Err(ref e) if e.is_retriable() => {
-        // Transient failure — safe to retry
+        // A retry may succeed. Deduplicate if the original write took effect.
     }
     Err(e) => {
         // Permanent failure — log and abort
@@ -117,7 +115,11 @@ match writer.append(&row) {
 | `FlussError::StorageException`               | 26   | Transient storage error                   |
 | `FlussError::NotEnoughReplicasAfterAppendException` | 28 | Wrote to server but with low ISR size |
 | `FlussError::NotEnoughReplicasException`     | 29   | Low ISR size at write time                |
-| `FlussError::LeaderNotAvailableException`    | 44   | No leader available for partition         |
+| `FlussError::LeaderNotAvailableException`    | 44   | No leader available for bucket            |
+| `FlussError::NotCoordinatorLeaderException`  | 65   | Coordinator is not the leader             |
+| `FlussError::DiskWriteLocked`                | 70   | Data disk reached the write limit         |
+| `FlussError::StorageBackpressureException`   | 72   | KV storage engine backpressure            |
+| `FlussError::HistoricalPartitionThrottled`   | 73   | Too many historical partition requests    |
 
 All other `Error` variants (e.g. `RowConvertError`, `IllegalArgument`, `UnsupportedOperation`) always return `false` from `is_retriable()`.
 
@@ -222,7 +224,7 @@ confirm the batch boundary ahead of the scan position. Schema lookup failures an
 on downloaded log files follow the fetch error path.
 
 For migration guidance for existing `Error` matches, see the
-[Rust upgrade notes](https://clients.fluss.apache.org/user-guide/rust/upgrade-notes).
+[Rust upgrade notes](./upgrade-notes.md).
 
 ```rust
 use fluss::error::Error;

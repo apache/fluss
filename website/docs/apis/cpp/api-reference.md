@@ -25,6 +25,9 @@ Complete API reference for the Fluss C++ client.
 | `writer_dynamic_batch_size_enabled`   | `bool`        | `true`               | Enable per-table dynamic batch sizing: target grows 10% above 80% fill, shrinks 5% below 50% |
 | `writer_dynamic_batch_size_min`       | `int32_t`     | `262144` (256 KB)    | Lower bound for the dynamic batch size estimator (ignored when disabled)                 |
 | `writer_batch_timeout_ms`             | `int64_t`     | `100`                | Maximum time in ms to wait for a writer batch to fill up before sending                  |
+| `writer_buffer_memory_size`          | `size_t`      | `67108864` (64 MiB) | Shared write-batch memory budget per Connection, across all tables and writers; not a process RSS limit |
+| `writer_buffer_wait_timeout_ms`       | `uint64_t`    | `UINT64_MAX`        | Maximum wait in ms for Rust write-buffer capacity; also provides a shared budget for callback-capacity and buffer waits. `UINT64_MAX` waits indefinitely |
+| `writer_kv_backpressure_max_throttle_ms` | `uint64_t`  | `3000`               | Maximum per-bucket KV backpressure throttle in milliseconds                             |
 | `writer_bucket_no_key_assigner`       | `std::string` | `"sticky"`           | Bucket assignment strategy for tables without bucket keys: `"sticky"` or `"round_robin"` |
 | `writer_dynamic_create_partition_enabled` | `bool`    | `true`               | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PARTITION_NOT_EXISTS` |
 | `scanner_remote_log_prefetch_num`     | `size_t`      | `4`                  | Number of remote log segments to prefetch                                                |
@@ -38,6 +41,8 @@ Complete API reference for the Fluss C++ client.
 | `scanner_log_fetch_max_bytes_for_bucket`| `int32_t`   | `1048576` (1 MB)     | Maximum bytes per fetch response per bucket for LogScanner                               |
 | `scanner_log_check_crc`               | `bool`        | `true`               | Check the CRC of fetched log batches, so a corrupted batch fails the scan. Batches the server projected are not checked |
 | `lookup_queue_size`                   | `size_t`      | `25600`              | Send queue capacity; new lookups wait when it is full. Each bucket also holds up to this many lookups while waiting for a leader; additional lookups for that bucket fail immediately with a buffer exhaustion error |
+| `lookup_max_pending_operations`       | `size_t`      | `25600`              | Maximum asynchronous requests per lookuper not yet returned by `Poll` |
+| `lookup_batch_timeout_ms`             | `uint64_t`    | `100`                | Maximum wait for a lookup batch to fill |
 | `lookup_max_retries`                  | `int32_t`     | `INT32_MAX`          | Maximum number of times a lookup is resent after a retriable error. Waiting for a bucket's leader is not a retry, so this is not a lookup timeout |
 | `lookup_retry_backoff_ms`             | `uint64_t`    | `100`                | Initial delay in ms before a lookup that failed with a retriable error is resent, doubling with each retry of that lookup; also before a bucket without a known leader is refreshed again, doubling with each refresh of that bucket and shared by its lookups. ±20% jitter; `0` resends and refreshes immediately |
 | `lookup_retry_max_backoff_ms`         | `uint64_t`    | `1000`               | Cap in ms for the lookup retry delay and the refresh delay of a bucket without a known leader, applied before jitter; must be >= `lookup_retry_backoff_ms` |
@@ -138,6 +143,7 @@ Complete API reference for the Fluss C++ client.
 | Method                                       | Description             |
 |----------------------------------------------|-------------------------|
 | `CreateWriter(AppendWriter& out) -> Result`  | Create an append writer |
+| `CreateWriter(AppendWriter& out, const WriteCallbackOptions& options) -> Result` | Create with a per-writer callback operation limit |
 
 ## `TableUpsert`
 
@@ -146,6 +152,7 @@ Complete API reference for the Fluss C++ client.
 | `PartialUpdateByIndex(std::vector<size_t> column_indices) -> TableUpsert&`   | Configure partial update by column indices |
 | `PartialUpdateByName(std::vector<std::string> column_names) -> TableUpsert&` | Configure partial update by column names   |
 | `CreateWriter(UpsertWriter& out) -> Result`                                  | Create an upsert writer                    |
+| `CreateWriter(UpsertWriter& out, const WriteCallbackOptions& options) -> Result` | Create with a callback limit shared by upserts and deletes |
 
 ## `TableLookup`
 
@@ -197,8 +204,35 @@ Log and bucket scanners reject an empty projection at creation.
 | `Filter(Predicate predicate) -> TableScan&`                          | Replaces the scan predicate; use `Filter(a.And(b))` to require both conditions. UnionRead returns exact matches; Arrow log scans may return non-matching rows. |
 | `Limit(int32_t row_number) -> TableScan&`                            | Set a positive row limit (enables `CreateBucketBatchScanner`; rejected by log scanners) |
 | `CreateLogScanner(LogScanner& out) -> Result`                        | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `change_type`) |
-| `CreateRecordBatchLogScanner(LogScanner& out) -> Result`             | Create an Arrow RecordBatch-based log scanner (log tables only — no per-record change types) |
+| `CreateRecordBatchLogScanner(RecordBatchLogScanner& out) -> Result`  | Create a strongly typed scanner for an Arrow log table. For a primary-key changelog with per-record change types, use `CreateLogScanner`. |
+| `CreateRecordBatchLogReader(const std::vector<RecordBatchLogReadRange>& ranges, RecordBatchLogReader& out) -> Result` | Create a bounded reader directly from per-bucket offset ranges |
+| `CreateRecordBatchLogReader(Admin& admin, const std::vector<TableBucket>& buckets, const TimestampRange& range, RecordBatchLogReader& out) -> Result` | Resolve a timestamp range per bucket and create a bounded reader |
+| `CreateRecordBatchLogScanner(LogScanner& out) -> Result` | Legacy overload; prefer the strongly typed scanner above. |
 | `CreateBucketBatchScanner(const TableBucket& bucket, BatchScanner& out) -> Result` | Bounded scan of one bucket (requires `Limit`) |
+
+## Filter predicates
+
+Use `Col(name)` to build a predicate. Each `Filter()` call replaces the previous predicate.
+Use `scan.Filter(a.And(b))` to require both conditions, or `scan.Filter(a.Or(b))` to accept either.
+
+| `ColumnRef` method                                      | Description                    |
+|---------------------------------------------------------|--------------------------------|
+| `Equal(value)` / `NotEqual(value)`                      | Equality comparisons           |
+| `LessThan(value)` / `LessOrEqual(value)`                | Less-than comparisons          |
+| `GreaterThan(value)` / `GreaterOrEqual(value)`          | Greater-than comparisons       |
+| `IsNull()` / `IsNotNull()`                              | Null checks                    |
+| `StartsWith(prefix)` / `Contains(infix)` / `EndsWith(suffix)` | String matching          |
+| `In(values)` / `NotIn(values)`                          | Set membership                 |
+
+Booleans, integers, floating-point values, strings, bytes, `Date`, and `Time` convert to
+`PredicateLiteral` directly. Use `PredicateLiteral::Decimal()`,
+`PredicateLiteral::TimestampNtz()`, and `PredicateLiteral::TimestampLtz()` when the Fluss logical
+type must be explicit.
+
+UnionRead returns only matching rows. Arrow log scans skip whole RecordBatches whose statistics prove that they cannot match.
+Returned batches may still contain non-matching rows and must be filtered again by the caller.
+Configure `table.statistics.columns` for referenced columns; batches without usable statistics
+are retained. `CreateBucketBatchScanner()` rejects filters.
 
 ## `AppendWriter`
 
@@ -206,7 +240,11 @@ Log and bucket scanners reject an empty projection at creation.
 |-------------------------------------------------------------|----------------------------------------|
 | `Append(const GenericRow& row) -> Result`                   | Append a row (fire-and-forget)         |
 | `Append(const GenericRow& row, WriteResult& out) -> Result` | Append a row with write acknowledgment |
-| `Flush() -> Result`                                         | Flush all pending writes               |
+| `Append(const GenericRow& row, WriteCallback callback) -> Result` | Append a row with completion notification |
+| `AppendArrowBatch(const std::shared_ptr<arrow::RecordBatch>& batch) -> Result` | Append a batch (fire-and-forget) |
+| `AppendArrowBatch(const std::shared_ptr<arrow::RecordBatch>& batch, WriteResult& out) -> Result` | Append a batch with write acknowledgment |
+| `AppendArrowBatch(const std::shared_ptr<arrow::RecordBatch>& batch, WriteCallback callback) -> Result` | Append a batch with one completion notification |
+| `Flush() -> Result`                                         | Flush all pending writes, without returning the errors of failed writes |
 
 ## `UpsertWriter`
 
@@ -214,9 +252,11 @@ Log and bucket scanners reject an empty projection at creation.
 |-------------------------------------------------------------|-----------------------------------------------|
 | `Upsert(const GenericRow& row) -> Result`                   | Upsert a row (fire-and-forget)                |
 | `Upsert(const GenericRow& row, WriteResult& out) -> Result` | Upsert a row with write acknowledgment        |
+| `Upsert(const GenericRow& row, WriteCallback callback) -> Result` | Upsert a row with completion notification |
 | `Delete(const GenericRow& row) -> Result`                   | Delete a row by primary key (fire-and-forget) |
 | `Delete(const GenericRow& row, WriteResult& out) -> Result` | Delete a row with write acknowledgment        |
-| `Flush() -> Result`                                         | Flush all pending operations                  |
+| `Delete(const GenericRow& row, WriteCallback callback) -> Result` | Delete a row with completion notification |
+| `Flush() -> Result`                                         | Flush all pending operations, without returning the errors of failed ones |
 
 ## `WriteResult`
 
@@ -224,16 +264,158 @@ Log and bucket scanners reject an empty projection at creation.
 |--------------------|---------------------------------------------|
 | `Wait() -> Result` | Wait for server acknowledgment of the write |
 
+## `WriteCallback`
+
+`WriteCallback` is `std::function<void(const WriteCompletion&)>`. Pass a function pointer or a
+lambda to receive the final write outcome without a `WriteResult` handle or a
+call to `Wait()`:
+
+```cpp
+void OnWriteComplete(const fluss::WriteCompletion& completion) {
+    const auto& completed = completion.result;
+    if (!completed.Ok()) {
+        // The record may already have been written. Logging alone is not recovery.
+        std::cerr << "Write failed: " << completed.error_message << '\n';
+    }
+}
+
+auto submitted = writer.Append(row, &OnWriteComplete);
+if (!submitted.Ok()) {
+    // Submission failed; OnWriteComplete will not be called.
+    std::cerr << "Submission failed: " << submitted.error_message << '\n';
+}
+```
+
+The immediate return value reports submission status, not acknowledgment. An
+empty callback is rejected before submission. During normal operation, each
+successfully submitted operation invokes its callback exactly once with its
+final success or failure, subject to the lifetime and shutdown requirements below;
+`AppendArrowBatch` invokes one callback for the batch, not one per row or bucket.
+Submission does not wait for acknowledgment, but may still wait for callback
+capacity and then for Rust writer buffer space under backpressure.
+
+`WriteCompletion` currently contains a `Result result` field. Its reference is valid
+only during the callback; copy the result if application workers need it later.
+
+Callbacks run serially on one process-wide worker in dispatch order, off the I/O
+threads. There is no cross-bucket submission-order guarantee. Late registrations
+are queued when registered, behind callbacks already awaiting dispatch for that
+batch. Keep each callback short and non-blocking. Do not call `Flush()` or `WriteResult::Wait()` inside a
+callback, and do not retry synchronously there. Record the outcome and run any
+retry in application logic outside the callback.
+
+### Write guarantees and recovery
+
+A callback reports the result after the SDK's internal retries, under the configured
+acknowledgment policy. For example, `writer_acks = "0"` does not wait for a server acknowledgment.
+A failed write may already have reached the server. Neither the error nor `IsRetriable()`
+guarantees that resubmission is safe. A new `Append` is a new write even with SDK idempotence.
+To retry, retain the input, capture an operation ID by value, and deduplicate by that ID.
+
+`AppendArrowBatch` can span multiple internal batches and buckets. Success requires all
+of them to succeed. The callback reports the first error in handle order, possibly while
+other batches are still pending. It cannot identify which rows succeeded. Even a submission
+error can follow partial acceptance; in that case there is no callback.
+
+Notifications are held in memory. To recover after a crash, keep a replayable source and
+advance its checkpoint only after flushing and checking the individual write results.
+
+### Callback capacity
+
+```cpp
+fluss::AppendWriter writer;
+fluss::WriteCallbackOptions options;
+options.max_pending_operations = 262144;  // Default, per writer; must be positive.
+auto created = table.NewAppend().CreateWriter(writer, options);
+// CreateWriter(writer) uses the defaults. Check created before using writer.
+// NewUpsert().CreateWriter accepts the same options.
+```
+
+Moving a writer transfers its capacity limit. Writes without callbacks do not use
+callback slots. A rejected submission releases its slot without invoking the callback.
+
+### Sizing callback capacity and write buffers
+
+| Setting | Scope | What it limits |
+| --- | --- | --- |
+| `max_pending_operations` | Writer | Operations waiting for acknowledgment, callback execution or capture cleanup |
+| `writer_buffer_memory_size` | Connection | Write batches shared by all tables and writers, including writes without callbacks |
+
+`Upsert` and `Delete` share a writer's limit. An `AppendArrowBatch` uses one slot regardless
+of row count. The write buffer releases its bytes on batch completion, but the slot stays
+reserved until the callback and its captures finish. Slow callbacks can therefore block new
+submissions even with free buffer space.
+
+Estimate the slot count by multiplying peak operations per second by the measured time in
+seconds from submission to callback completion. Allow room for bursts. Budget separately
+for captured data across all writers and application retry queues. The connection's write
+buffer (64 MiB by default) does not bound process memory.
+
+`writer_buffer_wait_timeout_ms` is a shared budget for both waits: first callback capacity,
+then buffer space. Zero fails fast; the default waits indefinitely. It does not bound
+acknowledgment or callback execution. A capacity rejection returns `CLIENT_ERROR` before
+submission. Other client errors can have different effects, including partial batch writes.
+
+For example, to allow more buffered data across several writers but bound the admission
+wait to five seconds, set these options **before** creating the connection:
+
+```cpp
+fluss::Configuration config;
+config.bootstrap_servers = "127.0.0.1:9123";
+config.writer_buffer_memory_size = 512ULL * 1024 * 1024;
+config.writer_buffer_wait_timeout_ms = 5000;
+config.writer_batch_size = 2 * 1024 * 1024;
+config.writer_dynamic_batch_size_min = 1024 * 1024;
+config.writer_batch_timeout_ms = 100;
+config.writer_request_max_size = 32 * 1024 * 1024;
+fluss::Connection conn;
+Check(fluss::Connection::Create(config, conn));
+```
+
+These are example settings. Eight connections with this configuration have a combined
+4 GiB write-buffer budget, excluding callback captures and other process memory.
+Check memory usage and completion latency under sustained load before raising limits.
+For writes without callbacks the same timeout applies to buffer space alone.
+
+### Execution and lifecycle
+
+Callbacks can start before submission returns. Synchronize access to shared state, serialize
+access to the writer, and never hold a lock needed by the callback during submission.
+Keep the connection and captured references alive through completion. The SDK catches
+exceptions from the callback and does not invoke it again.
+
+Blocking the worker delays all writers. A callback that submits another callback write
+to a full writer fails admission immediately, but can still block on buffer space.
+Hand expensive work and retries to a separate application queue.
+
+To shut down, stop and join submitting threads, then call `Flush()` outside the callback.
+A successful flush waits for this writer's callbacks and capture cleanup, so a callback
+that never returns blocks shutdown. If flushing fails, callbacks may still be pending.
+Drain any work handed to application workers separately. Destroying the writer or connection
+does not drain callbacks.
+
+### Compatibility and operational limits
+
+- If callback worker initialization fails, submission fails before accepting data.
+  A callback cannot flush any writer, including another writer on the same connection.
+- A timeout in application code does not cancel an accepted write or its notification.
+  If copying an error message fails, the callback can receive the error code without text.
+- A function pointer to an overloaded write method needs an explicit signature. For example,
+  `using AppendFn = fluss::Result (fluss::AppendWriter::*)(const fluss::GenericRow&);`
+  selects the fire-and-forget overload in `AppendFn append = &fluss::AppendWriter::Append;`.
+
 ## `Lookuper`
 
-Performs point lookups by primary key. Obtained from `TableLookup::CreateLookuper()`. Each call blocks until its result arrives. Threads can share one `Lookuper`, and their concurrent lookups go out to the server in the same batches.
+Performs point lookups by primary key. Obtained from `TableLookup::CreateLookuper()`. Threads can share one `Lookuper`. Use the blocking overload for a single result, or submit several requests and collect completions with `Poll`.
 
 | Method                                                              |  Description                |
 |---------------------------------------------------------------------|-----------------------------|
 | `Lookup(const GenericRow& pk_row, LookupResult& out) const -> Result` | Lookup a row by primary key |
 | `Lookup(const GenericRow& pk_row, PendingLookup& out) const -> Result` | Start a lookup without blocking; `out` waits for its row |
+| `LookupAsync(const GenericRow& pk_row, uint64_t request_id) const -> Result` | Start a lookup and associate it with an application request ID |
+| `Poll(int64_t timeout_ms, std::vector<LookupCompletion>& out, size_t max_results = 1024) const -> Result` | Collect completed lookups in completion order |
 
-Each blocking lookup waits for its batch, up to `lookup_batch_timeout_ms`. To look up many keys from one thread, start them all, then wait for each:
+`lookup_batch_timeout_ms` controls batching, not the overall lookup deadline. To look up many keys from one thread, start them all, then wait for each:
 
 ```cpp
 std::vector<fluss::PendingLookup> pending(keys.size());
@@ -249,6 +431,61 @@ for (auto& lookup : pending) {
     }
 }
 ```
+
+For fan-out workloads, use `LookupAsync` and `Poll` instead of retaining one
+pending handle per key. This example uses one dedicated lookuper:
+
+```cpp
+size_t next = 0;
+size_t submitted = 0;
+std::vector<fluss::LookupCompletion> completed;
+while (next < keys.size() || submitted != 0) {
+    while (next < keys.size()) {
+        auto result = lookuper.LookupAsync(keys[next], next);
+        if (result.Ok()) {
+            ++next;
+            ++submitted;
+        } else if (result.error_code == fluss::ErrorCode::QUEUE_FULL) {
+            break;  // Poll before retrying this key.
+        } else {
+            // Handle an invalid key or another submission error.
+            ++next;
+        }
+    }
+    if (submitted == 0) {
+        continue;
+    }
+    if (!lookuper.Poll(1000, completed, 128).Ok()) {
+        break;  // Stop and handle the polling failure before using completed.
+    }
+    submitted -= completed.size();
+    for (const auto& completion : completed) {
+        if (completion.result.Ok() && completion.lookup.Found()) {
+            // Match the result with completion.request_id.
+        }
+    }
+}
+```
+
+The number of outstanding asynchronous requests per lookuper is controlled by
+`Configuration::lookup_max_pending_operations`; the core lookup batching queue
+is configured independently by `lookup_queue_size`. If async capacity is reached,
+`LookupAsync` returns `QUEUE_FULL`; poll completed requests before retrying the
+submission. A finished lookup counts toward this limit until `Poll` returns it.
+`Poll` replaces `out`, accepts a caller-selected batch limit, and includes lock
+acquisition in its timeout.
+
+`Poll` waits for at most `timeout_ms` for the first completion and then drains
+already completed lookups. A timeout is not an error and does not cancel
+unfinished lookups. Each `LookupCompletion` contains the caller-supplied
+`request_id`, a per-lookup `result`, and the `lookup` result. The completion
+queue is owned by the lookuper and is safe to use from multiple threads.
+`Poll(-1, out)` returns an empty result once no asynchronous lookup is
+outstanding, also when another thread polled the last one. Destroying a
+lookuper aborts its in-flight asynchronous tasks. A lookup that never
+completes, for example on a dropped table, holds its slot until the lookuper
+is destroyed. Key conversion and validation happen at submission time, before
+capacity is reserved.
 
 ## `PendingLookup`
 
@@ -268,6 +505,13 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 |---------------------------------------------------------------------------------------|-----------------------------------------------|
 | `PrefixLookup(const GenericRow& prefix_row, PrefixLookupResult& out) const -> Result` | Look up all rows matching the prefix columns  |
 | `PrefixLookup(const GenericRow& prefix_row, PendingPrefixLookup& out) const -> Result` | Start a lookup without blocking; `out` waits for its rows |
+| `PrefixLookupAsync(const GenericRow& prefix_row, uint64_t request_id) const -> Result` | Start a prefix lookup with an application request ID |
+| `Poll(int64_t timeout_ms, std::vector<PrefixLookupCompletion>& out, size_t max_results = 1024) const -> Result` | Collect completed prefix lookups in completion order |
+
+`PrefixLookupAsync` and `PrefixLookuper::Poll` have the same timeout and
+completion-order semantics as the point-lookup polling API. Each
+`PrefixLookupCompletion` contains the request ID, per-lookup status, and a
+`PrefixLookupResult`.
 
 ## `LogScanner`
 
@@ -280,11 +524,159 @@ Performs prefix (bucket-key) lookups, returning all rows whose primary key start
 | `Unsubscribe(int32_t bucket_id) -> Result`                                                           | Unsubscribe from a non-partitioned bucket |
 | `UnsubscribePartition(int64_t partition_id, int32_t bucket_id) -> Result`                            | Unsubscribe from a partition bucket       |
 | `Poll(int64_t timeout_ms, ScanRecords& out) -> Result`                                               | Poll individual records                   |
-| `PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                             | Poll Arrow RecordBatches                  |
+| `PollRecordBatch(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                             | Legacy Arrow RecordBatch polling API      |
+
+## `RecordBatchLogScanner`
+
+Strongly typed unbounded Arrow RecordBatch scanner. Its subscribe and unsubscribe methods mirror
+`LogScanner`; `Poll()` returns Arrow batches.
+
+| Method                                                                                               | Description                              |
+|------------------------------------------------------------------------------------------------------|------------------------------------------|
+| `Subscribe(int32_t bucket_id, int64_t offset) -> Result`                                             | Subscribe to a single bucket             |
+| `Subscribe(const std::vector<BucketSubscription>& bucket_offsets) -> Result`                         | Subscribe to multiple buckets            |
+| `SubscribePartitionBuckets(const std::vector<PartitionBucketSubscription>& subscriptions) -> Result` | Subscribe to multiple partition buckets |
+| `Poll(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                                        | Poll Arrow RecordBatches                 |
+| `CreateRecordBatchLogReaderUntilLatest(const Admin& admin, RecordBatchLogReader& out) && -> Result`  | Move the scanner into a reader bounded by current latest offsets |
+| `CreateRecordBatchLogReaderUntilOffsets(const std::vector<ReaderStopOffset>& offsets, RecordBatchLogReader& out) && -> Result` | Move the scanner into a reader using explicit stops |
+
+Prefer `TableScan::CreateRecordBatchLogReader()` for query engines. The scanner-level methods are
+useful when subscriptions need to be configured incrementally.
+
+## `RecordBatchLogReadRange`
+
+| Field             | Type          | Description                         |
+|-------------------|---------------|-------------------------------------|
+| `bucket`          | `TableBucket` | Bucket assigned to this reader      |
+| `starting_offset` | `int64_t`     | Inclusive non-negative offset or `EARLIEST_OFFSET` |
+| `stopping_offset` | `int64_t`     | Non-negative exclusive stopping offset |
+
+## `TimestampRange`
+
+| Field                     | Type      | Description                                  |
+|---------------------------|-----------|----------------------------------------------|
+| `starting_timestamp_ms`   | `int64_t` | Inclusive starting timestamp in epoch milliseconds |
+| `stopping_timestamp_ms`   | `int64_t` | Exclusive stopping timestamp in epoch milliseconds |
+
+## `RecordBatchReadResult`
+
+| Field    | Type                                | Description                                      |
+|----------|-------------------------------------|--------------------------------------------------|
+| `status` | `BoundedReadStatus`                 | Batch available, timed out, or finished          |
+| `batch`  | `std::unique_ptr<ArrowRecordBatch>` | Present only when `status` is `BatchAvailable`   |
+
+## `ReaderStopOffset`
+
+| Field    | Type          | Description                                      |
+|----------|---------------|--------------------------------------------------|
+| `bucket` | `TableBucket` | A bucket already subscribed on the log scanner   |
+| `offset` | `int64_t`     | Offset at which the bounded reader stops          |
+
+## `RecordBatchLogReader`
+
+Bounded Arrow record-batch reader. It can manage multiple buckets, each with its own stopping
+offset, and returns one batch per successful `NextBatch()` call.
+
+| Method                                                                                                        | Description                                                    |
+|---------------------------------------------------------------------------------------------------------------|----------------------------------------------------------------|
+| `Available() -> bool`                                                                                         | Check whether the reader is valid                              |
+| `NextBatch(int64_t timeout_ms, RecordBatchReadResult& out) -> Result` | Wait up to the timeout for one batch, timeout, or completion   |
+| `CollectAllBatches(int64_t timeout_ms, ArrowRecordBatches& out) -> Result`                | Drain batches using one whole-operation timeout budget       |
+
+`BoundedReadStatus` is `BatchAvailable`, `TimedOut`, or `Finished`. Inspect `out.status` only
+when the returned `Result` is `Ok()`; on a non-Ok `Result` the status is reset to `Finished`,
+so a caller that skips the error check terminates instead of retrying a failed read
+forever. A timeout does not exhaust the reader; callers may check cancellation and invoke
+`NextBatch()` again.
+
+:::caution Partial results on timeout
+
+`CollectAllBatches()` uses `timeout_ms` as the total execution budget for the whole invocation.
+Callers should normally pass the query's remaining execution time and invoke the method once. It
+appends complete batches to `out` as they arrive. If the budget expires, collection stops,
+`out` may contain only part of the bounded result, and the method returns a retriable
+`REQUEST_TIME_OUT`. Only an `Ok()` result means every stopping offset has been reached. Reaching
+every stopping offset always reports `Ok()`, even when the budget expired in the meantime, so a
+complete result never surfaces as a timeout. Once the budget is exhausted, the reader does not wait
+for additional scanner data, but it still returns already-buffered batches and observes an
+already-complete reader. Consequently, a non-positive `timeout_ms` returns `Ok()` when the reader
+is already complete and `REQUEST_TIME_OUT` when unread work remains.
+
+The method does not internally retry or perform another blocking poll after the budget is
+exhausted. The reader remains valid, so an application may explicitly resume with the same reader
+and `out`, but the normal whole-query behavior is to propagate the timeout/incomplete result rather
+than start an unconditional retry loop.
+
+:::
+
+`RecordBatchReadResult::batch` is non-null only when `status` is `BatchAvailable`.
+
+`TableScan::CreateRecordBatchLogReader()` accepts resolved per-bucket ranges, which is useful when
+a coordinator has selected globally consistent offsets for multiple workers. Each bucket id is
+validated against the table's configured bucket count, and stopping offsets must be non-negative.
+The timestamp overload resolves both timestamps with `OffsetSpec::Timestamp` for every requested
+bucket before reading; independent partition lookups are issued concurrently.
+
+## Consumer offset management
+
+Assign each bucket to one reader in the group. This example resumes bucket 0 of a
+non-partitioned table and commits the **next** offset only after processing the entire poll result.
+The first poll starts at the earliest available offset if the group has no saved position.
+
+```cpp
+fluss::ConsumerGroupOptions group{"billing"};
+const fluss::TableBucket bucket{table.GetTableInfo().table_id, 0, std::nullopt};
+fluss::LogScanner scanner;
+Check(table.NewScan().CreateLogScanner(group, scanner));
+Check(scanner.SubscribeFromCommitted({bucket}));
+
+while (running) {
+    fluss::ScanRecords records;
+    Check(scanner.Poll(5000, records));
+    if (records.IsEmpty()) {
+        continue;
+    }
+
+    ProcessAll(records);
+    auto committed = scanner.CommitSync();
+    if (!committed.Ok()) {
+        ReportCommitFailure(committed);
+        break;
+    }
+}
+Check(scanner.Close());
+```
+
+`running` is the application's run flag. [`Check`](./example/index.md) and `ProcessAll` stop the loop on failure.
+The same offset operations are available on
+a `RecordBatchLogScanner` created with `CreateRecordBatchLogScanner(group, scanner)`.
+
+| Task | Example | Behavior |
+| --- | --- | --- |
+| Resume a group | `scanner.SubscribeFromCommitted({bucket})` | Resolve the saved position on poll. For a partitioned table, set the third field of `TableBucket` to the partition ID. |
+| Start at a specific offset | `scanner.Subscribe(0, 42)` | Read bucket 0 from offset 42 instead of restoring the saved position. |
+| Commit a whole poll result | `scanner.CommitSync()` | Wait for the commit of all current positions. |
+| Commit part of a poll result | `scanner.CommitSync({{bucket, {42, std::nullopt}}})` | If you processed offsets 40 and 41 out of 40–49, resume at 42. Here the commit has no metadata. |
+| Commit asynchronously | `scanner.CommitAsync(onCommit)` | Check the enqueue result immediately and the final `OffsetCommitResult` in the callback. |
+
+An enqueue error does not invoke the callback. Subsequent polls, commits and explicit
+close deliver ready callbacks in submission order on the consumer thread. A successful
+`CommitSync()` delivers all earlier callbacks on that scanner before returning.
+Check each callback for its own result.
+
+In `ReportCommitFailure`, inspect `result` and `outcome_unknown` for the request and each bucket.
+After a possibly late write, the scanner accepts a higher offset for that bucket or the same
+offset and metadata (`std::nullopt` differs from an empty string). An unsafe rewind sets
+`needs_recovery`: this request was not sent. A late write may cause replay even after a higher
+commit succeeds. Different scanners and processes are not fenced.
+
+See [Resuming a consumer group](./example/log-tables.md#resuming-a-consumer-group) for
+explicit offsets and commit metadata, and [error handling](./error-handling.md#recovering-a-consumer-group-from-an-expired-log-position)
+for expired offsets.
 
 ### Automatic commits and offset management
 
-The existing single-table factory uses manual commits. To enable periodic commits:
+C++ scanners use manual commits by default. To enable periodic commits:
 
 ```cpp
 fluss::ConsumerGroupOptions group{"billing"};
@@ -863,7 +1255,8 @@ scanner.Subscribe(0, offsets[0]);
 You may refer to the following example to convert ChangeType enum to its short string representation.
 
 ```cpp
-inline const char* ChangeTypeShortString(ChangeType ct) {
+inline const char* ChangeTypeShortString(fluss::ChangeType ct) {
+    using fluss::ChangeType;
     switch (ct) {
         case ChangeType::AppendOnly: return "+A";
         case ChangeType::Insert: return "+I";
@@ -896,16 +1289,6 @@ inline const char* ChangeTypeShortString(ChangeType ct) {
 | `Array`        | Array of elements          |
 | `Map`          | Map of key/value pairs     |
 | `Row`          | Row (struct) of fields     |
-
-### `ChangeType`
-
-| Value          |  Description                                |
-|----------------|---------------------------------------------|
-| `AppendOnly`   | Append-only record (log tables)             |
-| `Insert`       | Inserted row (PK tables)                    |
-| `UpdateBefore` | Row value before an update (PK tables)      |
-| `UpdateAfter`  | Row value after an update (PK tables)       |
-| `Delete`       | Deleted row (PK tables)                     |
 
 ### `OffsetSpec`
 

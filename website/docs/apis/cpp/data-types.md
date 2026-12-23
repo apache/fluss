@@ -110,6 +110,10 @@ auto schema = fluss::Schema::NewBuilder()
     .Build();
 ```
 
+Column types are sent to the server exactly as declared: precision, scale,
+length, per-level nullability, and `ROW` field names all round-trip losslessly
+through `CreateTable` and `GetTableInfo`.
+
 :::note Arrow escape hatch
 If you already have an `arrow::Schema`, pass it directly with
 `fluss::Schema::FromArrow(arrow_schema, /*primary_keys=*/{"id"})`. It's

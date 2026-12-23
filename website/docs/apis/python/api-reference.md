@@ -18,6 +18,7 @@ Complete API reference for the Fluss Python client.
 | `writer_dynamic_batch_size_enabled`   | `writer.dynamic-batch-size.enabled`   | Get/set whether the per-table dynamic batch size estimator is enabled (default `true`)  |
 | `writer_dynamic_batch_size_min`       | `writer.dynamic-batch-size-min`       | Get/set the lower bound for the dynamic batch size estimator (default 256 KB; ignored when disabled) |
 | `writer_batch_timeout_ms`             | `writer.batch-timeout-ms`             | Get/set max time in ms to wait for a writer batch to fill up before sending             |
+| `writer_kv_backpressure_max_throttle_ms` | `writer.kv-backpressure.max-throttle-ms` | Get/set maximum per-bucket KV backpressure throttle in milliseconds (default `3000`) |
 | `writer_bucket_no_key_assigner`       | `writer.bucket.no-key-assigner`       | Get/set bucket assignment strategy (`"sticky"` or `"round_robin"`)                      |
 | `writer_dynamic_create_partition_enabled` | `writer.dynamic-create-partition.enabled` | Get/set whether a write creates a partition that doesn't exist yet (default `true`); when `false`, such writes fail with `ErrorCode.PARTITION_NOT_EXISTS` |
 | `scanner_remote_log_prefetch_num`     | `scanner.remote-log.prefetch-num`     | Get/set number of remote log segments to prefetch                                       |

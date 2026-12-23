@@ -24,7 +24,7 @@ await admin.create_table(table_path, fluss.TableDescriptor(schema), ignore_if_ex
 
 Rows can be appended as dicts, lists, or tuples. For bulk writes, use `write_arrow()`, `write_arrow_batch()`, or `write_pandas()`.
 
-Write methods like `append()` and `write_arrow_batch()` return a `WriteResultHandle`. You can ignore it for fire-and-forget semantics (flush at the end), or `await handle.wait()` to block until the server acknowledges that specific write.
+Write methods like `append()` and `write_arrow_batch()` return a `WriteResultHandle`. You can ignore it for fire-and-forget semantics (flush at the end), or `await handle.wait()` to block until the server acknowledges that specific write. `flush()` doesn't raise the error of a failed write, so only the handle tells you that a write failed. `write_arrow()` and `write_pandas()` return no handles.
 
 ```python
 table = await conn.get_table(table_path)
@@ -66,15 +66,20 @@ scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)}
 
 # Reads everything up to current latest offset, then returns
 arrow_table = await scanner.to_arrow()
-df = await scanner.to_pandas()
+df = arrow_table.to_pandas()
 ```
+
+If you only need a DataFrame, use `await scanner.to_pandas()` **instead** of
+`to_arrow()`. Both calls read from the scanner's current position. Calling them
+in sequence does not read the same rows twice.
 
 ### Continuous Polling
 
-Use `poll_arrow()` or `poll()` in a loop for streaming consumption:
+Choose one of the following loops. An empty poll means no rows arrived within the
+timeout. Keep polling for later data.
 
 ```python
-# Batch scanner: poll as Arrow Tables
+# Batch scanner: poll bucket 0 as Arrow tables.
 scanner = await table.new_scan().create_record_batch_log_scanner()
 scanner.subscribe(bucket_id=0, start_offset=fluss.EARLIEST_OFFSET)
 
@@ -82,22 +87,24 @@ while True:
     result = await scanner.poll_arrow(timeout_ms=5000)
     if result.num_rows > 0:
         print(result.to_pandas())
+```
 
-# Record scanner: poll individual records
+For offsets and change types, use a record scanner:
+
+```python
+num_buckets = table.get_table_info().num_buckets
 scanner = await table.new_scan().create_log_scanner()
 scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)})
 
 while True:
     scan_records = await scanner.poll(timeout_ms=5000)
 
-    for record in scan_records:
-        print(f"offset={record.offset}, change={record.change_type.short_string()}, row={record.row}")
-
-    # Or per-bucket access (dict-like)
     for bucket, records in scan_records.items():
         for record in records:
-            print(f"bucket={bucket.bucket_id}, offset={record.offset}, row={record.row}")
+            print(bucket.bucket_id, record.offset, record.change_type.short_string(), record.row)
 ```
+
+If you do not need the bucket ID, iterate directly over `scan_records`.
 
 ### Unsubscribing
 
@@ -135,7 +142,7 @@ batches that cannot match. Enable statistics on the table first:
 
 ```python
 descriptor = fluss.TableDescriptor(
-    fluss.Schema(schema),
+    schema,
     properties={"table.statistics.columns": "*"},
 )
 ```
@@ -152,7 +159,11 @@ scanner.subscribe_buckets({0: fluss.EARLIEST_OFFSET})
 records = await scanner.poll(1000)
 # Pruning is batch-granular, so a kept batch can still contain rows that do
 # not match. Re-apply the predicate on the rows you receive.
-matching = [r.row for r in records if r.row["id"] >= 200]
+matching = [
+    r.row for r in records
+    if r.row["id"] is not None and r.row["id"] >= 200
+    and r.row["name"] is not None and r.row["name"].startswith("high")
+]
 ```
 
 Filters work with projection, including on a column that is not projected:

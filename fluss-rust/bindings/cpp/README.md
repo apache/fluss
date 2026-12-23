@@ -73,8 +73,8 @@ not apply to `CreateBucketBatchScanner()`.
   [examples/kv_changelog_example.cpp](examples/kv_changelog_example.cpp) demonstrate
   primary-key table access.
 - The website documentation includes the
-  [C++ API reference](../../website/docs/user-guide/cpp/api-reference.md) and
-  [log-table examples](../../website/docs/user-guide/cpp/example/log-tables.md).
+  [C++ API reference](../../../website/docs/apis/cpp/api-reference.md) and
+  [log-table examples](../../../website/docs/apis/cpp/example/log-tables.md).
 
 For fan-out key lookups, `Lookuper::LookupAsync` and `Lookuper::Poll` return
 completed requests in completion order without requiring one pending handle per
@@ -140,7 +140,7 @@ limit is full, callback-based submissions wait or fail according to
 Callback-capacity and buffer waits share `client.writer.buffer.wait-timeout`.
 Zero makes those waits fail fast; this is not a deadline for the entire API call,
 ACKs, retries, or callback execution. See the
-[buffer sizing guidance](../../website/docs/user-guide/cpp/api-reference.md#sizing-callback-capacity-and-write-buffers)
+[buffer sizing guidance](../../../website/docs/apis/cpp/api-reference.md#sizing-callback-capacity-and-write-buffers)
 for independent capacity and byte budgets. Callback worker initialization failure
 rejects the submission before any data is accepted; there is no parallel fallback.
 
@@ -155,7 +155,7 @@ pending callbacks finish, acting as a barrier. A callback that never returns han
 Calling it from a write callback is rejected before flushing. If a write flush
 returns an error, keep callback state alive; if
 it succeeds, still check individual write results.
-See the [callback guarantees and recovery guidance](../../website/docs/user-guide/cpp/api-reference.md#write-guarantees-and-recovery)
+See the [callback guarantees and recovery guidance](../../../website/docs/apis/cpp/api-reference.md#write-guarantees-and-recovery)
 for result semantics, callback implementation, and shutdown requirements.
 
 For a bounded log scan, pass the per-bucket offset ranges directly to `TableScan`. The returned
@@ -277,7 +277,7 @@ snapshot and checkpoint together. For each `Changes` event, commit the rows and
 merge the supplied offsets into the checkpoint, even if no rows matched.
 Use `ResumeStreamingUnionReader` with the saved boundary and checkpoint to resume.
 
-See the [UnionRead API reference](../../website/docs/user-guide/cpp/api-reference.md#bounded-and-streaming-unionread)
+See the [UnionRead API reference](../../../website/docs/apis/cpp/api-reference.md#bounded-and-streaming-unionread)
 for partition discovery, memory limits and reader options.
 
 ## TODO

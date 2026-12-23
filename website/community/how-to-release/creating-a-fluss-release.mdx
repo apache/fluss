@@ -854,6 +854,14 @@ In [GitHub Milestones](https://github.com/apache/fluss/milestones), mark the cur
 
 Before merging the website pull requests or sending the announcement emails, verify that the corresponding release artifacts and Docker images are publicly available from [downloads.apache.org](https://downloads.apache.org/fluss/), [Maven Central](https://search.maven.org/search?q=g:org.apache.fluss), [PyPI](https://pypi.org/project/pyfluss/), [crates.io](https://crates.io/crates/fluss-rs), and Docker Hub ([apache/fluss](https://hub.docker.com/r/apache/fluss/tags), [apache/fluss-gateway](https://hub.docker.com/r/apache/fluss-gateway/tags), [apache/fluss-quickstart-flink](https://hub.docker.com/r/apache/fluss-quickstart-flink/tags)), and ensure that at least one hour has passed since uploading the new release, in accordance with the [ASF release policy](https://www.apache.org/legal/release-policy.html#how-should-releases-be-announced).
 
+### Generate release notes
+
+To draft notes for the unified release, select the final tag and the previous release
+tag in [GitHub Releases](https://github.com/apache/fluss/releases), then choose
+**Generate release notes**. Review the [categories](https://github.com/apache/fluss/blob/main/.github/release.yml)
+and check that client changes are included. Link to the official downloads, verification
+instructions and SDK installation pages before publishing the notes.
+
 ### Merge website pull request
 
 Merge the website pull requests for the release blog and download page that were created in the [Prepare for the release](#9-pull-requests-for-release-blog-and-downloads) step.

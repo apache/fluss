@@ -135,31 +135,33 @@ if (result.Found()) {
 
 Every primary key table maintains a changelog of its row-level changes. Read it with a record-mode `LogScanner` — the same API used for [log tables](./log-tables.md) — to stream CDC events. Each `ScanRecord` carries a `change_type`: `+I` (insert), `-U` / `+U` (the old and new images of an update), and `-D` (delete, carrying the old row).
 
+Use the [ChangeTypeShortString helper](../api-reference.md#changetype) to print the event type.
+
 ```cpp
 fluss::LogScanner log_scanner;
-table.NewScan().CreateLogScanner(log_scanner);
+Check(table.NewScan().CreateLogScanner(log_scanner));
 
 // Subscribe to every bucket from the start of the changelog.
 int32_t num_buckets = table.GetTableInfo().num_buckets;
 for (int32_t bucket_id = 0; bucket_id < num_buckets; ++bucket_id) {
-    log_scanner.Subscribe(bucket_id, fluss::EARLIEST_OFFSET);
+    Check(log_scanner.Subscribe(bucket_id, fluss::EARLIEST_OFFSET));
 }
 
-while (true) {
+while (running) {
     fluss::ScanRecords records;
-    log_scanner.Poll(3000, records);
-    if (records.IsEmpty()) {
-        break;  // caught up to the end of the changelog
-    }
+    Check(log_scanner.Poll(3000, records));
     for (auto rec : records) {
-        // rec.change_type is +I / -U / +U / -D (see ChangeTypeShortString in the API reference)
         std::cout << ChangeTypeShortString(rec.change_type) << " " << rec.row.GetInt32(0) << " "
                   << rec.row.GetString(1) << std::endl;
     }
 }
+Check(log_scanner.Close());
 ```
 
-With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only `+U` on update. To resume from a committed position instead of the start, `Subscribe` at a specific offset.
+An empty poll does not mark the end of the changelog. Keep polling until the application
+clears `running`. [`Check`](./index.md) stops on SDK errors.
+
+With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only `+U` on update. To resume from a group's saved position, see [Consumer offset management](../api-reference.md#consumer-offset-management).
 
 ## Limit Scan
 

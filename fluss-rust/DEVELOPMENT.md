@@ -2,6 +2,12 @@
 
 Welcome to the development guide of `fluss-rust`! This project builds `fluss-rust` client and language specific bindings.  
 
+## Updating client documentation
+
+Update the [Rust](../website/docs/apis/rust/), [C++](../website/docs/apis/cpp/), or
+[Python](../website/docs/apis/python/) guide in the same PR as the SDK change.
+See the [website README](../website/README.md) for local preview instructions.
+
 ## Pre-requisites
 
 - rust

@@ -3,14 +3,16 @@ sidebar_position: 1
 ---
 # Example
 
-Minimal working examples: connect to Fluss, create a table, write data, and read it back.
+Use the [Rust client and Tokio](../installation.md) with a running Fluss cluster.
+This example creates a single-bucket log table in the `fluss` database. Choose a fresh
+table name each time so the first poll reads only this run's data.
 
 ```rust
-use fluss::client::FlussConnection;
+use fluss::client::{EARLIEST_OFFSET, FlussConnection};
 use fluss::config::Config;
 use fluss::error::Result;
 use fluss::metadata::{DataTypes, Schema, TableDescriptor, TablePath};
-use fluss::row::{DataGetters, GenericRow, InternalRow};
+use fluss::row::{DataGetters, GenericRow};
 use std::time::Duration;
 
 #[tokio::main]
@@ -30,8 +32,9 @@ async fn main() -> Result<()> {
                 .column("name", DataTypes::string())
                 .build()?,
         )
+        .distributed_by(Some(1), vec![])
         .build()?;
-    admin.create_table(&table_path, &descriptor, true).await?;
+    admin.create_table(&table_path, &descriptor, false).await?;
 
     // Write
     let table = conn.get_table(&table_path).await?;
@@ -39,18 +42,21 @@ async fn main() -> Result<()> {
     let mut row = GenericRow::new(2);
     row.set_field(0, 1);
     row.set_field(1, "hello");
-    writer.append(&row)?;
-    writer.flush().await?;
+    writer.append(&row)?.await?;
 
     // Read
     let scanner = table.new_scan().create_log_scanner()?;
-    scanner.subscribe(0, 0).await?;
+    scanner.subscribe(0, EARLIEST_OFFSET).await?;
     let records = scanner.poll(Duration::from_secs(5)).await?;
     for record in records {
         let row = record.row();
         println!("id={}, name={}", row.get_int(0)?, row.get_string(1)?);
     }
 
-    Ok(())
+    conn.close(Duration::from_secs(5)).await
 }
 ```
+
+The first `?` checks submission. Awaiting the returned future checks the write outcome.
+For multiple buckets and continuous reads, see [Log Tables](./log-tables.md) and
+[Consumer offsets](../api-reference.md#consumer-offsets).
