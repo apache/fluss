@@ -105,7 +105,8 @@ public enum ApiKeys {
     LAKE_TIERING_HEARTBEAT(1042, 0, 0, PRIVATE),
     CONTROLLED_SHUTDOWN(1043, 0, 0, PRIVATE),
     // Version 1: supports modifying the table distribution's bucket count.
-    ALTER_TABLE(1044, 0, 1, PUBLIC),
+    // Version 2: supports dropping secondary indexes.
+    ALTER_TABLE(1044, 0, 2, PUBLIC),
     DESCRIBE_CLUSTER_CONFIGS(1045, 0, 0, PUBLIC),
     ALTER_CLUSTER_CONFIGS(1046, 0, 0, PUBLIC),
     ADD_SERVER_TAG(1047, 0, 0, PUBLIC),
@@ -154,6 +155,9 @@ public enum ApiKeys {
 
     /** First CREATE_TABLE version supporting secondary indexes. */
     public static final short CREATE_TABLE_INDEXES_MIN_VERSION = 1;
+
+    /** First ALTER_TABLE version supporting secondary index drops. */
+    public static final short ALTER_TABLE_DROP_INDEXES_MIN_VERSION = 2;
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;

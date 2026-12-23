@@ -289,6 +289,7 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableCo
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableDistributionChanges;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableSchemaChanges;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toDatabaseChanges;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toDropIndexNames;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTableBucketOffsets;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toTablePath;
 import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignment;
@@ -1094,6 +1095,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         tablePath.validate();
         authorizeTable(OperationType.ALTER, tablePath);
 
+        boolean hasDropIndexes = request.getDropIndexesCount() > 0;
+        if (hasDropIndexes && currentApiVersion() < ApiKeys.ALTER_TABLE_DROP_INDEXES_MIN_VERSION) {
+            throw new UnsupportedVersionException(
+                    "Dropping indexes requires ALTER_TABLE version "
+                            + ApiKeys.ALTER_TABLE_DROP_INDEXES_MIN_VERSION
+                            + " or newer.");
+        }
+
         List<TableChange> alterTableConfigChanges =
                 toAlterTableConfigChanges(request.getConfigChangesList());
         TablePropertyChanges tablePropertyChanges = toTablePropertyChanges(alterTableConfigChanges);
@@ -1104,11 +1113,23 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         boolean hasConfigChanges = !alterTableConfigChanges.isEmpty();
         boolean hasSchemaChanges = !alterSchemaChanges.isEmpty();
         boolean hasDistributionChanges = !alterDistributionChanges.isEmpty();
-        if ((hasConfigChanges && (hasSchemaChanges || hasDistributionChanges))
-                || (hasSchemaChanges && hasDistributionChanges)) {
+        int changeCategories =
+                (hasConfigChanges ? 1 : 0)
+                        + (hasSchemaChanges ? 1 : 0)
+                        + (hasDistributionChanges ? 1 : 0)
+                        + (hasDropIndexes ? 1 : 0);
+        if (changeCategories > 1) {
             throw new InvalidAlterTableException(
                     "Table alteration can only be applied to one of the following: "
-                            + "table properties, table schema, or table distribution.");
+                            + "index drops, table properties, table schema, or table distribution.");
+        }
+
+        if (hasDropIndexes) {
+            metadataManager.dropIndexes(
+                    tablePath,
+                    toDropIndexNames(request),
+                    request.isIgnoreIfNotExists(),
+                    coordinatorZkVersionSupplier.get());
         }
 
         if (hasSchemaChanges) {

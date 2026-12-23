@@ -246,6 +246,11 @@ public final class IndexReplicator implements AutoCloseable {
                 }
             }
             indexes = ImmutableList.copyOf(kept);
+            if (sourceFailureOffset != NO_SOURCE_FAILURE_OFFSET
+                    && getAllIndexAckedOffset() > sourceFailureOffset) {
+                sourceFailureOffset = NO_SOURCE_FAILURE_OFFSET;
+                sourceRetry.reset();
+            }
             if (kept.stream().noneMatch(state -> state.encoder.isSync())) {
                 asyncTurnOwed = false;
             }

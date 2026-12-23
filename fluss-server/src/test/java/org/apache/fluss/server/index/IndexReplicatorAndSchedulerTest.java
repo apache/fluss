@@ -148,8 +148,9 @@ class IndexReplicatorAndSchedulerTest {
         assertThat(replicator.getAllIndexAckedOffset()).isOne();
     }
 
-    @Test
-    void testFailedAsyncReadYieldsToSyncAfterBackoff() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFailedAsyncReadYieldsToSyncAfterBackoffOrRetirement(boolean retire) throws Exception {
         buffer = new IndexSendBuffer(PAGE);
         List<LogRecordBatch> wal = Arrays.asList(batch(0, 1), batch(1, 2));
         IndexSourceReader.LocalLogSource read =
@@ -164,6 +165,14 @@ class IndexReplicatorAndSchedulerTest {
         ack(2);
         poll(); // ASYNC rereads offset 0 because only the SYNC window fit in the buffer.
         assertThat(worker.poll()).isFalse();
+        if (retire) {
+            replicator.retainIndexes(Collections.singleton("sync"));
+            poll();
+            ack(2);
+            worker.poll();
+            assertThat(replicator.getAllIndexAckedOffset()).isEqualTo(2L);
+            return;
+        }
         clock.advanceTime(100, TimeUnit.MILLISECONDS);
         poll();
         ack(2);

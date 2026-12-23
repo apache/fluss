@@ -534,9 +534,21 @@ final class ServerConnection {
             }
         }
 
-        if (apiKey == ApiKeys.ALTER_TABLE && version < ALTER_BUCKET_COUNT_MIN_VERSION) {
+        if (apiKey == ApiKeys.ALTER_TABLE) {
             AlterTableRequest alterTableRequest = (AlterTableRequest) rawRequest;
-            if (alterTableRequest.hasModifyBucketCount()) {
+            if (version < ApiKeys.ALTER_TABLE_DROP_INDEXES_MIN_VERSION
+                    && alterTableRequest.getDropIndexesCount() > 0) {
+                throw new UnsupportedVersionException(
+                        "Dropping indexes requires ALTER_TABLE version "
+                                + ApiKeys.ALTER_TABLE_DROP_INDEXES_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
+            if (version < ALTER_BUCKET_COUNT_MIN_VERSION
+                    && alterTableRequest.hasModifyBucketCount()) {
                 throw new UnsupportedVersionException(
                         "Modifying the bucket count requires ALTER_TABLE version "
                                 + ALTER_BUCKET_COUNT_MIN_VERSION

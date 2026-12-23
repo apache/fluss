@@ -88,7 +88,8 @@ public class ProcedureManager {
         DROP_KV_SNAPSHOT_LEASE("sys.drop_kv_snapshot_lease", DropKvSnapshotLeaseProcedure.class),
         ENABLE_FLUSS_ON_LAKE_TABLE(
                 "sys.enable_fluss_on_lake_table",
-                EnableFlussOnLakeTableProcedure.getProcedureClass());
+                EnableFlussOnLakeTableProcedure.getProcedureClass()),
+        DROP_INDEX("sys.drop_index", DropIndexProcedure.class);
 
         private final String path;
         private final Class<? extends ProcedureBase> procedureClass;

@@ -193,6 +193,13 @@ pub struct AlterTableRequest {
     pub modify_columns: ::prost::alloc::vec::Vec<PbModifyColumn>,
     #[prost(message, optional, tag = "8")]
     pub modify_bucket_count: ::core::option::Option<PbModifyBucketCount>,
+    #[prost(message, repeated, tag = "9")]
+    pub drop_indexes: ::prost::alloc::vec::Vec<PbDropIndex>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PbDropIndex {
+    #[prost(string, required, tag = "1")]
+    pub index_name: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct PbModifyBucketCount {

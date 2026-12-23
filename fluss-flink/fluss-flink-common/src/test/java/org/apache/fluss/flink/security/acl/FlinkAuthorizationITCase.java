@@ -43,6 +43,7 @@ import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.test.util.AbstractTestBase;
 import org.apache.flink.types.Row;
+import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.CollectionUtil;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -155,6 +156,23 @@ abstract class FlinkAuthorizationITCase extends AbstractTestBase {
         }
         addAcl(Resource.table(path), READ);
         assertThat(CollectionUtil.iteratorToList(tBatchEnv.executeSql(query).collect())).isEmpty();
+    }
+
+    @Test
+    void testDropIndexAuthorization() throws Exception {
+        TablePath path = new TestTableNames().tablePath(DEFAULT_DB, "drop_index_auth");
+        SecondaryIndexVirtualTableITCase.createIndexedTable(FLUSS_CLUSTER_EXTENSION, path, false);
+        Resource table = Resource.table(path);
+        for (OperationType operation : Arrays.asList(DESCRIBE, READ, WRITE, DROP)) {
+            addAcl(table, operation);
+        }
+        String call = "CALL " + CATALOG_NAME + ".sys.drop_index('" + path + "', 'indexes')";
+        assertThatThrownBy(() -> tEnv.executeSql(call))
+                .hasRootCauseInstanceOf(AuthorizationException.class);
+        addAcl(table, OperationType.ALTER);
+        try (CloseableIterator<Row> rows = tEnv.executeSql(call).collect()) {
+            assertThat(CollectionUtil.iteratorToList(rows)).containsExactly(Row.of("success"));
+        }
     }
 
     @Test

@@ -34,6 +34,31 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link org.apache.fluss.metadata.Schema}. */
 class TableSchemaTest {
+    @Test
+    void testDropIndex() {
+        assertThatThrownBy(() -> TableChange.dropIndex(null))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> TableChange.dropIndex("  "))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(TableChange.dropIndex("idx"))
+                .isEqualTo(TableChange.dropIndex("idx"))
+                .hasSameHashCodeAs(TableChange.dropIndex("idx"))
+                .isNotEqualTo(TableChange.dropIndex("other"));
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .highestFieldId(4)
+                        .column("value", DataTypes.INT())
+                        .highestFieldId(9)
+                        .primaryKey("id")
+                        .index("idx", "value")
+                        .build();
+        Schema dropped = schema.withoutIndexes(Collections.singleton("idx"));
+        assertThat(dropped.getColumns()).isEqualTo(schema.getColumns());
+        assertThat(dropped.getHighestFieldId()).isEqualTo(9);
+        assertThat(dropped.getIndexes()).isEmpty();
+        assertThat(schema.getIndexes()).hasSize(1);
+    }
 
     @Test
     void testIgnoreRetractBelongsToAggregationFunction() {

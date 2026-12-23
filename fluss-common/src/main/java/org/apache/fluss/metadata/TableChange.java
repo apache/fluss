@@ -29,6 +29,43 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 /** {@link TableChange} represents the modification of the Fluss Table. */
 public interface TableChange {
 
+    /** Drops a secondary index by name. */
+    static DropIndex dropIndex(String indexName) {
+        return new DropIndex(indexName);
+    }
+
+    /** A change that removes a secondary index. */
+    final class DropIndex implements TableChange {
+        private final String indexName;
+
+        private DropIndex(String indexName) {
+            checkArgument(
+                    indexName != null && !indexName.trim().isEmpty(),
+                    "Index name must not be blank.");
+            this.indexName = indexName;
+        }
+
+        /** Returns the name of the index to drop. */
+        public String getIndexName() {
+            return indexName;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            return other instanceof DropIndex && indexName.equals(((DropIndex) other).indexName);
+        }
+
+        @Override
+        public int hashCode() {
+            return indexName.hashCode();
+        }
+
+        @Override
+        public String toString() {
+            return "DropIndex{indexName='" + indexName + "'}";
+        }
+    }
+
     /**
      * A table change to add the column with specified position.
      *
