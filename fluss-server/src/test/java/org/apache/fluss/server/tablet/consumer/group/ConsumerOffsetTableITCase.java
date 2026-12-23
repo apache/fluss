@@ -66,6 +66,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig.OFFSET_COMMIT_REQUIRED_ACKS;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.LEGACY_SCHEMA;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.MEMBERS_TYPE;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.managedGroup;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.createTable;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newCreateTableRequest;
@@ -160,6 +161,8 @@ class ConsumerOffsetTableITCase {
         TableInfo updated = cluster.getMetadataManager().getTable(SystemTables.CONSUMER_OFFSETS);
         assertThat(updated.getTableId()).isEqualTo(tableId);
         assertThat(updated.getSchemaId()).isEqualTo(legacyId + 1);
+        assertThat(updated.getSchema().getColumns()).hasSize(12);
+        assertThat(updated.getSchema().getColumn("members").getDataType()).isEqualTo(MEMBERS_TYPE);
         assertThat(updated.getSchema()).isEqualTo(ConsumerOffsetSchema.getTableSchema());
         retry(
                 Duration.ofSeconds(30),
@@ -181,7 +184,7 @@ class ConsumerOffsetTableITCase {
         flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
         assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, record);
 
-        // Exercise both a seven-column previous value and a managed assignment in the KV merger.
+        // An ordinary commit writes a full simple-group marker alongside its offset.
         ConsumerOffsetAndMetadata offset = new ConsumerOffsetAndMetadata(25L, "new");
         Map<TableBucket, ConsumerOffsetAndMetadata> offsets = singletonMap(source, offset);
         List<GroupId> groups = Arrays.asList(simple, managed);
@@ -196,7 +199,8 @@ class ConsumerOffsetTableITCase {
             assertThat(manager.handleGetConsumerOffsets(group, replica, null).get(30, SECONDS))
                     .containsEntry(source, offset);
         }
-        assertThat(manager.scanGroupMetadata(replica)).containsExactlyInAnyOrder(marker, record);
+        assertThat(manager.scanGroupMetadata(replica))
+                .containsExactlyInAnyOrder(marker, ConsumerGroupMetadataRecord.simple(managed));
         assertThat(manager.handleListConsumerGroups())
                 .containsExactlyInAnyOrder(simple.getGroupId(), managed.getGroupId());
     }

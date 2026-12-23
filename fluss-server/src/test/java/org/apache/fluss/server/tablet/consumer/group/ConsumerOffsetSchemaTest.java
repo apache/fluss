@@ -21,6 +21,7 @@ import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.GenericArray;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.row.InternalRow;
@@ -29,14 +30,19 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.shaded.guava32.com.google.common.base.Strings;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -45,7 +51,9 @@ import java.util.concurrent.TimeUnit;
 
 import static java.util.Arrays.asList;
 import static java.util.Collections.emptyList;
+import static java.util.Collections.emptyMap;
 import static java.util.Collections.singletonList;
+import static java.util.Collections.singletonMap;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.LEGACY_SCHEMA;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.MEMBERS_TYPE;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.SCHEMA_ID;
@@ -115,30 +123,63 @@ class ConsumerOffsetSchemaTest {
     void testGroupMetadataRowLayout() {
         ConsumerGroupMetadataRecord record = managedGroup(GroupId.of("managed-group"));
         InternalRow stored = decode(offsetSchema.encodeGroupMetadataRow(record));
+        assertStoredRow(stored, managedGroupRow(GenericMap.of()));
+    }
 
+    @Test
+    void testNullAssignmentEpochsDecodeAsEmpty() {
+        assertThat(ConsumerOffsetSchema.decodeGroupMetadataRow(managedGroupRow(null)))
+                .isEqualTo(managedGroup(GroupId.of("managed-group")));
+    }
+
+    private static GenericRow managedGroupRow(@Nullable GenericMap waitingEpochs) {
         GenericRow orders =
-                row(-1L, null, GenericArray.of(0, 3), GenericArray.of(3), GenericArray.of(0, 2));
+                row(
+                        -1L,
+                        null,
+                        GenericArray.of(0),
+                        GenericArray.of(3),
+                        GenericArray.of(0, 2),
+                        GenericMap.of(0, 3, 3, 2));
         // A null target reuses assigned IDs, while an empty target revokes all buckets.
-        GenericRow steady = row(99L, "day=1", GenericArray.of(1, 2), GenericArray.of(), null);
+        GenericRow steady =
+                row(
+                        99L,
+                        "day=1",
+                        GenericArray.of(1, 2),
+                        GenericArray.of(),
+                        null,
+                        GenericMap.of(1, 4, 2, 3));
         GenericRow revoked =
-                row(100L, "day=2", GenericArray.of(4), GenericArray.of(4), GenericArray.of());
+                row(
+                        100L,
+                        "day=2",
+                        GenericArray.of(4),
+                        GenericArray.of(),
+                        GenericArray.of(),
+                        GenericMap.of(4, 2));
+        GenericRow waiting =
+                row(
+                        100L,
+                        "day=2",
+                        GenericArray.of(),
+                        GenericArray.of(),
+                        GenericArray.of(4),
+                        waitingEpochs);
         GenericArray assignments =
                 GenericArray.of(
                         row(42L, "db.orders", GenericArray.of(orders)),
                         row(43L, "db.events", GenericArray.of(steady, revoked)));
+        GenericArray targets = GenericArray.of(row(43L, "db.events", GenericArray.of(waiting)));
         String[] tables = {"db.orders", "db.events"};
         String[] events = {"db.events"};
-        Object[] first = {
-            "m1", null, "c1", "host", 4, 3, 1, 30000, "uniform", tables, 42L, assignments, null
-        };
-        Object[] second = {
-            "m2", null, null, null, 5, 4, 2, 10000, null, events, null, new Object[0], null
-        };
+        Object[] first = {"m1", null, "c1", "host", 4, 3, 1, 30000, tables, 42L, assignments, null};
+        Object[] second = {"m2", null, null, null, 5, 4, 2, 10000, events, null, targets, null};
         GenericArray members = GenericArray.of(row(first), row(second));
         Object[] expected = {
             2, "managed-group", -1L, -1L, -1, -1L, null, 6, 5, "uniform", 1700000000000L, members
         };
-        assertStoredRow(stored, row(expected));
+        return row(expected);
     }
 
     @Test
@@ -147,6 +188,12 @@ class ConsumerOffsetSchemaTest {
         InternalRow row = decode(offsetSchema.encodeGroupMetadataRow(record));
         ConsumerGroupMetadataRecord decoded = ConsumerOffsetSchema.decodeGroupMetadataRow(row);
         assertThat(decoded).isEqualTo(record).hasSameHashCodeAs(record);
+        PersistedBucketSet orders =
+                decoded.getMembers().get(0).getAssignments().get(0).getBucketSets().get(0);
+        assertThat(orders.getAssignmentEpochs()).isEqualTo(ImmutableMap.of(0, 3, 3, 2));
+        PersistedBucketSet waiting =
+                decoded.getMembers().get(1).getAssignments().get(0).getBucketSets().get(0);
+        assertThat(waiting.getAssignmentEpochs()).isEmpty();
         List<PersistedBucketSet> buckets =
                 decoded.getMembers().get(0).getAssignments().get(1).getBucketSets();
         assertThat(buckets.get(0).getTargetIds()).isEqualTo(buckets.get(0).getAssigned());
@@ -157,12 +204,18 @@ class ConsumerOffsetSchemaTest {
     void testAssignmentsGroupByTableIdPathAndPartitionId() {
         TablePath path = TablePath.of("db", "orders");
         PersistedBucketSet current =
-                new PersistedBucketSet(7L, "p7", singletonList(3), emptyList(), emptyList());
+                new PersistedBucketSet(
+                        7L, "p7", singletonList(3), emptyList(), emptyList(), singletonMap(3, 2));
+        PersistedBucketSet pending =
+                new PersistedBucketSet(
+                        7L, "p7", emptyList(), singletonList(4), emptyList(), singletonMap(4, 1));
         PersistedBucketSet target =
-                new PersistedBucketSet(7L, "p7", emptyList(), emptyList(), singletonList(3));
+                new PersistedBucketSet(
+                        7L, "p7", emptyList(), emptyList(), singletonList(3), emptyMap());
         List<PersistedTableAssignment> assignments =
                 asList(
                         assignment(42L, path, current),
+                        assignment(42L, path, pending),
                         assignment(42L, path, target),
                         assignment(42L, TablePath.of("db", "renamed"), current),
                         assignment(43L, path, target));
@@ -172,14 +225,52 @@ class ConsumerOffsetSchemaTest {
                         GroupId.of("grouped"), 1, 1, "uniform", 5L, singletonList(member));
 
         InternalRow row = decode(offsetSchema.encodeGroupMetadataRow(group));
-        InternalArray tables = row.getArray(11).getRow(0, 13).getArray(11);
+        InternalArray tables = row.getArray(11).getRow(0, 12).getArray(10);
         assertThat(tables.size()).isEqualTo(3);
         InternalArray partitions = tables.getRow(0, 3).getArray(2);
         assertThat(partitions.size()).isOne();
-        InternalRow merged = partitions.getRow(0, 5);
+        InternalRow merged = partitions.getRow(0, 6);
         assertThat(merged.getArray(2).toIntArray()).containsExactly(3);
+        assertThat(merged.getArray(3).toIntArray()).containsExactly(4);
         assertThat(merged.isNullAt(4)).isTrue();
+        assertThat(member.getAssignments().get(0).getBucketSets())
+                .extracting(PersistedBucketSet::getAssignmentEpochs)
+                .containsExactly(ImmutableMap.of(3, 2, 4, 1));
         assertThat(ConsumerOffsetSchema.decodeGroupMetadataRow(row)).isEqualTo(group);
+    }
+
+    @Test
+    void testMergeRejectsConflictingEpochsForTheSameBucket() {
+        PersistedBucketSet first =
+                new PersistedBucketSet(
+                        7L, "p7", singletonList(3), emptyList(), emptyList(), singletonMap(3, 1));
+        PersistedBucketSet later =
+                new PersistedBucketSet(
+                        7L, "p7", singletonList(3), emptyList(), emptyList(), singletonMap(3, 2));
+        assertThat(first).isNotEqualTo(later);
+        assertThat(first.merge(first)).isEqualTo(first);
+        assertThatThrownBy(() -> first.merge(later)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
+    void testTargetOnlyEpochCannotReplacePendingRevocationEpoch() {
+        TablePath path = TablePath.of("db", "orders");
+        PersistedBucketSet buckets =
+                new PersistedBucketSet(
+                        -1L,
+                        null,
+                        singletonList(0),
+                        singletonList(3),
+                        asList(0, 2),
+                        ImmutableMap.of(0, 3, 2, 4));
+        PersistedMember member =
+                member("worker", path, singletonList(assignment(42L, path, buckets)));
+        ConsumerGroupMetadataRecord group =
+                ConsumerGroupMetadataRecord.of(
+                        GroupId.of("invalid"), 5, 5, "uniform", 5L, singletonList(member));
+        assertThatThrownBy(() -> offsetSchema.encodeGroupMetadataRow(group))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Assignment epochs");
     }
 
     @Test
@@ -195,10 +286,15 @@ class ConsumerOffsetSchemaTest {
     @Test
     void testSnapshotsDoNotExposeMutableCollections() {
         List<Integer> ids = new ArrayList<>(asList(1, 2));
-        PersistedBucketSet buckets = new PersistedBucketSet(-1L, null, ids, emptyList(), ids);
+        Map<Integer, Integer> epochs = new HashMap<>(ImmutableMap.of(1, 4, 2, 3));
+        PersistedBucketSet buckets =
+                new PersistedBucketSet(-1L, null, ids, emptyList(), ids, epochs);
         ids.clear();
+        epochs.clear();
         assertThat(buckets.getAssigned()).containsExactly(1, 2);
         assertThat(buckets.getTargetIds()).containsExactly(1, 2);
+        assertThat(buckets.getAssignmentEpochs()).isEqualTo(ImmutableMap.of(1, 4, 2, 3));
+        assertThat(buckets.getAssignmentEpochs()).isUnmodifiable();
 
         GroupId groupId = GroupId.of("snapshot");
         List<PersistedMember> members = new ArrayList<>(managedGroup(groupId).getMembers());
@@ -220,7 +316,12 @@ class ConsumerOffsetSchemaTest {
         assertThatThrownBy(
                         () ->
                                 new PersistedBucketSet(
-                                        -1L, "day=1", emptyList(), emptyList(), emptyList()))
+                                        -1L,
+                                        "day=1",
+                                        emptyList(),
+                                        emptyList(),
+                                        emptyList(),
+                                        emptyMap()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("partition ID and name");
     }

@@ -38,7 +38,6 @@ public final class PersistedMember {
     private final int previousMemberEpoch;
     private final int memberState;
     private final int rebalanceTimeoutMs;
-    @Nullable private final String serverAssignor;
     private final List<TablePath> subscribedTables;
     @Nullable private final Long boundTableId;
     private final List<PersistedTableAssignment> assignments;
@@ -52,7 +51,6 @@ public final class PersistedMember {
             int previousMemberEpoch,
             int memberState,
             int rebalanceTimeoutMs,
-            @Nullable String serverAssignor,
             List<TablePath> subscribedTables,
             @Nullable Long boundTableId,
             List<PersistedTableAssignment> assignments) {
@@ -63,7 +61,6 @@ public final class PersistedMember {
         this.previousMemberEpoch = previousMemberEpoch;
         this.memberState = memberState;
         this.rebalanceTimeoutMs = rebalanceTimeoutMs;
-        this.serverAssignor = serverAssignor;
         this.subscribedTables = ImmutableList.copyOf(subscribedTables);
         this.boundTableId = boundTableId;
         this.assignments = PersistedTableAssignment.groupByTable(assignments);
@@ -106,12 +103,6 @@ public final class PersistedMember {
         return rebalanceTimeoutMs;
     }
 
-    /** Returns the member's preferred server assignor, if supplied. */
-    @Nullable
-    public String getServerAssignor() {
-        return serverAssignor;
-    }
-
     /** Returns the fully qualified table subscriptions. */
     public List<TablePath> getSubscribedTables() {
         return subscribedTables;
@@ -142,7 +133,6 @@ public final class PersistedMember {
                 && previousMemberEpoch == other.previousMemberEpoch
                 && memberState == other.memberState
                 && rebalanceTimeoutMs == other.rebalanceTimeoutMs
-                && Objects.equals(serverAssignor, other.serverAssignor)
                 && subscribedTables.equals(other.subscribedTables)
                 && Objects.equals(boundTableId, other.boundTableId)
                 && assignments.equals(other.assignments);
@@ -159,7 +149,6 @@ public final class PersistedMember {
                 previousMemberEpoch,
                 memberState,
                 rebalanceTimeoutMs,
-                serverAssignor,
                 subscribedTables,
                 boundTableId,
                 assignments);
@@ -182,8 +171,6 @@ public final class PersistedMember {
                 + memberState
                 + ", rebalanceTimeoutMs="
                 + rebalanceTimeoutMs
-                + ", serverAssignor="
-                + serverAssignor
                 + ", subscribedTables="
                 + subscribedTables
                 + ", boundTableId="

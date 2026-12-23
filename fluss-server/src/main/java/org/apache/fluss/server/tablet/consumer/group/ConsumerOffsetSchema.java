@@ -27,8 +27,10 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericArray;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
+import org.apache.fluss.row.InternalMap;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
@@ -36,6 +38,8 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.Sets;
 import org.apache.fluss.shaded.guava32.com.google.common.primitives.Ints;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.RowType;
@@ -45,6 +49,7 @@ import javax.annotation.Nullable;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 
 import static org.apache.fluss.types.DataTypes.ARRAY;
@@ -74,6 +79,8 @@ public final class ConsumerOffsetSchema {
     /** Record type for consumer group metadata. */
     public static final int GROUP_METADATA_RECORD_TYPE = 2;
 
+    static final int LEGACY_COLUMN_COUNT = 7;
+
     /** Sentinel used for non-partitioned tables because primary-key columns cannot be null. */
     public static final long NON_PARTITIONED_PARTITION_ID = -1L;
 
@@ -101,7 +108,8 @@ public final class ConsumerOffsetSchema {
                     FIELD("partition_name", STRING()),
                     FIELD("assigned", ARRAY(INT())),
                     FIELD("pending_revocation", ARRAY(INT())),
-                    FIELD("target_ids", ARRAY(INT())));
+                    FIELD("target_ids", ARRAY(INT())),
+                    FIELD("assignment_epochs", MAP(INT(), INT())));
 
     private static final RowType ASSIGNMENT_TYPE =
             ROW(
@@ -119,7 +127,6 @@ public final class ConsumerOffsetSchema {
                     FIELD("previous_member_epoch", INT()),
                     FIELD("member_state", INT()),
                     FIELD("rebalance_timeout_ms", INT()),
-                    FIELD("server_assignor", STRING()),
                     FIELD("subscribed_tables", ARRAY(STRING())),
                     FIELD("bound_table_id", BIGINT()),
                     FIELD("assignments", ARRAY(ASSIGNMENT_TYPE)),
@@ -296,7 +303,7 @@ public final class ConsumerOffsetSchema {
                 startRow(OFFSET_COMMIT_RECORD_TYPE, groupId, tableId, partitionId, bucketId);
         encoder.encodeField(5, offsetAndMetadata.getOffset());
         encoder.encodeField(6, offsetAndMetadata.getMetadata());
-        for (int i = 7; i < DATA_TYPES.length; i++) {
+        for (int i = LEGACY_COLUMN_COUNT; i < DATA_TYPES.length; i++) {
             encoder.encodeField(i, null);
         }
         return encoder.finishRow();
@@ -324,7 +331,6 @@ public final class ConsumerOffsetSchema {
                 member.getPreviousMemberEpoch(),
                 member.getMemberState(),
                 member.getRebalanceTimeoutMs(),
-                BinaryString.fromString(member.getServerAssignor()),
                 encodeArray(
                         member.getSubscribedTables(),
                         path -> BinaryString.fromString(path.toString())),
@@ -334,7 +340,7 @@ public final class ConsumerOffsetSchema {
     }
 
     private static PersistedMember decodeMember(InternalRow row) {
-        InternalArray subscriptions = row.getArray(9);
+        InternalArray subscriptions = row.getArray(8);
         ImmutableList.Builder<TablePath> tables = ImmutableList.builder();
         for (int i = 0; i < subscriptions.size(); i++) {
             tables.add(decodeTablePath(subscriptions.getString(i)));
@@ -347,11 +353,10 @@ public final class ConsumerOffsetSchema {
                 row.getInt(5),
                 row.getInt(6),
                 row.getInt(7),
-                nullableString(row, 8),
                 tables.build(),
-                row.isNullAt(10) ? null : row.getLong(10),
+                row.isNullAt(9) ? null : row.getLong(9),
                 decodeRows(
-                        row.getArray(11), ASSIGNMENT_TYPE, ConsumerOffsetSchema::decodeAssignment));
+                        row.getArray(10), ASSIGNMENT_TYPE, ConsumerOffsetSchema::decodeAssignment));
     }
 
     private static GenericRow encodeAssignment(PersistedTableAssignment assignment) {
@@ -370,6 +375,11 @@ public final class ConsumerOffsetSchema {
     }
 
     private static GenericRow encodeBucketSet(PersistedBucketSet buckets) {
+        Map<Integer, Integer> epochs = buckets.getAssignmentEpochs();
+        checkArgument(
+                epochs.keySet()
+                        .equals(Sets.union(buckets.getAssigned(), buckets.getPendingRevocation())),
+                "Assignment epochs must cover exactly the assigned and pending revocation buckets.");
         return GenericRow.of(
                 buckets.getPartitionId(),
                 BinaryString.fromString(buckets.getPartitionName()),
@@ -377,7 +387,8 @@ public final class ConsumerOffsetSchema {
                 new GenericArray(Ints.toArray(buckets.getPendingRevocation())),
                 buckets.getTargetIds().equals(buckets.getAssigned())
                         ? null
-                        : new GenericArray(Ints.toArray(buckets.getTargetIds())));
+                        : new GenericArray(Ints.toArray(buckets.getTargetIds())),
+                new GenericMap(epochs));
     }
 
     private static PersistedBucketSet decodeBucketSet(InternalRow row) {
@@ -388,7 +399,19 @@ public final class ConsumerOffsetSchema {
                 nullableString(row, 1),
                 assigned,
                 Ints.asList(row.getArray(3).toIntArray()),
-                row.isNullAt(4) ? assigned : Ints.asList(row.getArray(4).toIntArray()));
+                row.isNullAt(4) ? assigned : Ints.asList(row.getArray(4).toIntArray()),
+                row.isNullAt(5) ? Collections.emptyMap() : decodeAssignmentEpochs(row.getMap(5)));
+    }
+
+    private static Map<Integer, Integer> decodeAssignmentEpochs(InternalMap epochs) {
+        InternalArray ids = epochs.keyArray();
+        InternalArray values = epochs.valueArray();
+        ImmutableMap.Builder<Integer, Integer> result =
+                ImmutableMap.builderWithExpectedSize(epochs.size());
+        for (int i = 0; i < epochs.size(); i++) {
+            result.put(ids.getInt(i), values.getInt(i));
+        }
+        return result.build();
     }
 
     private static <T> GenericArray encodeArray(List<T> values, Function<T, ?> encoder) {
