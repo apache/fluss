@@ -105,6 +105,22 @@ Per-language verification:
 
 The Rust workspace's dependency licenses are checked with [cargo-deny](https://embarkstudios.github.io/cargo-deny/); the release manager regenerates the dependency audit before the release.
 
+### Check LICENSE and NOTICE in client packages
+
+From `fluss-rust/`, run `cargo package --locked -p fluss-rs` to create the Rust crate in
+`target/package/`. Put one Python wheel and the source distribution (sdist) from TestPyPI
+in the same directory as the crate and run these commands there:
+
+```shell
+unzip -Z1 pyfluss-*.whl | grep -E '\.dist-info/licenses/(LICENSE|NOTICE)(-bin)?$'
+tar -tzf pyfluss-*.tar.gz | grep -E '^[^/]+/(LICENSE|NOTICE)(-bin)?$'
+tar -tzf fluss-rs-*.crate | grep -E '^[^/]+/(LICENSE|NOTICE|DEPENDENCIES\.rust\.tsv)$'
+```
+
+Both Python packages should list `LICENSE`, `NOTICE`, `LICENSE-bin` and `NOTICE-bin`.
+The Rust crate should list `LICENSE`, `NOTICE` and `DEPENDENCIES.rust.tsv`.
+For C++, check `LICENSE` and `NOTICE` at the root of the Fluss source archive.
+
 ## Verifying the Gateway distribution
 
 Set `RELEASE_VERSION`, `RC_NUM`, and the full `RELEASE_COMMIT` from the vote email.
