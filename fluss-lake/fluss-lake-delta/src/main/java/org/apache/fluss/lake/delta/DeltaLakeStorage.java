@@ -19,11 +19,11 @@ package org.apache.fluss.lake.delta;
 
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.lake.delta.source.DeltaLakeSource;
 import org.apache.fluss.lake.delta.tiering.DeltaCommittable;
 import org.apache.fluss.lake.delta.tiering.DeltaLakeTieringFactory;
 import org.apache.fluss.lake.delta.tiering.DeltaWriteResult;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
-import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.TablePath;
 
@@ -47,7 +47,7 @@ public class DeltaLakeStorage implements LakeStorage {
     }
 
     @Override
-    public LakeSource<?> createLakeSource(TablePath tablePath, TableConfig tableConfig) {
-        throw new UnsupportedOperationException("Reading from Delta Lake is not supported yet.");
+    public DeltaLakeSource createLakeSource(TablePath tablePath, TableConfig tableConfig) {
+        return new DeltaLakeSource(config, tablePath);
     }
 }
