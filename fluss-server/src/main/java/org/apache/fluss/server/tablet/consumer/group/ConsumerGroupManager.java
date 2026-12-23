@@ -94,6 +94,7 @@ import java.util.function.Predicate;
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.GROUP_METADATA_PREFIX;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.GROUP_METADATA_RECORD_TYPE;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.LEGACY_COLUMN_COUNT;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.OFFSET_COMMIT_RECORD_TYPE;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig.OFFSET_COMMIT_REQUIRED_ACKS;
 import static org.apache.fluss.server.zk.data.LeaderAndIsr.NO_LEADER;
@@ -107,9 +108,6 @@ public final class ConsumerGroupManager {
 
     private static final Logger LOG = LoggerFactory.getLogger(ConsumerGroupManager.class);
     private static final int OFFSET_COMMIT_PAGE_SIZE = 4 * 1024;
-    // Update the simple-group marker in the same batch as offsets without replacing a managed
-    // group's assignment state. The KV merger preserves the other columns under its write lock.
-    private static final int[] OFFSET_COMMIT_COLUMNS = {0, 1, 2, 3, 4, 5, 6};
 
     private final int serverId;
     private final ReplicaManager replicaManager;
@@ -430,7 +428,7 @@ public final class ConsumerGroupManager {
 
         int count = current.getColumns().size();
         checkState(
-                count >= OFFSET_COMMIT_COLUMNS.length
+                count >= LEGACY_COLUMN_COUNT
                         && count < expected.getColumns().size()
                         && current.getPrimaryKeyColumnNames()
                                 .equals(expected.getPrimaryKeyColumnNames())
@@ -470,8 +468,8 @@ public final class ConsumerGroupManager {
     }
 
     /**
-     * Appends on the calling worker and completes the result when the write is acknowledged. A
-     * successful batch also upserts the group metadata row used by listing and deletion.
+     * Appends the group marker and offsets in one batch on the calling worker and completes the
+     * result when the write is acknowledged.
      */
     public CompletableFuture<Map<TableBucket, Errors>> handleCommitConsumerOffsets(
             GroupId groupId,
@@ -495,7 +493,7 @@ public final class ConsumerGroupManager {
 
         try {
             KvRecordBatch batch = buildUpsertBatch(groupId, validOffsets, offsetsReplica);
-            return writeBatch(offsetsReplica, batch, OFFSET_COMMIT_COLUMNS)
+            return writeBatch(offsetsReplica, batch)
                     .thenApply(
                             writeResults -> handleWriteCompletion(groupId, results, writeResults));
         } catch (Exception e) {
@@ -763,7 +761,7 @@ public final class ConsumerGroupManager {
     private CompletableFuture<Void> writeFullBatch(Replica replica, KvRecordBatchBuilder builder)
             throws IOException {
         KvRecordBatch batch = DefaultKvRecordBatch.pointToBytesView(builder.build());
-        return writeBatch(replica, batch, null)
+        return writeBatch(replica, batch)
                 .thenAccept(
                         writeResults -> {
                             for (PutKvResultForBucket writeResult : writeResults) {
@@ -776,13 +774,13 @@ public final class ConsumerGroupManager {
     }
 
     private CompletableFuture<List<PutKvResultForBucket>> writeBatch(
-            Replica replica, KvRecordBatch batch, @Nullable int[] targetColumns) {
+            Replica replica, KvRecordBatch batch) {
         CompletableFuture<List<PutKvResultForBucket>> result = new CompletableFuture<>();
         replicaManager.putRecordsToKv(
                 offsetsConfig.getOffsetCommitTimeoutMs(),
                 OFFSET_COMMIT_REQUIRED_ACKS,
                 Collections.singletonMap(replica.getTableBucket(), batch),
-                targetColumns,
+                null,
                 MergeMode.DEFAULT,
                 ApiKeys.PUT_KV.highestSupportedVersion,
                 result::complete);
@@ -829,10 +827,11 @@ public final class ConsumerGroupManager {
             throws IOException {
         try (KvRecordBatchBuilder builder = createBatchBuilder(replica)) {
 
-            // Keep a metadata row for every group that has committed offsets. Listing and deleting
-            // groups depend on this row; upserting it on each commit is idempotent.
-            CompactedRow metadataRow = offsetSchema.encodeGroupMetadataRow(groupId);
-            builder.append(offsetSchema.encodeGroupMetadataKey(groupId), metadataRow);
+            // Listing and deletion rely on this marker. Ordinary commits write a full row
+            // with null assignment fields for both the marker and the offsets.
+            builder.append(
+                    offsetSchema.encodeGroupMetadataKey(groupId),
+                    offsetSchema.encodeGroupMetadataRow(groupId));
 
             for (Map.Entry<TableBucket, ConsumerOffsetAndMetadata> entry : offsets.entrySet()) {
                 TableBucket tableBucket = entry.getKey();

@@ -18,12 +18,14 @@
 package org.apache.fluss.server.tablet.consumer.group;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableSet;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Sets;
 
 import javax.annotation.Nullable;
 
 import java.util.Collection;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -38,6 +40,7 @@ public final class PersistedBucketSet {
     private final Set<Integer> assigned;
     private final Set<Integer> pendingRevocation;
     private final Set<Integer> targetIds;
+    private final Map<Integer, Integer> assignmentEpochs;
 
     /** Captures bucket IDs as sets because their iteration order has no assignment semantics. */
     public PersistedBucketSet(
@@ -45,7 +48,8 @@ public final class PersistedBucketSet {
             @Nullable String partitionName,
             Collection<Integer> assigned,
             Collection<Integer> pendingRevocation,
-            Collection<Integer> targetIds) {
+            Collection<Integer> targetIds,
+            Map<Integer, Integer> assignmentEpochs) {
         checkArgument(
                 partitionId == NON_PARTITIONED_PARTITION_ID
                         ? partitionName == null
@@ -58,6 +62,7 @@ public final class PersistedBucketSet {
         this.assigned = ImmutableSet.copyOf(assigned);
         this.pendingRevocation = ImmutableSet.copyOf(pendingRevocation);
         this.targetIds = targetIds == assigned ? this.assigned : ImmutableSet.copyOf(targetIds);
+        this.assignmentEpochs = ImmutableMap.copyOf(assignmentEpochs);
     }
 
     /** Returns the partition ID, or -1 for a non-partitioned table. */
@@ -86,6 +91,11 @@ public final class PersistedBucketSet {
         return targetIds;
     }
 
+    /** Returns the assignment epoch of each assigned bucket and each bucket pending revocation. */
+    public Map<Integer, Integer> getAssignmentEpochs() {
+        return assignmentEpochs;
+    }
+
     /** {@inheritDoc} */
     @Override
     public boolean equals(Object obj) {
@@ -97,13 +107,20 @@ public final class PersistedBucketSet {
                 && Objects.equals(partitionName, other.partitionName)
                 && assigned.equals(other.assigned)
                 && pendingRevocation.equals(other.pendingRevocation)
-                && targetIds.equals(other.targetIds);
+                && targetIds.equals(other.targetIds)
+                && assignmentEpochs.equals(other.assignmentEpochs);
     }
 
     /** {@inheritDoc} */
     @Override
     public int hashCode() {
-        return Objects.hash(partitionId, partitionName, assigned, pendingRevocation, targetIds);
+        return Objects.hash(
+                partitionId,
+                partitionName,
+                assigned,
+                pendingRevocation,
+                targetIds,
+                assignmentEpochs);
     }
 
     /** {@inheritDoc} */
@@ -119,6 +136,8 @@ public final class PersistedBucketSet {
                 + pendingRevocation
                 + ", targetIds="
                 + targetIds
+                + ", assignmentEpochs="
+                + assignmentEpochs
                 + '}';
     }
 
@@ -134,6 +153,10 @@ public final class PersistedBucketSet {
                 partitionName,
                 Sets.union(assigned, other.assigned),
                 Sets.union(pendingRevocation, other.pendingRevocation),
-                Sets.union(targetIds, other.targetIds));
+                Sets.union(targetIds, other.targetIds),
+                // Union identical entries, but reject conflicting epochs for the same bucket.
+                ImmutableMap.copyOf(
+                        Sets.union(
+                                assignmentEpochs.entrySet(), other.assignmentEpochs.entrySet())));
     }
 }

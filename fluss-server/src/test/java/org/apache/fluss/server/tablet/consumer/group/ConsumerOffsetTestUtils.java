@@ -26,6 +26,7 @@ import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.row.encode.ValueEncoder;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeParser;
 import org.apache.fluss.types.DataTypes;
@@ -35,8 +36,10 @@ import java.util.List;
 
 import static java.util.Arrays.asList;
 import static java.util.Collections.emptyList;
+import static java.util.Collections.emptyMap;
 import static java.util.Collections.singleton;
 import static java.util.Collections.singletonList;
+import static java.util.Collections.singletonMap;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 
 /** Test data shared by consumer-offset encoding, migration and storage tests. */
@@ -62,11 +65,12 @@ final class ConsumerOffsetTestUtils {
             DataTypeParser.parse(
                     "ARRAY<ROW<member_id STRING, instance_id STRING, client_id STRING, client_host STRING,"
                             + " member_epoch INT, previous_member_epoch INT, member_state INT,"
-                            + " rebalance_timeout_ms INT, server_assignor STRING,"
+                            + " rebalance_timeout_ms INT,"
                             + " subscribed_tables ARRAY<STRING>, bound_table_id BIGINT,"
                             + " assignments ARRAY<ROW<table_id BIGINT, table_path STRING,"
                             + " bucket_sets ARRAY<ROW<partition_id BIGINT, partition_name STRING,"
-                            + " assigned ARRAY<INT>, pending_revocation ARRAY<INT>, target_ids ARRAY<INT>>>>>,"
+                            + " assigned ARRAY<INT>, pending_revocation ARRAY<INT>, target_ids ARRAY<INT>,"
+                            + " assignment_epochs MAP<INT, INT>>>>>,"
                             + " extra MAP<STRING, STRING>>>");
 
     private ConsumerOffsetTestUtils() {}
@@ -100,11 +104,24 @@ final class ConsumerOffsetTestUtils {
         TablePath orders = TablePath.of("db", "orders");
         TablePath events = TablePath.of("db", "events");
         PersistedBucketSet nonPartitioned =
-                new PersistedBucketSet(-1L, null, asList(0, 3), singleton(3), asList(0, 2));
+                new PersistedBucketSet(
+                        -1L,
+                        null,
+                        singleton(0),
+                        singleton(3),
+                        asList(0, 2),
+                        ImmutableMap.of(0, 3, 3, 2));
         PersistedBucketSet steady =
-                new PersistedBucketSet(99L, "day=1", asList(1, 2), emptyList(), asList(2, 1));
+                new PersistedBucketSet(
+                        99L,
+                        "day=1",
+                        asList(1, 2),
+                        emptyList(),
+                        asList(2, 1),
+                        ImmutableMap.of(1, 4, 2, 3));
         PersistedBucketSet revoked =
-                new PersistedBucketSet(100L, "day=2", singleton(4), singleton(4), emptyList());
+                new PersistedBucketSet(
+                        100L, "day=2", singleton(4), emptyList(), emptyList(), singletonMap(4, 2));
         PersistedMember first =
                 new PersistedMember(
                         "m1",
@@ -114,13 +131,17 @@ final class ConsumerOffsetTestUtils {
                         3,
                         1,
                         30000,
-                        "uniform",
                         asList(orders, events),
                         42L,
                         asList(
                                 assignment(42L, orders, nonPartitioned),
                                 assignment(43L, events, steady, revoked)));
-        PersistedMember second = member("m2", events, emptyList());
+        // UNRELEASED_BUCKETS: the target has no assignment epoch until the bucket is acquired.
+        PersistedBucketSet waiting =
+                new PersistedBucketSet(
+                        100L, "day=2", emptyList(), emptyList(), singleton(4), emptyMap());
+        PersistedMember second =
+                member("m2", events, singletonList(assignment(43L, events, waiting)));
         return ConsumerGroupMetadataRecord.of(
                 groupId, 6, 5, "uniform", 1700000000000L, asList(first, second));
     }
@@ -128,7 +149,7 @@ final class ConsumerOffsetTestUtils {
     static PersistedMember member(
             String id, TablePath path, List<PersistedTableAssignment> assignments) {
         return new PersistedMember(
-                id, null, null, 5, 4, 2, 10000, null, singletonList(path), null, assignments);
+                id, null, null, 5, 4, 2, 10000, singletonList(path), null, assignments);
     }
 
     static PersistedTableAssignment assignment(

@@ -61,10 +61,12 @@ import static java.util.Collections.emptyList;
 import static java.util.Collections.emptySet;
 import static java.util.Collections.singletonList;
 import static java.util.Collections.singletonMap;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.metadata.SystemTables.CONSUMER_OFFSETS;
 import static org.apache.fluss.server.metadata.TableMetadata.DELETED_TABLE_ID;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.LEGACY_SCHEMA;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.MEMBERS_TYPE;
+import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTestUtils.managedGroup;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeUpdateMetadataRequest;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.toAlterTableSchemaChanges;
@@ -213,8 +215,8 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
         CompletableFuture<TableInfo> upgraded = tableManager.ensureTableAsync();
         executor.triggerAll();
         Replica replica = tableManager.validateGroupId(groupId);
-        ConsumerGroupMetadataRecord marker = ConsumerGroupMetadataRecord.simple(groupId);
-        assertThatThrownBy(() -> tableManager.persistGroupMetadata(marker).join())
+        ConsumerGroupMetadataRecord record = managedGroup(groupId);
+        assertThatThrownBy(() -> tableManager.persistGroupMetadata(record).join())
                 .hasCauseInstanceOf(ConsumerGroupOwnerLoadingException.class);
         Map<TableBucket, ConsumerOffsetAndMetadata> offsets =
                 singletonMap(SOURCE, new ConsumerOffsetAndMetadata(10L, null));
@@ -226,8 +228,10 @@ class ConsumerOffsetTableInitializationTest extends ReplicaTestBase {
                 .isCompletedWithValue(LOADING);
 
         publishTable(upgraded.join());
-        assertThat(tableManager.persistGroupMetadata(marker))
+        assertThat(tableManager.persistGroupMetadata(record))
                 .succeedsWithin(Duration.ofSeconds(10));
+        flushAndWait(replica.getKvTablet(), Long.MAX_VALUE);
+        assertThat(tableManager.scanGroupMetadata(replica)).containsExactly(record);
     }
 
     @Test
