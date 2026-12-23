@@ -74,11 +74,11 @@ scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)}
 
 while True:
     records = await scanner.poll(3000)
-    if records.is_empty():
-        break
     for record in records:
         print(record.change_type.short_string(), record.row)  # +I / -U / +U / -D
 ```
+
+An empty poll is a timeout, not the end of the changelog. Keep polling for new changes.
 
 With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only `+U` on update. To resume from a committed position instead of the start, `subscribe` at a specific offset.
 

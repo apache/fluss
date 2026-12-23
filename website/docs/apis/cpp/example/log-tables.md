@@ -35,10 +35,14 @@ fluss::GenericRow row;
 row.SetInt32(0, 1);           // event_id
 row.SetString(1, "user_login");  // event_type
 row.SetInt64(2, 1704067200000L); // timestamp
-writer.Append(row);
-
-writer.Flush();
+fluss::WriteResult pending;
+Check(writer.Append(row, pending));
+Check(pending.Wait());
 ```
+
+[`Check`](./index.md) stops on failure. To batch writes, submit several before
+waiting or use [callbacks](../api-reference.md#writecallback). A successful
+`Flush()` alone does not tell you which writes failed.
 
 ## Reading from Log Tables
 
@@ -48,7 +52,7 @@ table.NewScan().CreateLogScanner(scanner);
 
 auto info = table.GetTableInfo();
 for (int b = 0; b < info.num_buckets; ++b) {
-    scanner.Subscribe(b, 0);
+    scanner.Subscribe(b, fluss::EARLIEST_OFFSET);
 }
 
 fluss::ScanRecords records;
@@ -62,8 +66,9 @@ for (const auto& rec : records) {
 }
 
 // Or per-bucket access
-for (const auto& bucket : records.Buckets()) {
-    auto view = records.Records(bucket);
+for (size_t i = 0; i < records.BucketCount(); ++i) {
+    auto view = records.BucketAt(i);
+    const auto& bucket = view.Bucket();
     std::cout << "Bucket " << bucket.bucket_id << ": "
               << view.Size() << " records" << std::endl;
     for (const auto& rec : view) {
@@ -74,12 +79,12 @@ for (const auto& bucket : records.Buckets()) {
 }
 ```
 
-**Continuous polling:**
+**Continuous polling:** An empty poll does not end the stream.
 
 ```cpp
 while (running) {
     fluss::ScanRecords records;
-    scanner.Poll(1000, records);
+    Check(scanner.Poll(1000, records));
     for (const auto& rec : records) {
         process(rec);
     }
@@ -94,7 +99,7 @@ while (running) {
 std::vector<fluss::ScanRecord> all_records;
 while (all_records.size() < 1000) {
     fluss::ScanRecords records;
-    scanner.Poll(1000, records);
+    Check(scanner.Poll(1000, records));
     for (const auto& rec : records) {
         all_records.push_back(rec);  // ref-counted, no data copy
     }
@@ -127,7 +132,7 @@ fluss::RecordBatchLogScanner arrow_scanner;
 table.NewScan().CreateRecordBatchLogScanner(arrow_scanner);
 
 for (int b = 0; b < info.num_buckets; ++b) {
-    arrow_scanner.Subscribe(b, 0);
+    arrow_scanner.Subscribe(b, fluss::EARLIEST_OFFSET);
 }
 
 fluss::ArrowRecordBatches batches;
@@ -144,56 +149,107 @@ for (size_t i = 0; i < batches.Size(); ++i) {
 }
 ```
 
-## Resuming a consumer group
+<a id="resuming-a-consumer-group"></a>
 
-Assign each bucket to one reader in the group. Here `orders` is an open, non-partitioned
-table, and this reader owns bucket 0. Configure the group before creating the scanner:
+## Consuming with Consumer Groups
+
+Assign each bucket to one reader in the group. In this example, the reader owns bucket 0
+of the non-partitioned table `orders`. Its first poll starts at the group's committed
+offset, or at the earliest available offset if the group has never committed for this bucket.
+
+### Manual Offset Commits
+
+C++ uses manual commits by default. Process the entire poll result before calling
+`CommitSync()` to save the next offset.
 
 ```cpp
 fluss::ConsumerGroupOptions group{"orders-worker"};
-
 fluss::LogScanner scanner;
 Check(orders.NewScan().CreateLogScanner(group, scanner));
 const fluss::TableBucket orders_0{orders.GetTableInfo().table_id, 0, std::nullopt};
-```
-
-Choose **one** starting position for the bucket:
-
-| Start at | Single-table call |
-| --- | --- |
-| Explicit offset 42 | `scanner.Subscribe(0, 42)` |
-| The group's saved next offset | `scanner.SubscribeFromCommitted({orders_0})` |
-
-Both calls return a `fluss::Result`. The examples use an application helper, `Check`, to stop
-on a failed result. To resume, call:
-
-```cpp
 Check(scanner.SubscribeFromCommitted({orders_0}));
+
+while (running) {
+    fluss::ScanRecords records;
+    Check(scanner.Poll(5000, records));
+    if (records.IsEmpty()) {
+        continue;
+    }
+
+    ProcessAll(records);
+    auto committed = scanner.CommitSync();
+    if (!committed.Ok()) {
+        ReportCommitFailure(committed);
+        break;
+    }
+}
+Check(scanner.Close());
 ```
 
-The first poll looks up the saved offset. A bucket without a commit starts at earliest.
+`running` is the application's run flag. [`Check`](./index.md) stops on an SDK error.
+`ProcessAll` must finish processing every record or throw before the commit.
+After a successful commit, a new scanner using the same group and bucket resumes
+at the **next** offset.
 
+To choose a start position explicitly, replace `SubscribeFromCommitted` with
+`scanner.Subscribe(0, 42)` to read bucket 0 starting at offset 42.
 For a partitioned table, supply the partition ID as the third field of `TableBucket` instead
 of `std::nullopt`. To start at an explicit offset on a single partitioned table, use
 `scanner.SubscribePartitionBuckets(partition_id, bucket_id, start_offset)`.
 
-After processing a **whole** poll result, call `scanner.CommitSync()` to save the next position
-for each bucket. For a **partial** result, pass the next offset after the last record processed
-in order. For example, if bucket 0 returned offsets 40–49 and only 40 and 41 are finished:
+<a id="committing-a-partially-processed-batch"></a>
+
+### Committing Partially Processed Records
+
+Suppose the poll returned offsets 40–49 and you need to stop after processing 40 and 41.
+Replace the processing and commit block inside the loop with the following.
+`Process` is an application function that throws on failure.
 
 ```cpp
-const fluss::OffsetAndMetadata next{42, std::nullopt};  // Resume at 42; no commit metadata.
+int64_t next_offset = 0;
+size_t processed = 0;
+for (const auto& record : records) {
+    Process(record);
+    next_offset = record.offset + 1;
+    if (++processed == 2) {
+        break;
+    }
+}
+const fluss::OffsetAndMetadata next{next_offset, std::nullopt};
 auto committed = scanner.CommitSync({fluss::ConsumerOffset{orders_0, next}});
 if (!committed.Ok()) {
     ReportCommitFailure(committed);
-    return;
 }
+break;
 ```
 
-`ReportCommitFailure` is application code. Give it the full `OffsetCommitResult`: a request
-can succeed while one bucket fails. Check `committed.result` for request errors and
-`committed.buckets` for individual outcomes before deciding whether to retry.
+This example subscribes to one bucket. For multiple buckets, track the next offset
+separately for each one. An explicit commit does not rewind the current scanner.
+After a successful commit, restart with `SubscribeFromCommitted` to read from 42.
+
+`ReportCommitFailure` is application code. Check `committed.result` for request errors
+and `committed.buckets` for individual outcomes before deciding whether to retry.
 See [Consumer offset management](../api-reference.md#consumer-offset-management).
+
+<a id="enabling-automatic-commits"></a>
+
+### Automatic Offset Commits
+
+To commit periodically, replace the scanner creation line in the
+[manual commit example](#manual-offset-commits) with the following and remove
+the per-poll `CommitSync()` block:
+
+```cpp
+fluss::ConsumerOffsetOptions options;
+options.auto_commit_enabled = true;
+options.auto_commit_interval_ms = 1000;
+Check(orders.NewScan().CreateLogScanner(group, options, scanner));
+```
+
+Finish processing the entire result before polling again. The next poll after the
+interval expires submits the current positions. To confirm the final positions on
+shutdown, check the result of `CommitSync()` before `Close()`. Keep manual commits
+if processing can finish out of order.
 
 ## Filter Pushdown
 

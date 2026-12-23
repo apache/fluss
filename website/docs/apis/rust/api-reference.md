@@ -207,8 +207,9 @@ Single-consumer: overlapping `poll` calls on handles that share state, or `poll`
 
 ## Consumer offsets
 
-Both log scanner types support persisted offsets for manually assigned buckets. Configure a
-nonempty group ID, restore subscriptions, process a poll, then commit:
+Both log scanner types support persisted offsets for manually assigned buckets. Rust enables
+periodic commits by default. For manual commits, disable them before creating the scanner.
+This loop resumes bucket 0 and commits only after the application processes the poll result:
 
 ```rust
 use fluss::client::ConsumerGroupOptions;
@@ -219,9 +220,33 @@ let scanner = table.new_scan()
     .with_consumer_group(group)?
     .create_log_scanner()?;
 scanner.subscribe_from_committed(0)?;
-let records = scanner.poll(std::time::Duration::from_secs(5)).await?;
-process_all(&records)?; // Commit only after processing succeeds.
-scanner.commit_sync().await?;
+while running() {
+    let records = scanner.poll(std::time::Duration::from_secs(5)).await?;
+    if records.is_empty() {
+        continue;
+    }
+    process_all(&records)?;
+    scanner.commit_sync().await?;
+}
+scanner.close().await?;
+```
+
+`running` and `process_all` are application functions. The enclosing function must handle
+both scanner errors and `OffsetCommitError`, for example by returning
+`Result<(), Box<dyn std::error::Error>>` from the standard library.
+
+If a poll returned offsets 40–49 and only 40 and 41 succeeded, **replace** the whole-poll
+commit with an explicit next offset. Resume from 42 before processing later records:
+
+```rust
+use fluss::client::OffsetAndMetadata;
+use fluss::metadata::TableBucket;
+use std::collections::HashMap;
+
+let bucket = TableBucket::new(table.get_table_info().table_id, 0);
+let offsets = HashMap::from([(bucket, OffsetAndMetadata::new(42))]);
+scanner.commit_offsets_sync(offsets).await?;
+scanner.subscribe(0, 42).await?;
 ```
 
 | Method | Contract |

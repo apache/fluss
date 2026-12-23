@@ -133,6 +133,7 @@ to stream CDC events. Each `ScanRecord` carries a `ChangeType`:
 
 ```rust
 use fluss::client::EARLIEST_OFFSET;
+use fluss::row::DataGetters;
 use std::time::Duration;
 
 let table = conn.get_table(&table_path).await?;
@@ -160,8 +161,7 @@ loop {
 
 With the default changelog mode (`'table.changelog.image' = 'FULL'`), updating a
 key emits a `-U`/`+U` pair and deleting it emits `-D`; the `WAL` mode emits only
-`+U` on update. To resume from a previously committed position rather than the
-start, `subscribe` at a specific offset instead of `EARLIEST_OFFSET`.
+`+U` on update. To resume from a group’s saved position, see [Consumer offsets](../api-reference.md#consumer-offsets).
 
 ## Prefix Lookup
 

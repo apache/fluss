@@ -27,7 +27,7 @@ admin.create_table(&table_path, &table_descriptor, true).await?;
 ## Writing to Log Tables
 
 ```rust
-use fluss::row::{GenericRow, InternalRow};
+use fluss::row::GenericRow;
 
 let table = conn.get_table(&table_path).await?;
 let append_writer = table.new_append()?.create_writer()?;
@@ -51,14 +51,19 @@ append_writer.append(&row)?.await?;
 
 ## Reading from Log Tables
 
+For a scanner that restores its position after a restart, see
+[Consumer offsets](../api-reference.md#consumer-offsets). The example below reads
+one bucket from the beginning of the retained log.
+
 ```rust
+use fluss::client::EARLIEST_OFFSET;
+use fluss::row::DataGetters;
 use std::time::Duration;
 
 let table = conn.get_table(&table_path).await?;
 let log_scanner = table.new_scan().create_log_scanner()?;
 
-// Subscribe to bucket 0 starting from offset 0
-log_scanner.subscribe(0, 0).await?;
+log_scanner.subscribe(0, EARLIEST_OFFSET).await?;
 
 // Poll for records
 let records = log_scanner.poll(Duration::from_secs(10)).await?;
@@ -117,7 +122,7 @@ log_scanner.subscribe(0, latest).await?;
 ```rust
 let num_buckets = table.get_table_info().get_num_buckets();
 for bucket_id in 0..num_buckets {
-    log_scanner.subscribe(bucket_id, 0).await?;
+    log_scanner.subscribe(bucket_id, EARLIEST_OFFSET).await?;
 }
 ```
 
