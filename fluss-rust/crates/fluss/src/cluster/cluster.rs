@@ -996,8 +996,6 @@ mod tests {
         assert!(nodes.is_empty());
     }
 
-    // Expected from issue 5452 and Java PR 4763: address-based exclusion filters by
-    // (host, port) rather than server_id, and returns None when no other address exists.
     #[test]
     fn get_one_available_server_excluding_address_filters_by_host_and_port() {
         let empty = Cluster::default();

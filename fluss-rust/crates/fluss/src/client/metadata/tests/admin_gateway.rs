@@ -304,17 +304,21 @@ async fn coordinator_mutations_refresh_but_only_replay_a_rejected_request() {
     .await;
 }
 
-// Expected from issue 5452 and Java PR 4763: when a read-only Admin request fails to connect
-// to a TabletServer and refreshed metadata still lists that dead address alongside a healthy
-// TabletServer, the single retry must prefer a different TabletServer address.
 #[tokio::test]
-async fn read_only_admin_retry_prefers_another_tablet_server_address() {
+async fn read_only_admin_retry_prefers_responding_tablet_server() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const CALLS: usize = 64;
+    const MIN_REFRESHES: usize = 32;
+    let dead1 = listen().await;
+    let dead2 = listen().await;
     let healthy = listen().await;
-    let mut nodes = server_metadata(&[1, 2], 0);
-    nodes.tablet_servers[1].port = i32::from(healthy.local_addr().unwrap().port());
+    // Two distinct unavailable addresses remain in refreshed metadata alongside the healthy peer.
+    let mut nodes = server_metadata(&[1, 2, 3], 0);
+    nodes.tablet_servers[0].port = i32::from(dead1.local_addr().unwrap().port());
+    nodes.tablet_servers[1].port = i32::from(dead2.local_addr().unwrap().port());
+    nodes.tablet_servers[2].port = i32::from(healthy.local_addr().unwrap().port());
+    drop((dead1, dead2));
+
     let admin = admin(nodes.clone(), "");
     let table = TablePath::new("db", "parts");
     let refreshes = Arc::new(AtomicUsize::new(0));
@@ -341,7 +345,7 @@ async fn read_only_admin_retry_prefers_another_tablet_server_address() {
     };
 
     let client = async {
-        for _ in 0..CALLS {
+        while refreshes.load(Ordering::Acquire) < MIN_REFRESHES {
             let partitions = admin.list_partition_infos(&table).await.unwrap();
             assert!(partitions.is_empty());
         }
@@ -351,15 +355,153 @@ async fn read_only_admin_retry_prefers_another_tablet_server_address() {
         _ = server => unreachable!("server loop should stay alive for the test"),
         result = tokio::time::timeout(Duration::from_secs(5), client) => result.unwrap(),
     }
-    assert!(
-        refreshes.load(Ordering::Acquire) > 0,
-        "expected at least one call to hit the dead server and trigger refresh + retry"
-    );
 }
 
-// Expected from issue 5452 and Java PR 4763: retry avoidance matches by failed (host, port)
-// address rather than server_id, so a server ID that moved to a new healthy address stays
-// eligible while a different server ID at the old failed address is avoided.
+#[tokio::test]
+async fn read_only_admin_retry_ignores_responding_tablet_with_failed_address() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const MIN_REFRESHES: usize = 20;
+    let failed_ts = listen().await;
+    let healthy_ts = listen().await;
+    let mut nodes = server_metadata(&[1, 2], 0);
+    nodes.tablet_servers[0].port = i32::from(failed_ts.local_addr().unwrap().port());
+    nodes.tablet_servers[1].port = i32::from(healthy_ts.local_addr().unwrap().port());
+    let admin = admin(nodes.clone(), "");
+    let table = TablePath::new("db", "parts");
+    let refreshes = Arc::new(AtomicUsize::new(0));
+    let refreshes_seen = Arc::clone(&refreshes);
+
+    // TS1 fails read-only Admin requests but serves MetaData, while TS2 rejects MetaData so
+    // discovery always returns TS1 as the responding tablet.
+    let serve_failed = async {
+        let mut ts =
+            accept_handshake(&failed_ts, TabletServer, &[MetaData, ListPartitionInfos]).await;
+        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
+            match api_key {
+                MetaData => {
+                    refreshes_seen.fetch_add(1, Ordering::Release);
+                    nodes.encode(&mut reply).unwrap();
+                    write_reply(&mut ts, &reply).await;
+                }
+                ListPartitionInfos => {
+                    reply_error(&mut ts, reply, FlussError::NetworkException).await;
+                }
+                other => panic!("unexpected Admin API key: {other:?}"),
+            }
+        }
+    };
+    let serve_healthy = async {
+        let mut ts =
+            accept_handshake(&healthy_ts, TabletServer, &[MetaData, ListPartitionInfos]).await;
+        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
+            match api_key {
+                MetaData => {
+                    reply_error(&mut ts, reply, FlussError::NetworkException).await;
+                }
+                ListPartitionInfos => {
+                    ListPartitionInfosResponse::default()
+                        .encode(&mut reply)
+                        .unwrap();
+                    write_reply(&mut ts, &reply).await;
+                }
+                other => panic!("unexpected Admin API key: {other:?}"),
+            }
+        }
+    };
+
+    let client = async {
+        while refreshes.load(Ordering::Acquire) < MIN_REFRESHES {
+            let partitions = admin.list_partition_infos(&table).await.unwrap();
+            assert!(partitions.is_empty());
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(serve_failed, serve_healthy) } => {
+            unreachable!("server loops should stay alive for the test")
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), client) => result.unwrap(),
+    }
+}
+
+#[tokio::test]
+async fn read_only_admin_retry_ignores_stale_responding_tablet() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dead = listen().await;
+    let stale = listen().await;
+    let moved = listen().await;
+    let mut initial = server_metadata(&[1, 2], 0);
+    initial.tablet_servers[0].port = i32::from(dead.local_addr().unwrap().port());
+    initial.tablet_servers[1].port = i32::from(stale.local_addr().unwrap().port());
+    let mut refreshed = initial.clone();
+    refreshed.tablet_servers[1].port = i32::from(moved.local_addr().unwrap().port());
+    drop(dead);
+
+    let admin = admin(initial, "");
+    let table = TablePath::new("db", "parts");
+    let moved_served = Arc::new(AtomicBool::new(false));
+    let moved_served_flag = Arc::clone(&moved_served);
+
+    let serve_stale = async {
+        let mut ts = accept_handshake(&stale, TabletServer, &[MetaData, ListPartitionInfos]).await;
+        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
+            match api_key {
+                ListPartitionInfos => {
+                    ListPartitionInfosResponse::default()
+                        .encode(&mut reply)
+                        .unwrap();
+                    write_reply(&mut ts, &reply).await;
+                }
+                MetaData => {
+                    refreshed.encode(&mut reply).unwrap();
+                    write_reply(&mut ts, &reply).await;
+                    break;
+                }
+                other => panic!("unexpected Admin API key: {other:?}"),
+            }
+        }
+        // After advertising TS2 at its new endpoint, the retry must not target the old one.
+        tokio::select! {
+            request = read_any_request(&mut ts) => {
+                if let Some((api_key, _)) = request {
+                    panic!("retry reused superseded responding endpoint with {api_key:?}");
+                }
+                let _ = stale.accept().await;
+                panic!("retry reconnected to superseded responding endpoint");
+            }
+            _ = stale.accept() => {
+                panic!("retry reconnected to superseded responding endpoint");
+            }
+        }
+    };
+    let serve_moved = async {
+        let mut ts = accept_handshake(&moved, TabletServer, &[ListPartitionInfos]).await;
+        let mut reply = read_request(&mut ts, ListPartitionInfos).await;
+        moved_served_flag.store(true, Ordering::Release);
+        ListPartitionInfosResponse::default()
+            .encode(&mut reply)
+            .unwrap();
+        write_reply(&mut ts, &reply).await;
+        std::future::pending::<()>().await;
+    };
+
+    let client = async {
+        while !moved_served.load(Ordering::Acquire) {
+            let partitions = admin.list_partition_infos(&table).await.unwrap();
+            assert!(partitions.is_empty());
+        }
+    };
+
+    tokio::select! {
+        _ = async { tokio::join!(serve_stale, serve_moved) } => {
+            unreachable!("server loops should stay alive for the test")
+        }
+        result = tokio::time::timeout(Duration::from_secs(5), client) => result.unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn read_only_admin_retry_excludes_failed_address_not_server_id() {
     const ROUNDS: usize = 20;
@@ -408,8 +550,6 @@ async fn read_only_admin_retry_excludes_failed_address_not_server_id() {
     .await;
 }
 
-// Expected from issue 5452: if the original TabletServer address is the only candidate after
-// metadata refresh, keep the existing behavior and retry it once.
 #[tokio::test]
 async fn read_only_admin_retry_falls_back_to_original_address_when_only_candidate() {
     let listener = listen().await;
