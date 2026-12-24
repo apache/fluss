@@ -22,6 +22,7 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
@@ -32,6 +33,7 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.metadata.ServerSchemaCache;
 import org.apache.fluss.testutils.TestTableNames;
@@ -97,19 +99,36 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("p", DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT())))
                         .build());
-        List<String> parentPath = Collections.singletonList("p");
         TableChange add =
-                TableChange.AddColumn.nested(
-                        parentPath, "b", DataTypes.INT(), null, TableChange.ColumnPosition.last());
-        TableChange rename = TableChange.RenameColumn.nested(parentPath, "b", "amount");
-        TableChange widen =
-                TableChange.ModifyColumn.nested(
-                        parentPath, "amount", DataTypes.BIGINT(), null, null);
+                TableChange.addColumn(
+                        "p.b", DataTypes.INT(), null, TableChange.ColumnPosition.last());
+        TableChange rename = TableChange.renameColumn("p.b", "amount");
+        TableChange widen = TableChange.modifyColumn("p.amount", DataTypes.BIGINT(), null, null);
         SchemaInfo original = admin.getTableSchema(path).get();
         assertThatThrownBy(
                         () -> admin.alterTable(path, Collections.singletonList(add), false).get())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("nested columns");
+        // Older clients can send a dotted name as a top-level ADD.
+        AlterTableRequest request =
+                ClientRpcMessageUtils.makeAlterTableRequest(
+                        path,
+                        Collections.singletonList(
+                                TableChange.addColumn(
+                                        "b",
+                                        DataTypes.INT(),
+                                        null,
+                                        TableChange.ColumnPosition.last())),
+                        false);
+        request.getAddColumnAt(0).setColumnName("p.b");
+        assertThatThrownBy(
+                        () ->
+                                FLUSS_CLUSTER_EXTENSION
+                                        .newCoordinatorClient()
+                                        .alterTable(request)
+                                        .get())
+                .hasMessageContaining("Only top-level ADD COLUMN LAST");
+
         // The first addition succeeds on the private copy before the duplicate is rejected.
         assertThatThrownBy(() -> alterAndWait(add, add))
                 .isInstanceOf(InvalidAlterTableException.class)
@@ -117,12 +136,8 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
 
         TableChange insert =
-                TableChange.AddColumn.nested(
-                        parentPath,
-                        "x",
-                        DataTypes.INT(),
-                        null,
-                        TableChange.ColumnPosition.after("a"));
+                TableChange.addColumn(
+                        "p.x", DataTypes.INT(), null, TableChange.ColumnPosition.after("a"));
         Schema added = alterAndWait(add, insert);
         RowType row = (RowType) added.getColumn("p").getDataType();
         assertThat(row.getFieldNames()).containsExactly("a", "x", "b");
@@ -184,6 +199,28 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
                         .isEqualTo(row(1, 300, 200));
             }
         }
+    }
+
+    @Test
+    void testAdminRejectsLiteralDotsInNewFieldNames() throws Exception {
+        Schema invalid = Schema.newBuilder().column("user.age", DataTypes.INT()).build();
+        assertThatThrownBy(() -> createOrders(invalid))
+                .hasMessageContaining("must not contain '.'");
+        assertThat(admin.tableExists(path).get()).isFalse();
+
+        TableDescriptor table = TableDescriptor.builder().schema(ORDERS).distributedBy(1).build();
+        admin.createTable(path, table, false).get();
+        SchemaInfo original = admin.getTableSchema(path).get();
+        TableChange add =
+                TableChange.addColumn(
+                        "info",
+                        DataTypes.ARRAY(invalid.getRowType()),
+                        null,
+                        TableChange.ColumnPosition.last());
+        assertThatThrownBy(
+                        () -> admin.alterTable(path, Collections.singletonList(add), false).get())
+                .hasMessageContaining("must not contain '.'");
+        assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
     }
 
     @Test

@@ -803,6 +803,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
 
         validateBulkLoadSupport(tablePath, tableDescriptor);
         if (!databaseExists) {
+            SchemaUpdate.validateNewFieldNames(tableDescriptor.getSchema().getRowType());
             metadataManager.createDatabase(
                     databaseName, DatabaseDescriptor.builder().build(), true);
         }
@@ -882,6 +883,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         if (ignoreIfExists && metadataManager.tableExists(tablePath)) {
             return;
         }
+        SchemaUpdate.validateNewFieldNames(tableDescriptor.getSchema().getRowType());
 
         // the distribution and bucket count must be set now
         //noinspection OptionalGetWithoutIsPresent
@@ -1179,7 +1181,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
             } else if (change instanceof TableChange.ModifyColumn) {
                 throw new SchemaChangeException("Not support modify column now.");
             }
-            throw new InvalidAlterTableException("Only ADD COLUMN LAST is supported.");
+            throw new InvalidAlterTableException("Only top-level ADD COLUMN LAST is supported.");
         }
         metadataManager.alterTableSchema(
                 tablePath, changes, ignoreIfNotExists, currentSession().getPrincipal());

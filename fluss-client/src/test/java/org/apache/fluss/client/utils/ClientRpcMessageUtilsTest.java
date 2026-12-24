@@ -451,14 +451,15 @@ class ClientRpcMessageUtilsTest {
 
     @Test
     void testColumnConvertersRejectNestedChanges() {
-        List<String> parent = Collections.singletonList("p");
+        String path = "user.age";
         TableChange.AddColumn add =
-                TableChange.AddColumn.nested(
-                        parent, "x", DataTypes.INT(), null, TableChange.ColumnPosition.last());
-        TableChange.DropColumn drop = TableChange.DropColumn.nested(parent, "x");
-        TableChange.RenameColumn rename = TableChange.RenameColumn.nested(parent, "x", "y");
+                TableChange.addColumn(
+                        path, DataTypes.INT(), null, TableChange.ColumnPosition.last());
+        TableChange.DropColumn drop = TableChange.dropColumn(path);
+        TableChange.RenameColumn rename = TableChange.renameColumn(path, "years");
+        TableChange.RenameColumn renameToPath = TableChange.renameColumn("age", path);
         TableChange.ModifyColumn modify =
-                TableChange.ModifyColumn.nested(parent, "x", DataTypes.BIGINT(), null, null);
+                TableChange.modifyColumn(path, DataTypes.BIGINT(), null, null);
 
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> ClientRpcMessageUtils.toPbAddColumn(add));
@@ -466,6 +467,8 @@ class ClientRpcMessageUtilsTest {
                 .isThrownBy(() -> ClientRpcMessageUtils.toPbDropColumn(drop));
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> ClientRpcMessageUtils.toPbRenameColumn(rename));
+        assertThatIllegalArgumentException()
+                .isThrownBy(() -> ClientRpcMessageUtils.toPbRenameColumn(renameToPath));
         assertThatIllegalArgumentException()
                 .isThrownBy(() -> ClientRpcMessageUtils.toPbModifyColumn(modify));
     }

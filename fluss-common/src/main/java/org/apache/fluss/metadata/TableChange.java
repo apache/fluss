@@ -17,14 +17,10 @@
 
 package org.apache.fluss.metadata;
 
-import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -49,7 +45,7 @@ public interface TableChange {
             DataType dataType,
             @Nullable String comment,
             ColumnPosition position) {
-        return addColumn(columnName, dataType, comment, position, null);
+        return new AddColumn(columnName, dataType, comment, position, null);
     }
 
     /**
@@ -63,8 +59,7 @@ public interface TableChange {
             @Nullable String comment,
             ColumnPosition position,
             @Nullable AggFunction aggFunction) {
-        return new AddColumn(
-                Collections.emptyList(), columnName, dataType, comment, position, aggFunction);
+        return new AddColumn(columnName, dataType, comment, position, aggFunction);
     }
 
     /**
@@ -95,8 +90,7 @@ public interface TableChange {
             DataType dataType,
             @Nullable String comment,
             @Nullable ColumnPosition columnPosition) {
-        return new ModifyColumn(
-                Collections.emptyList(), columnName, dataType, comment, columnPosition);
+        return new ModifyColumn(columnName, dataType, comment, columnPosition);
     }
 
     /**
@@ -113,7 +107,7 @@ public interface TableChange {
      * @return a TableChange represents the modification.
      */
     static RenameColumn renameColumn(String oldColumnName, String newColumnName) {
-        return new RenameColumn(Collections.emptyList(), oldColumnName, newColumnName);
+        return new RenameColumn(oldColumnName, newColumnName);
     }
 
     /**
@@ -129,7 +123,7 @@ public interface TableChange {
      * @return a TableChange represents the modification.
      */
     static DropColumn dropColumn(String columnName) {
-        return new DropColumn(Collections.emptyList(), columnName);
+        return new DropColumn(columnName);
     }
 
     static SetOption set(String key, String value) {
@@ -296,34 +290,6 @@ public interface TableChange {
     /** A table change to modify the table schema. */
     interface SchemaChange extends TableChange {}
 
-    /** A column change whose parent ROW names and leaf name are all literal. */
-    @Internal
-    abstract class ColumnChange implements SchemaChange {
-        private final List<String> parentPath;
-        private final String name;
-
-        private ColumnChange(List<String> parentPath, String name) {
-            this.parentPath = parentPath;
-            this.name = name;
-        }
-
-        static List<String> nestedPath(List<String> parentPath) {
-            checkArgument(!parentPath.isEmpty(), "A nested column requires a parent ROW.");
-            return Collections.unmodifiableList(new ArrayList<>(parentPath));
-        }
-
-        /** Returns the parent ROW path, or an empty list for a top-level column. */
-        @Internal
-        public List<String> getParentPath() {
-            return parentPath;
-        }
-
-        /** Returns the literal field name, using the old name for a rename. */
-        public String getName() {
-            return name;
-        }
-    }
-
     /**
      * A table change to add a column.
      *
@@ -333,7 +299,8 @@ public interface TableChange {
      *    ALTER TABLE &lt;table_name&gt; ADD &lt;column_definition&gt; &lt;column_position&gt;
      * </pre>
      */
-    class AddColumn extends ColumnChange {
+    class AddColumn implements SchemaChange {
+        private final String name;
         private final DataType dataType;
         private final @Nullable String comment;
         private final @Nullable AggFunction aggFunction;
@@ -341,28 +308,20 @@ public interface TableChange {
         private final ColumnPosition position;
 
         private AddColumn(
-                List<String> parentPath,
                 String name,
                 DataType dataType,
                 @Nullable String comment,
                 ColumnPosition position,
                 @Nullable AggFunction aggFunction) {
-            super(parentPath, name);
+            this.name = name;
             this.dataType = dataType;
             this.comment = comment;
             this.position = position;
             this.aggFunction = aggFunction;
         }
 
-        /** Adds a field to the specified parent ROW. */
-        @Internal
-        public static AddColumn nested(
-                List<String> parentPath,
-                String name,
-                DataType dataType,
-                @Nullable String comment,
-                ColumnPosition position) {
-            return new AddColumn(nestedPath(parentPath), name, dataType, comment, position, null);
+        public String getName() {
+            return name;
         }
 
         public DataType getDataType() {
@@ -387,7 +346,7 @@ public interface TableChange {
             String result =
                     "AddColumn{"
                             + "name='"
-                            + getName()
+                            + name
                             + '\''
                             + ", dataType="
                             + dataType
@@ -402,51 +361,44 @@ public interface TableChange {
     }
 
     /** A table change to drop a column. */
-    class DropColumn extends ColumnChange {
-        private DropColumn(List<String> parentPath, String name) {
-            super(parentPath, name);
+    class DropColumn implements SchemaChange {
+        private final String name;
+
+        private DropColumn(String name) {
+            this.name = name;
         }
 
-        /** Drops a field from the specified parent ROW. */
-        @Internal
-        public static DropColumn nested(List<String> parentPath, String name) {
-            return new DropColumn(nestedPath(parentPath), name);
+        public String getName() {
+            return name;
         }
 
         @Override
         public String toString() {
-            return "DropColumn{" + "name='" + getName() + '\'' + '}';
+            return "DropColumn{" + "name='" + name + '\'' + '}';
         }
     }
 
     /** A table change to modify a column. */
-    class ModifyColumn extends ColumnChange {
+    class ModifyColumn implements SchemaChange {
+        private final String name;
         private final DataType dataType;
         private final @Nullable String comment;
 
         private final @Nullable ColumnPosition newPosition;
 
         private ModifyColumn(
-                List<String> parentPath,
                 String name,
                 DataType dataType,
                 @Nullable String comment,
                 @Nullable ColumnPosition newPosition) {
-            super(parentPath, name);
+            this.name = name;
             this.dataType = dataType;
             this.comment = comment;
             this.newPosition = newPosition;
         }
 
-        /** Modifies a field in the specified parent ROW. */
-        @Internal
-        public static ModifyColumn nested(
-                List<String> parentPath,
-                String name,
-                DataType dataType,
-                @Nullable String comment,
-                @Nullable ColumnPosition newPosition) {
-            return new ModifyColumn(nestedPath(parentPath), name, dataType, comment, newPosition);
+        public String getName() {
+            return name;
         }
 
         public DataType getDataType() {
@@ -467,7 +419,7 @@ public interface TableChange {
         public String toString() {
             return "ModifyColumn{"
                     + "name='"
-                    + getName()
+                    + name
                     + '\''
                     + ", dataType="
                     + dataType
@@ -481,23 +433,17 @@ public interface TableChange {
     }
 
     /** A table change to modify a column's name. */
-    class RenameColumn extends ColumnChange {
+    class RenameColumn implements SchemaChange {
+        private final String oldColumnName;
         private final String newColumnName;
 
-        private RenameColumn(List<String> parentPath, String oldColumnName, String newColumnName) {
-            super(parentPath, oldColumnName);
+        private RenameColumn(String oldColumnName, String newColumnName) {
+            this.oldColumnName = oldColumnName;
             this.newColumnName = newColumnName;
         }
 
-        /** Renames a field within the specified parent ROW. */
-        @Internal
-        public static RenameColumn nested(
-                List<String> parentPath, String oldColumnName, String newColumnName) {
-            return new RenameColumn(nestedPath(parentPath), oldColumnName, newColumnName);
-        }
-
         public String getOldColumnName() {
-            return getName();
+            return oldColumnName;
         }
 
         public String getNewColumnName() {
@@ -508,7 +454,7 @@ public interface TableChange {
         public String toString() {
             return "RenameColumn{"
                     + "oldColumnName='"
-                    + getName()
+                    + oldColumnName
                     + '\''
                     + ", newColumnName='"
                     + newColumnName

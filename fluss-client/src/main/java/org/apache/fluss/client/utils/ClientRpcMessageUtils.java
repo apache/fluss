@@ -860,7 +860,7 @@ public class ClientRpcMessageUtils {
     }
 
     public static PbAddColumn toPbAddColumn(TableChange.AddColumn addColumn) {
-        checkTopLevelColumn(addColumn);
+        checkTopLevelColumn(addColumn.getName());
         ColumnPositionType columnPositionType = ColumnPositionType.from(addColumn.getPosition());
 
         PbAddColumn pbAddColumn =
@@ -887,19 +887,20 @@ public class ClientRpcMessageUtils {
     }
 
     public static PbDropColumn toPbDropColumn(TableChange.DropColumn dropColumn) {
-        checkTopLevelColumn(dropColumn);
+        checkTopLevelColumn(dropColumn.getName());
         return new PbDropColumn().setColumnName(dropColumn.getName());
     }
 
     public static PbRenameColumn toPbRenameColumn(TableChange.RenameColumn dropColumn) {
-        checkTopLevelColumn(dropColumn);
+        checkTopLevelColumn(dropColumn.getOldColumnName());
+        checkTopLevelColumn(dropColumn.getNewColumnName());
         return new PbRenameColumn()
                 .setOldColumnName(dropColumn.getOldColumnName())
                 .setNewColumnName(dropColumn.getNewColumnName());
     }
 
     public static PbModifyColumn toPbModifyColumn(TableChange.ModifyColumn modifyColumn) {
-        checkTopLevelColumn(modifyColumn);
+        checkTopLevelColumn(modifyColumn.getName());
         PbModifyColumn pbModifyColumn =
                 new PbModifyColumn()
                         .setColumnName(modifyColumn.getName())
@@ -917,10 +918,8 @@ public class ClientRpcMessageUtils {
         return pbModifyColumn;
     }
 
-    private static void checkTopLevelColumn(TableChange.ColumnChange change) {
-        checkArgument(
-                change.getParentPath().isEmpty(),
-                "Admin does not support altering nested columns yet.");
+    private static void checkTopLevelColumn(String name) {
+        checkArgument(!name.contains("."), "Admin does not support altering nested columns yet.");
     }
 
     public static List<ConfigEntry> toConfigEntries(List<PbDescribeConfig> pbDescribeConfigs) {
