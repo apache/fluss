@@ -28,6 +28,7 @@ import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTimestampException;
 import org.apache.fluss.exception.LogOffsetOutOfRangeException;
 import org.apache.fluss.exception.LogStorageException;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
@@ -115,6 +116,7 @@ public final class LogTablet {
     private volatile int tieredLogLocalSegments;
     private volatile long effectiveLocalLogTtlMs;
     private volatile boolean isDataLakeEnabled;
+    @Nullable private volatile DataLakeFormat dataLakeFormat;
     private final Clock clock;
     private final boolean isChangeLog;
 
@@ -366,6 +368,7 @@ public final class LogTablet {
         this.tieredLogLocalSegments = tieredLogLocalSegments;
         this.effectiveLocalLogTtlMs = effectiveLocalLogTtlMs;
         this.isDataLakeEnabled = isDataLakeEnabled;
+        this.dataLakeFormat = newTableConfig.getDataLakeFormat().orElse(null);
     }
 
     public long getLeaderEndOffsetSnapshot() {
@@ -786,8 +789,13 @@ public final class LogTablet {
         return effectiveLocalLogTtlMs;
     }
 
+    /** Records the last observed snapshot ID for Iceberg and the highest ID for other formats. */
     public void updateLakeTableSnapshotId(long snapshotId) {
-        if (snapshotId > this.lakeTableSnapshotId) {
+        if (dataLakeFormat == DataLakeFormat.ICEBERG) {
+            // A newer Iceberg snapshot can have a smaller ID. A late notification may leave
+            // this ID stale, but it cannot roll back the independently tracked lake offsets.
+            this.lakeTableSnapshotId = snapshotId;
+        } else if (snapshotId > this.lakeTableSnapshotId) {
             this.lakeTableSnapshotId = snapshotId;
         }
     }

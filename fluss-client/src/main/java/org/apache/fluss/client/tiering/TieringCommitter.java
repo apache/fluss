@@ -145,32 +145,21 @@ public class TieringCommitter<WriteResult, Committable> {
                                 tablePath, currentTableInfo, lakeTieringConfig, flussConf))) {
             // to committable
             Committable committable = lakeCommitter.toCommittable(writeResults);
-            boolean deletionVectors = currentTableInfo.getTableConfig().isDeletionVectorsEnabled();
-            if (failed != null) {
-                if (!writeResults.isEmpty()) {
-                    abortQuietly(lakeCommitter, committable, tablePath);
-                }
-                if (deletionVectors) {
-                    FsPath lakeTableSnapshotDir =
-                            FlussPaths.remoteLakeTableSnapshotDir(currentTableInfo, flussConf);
-                    deleteStagedPositionIndexDeltas(
-                            tableId,
-                            new FlussPositionIndexStore(lakeTableSnapshotDir),
-                            committableWriteResults);
-                }
-                throw new IllegalStateException(
-                        String.format(
-                                "The split of bucket %s of table %s failed: %s",
-                                failed.tableBucket(), tablePath, failed.failureReason()));
-            }
-            if (deletionVectors) {
+            if (currentTableInfo.getTableConfig().isDeletionVectorsEnabled()) {
                 return commitWithDeletionVectors(
                         currentTableInfo,
                         lakeCommitter,
                         committable,
                         committableWriteResults,
                         logEndOffsets,
-                        logMaxTieredTimestamps);
+                        logMaxTieredTimestamps,
+                        failed);
+            }
+            if (failed != null) {
+                if (!writeResults.isEmpty()) {
+                    abortQuietly(lakeCommitter, committable, tablePath);
+                }
+                throw splitFailure(failed, tablePath);
             }
             if (!hasTieringProgress) {
                 LOG.info(
@@ -255,13 +244,22 @@ public class TieringCommitter<WriteResult, Committable> {
         }
     }
 
+    private static IllegalStateException splitFailure(
+            TableBucketWriteResult<?> failed, TablePath tablePath) {
+        return new IllegalStateException(
+                String.format(
+                        "The split of bucket %s of table %s failed: %s",
+                        failed.tableBucket(), tablePath, failed.failureReason()));
+    }
+
     private TieringCommitResult<Committable> commitWithDeletionVectors(
             TableInfo table,
             LakeCommitter<WriteResult, Committable> lake,
             Committable committable,
             List<TableBucketWriteResult<WriteResult>> results,
             Map<TableBucket, Long> tieredLogEndOffsets,
-            Map<TableBucket, Long> timestamps)
+            Map<TableBucket, Long> timestamps,
+            @Nullable TableBucketWriteResult<WriteResult> failed)
             throws Exception {
         long tableId = table.getTableId();
         TablePath path = table.getTablePath();
@@ -273,18 +271,18 @@ public class TieringCommitter<WriteResult, Committable> {
         try {
             LakeSnapshot previous = getLatestLakeSnapshot(path);
             Long baseSnapshotId = previous == null ? null : previous.getSnapshotId();
+            // Recover first even if a split failed because its base snapshot expired in the lake.
             CommittedLakeSnapshot missing = lake.getMissingLakeSnapshot(baseSnapshotId);
             if (missing != null) {
                 registerMissingLakeSnapshot(tableId, lakeTableSnapshotDir, missing);
-                checkState(
-                        tieredLogEndOffsets.isEmpty(),
-                        "Recovered a lake snapshot of %s. Replan the round.",
-                        path);
             }
-
+            if (failed != null) {
+                throw splitFailure(failed, path);
+            }
             if (tieredLogEndOffsets.isEmpty()) {
                 return new TieringCommitResult<>(null, null);
             }
+            checkState(missing == null, "Recovered a lake snapshot of %s. Replan the round.", path);
             // A split can advance through empty WAL batches without staging an index delta.
             long registeredBase = baseSnapshotId == null ? EMPTY_LAKE : baseSnapshotId;
             for (TableBucketWriteResult<WriteResult> result : results) {

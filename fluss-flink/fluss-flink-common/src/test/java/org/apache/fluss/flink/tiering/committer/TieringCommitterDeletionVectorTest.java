@@ -187,6 +187,29 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         assertIdleLeaderNotified(2);
     }
 
+    @Test
+    void testRecoverMissingSnapshotOnSplitFailure() throws Exception {
+        commitBucket(EMPTY_LAKE, 10);
+        lake.loseNextResponse = true;
+        assertThatThrownBy(() -> commitBucket(1, 20)).hasMessage("Lost commit response");
+        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId()).isOne();
+
+        // The retry still reads snapshot 1, which has already expired in the lake.
+        TableBucketWriteResult<TestingWriteResult> failed =
+                new TableBucketWriteResult<>(
+                        defaultTablePath, bucket, null, null, -1, -1, 1, "expired base", 1L);
+        assertThatThrownBy(() -> commit(Collections.singletonList(failed)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("expired base");
+
+        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId())
+                .isEqualTo(2);
+        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
+                .containsEntry(bucket, 20L);
+        assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
+        assertCommitFilesExist(true);
+    }
+
     @ParameterizedTest
     @ValueSource(longs = {12L, 30L})
     void testRejectStaleOffsetOnlyResult(long endOffset) throws Exception {
