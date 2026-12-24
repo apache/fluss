@@ -25,6 +25,7 @@ import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvStorageException;
+import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.KvFormat;
@@ -405,6 +406,10 @@ final class KvManagerTest {
         assertThat(log.localLogEndOffset()).isZero();
 
         tablet.appendDedupLog(records, table, 1, metrics);
+        KeyEncoder encoder =
+                CompactedKeyEncoder.createKeyEncoder(
+                        schema.getRowType(), table.getPhysicalDedupKeys());
+        tablet.getRocksDBKv().put(encoder.encodeKey(GenericRow.of(4)), new byte[] {1});
         MemoryLogRecords mixed =
                 createBasicMemoryLogRecords(
                         schema.getRowType(),
@@ -414,23 +419,48 @@ final class KvManagerTest {
                         CURRENT_LOG_MAGIC_VALUE,
                         42L,
                         0,
-                        Collections.nCopies(2, ChangeType.APPEND_ONLY),
-                        Arrays.asList(new Object[] {2}, new Object[] {3}),
+                        Collections.nCopies(5, ChangeType.APPEND_ONLY),
+                        Arrays.asList(
+                                new Object[] {2},
+                                new Object[] {4},
+                                new Object[] {3},
+                                new Object[] {3},
+                                new Object[] {5}),
                         LogFormat.ARROW,
                         DEFAULT_COMPRESSION,
                         true);
         tablet.appendDedupLog(mixed, table, 1, metrics);
         assertThat(tablet.appendDedupLog(mixed, table, 1, metrics).duplicated()).isTrue();
+        MemoryLogRecords outOfOrder =
+                createBasicMemoryLogRecords(
+                        schema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        42L,
+                        10,
+                        Collections.nCopies(2, ChangeType.APPEND_ONLY),
+                        Arrays.asList(new Object[] {6}, new Object[] {7}),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
+        assertThatThrownBy(() -> tablet.appendDedupLog(outOfOrder, table, 1, metrics))
+                .isInstanceOf(OutOfOrderSequenceException.class);
+        assertThat(log.localLogEndOffset()).isEqualTo(7L);
+        assertThat(tablet.getKvPreWriteBuffer().getAllKvEntries())
+                .extracting(entry -> entry.getLogSequenceNumber())
+                .containsExactly(0L, 1L, 4L, 6L);
         // A fully skipped batch still contributes its original input count.
         tablet.appendDedupLog(records, table, 1, metrics);
         assertThat(
                         ((Meter) metrics.getMetrics().get(MetricNames.DEDUP_INPUT_RECORDS_RATE))
                                 .getCount())
-                .isEqualTo(6);
+                .isEqualTo(9);
         assertThat(
                         ((Meter) metrics.getMetrics().get(MetricNames.DEDUP_SKIPPED_RECORDS_RATE))
                                 .getCount())
-                .isEqualTo(3);
+                .isEqualTo(5);
         long logEndOffset = log.localLogEndOffset();
         tablet.close();
 

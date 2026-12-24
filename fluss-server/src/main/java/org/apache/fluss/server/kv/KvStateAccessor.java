@@ -33,6 +33,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -91,15 +92,13 @@ public final class KvStateAccessor {
         return encodeKey(BytesUtils.toArray(primaryKey), originalPartitionName);
     }
 
-    boolean containsKey(Key key) throws IOException {
-        if (historicalPartition) {
-            // Historical tombstones can only be distinguished by reading the value.
-            return lookupLocal(key).isPresent();
-        }
-        KvStateLookupResult buffered = lookupPreWriteBuffer(key);
-        return buffered.status() == KvStateLookupResult.Status.NOT_FOUND
-                ? rocksDBKv.containsKey(key.get())
-                : buffered.isPresent();
+    /** Dedup markers are insert-only, so a buffered miss can be checked on disk. */
+    boolean containsInPreWriteBuffer(Key key) {
+        return preWriteBuffer.get(key) != null;
+    }
+
+    boolean[] containsKeysInRocksDB(List<byte[]> keys) throws IOException {
+        return rocksDBKv.containsKeys(keys);
     }
 
     /** Looks up local state, preserving the distinction between missing keys and deletes. */

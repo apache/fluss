@@ -49,7 +49,11 @@ import org.apache.fluss.utils.clock.Clock;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /** Stages deduplication keys at their original Arrow WAL offsets under the tablet write lock. */
@@ -164,6 +168,9 @@ final class KvDedupWriteProcessor implements AutoCloseable {
         byte[] changeTypes = null;
         int retained = 0;
         try {
+            Map<KvPreWriteBuffer.Key, Integer> firstIndexes =
+                    new LinkedHashMap<>(Math.max(16, (int) (recordCount / 0.75f) + 1));
+            List<byte[]> keys = new ArrayList<>(recordCount);
             try (CloseableIterator<LogRecord> rows = batch.records(readContext)) {
                 for (int index = 0; rows.hasNext(); index++) {
                     InternalRow row = rows.next().getRow();
@@ -187,10 +194,23 @@ final class KvDedupWriteProcessor implements AutoCloseable {
                         throw new InvalidTableException(
                                 "ProduceLog row does not match its bucket.");
                     }
-                    if (stateAccessor.containsKey(key)) {
+                    if (stateAccessor.containsInPreWriteBuffer(key)
+                            || firstIndexes.putIfAbsent(key, index) != null) {
                         changeTypes = markSkipped(changeTypes, recordCount, index);
                     } else {
-                        stateAccessor.insert(key, marker, startOffset + index);
+                        keys.add(key.get());
+                    }
+                }
+            }
+            if (!keys.isEmpty()) {
+                boolean[] present = stateAccessor.containsKeysInRocksDB(keys);
+                int candidate = 0;
+                for (Map.Entry<KvPreWriteBuffer.Key, Integer> entry : firstIndexes.entrySet()) {
+                    int firstIndex = entry.getValue();
+                    if (present[candidate++]) {
+                        changeTypes = markSkipped(changeTypes, recordCount, firstIndex);
+                    } else {
+                        stateAccessor.insert(entry.getKey(), marker, startOffset + firstIndex);
                         retained++;
                     }
                 }

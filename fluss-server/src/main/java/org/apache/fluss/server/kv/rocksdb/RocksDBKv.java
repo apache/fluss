@@ -84,6 +84,8 @@ public class RocksDBKv implements AutoCloseable {
     /** The write options to use in the states. We disable write ahead logging. */
     private final WriteOptions writeOptions;
 
+    private final ReadOptions multiGetReadOptions = new ReadOptions().setAsyncIo(true);
+
     /**
      * We are not using the default column family for KV ops, but we still need to remember this
      * handle so that we can close it properly when the kv is closed. Note that the one returned by
@@ -216,6 +218,26 @@ public class RocksDBKv implements AutoCloseable {
             return db.get(key, ArrayUtils.EMPTY_BYTE_ARRAY) != RocksDB.NOT_FOUND;
         } catch (RocksDBException e) {
             throw new IOException("Fail to get key.", e);
+        }
+    }
+
+    /** Returns exact presence in input order, including keys with empty values. */
+    public boolean[] containsKeys(List<byte[]> keys) throws IOException {
+        if (keys.isEmpty()) {
+            return new boolean[0];
+        }
+        if (keys.size() == 1) {
+            return new boolean[] {containsKey(keys.get(0))};
+        }
+        try {
+            List<byte[]> values = db.multiGetAsList(multiGetReadOptions, keys);
+            boolean[] present = new boolean[keys.size()];
+            for (int i = 0; i < present.length; i++) {
+                present[i] = values.get(i) != null;
+            }
+            return present;
+        } catch (RocksDBException e) {
+            throw new IOException("Fail to get keys.", e);
         }
     }
 
@@ -506,6 +528,7 @@ public class RocksDBKv implements AutoCloseable {
                 }
             }
         } finally {
+            IOUtils.closeQuietly(multiGetReadOptions);
             // IMPORTANT: null reference to signal potential async checkpoint workers that the db
             // was disposed, as working on the disposed object results in SEGFAULTS.
             if (db != null) {

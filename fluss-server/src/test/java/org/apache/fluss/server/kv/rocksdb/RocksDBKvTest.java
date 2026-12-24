@@ -49,6 +49,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -66,6 +67,12 @@ class RocksDBKvTest {
             byte[] key = {1};
             kv.put(key, new byte[0]);
             assertThat(kv.containsKey(key)).isTrue();
+            assertThat(kv.containsKeys(Collections.emptyList())).isEmpty();
+            assertThat(kv.containsKeys(Collections.singletonList(key))).containsExactly(true);
+            byte[] other = {2};
+            kv.put(other, new byte[] {1});
+            assertThat(kv.containsKeys(Arrays.asList(other, new byte[] {3}, key, other)))
+                    .containsExactly(true, false, true, true);
             kv.put(key, new byte[] {1, 2});
             assertThat(kv.containsKey(key)).isTrue();
             kv.delete(key);
