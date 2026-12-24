@@ -1631,18 +1631,19 @@ impl WriteResponse for PutKvResponse {
 mod tests {
     use super::*;
     use crate::client::write::write_format::WriteFormat;
-    use crate::client::{ResultHandle, WriteRecord};
+    use crate::client::{ResultHandle, WriteCallbackBatch, WriteRecord, WriteResultFuture};
     use crate::cluster::ServerType;
     use crate::config::Config;
     use crate::metadata::{PhysicalTablePath, TableInfo, TablePath};
     use crate::proto::{
-        ApiVersionsResponse, PbApiVersion, PbProduceLogRespForBucket, ProduceLogResponse,
+        ApiVersionsResponse, ErrorResponse, InitWriterResponse, PbApiVersion,
+        PbProduceLogRespForBucket, ProduceLogResponse,
     };
     use crate::record::LogRecordBatch;
     use crate::record::kv::KvRecordBatch;
     use crate::row::{Datum, GenericRow};
-    use crate::rpc::FlussError;
     use crate::rpc::message::REQUEST_HEADER_LENGTH;
+    use crate::rpc::{ApiKey, FlussError};
     use crate::test_utils::{
         build_cluster_arc, build_cluster_arc_with_port, build_cluster_with_tables, build_table_info,
     };
@@ -1655,7 +1656,6 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
 
-    mod init_writer;
     mod partition_creation;
 
     fn disabled_idempotence() -> Arc<IdempotenceManager> {
@@ -3602,6 +3602,10 @@ mod tests {
     async fn finish_sender(sender: &Sender, tx: mpsc::Sender<()>, task: JoinHandle<Result<()>>) {
         drop(tx);
         task.await.expect("sender task").expect("sender result");
+        assert_batches_released(sender);
+    }
+
+    fn assert_batches_released(sender: &Sender) {
         assert!(!sender.accumulator.has_incomplete());
         assert!(sender.in_flight_batches.lock().is_empty());
         assert_eq!(
@@ -3709,6 +3713,114 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[tokio::test]
+    async fn init_retry_exhaustion_aborts_all_batches_and_allows_new_writes() {
+        bounded(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let first = TablePath::new("db", "first");
+            let second = TablePath::new("db", "second");
+            let cluster = Arc::new(build_cluster_with_tables(
+                &[(&first, 1, 1), (&second, 2, 1)],
+                listener_port(&listener),
+            ));
+            let sender = write_stack_over(Arc::clone(&cluster), 0, 5);
+            let first = Arc::new(build_table_info(first, 1, 1));
+            let second = Arc::new(build_table_info(second, 2, 1));
+
+            // Hold an old writer's batch across reinitialization on another table.
+            let in_flight = append_write(&sender, &cluster, &first, false);
+            let mut drained = sender.drain_ready_sends(&SendQueues::default()).unwrap().0;
+            let old_batch = drained.remove(&1).unwrap().pop().unwrap();
+            sender.idempotence_manager.reset_writer_id();
+            let queued = append_write(&sender, &cluster, &second, false);
+            let (tx, task) = run_sender(&sender);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            answer_api_versions(&mut stream).await;
+
+            let init_writer = i16::from(ApiKey::InitWriter);
+            let body = ErrorResponse {
+                error_code: FlussError::RequestTimeOut.code(),
+                error_message: Some("allocation timed out".into()),
+            }
+            .encode_to_vec();
+            for _ in 0..=Sender::WRITER_ID_RETRY_TIMES {
+                let (api, id, _) = read_request_frame(&mut stream).await;
+                assert_eq!(api, init_writer);
+                stream.write_i32((5 + body.len()) as i32).await.unwrap();
+                stream.write_u8(1).await.unwrap();
+                stream.write_i32(id).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            }
+
+            for handle in [queued, in_flight] {
+                let error = WriteResultFuture::new(handle).await.unwrap_err();
+                let Error::FlussAPIError { api_error } = error else {
+                    panic!("expected a structured InitWriter error, got {error:?}");
+                };
+                assert_eq!(api_error.code, FlussError::RequestTimeOut.code());
+                assert_eq!(api_error.message, "allocation timed out");
+            }
+            assert_batches_released(&sender);
+            assert!(!sender.accumulator.has_undrained());
+            assert!(old_batch.write_batch.is_done());
+            // A late success must not publish a second result.
+            sender.complete_batch(old_batch);
+
+            let next = append_write(&sender, &cluster, &second, true);
+            let (api, id, _) = read_request_frame(&mut stream).await;
+            assert_eq!(api, init_writer);
+            write_controlled_response(&mut stream, id, InitWriterResponse { writer_id: 43 }).await;
+            let (id, sequence) = read_kv_sequence(&mut stream).await;
+            assert_eq!(sequence, 0);
+            respond_kv(&mut stream, id).await;
+            WriteResultFuture::new(next).await.unwrap();
+            finish_sender(&sender, tx, task).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn abort_preserves_a_batch_registered_during_completion() {
+        let (sender, cluster, table) = ordered_write_stack(9092, 0, 5);
+        sender.idempotence_manager.reset_writer_id();
+        let handle = append_write(&sender, &cluster, &table, false);
+
+        // Run the dispatcher inline to submit the next write before abort finishes cleanup.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = Arc::clone(&sender);
+        assert!(
+            WriteResultFuture::new(handle)
+                .try_on_complete(
+                    move |result| {
+                        let next = append_write(&producer, &cluster, &table, false);
+                        tx.send((result, next)).unwrap();
+                    },
+                    WriteCallbackBatch::run,
+                )
+                .is_ok()
+        );
+
+        let aborter = Arc::clone(&sender);
+        let task = std::thread::spawn(move || {
+            aborter.abort_on_init_failure(Error::UnexpectedError {
+                message: "No tablet server available".into(),
+                source: None,
+            });
+        });
+        let (result, next) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        task.join().unwrap();
+        assert!(matches!(result, Err(Error::UnexpectedError { message, .. })
+            if message.contains("No tablet server available")));
+        assert!(sender.accumulator.has_incomplete());
+        assert!(next.wait().now_or_never().is_none());
+
+        sender.idempotence_manager.set_writer_id(43);
+        let mut drained = sender.drain_ready_sends(&SendQueues::default()).unwrap().0;
+        sender.complete_batch(drained.remove(&1).unwrap().pop().unwrap());
+        assert!(WriteResultFuture::new(next).now_or_never().unwrap().is_ok());
+        assert_batches_released(&sender);
     }
 
     #[tokio::test]
