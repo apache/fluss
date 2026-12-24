@@ -335,35 +335,68 @@ final class KvManagerTest {
         assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNull();
     }
 
+    @ParameterizedTest
+    @CsvSource({", 16, 10", "10, 10, 10", "12, 12, 12"})
+    void testBloomFilterBitsPerKey(Double configured, int dedupBits, int primaryKeyBits)
+            throws Exception {
+        if (configured != null) {
+            conf.set(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY, configured);
+        }
+        initTableBuckets(null);
+        TableBucket bucket = new TableBucket(15004L, 0);
+        TableInfo table = dedupTableInfo(tablePath1, bucket);
+        LogTablet log =
+                logManager.getOrCreateLog(
+                        tempDir,
+                        PhysicalTablePath.of(tablePath1),
+                        bucket,
+                        LogFormat.ARROW,
+                        1,
+                        true);
+        KvTablet dedup = createDedupTablet(table, log);
+        KvTablet primaryKey = getOrCreateKv(tablePath2, null, tableBucket2);
+        assertThat(readRocksDBOptions(dedup.getKvTabletDir()))
+                .contains("filter_policy=bloomfilter:" + dedupBits + ":");
+        assertThat(readRocksDBOptions(primaryKey.getKvTabletDir()))
+                .contains("filter_policy=bloomfilter:" + primaryKeyBits + ":");
+    }
+
+    private KvTablet createDedupTablet(TableInfo table, LogTablet log) throws Exception {
+        return kvManager.getOrCreateKv(
+                PhysicalTablePath.of(table.getTablePath()),
+                log.getTableBucket(),
+                log,
+                table,
+                new TestingSchemaGetter(schemaId, table.getSchema()),
+                null);
+    }
+
+    private TableInfo dedupTableInfo(TablePath path, TableBucket bucket) {
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT().copy(false)).build();
+        return TableInfo.of(
+                path,
+                bucket.getTableId(),
+                schemaId,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                        .build(),
+                null,
+                0L,
+                0L);
+    }
+
     @Test
     void testDedupAppendGuards() throws Exception {
         TablePath path = TablePath.of("db1", "dedup_append_guards");
-        PhysicalTablePath physical = PhysicalTablePath.of(path);
-        Schema schema = Schema.newBuilder().column("id", DataTypes.INT().copy(false)).build();
         TableBucket bucket = new TableBucket(15004L, 0);
-        TableInfo table =
-                TableInfo.of(
-                        path,
-                        bucket.getTableId(),
-                        schemaId,
-                        TableDescriptor.builder()
-                                .schema(schema)
-                                .distributedBy(1)
-                                .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
-                                .build(),
-                        null,
-                        0L,
-                        0L);
+        TableInfo table = dedupTableInfo(path, bucket);
+        Schema schema = table.getSchema();
         LogTablet log =
-                logManager.getOrCreateLog(tempDir, physical, bucket, LogFormat.ARROW, 1, true);
-        KvTablet tablet =
-                kvManager.getOrCreateKv(
-                        physical,
-                        bucket,
-                        log,
-                        table,
-                        new TestingSchemaGetter(schemaId, schema),
-                        null);
+                logManager.getOrCreateLog(
+                        tempDir, PhysicalTablePath.of(path), bucket, LogFormat.ARROW, 1, true);
+        KvTablet tablet = createDedupTablet(table, log);
         TableMetricGroup metrics =
                 new TableMetricGroup(
                         NOPMetricRegistry.INSTANCE,
@@ -631,19 +664,23 @@ final class KvManagerTest {
 
     private static void assertPrefixBloomOptions(File tabletDir, boolean expected)
             throws IOException {
+        String options = readRocksDBOptions(tabletDir);
+        if (expected) {
+            assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
+            assertThat(options).contains("filter_policy=bloomfilter");
+        } else {
+            assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
+            assertThat(options).doesNotContain("filter_policy=bloomfilter");
+        }
+    }
+
+    private static String readRocksDBOptions(File tabletDir) throws IOException {
         try (Stream<Path> files = Files.walk(tabletDir.toPath())) {
             Path latest =
                     files.filter(p -> p.getFileName().toString().startsWith("OPTIONS-"))
                             .max(Comparator.comparing(p -> p.getFileName().toString()))
                             .get();
-            String options = new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
-            if (expected) {
-                assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
-                assertThat(options).contains("filter_policy=bloomfilter");
-            } else {
-                assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
-                assertThat(options).doesNotContain("filter_policy=bloomfilter");
-            }
+            return new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
         }
     }
 

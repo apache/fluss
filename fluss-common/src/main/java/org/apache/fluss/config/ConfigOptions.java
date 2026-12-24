@@ -3101,8 +3101,10 @@ public class ConfigOptions {
                     .doubleType()
                     .defaultValue(10.0)
                     .withDescription(
-                            "Bits per key that bloom filter will use, this only take effect when bloom filter is used. "
-                                    + "The default value is 10.0.");
+                            "Bits per key when Bloom filters are enabled. Defaults to 10 for primary key tables "
+                                    + "and 16 for deduplicating log tables, where most lookups miss. Using 16 bits "
+                                    + "lowers the expected false positive rate from about 1% to below 0.1%, "
+                                    + "reducing cold reads of SST files in deeper levels.");
 
     public static final ConfigOption<Boolean> KV_BLOOM_FILTER_BLOCK_BASED_MODE =
             key("kv.rocksdb.bloom-filter.block-based-mode")

@@ -581,9 +581,15 @@ public final class KvTablet {
                                         ? RowTtlCompactionFilterFactory.create(
                                                 kvValueLayout, rowTtl.get(), clock)
                                         : null;
+        Configuration rocksDBConf = serverConf;
+        if (tableConfig.hasDedupKeys()
+                && !serverConf.contains(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY)) {
+            rocksDBConf = new Configuration(serverConf);
+            rocksDBConf.set(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY, 16.0);
+        }
         RocksDBKv kv =
                 buildRocksDBKv(
-                        serverConf,
+                        rocksDBConf,
                         kvTabletDir,
                         sharedRateLimiter,
                         sharedBlockCache,
