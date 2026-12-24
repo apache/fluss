@@ -753,6 +753,14 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                             + ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION
                             + " or newer.");
         }
+        if (tableDescriptor.getSchema().getSequenceGroups().stream()
+                        .anyMatch(Schema.SequenceGroup::isRemoveRecordOnDelete)
+                && currentApiVersion() < ApiKeys.CREATE_TABLE_REMOVE_RECORD_ON_DELETE_MIN_VERSION) {
+            throw new UnsupportedVersionException(
+                    "Whole-record deletion by sequence groups requires CREATE_TABLE version "
+                            + ApiKeys.CREATE_TABLE_REMOVE_RECORD_ON_DELETE_MIN_VERSION
+                            + " or newer.");
+        }
 
         LakeCatalogDynamicLoader.LakeCatalogContainer lakeCatalogContainer =
                 lakeCatalogDynamicLoader.getLakeCatalogContainer();

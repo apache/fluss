@@ -19,7 +19,9 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.memory.MemorySegment;
+import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -30,10 +32,12 @@ import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils.KvRecordBatchFactory;
 import org.apache.fluss.record.KvRecordTestUtils.KvRecordFactory;
+import org.apache.fluss.record.KvRecordTestUtils.MutationRecordEntry;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KvValueEncoding;
@@ -52,6 +56,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
@@ -62,6 +67,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
+import static org.apache.fluss.record.ChangeType.DELETE;
 import static org.apache.fluss.record.ChangeType.INSERT;
 import static org.apache.fluss.record.ChangeType.UPDATE_AFTER;
 import static org.apache.fluss.record.ChangeType.UPDATE_BEFORE;
@@ -74,6 +80,7 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.apache.fluss.utils.IOUtils.closeAll;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests {@link KvTablet} write paths with sequence groups. */
 class KvTabletSequenceGroupTest {
@@ -87,7 +94,7 @@ class KvTabletSequenceGroupTest {
                     .column("ship_seq", DataTypes.INT())
                     .primaryKey("id")
                     .sequenceGroup("pay_seq", "pay")
-                    .sequenceGroup("ship_seq", "ship")
+                    .sequenceGroup(Arrays.asList("ship_seq"), Arrays.asList("ship"), true)
                     .build();
 
     private final ManualClock clock = new ManualClock(1000L);
@@ -175,8 +182,28 @@ class KvTabletSequenceGroupTest {
         KvRecordFactory records = KvRecordFactory.of(type);
         byte[] key = "k1".getBytes();
         Object[] stored = {1, 9, 100, 7, 200};
-        kvTablet.putAsLeader(batches.ofRecords(records.ofRecord(key, stored)), null);
-        assertChanges(type, 0L, Collections.singletonList(INSERT), stored);
+        Object[] first = {1, 8, 95, 6, 201};
+        Object[] cleared = {1, null, 110, 6, 201};
+        MutationRecordEntry insert =
+                MutationRecordEntry.of(MutationType.UPSERT, records.ofRecord(key, first));
+        MutationRecordEntry clear =
+                delete(records.ofRecord(key, new Object[] {1, null, 110, null, 199}));
+        MutationRecordEntry retry =
+                MutationRecordEntry.of(MutationType.UPSERT, records.ofRecord(key, stored));
+        MutationRecordEntry remove =
+                delete(records.ofRecord(key, new Object[] {1, null, null, null, 201}));
+        kvTablet.putAsLeader(
+                batches.ofRecordsWithMutationType(
+                        Arrays.asList(insert, clear, retry, remove, retry)),
+                null);
+        if (wal) {
+            List<ChangeType> changes = Arrays.asList(INSERT, UPDATE_AFTER, DELETE, INSERT);
+            assertChanges(type, 0L, changes, first, cleared, cleared, stored);
+        } else {
+            List<ChangeType> changes =
+                    Arrays.asList(INSERT, UPDATE_BEFORE, UPDATE_AFTER, DELETE, INSERT);
+            assertChanges(type, 0L, changes, first, first, cleared, cleared, stored);
+        }
         long afterInsert = logTablet.localLogEndOffset();
         if (!wal) {
             kvTablet.putAsLeader(batches.ofRecords(records.ofRecord(key, stored)), null);
@@ -270,6 +297,27 @@ class KvTabletSequenceGroupTest {
     }
 
     @Test
+    void testConditionalDeletePreservesUngroupedColumn() throws Exception {
+        Schema schema =
+                Schema.newBuilder().fromSchema(ORDERS).column("note", DataTypes.INT()).build();
+        initTablet(schema, Collections.emptyMap());
+        KvRecordFactory records = KvRecordFactory.of(schema.getRowType());
+        byte[] key = "k1".getBytes();
+        Object[] stored = {1, 9, 100, 7, 200, 42};
+        MutationRecordEntry insert =
+                MutationRecordEntry.of(MutationType.UPSERT, records.ofRecord(key, stored));
+        MutationRecordEntry stale =
+                delete(records.ofRecord(key, new Object[] {1, null, 99, null, 199, null}));
+        MutationRecordEntry clear =
+                delete(records.ofRecord(key, new Object[] {1, null, 110, null, 199, null}));
+        kvTablet.putAsLeader(
+                batches.ofRecordsWithMutationType(Arrays.asList(insert, stale, clear)), null);
+        Object[] cleared = {1, null, 110, 7, 200, 42};
+        List<ChangeType> changes = Arrays.asList(INSERT, UPDATE_BEFORE, UPDATE_AFTER);
+        assertChanges(schema.getRowType(), 0L, changes, stored, stored, cleared);
+    }
+
+    @Test
     void testPartialDeleteAfterRejectedUpdate() throws Exception {
         initTablet(ORDERS, Collections.emptyMap());
         KvRecordFactory records = KvRecordFactory.of(ORDERS.getRowType());
@@ -290,9 +338,22 @@ class KvTabletSequenceGroupTest {
         assertThat(kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key)).get(0)).isNull();
     }
 
-    @Test
-    void testSequenceGroupNoOpPreservesRowTtl() throws Exception {
+    private static MutationRecordEntry delete(KvRecord record) {
+        return MutationRecordEntry.of(MutationType.DELETE, record);
+    }
+
+    private void assertNoOpDelete(KvRecord record) throws Exception {
+        long offset = logTablet.localLogEndOffset();
+        kvTablet.putAsLeader(
+                batches.ofRecordsWithMutationType(Collections.singletonList(delete(record))), null);
+        assertThat(readLogRecords(offset).batches().iterator().next().getRecordCount()).isZero();
+    }
+
+    @ParameterizedTest
+    @EnumSource(DeleteBehavior.class)
+    void testSequenceGroupNoOpPreservesRowTtl(DeleteBehavior behavior) throws Exception {
         Map<String, String> properties = new HashMap<>();
+        properties.put(ConfigOptions.TABLE_DELETE_BEHAVIOR.key(), behavior.name());
         properties.put(ConfigOptions.TABLE_KV_TTL.key(), "1 h");
         properties.put(
                 ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
@@ -302,11 +363,26 @@ class KvTabletSequenceGroupTest {
         byte[] key = "k1".getBytes();
         KvRecord current = records.ofRecord(key, new Object[] {1, 2, 100, 3, 200});
         KvRecord stale = records.ofRecord(key, new Object[] {1, 4, 99, 5, 199});
+        if (behavior == DeleteBehavior.ALLOW) {
+            assertNoOpDelete(current);
+        }
+        assertThat(kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key)).get(0)).isNull();
         kvTablet.putAsLeader(batches.ofRecords(current), null);
         assertThat(flushAndReadTimestamp(key)).isEqualTo(1000L);
 
         clock.advanceTime(Duration.ofSeconds(1));
         kvTablet.putAsLeader(batches.ofRecords(stale), null);
+        assertThat(flushAndReadTimestamp(key)).isEqualTo(1000L);
+        if (behavior == DeleteBehavior.DISABLE) {
+            assertThatThrownBy(() -> assertNoOpDelete(current))
+                    .isInstanceOf(DeletionDisabledException.class);
+        } else if (behavior == DeleteBehavior.IGNORE) {
+            assertNoOpDelete(current);
+        } else {
+            assertNoOpDelete(stale);
+            assertNoOpDelete(records.ofRecord(key, new Object[] {1, null, null, null, null}));
+        }
+        assertOrder(key, 1, 2, 100, 3, 200);
         assertThat(flushAndReadTimestamp(key)).isEqualTo(1000L);
 
         clock.advanceTime(Duration.ofSeconds(1));

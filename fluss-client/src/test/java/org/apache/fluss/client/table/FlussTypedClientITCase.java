@@ -36,6 +36,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -75,6 +76,26 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
         public ContributionPojo(Integer id, Long total) {
             this.id = id;
             this.total = total;
+        }
+    }
+
+    @Test
+    void testTypedDeleteRetainsSequence() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_sequence_delete");
+        Schema.Builder builder = Schema.newBuilder().fromSchema(allTypesPkSchema());
+        Schema schema = builder.sequenceGroup("big", "intv").build();
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<AllTypesPojo> writer =
+                    table.newUpsert().createTypedWriter(AllTypesPojo.class);
+            AllTypesPojo record = newAllTypesPojo(1);
+            writer.upsert(record).get();
+            record.big++;
+            writer.delete(record).get();
+            InternalRow result = lookupRow(table.newLookup().createLookuper(), row(1));
+            assertThat(result.getLong(schema.getRowType().getFieldIndex("big")))
+                    .isEqualTo(record.big);
+            assertThat(result.isNullAt(schema.getRowType().getFieldIndex("intv"))).isTrue();
         }
     }
 

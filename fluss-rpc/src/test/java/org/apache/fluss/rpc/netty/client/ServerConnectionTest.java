@@ -552,8 +552,8 @@ public class ServerConnectionTest {
                             .primaryKey("id");
             CreateTableRequest request = new CreateTableRequest().setIgnoreIfExists(false);
             request.setTablePath().setDatabaseName("db").setTableName("orders");
-            request.setTableJson(
-                    TableDescriptor.builder().schema(schema.build()).build().toJsonBytes());
+            Schema plain = schema.build();
+            request.setTableJson(TableDescriptor.builder().schema(plain).build().toJsonBytes());
             assertThat(ApiKeys.CREATE_TABLE.lowestSupportedVersion).isZero();
             connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
             request.setTableJson(
@@ -582,6 +582,19 @@ public class ServerConnectionTest {
                     .hasMessageContaining(
                             "Sequence groups require CREATE_TABLE version "
                                     + ApiKeys.CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION);
+            Schema removal =
+                    Schema.newBuilder()
+                            .fromSchema(plain)
+                            .sequenceGroup(Arrays.asList("ts"), Arrays.asList("v"), true)
+                            .build();
+            request.setTableJson(TableDescriptor.builder().schema(removal).build().toJsonBytes());
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.CREATE_TABLE, (short) 2, request))
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining("CREATE_TABLE version 3");
+            connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 3, request);
         } finally {
             connection.close().get();
         }

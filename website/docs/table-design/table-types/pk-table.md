@@ -87,25 +87,19 @@ A **sequence group** protects a set of columns by comparing the incoming and sto
 sequence columns. Fluss evaluates each group independently. For example, a single write can update the payment
 status of an order while leaving a newer shipping status intact.
 
-:::warning
-
-Upgrade all TabletServers and the CoordinatorServer before declaring sequence groups. Older servers
-must not serve tables with sequence groups, including after a rollback.
-
-Newer clients reject requests to create tables with sequence groups against an older
-CoordinatorServer that does not support them, rather than silently dropping the group metadata.
-Tables without sequence groups are unaffected.
-
-:::
-
 ### Defining a Sequence Group
 
-In this example, `pay_time` protects `pay_status`, and `ship_time` protects `ship_status`.
+Sequence groups are declared on the table schema at creation time:
+
+| Flink SQL Option | Type | Default | Java API | Description |
+| --- | --- | --- | --- | --- |
+| `fields.<sequence-columns>.sequence-group` | String | (None) | `Schema.Builder.sequenceGroup(seqCols, protectedCols)` | Declares a sequence group. List sequence columns in comparison order in the key and protected columns in the value, separated by commas. |
+| `fields.<sequence-columns>.sequence-group.remove-record-on-delete` | Boolean | `false` | `Schema.Builder.sequenceGroup(seqCols, protectedCols, true)` | When `true`, an accepted conditional delete on this group physically removes the entire row instead of clearing only this group's protected columns. Requires a matching `fields.<sequence-columns>.sequence-group` option. |
+
+In this example, `pay_time` protects `pay_status`, and `ship_time` protects `ship_status`:
 
 <Tabs>
 <TabItem value="flink-sql" label="Flink SQL" default>
-
-Use `fields.<sequence-columns>.sequence-group` to list the protected columns, separated by commas.
 
 ```sql
 CREATE TABLE orders (
@@ -185,7 +179,7 @@ CREATE TABLE T (
 ) WITH ('fields.epoch,ts.sequence-group' = 'v');
 ```
 
-### Update and Delete Behavior
+### Update Behavior
 
 - A group takes the incoming values when its sequence columns are **not older** than the stored ones. Equal sequences
   advance, so a replayed record still refreshes the group.
@@ -197,11 +191,6 @@ CREATE TABLE T (
 - NULL orders before every value, so a stored NULL is the oldest sequence.
 - A sequence column is arbitrated by the very group it orders, keeping its value in step with the columns it
   protects.
-- Fluss applies `DELETE` without comparing sequences. A full-row delete removes the whole row. A partial-column
-  delete sets the targeted non-key columns to `NULL`, including both the sequence and protected columns of each
-  targeted group. Other groups stay unchanged. Fluss removes the row only if all non-key columns are then `NULL`.
-  Once a group's sequence is `NULL`, a subsequent non-null sequence can advance that group even if it is older
-  than the sequence before the delete.
 - In WAL mode, a full-row write with sequence groups still reads the previous value to compare sequences.
   The first accepted write for a new key emits an INSERT.
 - `ALTER TABLE ADD COLUMN` is supported. Newly added columns do not belong to a sequence group.
@@ -209,16 +198,74 @@ CREATE TABLE T (
   every sequence group rejects the update. For a new key, this can insert a row with all non-key
   columns set to `NULL`. Use a partial update to preserve columns outside the writer's target list.
 
+### Delete Behavior
+
+When targeting sequence groups, `DELETE` compares sequence columns just like an update:
+
+- **Per-group clear (default)**: Each accepted group clears its protected columns to `NULL` and stores the incoming
+  sequence values to block older writes from resurrecting the cleared columns. Rejected groups and ungrouped
+  columns stay unchanged (use a partial delete targeting only ungrouped columns to clear them unconditionally).
+  A delete for a missing key or with no accepted sequence group
+  emits no changelog and leaves state and TTL unchanged. Clearing a `NOT NULL` column raises
+  `InvalidKvMutationException`; make the column nullable or enable whole-row removal.
+- **Whole-row removal**: Set `'fields.<sequence-columns>.sequence-group.remove-record-on-delete' = 'true'` on a
+  declared group to physically remove the entire row whenever that group accepts a delete, even if another group
+  rejects it. Physical deletion leaves no tombstone or stored sequence, so a later out-of-order write can recreate
+  the row.
+
+<Tabs>
+<TabItem value="flink-sql" label="Flink SQL" default>
+
+```sql
+-- Deleting the order group removes the entire row when order_ts is accepted;
+-- deleting the payment group clears only pay_status and retains pay_time.
+CREATE TABLE orders (
+    order_id     BIGINT,
+    order_status STRING,
+    order_ts     BIGINT,
+    pay_status   STRING,
+    pay_time     BIGINT,
+    PRIMARY KEY (order_id) NOT ENFORCED
+) WITH (
+    'fields.order_ts.sequence-group' = 'order_status',
+    'fields.order_ts.sequence-group.remove-record-on-delete' = 'true',
+    'fields.pay_time.sequence-group' = 'pay_status'
+);
+```
+
+</TabItem>
+<TabItem value="java-client" label="Java API">
+
+```java
+Schema schema = Schema.newBuilder()
+        .column("order_id", DataTypes.BIGINT())
+        .column("order_status", DataTypes.STRING())
+        .column("order_ts", DataTypes.BIGINT())
+        .column("pay_status", DataTypes.STRING())
+        .column("pay_time", DataTypes.BIGINT())
+        .primaryKey("order_id")
+        .sequenceGroup(
+                Collections.singletonList("order_ts"),
+                Collections.singletonList("order_status"),
+                true)
+        .sequenceGroup("pay_time", "pay_status")
+        .build();
+```
+
+</TabItem>
+</Tabs>
+
 ### Limitations
 
 Only the [Default Merge Engine](../merge-engines/default.md) supports sequence groups, for both full-row and
 partial-column writes. Fluss rejects sequence groups on Log Tables and on Primary Key Tables that use
 `first_row`, `versioned`, or `aggregation`.
 
-In the Java API, use `Schema.Builder.sequenceGroup(...)`. Fluss rejects raw `fields.<sequence-columns>.sequence-group`
-custom properties. Sequence groups cannot be added, changed, or removed with `ALTER TABLE SET` or `ALTER TABLE RESET`.
-BulkLoad is not supported for tables with sequence groups. A partial update must target all sequence and
-protected columns of each group or none of them.
+In the Java API, use `Schema.Builder.sequenceGroup(...)`. Fluss rejects raw
+`fields.<sequence-columns>.sequence-group` and `fields.<sequence-columns>.sequence-group.remove-record-on-delete`
+custom properties. Sequence groups cannot be added, changed, or removed with `ALTER TABLE SET` or
+`ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. A partial update
+must target all sequence and protected columns of each group or none of them.
 
 When `table.datalake.enabled` is `true`, Fluss applies sequence groups on the write path before
 emitting the changelog. The lake table receives the merged results without a separate sequence group
@@ -238,6 +285,23 @@ A table is rejected at creation when:
 - a sequence column is also a protected column;
 - all sequence columns in a group are nullable, but a protected column in that group is `NOT NULL`;
 - a column is listed more than once within a group or belongs to multiple groups.
+
+### Upgrade and Compatibility
+
+:::warning
+
+Upgrade all TabletServers and the CoordinatorServer before declaring sequence groups. Older servers
+must not serve tables with sequence groups, including after a rollback.
+
+Newer clients reject creating tables with sequence groups against an older CoordinatorServer rather than
+silently dropping group metadata (`CREATE_TABLE` v2 for sequence groups; v3 when
+`fields.<sequence-columns>.sequence-group.remove-record-on-delete` is `true`). Conditional deletes reuse
+the per-record mutation types in `PUT_KV` v4 but require upgraded TabletServers. Older v4 TabletServers
+reject conditional deletes with `InvalidKvMutationException`. Upgrade writers as well: older clients
+send unconditional deletes without sequence values.
+Tables without sequence groups are unaffected.
+
+:::
 
 ## Merge Engines
 

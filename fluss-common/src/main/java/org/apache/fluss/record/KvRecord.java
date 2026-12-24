@@ -41,10 +41,9 @@ public interface KvRecord {
     ByteBuffer getKey();
 
     /**
-     * Get the row of the kv record. Delete records carry no row ({@code null}); upsert and retract
-     * records carry a non-null row.
+     * Get the row of the kv record. Conditional deletes carry sequence and target columns.
      *
-     * @return the row of the kv record, or {@code null} for deletes
+     * @return the row of the kv record, or {@code null} for unconditional deletes
      */
     @Nullable
     BinaryRow getRow();

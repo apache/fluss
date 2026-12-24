@@ -117,7 +117,7 @@ public class TableUpsert implements Upsert {
                                 mergeMode, tablePath));
             }
         }
-        return new UpsertWriterImpl(tablePath, tableInfo, targetColumns, writerClient, mergeMode);
+        return createWriterImpl();
     }
 
     @Override
@@ -130,6 +130,10 @@ public class TableUpsert implements Upsert {
                                     + "Please use createWriter() instead.",
                             mergeMode));
         }
-        return new TypedUpsertWriterImpl<>(createWriter(), pojoClass, tableInfo, targetColumns);
+        return new TypedUpsertWriterImpl<>(createWriterImpl(), pojoClass, tableInfo, targetColumns);
+    }
+
+    private UpsertWriterImpl createWriterImpl() {
+        return new UpsertWriterImpl(tablePath, tableInfo, targetColumns, writerClient, mergeMode);
     }
 }

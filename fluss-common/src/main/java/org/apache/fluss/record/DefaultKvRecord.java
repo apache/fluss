@@ -59,7 +59,8 @@ import java.nio.ByteBuffer;
  *   <li>Row => {@link BinaryRow}
  * </ul>
  *
- * <p>When the row is null, no bytes remain after Key.
+ * <p>For an unconditional delete no bytes remain after Key. A conditional delete carries a row and
+ * requires an explicit mutation type.
  *
  * @since 0.1
  */

@@ -87,7 +87,7 @@ class FieldCountAggTest {
         assertThat(value.row.getLong(1)).isEqualTo(2L);
         assertThat(value.row.getLong(2)).isEqualTo(10L);
 
-        value = countMerger.delete(copy(value));
+        value = countMerger.delete(copy(value), null);
         assertThat(value.row.isNullAt(1)).isTrue();
         value = countMerger.merge(copy(value), input(format, 88L, null));
         assertThat(value.row.getLong(1)).isEqualTo(1L);
@@ -102,7 +102,7 @@ class FieldCountAggTest {
         assertThat(value.row.getInt(0)).isEqualTo(1);
         assertThat(value.schemaId).isEqualTo(SCHEMA_ID);
         assertThat(value.row.getLong(2)).isEqualTo(10L);
-        assertThat(sumMerger.delete(copy(value))).isNull();
+        assertThat(sumMerger.delete(copy(value), null)).isNull();
         assertThat(value.row.isNullAt(1)).isTrue();
 
         RowMerger countMerger = createMerger(format, new int[] {0, 1});
@@ -122,7 +122,7 @@ class FieldCountAggTest {
         RowMerger sumMerger = createMerger(format, new int[] {0, 2});
         value = sumMerger.merge(copy(value), input(format, null, 10L));
         assertThat(value.row.getLong(1)).isZero();
-        value = sumMerger.delete(copy(value));
+        value = sumMerger.delete(copy(value), null);
         assertThat(value).isNotNull();
         assertThat(value.row.getLong(1)).isZero();
         assertThat(value.row.isNullAt(2)).isTrue();
@@ -135,13 +135,13 @@ class FieldCountAggTest {
         BinaryValue value = sumMerger.merge(null, input(format, 99L, 10L));
         assertThat(value.row.isNullAt(1)).isTrue();
         assertThat(value.row.getLong(2)).isEqualTo(10L);
-        assertThat(sumMerger.delete(copy(value))).isNull();
+        assertThat(sumMerger.delete(copy(value), null)).isNull();
 
         RowMerger countMerger = createMerger(format, new int[] {0, 1});
         value = countMerger.merge(null, input(format, 42L, 99L));
         assertThat(value.row.getLong(1)).isEqualTo(1L);
         assertThat(value.row.isNullAt(2)).isTrue();
-        assertThat(countMerger.delete(copy(value))).isNull();
+        assertThat(countMerger.delete(copy(value), null)).isNull();
     }
 
     @ParameterizedTest
@@ -185,7 +185,7 @@ class FieldCountAggTest {
         assertThat(value.row.isNullAt(0)).isTrue();
         assertThat(value.row.getInt(1)).isEqualTo(1);
         assertThat(value.row.getLong(2)).isEqualTo(10L);
-        assertThat(merger.delete(copy(value))).isNull();
+        assertThat(merger.delete(copy(value), null)).isNull();
 
         value = merger.merge(copy(value), input);
         assertThat(value.schemaId).isEqualTo(latestSchemaId);
@@ -193,7 +193,7 @@ class FieldCountAggTest {
         assertThat(value.row.isNullAt(1)).isTrue();
         assertThat(value.row.getInt(2)).isEqualTo(1);
         assertThat(value.row.isNullAt(3)).isTrue();
-        assertThat(merger.delete(copy(value))).isNull();
+        assertThat(merger.delete(copy(value), null)).isNull();
 
         RowMerger countMerger =
                 new AggregateRowMerger(new TableConfig(new Configuration()), format, schemaGetter)
@@ -207,7 +207,7 @@ class FieldCountAggTest {
         assertThat(value.row.getLong(0)).isEqualTo(1L);
         assertThat(value.row.getInt(1)).isEqualTo(1);
         assertThat(value.row.isNullAt(2)).isTrue();
-        assertThat(countMerger.delete(copy(value))).isNull();
+        assertThat(countMerger.delete(copy(value), null)).isNull();
     }
 
     @ParameterizedTest

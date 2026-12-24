@@ -59,6 +59,9 @@ public interface RowMerger {
      */
     BinaryValue retract(@Nullable BinaryValue oldValue, BinaryValue retractValue);
 
+    /** Returns whether this merger supports conditional deletes carrying a row payload. */
+    boolean supportsConditionalDelete();
+
     /**
      * Merge the old row with a delete row.
      *
@@ -66,10 +69,24 @@ public interface RowMerger {
      * DeleteBehavior#ALLOW}.
      *
      * @param oldRow the old row.
-     * @return the merged row, or null if the row is deleted.
+     * @param deleteRow the conditional delete payload, or null for an unconditional delete.
+     * @return the old row by identity for a no-op, null for removal, or the updated row.
      */
     @Nullable
-    BinaryValue delete(BinaryValue oldRow);
+    BinaryValue delete(BinaryValue oldRow, @Nullable BinaryValue deleteRow);
+
+    /** Returns the exception thrown when conditional delete is unsupported. */
+    static InvalidKvMutationException unsupportedConditionalDelete() {
+        return new InvalidKvMutationException(
+                "Conditional deletes require sequence groups in the default merge engine.");
+    }
+
+    /** Rejects conditional deletes outside the default engine's sequence groups. */
+    static void requireUnconditionalDelete(@Nullable BinaryValue deleteRow) {
+        if (deleteRow != null) {
+            throw unsupportedConditionalDelete();
+        }
+    }
 
     /**
      * The behavior of delete operations on primary key tables.

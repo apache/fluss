@@ -1167,6 +1167,25 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                     .isEqualTo(
                             compactedRow(schema.getRowType(), new Object[] {1, 100L, 2, 3, 4, 5}));
 
+            assertThatThrownBy(
+                            () -> table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("does not have a merge engine configured");
+            Lookuper lookup = table.newLookup().createLookuper();
+            RowType type = schema.getRowType();
+            grouped.delete(row(1, 100L, 3, null, null, null)).get();
+            grouped.upsert(row(1, 100L, 2, 7, 8, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 100L, 3, null, null, 5));
+            other.delete(row(1, null, null, null, null, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 100L, 3, null, null, null));
+            other.upsert(row(2, null, null, null, null, 5)).get();
+            other.delete(row(2, null, null, null, null, null)).get();
+            assertThat(lookupRow(lookup, row(2))).isNull();
+
             for (String[] columns :
                     new String[][] {
                         {"id", "ts", "tie"}, {"id", "ts", "a", "b"}, {"id", "ts", "tie", "a"}
@@ -1187,8 +1206,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .column("id", DataTypes.INT())
                         .column("ts", DataTypes.INT())
                         .column("v", DataTypes.INT())
+                        .column("ts2", DataTypes.INT())
+                        .column("v2", DataTypes.INT())
                         .primaryKey("id")
                         .sequenceGroup("ts", "v")
+                        .sequenceGroup(Arrays.asList("ts2"), Arrays.asList("v2"), true)
                         .build();
         createTable(
                 data1TablePathPk,
@@ -1196,8 +1218,10 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                 false);
         try (Table oldTable = conn.getTable(data1TablePathPk)) {
             UpsertWriter full = oldTable.newUpsert().createWriter();
+            full.upsert(row(3, 10, 42, 20, 7)).get();
+            full.upsert(row(4, 10, 42, 20, 7)).get();
             UpsertWriter partial =
-                    oldTable.newUpsert().partialUpdate("id", "ts", "v").createWriter();
+                    oldTable.newUpsert().partialUpdate("id", "ts", "v", "ts2", "v2").createWriter();
             TableChange addColumn =
                     TableChange.addColumn(
                             "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last());
@@ -1206,24 +1230,35 @@ class FlussTableITCase extends ClientToServerITCaseBase {
             try (Table table = conn.getTable(data1TablePathPk)) {
                 RowType rowType = table.getTableInfo().getSchema().getRowType();
                 Lookuper lookup = table.newLookup().createLookuper();
-                table.newUpsert().createWriter().upsert(row(1, 100, 7, 42)).get();
+                UpsertWriter writer = table.newUpsert().createWriter();
+                writer.delete(row(3, 11, null, 19, null, null)).get();
+                assertThatRow(lookupRow(lookup, row(3)))
+                        .withSchema(rowType)
+                        .isEqualTo(row(3, 11, null, 20, 7, null));
+                writer.delete(row(4, 9, null, 19, null, null)).get();
+                assertThat(lookupRow(lookup, row(4))).isNotNull();
+                writer.delete(row(4, 9, null, 20, null, null)).get();
+                assertThat(lookupRow(lookup, row(4))).isNull();
+                writer.upsert(row(4, 8, 43, 18, 7, null)).get();
+                assertThat(lookupRow(lookup, row(4))).isNotNull();
+                writer.upsert(row(1, 100, 7, null, null, 42)).get();
 
                 // Both writes lose the sequence comparison, but only the full write targets extra.
-                partial.upsert(row(1, 90, 8)).get();
+                partial.upsert(row(1, 90, 8, null, null)).get();
                 assertThatRow(lookupRow(lookup, row(1)))
                         .withSchema(rowType)
-                        .isEqualTo(row(1, 100, 7, 42));
-                full.upsert(row(1, 90, 8)).get();
+                        .isEqualTo(row(1, 100, 7, null, null, 42));
+                full.upsert(row(1, 90, 8, null, null)).get();
                 assertThatRow(lookupRow(lookup, row(1)))
                         .withSchema(rowType)
-                        .isEqualTo(row(1, 100, 7, null));
+                        .isEqualTo(row(1, 100, 7, null, null, null));
 
-                partial.upsert(row(2, null, 8)).get();
+                partial.upsert(row(2, null, 8, null, null)).get();
                 assertThat(lookupRow(lookup, row(2))).isNull();
-                full.upsert(row(2, null, 8)).get();
+                full.upsert(row(2, null, 8, null, null)).get();
                 assertThatRow(lookupRow(lookup, row(2)))
                         .withSchema(rowType)
-                        .isEqualTo(row(2, null, null, null));
+                        .isEqualTo(row(2, null, null, null, null, null));
             }
         }
     }

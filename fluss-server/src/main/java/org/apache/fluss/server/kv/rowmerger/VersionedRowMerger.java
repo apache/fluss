@@ -78,9 +78,14 @@ public class VersionedRowMerger implements RowMerger {
         throw RowMerger.unsupportedRetract();
     }
 
+    @Override
+    public boolean supportsConditionalDelete() {
+        return false;
+    }
+
     @Nullable
     @Override
-    public BinaryValue delete(BinaryValue oldRow) {
+    public BinaryValue delete(BinaryValue oldRow, @Nullable BinaryValue deleteRow) {
         throw new UnsupportedOperationException(
                 "DELETE is not supported for the versioned merge engine.");
     }

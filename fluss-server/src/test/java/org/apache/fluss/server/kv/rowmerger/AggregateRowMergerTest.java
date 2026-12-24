@@ -137,7 +137,7 @@ class AggregateRowMergerTest {
         BinaryRow row = compactedRow(ROW_TYPE_SUM, new Object[] {1, 5L, 10.5});
 
         // Delete should remove the record
-        BinaryValue deleted = merger.delete(toBinaryValue(row));
+        BinaryValue deleted = merger.delete(toBinaryValue(row), null);
         // Enhanced assertion: verify complete removal
         assertThat(deleted).isNull();
         // Verify deleteBehavior is correctly configured
@@ -157,7 +157,7 @@ class AggregateRowMergerTest {
         // as KvTablet.processDeletion() will skip it.
         // However, if called directly, it will remove the record.
         BinaryRow row = compactedRow(ROW_TYPE_SUM, new Object[] {1, 5L, 10.5});
-        BinaryValue deleted = merger.delete(toBinaryValue(row));
+        BinaryValue deleted = merger.delete(toBinaryValue(row), null);
         assertThat(deleted).isNull();
     }
 
@@ -247,7 +247,7 @@ class AggregateRowMergerTest {
         assertThat(first.row.getInt(0)).isEqualTo(1);
         assertThat(first.row.getLong(1)).isEqualTo(10L);
         assertThat(first.row.isNullAt(2)).isTrue();
-        assertThat(partialMerger.delete(first)).isNull();
+        assertThat(partialMerger.delete(first, null)).isNull();
 
         // Second row (partial): id=1, count=5, total=50.0
         // Only count should be aggregated (10 + 5 = 15)
@@ -851,7 +851,7 @@ class AggregateRowMergerTest {
                     compactedRow(schema.getRowType(), new Object[] {1, 100L, 50, "keep", 200L});
             BinaryValue oldValue = new BinaryValue(schemaId, row);
 
-            BinaryValue deleted = partialMerger.delete(oldValue);
+            BinaryValue deleted = partialMerger.delete(oldValue, null);
 
             // Should perform partial delete: target columns (except PK) set to null, non-target
             // columns kept
@@ -885,7 +885,7 @@ class AggregateRowMergerTest {
                     compactedRow(schema.getRowType(), new Object[] {1, 100L, 50, "keep_me", 200L});
             BinaryValue oldValue = new BinaryValue(schemaId, row);
 
-            BinaryValue deleted = partialMerger.delete(oldValue);
+            BinaryValue deleted = partialMerger.delete(oldValue, null);
 
             // Should perform partial delete: target columns (except PK) set to null, non-target
             // columns kept
@@ -919,7 +919,7 @@ class AggregateRowMergerTest {
                     compactedRow(schema.getRowType(), new Object[] {1, 100L, null, null, null});
             BinaryValue oldValue = new BinaryValue(schemaId, row);
 
-            BinaryValue deleted = partialMerger.delete(oldValue);
+            BinaryValue deleted = partialMerger.delete(oldValue, null);
 
             // Should return null (all non-target columns are null)
             assertThat(deleted).isNull();
@@ -993,7 +993,7 @@ class AggregateRowMergerTest {
             BinaryRow oldRow = compactedRow(oldSchema.getRowType(), new Object[] {1, 100L, "keep"});
             BinaryValue oldValue = new BinaryValue(oldSchemaId, oldRow);
 
-            BinaryValue deleted = partialMerger.delete(oldValue);
+            BinaryValue deleted = partialMerger.delete(oldValue, null);
 
             // Should perform partial delete using new schema
             assertThat(deleted).isNotNull();
@@ -1041,7 +1041,7 @@ class AggregateRowMergerTest {
                             new Object[] {1, "pk2", 100L, "keep_me"});
             BinaryValue oldValue = new BinaryValue(SCHEMA_ID, row);
 
-            BinaryValue deleted = partialMerger.delete(oldValue);
+            BinaryValue deleted = partialMerger.delete(oldValue, null);
 
             // Both primary key columns should be kept
             assertThat(deleted).isNotNull();

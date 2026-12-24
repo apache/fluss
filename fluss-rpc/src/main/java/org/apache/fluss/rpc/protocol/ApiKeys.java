@@ -35,7 +35,8 @@ public enum ApiKeys {
     DATABASE_EXISTS(1004, 0, 0, PUBLIC),
     // Version 1: supports secondary index declarations.
     // Version 2: the coordinator preserves sequence groups in the table schema.
-    CREATE_TABLE(1005, 0, 2, PUBLIC),
+    // Version 3: Support sequence-group remove-record-on-delete in table schema.
+    CREATE_TABLE(1005, 0, 3, PUBLIC),
     DROP_TABLE(1006, 0, 0, PUBLIC),
     GET_TABLE_INFO(1007, 0, 0, PUBLIC),
     LIST_TABLES(1008, 0, 0, PUBLIC),
@@ -158,6 +159,9 @@ public enum ApiKeys {
 
     /** First CREATE_TABLE version supporting sequence groups. */
     public static final short CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION = 2;
+
+    /** First version supporting whole-record deletion by sequence groups. */
+    public static final short CREATE_TABLE_REMOVE_RECORD_ON_DELETE_MIN_VERSION = 3;
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;

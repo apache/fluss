@@ -33,10 +33,11 @@ import java.util.concurrent.CompletableFuture;
  */
 class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
 
-    private final UpsertWriter delegate;
+    private final UpsertWriterImpl delegate;
     private final TableInfo tableInfo;
     private final RowType tableSchema;
     @Nullable private final int[] targetColumns;
+    private final boolean keyOnlyDelete;
 
     private final RowType pkProjection;
     @Nullable private final RowType targetProjection;
@@ -46,11 +47,15 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
     @Nullable private final PojoToRowConverter<T> targetConverter;
 
     TypedUpsertWriterImpl(
-            UpsertWriter delegate, Class<T> pojoClass, TableInfo tableInfo, int[] targetColumns) {
+            UpsertWriterImpl delegate,
+            Class<T> pojoClass,
+            TableInfo tableInfo,
+            int[] targetColumns) {
         this.delegate = delegate;
         this.tableInfo = tableInfo;
         this.tableSchema = tableInfo.getRowType();
         this.targetColumns = targetColumns;
+        this.keyOnlyDelete = !delegate.isConditionalDeleteEnabled();
 
         // Precompute projections
         this.pkProjection = this.tableSchema.project(tableInfo.getPrimaryKeys());
@@ -76,7 +81,7 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         if (record instanceof InternalRow) {
             return delegate.upsert((InternalRow) record);
         }
-        InternalRow row = convertPojo(record, /*forDelete=*/ false);
+        InternalRow row = convertPojo(record, false);
         return delegate.upsert(row);
     }
 
@@ -85,7 +90,7 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         if (record instanceof InternalRow) {
             return delegate.retract((InternalRow) record);
         }
-        return delegate.retract(convertPojo(record, /*forDelete=*/ false));
+        return delegate.retract(convertPojo(record, false));
     }
 
     @Override
@@ -93,14 +98,13 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         if (record instanceof InternalRow) {
             return delegate.delete((InternalRow) record);
         }
-        InternalRow pkOnly = convertPojo(record, /*forDelete=*/ true);
-        return delegate.delete(pkOnly);
+        return delegate.delete(convertPojo(record, keyOnlyDelete));
     }
 
-    private InternalRow convertPojo(T pojo, boolean forDelete) {
+    private InternalRow convertPojo(T pojo, boolean keyOnly) {
         final RowType projection;
         final PojoToRowConverter<T> converter;
-        if (forDelete) {
+        if (keyOnly) {
             projection = pkProjection;
             converter = pkConverter;
         } else if (targetProjection != null && targetConverter != null) {
@@ -117,7 +121,7 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         }
         // expand projected row to full row if needed
         GenericRow full = new GenericRow(tableSchema.getFieldCount());
-        if (forDelete) {
+        if (keyOnly) {
             // set PK fields, others null
             for (String pk : tableInfo.getPrimaryKeys()) {
                 int projIndex = projection.getFieldIndex(pk);

@@ -101,7 +101,7 @@ class RowMergerCreateTest {
 
         // Verify delete behavior - should remove the record
         BinaryRow row = compactedRow(TEST_SCHEMA.getRowType(), new Object[] {1, 10L});
-        BinaryValue deleted = merger.delete(toBinaryValue(row));
+        BinaryValue deleted = merger.delete(toBinaryValue(row), null);
 
         assertThat(deleted).isNull();
     }

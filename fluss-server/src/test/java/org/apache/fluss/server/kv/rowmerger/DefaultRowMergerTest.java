@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv.rowmerger;
 
+import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidTargetColumnException;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
@@ -31,6 +32,7 @@ import org.apache.fluss.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.util.Arrays;
@@ -87,8 +89,10 @@ class DefaultRowMergerTest {
         assertThat(mergedValue).isSameAs(newValue);
 
         // Test delete operation - should return null (deleted)
-        BinaryValue deletedValue = merger.delete(oldValue);
+        BinaryValue deletedValue = merger.delete(oldValue, null);
         assertThat(deletedValue).isNull();
+        assertThatThrownBy(() -> merger.delete(oldValue, oldValue))
+                .isInstanceOf(InvalidKvMutationException.class);
 
         // Test supportsDelete - should return true
         assertThat(merger.deleteBehavior()).isEqualTo(deleteBehavior);
@@ -97,7 +101,7 @@ class DefaultRowMergerTest {
         merger.configureTargetColumns(null, (byte) 2, SCHEMA_2);
         newValue = createBinaryValue(1, "new2", "20");
         assertThat(merger.merge(oldValue, newValue)).isSameAs(newValue);
-        assertThat(merger.delete(newValue)).isNull();
+        assertThat(merger.delete(newValue, null)).isNull();
     }
 
     @ParameterizedTest
@@ -112,7 +116,7 @@ class DefaultRowMergerTest {
 
         BinaryValue oldValue = createBinaryValue(1, "old");
 
-        BinaryValue ignoredValue = partialMerger.delete(oldValue);
+        BinaryValue ignoredValue = partialMerger.delete(oldValue, null);
         assertThat(ignoredValue).isNull();
         assertThat(partialMerger.deleteBehavior()).isEqualTo(deleteBehavior);
 
@@ -123,30 +127,39 @@ class DefaultRowMergerTest {
         BinaryValue newValue = createBinaryValue(1, null, "20");
         BinaryValue mergeValue = createBinaryValue(1, "old", "20");
         assertThat(partialMerger.merge(oldValue, newValue)).isEqualTo(mergeValue);
-        assertThat(partialMerger.delete(mergeValue)).isEqualTo(createBinaryValue(1, "old", null));
+        assertThat(partialMerger.delete(mergeValue, null))
+                .isEqualTo(createBinaryValue(1, "old", null));
     }
 
     private static BinaryValue value(Schema schema, Object... fields) {
         return new BinaryValue((short) 1, compactedRow(schema.getRowType(), fields));
     }
 
-    @Test
-    void testFullRowWithNonNullableSequence() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testFullRowWithNonNullableSequence(boolean remove) {
         Schema schema =
                 Schema.newBuilder()
                         .column("id", DataTypes.INT())
                         .column("ts", DataTypes.INT().copy(false))
-                        .column("a", DataTypes.INT())
+                        .column("a", DataTypes.INT().copy(false))
                         .column("b", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup("ts", "a", "b")
+                        .sequenceGroup(singletonList("ts"), asList("a", "b"), remove)
                         .build();
         BinaryValue stored = value(schema, 1, 100, 2, 3);
         DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
         for (int[] targets : new int[][] {null, {0, 1, 2, 3}}) {
             RowMerger full = merger.configureTargetColumns(targets, (short) 1, schema);
             assertThat(full.merge(stored, value(schema, 1, 99, 4, 5))).isSameAs(stored);
-            assertThat(full.delete(stored)).isNull();
+            assertThat(full.delete(stored, null)).isNull();
+            if (remove) {
+                assertThat(full.delete(stored, stored)).isNull();
+            } else {
+                assertThatThrownBy(() -> full.delete(stored, stored))
+                        .isInstanceOf(InvalidKvMutationException.class)
+                        .hasMessageContaining("NOT NULL column 'a'");
+            }
         }
     }
 
@@ -170,20 +183,20 @@ class DefaultRowMergerTest {
             assertThat(full.merge(stored, older)).isEqualTo(older);
             assertThat(full.merge(stored, missing)).isEqualTo(missing);
             assertThat(full.merge(null, missing)).isEqualTo(missing);
-            assertThat(full.delete(stored)).isNull();
+            assertThat(full.delete(stored, null)).isNull();
         }
 
         RowMerger group = merger.configureTargetColumns(new int[] {0, 1, 2}, (short) 1, GROUPED);
         assertThat(group.merge(stored, older)).isEqualTo(value(GROUPED, 1, "older", 99, "keep"));
         assertThat(group.merge(stored, missing))
                 .isEqualTo(value(GROUPED, 1, "missing", null, "keep"));
-        assertThat(group.delete(stored)).isEqualTo(value(GROUPED, 1, null, null, "keep"));
+        assertThat(group.delete(stored, null)).isEqualTo(value(GROUPED, 1, null, null, "keep"));
 
         RowMerger name = merger.configureTargetColumns(new int[] {0, 1}, (short) 1, GROUPED);
         assertThat(name.merge(stored, older)).isEqualTo(value(GROUPED, 1, "older", 100, "keep"));
         assertThat(name.merge(stored, missing))
                 .isEqualTo(value(GROUPED, 1, "missing", 100, "keep"));
-        assertThat(name.delete(stored)).isEqualTo(value(GROUPED, 1, null, 100, "keep"));
+        assertThat(name.delete(stored, null)).isEqualTo(value(GROUPED, 1, null, 100, "keep"));
     }
 
     @Test
@@ -201,6 +214,9 @@ class DefaultRowMergerTest {
                 .isEqualTo(value(schema, 1, "new", 1, "a"));
 
         RowMerger keys = merger.configureTargetColumns(new int[] {0}, (short) 1, schema);
+        RowMerger note = merger.configureTargetColumns(new int[] {0, 3}, (short) 1, schema);
+        assertThatThrownBy(() -> note.delete(incoming, incoming))
+                .isInstanceOf(InvalidKvMutationException.class);
         assertThat(keys.merge(null, incoming)).isEqualTo(value(schema, 1, null, null, null));
     }
 
