@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::arrow::ipc_buffer_range;
+use super::arrow::{DecodePlan, Header, IpcData, ipc_buffer_range};
 use crate::error::Result;
 use arrow::array::layout;
 use arrow::datatypes::{DataType, Schema};
@@ -111,7 +111,82 @@ impl FileReadPlan {
         &self,
         length: usize,
         mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
-    ) -> Result<Bytes> {
+        decoder: &DecodePlan,
+    ) -> Result<IpcData> {
+        let mut data = Self::header(length, &mut read)?;
+        let (physical, start, message) = match decoder.header(&data)? {
+            Header::Schema(plan) => {
+                let start = data.len();
+                data = Self::header(length - start, |offset, buf| read(start + offset, buf))?;
+                let message = root_as_message(&data[8..]).map_err(|_| invalid_metadata())?;
+                (Some(plan), start, message)
+            }
+            Header::Batch(message, _) => (None, 0, message),
+        };
+        let layout = match &physical {
+            Some(plan) => plan.file.as_ref().ok_or_else(invalid_metadata)?,
+            None => self,
+        };
+        let body_start = data.len();
+        let batch = message
+            .header_as_record_batch()
+            .ok_or_else(invalid_metadata)?;
+        let buffers = batch.buffers().ok_or_else(invalid_metadata)?;
+        let body_length = usize::try_from(message.bodyLength()).map_err(|_| invalid_metadata())?;
+        if body_length > length - start - body_start {
+            return Err(invalid_metadata().into());
+        }
+        layout.validate_layout(&batch)?;
+        // The verified FlatBuffer vector is inside `data`. Rebase its buffer
+        // descriptors and body length in our private copy to decode a compact body with
+        // the original nodes, compression and source-column indexes.
+        let body_length_slot = message
+            ._tab
+            .vtable()
+            .get(arrow::ipc::Message::VT_BODYLENGTH) as usize;
+        let body_length_offset =
+            (body_length_slot != 0).then(|| 8 + message._tab.loc() + body_length_slot);
+        let descriptors_offset = buffers.bytes().as_ptr() as usize - data.as_ptr() as usize;
+        let mut descriptors = Vec::with_capacity(buffers.len());
+        let mut compact_size = 0usize;
+        for (buffer, &keep) in buffers.iter().zip(&layout.selected) {
+            let (offset, size) = ipc_buffer_range(buffer, body_length)?;
+            let target = compact_size;
+            if keep {
+                compact_size = compact_size
+                    .checked_add(size)
+                    .and_then(|n| n.checked_add(7))
+                    .map(|n| n & !7)
+                    .filter(|&n| n <= length)
+                    .ok_or_else(invalid_metadata)?;
+            }
+            descriptors.push((offset, if keep { size } else { 0 }, target));
+        }
+        data.resize(body_start + compact_size, 0);
+        if let Some(offset) = body_length_offset {
+            LittleEndian::write_i64(&mut data[offset..offset + 8], compact_size as i64);
+        }
+        for (index, (offset, size, target)) in descriptors.into_iter().enumerate() {
+            let buffer = arrow::ipc::Buffer::new(target as i64, size as i64);
+            let pos = descriptors_offset + index * std::mem::size_of::<arrow::ipc::Buffer>();
+            data[pos..pos + buffer.0.len()].copy_from_slice(&buffer.0);
+            if size != 0 {
+                read(
+                    start + body_start + offset,
+                    &mut data[body_start + target..body_start + target + size],
+                )?;
+            }
+        }
+        Ok(IpcData {
+            bytes: Bytes::from(data),
+            physical,
+        })
+    }
+
+    fn header(
+        length: usize,
+        mut read: impl FnMut(usize, &mut [u8]) -> Result<()>,
+    ) -> Result<Vec<u8>> {
         if length < 8 {
             return Err(invalid_metadata().into());
         }
@@ -132,57 +207,6 @@ impl FileReadPlan {
         let mut data = vec![0; body_start];
         data[..8].copy_from_slice(&prefix);
         read(8, &mut data[8..8 + metadata_size])?;
-        let message = root_as_message(&data[8..8 + metadata_size])
-            .map_err(|error| ParseError(error.to_string()))?;
-        let batch = message
-            .header_as_record_batch()
-            .ok_or_else(invalid_metadata)?;
-        let buffers = batch.buffers().ok_or_else(invalid_metadata)?;
-        let body_length = usize::try_from(message.bodyLength()).map_err(|_| invalid_metadata())?;
-        if body_length > length - body_start {
-            return Err(invalid_metadata().into());
-        }
-        self.validate_layout(&batch)?;
-        // The verified FlatBuffer vector is inside `data`. Rebase its buffer
-        // descriptors and body length in our private copy to decode a compact body with
-        // the original nodes, compression and source-column indexes.
-        let body_length_slot = message
-            ._tab
-            .vtable()
-            .get(arrow::ipc::Message::VT_BODYLENGTH) as usize;
-        let body_length_offset =
-            (body_length_slot != 0).then(|| 8 + message._tab.loc() + body_length_slot);
-        let descriptors_offset = buffers.bytes().as_ptr() as usize - data.as_ptr() as usize;
-        let mut descriptors = Vec::with_capacity(buffers.len());
-        let mut compact_size = 0usize;
-        for (buffer, &keep) in buffers.iter().zip(&self.selected) {
-            let (offset, size) = ipc_buffer_range(buffer, body_length)?;
-            let target = compact_size;
-            if keep {
-                compact_size = compact_size
-                    .checked_add(size)
-                    .and_then(|n| n.checked_add(7))
-                    .map(|n| n & !7)
-                    .filter(|&n| n <= length)
-                    .ok_or_else(invalid_metadata)?;
-            }
-            descriptors.push((offset, if keep { size } else { 0 }, target));
-        }
-        data.resize(body_start + compact_size, 0);
-        if let Some(offset) = body_length_offset {
-            LittleEndian::write_i64(&mut data[offset..offset + 8], compact_size as i64);
-        }
-        for (index, (offset, size, target)) in descriptors.into_iter().enumerate() {
-            let buffer = arrow::ipc::Buffer::new(target as i64, size as i64);
-            let start = descriptors_offset + index * std::mem::size_of::<arrow::ipc::Buffer>();
-            data[start..start + buffer.0.len()].copy_from_slice(&buffer.0);
-            if size != 0 {
-                read(
-                    body_start + offset,
-                    &mut data[body_start + target..body_start + target + size],
-                )?;
-            }
-        }
-        Ok(Bytes::from(data))
+        Ok(data)
     }
 }

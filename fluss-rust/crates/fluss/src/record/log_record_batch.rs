@@ -25,7 +25,7 @@
 //! version.
 
 use crate::error::{Error, Result};
-use crate::record::arrow::{ArrowLogRecordIterator, ArrowReader, ReadContext};
+use crate::record::arrow::{ArrowLogRecordIterator, IpcData, ReadContext};
 use crate::record::{ChangeType, ScanRecord};
 use arrow::array::RecordBatch;
 use byteorder::{ByteOrder, LittleEndian};
@@ -778,7 +778,7 @@ impl LogRecordBatch {
     }
 
     /// Reads change types and the Arrow payload without loading file-backed statistics.
-    fn read_records_data(&self, context: &ReadContext) -> Result<(BatchChangeTypes, Bytes)> {
+    fn read_records_data(&self, context: &ReadContext) -> Result<(BatchChangeTypes, IpcData)> {
         let records_offset = self.records_data_offset()?;
         let size = self.data_len();
         let body_len = size.checked_sub(records_offset).ok_or_else(|| Error::UnexpectedError {
@@ -836,7 +836,7 @@ impl LogRecordBatch {
                 return Ok((change_types, data));
             }
         }
-        Ok((change_types, read_range(arrow_offset, arrow_len)?))
+        Ok((change_types, read_range(arrow_offset, arrow_len)?.into()))
     }
 
     fn ensure_record_count(&self, arrow_row_count: usize) -> Result<()> {
@@ -858,12 +858,9 @@ impl LogRecordBatch {
             self.ensure_empty_record_payload()?;
             return Ok(LogRecordIterator::empty());
         }
-        let (record_batch, change_types) = self.decode_record_batch(read_context)?;
-        let arrow_reader = ArrowReader::new_with_fluss_row_type(
-            Arc::new(record_batch),
-            read_context.row_type_arc(),
-            read_context.fluss_row_type().cloned(),
-        )?;
+        let (change_types, data) = self.read_records_data(read_context)?;
+        let arrow_reader = read_context.row_reader(data)?;
+        self.ensure_record_count(arrow_reader.row_count())?;
         let iterator = ArrowLogRecordIterator::new(
             arrow_reader,
             self.base_log_offset(),

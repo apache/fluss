@@ -18,7 +18,8 @@
 mod binary;
 use super::{Datum, Variant};
 use crate::error::{Error, Result};
-use binary::{Action, Container, visit};
+pub(crate) use binary::Container;
+use binary::{Action, visit};
 use parquet_variant::{Variant as Value, VariantMetadata};
 use parquet_variant_json::VariantToJson;
 use std::io::Write;
@@ -35,7 +36,7 @@ impl<'a> From<Variant<'a>> for Datum<'a> {
     }
 }
 
-fn dictionary<'a>(metadata: &'a [u8], value: &[u8]) -> Result<VariantMetadata<'a>> {
+pub(crate) fn dictionary<'a>(metadata: &'a [u8], value: &[u8]) -> Result<VariantMetadata<'a>> {
     let md = binary::dictionary_view(metadata, value)?;
     if md.is_sorted() {
         return Ok(md.with_full_validation()?);

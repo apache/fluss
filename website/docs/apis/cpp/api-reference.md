@@ -874,6 +874,19 @@ When using `table.NewRow()`, the `Set()` method auto-routes to the correct type 
 | `Set(const std::string& name, MapWriter&& writer)`       | Set map value by column name      |
 | `Set(const std::string& name, GenericRow&& nested)`      | Set ROW value by column name      |
 
+## `VariantView` and `Variant`
+
+After checking `IsNull` for SQL NULL, call `GetVariant(index)` or
+`GetVariant(name)` on a `RowView`, `LookupResult` or `PrefixRowView`.
+For a nested value, keep the owning `Value` alive and call `GetVariant()` on it.
+
+`VariantView` borrows the binary `metadata` and `value` buffers as
+`std::string_view`. Keep the source row, result or value alive while using the
+view. `GetField(name)` and `GetElement(index)` return an owned
+`std::optional<Variant>`. Missing children yield `std::nullopt`; JSON null is
+a present value whose `ToJson()` returns `"null"`. Call `View()` on an owned
+`Variant` to navigate further.
+
 ## `RowView`
 
 Read-only row view for scan results. Provides zero-copy access to string and bytes data. `RowView` shares ownership of the underlying scan data via reference counting, so it can safely outlive the `ScanRecords` that produced it.
@@ -896,6 +909,7 @@ Read-only row view for scan results. Provides zero-copy access to string and byt
 | `GetFloat64(size_t idx) -> double`                         | Get 64-bit float at index      |
 | `GetString(size_t idx) -> std::string_view`                | Get string at index (zero-copy)|
 | `GetBytes(size_t idx) -> std::pair<const uint8_t*, size_t>`| Get binary data at index (zero-copy)|
+| `GetVariant(size_t idx) -> VariantView`                    | Borrow a VARIANT value by index |
 | `GetDate(size_t idx) -> Date`                              | Get date at index              |
 | `GetTime(size_t idx) -> Time`                              | Get time at index              |
 | `GetTimestamp(size_t idx) -> Timestamp`                    | Get timestamp at index         |
@@ -923,6 +937,7 @@ Navigate the returned [`Value`](#value) with `At` / `KeyAt` / `ValueAt` / `Field
 | `GetFloat64(const std::string& name) -> double`         | Get 64-bit float by column name    |
 | `GetString(const std::string& name) -> std::string_view`| Get string by column name          |
 | `GetBytes(const std::string& name) -> std::pair<const uint8_t*, size_t>` | Get binary data by column name |
+| `GetVariant(const std::string& name) -> VariantView` | Borrow a VARIANT value by column name |
 | `GetDate(const std::string& name) -> Date`              | Get date by column name            |
 | `GetTime(const std::string& name) -> Time`              | Get time by column name            |
 | `GetTimestamp(const std::string& name) -> Timestamp`    | Get timestamp by column name       |
@@ -1011,6 +1026,7 @@ Read-only result for lookup operations. Provides zero-copy access to field value
 | `GetFloat64(size_t idx) -> double`                         | Get 64-bit float at index      |
 | `GetString(size_t idx) -> std::string_view`                | Get string at index (zero-copy)|
 | `GetBytes(size_t idx) -> std::pair<const uint8_t*, size_t>`| Get binary data at index (zero-copy)|
+| `GetVariant(size_t idx) -> VariantView`                    | Borrow a VARIANT value by index |
 | `GetDate(size_t idx) -> Date`                              | Get date at index              |
 | `GetTime(size_t idx) -> Time`                              | Get time at index              |
 | `GetTimestamp(size_t idx) -> Timestamp`                    | Get timestamp at index         |
@@ -1033,6 +1049,7 @@ Read-only result for lookup operations. Provides zero-copy access to field value
 | `GetFloat64(const std::string& name) -> double`         | Get 64-bit float by column name    |
 | `GetString(const std::string& name) -> std::string_view`| Get string by column name          |
 | `GetBytes(const std::string& name) -> std::pair<const uint8_t*, size_t>` | Get binary data by column name |
+| `GetVariant(const std::string& name) -> VariantView` | Borrow a VARIANT value by column name |
 | `GetDate(const std::string& name) -> Date`              | Get date by column name            |
 | `GetTime(const std::string& name) -> Time`              | Get time by column name            |
 | `GetTimestamp(const std::string& name) -> Timestamp`    | Get timestamp by column name       |
@@ -1213,6 +1230,7 @@ Read-only handle for a complex (`ARRAY` / `MAP` / `ROW`) column value, obtained 
 | `GetFloat64() -> double`            | Read a 64-bit float leaf      |
 | `GetString() -> std::string`        | Read a string leaf            |
 | `GetBytes() -> std::vector<uint8_t>`| Read a binary leaf            |
+| `GetVariant() -> VariantView`        | Borrow a VARIANT leaf         |
 | `GetDate() -> Date`                 | Read a date leaf              |
 | `GetTime() -> Time`                 | Read a time leaf              |
 | `GetTimestamp() -> Timestamp`       | Read a timestamp leaf         |

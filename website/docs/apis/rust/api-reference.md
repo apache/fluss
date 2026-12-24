@@ -689,7 +689,8 @@ Implements the `InternalRow` trait (see below).
 
 For [VARIANT](data-types.md#variant), check `is_null_at(idx)` before calling
 `get_variant(idx)`. The result borrows the Parquet Variant `metadata` and `value`
-buffers. Arrow batches expose them as an `arrow.parquet.variant` struct.
+buffers. Arrow batches expose the complete `arrow.parquet.variant` struct,
+even when the Fluss log stores some fields in separate columns.
 Use `Variant::new(metadata, value)` to borrow existing buffers, `to_json()` for
 JSON text, and `Variant::from_bytes` / `to_bytes()` for a COMPACTED field payload.
 

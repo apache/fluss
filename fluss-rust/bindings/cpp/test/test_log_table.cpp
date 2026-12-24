@@ -24,6 +24,7 @@
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <thread>
 #include <tuple>
 #include <unordered_map>
@@ -2003,6 +2004,56 @@ TEST_F(LogTableTest, ProjectionWithCompoundTypes) {
     EXPECT_EQ(collected[0].tag0, "alpha");
 
     ASSERT_OK(adm.DropTable(table_path, false));
+}
+
+TEST(VariantViewTest, DistinguishesInvalidInputFromMissingField) {
+    fluss::VariantView empty{};
+    EXPECT_THROW(empty.GetField("missing"), std::exception);
+    const fluss::VariantView valid{std::string_view("\x11\0\0", 3),
+                                   std::string_view("\x02\0\0", 3)};
+    EXPECT_FALSE(valid.GetField("missing"));
+}
+
+TEST(VariantViewTest, ChildOutlivesParentAndPreservesJsonNull) {
+    std::optional<fluss::Variant> items;
+    {
+        // {"x":[null]} with a one-entry dictionary.
+        const fluss::Variant parent{std::string("\x11\x01\0\x01x", 5),
+                                    std::string("\x02\x01\0\0\x05\x03\x01\0\x01\0", 10)};
+        items = parent.View().GetField("x");
+    }
+    ASSERT_TRUE(items);
+    const auto child = items->View().GetElement(0);
+    ASSERT_TRUE(child);
+    EXPECT_EQ(child->ToJson(), "null");
+    EXPECT_FALSE(items->View().GetElement(1));
+}
+
+TEST_F(LogTableTest, NestedVariantAllowsScansButRejectsWrites) {
+    fluss::TablePath path("fluss", "test_nested_variant_read_only");
+    auto schema = fluss::Schema::NewBuilder()
+                      .AddColumn("items", DataType::Array(DataType::Variant()))
+                      .Build();
+    auto descriptor = fluss::TableDescriptor::NewBuilder()
+                          .SetSchema(schema)
+                          .SetBucketCount(1)
+                          .SetProperty("table.replication.factor", "1")
+                          .Build();
+    fluss_test::CreateTable(admin(), path, descriptor);
+    fluss::Table table;
+    ASSERT_OK(connection().GetTable(path, table));
+    fluss::TableInfo info;
+    ASSERT_OK(admin().GetTableInfo(path, info));
+    const auto& items = info.schema.columns.at(0).data_type;
+    ASSERT_NE(items.element_type(), nullptr);
+    EXPECT_EQ(items.element_type()->id(), fluss::TypeId::Variant);
+    fluss::LogScanner scanner;
+    ASSERT_OK(table.NewScan().CreateLogScanner(scanner));
+    fluss::AppendWriter writer;
+    auto result = table.NewAppend().CreateWriter(writer);
+    EXPECT_FALSE(result.Ok());
+    EXPECT_NE(result.error_message.find("VARIANT"), std::string::npos);
+    ASSERT_OK(admin().DropTable(path, false));
 }
 
 TEST_F(LogTableTest, AppendAndScanWithNestedArray) {
