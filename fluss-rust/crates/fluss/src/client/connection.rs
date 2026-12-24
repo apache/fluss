@@ -128,12 +128,13 @@ impl FlussConnection {
         })
     }
 
-    /// Gracefully shut down the connection, draining any pending write batches.
+    /// Stop token refresh and drain any pending write batches.
     ///
     /// If a writer client has been created, this method will signal it to drain
     /// its buffers and wait for the background sender task to complete, bounded
     /// by the provided timeout.
     pub async fn close(&self, timeout: Duration) -> Result<()> {
+        self.security_token_manager.close();
         let writer_client = self.writer_client.write().take();
         if let Some(client) = writer_client {
             client.close(timeout).await?;

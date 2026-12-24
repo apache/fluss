@@ -192,27 +192,35 @@ pub struct SecurityTokenManager {
     metadata: Arc<Metadata>,
     token_renewal_ratio: f64,
     renewal_retry_backoff: Duration,
-    /// Watch channel sender for broadcasting token updates
+    credentials: RemoteStorageCredentials,
+    /// Taken on connection close so a queued download cannot restart refresh.
+    refresh: Mutex<Option<RefreshState>>,
+}
+
+struct RefreshState {
     credentials_tx: watch::Sender<Option<HashMap<String, String>>>,
-    /// Watch channel receiver (kept to allow cloning for new subscribers)
-    credentials_rx: watch::Receiver<Option<HashMap<String, String>>>,
-    last_error: watch::Sender<Option<Arc<Error>>>,
-    /// Signals the background refresh task to stop and detects when it has exited.
-    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
+    error_tx: watch::Sender<Option<Arc<Error>>>,
+    shutdown_tx: Option<oneshot::Sender<()>>,
 }
 
 impl SecurityTokenManager {
     pub fn new(rpc_client: Arc<RpcClient>, metadata: Arc<Metadata>) -> Self {
-        let (credentials_tx, credentials_rx) = watch::channel(None);
+        let (credentials_tx, properties) = watch::channel(None);
+        let (error_tx, last_error) = watch::channel(None);
         Self {
             rpc_client,
             metadata,
             token_renewal_ratio: DEFAULT_TOKEN_RENEWAL_RATIO,
             renewal_retry_backoff: DEFAULT_RENEWAL_RETRY_BACKOFF,
-            credentials_tx,
-            credentials_rx,
-            last_error: watch::Sender::new(None),
-            shutdown_tx: Mutex::new(None),
+            credentials: RemoteStorageCredentials {
+                properties,
+                last_error,
+            },
+            refresh: Mutex::new(Some(RefreshState {
+                credentials_tx,
+                error_tx,
+                shutdown_tx: None,
+            })),
         }
     }
 
@@ -220,7 +228,7 @@ impl SecurityTokenManager {
     /// Returns a receiver that always contains the latest credentials.
     /// Consumers can call `receiver.borrow()` to get the current value.
     pub fn subscribe(&self) -> CredentialsReceiver {
-        self.credentials_rx.clone()
+        self.credentials.properties.clone()
     }
 
     #[cfg(test)]
@@ -230,10 +238,7 @@ impl SecurityTokenManager {
     }
 
     pub(crate) fn subscribe_for_download(&self) -> RemoteStorageCredentials {
-        RemoteStorageCredentials {
-            properties: self.subscribe(),
-            last_error: self.last_error.subscribe(),
-        }
+        self.credentials.clone()
     }
 
     pub(super) fn credentials_for_download(&self) -> RemoteStorageCredentials {
@@ -243,63 +248,62 @@ impl SecurityTokenManager {
 
     #[cfg(test)]
     pub(super) fn set_credentials_for_test(&self, result: Result<HashMap<String, String>>) {
+        let refresh = self.refresh.lock();
+        let state = refresh.as_ref().unwrap();
         match result {
             Ok(properties) => {
-                self.credentials_tx.send_replace(Some(properties));
+                state.credentials_tx.send_replace(Some(properties));
             }
             Err(error) => {
-                self.last_error.send_replace(Some(Arc::new(error)));
+                state.error_tx.send_replace(Some(Arc::new(error)));
             }
         }
     }
 
     #[cfg(test)]
     pub(super) fn is_started(&self) -> bool {
-        self.shutdown_tx.lock().is_some()
+        self.refresh
+            .lock()
+            .as_ref()
+            .is_some_and(|state| state.shutdown_tx.is_some())
     }
 
     /// Start the background token refresh task if it has not already started.
     pub fn start(&self) {
-        let mut shutdown = self.shutdown_tx.lock();
-        if shutdown.as_ref().is_some_and(|tx| !tx.is_closed()) {
+        let mut refresh = self.refresh.lock();
+        let Some(state) = refresh.as_mut() else {
+            return;
+        };
+        if state.shutdown_tx.as_ref().is_some_and(|tx| !tx.is_closed()) {
             return;
         }
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
-
-        let rpc_client = Arc::clone(&self.rpc_client);
-        let metadata = Arc::clone(&self.metadata);
-        let token_renewal_ratio = self.token_renewal_ratio;
-        let renewal_retry_backoff = self.renewal_retry_backoff;
-        let credentials_tx = self.credentials_tx.clone();
-        let last_error = self.last_error.clone();
-
-        tokio::spawn(async move {
-            Self::token_refresh_loop(
-                rpc_client,
-                metadata,
-                token_renewal_ratio,
-                renewal_retry_backoff,
-                credentials_tx,
-                last_error,
-                shutdown_rx,
-            )
-            .await;
-        });
-
-        *shutdown = Some(shutdown_tx);
-        drop(shutdown);
+        tokio::spawn(Self::token_refresh_loop(
+            Arc::clone(&self.rpc_client),
+            Arc::clone(&self.metadata),
+            self.token_renewal_ratio,
+            self.renewal_retry_backoff,
+            state.credentials_tx.clone(),
+            state.error_tx.clone(),
+            shutdown_rx,
+        ));
+        state.shutdown_tx = Some(shutdown_tx);
+        drop(refresh);
         info!("SecurityTokenManager started");
     }
 
-    /// Stop the background token refresh task.
+    /// Stop the background task until the next call to `start`.
     pub fn stop(&self) {
-        let mut shutdown = self.shutdown_tx.lock();
-        if let Some(tx) = shutdown.take() {
-            let _ = tx.send(());
-            drop(shutdown);
-            info!("SecurityTokenManager stopped");
+        if let Some(state) = self.refresh.lock().as_mut() {
+            state.shutdown_tx.take();
         }
+    }
+
+    /// Dropping the shutdown sender stops the task. Dropping the watch senders
+    /// also wakes downloads still waiting for their first token.
+    pub(super) fn close(&self) {
+        self.refresh.lock().take();
     }
 
     /// Background task that periodically refreshes tokens.
@@ -348,7 +352,7 @@ impl SecurityTokenManager {
                 }
                 Err(e) => {
                     let waiting_for_first_token = credentials_tx.borrow().is_none();
-                    let backoff = if waiting_for_first_token && e.is_retriable() {
+                    let backoff = if waiting_for_first_token {
                         renewal_retry_backoff.min(INITIAL_TOKEN_RETRY_BACKOFF)
                     } else {
                         renewal_retry_backoff
@@ -443,15 +447,33 @@ impl SecurityTokenManager {
     }
 }
 
-impl Drop for SecurityTokenManager {
-    fn drop(&mut self) {
-        self.stop();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::FlussConnection;
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_connection_wakes_waiting_downloads_and_prevents_restart() {
+        let metadata = Arc::new(Metadata::new_for_test(Arc::default()));
+        let conn = FlussConnection::new_for_test(metadata);
+        let manager = conn.security_token_manager();
+        let mut credentials = manager.credentials_for_download();
+        let mut waiting = std::pin::pin!(credentials.get());
+        assert!(futures::poll!(&mut waiting).is_pending());
+
+        conn.close(Duration::from_secs(1)).await.unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("closing the connection should release pending downloads")
+            .unwrap_err();
+        assert!(error.to_string().contains("credential manager stopped"));
+        let mut later = manager.credentials_for_download();
+        assert!(!manager.is_started());
+        assert!(matches!(
+            later.get().await,
+            Err(Error::UnexpectedError { .. })
+        ));
+    }
 
     #[tokio::test(start_paused = true)]
     async fn credential_wait_reports_the_latest_error_on_timeout() {

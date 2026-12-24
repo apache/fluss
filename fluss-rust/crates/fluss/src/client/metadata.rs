@@ -842,8 +842,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn terminal_token_error_reaches_waiting_readers() {
+    async fn terminal_token_error_fails_fast_and_retries_in_background() {
         use crate::client::SecurityTokenManager;
+        use crate::proto::GetFileSystemSecurityTokenResponse;
 
         let token_api = ApiKey::GetFileSystemSecurityToken;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -856,6 +857,12 @@ mod tests {
             let mut stream =
                 accept_handshake(&listener, ServerType::TabletServer, &[token_api]).await;
             serve_error(&mut stream, token_api, FlussError::SecurityTokenException).await;
+            serve_success(
+                &mut stream,
+                token_api,
+                &GetFileSystemSecurityTokenResponse::default(),
+            )
+            .await;
         });
 
         manager.start();
@@ -864,6 +871,16 @@ mod tests {
             .expect("the credential wait should return the RPC failure without retrying first")
             .unwrap_err();
         assert_eq!(error.api_error(), Some(FlussError::SecurityTokenException));
+
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        tokio::time::resume();
+        tokio::time::timeout(Duration::from_secs(5), credentials.properties.changed())
+            .await
+            .expect("the manager should retry before the normal renewal backoff")
+            .unwrap();
+        let mut later = manager.credentials_for_download();
+        assert!(later.get().await.unwrap().is_empty());
         server.await.unwrap();
     }
 

@@ -3671,6 +3671,7 @@ mod tests {
                     false,
                     None,
                     test_admin(&metadata),
+                    test_token_manager(&metadata),
                 )?);
                 let fetcher = &inner.log_fetcher;
                 let bucket = TableBucket::new(1, 0);
@@ -4033,6 +4034,9 @@ mod tests {
             };
             assert!(error.to_string().contains("test token failure"));
         }
+        assert!(manager.is_started());
+        conn.close(Duration::from_secs(5)).await?;
+        assert!(!manager.is_started());
         Ok(())
     }
 
