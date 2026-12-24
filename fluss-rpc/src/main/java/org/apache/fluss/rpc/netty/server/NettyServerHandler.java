@@ -158,6 +158,9 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                 // 2. the channel is in authentication state, but receive non-auth request, error
                 // 3. the channel is complete, but receive auth request (PLAINTEXT case)
                 handleAuthenticateRequest(apiKey, requestMessage, future);
+                // Not queued to RequestChannel, so channelRead remains responsible for releasing
+                // any lazily-parsed buffer (e.g. case 2 above).
+                needRelease = true;
             } else {
                 requestChannel.putRequest(request);
             }
@@ -237,21 +240,19 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void sendResponse(ChannelHandlerContext ctx, FlussRequest request) {
-        boolean cancelled = request.cancelled();
-        if (cancelled) {
-            request.releaseBuffer();
+        // Buffer ownership stays with channelRead (for non-queued requests) or RequestProcessor
+        // (for queued requests). Never release the request buffer here, as RequestProcessor may
+        // still be processing it or may have already released it back to the Netty pool.
+        if (request.cancelled() || !state.isActive()) {
+            return;
         }
 
-        if (state.isActive()) {
-            try {
-                CompletableFuture<ApiMessage> f = request.getResponseFuture();
-                sendSuccessResponse(ctx, request, f.get());
-            } catch (Throwable t) {
-                ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
-                sendError(ctx, request, t);
-            }
-        } else {
-            request.releaseBuffer();
+        try {
+            CompletableFuture<ApiMessage> f = request.getResponseFuture();
+            sendSuccessResponse(ctx, request, f.get());
+        } catch (Throwable t) {
+            ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
+            sendError(ctx, request, t);
         }
     }
 

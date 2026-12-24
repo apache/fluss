@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 
 import java.net.InetAddress;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -54,6 +55,7 @@ public final class FlussRequest implements RpcRequest {
     private final long startTimeMs;
     private volatile long requestDequeTimeMs;
     private volatile long requestCompletedTimeMs;
+    private final AtomicBoolean bufferReleased = new AtomicBoolean(false);
     private volatile boolean cancelled = false;
     // Set once by the decoder before the request is published through the queue.
     @Nullable private RequestsMetrics.Metrics metrics;
@@ -119,8 +121,9 @@ public final class FlussRequest implements RpcRequest {
         this.metrics = metrics;
     }
 
+    @Override
     public void releaseBuffer() {
-        if (message.isLazilyParsed()) {
+        if (message.isLazilyParsed() && bufferReleased.compareAndSet(false, true)) {
             ReferenceCountUtil.safeRelease(buffer);
         }
     }
