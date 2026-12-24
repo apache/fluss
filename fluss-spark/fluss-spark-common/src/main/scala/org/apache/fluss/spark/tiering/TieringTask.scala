@@ -89,7 +89,11 @@ object TieringTask extends Logging {
           split.getSplitIndex,
           split.getTieringRoundTimestamp,
           partitionBucketCount,
-          ioTmpDirs)
+          ioTmpDirs,
+          TieringSplit.NO_LAKE_SNAPSHOT_ID,
+          null,
+          null
+        )
       val createWriter = () => lakeTieringFactory.createLakeWriter(writerInitContext)
 
       val result = if (split.isTieringLogSplit) {
@@ -168,7 +172,8 @@ object TieringTask extends Logging {
         writeResult,
         stoppingOffset,
         maxTimestamp,
-        split.getNumberOfSplits)
+        split.getNumberOfSplits,
+        null)
     } finally {
       closeQuietly(lakeWriter, "LakeWriter")
       closeQuietly(logScanner, "LogScanner")
@@ -221,7 +226,8 @@ object TieringTask extends Logging {
         writeResult,
         logEndOffset,
         UNKNOWN_BUCKET_TIMESTAMP,
-        split.getNumberOfSplits
+        split.getNumberOfSplits,
+        null
       )
     } finally {
       closeQuietly(lakeWriter, "LakeWriter")

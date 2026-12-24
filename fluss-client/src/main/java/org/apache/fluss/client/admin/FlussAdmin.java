@@ -19,6 +19,7 @@ package org.apache.fluss.client.admin;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
@@ -36,6 +37,7 @@ import org.apache.fluss.config.cluster.AlterConfig;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidMetadataException;
 import org.apache.fluss.exception.InvalidServerTypeException;
 import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
@@ -93,6 +95,7 @@ import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetClusterHealthRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataRequest;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotRequest;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
@@ -1486,6 +1489,39 @@ public class FlussAdmin implements Admin {
         return retryableCoordinatorGateway
                 .describeCluster(new DescribeClusterRequest())
                 .thenApply(ClientRpcMessageUtils::toClusterDescription);
+    }
+
+    @Override
+    public CompletableFuture<DeletionVectors> getDeletionVectors(
+            TablePath tablePath, TableBucket tableBucket, @Nullable Long snapshotId) {
+        GetDeletionVectorsRequest request =
+                new GetDeletionVectorsRequest()
+                        .setTableId(tableBucket.getTableId())
+                        .setBucketId(tableBucket.getBucket());
+        if (tableBucket.getPartitionId() != null) {
+            request.setPartitionId(tableBucket.getPartitionId());
+        }
+        if (snapshotId != null) {
+            request.setRequestedSnapshotId(snapshotId);
+        }
+        TabletServerGateway leader;
+        try {
+            leader = metadataUpdater.newTabletServerClientForLeader(tablePath, tableBucket);
+        } catch (RuntimeException e) {
+            return FutureUtils.completedExceptionally(e);
+        }
+        return leader.getDeletionVectors(request)
+                .whenComplete(
+                        (response, failure) -> {
+                            // a stale leader: the next request looks the leader up again
+                            if (failure != null
+                                    && ExceptionUtils.findThrowable(
+                                                    failure, InvalidMetadataException.class)
+                                            .isPresent()) {
+                                metadataUpdater.invalidBucketMeta(tablePath, tableBucket);
+                            }
+                        })
+                .thenApply(ClientRpcMessageUtils::toDeletionVectors);
     }
 
     @VisibleForTesting

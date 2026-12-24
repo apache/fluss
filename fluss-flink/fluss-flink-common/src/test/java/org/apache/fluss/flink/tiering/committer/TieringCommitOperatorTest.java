@@ -352,6 +352,54 @@ class TieringCommitOperatorTest extends FlinkTestBase {
     }
 
     @Test
+    void testAbortTableCommitOnBucketFailure() throws Exception {
+        TablePath tablePath = tableNames.tablePath("fluss", "round_with_failed_bucket");
+        long tableId = createTable(tablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        TestingLakeTieringFactory.TestingLakeCommitter lakeCommitter =
+                new TestingLakeTieringFactory.TestingLakeCommitter();
+        reopenCommitter(new TestingLakeTieringFactory(lakeCommitter), new Configuration());
+
+        for (int bucket = 0; bucket < 2; bucket++) {
+            committerOperator.processElement(
+                    createTableBucketWriteResultStreamRecord(
+                            tablePath, new TableBucket(tableId, bucket), bucket + 1, 10, 1, 3));
+        }
+        committerOperator.processElement(
+                new StreamRecord<>(
+                        new TableBucketWriteResult<>(
+                                tablePath,
+                                new TableBucket(tableId, 2),
+                                null,
+                                null,
+                                -1,
+                                -1,
+                                3,
+                                "failed to fetch deletion vectors")));
+
+        awaitCommitEvent();
+        assertThat(lastSourceEvent())
+                .isInstanceOfSatisfying(
+                        FailedTieringEvent.class,
+                        event ->
+                                assertThat(event.failReason())
+                                        .contains(
+                                                "The split of bucket "
+                                                        + new TableBucket(tableId, 2)
+                                                        + " of table "
+                                                        + tablePath
+                                                        + " failed: failed to fetch deletion"
+                                                        + " vectors"));
+        assertThat(lakeCommitter.getAbortedCommittables())
+                .singleElement()
+                .satisfies(
+                        committable ->
+                                assertThat(committable.writeResults())
+                                        .containsExactlyInAnyOrder(1, 2));
+        assertThat(output).isEmpty();
+        verifyNoLakeSnapshot(tablePath);
+    }
+
+    @Test
     void testCommitWaitsForCapacity() throws Exception {
         TablePath first = tableNames.tablePath("fluss", "first_commit");
         TablePath second = tableNames.tablePath("fluss", "second_commit");
@@ -892,7 +940,8 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                         writeResult == null ? null : new TestingWriteResult(writeResult),
                         logEndOffset,
                         maxTimestamp,
-                        numberOfWriteResults);
+                        numberOfWriteResults,
+                        null);
         return new StreamRecord<>(tableBucketWriteResult);
     }
 

@@ -29,6 +29,7 @@ import org.apache.fluss.client.lookup.PrefixLookupBatch;
 import org.apache.fluss.client.metadata.AcquireKvSnapshotLeaseResult;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
 import org.apache.fluss.client.metadata.BulkLoadHandle;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
@@ -80,6 +81,7 @@ import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetClusterHealthResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataResponse;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
@@ -119,6 +121,7 @@ import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbKvSnapshot;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForBucket;
 import org.apache.fluss.rpc.messages.PbKvSnapshotLeaseForTable;
+import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 import org.apache.fluss.rpc.messages.PbLakeSnapshotForBucket;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
 import org.apache.fluss.rpc.messages.PbModifyBucketCount;
@@ -161,6 +164,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -372,6 +376,30 @@ public class ClientRpcMessageUtils {
     public static KvSnapshotMetadata toKvSnapshotMetadata(GetKvSnapshotMetadataResponse response) {
         return new KvSnapshotMetadata(
                 toFsPathAndFileName(response.getSnapshotFilesList()), response.getLogOffset());
+    }
+
+    /**
+     * Returns the deletion vectors of a bucket as its leader serves them in {@code response}.
+     *
+     * @throws IllegalStateException if the response names a data file twice
+     */
+    public static DeletionVectors toDeletionVectors(GetDeletionVectorsResponse response) {
+        Map<String, byte[]> lakeDeletionVectors = new LinkedHashMap<>();
+        for (PbLakeDvEntry entry : response.getLakeDvEntriesList()) {
+            if (lakeDeletionVectors.put(entry.getFilePath(), entry.getDeletedPositionsBitmap())
+                    != null) {
+                throw new IllegalStateException(
+                        String.format(
+                                "The deletion vectors response names data file %s twice.",
+                                entry.getFilePath()));
+            }
+        }
+        return new DeletionVectors(
+                response.getReadableSnapshotId(),
+                response.getLogStartOffset(),
+                response.getLogEndOffset(),
+                response.hasLogDvBitmap() ? response.getLogDvBitmap() : null,
+                lakeDeletionVectors);
     }
 
     public static LakeSnapshot toLakeTableSnapshotInfo(GetLakeSnapshotResponse response) {

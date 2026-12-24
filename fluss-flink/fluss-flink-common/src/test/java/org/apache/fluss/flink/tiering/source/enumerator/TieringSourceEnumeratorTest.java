@@ -62,7 +62,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
@@ -111,12 +111,20 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
     }
 
     @ParameterizedTest
-    @NullSource
-    @ValueSource(strings = {"2026", HISTORICAL_PARTITION_VALUE})
-    void testKvSnapshotsOnlyRequestedForUntieredBuckets(@Nullable String partitionName)
-            throws Exception {
+    @CsvSource(
+            value = {
+                "null, false",
+                "2026, false",
+                HISTORICAL_PARTITION_VALUE + ", false",
+                "null, true",
+                "2026, true"
+            },
+            nullValues = "null")
+    void testKvSnapshotsOnlyRequestedForUntieredBuckets(
+            @Nullable String partitionName, boolean deletionVectors) throws Exception {
         boolean partitioned = partitionName != null;
-        boolean historicalPartition = HISTORICAL_PARTITION_VALUE.equals(partitionName);
+        boolean withoutKvSnapshots =
+                deletionVectors || HISTORICAL_PARTITION_VALUE.equals(partitionName);
         long tableId = 1L;
         Long partitionId = partitioned ? 2L : null;
         TableInfo tableInfo =
@@ -124,9 +132,14 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                         defaultTablePath,
                         tableId,
                         1,
-                        partitioned
-                                ? DEFAULT_AUTO_PARTITIONED_PK_TABLE_DESCRIPTOR
-                                : DEFAULT_PK_TABLE_DESCRIPTOR,
+                        TableDescriptor.builder(
+                                        partitioned
+                                                ? DEFAULT_AUTO_PARTITIONED_PK_TABLE_DESCRIPTOR
+                                                : DEFAULT_PK_TABLE_DESCRIPTOR)
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+                                        deletionVectors)
+                                .build(),
                         null,
                         0,
                         0);
@@ -206,31 +219,39 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
         committedOffsets.put(bucket2, 12L);
         lakeSnapshot.set(new LakeSnapshot(1, committedOffsets));
         offsets.replaceAll((bucket, offset) -> CompletableFuture.completedFuture(10L));
-        TieringLogSplit logSplit =
-                new TieringLogSplit(defaultTablePath, bucket0, partitionName, 0, 10, 0);
 
-        assertThat(generator.generateTableSplits(tableInfo, partitions)).containsExactly(logSplit);
+        assertThat(generator.generateTableSplits(tableInfo, partitions))
+                .containsExactly(logSplit(defaultTablePath, bucket0, partitionName, 0, 10, 0, 1));
         assertThat(kvSnapshotRequests).hasValue(0);
 
         committedOffsets.remove(bucket1);
         committedOffsets.remove(bucket2);
         lakeSnapshot.set(new LakeSnapshot(2, committedOffsets));
+        TieringLogSplit logSplit = logSplit(defaultTablePath, bucket0, partitionName, 0, 10, 0, 2);
+        // an untiered bucket is planned on the table's lake snapshot too
         TieringLogSplit bucket1LogSplit =
-                new TieringLogSplit(
-                        defaultTablePath, bucket1, partitionName, EARLIEST_OFFSET, 10, 0);
+                logSplit(defaultTablePath, bucket1, partitionName, EARLIEST_OFFSET, 10, 0, 2);
         TieringLogSplit bucket2LogSplit =
-                new TieringLogSplit(
-                        defaultTablePath, bucket2, partitionName, EARLIEST_OFFSET, 10, 0);
+                logSplit(defaultTablePath, bucket2, partitionName, EARLIEST_OFFSET, 10, 0, 2);
         TieringSplit untieredBucketSplit =
-                historicalPartition
+                withoutKvSnapshots
                         ? bucket2LogSplit
                         : new TieringSnapshotSplit(
-                                defaultTablePath, bucket2, partitionName, 1, 6, 0);
+                                defaultTablePath,
+                                bucket2,
+                                partitionName,
+                                1,
+                                6,
+                                0,
+                                false,
+                                TieringSplit.UNKNOWN_SPLIT_INDEX,
+                                TieringSplit.UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                                2);
 
         assertThat(generator.generateTableSplits(tableInfo, partitions))
                 .containsExactly(logSplit, bucket1LogSplit, untieredBucketSplit);
-        assertThat(kvSnapshotRequests).hasValue(historicalPartition ? 0 : 1);
-        if (!historicalPartition) {
+        assertThat(kvSnapshotRequests).hasValue(withoutKvSnapshots ? 0 : 1);
+        if (!withoutKvSnapshots) {
             kvSnapshots.set(
                     new KvSnapshots(
                             tableId, partitionId, Collections.emptyMap(), Collections.emptyMap()));
@@ -317,14 +338,15 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             List<TieringSplit> expectedLogAssignment = new ArrayList<>();
             for (int tableBucket = 0; tableBucket < DEFAULT_BUCKET_NUM; tableBucket++) {
                 expectedLogAssignment.add(
-                        new TieringLogSplit(
+                        logSplit(
                                 tablePath,
                                 new TableBucket(tableId, tableBucket),
                                 null,
                                 bucketOffsetOfInitialWrite.get(tableBucket),
                                 bucketOffsetOfInitialWrite.get(tableBucket)
                                         + bucketOffsetOfSecondWrite.get(tableBucket),
-                                expectNumberOfSplits));
+                                expectNumberOfSplits,
+                                0));
             }
             List<FlinkTieringSplit> actualLogAssignment = new ArrayList<>();
             context.getSplitsAssignmentSequence()
@@ -403,14 +425,15 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             List<TieringSplit> expectedLogAssignment = new ArrayList<>();
             for (int tableBucket = 0; tableBucket < DEFAULT_BUCKET_NUM; tableBucket++) {
                 expectedLogAssignment.add(
-                        new TieringLogSplit(
+                        logSplit(
                                 tablePath,
                                 new TableBucket(tableId, tableBucket),
                                 null,
                                 bucketOffsetOfInitialWrite.get(tableBucket),
                                 bucketOffsetOfInitialWrite.get(tableBucket)
                                         + bucketOffsetOfSecondWrite.get(tableBucket),
-                                expectNumberOfSplits));
+                                expectNumberOfSplits,
+                                1));
             }
             List<FlinkTieringSplit> actualLogAssignment = new ArrayList<>();
             context.getSplitsAssignmentSequence()
@@ -488,14 +511,15 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             List<TieringSplit> expectedLogAssignment = new ArrayList<>();
             for (int tableBucket = 0; tableBucket < DEFAULT_BUCKET_NUM; tableBucket++) {
                 expectedLogAssignment.add(
-                        new TieringLogSplit(
+                        logSplit(
                                 tablePath,
                                 new TableBucket(tableId, tableBucket),
                                 null,
                                 bucketOffsetOfInitialWrite.get(tableBucket),
                                 bucketOffsetOfInitialWrite.get(tableBucket)
                                         + bucketOffsetOfSecondWrite.get(tableBucket),
-                                expectNumberOfSplits));
+                                expectNumberOfSplits,
+                                0));
             }
             List<FlinkTieringSplit> actualLogAssignment = new ArrayList<>();
             context.getSplitsAssignmentSequence()
@@ -699,12 +723,13 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
 
             waitUntilTieringTableSplitAssignmentReady(
                     context, DEFAULT_BUCKET_NUM * partitionNameByIds.size(), 500L);
+            long baseLakeSnapshotId = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
             List<TieringSplit> expectedLogAssignment = new ArrayList<>();
             for (Map.Entry<String, Long> partitionNameById : partitionNameByIds.entrySet()) {
                 for (int tableBucket = 0; tableBucket < DEFAULT_BUCKET_NUM; tableBucket++) {
                     long partitionId = partitionNameById.getValue();
                     expectedLogAssignment.add(
-                            new TieringLogSplit(
+                            logSplit(
                                     tablePath,
                                     new TableBucket(tableId, partitionId, tableBucket),
                                     partitionNameById.getKey(),
@@ -713,7 +738,8 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                                             + bucketOffsetOfSecondWrite
                                                     .get(partitionId)
                                                     .get(tableBucket),
-                                    expectNumberOfSplits));
+                                    expectNumberOfSplits,
+                                    baseLakeSnapshotId));
                 }
             }
             List<FlinkTieringSplit> actualLogAssignment = new ArrayList<>();
@@ -822,12 +848,13 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
 
             waitUntilTieringTableSplitAssignmentReady(
                     context, DEFAULT_BUCKET_NUM * partitionNameByIds.size(), 500L);
+            long baseLakeSnapshotId = admin.getLatestLakeSnapshot(tablePath).get().getSnapshotId();
             List<TieringSplit> expectedLogAssignment = new ArrayList<>();
             for (Map.Entry<String, Long> partitionNameById : partitionNameByIds.entrySet()) {
                 for (int tableBucket = 0; tableBucket < DEFAULT_BUCKET_NUM; tableBucket++) {
                     long partionId = partitionNameById.getValue();
                     expectedLogAssignment.add(
-                            new TieringLogSplit(
+                            logSplit(
                                     tablePath,
                                     new TableBucket(tableId, partionId, tableBucket),
                                     partitionNameById.getKey(),
@@ -836,7 +863,8 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                                             + bucketOffsetOfSecondWrite
                                                     .get(partionId)
                                                     .get(tableBucket),
-                                    expectNumberOfSplits));
+                                    expectNumberOfSplits,
+                                    baseLakeSnapshotId));
                 }
             }
             List<FlinkTieringSplit> actualLogAssignment = new ArrayList<>();
@@ -984,6 +1012,27 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
     }
 
     // --------------------- Test Utils ---------------------
+
+    private static TieringLogSplit logSplit(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            @Nullable String partitionName,
+            long startingOffset,
+            long stoppingOffset,
+            int numberOfSplits,
+            long baseLakeSnapshotId) {
+        return new TieringLogSplit(
+                tablePath,
+                tableBucket,
+                partitionName,
+                startingOffset,
+                stoppingOffset,
+                numberOfSplits,
+                false,
+                TieringSplit.UNKNOWN_SPLIT_INDEX,
+                TieringSplit.UNKNOWN_TIERING_ROUND_TIMESTAMP,
+                baseLakeSnapshotId);
+    }
 
     /**
      * Asserts that the actual assigned splits match the expected ones. {@code splitIndex} and

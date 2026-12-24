@@ -31,6 +31,7 @@ import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringWriterInitContext;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.flink.source.reader.BoundedSplitReader;
 import org.apache.fluss.flink.source.reader.RecordAndPos;
@@ -40,6 +41,7 @@ import org.apache.fluss.lake.batch.ArrowRecordBatch;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.SupportsRecordBatchWrite;
+import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -50,7 +52,9 @@ import org.apache.fluss.record.ArrowBatchData;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
+import org.apache.fluss.utils.function.FunctionWithException;
 import org.apache.fluss.utils.function.SupplierWithException;
 
 import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
@@ -76,6 +80,8 @@ import java.util.Queue;
 import java.util.Set;
 import java.util.function.Function;
 
+import static org.apache.fluss.client.tiering.TableBucketWriteResult.UNKNOWN_BUCKET_OFFSET;
+import static org.apache.fluss.client.tiering.TableBucketWriteResult.UNKNOWN_BUCKET_TIMESTAMP;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -88,11 +94,8 @@ public class TieringSplitReader<WriteResult>
 
     public static final Duration DEFAULT_POLL_TIMEOUT = Duration.ofMillis(10_000L);
 
-    // unknown bucket timestamp for empty split or snapshot split
-    private static final long UNKNOWN_BUCKET_TIMESTAMP = -1;
-
-    // unknown bucket offset for empty split or snapshot split
-    private static final long UNKNOWN_BUCKET_OFFSET = -1;
+    // the heap the lake writers of a table with deletion vectors share
+    @VisibleForTesting static final long DELETION_VECTORS_MEMORY_BYTES = 128L << 20;
 
     private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
 
@@ -116,6 +119,9 @@ public class TieringSplitReader<WriteResult>
     private final Queue<TieringSnapshotSplit> currentPendingSnapshotSplits;
     @Nullable private BoundedSplitReader currentSnapshotSplitReader;
     @Nullable private TieringSnapshotSplit currentSnapshotSplit;
+    // the splits of a table with deletion vectors are read one at a time, like snapshot splits
+    private final Queue<TieringLogSplit> currentPendingDeletionVectorSplits;
+    @Nullable private DeletionVectorSplitHandler currentDeletionVectorSplitHandler;
     @Nullable private Integer currentTableNumberOfSplits;
     // whether the current table uses the Arrow record batch path for tiering
     @Nullable private Boolean currentTableUseRecordBatchPath;
@@ -134,6 +140,8 @@ public class TieringSplitReader<WriteResult>
     private final TieringMetrics tieringMetrics;
     private final boolean unshadedArrowAvailable;
     @Nullable private final String[] ioTmpDirs;
+    private final WriterMemoryPool writerMemoryPool =
+            new WriterMemoryPool(DELETION_VECTORS_MEMORY_BYTES);
 
     public TieringSplitReader(
             Connection connection,
@@ -178,6 +186,7 @@ public class TieringSplitReader<WriteResult>
         this.currentTableSplitsByBucket = new HashMap<>();
         this.lakeWriters = new HashMap<>();
         this.currentPendingSnapshotSplits = new ArrayDeque<>();
+        this.currentPendingDeletionVectorSplits = new ArrayDeque<>();
         this.reachTieringMaxDurationTables = new HashSet<>();
         this.pollTimeout = pollTimeout;
         this.tieringMetrics = tieringMetrics;
@@ -201,43 +210,128 @@ public class TieringSplitReader<WriteResult>
 
         // may read snapshot firstly
         if (currentSnapshotSplitReader != null) {
-            // for snapshot split, we don't force to complete it
-            // since we rely on the log offset for the snapshot to
-            // do next tiering, if force to complete, we can't get the log offset
-            CloseableIterator<RecordAndPos> recordIterator = currentSnapshotSplitReader.readBatch();
-            if (recordIterator == null) {
-                LOG.info("Split {} is finished", currentSnapshotSplit.splitId());
-                return finishCurrentSnapshotSplit();
-            } else {
-                return forSnapshotSplitRecords(
-                        currentSnapshotSplit.getTableBucket(), recordIterator);
+            return fetchSnapshotSplit();
+        }
+        if (currentDeletionVectorSplitHandler != null) {
+            return fetchDeletionVectorSplit();
+        }
+        if (currentLogScanner != null) {
+            return fetchLogSplits();
+        }
+        return emptyTableBucketWriteResultWithSplitIds();
+    }
+
+    private RecordsWithSplitIds<TableBucketWriteResult<WriteResult>> fetchSnapshotSplit()
+            throws IOException {
+        // for snapshot split, we don't force to complete it
+        // since we rely on the log offset for the snapshot to
+        // do next tiering, if force to complete, we can't get the log offset
+        CloseableIterator<RecordAndPos> recordIterator = currentSnapshotSplitReader.readBatch();
+        if (recordIterator == null) {
+            LOG.info("Split {} is finished", currentSnapshotSplit.splitId());
+            return finishCurrentSnapshotSplit();
+        } else {
+            return forSnapshotSplitRecords(recordIterator);
+        }
+    }
+
+    /**
+     * Reads the current split of a table with deletion vectors. Like a snapshot split, it is not
+     * forced to complete, since its log deletion vector holds only at the split's end. A failure is
+     * passed on in the write result instead of failing the reader, and the table is tiered again.
+     */
+    private RecordsWithSplitIds<TableBucketWriteResult<WriteResult>> fetchDeletionVectorSplit()
+            throws IOException {
+        TieringLogSplit split = checkNotNull(currentDeletionVectorSplitHandler).split();
+        TableBucketWriteResult<WriteResult> writeResult;
+        try {
+            writeResult = tryProcessDeletionVectorSplit(currentDeletionVectorSplitHandler);
+        } catch (IOException | RuntimeException e) {
+            if (Thread.currentThread().isInterrupted()) {
+                // the reader is closing
+                throw e;
+            }
+            LOG.warn(
+                    "Split {} failed, table {} will be tiered again.",
+                    split.splitId(),
+                    split.getTablePath(),
+                    e);
+            IOUtils.closeQuietly(
+                    lakeWriters.remove(split.getTableBucket()),
+                    "lake writer for bucket " + split.getTableBucket());
+            writeResult = TableBucketWriteResult.failed(split, e);
+        }
+        return writeResult == null
+                ? emptyTableBucketWriteResultWithSplitIds()
+                : finishCurrentDeletionVectorSplit(writeResult);
+    }
+
+    /** Returns the split's write result, or null if the split is not read to its end yet. */
+    @Nullable
+    private TableBucketWriteResult<WriteResult> tryProcessDeletionVectorSplit(
+            DeletionVectorSplitHandler handler) throws IOException {
+        TieringLogSplit split = handler.split();
+        TableBucket bucket = split.getTableBucket();
+        if (!currentTableStoppingOffsets.containsKey(bucket)) {
+            if (!handler.tryLoadDeletionVectors(pollTimeout)) {
+                return null;
+            }
+            if (handler.isLogRangeEmpty()) {
+                return TableBucketWriteResult.empty(split);
+            }
+            subscribeLog(split, handler.startingOffset(), handler.stoppingOffset());
+        }
+
+        ScanRecords scanRecords = checkNotNull(currentLogScanner).poll(pollTimeout);
+        if (!scanRecords.buckets().contains(bucket)) {
+            return null;
+        }
+        long stoppingOffset = handler.stoppingOffset();
+        boolean finished =
+                processBucketRecords(
+                        bucket,
+                        scanRecords.records(bucket),
+                        (records, lakeWriterSupplier, endOffset) ->
+                                writeLogRecords(
+                                        records,
+                                        handler::shouldWrite,
+                                        lakeWriterSupplier,
+                                        endOffset),
+                        scanRecords.consumedUpToOffset(bucket),
+                        stoppingOffset);
+        if (!finished) {
+            return null;
+        }
+        handler.finish(() -> getOrCreateLakeWriter(split));
+        return completeLakeWriter(
+                bucket,
+                split.getPartitionName(),
+                stoppingOffset,
+                currentTableTieredOffsetAndTimestamp.get(bucket).timestamp);
+    }
+
+    private RecordsWithSplitIds<TableBucketWriteResult<WriteResult>> fetchLogSplits()
+            throws IOException {
+        // force to complete records
+        if (reachTieringMaxDurationTables.contains(currentTableId)) {
+            return forceCompleteTieringLogRecords();
+        }
+        if (useRecordBatchPath()) {
+            try (ArrowScanRecords arrowScanRecords =
+                    ((LogScannerImpl) currentLogScanner).pollRecordBatch(pollTimeout)) {
+                return processLogRecords(
+                        arrowScanRecords.buckets(),
+                        arrowScanRecords::records,
+                        this::handleArrowBatchRecords,
+                        arrowScanRecords::consumedUpToOffset);
             }
         } else {
-            if (currentLogScanner != null) {
-                // force to complete records
-                if (reachTieringMaxDurationTables.contains(currentTableId)) {
-                    return forceCompleteTieringLogRecords();
-                }
-                if (useRecordBatchPath()) {
-                    try (ArrowScanRecords arrowScanRecords =
-                            ((LogScannerImpl) currentLogScanner).pollRecordBatch(pollTimeout)) {
-                        return processLogRecords(
-                                arrowScanRecords.buckets(),
-                                arrowScanRecords::records,
-                                this::handleArrowBatchRecords,
-                                arrowScanRecords::consumedUpToOffset);
-                    }
-                } else {
-                    ScanRecords scanRecords = currentLogScanner.poll(pollTimeout);
-                    return processLogRecords(
-                            scanRecords.buckets(),
-                            scanRecords::records,
-                            this::handleLogRecords,
-                            scanRecords::consumedUpToOffset);
-                }
-            } else {
-                return emptyTableBucketWriteResultWithSplitIds();
-            }
+            ScanRecords scanRecords = currentLogScanner.poll(pollTimeout);
+            return processLogRecords(
+                    scanRecords.buckets(),
+                    scanRecords::records,
+                    this::handleLogRecords,
+                    scanRecords::consumedUpToOffset);
         }
     }
 
@@ -285,12 +379,20 @@ public class TieringSplitReader<WriteResult>
         if (split.isTieringSnapshotSplit()) {
             this.currentPendingSnapshotSplits.add((TieringSnapshotSplit) split);
         } else if (split.isTieringLogSplit()) {
-            subscribeLog((TieringLogSplit) split);
+            TieringLogSplit logSplit = (TieringLogSplit) split;
+            if (checkNotNull(currentTable)
+                    .getTableInfo()
+                    .getTableConfig()
+                    .isDeletionVectorsEnabled()) {
+                this.currentPendingDeletionVectorSplits.add(logSplit);
+            } else {
+                subscribeLog(logSplit, logSplit.getStartingOffset(), logSplit.getStoppingOffset());
+            }
         }
     }
 
     private void checkSplitOrStartNext() {
-        if (currentSnapshotSplitReader != null) {
+        if (currentSnapshotSplitReader != null || currentDeletionVectorSplitHandler != null) {
             return;
         }
 
@@ -306,6 +408,19 @@ public class TieringSplitReader<WriteResult>
                                             currentSnapshotSplit.getTableBucket(),
                                             currentSnapshotSplit.getSnapshotId()),
                             0);
+            return;
+        }
+
+        // may read the next split of a table with deletion vectors
+        TieringLogSplit nextDeletionVectorSplit = currentPendingDeletionVectorSplits.poll();
+        if (nextDeletionVectorSplit != null) {
+            currentDeletionVectorSplitHandler =
+                    DeletionVectorSplitHandler.fetchDeletionVectors(
+                            nextDeletionVectorSplit,
+                            connection.getAdmin(),
+                            connection
+                                    .getConfiguration()
+                                    .get(ConfigOptions.CLIENT_REQUEST_TIMEOUT));
             return;
         }
 
@@ -486,50 +601,14 @@ public class TieringSplitReader<WriteResult>
                 continue;
             }
 
-            List<R> records = recordsExtractor.apply(bucket);
-
-            // consumedUpToOffset is an exclusive upper bound: all offsets before it have been
-            // consumed by the scanner in this poll round. It may advance even when records is
-            // empty, e.g. when FIRST_ROW filters duplicate upserts into empty WAL batches.
-            Long consumedUpToOffset = consumedUpToOffsetExtractor.apply(bucket);
-            checkState(
-                    consumedUpToOffset != null,
-                    "Missing consumed-up-to offset for polled bucket %s.",
-                    bucket);
-
-            // Write records to the lake; returns the last written timestamp,
-            // or UNKNOWN_BUCKET_TIMESTAMP if no records were actually written.
-            long lastWrittenTimestamp =
-                    handler.handleRecords(
-                            records,
-                            () -> {
-                                TieringSplit split =
-                                        checkNotNull(currentTableSplitsByBucket.get(bucket));
-                                return getOrCreateLakeWriter(
-                                        bucket,
-                                        split.getPartitionName(),
-                                        split.getSplitIndex(),
-                                        split.getTieringRoundTimestamp());
-                            },
+            boolean finished =
+                    processBucketRecords(
+                            bucket,
+                            recordsExtractor.apply(bucket),
+                            handler,
+                            consumedUpToOffsetExtractor.apply(bucket),
                             stoppingOffset);
-
-            // The split owns offsets before stoppingOffset only. If the scanner consumed past
-            // the split boundary, cap the tiered progress at stoppingOffset so the next split
-            // still owns later data.
-            long tieredLogEndOffset = Math.min(consumedUpToOffset, stoppingOffset);
-            long tieredTimestamp;
-            if (lastWrittenTimestamp >= 0) {
-                tieredTimestamp = lastWrittenTimestamp;
-            } else {
-                LogOffsetAndTimestamp latest = currentTableTieredOffsetAndTimestamp.get(bucket);
-                tieredTimestamp = latest != null ? latest.timestamp : UNKNOWN_BUCKET_TIMESTAMP;
-            }
-            currentTableTieredOffsetAndTimestamp.put(
-                    bucket, new LogOffsetAndTimestamp(tieredLogEndOffset - 1, tieredTimestamp));
-
-            // The split owns offsets below stoppingOffset. If the scanner has not consumed up
-            // to that exclusive bound yet, keep the split active.
-            if (consumedUpToOffset < stoppingOffset) {
+            if (!finished) {
                 continue;
             }
 
@@ -549,7 +628,7 @@ public class TieringSplitReader<WriteResult>
                             bucket,
                             currentTieringSplit.getPartitionName(),
                             stoppingOffset,
-                            tieredTimestamp));
+                            currentTableTieredOffsetAndTimestamp.get(bucket).timestamp));
             finishedSplitIds.put(bucket, currentSplitId);
             LOG.info(
                     "Finish tier bucket {} for table {}, split: {}.",
@@ -566,6 +645,53 @@ public class TieringSplitReader<WriteResult>
     }
 
     /**
+     * Writes the records polled for a bucket to the lake and tracks the progress of its split.
+     *
+     * @return whether the split is read up to {@code stoppingOffset}
+     */
+    private <R> boolean processBucketRecords(
+            TableBucket bucket,
+            List<R> records,
+            BucketRecordsHandler<R> handler,
+            @Nullable Long consumedUpToOffset,
+            long stoppingOffset)
+            throws IOException {
+        // consumedUpToOffset is an exclusive upper bound: all offsets before it have been
+        // consumed by the scanner in this poll round. It may advance even when records is
+        // empty, e.g. when FIRST_ROW filters duplicate upserts into empty WAL batches.
+        checkState(
+                consumedUpToOffset != null,
+                "Missing consumed-up-to offset for polled bucket %s.",
+                bucket);
+
+        // Write records to the lake; returns the last written timestamp,
+        // or UNKNOWN_BUCKET_TIMESTAMP if no records were actually written.
+        long lastWrittenTimestamp =
+                handler.handleRecords(
+                        records,
+                        () -> getOrCreateLakeWriter(currentTableSplitsByBucket.get(bucket)),
+                        stoppingOffset);
+
+        // The split owns offsets before stoppingOffset only. If the scanner consumed past
+        // the split boundary, cap the tiered progress at stoppingOffset so the next split
+        // still owns later data.
+        long tieredLogEndOffset = Math.min(consumedUpToOffset, stoppingOffset);
+        long tieredTimestamp;
+        if (lastWrittenTimestamp >= 0) {
+            tieredTimestamp = lastWrittenTimestamp;
+        } else {
+            LogOffsetAndTimestamp latest = currentTableTieredOffsetAndTimestamp.get(bucket);
+            tieredTimestamp = latest != null ? latest.timestamp : UNKNOWN_BUCKET_TIMESTAMP;
+        }
+        currentTableTieredOffsetAndTimestamp.put(
+                bucket, new LogOffsetAndTimestamp(tieredLogEndOffset - 1, tieredTimestamp));
+
+        // The split owns offsets below stoppingOffset. If the scanner has not consumed up
+        // to that exclusive bound yet, keep the split active.
+        return consumedUpToOffset >= stoppingOffset;
+    }
+
+    /**
      * Handles row-based ScanRecord writing for the log path.
      *
      * @return the timestamp of the last written record, or -1 if no records were written
@@ -575,14 +701,31 @@ public class TieringSplitReader<WriteResult>
             SupplierWithException<LakeWriter<?>, IOException> lakeWriterSupplier,
             long stoppingOffset)
             throws IOException {
+        return writeLogRecords(records, record -> true, lakeWriterSupplier, stoppingOffset);
+    }
+
+    /**
+     * Writes the records {@code filter} accepts. A record it rejects is tiered too: the split's log
+     * end offset covers it.
+     *
+     * @return the timestamp of the last tiered record, or -1 if there was none
+     */
+    private long writeLogRecords(
+            List<ScanRecord> records,
+            FunctionWithException<ScanRecord, Boolean, IOException> filter,
+            SupplierWithException<LakeWriter<?>, IOException> lakeWriterSupplier,
+            long stoppingOffset)
+            throws IOException {
         long lastWrittenTimestamp = UNKNOWN_BUCKET_TIMESTAMP;
         LakeWriter<?> lakeWriter = null;
         for (ScanRecord record : records) {
             if (record.logOffset() < stoppingOffset) {
-                if (lakeWriter == null) {
-                    lakeWriter = lakeWriterSupplier.get();
+                if (filter.apply(record)) {
+                    if (lakeWriter == null) {
+                        lakeWriter = lakeWriterSupplier.get();
+                    }
+                    lakeWriter.write(record);
                 }
-                lakeWriter.write(record);
                 lastWrittenTimestamp = record.timestamp();
                 if (record.getSizeInBytes() > 0) {
                     tieringMetrics.recordBytesRead(record.getSizeInBytes());
@@ -646,29 +789,34 @@ public class TieringSplitReader<WriteResult>
         return lastWrittenTimestamp;
     }
 
-    private LakeWriter<WriteResult> getOrCreateLakeWriter(
-            TableBucket bucket,
-            @Nullable String partitionName,
-            int splitIndex,
-            long tieringRoundTimestamp)
-            throws IOException {
+    private LakeWriter<WriteResult> getOrCreateLakeWriter(TieringSplit split) throws IOException {
+        TableBucket bucket = split.getTableBucket();
         LakeWriter<WriteResult> lakeWriter = lakeWriters.get(bucket);
         if (lakeWriter == null) {
             Integer partitionBucketCount =
                     bucket.getPartitionId() != null
                             ? currentTablePartitionBucketCounts.get(bucket.getPartitionId())
                             : null;
+            TableInfo tableInfo = checkNotNull(currentTable).getTableInfo();
+            // only set for a table with deletion vectors
+            DeletionVectorSplitHandler deletionVectors = currentDeletionVectorSplitHandler;
             lakeWriter =
                     lakeTieringFactory.createLakeWriter(
                             new TieringWriterInitContext(
                                     currentTablePath,
                                     bucket,
-                                    partitionName,
-                                    currentTable.getTableInfo(),
-                                    splitIndex,
-                                    tieringRoundTimestamp,
+                                    split.getPartitionName(),
+                                    tableInfo,
+                                    split.getSplitIndex(),
+                                    split.getTieringRoundTimestamp(),
                                     partitionBucketCount,
-                                    ioTmpDirs));
+                                    ioTmpDirs,
+                                    split.getBaseLakeSnapshotId(),
+                                    deletionVectors != null
+                                            ? FlussPaths.remoteLakeTableSnapshotDir(
+                                                    tableInfo, connection.getConfiguration())
+                                            : null,
+                                    deletionVectors != null ? writerMemoryPool : null));
             lakeWriters.put(bucket, lakeWriter);
         }
         return lakeWriter;
@@ -693,14 +841,15 @@ public class TieringSplitReader<WriteResult>
             }
             lakeWriter.close();
         }
-        return toTableBucketWriteResult(
+        return new TableBucketWriteResult<>(
                 currentTablePath,
                 bucket,
                 partitionName,
                 writeResult,
                 logEndOffset,
                 maxTimestamp,
-                checkNotNull(currentTableNumberOfSplits));
+                checkNotNull(currentTableNumberOfSplits),
+                null);
     }
 
     private TableBucketWriteResultWithSplitIds forEmptySplits(Set<TieringSplit> emptySplits) {
@@ -709,16 +858,7 @@ public class TieringSplitReader<WriteResult>
         for (TieringSplit tieringSplit : emptySplits) {
             TableBucket tableBucket = tieringSplit.getTableBucket();
             finishedSplitIds.put(tableBucket, tieringSplit.splitId());
-            writeResults.put(
-                    tableBucket,
-                    toTableBucketWriteResult(
-                            tieringSplit.getTablePath(),
-                            tableBucket,
-                            tieringSplit.getPartitionName(),
-                            null,
-                            UNKNOWN_BUCKET_OFFSET,
-                            UNKNOWN_BUCKET_TIMESTAMP,
-                            tieringSplit.getNumberOfSplits()));
+            writeResults.put(tableBucket, TableBucketWriteResult.empty(tieringSplit));
         }
         return new TableBucketWriteResultWithSplitIds(writeResults, finishedSplitIds);
     }
@@ -731,21 +871,43 @@ public class TieringSplitReader<WriteResult>
     }
 
     private TableBucketWriteResultWithSplitIds finishCurrentSnapshotSplit() throws IOException {
-        TableBucket tableBucket = currentSnapshotSplit.getTableBucket();
-        long logEndOffset = currentSnapshotSplit.getLogOffsetOfSnapshot();
-        String splitId = currentTableSplitsByBucket.remove(tableBucket).splitId();
         TableBucketWriteResult<WriteResult> writeResult =
                 completeLakeWriter(
-                        tableBucket,
+                        currentSnapshotSplit.getTableBucket(),
                         currentSnapshotSplit.getPartitionName(),
-                        logEndOffset,
+                        currentSnapshotSplit.getLogOffsetOfSnapshot(),
                         UNKNOWN_BUCKET_TIMESTAMP);
-        LOG.info(
-                "Finish tier bucket {} for table {}, split: {}.",
-                tableBucket,
-                currentTablePath,
-                splitId);
         closeCurrentSnapshotSplit();
+        return finishSplit(writeResult);
+    }
+
+    private TableBucketWriteResultWithSplitIds finishCurrentDeletionVectorSplit(
+            TableBucketWriteResult<WriteResult> writeResult) throws IOException {
+        TableBucket tableBucket = writeResult.tableBucket();
+        currentDeletionVectorSplitHandler = null;
+        if (currentTableStoppingOffsets.remove(tableBucket) != null) {
+            // the table's next split is read with the same scanner
+            if (tableBucket.getPartitionId() != null) {
+                currentLogScanner.unsubscribe(
+                        tableBucket.getPartitionId(), tableBucket.getBucket());
+            } else {
+                currentLogScanner.unsubscribe(tableBucket.getBucket());
+            }
+        }
+        return finishSplit(writeResult);
+    }
+
+    private TableBucketWriteResultWithSplitIds finishSplit(
+            TableBucketWriteResult<WriteResult> writeResult) throws IOException {
+        TableBucket tableBucket = writeResult.tableBucket();
+        String splitId = currentTableSplitsByBucket.remove(tableBucket).splitId();
+        if (writeResult.failureReason() == null) {
+            LOG.info(
+                    "Finish tier bucket {} for table {}, split: {}.",
+                    tableBucket,
+                    currentTablePath,
+                    splitId);
+        }
         mayFinishCurrentTable();
         return new TableBucketWriteResultWithSplitIds(
                 Collections.singletonMap(tableBucket, writeResult),
@@ -753,17 +915,12 @@ public class TieringSplitReader<WriteResult>
     }
 
     private TableBucketWriteResultWithSplitIds forSnapshotSplitRecords(
-            TableBucket bucket, CloseableIterator<RecordAndPos> recordIterator) throws IOException {
+            CloseableIterator<RecordAndPos> recordIterator) throws IOException {
         LakeWriter<WriteResult> lakeWriter = null;
         while (recordIterator.hasNext()) {
             ScanRecord scanRecord = recordIterator.next().record();
             if (lakeWriter == null) {
-                lakeWriter =
-                        getOrCreateLakeWriter(
-                                bucket,
-                                checkNotNull(currentSnapshotSplit).getPartitionName(),
-                                currentSnapshotSplit.getSplitIndex(),
-                                currentSnapshotSplit.getTieringRoundTimestamp());
+                lakeWriter = getOrCreateLakeWriter(checkNotNull(currentSnapshotSplit));
             }
             lakeWriter.write(scanRecord);
             if (scanRecord.getSizeInBytes() > 0) {
@@ -818,6 +975,7 @@ public class TieringSplitReader<WriteResult>
         currentTableNumberOfSplits = null;
         currentTableUseRecordBatchPath = null;
         currentPendingSnapshotSplits.clear();
+        currentPendingDeletionVectorSplits.clear();
         currentTableStoppingOffsets.clear();
         currentTableTieredOffsetAndTimestamp.clear();
         currentTableSplitsByBucket.clear();
@@ -882,16 +1040,12 @@ public class TieringSplitReader<WriteResult>
         // don't need to close connection, will be closed by TieringSourceReader
     }
 
-    private void subscribeLog(TieringLogSplit logSplit) {
+    private void subscribeLog(TieringLogSplit logSplit, long startingOffset, long stoppingOffset) {
         // assign bucket offset dynamically
         TableBucket tableBucket = logSplit.getTableBucket();
-        long stoppingOffset = logSplit.getStoppingOffset();
-        long startingOffset = logSplit.getStartingOffset();
         if (startingOffset >= stoppingOffset || stoppingOffset <= 0) {
             currentEmptySplits.add(logSplit);
             return;
-        } else {
-            currentTableStoppingOffsets.put(tableBucket, stoppingOffset);
         }
 
         mayCreateLogScanner();
@@ -904,29 +1058,12 @@ public class TieringSplitReader<WriteResult>
             // If no partition id, subscribe by bucket only.
             currentLogScanner.subscribe(bucket, startingOffset);
         }
+        currentTableStoppingOffsets.put(tableBucket, stoppingOffset);
         LOG.info(
                 "Subscribe to read log for split {} from starting offset {} to end offset {}.",
                 logSplit.splitId(),
                 startingOffset,
                 stoppingOffset);
-    }
-
-    private TableBucketWriteResult<WriteResult> toTableBucketWriteResult(
-            TablePath tablePath,
-            TableBucket tableBucket,
-            @Nullable String partitionName,
-            @Nullable WriteResult writeResult,
-            long endLogOffset,
-            long maxTimestamp,
-            int numberOfSplits) {
-        return new TableBucketWriteResult<>(
-                tablePath,
-                tableBucket,
-                partitionName,
-                writeResult,
-                endLogOffset,
-                maxTimestamp,
-                numberOfSplits);
     }
 
     private class TableBucketWriteResultWithSplitIds

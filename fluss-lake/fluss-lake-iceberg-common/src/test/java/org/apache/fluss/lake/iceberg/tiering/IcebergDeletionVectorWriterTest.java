@@ -450,22 +450,10 @@ class IcebergDeletionVectorWriterTest {
                         UNKNOWN_SPLIT_INDEX,
                         UNKNOWN_TIERING_ROUND_TIMESTAMP,
                         info.getNumBuckets(),
-                        new String[] {dir.getPath()}) {
-                    @Override
-                    public long baseSnapshotId() {
-                        return baseSnapshotId;
-                    }
-
-                    @Override
-                    public FsPath positionIndexDir() {
-                        return new FsPath(dir.toURI());
-                    }
-
-                    @Override
-                    public WriterMemoryPool writerMemoryPool() {
-                        return memory;
-                    }
-                });
+                        new String[] {dir.getPath()},
+                        baseSnapshotId,
+                        new FsPath(dir.toURI()),
+                        memory));
     }
 
     private DataFile appendAndCommit(int... ids) throws Exception {

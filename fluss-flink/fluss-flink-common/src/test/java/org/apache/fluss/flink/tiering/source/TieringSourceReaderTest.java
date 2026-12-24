@@ -130,7 +130,12 @@ class TieringSourceReaderTest extends FlinkTestBase {
                 // should be force be complete after reach max duration
                 TieringLogSplit split =
                         new TieringLogSplit(
-                                tablePath, new TableBucket(tableId, 0), null, EARLIEST_OFFSET, 100);
+                                tablePath,
+                                new TableBucket(tableId, 0),
+                                null,
+                                EARLIEST_OFFSET,
+                                100L,
+                                1);
                 reader.addSplits(Collections.singletonList(new FlinkTieringSplit(split)));
 
                 // send TieringReachMaxDurationEvent
@@ -164,7 +169,8 @@ class TieringSourceReaderTest extends FlinkTestBase {
                                 EARLIEST_OFFSET,
                                 // use 100L as end offset, so that
                                 // tiering won't be finished if no tiering reach max duration logic
-                                100L);
+                                100L,
+                                1);
 
                 reader.addSplits(Collections.singletonList(new FlinkTieringSplit(split)));
 
@@ -208,7 +214,8 @@ class TieringSourceReaderTest extends FlinkTestBase {
                                 new TableBucket(tableId, 1),
                                 null,
                                 EARLIEST_OFFSET,
-                                100L);
+                                100L,
+                                1);
                 split.skipCurrentRound();
                 reader.addSplits(Collections.singletonList(new FlinkTieringSplit(split)));
                 // should skip tiering for this split

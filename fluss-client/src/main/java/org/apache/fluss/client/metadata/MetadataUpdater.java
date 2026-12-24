@@ -27,6 +27,7 @@ import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
@@ -132,7 +133,7 @@ public class MetadataUpdater {
             }
 
             if (serverNode == null) {
-                throw new FlussRuntimeException(
+                throw new LeaderNotAvailableException(
                         "Leader not found after retry  "
                                 + MAX_RETRY_TIMES
                                 + " times for table bucket: "
@@ -159,6 +160,24 @@ public class MetadataUpdater {
     public TabletServerGateway newRandomTabletServerClient() {
         return GatewayClientProxy.createGatewayProxy(
                 this::getRandomTabletServer, rpcClient, TabletServerGateway.class);
+    }
+
+    /**
+     * Returns a client for the leader of {@code tableBucket}, looking the leader up if it is not
+     * cached.
+     *
+     * @throws LeaderNotAvailableException if the leader is unknown or not in the metadata
+     */
+    public TabletServerGateway newTabletServerClientForLeader(
+            TablePath tablePath, TableBucket tableBucket) {
+        int leader = leaderFor(tablePath, tableBucket);
+        TabletServerGateway gateway = newTabletServerClientForNode(leader);
+        if (gateway == null) {
+            invalidBucketMeta(tablePath, tableBucket);
+            throw new LeaderNotAvailableException(
+                    "The leader of bucket " + tableBucket + " is not in the metadata.");
+        }
+        return gateway;
     }
 
     public @Nullable TabletServerGateway newTabletServerClientForNode(int serverId) {
@@ -553,6 +572,22 @@ public class MetadataUpdater {
         if (!physicalTablesToInvalid.isEmpty()) {
             cluster = cluster.invalidPhysicalTableBucketMeta(physicalTablesToInvalid);
         }
+    }
+
+    /**
+     * Drops the cached bucket metadata of the table or partition of {@code tableBucket}, so the
+     * next request looks its leaders up again.
+     */
+    public void invalidBucketMeta(TablePath tablePath, TableBucket tableBucket) {
+        Long partitionId = tableBucket.getPartitionId();
+        invalidPhysicalTableBucketMeta(
+                partitionId == null
+                        ? Collections.singleton(PhysicalTablePath.of(tablePath))
+                        : getPhysicalTablePathByIds(
+                                null,
+                                Collections.singleton(
+                                        new TablePartition(
+                                                tableBucket.getTableId(), partitionId))));
     }
 
     /** Invalid the bucket metadata and partition ID mappings for the given physical table paths. */

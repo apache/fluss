@@ -35,6 +35,15 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
+    // unknown bucket timestamp for empty split or snapshot split
+    public static final long UNKNOWN_BUCKET_TIMESTAMP = -1;
+
+    // unknown bucket offset for empty split or snapshot split
+    public static final long UNKNOWN_BUCKET_OFFSET = -1;
+
+    // the failure reason is serialized as a string of at most 64 KB
+    private static final int MAX_FAILURE_REASON_LENGTH = 8192;
+
     private final TablePath tablePath;
 
     private final TableBucket tableBucket;
@@ -57,6 +66,9 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     // for the round of tiering is finished
     private final int numberOfWriteResults;
 
+    // why the bucket's split failed, or null
+    @Nullable private final String failureReason;
+
     public TableBucketWriteResult(
             TablePath tablePath,
             TableBucket tableBucket,
@@ -64,7 +76,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
             @Nullable WriteResult writeResult,
             long logEndOffset,
             long maxTimestamp,
-            int numberOfWriteResults) {
+            int numberOfWriteResults,
+            @Nullable String failureReason) {
         this.tablePath = tablePath;
         this.tableBucket = tableBucket;
         this.partitionName = partitionName;
@@ -72,6 +85,37 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
         this.logEndOffset = logEndOffset;
         this.maxTimestamp = maxTimestamp;
         this.numberOfWriteResults = numberOfWriteResults;
+        this.failureReason = failureReason;
+    }
+
+    /** Creates the result of a split that tiered nothing. */
+    public static <WriteResult> TableBucketWriteResult<WriteResult> empty(TieringSplit split) {
+        return withoutWriteResult(split, null);
+    }
+
+    /** Creates the result of a split that failed. */
+    public static <WriteResult> TableBucketWriteResult<WriteResult> failed(
+            TieringSplit split, Throwable failure) {
+        // with the causes, since a lake writer wraps the original failure
+        StringBuilder reason = new StringBuilder(failure.toString());
+        for (Throwable cause = failure.getCause(); cause != null; cause = cause.getCause()) {
+            reason.append("; caused by ").append(cause);
+        }
+        reason.setLength(Math.min(reason.length(), MAX_FAILURE_REASON_LENGTH));
+        return withoutWriteResult(split, reason.toString());
+    }
+
+    private static <WriteResult> TableBucketWriteResult<WriteResult> withoutWriteResult(
+            TieringSplit split, @Nullable String failureReason) {
+        return new TableBucketWriteResult<>(
+                split.getTablePath(),
+                split.getTableBucket(),
+                split.getPartitionName(),
+                null,
+                UNKNOWN_BUCKET_OFFSET,
+                UNKNOWN_BUCKET_TIMESTAMP,
+                split.getNumberOfSplits(),
+                failureReason);
     }
 
     public TablePath tablePath() {
@@ -102,5 +146,14 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
 
     public long maxTimestamp() {
         return maxTimestamp;
+    }
+
+    /**
+     * Returns why the bucket's split failed, or null. A failed split fails the table's round of
+     * tiering.
+     */
+    @Nullable
+    public String failureReason() {
+        return failureReason;
     }
 }

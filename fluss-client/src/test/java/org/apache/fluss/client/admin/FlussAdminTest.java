@@ -18,6 +18,7 @@
 
 package org.apache.fluss.client.admin;
 
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
@@ -28,6 +29,7 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -37,12 +39,15 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
+import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
@@ -66,6 +71,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -510,6 +516,72 @@ class FlussAdminTest {
             response.addGroup().setGroupId("g1");
             pendingDelete.complete(response);
             assertThat(all).isCompleted();
+        }
+    }
+
+    @Test
+    void testGetDeletionVectorsFromBucketLeader() throws Exception {
+        TablePath tablePath = TablePath.of("db", "t");
+        List<GetDeletionVectorsRequest> requests = new ArrayList<>();
+        AtomicReference<CompletableFuture<ApiMessage>> response = new AtomicReference<>();
+        TestingRpcClient client =
+                new TestingRpcClient((node, api) -> response.get()) {
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys api, ApiMessage request) {
+                        assertThat(node).isEqualTo(TABLET_SERVER);
+                        requests.add((GetDeletionVectorsRequest) request);
+                        return super.sendRequest(node, api, request);
+                    }
+                };
+        List<TableBucket> invalidated = new ArrayList<>();
+        MetadataUpdater updater =
+                new MetadataUpdater(client, new Configuration(), Cluster.empty()) {
+                    @Override
+                    public TabletServerGateway newTabletServerClientForLeader(
+                            TablePath path, TableBucket tableBucket) {
+                        return newTabletServerClientForNode(TABLET_SERVER);
+                    }
+
+                    @Override
+                    public void invalidBucketMeta(TablePath path, TableBucket tableBucket) {
+                        invalidated.add(tableBucket);
+                    }
+                };
+        try (FlussAdmin admin = new FlussAdmin(client, updater)) {
+            response.set(
+                    CompletableFuture.completedFuture(
+                            new GetDeletionVectorsResponse()
+                                    .setReadableSnapshotId(7L)
+                                    .setLogStartOffset(0L)
+                                    .setLogEndOffset(10L)));
+            TableBucket bucket = new TableBucket(1L, 3);
+            DeletionVectors deletionVectors =
+                    admin.getDeletionVectors(tablePath, bucket, null).get(10, TimeUnit.SECONDS);
+            assertThat(deletionVectors.getLakeSnapshotId()).isEqualTo(7L);
+            assertThat(deletionVectors.getLogEndOffset()).isEqualTo(10L);
+            GetDeletionVectorsRequest request = requests.get(0);
+            assertThat(request.getTableId()).isEqualTo(1L);
+            assertThat(request.getBucketId()).isEqualTo(3);
+            assertThat(request.hasPartitionId()).isFalse();
+            assertThat(request.hasRequestedSnapshotId()).isFalse();
+
+            TableBucket partitionBucket = new TableBucket(1L, 2L, 3);
+            admin.getDeletionVectors(tablePath, partitionBucket, 7L).get(10, TimeUnit.SECONDS);
+            request = requests.get(1);
+            assertThat(request.getPartitionId()).isEqualTo(2L);
+            assertThat(request.getRequestedSnapshotId()).isEqualTo(7L);
+            assertThat(invalidated).isEmpty();
+
+            // a stale leader drops the cached bucket metadata
+            response.set(failed(new NotLeaderOrFollowerException("moved")));
+            assertThatThrownBy(
+                            () ->
+                                    admin.getDeletionVectors(tablePath, bucket, 7L)
+                                            .get(10, TimeUnit.SECONDS))
+                    .rootCause()
+                    .isInstanceOf(NotLeaderOrFollowerException.class);
+            assertThat(invalidated).containsExactly(bucket);
         }
     }
 

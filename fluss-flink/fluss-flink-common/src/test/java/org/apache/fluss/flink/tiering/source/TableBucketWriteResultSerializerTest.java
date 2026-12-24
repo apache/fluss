@@ -54,7 +54,14 @@ class TableBucketWriteResultSerializerTest {
         String partitionName = isPartitioned ? "partition1" : null;
         TableBucketWriteResult<TestingWriteResult> tableBucketWriteResult =
                 new TableBucketWriteResult<>(
-                        tablePath, tableBucket, partitionName, testingWriteResult, 10, 30L, 20);
+                        tablePath,
+                        tableBucket,
+                        partitionName,
+                        testingWriteResult,
+                        10,
+                        30L,
+                        20,
+                        null);
 
         // test serialize and deserialize
         byte[] serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
@@ -74,7 +81,7 @@ class TableBucketWriteResultSerializerTest {
         // verify when writeResult is null
         tableBucketWriteResult =
                 new TableBucketWriteResult<>(
-                        tablePath, tableBucket, partitionName, null, 20, 30L, 30);
+                        tablePath, tableBucket, partitionName, null, 20, 30L, 30, null);
         serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         deserialized =
                 tableBucketWriteResultSerializer.deserialize(
@@ -84,6 +91,26 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.partitionName()).isEqualTo(partitionName);
         assertThat(deserialized.writeResult()).isNull();
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(30);
+        assertThat(deserialized.failureReason()).isNull();
+
+        // verify a failed result
+        tableBucketWriteResult =
+                new TableBucketWriteResult<>(
+                        tablePath,
+                        tableBucket,
+                        partitionName,
+                        null,
+                        -1,
+                        -1L,
+                        30,
+                        "failed to fetch deletion vectors");
+        serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
+        deserialized =
+                tableBucketWriteResultSerializer.deserialize(
+                        tableBucketWriteResultSerializer.getVersion(), serialized);
+        assertThat(deserialized.tableBucket()).isEqualTo(tableBucket);
+        assertThat(deserialized.logEndOffset()).isEqualTo(-1);
+        assertThat(deserialized.failureReason()).isEqualTo("failed to fetch deletion vectors");
     }
 
     @Test
@@ -104,7 +131,8 @@ class TableBucketWriteResultSerializerTest {
                                         new TestingWriteResult(5),
                                         10,
                                         30L,
-                                        1)));
+                                        1,
+                                        null)));
 
         assertThat(lakeSerializer.deserializedVersions).containsExactly(7);
         assertThat(deserialized.writeResult().getWriteResult()).isEqualTo(5);

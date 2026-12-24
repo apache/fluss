@@ -18,6 +18,7 @@
 package org.apache.fluss.client.utils;
 
 import org.apache.fluss.client.admin.OffsetMetadata;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.write.KvWriteBatch;
 import org.apache.fluss.client.write.ReadyWriteBatch;
 import org.apache.fluss.exception.ConsumerGroupIdNotFoundException;
@@ -39,6 +40,7 @@ import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
 import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.PbBucketInfo;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsRequestBucket;
@@ -288,6 +290,63 @@ class ClientRpcMessageUtilsTest {
         assertThat(failure.exception())
                 .isInstanceOf(ConsumerGroupIdNotFoundException.class)
                 .hasMessage("group deletion rejected by owner");
+    }
+
+    @Test
+    void testToDeletionVectors() {
+        GetDeletionVectorsResponse response =
+                new GetDeletionVectorsResponse()
+                        .setReadableSnapshotId(7L)
+                        .setLogStartOffset(5L)
+                        .setLogEndOffset(20L)
+                        .setLogDvBitmap(new byte[] {1, 2});
+        response.addLakeDvEntry()
+                .setFilePath("data-1.parquet")
+                .setDeletedPositionsBitmap(new byte[] {3});
+        response.addLakeDvEntry()
+                .setFilePath("data-2.parquet")
+                .setDeletedPositionsBitmap(new byte[] {4});
+
+        DeletionVectors deletionVectors = ClientRpcMessageUtils.toDeletionVectors(response);
+        assertThat(deletionVectors.getLakeSnapshotId()).isEqualTo(7L);
+        assertThat(deletionVectors.getLogStartOffset()).isEqualTo(5L);
+        assertThat(deletionVectors.getLogEndOffset()).isEqualTo(20L);
+        assertThat(deletionVectors.getLogDeletionVector()).containsExactly(1, 2);
+        assertThat(deletionVectors.getLakeDeletionVectors())
+                .containsOnlyKeys("data-1.parquet", "data-2.parquet");
+        assertThat(deletionVectors.getLakeDeletionVectors().get("data-1.parquet"))
+                .containsExactly(3);
+        assertThat(deletionVectors.getLakeDeletionVectors().get("data-2.parquet"))
+                .containsExactly(4);
+
+        // no log deletion vector when no log offset is masked
+        assertThat(
+                        ClientRpcMessageUtils.toDeletionVectors(
+                                        new GetDeletionVectorsResponse()
+                                                .setReadableSnapshotId(-1L)
+                                                .setLogStartOffset(0L)
+                                                .setLogEndOffset(0L))
+                                .getLogDeletionVector())
+                .isNull();
+    }
+
+    @Test
+    void testToDeletionVectorsRejectsDuplicateDataFile() {
+        GetDeletionVectorsResponse response =
+                new GetDeletionVectorsResponse()
+                        .setReadableSnapshotId(7L)
+                        .setLogStartOffset(5L)
+                        .setLogEndOffset(20L);
+        response.addLakeDvEntry()
+                .setFilePath("data-1.parquet")
+                .setDeletedPositionsBitmap(new byte[] {3});
+        response.addLakeDvEntry()
+                .setFilePath("data-1.parquet")
+                .setDeletedPositionsBitmap(new byte[] {4});
+
+        assertThatThrownBy(() -> ClientRpcMessageUtils.toDeletionVectors(response))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("data-1.parquet");
     }
 
     @Test

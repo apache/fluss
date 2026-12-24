@@ -35,7 +35,10 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.PrimitiveIterator;
 
 /** An implementation of {@link LakeTieringFactory} for testing purpose. */
 public class TestingLakeTieringFactory
@@ -48,6 +51,9 @@ public class TestingLakeTieringFactory
     @Nullable private final IOException writerCompleteException;
 
     private final List<TestingLakeWriter> createdLakeWriters = new ArrayList<>();
+
+    // the failure of write() of lake writers created from then on
+    @Nullable private IOException writeFailure;
 
     public TestingLakeTieringFactory(@Nullable TestingLakeCommitter testingLakeCommitter) {
         this(testingLakeCommitter, null);
@@ -64,13 +70,20 @@ public class TestingLakeTieringFactory
         this(null);
     }
 
+    /** Makes every write of the lake writers created from now on fail with {@code failure}. */
+    public void setWriteFailure(@Nullable IOException failure) {
+        this.writeFailure = failure;
+    }
+
     @Override
     public void validateTable(TableInfo tableInfo) throws IOException {}
 
     @Override
     public LakeWriter<TestingWriteResult> createLakeWriter(WriterInitContext writerInitContext)
             throws IOException {
-        TestingLakeWriter lakeWriter = new TestingLakeWriter(writerCompleteException);
+        TestingLakeWriter lakeWriter =
+                new TestingLakeWriter(writerInitContext, writerCompleteException);
+        lakeWriter.writeFailure = writeFailure;
         createdLakeWriters.add(lakeWriter);
         return lakeWriter;
     }
@@ -104,26 +117,45 @@ public class TestingLakeTieringFactory
                 "method getCommittableSerializer is not supported.");
     }
 
-    /** A lake writer for testing purpose which tracks the closed state. */
+    /**
+     * A lake writer for testing that tracks its context, what was written to it and whether it is
+     * closed.
+     */
     public static final class TestingLakeWriter implements LakeWriter<TestingWriteResult> {
 
-        private int writtenRecords;
+        private final WriterInitContext initContext;
 
         @Nullable private final IOException completeException;
 
+        @Nullable private IOException writeFailure;
+
+        // the offset and change type of each written record, like "3+U"
+        private final List<String> writtenRecords = new ArrayList<>();
+
+        private final Map<String, List<Long>> positionDeletes = new LinkedHashMap<>();
+
+        private boolean completed;
+
         private boolean closed;
 
-        public TestingLakeWriter() {
-            this(null);
-        }
-
-        public TestingLakeWriter(@Nullable IOException completeException) {
+        public TestingLakeWriter(
+                WriterInitContext initContext, @Nullable IOException completeException) {
+            this.initContext = initContext;
             this.completeException = completeException;
         }
 
         @Override
         public void write(LogRecord record) throws IOException {
-            writtenRecords += 1;
+            if (writeFailure != null) {
+                throw writeFailure;
+            }
+            writtenRecords.add(record.logOffset() + record.getChangeType().shortString());
+        }
+
+        @Override
+        public void writePositionDeletes(String dataFile, PrimitiveIterator.OfLong positions) {
+            List<Long> deleted = positionDeletes.computeIfAbsent(dataFile, f -> new ArrayList<>());
+            positions.forEachRemaining((long position) -> deleted.add(position));
         }
 
         @Override
@@ -131,12 +163,29 @@ public class TestingLakeTieringFactory
             if (completeException != null) {
                 throw completeException;
             }
-            return new TestingWriteResult(writtenRecords);
+            completed = true;
+            return new TestingWriteResult(writtenRecords.size());
         }
 
         @Override
         public void close() throws IOException {
             closed = true;
+        }
+
+        public WriterInitContext getInitContext() {
+            return initContext;
+        }
+
+        public List<String> getWrittenRecords() {
+            return writtenRecords;
+        }
+
+        public Map<String, List<Long>> getPositionDeletes() {
+            return positionDeletes;
+        }
+
+        public boolean isCompleted() {
+            return completed;
         }
 
         public boolean isClosed() {
@@ -159,6 +208,8 @@ public class TestingLakeTieringFactory
         @Nullable private LakeCommitResult commitResult;
 
         @Nullable private IOException commitFailure;
+
+        private final List<TestingCommittable> abortedCommittables = new ArrayList<>();
 
         public TestingLakeCommitter() {
             this(null);
@@ -201,7 +252,7 @@ public class TestingLakeTieringFactory
 
         @Override
         public void abort(TestingCommittable committable) throws IOException {
-            // do nothing
+            abortedCommittables.add(committable);
         }
 
         @Override
@@ -225,6 +276,10 @@ public class TestingLakeTieringFactory
 
         public int getMarkDonePreparations() {
             return markDonePreparations;
+        }
+
+        public List<TestingCommittable> getAbortedCommittables() {
+            return abortedCommittables;
         }
 
         @Override

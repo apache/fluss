@@ -93,6 +93,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         // write split metadata for this tiering round
         out.writeInt(split.getSplitIndex());
         out.writeLong(split.getTieringRoundTimestamp());
+        out.writeLong(split.getBaseLakeSnapshotId());
         if (split.isTieringSnapshotSplit()) {
             // Snapshot split
             TieringSnapshotSplit tieringSnapshotSplit = split.asTieringSnapshotSplit();
@@ -148,6 +149,7 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
         boolean skipCurrentRound = in.readBoolean();
         int splitIndex = in.readInt();
         long tieringRoundTimestamp = in.readLong();
+        long baseLakeSnapshotId = in.readLong();
 
         TieringSplit tieringSplit;
         if (splitKind == TIERING_SNAPSHOT_SPLIT_FLAG) {
@@ -165,11 +167,12 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
                             numberOfSplits,
                             skipCurrentRound,
                             splitIndex,
-                            tieringRoundTimestamp);
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
         } else if (splitKind == TIERING_LOG_SPLIT_FLAG) {
             // deserialize starting offset
             long startingOffset = in.readLong();
-            // deserialize starting offset
+            // deserialize stopping offset
             long stoppingOffset = in.readLong();
             tieringSplit =
                     new TieringLogSplit(
@@ -181,7 +184,8 @@ public class TieringSplitSerializer implements SimpleVersionedSerializer<FlinkTi
                             numberOfSplits,
                             skipCurrentRound,
                             splitIndex,
-                            tieringRoundTimestamp);
+                            tieringRoundTimestamp,
+                            baseLakeSnapshotId);
         } else {
             throw new IOException("Unknown split kind " + splitKind);
         }

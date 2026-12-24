@@ -19,6 +19,7 @@ package org.apache.fluss.client.admin;
 
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.client.metadata.ActiveKvSnapshots;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.metadata.LakeSnapshot;
@@ -35,6 +36,7 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidDatabaseException;
@@ -43,6 +45,7 @@ import org.apache.fluss.exception.InvalidReplicationFactorException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NoRebalanceInProgressException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
@@ -678,6 +681,29 @@ public interface Admin extends AutoCloseable {
      *     readable log offsets for each bucket.
      */
     CompletableFuture<LakeSnapshot> getReadableLakeSnapshot(TablePath tablePath);
+
+    /**
+     * Gets the deletion vectors of a bucket of a primary key table with deletion vectors from the
+     * bucket's leader: the log deletion vector, and the lake deletion vectors of the data files of
+     * a lake snapshot (see {@link DeletionVectors}).
+     *
+     * <p>Exceptions expected when calling {@code get()} on the returned future:
+     *
+     * <ul>
+     *   <li>{@link DeletionVectorsNotReadyException}: If the leader cannot serve them yet, for
+     *       example while it rebuilds its position index.
+     *   <li>{@link LeaderNotAvailableException}: If the bucket's leader is unknown.
+     * </ul>
+     *
+     * @param tablePath the path of the table
+     * @param tableBucket the bucket
+     * @param snapshotId the lake snapshot the deletion vectors are on, -1 for the empty lake, or
+     *     null for the snapshot the leader serves
+     * @return a future returning the bucket's deletion vectors
+     * @since 1.1
+     */
+    CompletableFuture<DeletionVectors> getDeletionVectors(
+            TablePath tablePath, TableBucket tableBucket, @Nullable Long snapshotId);
 
     /**
      * List offset for the specified buckets. This operation enables to find the beginning offset,

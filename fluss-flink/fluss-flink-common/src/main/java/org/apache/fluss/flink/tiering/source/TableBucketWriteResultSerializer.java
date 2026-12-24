@@ -37,7 +37,8 @@ import java.io.IOException;
  *       persisted; the write result was deserialized with this serializer's version instead.
  *   <li><b>Version 2 (Current):</b> Persists the version of the lake write result serializer before
  *       the write result bytes and passes it to the lake serializer on deserialization, so that
- *       lake formats can evolve their write result format independently.
+ *       lake formats can evolve their write result format independently. Also persists why the
+ *       bucket's split failed, if it did.
  * </ul>
  */
 public class TableBucketWriteResultSerializer<WriteResult>
@@ -109,6 +110,13 @@ public class TableBucketWriteResultSerializer<WriteResult>
         // serialize number of write results
         out.writeInt(tableBucketWriteResult.numberOfWriteResults());
 
+        // write why the bucket's split failed, if it did
+        String failureReason = tableBucketWriteResult.failureReason();
+        out.writeBoolean(failureReason != null);
+        if (failureReason != null) {
+            out.writeUTF(failureReason);
+        }
+
         final byte[] result = out.getCopyOfBuffer();
         out.clear();
         return result;
@@ -157,6 +165,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
         long maxTimestamp = in.readLong();
         // deserialize number of write results
         int numberOfWriteResults = in.readInt();
+        String failureReason = version >= VERSION_2 && in.readBoolean() ? in.readUTF() : null;
         return new TableBucketWriteResult<>(
                 tablePath,
                 tableBucket,
@@ -164,6 +173,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
                 writeResult,
                 logEndOffset,
                 maxTimestamp,
-                numberOfWriteResults);
+                numberOfWriteResults,
+                failureReason);
     }
 }
