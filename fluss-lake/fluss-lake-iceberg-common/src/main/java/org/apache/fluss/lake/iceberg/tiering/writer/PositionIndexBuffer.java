@@ -17,6 +17,7 @@
 
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
+import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
 import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
@@ -39,9 +40,12 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Map;
 import java.util.PriorityQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** External sort of one bucket's index entries. Data rows never enter this buffer. */
 final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeable {
@@ -54,17 +58,43 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
 
     private final WriterMemoryPool pool;
     private final File tmpDir;
+    // Share only the ID allocator so a failed rewrite can discard its files and positions together.
+    private final AtomicInteger nextFileId;
+    private final Map<Integer, String> fileNames = new HashMap<>();
+    private int currentFileId;
     private List<Entry> entries = new ArrayList<>();
     private Path spillDir;
     // Active runs occupy [firstRunId, nextRunId), so we need not keep every path in memory.
     private long firstRunId;
     private long nextRunId;
     private long reserved;
+    private long reservedForOtherBuffers;
 
     PositionIndexBuffer(WriterMemoryPool pool, File tmpDir) {
+        this(pool, tmpDir, new AtomicInteger());
+    }
+
+    private PositionIndexBuffer(WriterMemoryPool pool, File tmpDir, AtomicInteger nextFileId) {
         this.pool = pool;
         this.tmpDir = tmpDir;
+        this.nextFileId = nextFileId;
         pool.register(this);
+    }
+
+    /** Reserves part of this buffer's budget for a second writer sharing the same file IDs. */
+    PositionIndexBuffer split(long bytes) throws IOException {
+        pool.reserve(this, bytes);
+        reservedForOtherBuffers += bytes;
+        return new PositionIndexBuffer(new WriterMemoryPool(bytes), tmpDir, nextFileId);
+    }
+
+    void addRow(byte[] key, long offset, GenericRecordAppendOnlyWriter writer) throws IOException {
+        long position = writer.currentRows();
+        if (position == 0) {
+            currentFileId = nextFileId.getAndIncrement();
+            fileNames.put(currentFileId, new FsPath(writer.currentPath().toString()).getName());
+        }
+        add(key, offset, currentFileId, position);
     }
 
     void add(byte[] key, long offset, int fileId, long position) throws IOException {
@@ -72,8 +102,8 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
         pool.reserve(this, bytes);
         reserved += bytes;
         entries.add(new Entry(key, offset, fileId, position));
-        // The pool permits a single oversize reservation when no other owner can spill.
-        if (bytes > pool.capacity()) {
+        // The pool permits one oversized entry when no other owner can spill.
+        if (bytes > pool.capacity() - reservedForOtherBuffers) {
             spill();
         }
     }
@@ -88,15 +118,20 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
         if (entries.isEmpty()) {
             return;
         }
-        if (spillDir == null) {
-            Files.createDirectories(tmpDir.toPath());
-            spillDir = Files.createTempDirectory(tmpDir.toPath(), "fluss-iceberg-index-");
-        }
+        ensureSpillDir();
         writeRun(sortedInMemoryEntries());
         release();
     }
 
+    private void ensureSpillDir() throws IOException {
+        if (spillDir == null) {
+            Files.createDirectories(tmpDir.toPath());
+            spillDir = Files.createTempDirectory(tmpDir.toPath(), "fluss-iceberg-index-");
+        }
+    }
+
     void writeTo(StagedBucketWriter writer) throws IOException {
+        fileNames.forEach(writer::addFile);
         if (nextRunId == 0) {
             writeIndex(sortedInMemoryEntries(), writer);
             return;
@@ -106,6 +141,19 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
         mergeRunsIfNeeded();
         try (MergedRunReader reader = new MergedRunReader(firstRunId, nextRunId)) {
             writeIndex(reader, writer);
+        }
+    }
+
+    /** Takes the other buffer's entries and sorted runs for a single duplicate key check. */
+    void mergeFrom(PositionIndexBuffer other) throws IOException {
+        fileNames.putAll(other.fileNames);
+        entries.addAll(other.entries);
+        other.entries.clear();
+        if (other.nextRunId > 0) {
+            ensureSpillDir();
+            for (long id = other.firstRunId; id < other.nextRunId; id++) {
+                Files.move(other.runPath(id), runPath(nextRunId++));
+            }
         }
     }
 
@@ -182,6 +230,8 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
     @Override
     public void close() {
         release();
+        pool.release(reservedForOtherBuffers);
+        reservedForOtherBuffers = 0;
         pool.unregister(this);
         if (spillDir != null) {
             FileUtils.deleteDirectoryQuietly(spillDir.toFile());

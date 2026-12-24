@@ -45,7 +45,13 @@ class GenericRecordDeltaWriter extends BaseTaskWriterAdapter {
             long targetFileSize,
             @Nullable String partition,
             int bucket) {
-        super(icebergTable, format, fileFactory, targetFileSize, equalityFieldIds);
+        super(
+                icebergTable,
+                icebergTable.schema(),
+                format,
+                fileFactory,
+                targetFileSize,
+                equalityFieldIds);
         this.deltaWriter =
                 new GenericEqualityDeltaWriter(
                         toPartition(icebergTable, partition, bucket),

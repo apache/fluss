@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.iceberg.tiering;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.lake.iceberg.maintenance.IcebergRewriteDataFiles;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
@@ -35,11 +36,9 @@ import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.TaskWriter;
-import org.apache.iceberg.util.PropertyUtil;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -54,6 +53,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.lake.iceberg.tiering.writer.TaskWriterFactory.compactionTargetSize;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 
 /** Implementation of {@link LakeWriter} for Iceberg. */
@@ -84,13 +84,8 @@ public class IcebergLakeWriter implements LakeWriter<IcebergWriteResult> {
             throw e;
         }
 
-        // FIP-27: auto compaction relies on the per-bucket __bucket predicate to give each writer
-        // an exclusive file set. Clean tables have no __bucket column, so different buckets'
-        // compaction jobs would plan overlapping files and race on rewrite/commit. Only schedule
-        // compaction for legacy tables until a bucket-scoped ownership model for clean tables
-        // exists.
-        boolean autoCompaction =
-                writerInitContext.tableInfo().getTableConfig().isDataLakeAutoCompaction();
+        TableConfig tableConfig = writerInitContext.tableInfo().getTableConfig();
+        boolean autoCompaction = tableConfig.isDataLakeAutoCompaction();
         boolean isLegacyTable = IcebergUtils.isLegacyTable(icebergTable.schema());
         if (autoCompaction && isLegacyTable) {
             this.compactionExecutor =
@@ -99,13 +94,10 @@ public class IcebergLakeWriter implements LakeWriter<IcebergWriteResult> {
                                     "iceberg-compact-" + writerInitContext.tableBucket()));
             scheduleCompaction(writerInitContext);
         } else {
-            if (autoCompaction) {
-                // A clean-schema table (FIP-27) cannot be safely compacted by the tiering service
-                // yet, so the enabled auto-compaction is a no-op. Warn instead of silently ignoring
-                // it, so operators do not assume small-file maintenance is happening.
+            if (autoCompaction && !tableConfig.isDeletionVectorsEnabled()) {
                 LOG.warn(
                         "Table {} has '{}' enabled, but tiering-managed compaction is not supported "
-                                + "for clean-schema Iceberg tables and will not run. Please use "
+                                + "for clean-schema Iceberg tables without deletion vectors. Please use "
                                 + "external Iceberg compaction for this table.",
                         writerInitContext.tablePath(),
                         ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key());
@@ -115,10 +107,7 @@ public class IcebergLakeWriter implements LakeWriter<IcebergWriteResult> {
     }
 
     private RecordWriter createRecordWriter(WriterInitContext writerInitContext) {
-        if (writerInitContext
-                .tableInfo()
-                .getProperties()
-                .get(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED)) {
+        if (writerInitContext.tableInfo().getTableConfig().isDeletionVectorsEnabled()) {
             return DeletionVectorTaskWriter.create(icebergTable, writerInitContext);
         }
         List<Integer> equalityFieldIds =
@@ -217,19 +206,5 @@ public class IcebergLakeWriter implements LakeWriter<IcebergWriteResult> {
                             }
                         },
                         compactionExecutor);
-    }
-
-    private static long compactionTargetSize(Table icebergTable) {
-        long splitSize =
-                PropertyUtil.propertyAsLong(
-                        icebergTable.properties(),
-                        TableProperties.SPLIT_SIZE,
-                        TableProperties.SPLIT_SIZE_DEFAULT);
-        long targetFileSize =
-                PropertyUtil.propertyAsLong(
-                        icebergTable.properties(),
-                        TableProperties.WRITE_TARGET_FILE_SIZE_BYTES,
-                        TableProperties.WRITE_TARGET_FILE_SIZE_BYTES_DEFAULT);
-        return Math.min(splitSize, targetFileSize);
     }
 }

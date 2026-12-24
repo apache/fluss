@@ -40,6 +40,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
 
+import static org.apache.fluss.utils.Preconditions.checkState;
+
 /** An implementation of {@link LakeTieringFactory} for testing purpose. */
 public class TestingLakeTieringFactory
         implements LakeTieringFactory<TestingWriteResult, TestingCommittable>,
@@ -154,6 +156,9 @@ public class TestingLakeTieringFactory
 
         @Override
         public void writePositionDeletes(String dataFile, PrimitiveIterator.OfLong positions) {
+            checkState(
+                    writtenRecords.isEmpty(),
+                    "Position deletes must be written before the first log record.");
             List<Long> deleted = positionDeletes.computeIfAbsent(dataFile, f -> new ArrayList<>());
             positions.forEachRemaining((long position) -> deleted.add(position));
         }

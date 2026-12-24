@@ -91,10 +91,10 @@ class DeletionVectorSplitHandlerTest {
     }
 
     @Test
-    void testFinishAsksForLakeWriterOnlyForPositionDeletes() throws Exception {
+    void testOnlyPositionDeletesRequireLakeWriter() throws Exception {
         DeletionVectorSplitHandler handler =
                 loadedHandler(split(5, 10), deletionVectors(5, 10, null, Collections.emptyMap()));
-        handler.finish(
+        handler.writePositionDeletes(
                 () -> {
                     throw new AssertionError("The split has no position deletes.");
                 });
@@ -107,18 +107,17 @@ class DeletionVectorSplitHandlerTest {
                         split(5, 10),
                         deletionVectors(5, 10, bitmap(6L, 8L), Collections.emptyMap()));
         handler.shouldWrite(insert(6));
-        assertThatThrownBy(() -> handler.finish(() -> null))
-                .isInstanceOf(DeletionVectorsMismatchException.class);
+        assertThatThrownBy(handler::finish).isInstanceOf(DeletionVectorsMismatchException.class);
     }
 
     @Test
-    void testFinishRejectsLakeDeletionVectorThatIsNotABitmap() throws Exception {
+    void testRejectLakeDeletionVectorThatIsNotABitmap() throws Exception {
         DeletionVectorSplitHandler handler =
                 loadedHandler(
                         split(5, 10),
                         deletionVectors(
                                 5, 10, null, Collections.singletonMap("f1", new byte[] {1})));
-        assertThatThrownBy(() -> handler.finish(() -> null))
+        assertThatThrownBy(() -> handler.writePositionDeletes(() -> null))
                 .isInstanceOf(DeletionVectorsMismatchException.class)
                 .hasMessageContaining("deletion vector of f1 is not a bitmap");
     }
