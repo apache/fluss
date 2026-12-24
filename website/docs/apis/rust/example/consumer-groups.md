@@ -86,24 +86,34 @@ have arrived, the loop keeps polling. An empty poll does not reset the group.
 
 ## Committing Partial Progress
 
-If a poll returned offsets 40–49 and only 40 and 41 succeeded, replace the
-processing and commit steps in the [manual loop](#committing-offsets-manually)
-with your partial processing logic and the following explicit commit:
+To process at most two records per poll, replace `process_all` and `commit_sync`
+in the [manual loop](#committing-offsets-manually) with the following code.
+The application function `process` returns an error if it cannot process a record.
 
 ```rust
 use fluss::client::OffsetAndMetadata;
-use fluss::metadata::TableBucket;
 use std::collections::HashMap;
 
-let bucket = TableBucket::new(table.get_table_info().table_id, 0);
-let offsets = HashMap::from([(bucket, OffsetAndMetadata::new(42))]);
-scanner.commit_offsets_sync(offsets).await?;
-scanner.subscribe(0, 42).await?;
+let bucket = fluss::metadata::TableBucket::new(table.get_table_info().table_id, 0);
+let batch = records.records(&bucket);
+let prefix = &batch[..batch.len().min(2)];
+for record in prefix {
+    process(record)?;
+}
+if let Some(last) = prefix.last() {
+    let next_offset = last.offset() + 1;
+    let offsets = HashMap::from([(bucket, OffsetAndMetadata::new(next_offset))]);
+    scanner.commit_offsets_sync(offsets).await?;
+    if prefix.len() < batch.len() {
+        scanner.subscribe(0, next_offset).await?;
+    }
+}
 ```
 
-For multiple buckets, track the next offset separately for each one. Committing an
-offset changes the saved position, not the scanner's current position. The explicit
-`subscribe` above makes this scanner reread the unfinished part.
+If a poll returns offsets 40–49, processing 40 and 41 saves 42. A commit updates
+the group's saved position without rewinding the scanner, so `subscribe` moves it
+back to the first unprocessed record. Processing 42 and 43 then saves 44.
+For multiple buckets, track the next offset separately for each one.
 
 ## Automatic Offset Commits
 
@@ -131,11 +141,10 @@ See [Periodic commits](../api-reference.md#periodic-commits) for shutdown behavi
 Compare bucket 0's saved position with its latest log offset without moving the scanner:
 
 ```rust
-use fluss::metadata::TableBucket;
 use fluss::rpc::message::OffsetSpec;
 
 let admin = conn.get_admin()?;
-let bucket = TableBucket::new(table.get_table_info().table_id, 0);
+let bucket = fluss::metadata::TableBucket::new(table.get_table_info().table_id, 0);
 let saved = admin.get_consumer_offsets("events-reader", std::slice::from_ref(&bucket)).await?;
 let latest = admin.list_offsets(table.table_path(), &[0], OffsetSpec::Latest).await?;
 match &saved[&bucket] {
