@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.metadata.TableBucket;
@@ -61,9 +62,11 @@ class TableBucketWriteResultSerializerTest {
                         10,
                         30L,
                         20,
-                        null);
+                        null,
+                        TieringSplit.NO_LAKE_SNAPSHOT_ID);
 
         // test serialize and deserialize
+        assertThat(tableBucketWriteResultSerializer.getVersion()).isEqualTo(2);
         byte[] serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         TableBucketWriteResult<TestingWriteResult> deserialized =
                 tableBucketWriteResultSerializer.deserialize(
@@ -77,11 +80,12 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserializedWriteResult.getWriteResult())
                 .isEqualTo(testingWriteResult.getWriteResult());
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(20);
+        assertThat(deserialized.baseLakeSnapshotId()).isEqualTo(TieringSplit.NO_LAKE_SNAPSHOT_ID);
 
         // verify when writeResult is null
         tableBucketWriteResult =
                 new TableBucketWriteResult<>(
-                        tablePath, tableBucket, partitionName, null, 20, 30L, 30, null);
+                        tablePath, tableBucket, partitionName, null, 20, 30L, 30, null, 42L);
         serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         deserialized =
                 tableBucketWriteResultSerializer.deserialize(
@@ -91,6 +95,7 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.partitionName()).isEqualTo(partitionName);
         assertThat(deserialized.writeResult()).isNull();
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(30);
+        assertThat(deserialized.baseLakeSnapshotId()).isEqualTo(42L);
         assertThat(deserialized.failureReason()).isNull();
 
         // verify a failed result
@@ -103,7 +108,8 @@ class TableBucketWriteResultSerializerTest {
                         -1,
                         -1L,
                         30,
-                        "failed to fetch deletion vectors");
+                        "failed to fetch deletion vectors",
+                        42L);
         serialized = tableBucketWriteResultSerializer.serialize(tableBucketWriteResult);
         deserialized =
                 tableBucketWriteResultSerializer.deserialize(
@@ -111,6 +117,7 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.tableBucket()).isEqualTo(tableBucket);
         assertThat(deserialized.logEndOffset()).isEqualTo(-1);
         assertThat(deserialized.failureReason()).isEqualTo("failed to fetch deletion vectors");
+        assertThat(deserialized.baseLakeSnapshotId()).isEqualTo(42L);
     }
 
     @Test
@@ -132,7 +139,8 @@ class TableBucketWriteResultSerializerTest {
                                         10,
                                         30L,
                                         1,
-                                        null)));
+                                        null,
+                                        42L)));
 
         assertThat(lakeSerializer.deserializedVersions).containsExactly(7);
         assertThat(deserialized.writeResult().getWriteResult()).isEqualTo(5);
@@ -177,6 +185,7 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.logEndOffset()).isEqualTo(10L);
         assertThat(deserialized.maxTimestamp()).isEqualTo(30L);
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(3);
+        assertThat(deserialized.baseLakeSnapshotId()).isEqualTo(TieringSplit.NO_LAKE_SNAPSHOT_ID);
         if (withWriteResult) {
             // VERSION_1 passed its own version to the lake serializer
             assertThat(lakeSerializer.deserializedVersions).containsExactly(1);

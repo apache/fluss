@@ -285,6 +285,20 @@ public class TieringCommitter<WriteResult, Committable> {
             if (tieredLogEndOffsets.isEmpty()) {
                 return new TieringCommitResult<>(null, null);
             }
+            // A split can advance through empty WAL batches without staging an index delta.
+            long registeredBase = baseSnapshotId == null ? EMPTY_LAKE : baseSnapshotId;
+            for (TableBucketWriteResult<WriteResult> result : results) {
+                if (result.logEndOffset() < 0) {
+                    continue;
+                }
+                checkState(
+                        result.baseLakeSnapshotId() == registeredBase,
+                        "Bucket %s was planned on snapshot %s, but the registered snapshot is %s."
+                                + " Replan the round.",
+                        result.tableBucket(),
+                        result.baseLakeSnapshotId(),
+                        registeredBase);
+            }
             PositionIndexDeltaBase base = loadPositionIndexDeltaBase(lake, store, baseSnapshotId);
             offsets =
                     flussTableLakeSnapshotCommitter.prepareLakeSnapshot(

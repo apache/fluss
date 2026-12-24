@@ -47,6 +47,8 @@ import org.apache.fluss.utils.FlussPaths;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
@@ -140,7 +142,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         TableBucket otherBucket = new TableBucket(tableId, 1);
         TableBucketWriteResult<TestingWriteResult> progress =
                 new TableBucketWriteResult<>(
-                        defaultTablePath, otherBucket, null, null, 4, -1, 1, null);
+                        defaultTablePath, otherBucket, null, null, 4, -1, 1, null, 2L);
         commit(Collections.singletonList(progress));
         assertThat(lake.context.tieredLogEndOffsets())
                 .isEqualTo(Collections.singletonMap(otherBucket, 4L));
@@ -185,12 +187,38 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         assertIdleLeaderNotified(2);
     }
 
+    @ParameterizedTest
+    @ValueSource(longs = {12L, 30L})
+    void testRejectStaleOffsetOnlyResult(long endOffset) throws Exception {
+        commitBucket(EMPTY_LAKE, 10);
+        TableBucketWriteResult<TestingWriteResult> delayed =
+                new TableBucketWriteResult<>(
+                        defaultTablePath, bucket, null, null, endOffset, -1, 1, null, 1L);
+
+        // Another service registers snapshot 2 before this result reaches the committer.
+        commitBucket(1, 20);
+        assertThatThrownBy(() -> commit(Collections.singletonList(delayed)))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("planned on snapshot 1");
+        assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
+        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
+                .containsEntry(bucket, 20L);
+    }
+
     @Test
     void testRejectStalePositionIndexDelta() throws Exception {
         commitBucket(EMPTY_LAKE, 1);
         commitBucket(1, 2);
 
-        assertThatThrownBy(() -> commitBucket(1, 3)).hasMessageContaining("staged on snapshot 1");
+        // The split's base is current, but its staged delta belongs to an older snapshot.
+        try (StagedBucketWriter writer = store.stageBucket(bucket, 1)) {
+            DvWriteResult result = new DvWriteResult(writer.finish());
+            TableBucketWriteResult<TestingWriteResult> stale =
+                    new TableBucketWriteResult<>(
+                            defaultTablePath, bucket, null, result, 3, 0, 1, null, 2L);
+            assertThatThrownBy(() -> commit(Collections.singletonList(stale)))
+                    .hasMessageContaining("staged on snapshot 1");
+        }
         assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
     }
 
@@ -216,11 +244,27 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         assertThat(stageDir.getFileSystem().exists(stageDir)).isTrue();
         TableBucketWriteResult<TestingWriteResult> success =
                 new TableBucketWriteResult<>(
-                        defaultTablePath, bucket, null, new DvWriteResult(staged), 1, 0, 2, null);
+                        defaultTablePath,
+                        bucket,
+                        null,
+                        new DvWriteResult(staged),
+                        1,
+                        0,
+                        2,
+                        null,
+                        EMPTY_LAKE);
         TableBucket failedBucket = new TableBucket(tableId, 1);
         TableBucketWriteResult<TestingWriteResult> failed =
                 new TableBucketWriteResult<>(
-                        defaultTablePath, failedBucket, null, null, -1, -1, 2, "split failed");
+                        defaultTablePath,
+                        failedBucket,
+                        null,
+                        null,
+                        -1,
+                        -1,
+                        2,
+                        "split failed",
+                        EMPTY_LAKE);
 
         assertThatThrownBy(() -> commit(Arrays.asList(success, failed)))
                 .isInstanceOf(IllegalStateException.class)
@@ -236,7 +280,15 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
             DvWriteResult result = new DvWriteResult(writer.finish());
             TableBucketWriteResult<TestingWriteResult> writeResult =
                     new TableBucketWriteResult<>(
-                            defaultTablePath, bucket, null, result, endOffset, 0, 1, null);
+                            defaultTablePath,
+                            bucket,
+                            null,
+                            result,
+                            endOffset,
+                            0,
+                            1,
+                            null,
+                            baseSnapshotId);
             commit(Collections.singletonList(writeResult));
         }
     }

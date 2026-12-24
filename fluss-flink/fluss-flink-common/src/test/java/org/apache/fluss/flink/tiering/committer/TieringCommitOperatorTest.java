@@ -80,6 +80,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
 import static org.apache.fluss.config.ConfigOptions.LAKE_TIERING_COMMIT_THREAD_NUM;
 import static org.apache.fluss.flink.tiering.committer.TieringCommitOperator.CONSECUTIVE_FAILURES_TO_LOG_ERROR;
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
@@ -374,7 +375,8 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                                 -1,
                                 -1,
                                 3,
-                                "failed to fetch deletion vectors")));
+                                "failed to fetch deletion vectors",
+                                NO_LAKE_SNAPSHOT_ID)));
 
         awaitCommitEvent();
         assertThat(lastSourceEvent())
@@ -941,7 +943,8 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                         logEndOffset,
                         maxTimestamp,
                         numberOfWriteResults,
-                        null);
+                        null,
+                        NO_LAKE_SNAPSHOT_ID);
         return new StreamRecord<>(tableBucketWriteResult);
     }
 

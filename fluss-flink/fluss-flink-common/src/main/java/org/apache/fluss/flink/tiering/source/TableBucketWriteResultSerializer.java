@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -37,8 +38,8 @@ import java.io.IOException;
  *       persisted; the write result was deserialized with this serializer's version instead.
  *   <li><b>Version 2 (Current):</b> Persists the version of the lake write result serializer before
  *       the write result bytes and passes it to the lake serializer on deserialization, so that
- *       lake formats can evolve their write result format independently. Also persists why the
- *       bucket's split failed, if it did.
+ *       lake formats can evolve their write result format independently. Also persists the split's
+ *       base lake snapshot ID and any failure reason.
  * </ul>
  */
 public class TableBucketWriteResultSerializer<WriteResult>
@@ -116,6 +117,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
         if (failureReason != null) {
             out.writeUTF(failureReason);
         }
+        out.writeLong(tableBucketWriteResult.baseLakeSnapshotId());
 
         final byte[] result = out.getCopyOfBuffer();
         out.clear();
@@ -166,6 +168,8 @@ public class TableBucketWriteResultSerializer<WriteResult>
         // deserialize number of write results
         int numberOfWriteResults = in.readInt();
         String failureReason = version >= VERSION_2 && in.readBoolean() ? in.readUTF() : null;
+        long baseLakeSnapshotId =
+                version >= VERSION_2 ? in.readLong() : TieringSplit.NO_LAKE_SNAPSHOT_ID;
         return new TableBucketWriteResult<>(
                 tablePath,
                 tableBucket,
@@ -174,6 +178,7 @@ public class TableBucketWriteResultSerializer<WriteResult>
                 logEndOffset,
                 maxTimestamp,
                 numberOfWriteResults,
-                failureReason);
+                failureReason,
+                baseLakeSnapshotId);
     }
 }
