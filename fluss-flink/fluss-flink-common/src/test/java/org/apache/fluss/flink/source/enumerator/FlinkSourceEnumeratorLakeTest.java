@@ -262,7 +262,7 @@ class FlinkSourceEnumeratorLakeTest extends TieringTestBase {
         }
         // Other historical buckets have no snapshot offset and must start from earliest.
         snapshotOffsets.put(new TableBucket(tableId, historical.getPartitionId(), 0), 50L);
-        new LakeTableHelper(FLUSS_CLUSTER_EXTENSION.getZooKeeperClient())
+        new LakeTableHelper(FLUSS_CLUSTER_EXTENSION.getZooKeeperClient(), Runnable::run)
                 .registerLakeTableSnapshotV1(tableId, new LakeTableSnapshot(1L, snapshotOffsets));
         PartitionInfo expired =
                 new PartitionInfo(

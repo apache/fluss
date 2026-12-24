@@ -87,7 +87,7 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     }
 
     @Override
-    public IndexDeltaWriter newDelta(IndexBase base) {
+    public IndexDeltaWriter newDelta(PositionIndexDeltaBase base) {
         return new FsIndexDeltaWriter(
                 layout, localTmpDir, randomId(), base.getSnapshotId(), base.getMaxFileId());
     }
@@ -172,6 +172,15 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     public IndexCheckpoint getCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
             throws IOException {
         return checkpoints.getCheckpoint(bucket, registeredDelta);
+    }
+
+    @Override
+    public void deleteCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
+            throws IOException {
+        IndexCheckpoint checkpoint = getCheckpoint(bucket, registeredDelta);
+        if (checkpoint != null) {
+            checkpoints.deleteCheckpoint(checkpoint);
+        }
     }
 
     @Override

@@ -41,6 +41,7 @@ import java.util.concurrent.ThreadLocalRandom;
 
 import static org.apache.fluss.fs.utils.FileSystemUtils.copyFromLocal;
 import static org.apache.fluss.fs.utils.FileSystemUtils.copyToLocal;
+import static org.apache.fluss.fs.utils.FileSystemUtils.deleteOrThrow;
 import static org.apache.fluss.fs.utils.FileSystemUtils.readBytesIfExists;
 import static org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore.createTempDirectory;
 
@@ -73,6 +74,16 @@ final class IndexCheckpointStore {
         FsPath dir = layout.checkpointDir(bucket, registeredDelta.getManifest());
         RowPosCheckpointManifest manifest = readCheckpointManifest(dir);
         return manifest == null ? null : new IndexCheckpoint(registeredDelta, dir, manifest);
+    }
+
+    /** See {@link PositionIndexStore#deleteCheckpoint}. */
+    void deleteCheckpoint(IndexCheckpoint checkpoint) throws IOException {
+        // Other writer attempts may have their own SSTs in this directory.
+        FsPath dir = checkpoint.getDir();
+        deleteOrThrow(new FsPath(dir, RowPosCheckpointManifest.FILE_NAME), false);
+        for (SstFileEntry sst : checkpoint.getManifest().getSsts()) {
+            deleteOrThrow(new FsPath(dir, sst.getFileName()), false);
+        }
     }
 
     /** See {@link PositionIndexStore#readCheckpoint}. */
@@ -159,7 +170,18 @@ final class IndexCheckpointStore {
             return null;
         }
         try {
-            return RowPosCheckpointManifest.fromJsonBytes(bytes);
+            RowPosCheckpointManifest manifest = RowPosCheckpointManifest.fromJsonBytes(bytes);
+            // Reads and cleanup resolve these names relative to the checkpoint directory.
+            for (SstFileEntry sst : manifest.getSsts()) {
+                String name = sst.getFileName();
+                if (!name.endsWith(SST_SUFFIX)
+                        || name.contains("/")
+                        || name.contains("\\")
+                        || name.contains(":")) {
+                    return null;
+                }
+            }
+            return manifest;
         } catch (UncheckedIOException | IllegalArgumentException e) {
             return null;
         }

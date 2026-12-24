@@ -370,6 +370,18 @@ class IcebergLakeCommitterDvTest {
                 .isInstanceOf(TableNoLongerTierableException.class);
     }
 
+    @Test
+    void testGetSnapshotProperties() throws IOException {
+        long registered = commit(EMPTY_LAKE, "registered");
+        commit(registered, "unregistered");
+        assertThat(committer.getSnapshotProperties(registered))
+                .containsEntry(
+                        FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY, "registered");
+        assertThatThrownBy(() -> committer.getSnapshotProperties(EMPTY_LAKE))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("snapshot");
+    }
+
     private long head() {
         return table.currentSnapshot() == null ? EMPTY_LAKE : table.currentSnapshot().snapshotId();
     }

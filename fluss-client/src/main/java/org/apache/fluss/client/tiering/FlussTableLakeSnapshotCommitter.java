@@ -177,6 +177,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
                     lakeCommitResult.getCommittedSnapshotId(),
                     lakeBucketTieredOffsetsPath,
                     lakeBucketTieredOffsetsPath,
+                    null,
                     logEndOffsets,
                     logMaxTieredTimestamps,
                     earliestSnapshotIDToKeep);
@@ -189,6 +190,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
                         tableId,
                         lakeCommitResult.getCommittedSnapshotId(),
                         lakeBucketTieredOffsetsPath,
+                        null,
                         null,
                         logEndOffsets,
                         logMaxTieredTimestamps,
@@ -226,6 +228,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
                         readableSnapshot.getReadableSnapshotId(),
                         readableSnapshotTieredOffsetsPath,
                         readableSnapshotReadableOffsetsPath,
+                        null,
                         readableIsCommitted ? logEndOffsets : Collections.emptyMap(),
                         readableIsCommitted ? logMaxTieredTimestamps : Collections.emptyMap(),
                         earliestSnapshotIDToKeep);
@@ -237,6 +240,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
                             tableId,
                             lakeCommitResult.getCommittedSnapshotId(),
                             lakeBucketTieredOffsetsPath,
+                            null,
                             null,
                             logEndOffsets,
                             logMaxTieredTimestamps,
@@ -254,6 +258,8 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
      * @param lakeBucketTieredOffsetsPath the file containing tiered bucket offsets
      * @param readableLakeBucketTieredOffsetsPath the file containing readable bucket offsets, or
      *     {@code null} if the snapshot is not readable
+     * @param positionIndexDeltaManifestPath the position index delta manifest, or {@code null} for
+     *     snapshots without a position index
      * @param logEndOffsets the tiered log end offsets used for metrics reporting
      * @param logMaxTieredTimestamps the maximum tiered timestamps used for metrics reporting
      * @param earliestSnapshotIDToKeep the earliest snapshot ID to retain; {@code null} retains only
@@ -266,6 +272,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
             long snapshotId,
             String lakeBucketTieredOffsetsPath,
             @Nullable String readableLakeBucketTieredOffsetsPath,
+            @Nullable String positionIndexDeltaManifestPath,
             Map<TableBucket, Long> logEndOffsets,
             Map<TableBucket, Long> logMaxTieredTimestamps,
             @Nullable Long earliestSnapshotIDToKeep)
@@ -277,6 +284,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
                             snapshotId,
                             lakeBucketTieredOffsetsPath,
                             readableLakeBucketTieredOffsetsPath,
+                            positionIndexDeltaManifestPath,
                             logEndOffsets,
                             logMaxTieredTimestamps,
                             earliestSnapshotIDToKeep);
@@ -344,6 +352,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
      * @param tieredBucketOffsetsPath the file path where the tiered bucket offsets is stored
      * @param readableBucketTieredOffsetsPath the file path where the readable bucket offsets is
      *     stored
+     * @param positionIndexDeltaManifestPath the path of the position index delta manifest, if any
      * @param logEndOffsets the log end offsets for each bucket
      * @param logMaxTieredTimestamps the max tiered timestamps for each bucket
      * @param earliestSnapshotIDToKeep the earliest snapshot ID to keep. Null means keep only the
@@ -356,6 +365,7 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
             long snapshotId,
             String tieredBucketOffsetsPath,
             @Nullable String readableBucketTieredOffsetsPath,
+            @Nullable String positionIndexDeltaManifestPath,
             Map<TableBucket, Long> logEndOffsets,
             Map<TableBucket, Long> logMaxTieredTimestamps,
             @Nullable Long earliestSnapshotIDToKeep) {
@@ -372,6 +382,10 @@ public class FlussTableLakeSnapshotCommitter implements AutoCloseable {
         if (readableBucketTieredOffsetsPath != null) {
             pbLakeTableSnapshotMetadata.setReadableBucketOffsetsFilePath(
                     readableBucketTieredOffsetsPath);
+        }
+        if (positionIndexDeltaManifestPath != null) {
+            pbLakeTableSnapshotMetadata.setPositionIndexDeltaManifestPath(
+                    positionIndexDeltaManifestPath);
         }
         if (earliestSnapshotIDToKeep != null) {
             pbLakeTableSnapshotMetadata.setEarliestSnapshotIdToKeep(earliestSnapshotIDToKeep);

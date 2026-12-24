@@ -25,9 +25,11 @@ import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
@@ -45,6 +47,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Executor;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -55,9 +58,13 @@ public class LakeTableHelper {
     private static final LakeTable EMPTY_TABLE = new LakeTable(Collections.emptyList());
 
     private final ZooKeeperClient zkClient;
+    private final PositionIndexRetentionManager positionIndexRetentionManager;
 
-    public LakeTableHelper(ZooKeeperClient zkClient) {
+    /** Creates a helper that runs position index maintenance on the supplied executor. */
+    public LakeTableHelper(ZooKeeperClient zkClient, Executor ioExecutor) {
         this.zkClient = zkClient;
+        this.positionIndexRetentionManager =
+                new PositionIndexRetentionManager(zkClient, ioExecutor);
     }
 
     /**
@@ -117,8 +124,8 @@ public class LakeTableHelper {
      * Registering the same delta again is a no-op that reads nothing remote, so a tiering service
      * that lost the response can retry.
      *
-     * @param earliestSnapshotIDToKeep the earliest snapshot ID to keep; it must be set, since
-     *     keeping only the new snapshot would cut the history of the index
+     * @param earliestSnapshotIDToKeep the retention boundary for tables without deletion vectors.
+     *     DV tables retain all snapshots at registration and clean up asynchronously.
      * @throws InvalidRequestException if the delta manifest is not one of the table's, if the
      *     snapshot is registered with another delta, if the delta does not apply to the latest
      *     registered snapshot, or if it uses lower file ids
@@ -128,33 +135,45 @@ public class LakeTableHelper {
      *     coordinator cannot read, for example one written by a newer tiering service
      */
     public void registerLakeTableSnapshotV2(
-            long tableId,
+            TableInfo table,
             LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
             @Nullable Long earliestSnapshotIDToKeep,
             PositionIndexStore indexStore,
             String deltaManifest)
             throws Exception {
-        if (earliestSnapshotIDToKeep == null) {
+        long tableId = table.getTableId();
+        boolean deletionVectorsEnabled = table.getTableConfig().isDeletionVectorsEnabled();
+        if (deletionVectorsEnabled) {
+            // Buckets may still need older deltas to recover from their last checkpoint.
+            // PositionIndexRetentionManager prunes the history asynchronously.
+            earliestSnapshotIDToKeep = LakeCommitResult.KEEP_ALL_PREVIOUS;
+        } else if (earliestSnapshotIDToKeep == null) {
             throw new InvalidRequestException(
                     String.format(
                             "The position index registration of lake snapshot %d of table %d"
                                     + " does not say the earliest snapshot to keep.",
                             lakeSnapshotMetadata.getSnapshotId(), tableId));
         }
-        register(
-                tableId,
-                lakeSnapshotMetadata,
-                earliestSnapshotIDToKeep,
-                indexStore,
-                checkNotNull(deltaManifest));
+        int numRetainedSnapshots =
+                register(
+                        tableId,
+                        lakeSnapshotMetadata,
+                        earliestSnapshotIDToKeep,
+                        indexStore,
+                        checkNotNull(deltaManifest));
+        if (deletionVectorsEnabled) {
+            positionIndexRetentionManager.maybeCleanUp(table, indexStore, numRetainedSnapshots);
+        }
     }
 
     /**
      * Registers the snapshot with one versioned read of the lake table and one write conditional on
      * that version, then deletes the offsets of the snapshots it drops. If another write lands in
      * between, the registration fails.
+     *
+     * @return the retained history size, or zero if the delta was already registered
      */
-    private void register(
+    private int register(
             long tableId,
             LakeTable.LakeSnapshotMetadata snapshot,
             @Nullable Long earliestSnapshotIDToKeep,
@@ -167,7 +186,7 @@ public class LakeTableHelper {
         Integer zkVersion = read.map(VersionedData::zkVersion).orElse(null);
         if (deltaManifest != null) {
             if (alreadyRegistered(tableId, table, snapshotId, deltaManifest)) {
-                return;
+                return 0;
             }
             LakeIndexRegistration index =
                     readIndexRegistration(
@@ -182,6 +201,7 @@ public class LakeTableHelper {
             throw registrationConflict(tableId, snapshotId, deltaManifest != null);
         }
         retention.discardUnusedOffsets();
+        return retention.kept.size();
     }
 
     private boolean tryWrite(long tableId, LakeTable lakeTable, @Nullable Integer zkVersion)
@@ -335,11 +355,11 @@ public class LakeTableHelper {
     }
 
     /** The snapshots a registration keeps, the new one last, and those it drops. */
-    private static final class SnapshotRetention {
-        private final List<LakeTable.LakeSnapshotMetadata> kept;
-        private final List<LakeTable.LakeSnapshotMetadata> dropped;
+    static final class SnapshotRetention {
+        final List<LakeTable.LakeSnapshotMetadata> kept;
+        final List<LakeTable.LakeSnapshotMetadata> dropped;
 
-        private SnapshotRetention(
+        SnapshotRetention(
                 List<LakeTable.LakeSnapshotMetadata> kept,
                 List<LakeTable.LakeSnapshotMetadata> dropped) {
             this.kept = kept;
@@ -351,12 +371,10 @@ public class LakeTableHelper {
          * ZooKeeper. A dropped snapshot may share them with a kept one, across both offset types,
          * so those files stay.
          */
-        private void discardUnusedOffsets() {
+        void discardUnusedOffsets() {
             if (dropped.isEmpty()) {
                 return;
             }
-            // TODO: deleting the position index deltas and checkpoints that no kept snapshot needs
-            // comes with the trim of the registered history, #5310.
             Set<FsPath> retainedOffsetFilePaths = new HashSet<>();
             for (LakeTable.LakeSnapshotMetadata metadata : kept) {
                 retainedOffsetFilePaths.add(metadata.getTieredOffsetsFilePath());

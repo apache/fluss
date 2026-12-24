@@ -534,7 +534,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                                 new TableBucket(tableId, partitionId, 0), 50L,
                                 new TableBucket(tableId, partitionId, 1), 50L,
                                 new TableBucket(tableId, partitionId, 2), 50L));
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zooKeeperClient);
+        LakeTableHelper lakeTableHelper = new LakeTableHelper(zooKeeperClient, Runnable::run);
         lakeTableHelper.registerLakeTableSnapshotV1(tableId, lakeTableSnapshot);
 
         ResolvedPartitionSpec partitionSpec =
@@ -1693,7 +1693,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                                 new TableBucket(tableId, hybridPartitionId, 0), lakeEndOffset,
                                 new TableBucket(tableId, hybridPartitionId, 1), lakeEndOffset,
                                 new TableBucket(tableId, hybridPartitionId, 2), lakeEndOffset));
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zooKeeperClient);
+        LakeTableHelper lakeTableHelper = new LakeTableHelper(zooKeeperClient, Runnable::run);
         lakeTableHelper.registerLakeTableSnapshotV1(tableId, lakeTableSnapshot);
 
         // Create PartitionInfo for lake partitions

@@ -116,7 +116,7 @@ final class FsIndexDeltaWriter implements IndexDeltaWriter {
             checkArgument(
                     addedBuckets.add(bucket), "Index delta %s already has %s.", deltaId, bucket);
             for (Map.Entry<Long, String> f : new TreeMap<>(staged.getFiles()).entrySet()) {
-                maxFileId++;
+                maxFileId = Math.incrementExact(maxFileId);
                 newIds.put(f.getKey(), maxFileId);
                 addedFiles.put(maxFileId, f.getValue());
             }

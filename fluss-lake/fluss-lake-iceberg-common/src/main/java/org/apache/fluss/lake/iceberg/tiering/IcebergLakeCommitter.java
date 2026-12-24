@@ -62,6 +62,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -274,6 +275,16 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                         .maxRefAgeMs(Long.MAX_VALUE)
                         .build();
         return TableMetadata.buildFrom(metadata).setRef(REGISTERED_TAG, tag).build();
+    }
+
+    @Override
+    public Map<String, String> getSnapshotProperties(long snapshotId) throws IOException {
+        Snapshot snapshot = icebergTable.snapshot(snapshotId);
+        if (snapshot == null) {
+            throw new IOException("Missing Iceberg snapshot " + snapshotId);
+        }
+        Map<String, String> summary = snapshot.summary();
+        return summary == null ? Collections.emptyMap() : summary;
     }
 
     @Nullable

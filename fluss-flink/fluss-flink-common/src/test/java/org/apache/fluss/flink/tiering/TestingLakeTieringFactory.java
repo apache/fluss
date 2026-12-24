@@ -194,7 +194,7 @@ public class TestingLakeTieringFactory
     }
 
     /** A lake committer for testing purpose. */
-    public static final class TestingLakeCommitter
+    public static class TestingLakeCommitter
             implements PartitionMarkDoneCommitter<TestingWriteResult, TestingCommittable> {
 
         private long currentSnapshot;

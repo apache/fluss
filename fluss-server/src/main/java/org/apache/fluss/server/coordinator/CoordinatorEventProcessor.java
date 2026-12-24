@@ -352,7 +352,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 conf.get(ConfigOptions.COORDINATOR_BULKLOAD_RESULT_RETENTION).toMillis();
         this.zkRetryDelayMs = conf.get(ConfigOptions.ZOOKEEPER_RETRY_WAIT).toMillis();
         this.ioExecutor = ioExecutor;
-        this.lakeTableHelper = new LakeTableHelper(zooKeeperClient);
+        this.lakeTableHelper = new LakeTableHelper(zooKeeperClient, ioExecutor);
     }
 
     public CoordinatorEventManager getCoordinatorEventManager() {
@@ -3053,7 +3053,17 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
             Map<TableBucket, Long> tableBucketMaxTieredTimestamps =
                     tableMaxTieredTimestamps.getOrDefault(
                             lakeTableSnapshotEntry.getKey(), Collections.emptyMap());
-            for (TableBucket tb : lakeTableSnapshot.getBucketLogEndOffset().keySet()) {
+            long tableId = lakeTableSnapshotEntry.getKey();
+            TableInfo table = coordinatorContext.getTableInfoById(tableId);
+            Set<TableBucket> bucketsWithOffsets =
+                    lakeTableSnapshot.getBucketLogEndOffset().keySet();
+            // Idle buckets on DV tables still need the registered snapshot ID for position
+            // index checkpoints, even when the commit reports no offset for them.
+            Set<TableBucket> bucketsToNotify =
+                    table != null && table.getTableConfig().isDeletionVectorsEnabled()
+                            ? coordinatorContext.getAssignedBuckets(tableId)
+                            : bucketsWithOffsets;
+            for (TableBucket tb : bucketsToNotify) {
                 coordinatorContext
                         .getBucketLeaderAndIsr(tb)
                         .ifPresent(
@@ -3259,7 +3269,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                 // so a registration is never dropped
                                 if (deltaManifest != null) {
                                     lakeTableHelper.registerLakeTableSnapshotV2(
-                                            tableId,
+                                            tableInfo,
                                             snapshot.getLakeSnapshotMetadata(),
                                             snapshot.getEarliestSnapshotIDToKeep(),
                                             new FlussPositionIndexStore(

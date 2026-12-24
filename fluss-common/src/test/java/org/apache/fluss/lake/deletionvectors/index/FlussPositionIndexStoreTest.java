@@ -21,9 +21,9 @@ package org.apache.fluss.lake.deletionvectors.index;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
@@ -75,8 +75,8 @@ class FlussPositionIndexStoreTest {
     private static final TableBucket B1 = new TableBucket(TABLE_ID, 1);
     private static final long BASE = 100L;
     // the index of snapshot BASE, which uses no file ids yet
-    private static final IndexBase BASE_WITHOUT_FILES =
-            new IndexBase(BASE, LakeIndexRegistration.NO_FILE_ID);
+    private static final PositionIndexDeltaBase BASE_WITHOUT_FILES =
+            new PositionIndexDeltaBase(BASE, LakeIndexRegistration.NO_FILE_ID);
 
     @TempDir Path tempDir;
 
@@ -242,6 +242,15 @@ class FlussPositionIndexStoreTest {
     }
 
     @Test
+    void testFileIdsNeverWrapAround() throws Exception {
+        StagedBucketDelta staged = stage(store, B0, BASE, "a", "a.parquet", 0);
+        assertThat(writeDelta(BASE, Long.MAX_VALUE - 1, staged).getMaxFileId())
+                .isEqualTo(Long.MAX_VALUE);
+        assertThatThrownBy(() -> writeDelta(BASE, Long.MAX_VALUE, staged))
+                .isInstanceOf(ArithmeticException.class);
+    }
+
+    @Test
     void testBucketsAreAddedConcurrently() throws Exception {
         List<StagedBucketDelta> parts = new ArrayList<>();
         TableBucket[] buckets = new TableBucket[16];
@@ -274,7 +283,8 @@ class FlussPositionIndexStoreTest {
         StagedBucketDelta staged = stage(store, B0, BASE, "a", "a.parquet", 0);
 
         try (IndexDeltaWriter delta =
-                store.newDelta(new IndexBase(BASE + 1, LakeIndexRegistration.NO_FILE_ID))) {
+                store.newDelta(
+                        new PositionIndexDeltaBase(BASE + 1, LakeIndexRegistration.NO_FILE_ID))) {
             assertThatThrownBy(() -> delta.addStagedBucket(staged))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining(
@@ -559,7 +569,8 @@ class FlussPositionIndexStoreTest {
     /** Writes a delta of the staged parts, added one after another. */
     private LakeIndexRegistration writeDelta(
             long baseSnapshotId, long maxFileId, StagedBucketDelta... parts) throws IOException {
-        try (IndexDeltaWriter delta = store.newDelta(new IndexBase(baseSnapshotId, maxFileId))) {
+        try (IndexDeltaWriter delta =
+                store.newDelta(new PositionIndexDeltaBase(baseSnapshotId, maxFileId))) {
             for (StagedBucketDelta part : parts) {
                 delta.addStagedBucket(part);
             }

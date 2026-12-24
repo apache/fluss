@@ -20,8 +20,8 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
@@ -61,8 +61,8 @@ final class TestingRegisteredIndexDeltas {
     }
 
     /** Returns the base of the next delta. */
-    IndexBase base() {
-        return new IndexBase(lastSnapshotId(), maxFileId);
+    PositionIndexDeltaBase base() {
+        return new PositionIndexDeltaBase(lastSnapshotId(), maxFileId);
     }
 
     long lastSnapshotId() {

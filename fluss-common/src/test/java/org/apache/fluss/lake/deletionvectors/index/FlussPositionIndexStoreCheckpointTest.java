@@ -23,11 +23,14 @@ import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
+import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -36,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
@@ -265,6 +269,29 @@ class FlussPositionIndexStoreCheckpointTest {
     }
 
     @Test
+    void testDeleteCheckpointOnlyDeletesPublishedSsts() throws Exception {
+        RegisteredIndexDelta delta = writeCheckpointManifest("000001.sst", "000002.sst");
+        Path dir = checkpointDir(B0, delta);
+        Path first = Files.write(dir.resolve("000001.sst"), new byte[] {1});
+        Path second = Files.write(dir.resolve("000002.sst"), new byte[] {2});
+        Path other = Files.write(dir.resolve("other.sst"), new byte[] {2});
+
+        store.deleteCheckpoint(B0, delta);
+        assertThat(manifestPath(B0, delta)).doesNotExist();
+        assertThat(first).doesNotExist();
+        assertThat(second).doesNotExist();
+        store.deleteCheckpoint(B0, delta);
+        assertThat(other).exists();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"../a.sst", "dir/a.sst", "dir\\a.sst", "file:a.sst", "other.txt"})
+    void testCheckpointRejectsInvalidSstName(String name) throws Exception {
+        RegisteredIndexDelta delta = writeCheckpointManifest(name);
+        assertThat(store.getCheckpoint(B0, delta)).isNull();
+    }
+
+    @Test
     void testCheckpointLayout() throws Exception {
         appendEmpty(1);
         File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
@@ -328,6 +355,19 @@ class FlussPositionIndexStoreCheckpointTest {
             assertThat(Files.readAllBytes(Paths.get(local.getLocalSstPaths().get(0))))
                     .containsExactly(1);
         }
+    }
+
+    private RegisteredIndexDelta writeCheckpointManifest(String... sstNames) throws IOException {
+        RegisteredIndexDelta delta = registeredDeltas.appendEmpty();
+        Files.createDirectories(checkpointDir(B0, delta));
+        RowPosCheckpointManifest manifest =
+                new RowPosCheckpointManifest(
+                        Arrays.stream(sstNames)
+                                .map(name -> new SstFileEntry(name, 1))
+                                .collect(Collectors.toList()),
+                        Collections.emptyMap());
+        Files.write(manifestPath(B0, delta), manifest.toJsonBytes());
+        return delta;
     }
 
     private Path checkpointDir(TableBucket bucket, RegisteredIndexDelta registeredDelta) {

@@ -939,7 +939,7 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                     new Object[] {
                                         1, "us", ANOTHER_ORIGINAL_PARTITION, "another-v1"
                                     })));
-            new LakeTableHelper(zkClient)
+            new LakeTableHelper(zkClient, Runnable::run)
                     .registerLakeTableSnapshotV1(
                             TABLE_ID,
                             new LakeTableSnapshot(

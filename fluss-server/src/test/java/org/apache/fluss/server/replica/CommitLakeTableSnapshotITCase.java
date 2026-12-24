@@ -27,8 +27,8 @@ import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -383,7 +383,7 @@ class CommitLakeTableSnapshotITCase {
     /** Writes an empty position index delta on {@code base}, and returns its delta manifest. */
     private static String emptyDelta(PositionIndexStore store, long base, long maxFileId)
             throws IOException {
-        try (IndexDeltaWriter delta = store.newDelta(new IndexBase(base, maxFileId))) {
+        try (IndexDeltaWriter delta = store.newDelta(new PositionIndexDeltaBase(base, maxFileId))) {
             return delta.finish().getManifest();
         }
     }
