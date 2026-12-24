@@ -17,9 +17,11 @@
 
 use crate::metadata::DataType;
 use crate::row::{Date, Datum, Decimal, Time, TimestampLtz, TimestampNtz};
-use bigdecimal::{BigDecimal, Zero};
+use bigdecimal::{BigDecimal, ToPrimitive, Zero};
 use jiff::civil;
 use parquet_variant::Variant;
+
+mod float;
 
 /// FetchLog projections are lenient: bad conversions yield SQL NULL for this field.
 pub(crate) fn cast(value: &Variant<'_, '_>, target: &DataType) -> Datum<'static> {
@@ -47,6 +49,10 @@ fn try_cast(v: &Variant, target: &DataType) -> Option<Datum<'static>> {
             let n = if let Some(s) = text {
                 let n = s.parse::<f64>().ok()?;
                 n.is_finite().then_some(n)?
+            } else if let Some(n) = decimal(v) {
+                // Arrow's decimal-to-float conversion rounds twice. Convert the
+                // exact decimal once, as BigDecimal.doubleValue() does in Java.
+                n.to_f64()?
             } else {
                 v.as_f64()?
             };
@@ -59,8 +65,8 @@ fn try_cast(v: &Variant, target: &DataType) -> Option<Datum<'static>> {
         }
         DataType::Decimal(ty) => {
             let mut n = match v {
-                Variant::Float(f) => f.to_string().parse().ok()?,
-                Variant::Double(f) => f.to_string().parse().ok()?,
+                Variant::Float(f) => float::decimal(*f)?,
+                Variant::Double(f) => float::decimal(*f)?,
                 Variant::String(_) | Variant::ShortString(_) => {
                     let s = text?;
                     if s.contains('_') {
@@ -107,57 +113,29 @@ fn decimal(v: &Variant) -> Option<BigDecimal> {
     })
 }
 
-pub(super) fn string(v: &Variant) -> Option<String> {
-    fn floating<T: Copy + Into<f64> + std::fmt::Debug + std::fmt::LowerExp>(value: T) -> String {
-        let f = value.into();
-        if f.is_infinite() {
-            return if f > 0. { "Infinity" } else { "-Infinity" }.into();
-        }
-        let formatted = if f.abs() >= 1e7 || f != 0. && f.abs() < 1e-3 {
-            format!("{value:e}")
-        } else {
-            format!("{value:?}")
-        };
-        let Some((mantissa, power)) = formatted.split_once('e') else {
-            return formatted;
-        };
-        let mut s = mantissa.to_string();
-        if !s.contains('.') {
-            s.push_str(".0");
-        }
-        format!("{s}E{power}")
-    }
-    let mut s = match v {
+fn string(v: &Variant) -> Option<String> {
+    // Native dates and timestamps are handled before decoding via chrono.
+    Some(match v {
         Variant::String(_) | Variant::ShortString(_) => v.as_string()?.to_owned(),
         Variant::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
-        Variant::Date(d) => d.to_string(),
-        Variant::TimestampMicros(t) => t.naive_utc().to_string(),
-        Variant::TimestampNtzMicros(t) => t.to_string(),
         Variant::BooleanTrue | Variant::BooleanFalse => v.as_boolean()?.to_string(),
-        Variant::Float(f) => floating(*f),
-        Variant::Double(f) => floating(*f),
+        Variant::Float(f) => float::string(*f),
+        Variant::Double(f) => float::string(*f),
         Variant::Decimal4(_) | Variant::Decimal8(_) | Variant::Decimal16(_) => {
             decimal(v)?.to_plain_string()
         }
         _ => v.as_int64()?.to_string(),
-    };
-    if matches!(
-        v,
-        Variant::TimestampMicros(_) | Variant::TimestampNtzMicros(_)
-    ) && s.contains('.')
-    {
-        s.truncate(s.trim_end_matches('0').len());
-    }
-    if matches!(v, Variant::TimestampMicros(_)) {
-        s.push('Z');
-    }
-    Some(s)
+    })
 }
 
 // DateTimeUtils.parseDate also accepts a bare year, a year-month or a date
 // followed by the time of day. Timestamp targets require a full ISO date.
 fn parse_date(s: &str) -> Option<i64> {
-    let mut parts = s.split(' ').next()?.split('-');
+    let date = match s.find(' ') {
+        Some(i) if i > 0 => &s[..i],
+        _ => s,
+    };
+    let mut parts = date.split('-').map(|part| part.trim_matches(|c| c <= ' '));
     let year: i16 = parts.next()?.parse().ok()?;
     let month = parts.next().unwrap_or("1").parse().ok()?;
     let day = parts.next().unwrap_or("1").parse().ok()?;
@@ -333,6 +311,61 @@ mod tests {
         assert_eq!(
             cast(&Variant::from(" True "), &DataTypes::boolean()),
             Datum::Bool(true)
+        );
+    }
+
+    #[test]
+    fn float_to_string_and_decimal_use_java_digits() {
+        // Java 11/17 Double.toString(1e23) has 23 integer digits, not 24.
+        let value = Variant::Double(1e23);
+        assert_eq!(
+            cast(&value, &DataTypes::string()),
+            Datum::from("9.999999999999999E22")
+        );
+        assert_eq!(
+            cast(&value, &DataTypes::decimal(23, 0)),
+            Datum::Decimal(
+                Decimal::from_big_decimal("99999999999999990000000".parse().unwrap(), 23, 0)
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            cast(&Variant::Float(99_999_992.0), &DataTypes::decimal(10, 2)),
+            Datum::Decimal(Decimal::from_unscaled_long(9_999_999_200, 10, 2).unwrap())
+        );
+    }
+
+    #[test]
+    fn float_string_preserves_subnormals_and_signed_zero() {
+        let target = DataTypes::string();
+        for (value, expected) in [
+            (f64::from_bits(1), "4.9E-324"),
+            (-0.0, "-0.0"),
+            (1.0e-3, "0.001"),
+            (f64::NEG_INFINITY, "-Infinity"),
+        ] {
+            assert_eq!(
+                cast(&Variant::Double(value), &target),
+                Datum::from(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn decimal_to_double_rounds_once() {
+        let value = parquet_variant::VariantDecimal8::try_new(90_071_992_547_409_930, 1).unwrap();
+        // 2^53 + 1 is exactly halfway between two doubles. The even one wins.
+        assert_eq!(
+            cast(&Variant::Decimal8(value), &DataTypes::double()),
+            Datum::from(9_007_199_254_740_992_f64)
+        );
+    }
+
+    #[test]
+    fn date_cast_trims_the_date_components_like_java() {
+        assert_eq!(
+            cast(&Variant::from(" 2024-02-29"), &DataTypes::date()),
+            Date::new(19782).into()
         );
     }
 
