@@ -85,8 +85,7 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <h3>Checkpoint Failover Tests (use FailingCountingSource)</h3>
  *
  * <p>These tests simulate real job failures by injecting exceptions and relying on Flink's
- * automatic checkpoint-based recovery. All failover tests use the default producerId (Flink Job ID)
- * to match production usage:
+ * automatic checkpoint-based recovery. These failover tests use the default producer ID:
  *
  * <ul>
  *   <li><b>Checkpoint Failover Recovery</b>: {@link #testCheckpointFailoverRecovery()} - Tests
@@ -211,7 +210,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 10;
         int recordsAfterFailure = 3;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource
         JobClient job =
                 startFailoverJob(
                         tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
@@ -254,7 +253,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 10;
         int recordsAfterFailure = 3;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource
         TableResult tableResult =
                 startFailoverSqlJob(
                         tablePath,
@@ -422,8 +421,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailurePerKey = 10;
         int recordsAfterFailurePerKey = 3;
 
-        // Start job with FailingCountingSource in multi-key mode (default producerId = Flink Job
-        // ID)
+        // Start job with FailingCountingSource in multi-key mode
         JobClient job =
                 startFailoverJob(
                         tablePath,
@@ -508,7 +506,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 2;
         int recordsAfterFailure = 5;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource
         JobClient job =
                 startFailoverJob(
                         tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
@@ -888,7 +886,7 @@ abstract class UndoRecoveryITCase {
      * Unified method to start a bounded streaming job.
      *
      * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use default (Flink Job ID)
+     * @param producerId producer ID for undo recovery, or null to use the default
      * @param savepointPath savepoint to restore from, or null
      * @param maxRecords max records to emit (per key if multiKey)
      * @param parallelism job parallelism
@@ -948,7 +946,7 @@ abstract class UndoRecoveryITCase {
      * </ol>
      *
      * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use default (Flink Job ID)
+     * @param producerId producer ID for undo recovery, or null to use the default
      * @param recordsBeforeFailure records to emit before triggering failure
      * @param recordsAfterFailure records to emit after recovery
      * @param parallelism job parallelism

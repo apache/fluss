@@ -36,15 +36,19 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.DataTypes;
 
+import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.runtime.checkpoint.OperatorSubtaskState;
+import org.apache.flink.runtime.operators.testutils.MockEnvironment;
 import org.apache.flink.runtime.state.StateInitializationContext;
 import org.apache.flink.streaming.api.operators.AbstractStreamOperator;
 import org.apache.flink.streaming.api.operators.OneInputStreamOperator;
 import org.apache.flink.streaming.runtime.streamrecord.StreamRecord;
 import org.apache.flink.streaming.util.OneInputStreamOperatorTestHarness;
 import org.junit.jupiter.api.Test;
+
+import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -68,6 +72,32 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
                     .column("value", DataTypes.BIGINT(), AggFunctions.SUM())
                     .primaryKey("id")
                     .build();
+
+    @Test
+    void testDefaultProducerOffsetsAreIsolatedByTargetTable() throws Exception {
+        AggTable first = createAggTable("multi_sink_first", 1);
+        AggTable second = createAggTable("multi_sink_second", 1);
+        UpsertResult firstWrite = upsert(first.tablePath, 1, 10L);
+        UpsertResult secondWrite = upsert(second.tablePath, 1, 20L);
+
+        JobID jobId = new JobID();
+        try (MockEnvironment firstEnv = MockEnvironment.builder().setJobID(jobId).build();
+                MockEnvironment secondEnv = MockEnvironment.builder().setJobID(jobId).build();
+                UndoOperatorHarness firstSink =
+                        new UndoOperatorHarness(createFactory(first, null), firstEnv);
+                UndoOperatorHarness secondSink =
+                        new UndoOperatorHarness(createFactory(second, null), secondEnv)) {
+            firstSink.open();
+            secondSink.open();
+
+            assertThat(lookupValue(first.tablePath, 1)).isEqualTo(10L);
+            assertThat(lookupValue(second.tablePath, 1)).isEqualTo(20L);
+            assertThat(firstSink.getBucketOffsets())
+                    .containsEntry(firstWrite.getBucket(), firstWrite.getLogEndOffset());
+            assertThat(secondSink.getBucketOffsets())
+                    .containsEntry(secondWrite.getBucket(), secondWrite.getLogEndOffset());
+        }
+    }
 
     @Test
     void testV1StateMigratesToV2OnNextCheckpoint() throws Exception {
@@ -273,7 +303,7 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
     }
 
     private UndoRecoveryOperatorFactory<InternalRow> createFactory(
-            AggTable table, String producerId) {
+            AggTable table, @Nullable String producerId) {
         return new UndoRecoveryOperatorFactory<>(
                 table.tablePath,
                 new Configuration(clientConf),
@@ -314,6 +344,12 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
         private UndoOperatorHarness(UndoRecoveryOperatorFactory<InternalRow> factory)
                 throws Exception {
             super(factory, 1, 1, 0);
+        }
+
+        private UndoOperatorHarness(
+                UndoRecoveryOperatorFactory<InternalRow> factory, MockEnvironment environment)
+                throws Exception {
+            super(factory, environment);
         }
 
         @SuppressWarnings("unchecked")
