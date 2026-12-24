@@ -213,6 +213,9 @@ When targeting sequence groups, `DELETE` compares sequence columns just like an 
   rejects it. Physical deletion leaves no tombstone or stored sequence, so a later out-of-order write can recreate
   the row.
 
+Flink SQL `DELETE` statements follow the same rule: without `remove-record-on-delete`, matching rows retain
+their keys and sequence values, with protected columns cleared to `NULL` rather than the rows being removed.
+
 <Tabs>
 <TabItem value="flink-sql" label="Flink SQL" default>
 

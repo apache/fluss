@@ -31,6 +31,7 @@ import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
@@ -435,6 +436,7 @@ class MultiTableWriterImpl implements MultiTableWriter {
         final KvFormat kvFormat;
         final WriteFormat kvWriteFormat;
         final RowEncoder kvRowEncoder;
+        @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
 
         PrimaryTableWriteState(TablePath tablePath, TableInfo tableInfo) {
             super(tablePath, tableInfo);
@@ -455,6 +457,8 @@ class MultiTableWriterImpl implements MultiTableWriter {
             this.kvFormat = tableInfo.getTableConfig().getKvFormat();
             this.kvWriteFormat = WriteFormat.fromKvFormat(this.kvFormat);
             this.kvRowEncoder = RowEncoder.create(this.kvFormat, rowType);
+            this.conditionalDeleteRowEncoder =
+                    ConditionalDeleteRowEncoder.create(tableInfo.getSchema(), this.kvFormat, null);
         }
 
         @Override
@@ -489,6 +493,18 @@ class MultiTableWriterImpl implements MultiTableWriter {
 
         WriteRecord buildDeleteRecord(InternalRow row) {
             byte[] key = primaryKeyEncoder.encodeKey(row);
+            if (conditionalDeleteRowEncoder != null) {
+                return WriteRecord.forMutation(
+                        MutationType.DELETE,
+                        tableInfo,
+                        getPhysicalPath(row),
+                        conditionalDeleteRowEncoder.encode(row),
+                        key,
+                        encodeBucketKey(row, key),
+                        kvWriteFormat,
+                        null /*targetColumns*/,
+                        MergeMode.DEFAULT);
+            }
             return WriteRecord.forDelete(
                     tableInfo,
                     getPhysicalPath(row),

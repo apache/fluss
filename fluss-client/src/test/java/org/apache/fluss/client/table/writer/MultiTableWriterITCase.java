@@ -64,6 +64,7 @@ import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
+import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -282,6 +283,48 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
         try (Table table = conn.getTable(tp)) {
             Lookuper lookuper = table.newLookup().createLookuper();
             assertThat(lookupRow(lookuper, row(1))).isNull();
+        }
+    }
+
+    @Test
+    void testSequenceGroupConditionalDeletes() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "mt_conditional_delete");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ts", DataTypes.INT())
+                        .column("v", DataTypes.INT())
+                        .column("ts2", DataTypes.INT())
+                        .column("v2", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup("ts", "v")
+                        .sequenceGroup(
+                                Collections.singletonList("ts2"),
+                                Collections.singletonList("v2"),
+                                true)
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder().schema(schema).distributedBy(1).build();
+        waitAllReplicasReady(createTable(path, descriptor, false), 1);
+        int sid = currentSchemaId(path);
+        try (Table table = conn.getTable(path);
+                MultiTableWriter writer =
+                        conn.getMultiTable().newMultiTableWrite().createWriter()) {
+            Lookuper lookup = table.newLookup().createLookuper();
+            writer.write(MultiTableWriteRecord.forUpsert(path, row(1, 10, 42, 20, 7), sid)).get();
+            writer.write(MultiTableWriteRecord.forDelete(path, row(1, 9, null, 19, null), sid))
+                    .get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 10, 42, 20, 7));
+            writer.write(MultiTableWriteRecord.forDelete(path, row(1, 11, null, 19, null), sid))
+                    .get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 11, null, 20, 7));
+            writer.write(MultiTableWriteRecord.forDelete(path, row(1, 9, null, 21, null), sid))
+                    .get();
+            assertThat(lookupRow(lookup, row(1))).isNull();
         }
     }
 

@@ -30,7 +30,11 @@ public class CompactedRowDecoder implements RowDecoder {
 
     public CompactedRowDecoder(DataType[] fieldDataTypes) {
         this.fieldDataTypes = fieldDataTypes;
-        this.deserializer = new CompactedRowDeserializer(fieldDataTypes);
+        DataType[] nullableFieldTypes = new DataType[fieldDataTypes.length];
+        for (int i = 0; i < fieldDataTypes.length; i++) {
+            nullableFieldTypes[i] = fieldDataTypes[i].copy(true);
+        }
+        this.deserializer = new CompactedRowDeserializer(nullableFieldTypes);
     }
 
     @Override

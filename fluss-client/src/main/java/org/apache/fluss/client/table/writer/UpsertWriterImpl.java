@@ -63,7 +63,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     /** Whether this table supports retract (only AGGREGATION merge engine). */
     private final boolean supportsRetract;
 
-    private final boolean conditionalDeleteEnabled;
+    @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
     private volatile boolean emitMutationType;
 
     UpsertWriterImpl(
@@ -93,9 +93,11 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
 
         this.tableInfo = tableInfo;
         this.mergeMode = mergeMode;
-        this.conditionalDeleteEnabled =
+        this.conditionalDeleteRowEncoder =
                 mergeMode == MergeMode.DEFAULT
-                        && targetsAnySequenceGroup(tableInfo.getSchema(), targetColumns);
+                        ? ConditionalDeleteRowEncoder.create(
+                                tableInfo.getSchema(), kvFormat, targetColumns)
+                        : null;
         this.supportsRetract =
                 tableInfo
                         .getTableConfig()
@@ -105,23 +107,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     }
 
     boolean isConditionalDeleteEnabled() {
-        return conditionalDeleteEnabled;
-    }
-
-    private static boolean targetsAnySequenceGroup(Schema schema, @Nullable int[] targetColumns) {
-        if (targetColumns == null) {
-            return !schema.getSequenceGroups().isEmpty();
-        }
-        for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
-            int firstSequence =
-                    schema.getRowType().getFieldIndex(group.getSequenceColumnNames().get(0));
-            for (int target : targetColumns) {
-                if (target == firstSequence) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return conditionalDeleteRowEncoder != null;
     }
 
     private static void sanityCheck(Schema schema, @Nullable int[] targetColumns) {
@@ -244,12 +230,14 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =
-                (conditionalDeleteEnabled || emitMutationType)
+                (isConditionalDeleteEnabled() || emitMutationType)
                         ? WriteRecord.forMutation(
                                 MutationType.DELETE,
                                 tableInfo,
                                 getPhysicalPath(row),
-                                conditionalDeleteEnabled ? encodeRow(row) : null,
+                                conditionalDeleteRowEncoder != null
+                                        ? conditionalDeleteRowEncoder.encode(row)
+                                        : null,
                                 key,
                                 bucketKey,
                                 writeFormat,
@@ -263,7 +251,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 writeFormat,
                                 targetColumns,
                                 mergeMode);
-        if (conditionalDeleteEnabled) {
+        if (isConditionalDeleteEnabled()) {
             emitMutationType = true;
         }
         return sendWithResult(record, DeleteResult::new);

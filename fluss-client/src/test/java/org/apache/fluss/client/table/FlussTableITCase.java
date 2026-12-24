@@ -75,6 +75,7 @@ import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
@@ -1196,6 +1197,37 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .isInstanceOf(IllegalArgumentException.class)
                         .hasMessageContaining("sequence group");
             }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = KvFormat.class,
+            names = {"COMPACTED", "INDEXED"})
+    void testSparseConditionalDelete(KvFormat format) throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("other", DataTypes.INT().copy(false))
+                        .column("ts", DataTypes.INT().copy(false))
+                        .column("v", DataTypes.INT())
+                        .primaryKey("id")
+                        .sequenceGroup("ts", "v")
+                        .build();
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder().schema(schema).kvFormat(format).distributedBy(1).build(),
+                false);
+        try (Table table = conn.getTable(data1TablePathPk)) {
+            UpsertWriter writer = table.newUpsert().createWriter();
+            writer.upsert(row(1, 7, 10, 42)).get();
+            writer.delete(row(1, null, 11, null)).get();
+            assertThatRow(lookupRow(table.newLookup().createLookuper(), row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 7, 11, null));
+            assertThatThrownBy(() -> writer.delete(row(1, null, null, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Sequence column 'ts' must not be null.");
         }
     }
 
