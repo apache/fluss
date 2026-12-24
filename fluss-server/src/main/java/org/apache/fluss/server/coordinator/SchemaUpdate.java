@@ -18,10 +18,10 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.exception.InvalidAlterTableException;
-import org.apache.fluss.metadata.ColumnPath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.Schema.Column;
 import org.apache.fluss.metadata.TableChange;
+import org.apache.fluss.metadata.TableChange.ColumnChange;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
@@ -95,35 +95,40 @@ public final class SchemaUpdate {
     }
 
     private Schema apply(List<TableChange> changes) {
+        validateChangeCombination(changes);
         for (TableChange change : changes) {
-            apply(columns, pathOf(change), 0, change);
+            if (!(change instanceof ColumnChange)) {
+                throw new InvalidAlterTableException("Unsupported schema change: " + change);
+            }
+            apply(columns, (ColumnChange) change, 0);
         }
         return initialSchema.copyWithColumns(columns, highestFieldId.get());
     }
 
-    private static List<String> pathOf(TableChange change) {
-        if (change instanceof TableChange.AddColumn) {
-            TableChange.AddColumn add = (TableChange.AddColumn) change;
-            List<String> path = new ArrayList<>(add.getParentPath());
-            // The existing ADD API accepts a literal name, including dots.
-            path.add(add.getName());
-            return path;
-        } else if (change instanceof TableChange.DropColumn) {
-            return ColumnPath.parse(((TableChange.DropColumn) change).getName());
-        } else if (change instanceof TableChange.RenameColumn) {
-            return ColumnPath.parse(((TableChange.RenameColumn) change).getOldColumnName());
-        } else if (change instanceof TableChange.ModifyColumn) {
-            return ColumnPath.parse(((TableChange.ModifyColumn) change).getName());
+    private static void validateChangeCombination(List<TableChange> changes) {
+        if (changes.size() < 2) {
+            return;
         }
-        throw new InvalidAlterTableException("Unsupported schema change: " + change);
+        long additions = changes.stream().filter(TableChange.AddColumn.class::isInstance).count();
+        if (additions > 0 && additions != changes.size()) {
+            throw new InvalidAlterTableException(
+                    "ADD COLUMN cannot be combined with other types of schema changes.");
+        }
+        if (changes.stream().anyMatch(TableChange.DropColumn.class::isInstance)
+                && changes.stream().anyMatch(TableChange.RenameColumn.class::isInstance)) {
+            throw new InvalidAlterTableException(
+                    "DROP COLUMN and RENAME COLUMN cannot be combined in one ALTER TABLE.");
+        }
     }
 
-    private void apply(List<Column> siblings, List<String> path, int depth, TableChange change) {
-        String name = path.get(depth);
-        if (depth == path.size() - 1 && change instanceof TableChange.AddColumn) {
+    private void apply(List<Column> siblings, ColumnChange change, int depth) {
+        List<String> parentPath = change.getParentPath();
+        boolean atLeaf = depth == parentPath.size();
+        if (atLeaf && change instanceof TableChange.AddColumn) {
             add(siblings, (TableChange.AddColumn) change);
             return;
         }
+        String name = atLeaf ? change.getName() : parentPath.get(depth);
         if (depth == 0 && protectedColumns.contains(name)) {
             throw new InvalidAlterTableException("Cannot alter protected column '" + name + "'.");
         }
@@ -132,8 +137,8 @@ public final class SchemaUpdate {
         if (column.getAggFunction().isPresent()) {
             throw new InvalidAlterTableException("Cannot alter aggregation column '" + name + "'.");
         }
-        if (depth < path.size() - 1) {
-            siblings.set(index, applyNestedChange(column, path, depth, change));
+        if (!atLeaf) {
+            siblings.set(index, applyNestedChange(column, change, depth));
         } else if (change instanceof TableChange.DropColumn) {
             if (!column.getDataType().isNullable() || siblings.size() == 1) {
                 throw new InvalidAlterTableException(
@@ -174,11 +179,13 @@ public final class SchemaUpdate {
         }
     }
 
-    private Column applyNestedChange(
-            Column column, List<String> path, int depth, TableChange change) {
+    private Column applyNestedChange(Column column, ColumnChange change, int depth) {
         if (!(column.getDataType() instanceof RowType)) {
             throw new InvalidAlterTableException(
-                    "Expected a ROW at '" + column.getName() + "' in column path " + path);
+                    "Expected a ROW at '"
+                            + column.getName()
+                            + "' in parent path "
+                            + change.getParentPath());
         }
         RowType row = (RowType) column.getDataType();
         List<Column> children = new ArrayList<>();
@@ -190,7 +197,7 @@ public final class SchemaUpdate {
                             field.getDescription().orElse(null),
                             field.getFieldId()));
         }
-        apply(children, path, depth + 1, change);
+        apply(children, change, depth + 1);
         List<DataField> fields = new ArrayList<>();
         for (Column child : children) {
             fields.add(

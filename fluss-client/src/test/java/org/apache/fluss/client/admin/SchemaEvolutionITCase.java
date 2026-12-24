@@ -97,28 +97,35 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
                 Schema.newBuilder()
                         .column("p", DataTypes.ROW(DataTypes.FIELD("a", DataTypes.INT())))
                         .build());
+        List<String> parentPath = Collections.singletonList("p");
         TableChange add =
                 TableChange.AddColumn.nested(
-                        Collections.singletonList("p"),
-                        "b",
-                        DataTypes.INT(),
-                        null,
-                        TableChange.ColumnPosition.last());
+                        parentPath, "b", DataTypes.INT(), null, TableChange.ColumnPosition.last());
+        TableChange rename = TableChange.RenameColumn.nested(parentPath, "b", "amount");
+        TableChange widen =
+                TableChange.ModifyColumn.nested(
+                        parentPath, "amount", DataTypes.BIGINT(), null, null);
+        TableChange drop = TableChange.DropColumn.nested(parentPath, "a");
         SchemaInfo original = admin.getTableSchema(path).get();
-        // The existing request cannot carry the parent path. Never append b at the top level.
-        assertThatThrownBy(
-                        () -> admin.alterTable(path, Collections.singletonList(add), false).get())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("nested columns");
+        // The existing request cannot carry a parent path. Never send just the leaf name.
+        for (TableChange change : Arrays.asList(add, drop, rename, widen)) {
+            assertThatThrownBy(
+                            () ->
+                                    admin.alterTable(path, Collections.singletonList(change), false)
+                                            .get())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("nested columns");
+        }
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
 
-        assertThatThrownBy(() -> alterAndWait(add, TableChange.dropColumn("p.missing")))
-                .isInstanceOf(InvalidAlterTableException.class);
+        assertThatThrownBy(() -> alterAndWait(add, drop))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("ADD COLUMN");
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
 
         TableChange insert =
                 TableChange.AddColumn.nested(
-                        Collections.singletonList("p"),
+                        parentPath,
                         "x",
                         DataTypes.INT(),
                         null,
@@ -127,10 +134,7 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
         RowType row = (RowType) added.getColumn("p").getDataType();
         assertThat(row.getFieldNames()).containsExactly("a", "x", "b");
         assertThat(row.getFields()).extracting(DataField::getFieldId).containsExactly(1, 3, 2);
-        Schema evolved =
-                alterAndWait(
-                        TableChange.renameColumn("p.b", "amount"),
-                        TableChange.modifyColumn("p.amount", DataTypes.BIGINT(), null, null));
+        Schema evolved = alterAndWait(rename, widen);
         RowType updated = (RowType) evolved.getColumn("p").getDataType();
         assertThat(updated.getFieldNames()).containsExactly("a", "x", "amount");
         assertThat(updated.getFields()).extracting(DataField::getFieldId).containsExactly(1, 3, 2);

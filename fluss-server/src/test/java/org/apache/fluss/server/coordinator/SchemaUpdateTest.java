@@ -32,10 +32,12 @@ import org.apache.fluss.types.RowType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 import static org.apache.fluss.metadata.TableChange.ColumnPosition.after;
 import static org.apache.fluss.metadata.TableChange.ColumnPosition.last;
@@ -84,6 +86,70 @@ class SchemaUpdateTest {
         assertThat(initial.getColumnNames()).containsExactly("id", "b", "c");
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testChangeCombinations(boolean lakeEnabled) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("a", DataTypes.INT())
+                        .column(
+                                "p",
+                                DataTypes.ROW(
+                                        DataTypes.FIELD("x", DataTypes.INT()),
+                                        DataTypes.FIELD("y", DataTypes.INT())))
+                        .build();
+        TableDescriptor table =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, lakeEnabled)
+                        .build();
+        List<String> parentPath = Collections.singletonList("p");
+        TableChange add = addColumn("b", DataTypes.INT(), null, last());
+        TableChange insert = addColumn("c", DataTypes.INT(), null, after("b"));
+        TableChange drop = TableChange.DropColumn.nested(parentPath, "x");
+        TableChange rename = renameColumn("a", "amount");
+        TableChange widen =
+                TableChange.ModifyColumn.nested(parentPath, "y", DataTypes.BIGINT(), null, null);
+
+        assertThat(apply(table, add, insert).getColumnNames()).containsExactly("a", "p", "b", "c");
+        assertThatThrownBy(() -> apply(table, insert, add))
+                .isInstanceOf(InvalidAlterTableException.class);
+        for (TableChange other : Arrays.asList(drop, rename, widen)) {
+            assertInvalidCombination(table, add, other);
+        }
+        assertInvalidCombination(table, drop, rename);
+        assertThatThrownBy(() -> apply(table, drop, widen, rename))
+                .isInstanceOf(InvalidAlterTableException.class);
+
+        Schema dropped = apply(table, drop, widen);
+        RowType row = (RowType) dropped.getColumn("p").getDataType();
+        assertThat(row.getFieldNames()).containsExactly("y");
+        assertThat(row.getField("y").getType()).isEqualTo(DataTypes.BIGINT());
+        assertThat(apply(table, widen, rename).getColumnNames()).containsExactly("amount", "p");
+    }
+
+    @Test
+    void testDottedColumnNameIsLiteral() {
+        Schema initial =
+                Schema.newBuilder()
+                        .column("p", DataTypes.ROW(DataTypes.FIELD("b", DataTypes.INT())))
+                        .column("p.b", DataTypes.INT())
+                        .build();
+        Schema evolved =
+                apply(
+                        initial,
+                        renameColumn("p.b", "p.c"),
+                        modifyColumn("p.c", DataTypes.BIGINT(), null, null));
+        assertThat(evolved.getColumn("p.c").getColumnId()).isEqualTo(2);
+        assertThat(evolved.getColumn("p.c").getDataType()).isEqualTo(DataTypes.BIGINT());
+        Schema dropped = apply(evolved, dropColumn("p.c"));
+        assertThat(dropped.getColumnNames()).containsExactly("p");
+        RowType row = (RowType) dropped.getColumn("p").getDataType();
+        assertThat(row.getField("b").getFieldId()).isEqualTo(1);
+        assertThat(row.getField("b").getType()).isEqualTo(DataTypes.INT());
+    }
+
     @Test
     void testNestedChangesAndIdAllocationAcrossJsonRoundTrip() {
         Schema initial =
@@ -96,11 +162,13 @@ class SchemaUpdateTest {
                                         .copy(false))
                         .column("p.b", DataTypes.INT())
                         .build();
+        List<String> parentPath = Collections.singletonList("p");
         Schema evolved =
                 apply(
                         initial,
-                        renameColumn("p.a", "amount"),
-                        modifyColumn("p.amount", DataTypes.BIGINT(), null, null));
+                        TableChange.RenameColumn.nested(parentPath, "a", "amount"),
+                        TableChange.ModifyColumn.nested(
+                                parentPath, "amount", DataTypes.BIGINT(), null, null));
         assertThat(evolved.getColumn("p").getColumnId()).isEqualTo(0);
         RowType row = (RowType) evolved.getColumn("p").getDataType();
         assertThat(row.isNullable()).isFalse();
@@ -109,24 +177,27 @@ class SchemaUpdateTest {
         assertThat(row.getField("amount").getType()).isEqualTo(DataTypes.BIGINT());
         assertThat(row.getField("b").getFieldId()).isEqualTo(2);
 
-        Schema dropped = apply(evolved, dropColumn("`p.b`"));
+        Schema dropped = apply(evolved, dropColumn("p.b"));
+        assertThat(dropped.getColumnNames()).containsExactly("p");
         assertThat(dropped.getHighestFieldId()).isEqualTo(3);
         Schema restored = Schema.fromJsonBytes(dropped.toJsonBytes());
         Schema nested =
                 apply(
                         restored,
                         TableChange.AddColumn.nested(
-                                Collections.singletonList("p"),
+                                parentPath,
                                 "x",
                                 DataTypes.ROW(DataTypes.FIELD("n", DataTypes.INT())),
                                 null,
                                 after("amount")));
-        RowType parent = (RowType) nested.getColumn("p").getDataType();
+        Schema renamed =
+                apply(nested, TableChange.RenameColumn.nested(Arrays.asList("p", "x"), "n", "n.v"));
+        RowType parent = (RowType) renamed.getColumn("p").getDataType();
         assertThat(parent.getFieldNames()).containsExactly("amount", "x", "b");
         assertThat(parent.getField("x").getFieldId()).isEqualTo(4);
-        assertThat(((RowType) parent.getField("x").getType()).getField("n").getFieldId())
+        assertThat(((RowType) parent.getField("x").getType()).getField("n.v").getFieldId())
                 .isEqualTo(5);
-        Schema removed = apply(nested, dropColumn("p.x"));
+        Schema removed = apply(renamed, TableChange.DropColumn.nested(parentPath, "x"));
         Schema readded = apply(removed, addColumn("p.x", DataTypes.STRING(), null, last()));
         assertThat(readded.getColumn("p.x").getColumnId()).isEqualTo(6);
         assertThat(((RowType) readded.getColumn("p").getDataType()).getField("b").getFieldId())
@@ -259,9 +330,10 @@ class SchemaUpdateTest {
         assertInvalid(initial, addColumn("x", DataTypes.INT(), null, after("unknown")));
         assertInvalid(
                 initial, addColumn("x", DataTypes.INT(), null, TableChange.ColumnPosition.first()));
-        assertInvalid(initial, dropColumn("array.b"));
-        assertInvalid(initial, dropColumn("a..b"));
-        assertInvalid(initial, dropColumn("`a"));
+        assertInvalid(
+                initial, TableChange.DropColumn.nested(Collections.singletonList("array"), "b"));
+        assertInvalid(
+                initial, TableChange.DropColumn.nested(Collections.singletonList("missing"), "b"));
         assertInvalid(initial, renameColumn("a", "n"), dropColumn("a"));
         assertInvalid(
                 initial,
@@ -287,6 +359,14 @@ class SchemaUpdateTest {
         TableInfo table =
                 TableInfo.of(TablePath.of("db", "orders"), 1L, 1, descriptor, "/data", 0, 0);
         return SchemaUpdate.applySchemaChanges(table, Arrays.asList(changes));
+    }
+
+    private static void assertInvalidCombination(
+            TableDescriptor table, TableChange first, TableChange second) {
+        assertThatThrownBy(() -> apply(table, first, second))
+                .isInstanceOf(InvalidAlterTableException.class);
+        assertThatThrownBy(() -> apply(table, second, first))
+                .isInstanceOf(InvalidAlterTableException.class);
     }
 
     private static Schema apply(Schema schema, TableChange... changes) {
