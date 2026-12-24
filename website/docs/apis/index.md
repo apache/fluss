@@ -1,22 +1,37 @@
 ---
 sidebar_position: 1
-title: Introduction
+title: Fluss client SDKs
 ---
 
-# Introduction
+# Fluss client SDKs
 
-[Apache Fluss](https://fluss.apache.org/) is a streaming storage system built for real-time analytics, serving as the real-time data layer for Lakehouse architectures.
+Choose your language to connect to a [local cluster](../install-deploy/deploying-local-cluster.md),
+create a table, write a row and read it back. The examples use `127.0.0.1:9123`.
+For another cluster, use its bootstrap address and authentication settings.
 
-This documentation covers the **Fluss client libraries** for [Java](./java/index.md), Rust, Python, and C++, which are developed in the [Apache Fluss](https://github.com/apache/fluss) repository. These clients allow you to:
+| Client | Install | First example | Reference |
+| --- | --- | --- | --- |
+| Java | [Maven](./java/index.md#dependency) | [Connect](./java/index.md#initialization) | [Table API](./java/index.md#table-api) |
+| Rust | [Cargo](./rust/installation.md) | [Write and read](./rust/example/index.md) | [Rust API](./rust/api-reference.md) |
+| Python | [pip](./python/installation.md) | [Write and read](./python/example/index.md) | [Python API](./python/api-reference.md) |
+| C++ | [CMake](./cpp/installation.md) | [Write and read](./cpp/example/index.md) | [C++ API](./cpp/api-reference.md) |
 
-- **Create and manage** databases, tables, and partitions
-- **Write** data to log tables (append-only) and primary key tables (upsert/delete)
-- **Read** data via log scanning and key lookups
-- **Integrate** with the broader Fluss ecosystem including lakehouse snapshots
+For the Rust-based Elixir binding, see the [Elixir quickstart](https://github.com/apache/fluss/blob/main/fluss-rust/bindings/elixir/README.md#quick-start).
 
-## Prerequisites
+Compare supported types and operations in the [client support matrix](./client-support-matrix.md).
 
-You need a running Fluss cluster to use any of the client libraries. See the [Deploying a Local Cluster](https://fluss.apache.org/docs/install-deploy/deploying-local-cluster/) guide to get started.
+## Choose a read pattern
+
+Use a log scanner for continuous reads and lookups for the current value of a key.
+For a bounded read, check what defines the end: a primary-key snapshot, a range of log
+offsets or the latest offsets when the read starts.
+
+| Task | Java | Rust | Python | C++ |
+| --- | --- | --- | --- | --- |
+| Stream log records | [Scanner](./java/index.md#scanner) | [Log tables](./rust/example/log-tables.md) | [Continuous polling](./python/example/log-tables.md#continuous-polling) | [Log tables](./cpp/example/log-tables.md) |
+| Look up a primary key | [Lookup](./java/index.md#lookup) | [Lookup](./rust/example/primary-key-tables.md#looking-up-records) | [Primary key tables](./python/example/primary-key-tables.md) | [Primary key tables](./cpp/example/primary-key-tables.md) |
+| Read a bounded result | [Batch scan](./java/index.md#batch-scan--full-primary-key-table) | [Log reader](./rust/example/log-tables.md#reading-a-bounded-range) | [Arrow or pandas](./python/example/log-tables.md#batch-read-one-shot) | [Log reader](./cpp/example/log-tables.md#bounded-arrow-recordbatch-reading) |
+| Resume after a restart | [Consumer groups](./java/index.md#consumer-group-configuration) | [Consumer groups](./rust/example/consumer-groups.md) | [Save progress per bucket](./python/example/log-tables.md#saving-progress-per-bucket) | [Consumer groups](./cpp/example/consumer-groups.md) |
 
 ## Key Concepts
 
@@ -28,15 +43,10 @@ You need a running Fluss cluster to use any of the client libraries. See the [De
 
 ## Client Overview
 
-|                        | Rust                                                       | Python                   | C++                                            |
-|------------------------|------------------------------------------------------------|--------------------------|------------------------------------------------|
-| **Package**            | [fluss-rs](https://crates.io/crates/fluss-rs) on crates.io | Build from source (PyO3) | Build from source (CMake)                      |
-| **Async runtime**      | Tokio                                                      | asyncio                  | Synchronous (Tokio runtime managed internally) |
-| **Data format**        | Arrow RecordBatch / GenericRow                             | PyArrow / Pandas / dict  | Arrow RecordBatch / GenericRow                 |
-| **Log tables**         | Read + Write                                               | Read + Write             | Read + Write                                   |
-| **Primary key tables** | Upsert + Delete + Lookup                                   | Upsert + Delete + Lookup | Upsert + Delete + Lookup                       |
-| **Partitioned tables** | Read + Write                                               | Read + Write             | Read + Write                                   |
+Java provides [blocking and asynchronous operations](./java/index.md#working-operations).
+Rust uses Tokio, Python uses asyncio, and C++ manages its own Tokio runtime.
 
-## How This Guide Is Organised
-
-These guides walk through installation, configuration, and working with each table type. Code examples for Rust, Python, and C++ are shown side by side; the Java client has its own comprehensive guide.
+To resume a consumer group later, commit the **next** offset for each bucket.
+[Java](./java/index.md#consumer-group-configuration) and [Rust](./rust/api-reference.md#consumer-offsets) support
+periodic commits. Rust enables them by default; [C++](./cpp/api-reference.md#consumer-offset-management)
+defaults to manual commits. Assign each bucket to one active reader when managing subscriptions yourself.

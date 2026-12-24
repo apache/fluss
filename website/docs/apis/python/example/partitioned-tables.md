@@ -53,30 +53,45 @@ await writer.flush()
 
 ## Reading
 
-Use `subscribe_partition()` or `subscribe_partition_buckets()` instead of `subscribe()`:
+A change to `bucket.num` affects new partitions. Use each partition's own bucket
+count to read all of its buckets, including those created with an older setting.
 
 ```python
+partition_infos = await admin.list_partition_infos(table_path)
 scanner = await table.new_scan().create_record_batch_log_scanner()
-
-# Subscribe to individual partitions
-for p in partition_infos:
-    scanner.subscribe_partition(partition_id=p.partition_id, bucket_id=0, start_offset=fluss.EARLIEST_OFFSET)
-
-# Or batch-subscribe
-scanner.subscribe_partition_buckets({
-    (p.partition_id, 0): fluss.EARLIEST_OFFSET for p in partition_infos
-})
-
-print(await scanner.to_pandas())
+starts = {
+    (p.partition_id, bucket): fluss.EARLIEST_OFFSET
+    for p in partition_infos
+    for bucket in range(p.bucket_count)
+}
+if starts:
+    scanner.subscribe_partition_buckets(starts)
+    print(await scanner.to_pandas())
 ```
 
 ### Unsubscribing
 
-To stop consuming from a specific partition bucket, use `unsubscribe_partition()`:
+The one-shot `to_pandas()` call above removes completed subscriptions. To stop
+reading one partition bucket while keeping the others active, start a continuous
+scan with the same `starts` mapping. This example unsubscribes one pair after the
+first nonempty poll.
 
 ```python
-scanner.unsubscribe_partition(partition_id=partition_infos[0].partition_id, bucket_id=0)
+if starts:
+    scanner = await table.new_scan().create_record_batch_log_scanner()
+    scanner.subscribe_partition_buckets(starts)
+    partition_id, bucket_id = next(iter(starts))
+    while True:
+        batch = await scanner.poll_arrow(timeout_ms=5000)
+        if batch.num_rows:
+            print(batch)
+            scanner.unsubscribe_partition(partition_id, bucket_id)
+            break
 ```
+
+Continue polling the same scanner for any remaining buckets. To subscribe to just
+one pair on a fresh scanner, use
+`scanner.subscribe_partition(partition_id, bucket_id, fluss.EARLIEST_OFFSET)`.
 
 ## Partitioned Primary Key Tables
 

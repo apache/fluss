@@ -90,7 +90,7 @@ Extract the source release archive and verify that:
 
 ## Verifying the clients (Rust / Python / C++)
 
-The Rust, Python, and C++ clients ship in the same source release under `fluss-rust/`. Build them from the extracted source archive — you need **Rust** (see `fluss-rust/rust-toolchain.toml` for the expected version), plus **protobuf** and, for the Python binding, **Python 3.9+**:
+The Rust, Python, and C++ clients ship in the same source release under `fluss-rust/`. Build them from the extracted source archive — you need **Rust** (see `fluss-rust/rust-toolchain.toml` for the expected version), and **Python 3.9+** for the Python binding. The Rust client ships with generated protocol types:
 
 ```bash
 cd fluss-rust
@@ -99,11 +99,27 @@ cargo build --workspace --release
 
 Per-language verification:
 
-- **Rust:** build from the source release (above), or depend on the RC tag in a throwaway project (`fluss-rs = { git = "https://github.com/apache/fluss", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`), then write a few test cases (connect, create table, read/write). Installation: https://fluss.apache.org/docs/apis/rust/installation/
+- **Rust:** build from the source release (above), or depend on the RC tag in a throwaway project (`fluss-rs = { git = "https://github.com/apache/fluss", tag = "v${RELEASE_VERSION}-rc${RC_NUM}" }`), then connect, create a table and check the write acknowledgment before reading back the data. Installation: https://fluss.apache.org/docs/apis/rust/installation/
 - **Python:** for an RC, install from **TestPyPI** (`pip install -i https://test.pypi.org/simple/ pyfluss==${RELEASE_VERSION}`) and write test cases. Installation: https://fluss.apache.org/docs/apis/python/installation/
 - **C++:** build and link the C++ client from `fluss-rust/bindings/cpp/`, then verify. Installation: https://fluss.apache.org/docs/apis/cpp/installation/
 
 The Rust workspace's dependency licenses are checked with [cargo-deny](https://embarkstudios.github.io/cargo-deny/); the release manager regenerates the dependency audit before the release.
+
+### Check LICENSE and NOTICE in client packages
+
+From `fluss-rust/`, run `cargo package --locked -p fluss-rs` to create the Rust crate in
+`target/package/`. Put one Python wheel and the source distribution (sdist) from TestPyPI
+in the same directory as the crate and run these commands there:
+
+```shell
+unzip -Z1 pyfluss-*.whl | grep -E '\.dist-info/licenses/(LICENSE|NOTICE)(-bin)?$'
+tar -tzf pyfluss-*.tar.gz | grep -E '^[^/]+/(LICENSE|NOTICE)(-bin)?$'
+tar -tzf fluss-rs-*.crate | grep -E '^[^/]+/(LICENSE|NOTICE|DEPENDENCIES\.rust\.tsv)$'
+```
+
+Both Python packages should list `LICENSE`, `NOTICE`, `LICENSE-bin` and `NOTICE-bin`.
+The Rust crate should list `LICENSE`, `NOTICE` and `DEPENDENCIES.rust.tsv`.
+For C++, check `LICENSE` and `NOTICE` at the root of the Fluss source archive.
 
 ## Verifying the Gateway distribution
 

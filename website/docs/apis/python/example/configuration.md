@@ -25,6 +25,22 @@ Configuration options can be set either via dict keys in the `Config()` construc
 
 See the [`Config`](../api-reference.md#config) section in the API Reference for the full list of options, their config keys, and descriptions.
 
+## Writer Buffer and Retries
+
+To limit how long a write can wait for buffer space, set these fields before opening
+the connection. This example allows 128 MiB of buffered writes and waits up to two
+seconds for space. The timeout does not bound the wait for a server acknowledgment.
+
+```python
+config.writer_buffer_memory_size = 128 * 1024 * 1024
+config.writer_buffer_wait_timeout_ms = 2000
+```
+
+Idempotent writes are enabled by default. Keep `writer_acks` at `"all"` or `"-1"`,
+`writer_retries` positive and `writer_max_inflight_requests_per_bucket` between 1 and 5.
+Retries of the same batch are deduplicated. Submitting the same row twice is still
+two writes.
+
 ## SASL Authentication
 
 To connect to a Fluss cluster with SASL/PLAIN authentication enabled:

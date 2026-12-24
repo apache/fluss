@@ -35,10 +35,14 @@ fluss::GenericRow row;
 row.SetInt32(0, 1);           // event_id
 row.SetString(1, "user_login");  // event_type
 row.SetInt64(2, 1704067200000L); // timestamp
-writer.Append(row);
-
-writer.Flush();
+fluss::WriteResult pending;
+Check(writer.Append(row, pending));
+Check(pending.Wait());
 ```
+
+[`Check`](./index.md) stops on failure. To batch writes, submit several before
+waiting or use [callbacks](../api-reference.md#writecallback). A successful
+`Flush()` alone does not tell you which writes failed.
 
 ## Reading from Log Tables
 
@@ -48,7 +52,7 @@ table.NewScan().CreateLogScanner(scanner);
 
 auto info = table.GetTableInfo();
 for (int b = 0; b < info.num_buckets; ++b) {
-    scanner.Subscribe(b, 0);
+    scanner.Subscribe(b, fluss::EARLIEST_OFFSET);
 }
 
 fluss::ScanRecords records;
@@ -62,8 +66,9 @@ for (const auto& rec : records) {
 }
 
 // Or per-bucket access
-for (const auto& bucket : records.Buckets()) {
-    auto view = records.Records(bucket);
+for (size_t i = 0; i < records.BucketCount(); ++i) {
+    auto view = records.BucketAt(i);
+    const auto& bucket = view.Bucket();
     std::cout << "Bucket " << bucket.bucket_id << ": "
               << view.Size() << " records" << std::endl;
     for (const auto& rec : view) {
@@ -74,12 +79,12 @@ for (const auto& bucket : records.Buckets()) {
 }
 ```
 
-**Continuous polling:**
+**Continuous polling:** An empty poll does not end the stream.
 
 ```cpp
 while (running) {
     fluss::ScanRecords records;
-    scanner.Poll(1000, records);
+    Check(scanner.Poll(1000, records));
     for (const auto& rec : records) {
         process(rec);
     }
@@ -94,7 +99,7 @@ while (running) {
 std::vector<fluss::ScanRecord> all_records;
 while (all_records.size() < 1000) {
     fluss::ScanRecords records;
-    scanner.Poll(1000, records);
+    Check(scanner.Poll(1000, records));
     for (const auto& rec : records) {
         all_records.push_back(rec);  // ref-counted, no data copy
     }
@@ -102,20 +107,22 @@ while (all_records.size() < 1000) {
 // all_records is valid — each record keeps its data alive
 ```
 
-**Batch subscribe:**
+**Batch subscribe:** To start all buckets at their earliest retained offsets in one
+call, replace the subscription loop above with:
 
 ```cpp
 std::vector<fluss::BucketSubscription> subscriptions;
-subscriptions.push_back({0, 0});    // bucket 0, offset 0
-subscriptions.push_back({1, 100});  // bucket 1, offset 100
-scanner.Subscribe(subscriptions);
+for (int32_t b = 0; b < info.num_buckets; ++b) {
+    subscriptions.push_back({b, fluss::EARLIEST_OFFSET});
+}
+Check(scanner.Subscribe(subscriptions));
 ```
 
 **Unsubscribe from a bucket:**
 
 ```cpp
-// Stop receiving records from bucket 1
-scanner.Unsubscribe(1);
+// Stop receiving records from bucket 0
+Check(scanner.Unsubscribe(0));
 ```
 
 **Arrow RecordBatch polling (high performance):**
@@ -127,7 +134,7 @@ fluss::RecordBatchLogScanner arrow_scanner;
 table.NewScan().CreateRecordBatchLogScanner(arrow_scanner);
 
 for (int b = 0; b < info.num_buckets; ++b) {
-    arrow_scanner.Subscribe(b, 0);
+    arrow_scanner.Subscribe(b, fluss::EARLIEST_OFFSET);
 }
 
 fluss::ArrowRecordBatches batches;
@@ -139,61 +146,42 @@ for (size_t i = 0; i < batches.Size(); ++i) {
         auto arrow_batch = batch->GetArrowRecordBatch();
         std::cout << "Batch " << i << ": " << arrow_batch->num_rows() << " rows"
                   << ", partition_id=" << batch->GetPartitionId()
-                  << ", bucket_id=" << batch->GetBucketId() << std::endl;
+                  << ", bucket_id=" << batch->GetBucketId()
+                  << ", source_schema=" << batch->GetSchemaId()
+                  << ", columns=" << arrow_batch->num_columns() << std::endl;
     }
 }
 ```
 
-## Resuming a consumer group
+After adding a nullable column, reopen the table and create a new scanner. Older
+batches keep their original `GetSchemaId()`, but the returned Arrow data includes
+the new column with null values for those rows.
 
-Assign each bucket to one reader in the group. Here `orders` is an open, non-partitioned
-table, and this reader owns bucket 0. Configure the group before creating the scanner:
+<a id="resuming-a-consumer-group"></a>
+
+## Consuming with Consumer Groups
+
+<a id="manual-offset-commits"></a>
+<a id="committing-a-partially-processed-batch"></a>
+<a id="committing-partially-processed-records"></a>
+<a id="enabling-automatic-commits"></a>
+<a id="automatic-offset-commits"></a>
+
+Use `SubscribeFromCommitted` instead of a fixed starting offset to resume bucket 0
+of the non-partitioned table after a restart:
 
 ```cpp
-fluss::ConsumerGroupOptions group{"orders-worker"};
-
+fluss::ConsumerGroupOptions group{"events-reader"};
 fluss::LogScanner scanner;
-Check(orders.NewScan().CreateLogScanner(group, scanner));
-const fluss::TableBucket orders_0{orders.GetTableInfo().table_id, 0, std::nullopt};
+Check(table.NewScan().CreateLogScanner(group, scanner));
+Check(scanner.SubscribeFromCommitted({{table.GetTableInfo().table_id, 0, std::nullopt}}));
 ```
 
-Choose **one** starting position for the bucket:
-
-| Start at | Single-table call |
-| --- | --- |
-| Explicit offset 42 | `scanner.Subscribe(0, 42)` |
-| The group's saved next offset | `scanner.SubscribeFromCommitted({orders_0})` |
-
-Both calls return a `fluss::Result`. The examples use an application helper, `Check`, to stop
-on a failed result. To resume, call:
-
-```cpp
-Check(scanner.SubscribeFromCommitted({orders_0}));
-```
-
-The first poll looks up the saved offset. A bucket without a commit starts at earliest.
-
-For a partitioned table, supply the partition ID as the third field of `TableBucket` instead
-of `std::nullopt`. To start at an explicit offset on a single partitioned table, use
-`scanner.SubscribePartitionBuckets(partition_id, bucket_id, start_offset)`.
-
-After processing a **whole** poll result, call `scanner.CommitSync()` to save the next position
-for each bucket. For a **partial** result, pass the next offset after the last record processed
-in order. For example, if bucket 0 returned offsets 40–49 and only 40 and 41 are finished:
-
-```cpp
-const fluss::OffsetAndMetadata next{42, std::nullopt};  // Resume at 42; no commit metadata.
-auto committed = scanner.CommitSync({fluss::ConsumerOffset{orders_0, next}});
-if (!committed.Ok()) {
-    ReportCommitFailure(committed);
-    return;
-}
-```
-
-`ReportCommitFailure` is application code. Give it the full `OffsetCommitResult`: a request
-can succeed while one bucket fails. Check `committed.result` for request errors and
-`committed.buckets` for individual outcomes before deciding whether to retry.
-See [Consumer offset management](../api-reference.md#consumer-offset-management).
+C++ uses manual commits by default. See [Committing Offsets Manually](./consumer-groups.md#committing-offsets-manually)
+for the processing loop. The [restart example in Consumer Groups](./consumer-groups.md#resuming-from-committed-offsets)
+creates a new scanner and prints the first offset it reads.
+You can also [commit partial progress](./consumer-groups.md#committing-partial-progress)
+or [enable automatic commits](./consumer-groups.md#automatic-offset-commits).
 
 ## Filter Pushdown
 
@@ -228,7 +216,9 @@ statistics are retained conservatively.
 ## Bounded Arrow RecordBatch Reading
 
 Use `RecordBatchLogReader` when the scan should finish after reaching a fixed offset for every
-bucket. Query engines can pass the complete per-bucket ranges directly:
+bucket. This example reads from the earliest retained offset up to the latest
+offset captured for each bucket. Use `EARLIEST_OFFSET` because log retention can
+remove offset 0.
 
 ```cpp
 auto info = table.GetTableInfo();
@@ -239,16 +229,17 @@ for (int32_t bucket_id = 0; bucket_id < info.num_buckets; ++bucket_id) {
 }
 
 std::unordered_map<int32_t, int64_t> latest_offsets;
-admin.ListOffsets(table_path, bucket_ids, fluss::OffsetSpec::Latest(), latest_offsets);
+Check(admin.ListOffsets(table_path, bucket_ids, fluss::OffsetSpec::Latest(), latest_offsets));
 
 std::vector<fluss::RecordBatchLogReadRange> ranges;
 for (int32_t bucket_id : bucket_ids) {
     ranges.push_back(
-        {fluss::TableBucket{info.table_id, bucket_id}, 0, latest_offsets.at(bucket_id)});
+        {fluss::TableBucket{info.table_id, bucket_id}, fluss::EARLIEST_OFFSET,
+         latest_offsets.at(bucket_id)});
 }
 
 fluss::RecordBatchLogReader reader;
-table.NewScan().CreateRecordBatchLogReader(ranges, reader);
+Check(table.NewScan().CreateRecordBatchLogReader(ranges, reader));
 
 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 bool finished = false;
@@ -289,9 +280,9 @@ every bucket, then uses the same bounded offset reader:
 
 ```cpp
 fluss::RecordBatchLogReader reader;
-table.NewScan().CreateRecordBatchLogReader(
+Check(table.NewScan().CreateRecordBatchLogReader(
     admin, assigned_buckets,
-    fluss::TimestampRange{starting_timestamp_ms, stopping_timestamp_ms}, reader);
+    fluss::TimestampRange{starting_timestamp_ms, stopping_timestamp_ms}, reader));
 
 const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 bool finished = false;
@@ -323,13 +314,13 @@ reader query the latest offsets:
 
 ```cpp
 fluss::RecordBatchLogScanner latest_scanner;
-table.NewScan().CreateRecordBatchLogScanner(latest_scanner);
+Check(table.NewScan().CreateRecordBatchLogScanner(latest_scanner));
 for (int32_t bucket_id : bucket_ids) {
-    latest_scanner.Subscribe(bucket_id, 0);
+    Check(latest_scanner.Subscribe(bucket_id, fluss::EARLIEST_OFFSET));
 }
 
 fluss::RecordBatchLogReader latest_reader;
-std::move(latest_scanner).CreateRecordBatchLogReaderUntilLatest(admin, latest_reader);
+Check(std::move(latest_scanner).CreateRecordBatchLogReaderUntilLatest(admin, latest_reader));
 
 fluss::ArrowRecordBatches batches;
 // Use the remaining query execution time as the budget for the whole collection.

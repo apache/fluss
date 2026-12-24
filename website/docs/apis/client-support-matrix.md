@@ -11,7 +11,7 @@ Fluss has a rich set of features and native data types available to users. The f
 
 These data operations are available under TableAppend, TableScan, TableUpsert and TableLookup interfaces.
 
-| Table Type   | Operations                 | [Java Client](./java/index.md)      | Rust Client | Python Client | C++ Client |
+| Table Type   | Operations                 | [Java Client](./java/index.md) | [Rust Client](./rust/api-reference.md) | [Python Client](./python/api-reference.md) | [C++ Client](./cpp/api-reference.md) |
 |--------------|----------------------------|-------------------------------------|-------------|---------------|------------|
 | Log          | Append                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Log          | Typed Append               | ✔️                                  |             |               |            |
@@ -20,6 +20,9 @@ These data operations are available under TableAppend, TableScan, TableUpsert an
 | Log          | Scan with Filter           | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Log          | Typed Scan                 | ✔️                                  |             |               |            |
 | Log          | Batch Scan with Limit      | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Log / Primary Key | Consumer group commits and resume | ✔️ | [✔️](./rust/example/consumer-groups.md) | | [✔️](./cpp/example/consumer-groups.md) |
+| Primary Key | Changelog scan | ✔️ | ✔️ | ✔️ | ✔️ |
+| Primary Key | Auto-increment column | ✔️ | [✔️](./rust/example/primary-key-tables.md#using-auto-increment-columns) | [✔️](./python/example/primary-key-tables.md#using-auto-increment-columns) | [✔️](./cpp/example/primary-key-tables.md#using-auto-increment-columns) |
 | Primary Key  | Upsert                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Upsert with Partial Update | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Typed Upsert               | ✔️                                  |             |               |            |
@@ -28,7 +31,11 @@ These data operations are available under TableAppend, TableScan, TableUpsert an
 | Primary Key  | Prefix Lookup              | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Typed Lookup               | ✔️                                  |             |               |            |
 | Primary Key  | Batch Scan with Limit      | ✔️                                  | ✔️          | ✔️            | ✔️         |
-| Primary Key  | Batch Scan (Snapshot)      | ✔️                                  |             |               |            |
+| Primary Key  | Batch Scan (Snapshot) | ✔️ | [Per bucket](./rust/example/primary-key-tables.md#reading-a-kv-snapshot) | | |
+
+The Rust snapshot reader requires the `kv-snapshot` feature and a specific snapshot ID.
+For a snapshot combined with the log tail, see UnionRead in [Rust](./rust/example/union-read.md)
+and [C++](./cpp/example/union-read.md).
 
 :::tip
 For more details, see [Table Overview](../table-design/overview.mdx).
@@ -38,7 +45,7 @@ For more details, see [Table Overview](../table-design/overview.mdx).
 
 Client support for Fluss data types are as follows:
 
-| DataType                                                          | [Java Client](./java/index.md)      | Rust Client | Python Client | C++ Client |
+| DataType                                                          | [Java Client](./java/index.md) | [Rust Client](./rust/data-types.md) | [Python Client](./python/data-types.md) | [C++ Client](./cpp/data-types.md) |
 |-------------------------------------------------------------------|-------------------------------------|-------------|---------------|------------|
 | BOOLEAN                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | TINYINT                                                           | ✔️                                  | ✔️          | ✔️            | ✔️         |
@@ -71,7 +78,7 @@ For more details, see [Data Types](../table-design/data-types.md).
 
 Admin operations are available under FlussAdmin interface.
 
-| Entity    | Operations             | [Java Client](./java/index.md)      | Rust Client | Python Client | C++ Client |
+| Entity    | Operations             | [Java Client](./java/index.md) | [Rust Client](./rust/example/admin-operations.md) | [Python Client](./python/example/admin-operations.md) | [C++ Client](./cpp/example/admin-operations.md) |
 |-----------|------------------------|-------------------------------------|-------------|---------------|------------|
 | Database  | CreateDatabase         | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Database  | DropDatabase           | ✔️                                  | ✔️          | ✔️            | ✔️         |
@@ -96,6 +103,9 @@ Admin operations are available under FlussAdmin interface.
 | Snapshot  | ListKvSnapshots        | ✔️                                  | ✔️          |               |            |
 | Snapshot  | GetLatestLakeSnapshot  | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Snapshot  | GetLakeSnapshot        | ✔️                                  | ✔️          |               |            |
+| Group | List groups and offsets | ✔️ | ✔️ | | ✔️ |
+| Group | Alter or delete offsets | ✔️ | ✔️ | | ✔️ |
+| Group | Delete groups | ✔️ | ✔️ | | ✔️ |
 | Bucket    | ListOffsets            | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Cluster   | GetClusterHealth       | ✔️                                  | ✔️          |               |            |
 | Cluster   | AlterClusterConfigs    | ✔️                                  | ✔️          |               |            |
@@ -114,11 +124,13 @@ Admin operations are available under FlussAdmin interface.
 
 ## Data Lake Formats
 
-| Format  | [Java Client](./java/index.md) | Rust Client | Python Client | C++ Client |
+| Format  | [Java Client](./java/index.md) | [Rust Client](./rust/api-reference.md) | [Python Client](./python/api-reference.md) | [C++ Client](./cpp/api-reference.md) |
 |---------|-------------------------------------|-------------|---------------|------------|
 | Iceberg | ✔️                                  |             |               |            |
 | Lance   | ✔️                                  | ✔️          |               |            |
-| Paimon  | ✔️                                  |             |               |            |
+| Paimon  | ✔️ | [UnionRead](./rust/example/union-read.md) | | [UnionRead](./cpp/example/union-read.md) |
+
+Paimon reads require the `paimon` feature in `fluss-lake` or a C++ build with UnionRead enabled.
 
 :::tip
 For more details, see [Lakestream](../streaming-lakehouse/overview.mdx).
