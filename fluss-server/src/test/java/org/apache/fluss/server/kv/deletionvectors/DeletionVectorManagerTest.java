@@ -105,7 +105,7 @@ class DeletionVectorManagerTest {
                 commit(highWatermark + random.nextInt((int) (logEndOffset - highWatermark) + 1));
             }
             if (random.nextInt(5) == 0) {
-                applyAll();
+                runNextAndAssertCaughtUp();
                 assertOnlyLiveVersionsAreVisible();
             }
             if (random.nextInt(50) == 0) {
@@ -115,7 +115,7 @@ class DeletionVectorManagerTest {
             }
         }
         commit(logEndOffset);
-        applyAll();
+        runNextAndAssertCaughtUp();
         assertOnlyLiveVersionsAreVisible();
         // the test covered both kinds of deletion vectors
         assertThat(manager.lakeDeletionVectors()).isNotEmpty();
@@ -138,7 +138,7 @@ class DeletionVectorManagerTest {
         assertOnlyLiveVersionsAreVisible();
         assertThat(scheduler.delays).containsExactly(0L);
 
-        applyAll();
+        runNextAndAssertCaughtUp();
         assertOnlyLiveVersionsAreVisible();
         assertThat(scheduler.delays).isEmpty();
     }
@@ -154,7 +154,7 @@ class DeletionVectorManagerTest {
         switchToSnapshot(row("a"), Collections.singletonList("file1"));
         upsert("a");
         commit(logEndOffset);
-        applyAll();
+        runNextAndAssertCaughtUp();
         assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1");
 
         upsert("a");
@@ -167,9 +167,45 @@ class DeletionVectorManagerTest {
         assertThat(scheduler.delays).containsExactly(RETRY_DELAY_MS);
 
         switchToSnapshot(row("b"), Collections.singletonList("file2"));
-        applyAll();
+        runNextAndAssertCaughtUp();
         assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
         assertThat(manager.logDeletionVector()).containsExactly(2L);
+    }
+
+    /** A retry continues with the failed batch, and keeps the results of the batches before it. */
+    @Test
+    void testRetryContinuesWithTheFailedBatch() throws Exception {
+        upsert("a");
+        upsert("b");
+        commit(logEndOffset);
+        readableOffset = logEndOffset;
+        // the index misses the row of b
+        switchToSnapshot(row("a"), Collections.singletonList("file1"));
+        for (int i = 0; i < BATCH_SIZE; i++) {
+            upsert("a");
+        }
+        upsert("b");
+        commit(logEndOffset);
+
+        scheduler.runNext();
+        long failedOffset = nextOffsetToApply();
+        assertThat(failedOffset).isEqualTo(highWatermark - 1);
+        long[] logDeletionVector = manager.logDeletionVector();
+        scheduler.runNext();
+        assertThat(scheduler.delays).containsExactly(RETRY_DELAY_MS);
+        assertThat(nextOffsetToApply()).isEqualTo(failedOffset);
+
+        // the lookup succeeds now, on the same snapshot
+        try (LocalBucketDelta delta =
+                bucketDeltas.next(
+                        row("b"), Collections.singletonList("file2"), Collections.emptyList())) {
+            manager.positionIndex().ingest(delta);
+        }
+        runNextAndAssertCaughtUp();
+        assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
+        assertThat(manager.logDeletionVector())
+                .hasSize(BATCH_SIZE - 1)
+                .containsExactly(logDeletionVector);
     }
 
     /** A task and a new lake snapshot can come after the close. */
@@ -210,10 +246,10 @@ class DeletionVectorManagerTest {
         manager.writePendingDeletes(flush.entries());
         buffer.completeFlush(flush);
         highWatermark = offset;
-        manager.onHighWatermarkAdvanced();
+        manager.requestApplyCommittedDeletes();
     }
 
-    private void applyAll() {
+    private void runNextAndAssertCaughtUp() {
         scheduler.runNext();
         assertThat(nextOffsetToApply()).isEqualTo(highWatermark);
     }

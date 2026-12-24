@@ -48,18 +48,18 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 @NotThreadSafe
 final class PositionIndex implements Closeable {
 
-    private final DeletionVectorRocksDB rocksDB;
+    private final RocksDBInstance rocksDB;
     private final Map<Long, String> dataFileNamesById = new HashMap<>();
 
-    private PositionIndex(DeletionVectorRocksDB rocksDB) {
+    private PositionIndex(RocksDBInstance rocksDB) {
         this.rocksDB = rocksDB;
     }
 
-    /** Opens the index of an empty lake in {@code dir}; see {@link DeletionVectorRocksDB#open}. */
+    /** Opens the index of an empty lake in {@code dir}; see {@link RocksDBInstance#openEmpty}. */
     static PositionIndex open(
             File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
-        return new PositionIndex(DeletionVectorRocksDB.open(dir, blockCache, writeBufferManager));
+        return new PositionIndex(RocksDBInstance.openEmpty(dir, blockCache, writeBufferManager));
     }
 
     void ingest(LocalBucketDelta delta) throws IOException {
@@ -71,7 +71,9 @@ final class PositionIndex implements Closeable {
                 throw new IOException("Failed to ingest an index delta", e);
             }
         }
-        dataFileNamesById.values().removeAll(new HashSet<>(delta.getRemovedFiles()));
+        if (!delta.getRemovedFiles().isEmpty()) {
+            dataFileNamesById.values().removeAll(new HashSet<>(delta.getRemovedFiles()));
+        }
         dataFileNamesById.putAll(delta.getAddedFiles());
     }
 

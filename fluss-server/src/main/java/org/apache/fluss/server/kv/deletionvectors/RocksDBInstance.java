@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.rocksdb.RocksDBHandle;
 import org.apache.fluss.utils.FileUtils;
+import org.apache.fluss.utils.IOUtils;
 
 import io.github.fluss_contrib.rocksdb.BlockBasedTableConfig;
 import io.github.fluss_contrib.rocksdb.Cache;
@@ -38,73 +39,75 @@ import java.io.IOException;
 import java.nio.file.Files;
 
 /**
- * A local RocksDB for deletion vector state. It opens empty, since the log and the remote position
- * index have everything it holds.
+ * A RocksDB instance in a local directory, with its configuration and native resources. It always
+ * opens empty, since the log and the remote position index have everything it holds.
  */
-final class DeletionVectorRocksDB implements Closeable {
+final class RocksDBInstance implements Closeable {
 
     private static final int MAX_OPEN_FILES = 64;
     private static final long WRITE_BUFFER_BYTES = 4L << 20;
     private static final long OWN_BLOCK_CACHE_BYTES = 8L << 20;
 
-    private final RocksDBHandle handle;
-    private final DBOptions dbOptions;
-    private final Cache blockCache;
-    private final boolean ownsBlockCache;
+    // set as they are allocated, so that a failed open closes what it has
+    private DBOptions dbOptions;
+    private ColumnFamilyOptions cfOptions;
+    private Cache blockCache;
+    @Nullable private Cache ownBlockCache;
+    private RocksDBHandle handle;
 
-    private DeletionVectorRocksDB(
-            RocksDBHandle handle, DBOptions dbOptions, Cache blockCache, boolean ownsBlockCache) {
-        this.handle = handle;
-        this.dbOptions = dbOptions;
-        this.blockCache = blockCache;
-        this.ownsBlockCache = ownsBlockCache;
-    }
+    private RocksDBInstance() {}
 
     /**
-     * Opens an empty RocksDB in {@code dir}, using the KV tablet's block cache and write buffer
-     * manager if given.
+     * Opens an empty instance in {@code dir}, whose files it deletes, using the KV tablet's block
+     * cache and write buffer manager if given.
      */
-    static DeletionVectorRocksDB open(
+    static RocksDBInstance openEmpty(
             File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
         FileUtils.deleteDirectory(dir);
         Files.createDirectories(dir.toPath());
-        DBOptions dbOptions =
-                new DBOptions()
-                        .setCreateIfMissing(true)
-                        .setMaxOpenFiles(MAX_OPEN_FILES)
-                        .setKeepLogFileNum(2)
-                        .setMaxLogFileSize(1 << 20);
+        RocksDBInstance instance = new RocksDBInstance();
+        try {
+            instance.open(dir, blockCache, writeBufferManager);
+            return instance;
+        } catch (Throwable t) {
+            instance.close();
+            throw t;
+        }
+    }
+
+    private void open(
+            File dir,
+            @Nullable Cache sharedBlockCache,
+            @Nullable WriteBufferManager writeBufferManager)
+            throws IOException {
+        dbOptions = new DBOptions();
+        dbOptions
+                .setCreateIfMissing(true)
+                .setMaxOpenFiles(MAX_OPEN_FILES)
+                .setKeepLogFileNum(2)
+                .setMaxLogFileSize(1 << 20);
         if (writeBufferManager != null) {
             dbOptions.setWriteBufferManager(writeBufferManager);
         }
-        boolean ownsBlockCache = blockCache == null;
-        Cache cache = ownsBlockCache ? new LRUCache(OWN_BLOCK_CACHE_BYTES) : blockCache;
+        if (sharedBlockCache == null) {
+            ownBlockCache = new LRUCache(OWN_BLOCK_CACHE_BYTES);
+        }
+        blockCache = sharedBlockCache != null ? sharedBlockCache : ownBlockCache;
         // LZ4 as in the KV. No bloom filter: pending deletes are read by offset ranges, and
         // lookups in the position index find their keys.
-        ColumnFamilyOptions cfOptions =
-                new ColumnFamilyOptions()
-                        .setWriteBufferSize(WRITE_BUFFER_BYTES)
-                        .setMaxWriteBufferNumber(2)
-                        .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                        .setTableFormatConfig(
-                                new BlockBasedTableConfig()
-                                        .setBlockCache(cache)
-                                        .setCacheIndexAndFilterBlocks(true)
-                                        .setCacheIndexAndFilterBlocksWithHighPriority(true));
-        DeletionVectorRocksDB rocksDB =
-                new DeletionVectorRocksDB(
-                        new RocksDBHandle(dir, dbOptions, cfOptions),
-                        dbOptions,
-                        cache,
-                        ownsBlockCache);
-        try {
-            rocksDB.handle.openDB();
-            return rocksDB;
-        } catch (IOException e) {
-            rocksDB.close();
-            throw new IOException("Failed to open the RocksDB at " + dir, e);
-        }
+        cfOptions = new ColumnFamilyOptions();
+        cfOptions
+                .setWriteBufferSize(WRITE_BUFFER_BYTES)
+                .setMaxWriteBufferNumber(2)
+                .setCompressionType(CompressionType.LZ4_COMPRESSION)
+                .setTableFormatConfig(
+                        new BlockBasedTableConfig()
+                                .setBlockCache(blockCache)
+                                .setCacheIndexAndFilterBlocks(true)
+                                .setCacheIndexAndFilterBlocksWithHighPriority(true));
+        handle = new RocksDBHandle(dir, dbOptions, cfOptions);
+        handle.openDB();
     }
 
     RocksDB db() {
@@ -121,10 +124,10 @@ final class DeletionVectorRocksDB implements Closeable {
 
     @Override
     public void close() {
-        handle.close();
-        dbOptions.close();
-        if (ownsBlockCache) {
-            blockCache.close();
-        }
+        // the database before the options and the cache it uses
+        IOUtils.closeQuietly(handle);
+        IOUtils.closeQuietly(cfOptions);
+        IOUtils.closeQuietly(dbOptions);
+        IOUtils.closeQuietly(ownBlockCache);
     }
 }

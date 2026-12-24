@@ -56,7 +56,7 @@ class PendingDeletesTest {
     void beforeEach() throws Exception {
         store = PendingDeletesStore.open(new File(tempDir, "pending-deletes"), null, null);
         pendingDeletes = new PendingDeletes(store);
-        pendingDeletes.cleanupBefore(READABLE_OFFSET);
+        pendingDeletes.advanceReadableOffset(READABLE_OFFSET);
     }
 
     @AfterEach
@@ -126,7 +126,7 @@ class PendingDeletesTest {
      * that are in the lake now.
      */
     @Test
-    void testCleanupBeforeANewerReadableOffset() throws Exception {
+    void testAdvanceReadableOffset() throws Exception {
         update("a", 11, 10);
         update("a", 13, 11);
         update("b", 15, 12);
@@ -134,13 +134,25 @@ class PendingDeletesTest {
         pendingDeletes.write(flush(17));
         assertThat(applyNextBatch(pendingDeletes, 17)).isEmpty();
 
-        pendingDeletes.cleanupBefore(13);
+        pendingDeletes.advanceReadableOffset(13);
         assertThat(stored())
                 .containsExactly("a@13 supersedes 11", "b@15 supersedes 12", "a@16 supersedes 13");
         assertThat(pendingDeletes.logDeletionVector()).isEmpty();
         assertThat(applyNextBatch(pendingDeletes, 17))
                 .containsExactly(key("a").get(), key("b").get());
         assertThat(pendingDeletes.logDeletionVector()).containsExactly(13L);
+    }
+
+    @Test
+    void testReadableOffsetAdvancesWhenTheCleanupFails() throws Exception {
+        update("a", 13, 11);
+        pendingDeletes.write(flush(14));
+        applyNextBatch(pendingDeletes, 14);
+
+        store.close();
+        pendingDeletes.advanceReadableOffset(12);
+        assertThat(pendingDeletes.nextOffsetToApply()).isEqualTo(12);
+        assertThat(pendingDeletes.logDeletionVector()).isEmpty();
     }
 
     @Test

@@ -25,17 +25,22 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.TreeMap;
+import java.util.stream.Collectors;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
+import static org.roaringbitmap.longlong.Roaring64Bitmap.bitmapOf;
 
 /** Tests for {@link PositionIndex}. */
 class PositionIndexTest {
@@ -63,13 +68,14 @@ class PositionIndexTest {
 
     @Test
     void testLookupReturnsTheRowsOfTheLatestSnapshot() throws Exception {
-        assertThat(lookup("c", "a", "b")).containsExactly("file1:2", "file1:0", "file1:1");
+        assertThat(lookup("c", "a", "b")).containsOnly(entry("file1", bitmapOf(0, 1, 2)));
 
         rows.put("b", new FilePos(0, 0));
         rows.put("c", null);
         rows.put("d", new FilePos(0, 1));
         ingest("file2", Collections.emptyList());
-        assertThat(lookup("d", "a", "b")).containsExactly("file2:1", "file1:0", "file2:0");
+        assertThat(lookup("d", "a", "b"))
+                .containsOnly(entry("file1", bitmapOf(0)), entry("file2", bitmapOf(0, 1)));
         assertThatThrownBy(() -> lookup("a", "c"))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("no row for a key");
@@ -82,7 +88,8 @@ class PositionIndexTest {
         rows.put("b", new FilePos(0, 0));
         ingest("compacted", Collections.singletonList("file1"));
 
-        assertThat(lookup("a", "b")).containsExactly("compacted:1", "compacted:0");
+        assertThat(lookup("a")).containsOnly(entry("compacted", bitmapOf(1)));
+        assertThat(lookup("b")).containsOnly(entry("compacted", bitmapOf(0)));
         // not written again
         assertThatThrownBy(() -> lookup("c"))
                 .isInstanceOf(IllegalStateException.class)
@@ -98,13 +105,10 @@ class PositionIndexTest {
         rows.clear();
     }
 
-    /** Returns the data file and row of each key. */
-    private List<String> lookup(String... keys) throws IOException {
-        List<String> found = new ArrayList<>();
-        for (String key : keys) {
-            index.lookup(Collections.singletonList(key.getBytes(StandardCharsets.UTF_8)))
-                    .forEach((dataFile, rows) -> found.add(dataFile + ":" + rows.first()));
-        }
-        return found;
+    private Map<String, Roaring64Bitmap> lookup(String... keys) throws IOException {
+        return index.lookup(
+                Arrays.stream(keys)
+                        .map(key -> key.getBytes(StandardCharsets.UTF_8))
+                        .collect(Collectors.toList()));
     }
 }

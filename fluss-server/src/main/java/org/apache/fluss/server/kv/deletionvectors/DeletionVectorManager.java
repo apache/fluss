@@ -141,14 +141,14 @@ public final class DeletionVectorManager implements Closeable {
         pendingDeletes.write(entries);
     }
 
-    /** Schedules a task that applies the newly committed pending deletes. */
-    public void onHighWatermarkAdvanced() {
+    /** Schedules a task that applies the committed pending deletes, if none is scheduled yet. */
+    public void requestApplyCommittedDeletes() {
         if (taskScheduled.compareAndSet(false, true)) {
-            scheduleTask(0);
+            scheduleApplyTask(0);
         }
     }
 
-    private void scheduleTask(long delayMs) {
+    private void scheduleApplyTask(long delayMs) {
         scheduler.scheduleOnce("apply-committed-deletes", this::applyCommittedDeletes, delayMs);
     }
 
@@ -158,17 +158,19 @@ public final class DeletionVectorManager implements Closeable {
         } catch (Throwable t) {
             LOG.warn("Failed to apply pending deletes of {}, retrying.", tableBucket, t);
             // still scheduled, so that new commits don't retry it earlier
-            scheduleTask(RETRY_DELAY_MS);
+            scheduleApplyTask(RETRY_DELAY_MS);
             return;
         }
+        // Reset before the check: a request that came until now scheduled no task, so the check
+        // must see its change. A later one schedules a task itself.
         taskScheduled.set(false);
         // a task applies one batch, so that a bucket far behind shares the threads
-        if (hasCommittedDeletes()) {
-            onHighWatermarkAdvanced();
+        if (shouldApplyCommittedDeletes()) {
+            requestApplyCommittedDeletes();
         }
     }
 
-    private synchronized boolean hasCommittedDeletes() {
+    private synchronized boolean shouldApplyCommittedDeletes() {
         return !closed && pendingDeletes.nextOffsetToApply() < highWatermark.getAsLong();
     }
 
@@ -179,12 +181,13 @@ public final class DeletionVectorManager implements Closeable {
         PendingDeletes.Batch batch = pendingDeletes.readNextBatch(highWatermark.getAsLong());
         // the lookup can fail, so it comes before any change
         Map<String, Roaring64Bitmap> rowsInLake = positionIndex.lookup(batch.keysInLake);
-        pendingDeletes.apply(batch);
         rowsInLake.forEach(
                 (dataFile, rows) ->
                         lakeDeletionVectors
                                 .computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
                                 .or(rows));
+        // last, since it moves on to the next batch
+        pendingDeletes.apply(batch);
     }
 
     /** Moves to the next lake snapshot and builds the deletion vectors again for it. */
@@ -195,8 +198,8 @@ public final class DeletionVectorManager implements Closeable {
         }
         positionIndex.ingest(indexDelta);
         lakeDeletionVectors.clear();
-        pendingDeletes.cleanupBefore(readableOffset);
-        onHighWatermarkAdvanced();
+        pendingDeletes.advanceReadableOffset(readableOffset);
+        requestApplyCommittedDeletes();
     }
 
     @VisibleForTesting
@@ -207,6 +210,11 @@ public final class DeletionVectorManager implements Closeable {
     @VisibleForTesting
     PendingDeletesStore pendingDeletesStore() {
         return pendingDeletesStore;
+    }
+
+    @VisibleForTesting
+    synchronized PositionIndex positionIndex() {
+        return positionIndex;
     }
 
     @VisibleForTesting

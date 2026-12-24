@@ -23,6 +23,8 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
 import org.apache.fluss.utils.BytesUtils;
 
 import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.concurrent.NotThreadSafe;
 
@@ -43,6 +45,8 @@ import java.util.List;
  */
 @NotThreadSafe
 final class PendingDeletes {
+
+    private static final Logger LOG = LoggerFactory.getLogger(PendingDeletes.class);
 
     /** An update or delete, with the version offset of the value it supersedes. */
     static final class PendingDelete {
@@ -125,24 +129,30 @@ final class PendingDeletes {
     }
 
     /**
-     * Removes the pending deletes before a newer lake snapshot's readable offset. The others are
-     * applied again, since more of the versions they supersede are in the lake now.
+     * Moves to a newer lake snapshot's readable offset. The pending deletes from there on are
+     * applied again, since more of the versions they supersede are in the lake now. The earlier
+     * ones are not read anymore, so it is fine if removing them fails.
      */
-    void cleanupBefore(long readableOffset) throws IOException {
+    void advanceReadableOffset(long readableOffset) {
         this.readableOffset = readableOffset;
-        resetProgress();
-        store.deleteBelow(readableOffset);
+        logDeletionVector.clear();
+        nextOffsetToApply = readableOffset;
+        try {
+            store.deleteBelow(readableOffset);
+        } catch (IOException e) {
+            LOG.warn(
+                    "Failed to clean up pending deletes below offset {}. Will retry on the next"
+                            + " snapshot switch.",
+                    readableOffset,
+                    e);
+        }
     }
 
     /** Clears the pending deletes, so they can be built again from the log. */
     void reset() throws IOException {
-        resetProgress();
-        store.reset();
-    }
-
-    private void resetProgress() {
         logDeletionVector.clear();
         nextOffsetToApply = readableOffset;
+        store.reset();
     }
 
     long nextOffsetToApply() {

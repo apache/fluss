@@ -1142,7 +1142,7 @@ public final class KvTablet {
     /** Applies newly committed changes to the bucket's deletion vectors, if it has them. */
     public void onHighWatermarkAdvanced() {
         if (deletionVectorManager != null) {
-            deletionVectorManager.onHighWatermarkAdvanced();
+            deletionVectorManager.requestApplyCommittedDeletes();
         }
     }
 

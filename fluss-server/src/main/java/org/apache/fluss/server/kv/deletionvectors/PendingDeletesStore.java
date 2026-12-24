@@ -51,7 +51,7 @@ import java.util.List;
 @ThreadSafe
 final class PendingDeletesStore implements Closeable {
 
-    private final DeletionVectorRocksDB rocksDB;
+    private final RocksDBInstance rocksDB;
     private final RocksDB db;
     private final ColumnFamilyHandle cfHandle;
     private final WriteOptions writeOptions = new WriteOptions().setDisableWAL(true);
@@ -61,18 +61,18 @@ final class PendingDeletesStore implements Closeable {
     private final ResourceGuard guard = new ResourceGuard();
     private boolean closed;
 
-    private PendingDeletesStore(DeletionVectorRocksDB rocksDB) {
+    private PendingDeletesStore(RocksDBInstance rocksDB) {
         this.rocksDB = rocksDB;
         this.db = rocksDB.db();
         this.cfHandle = rocksDB.cfHandle();
     }
 
-    /** Opens an empty store in {@code dir}; see {@link DeletionVectorRocksDB#open}. */
+    /** Opens an empty store in {@code dir}; see {@link RocksDBInstance#openEmpty}. */
     static PendingDeletesStore open(
             File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
         return new PendingDeletesStore(
-                DeletionVectorRocksDB.open(dir, blockCache, writeBufferManager));
+                RocksDBInstance.openEmpty(dir, blockCache, writeBufferManager));
     }
 
     /**
