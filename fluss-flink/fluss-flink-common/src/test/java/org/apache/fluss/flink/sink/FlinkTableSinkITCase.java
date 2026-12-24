@@ -934,6 +934,55 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
     }
 
     @Test
+    void testUpdateOnSequenceGroupTable() throws Exception {
+        String table = tableNames.tableName("orders");
+        tBatchEnv.executeSql(
+                "CREATE TABLE "
+                        + table
+                        + " (order_id INT NOT NULL PRIMARY KEY NOT ENFORCED, pay_status STRING,"
+                        + " pay_time BIGINT, remark STRING) WITH ("
+                        + "'fields.pay_time.sequence-group' = 'pay_status')");
+        String select = "SELECT * FROM " + table + " WHERE order_id = 1";
+        String update = "UPDATE " + table + " SET ";
+        String where = " WHERE order_id = 1";
+        String insert = "INSERT INTO " + table + " (order_id, pay_status, pay_time) VALUES ";
+
+        // The ungrouped column keeps the row present even when the sequence is null.
+        tBatchEnv
+                .executeSql("INSERT INTO " + table + " (order_id, remark) VALUES (1, 'new')")
+                .await();
+        assertQueryResultExactOrder(
+                tBatchEnv, select, Collections.singletonList("+I[1, null, null, new]"));
+        assertThatThrownBy(() -> tBatchEnv.executeSql(update + "pay_status = 'manual'" + where))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("pay_status")
+                .hasMessageContaining("INSERT INTO");
+
+        tBatchEnv.executeSql(insert + "(1, 'paid', 200)").await();
+        for (String assignment :
+                Arrays.asList(
+                        "pay_time = 50",
+                        "pay_status = 'manual'",
+                        "remark = 'changed', pay_status = 'manual', pay_time = 50")) {
+            assertThatThrownBy(() -> tBatchEnv.executeSql(update + assignment + where))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("sequence group");
+        }
+
+        tBatchEnv.executeSql(update + "remark = 'checked' WHERE pay_time = 200").await();
+        assertQueryResultExactOrder(
+                tBatchEnv, select, Collections.singletonList("+I[1, paid, 200, checked]"));
+        tBatchEnv.executeSql(insert + "(1, 'manual', 200)").await();
+        assertQueryResultExactOrder(
+                tBatchEnv, select, Collections.singletonList("+I[1, manual, 200, checked]"));
+        tBatchEnv.executeSql("DELETE FROM " + table + where).await();
+        try (CloseableIterator<Row> rows =
+                tBatchEnv.executeSql(select + " AND pay_status IS NOT NULL").collect()) {
+            assertThat(rows.hasNext()).isFalse();
+        }
+    }
+
+    @Test
     void testDeleteAndUpdateStmtOnPkTable() throws Exception {
         String tableName = tableNames.tableName("pk_table_delete_test");
         tBatchEnv.executeSql(
