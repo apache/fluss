@@ -174,7 +174,6 @@ public class TableDescriptorValidation {
         }
         TableDescriptor updated =
                 TableDescriptor.builder(table.toTableDescriptor()).schema(newSchema).build();
-        validateStatisticsConfig(updated);
         KafkaTableSchema.validate(updated);
         KafkaTableSchema.validateTablePath(table.getTablePath(), updated);
     }

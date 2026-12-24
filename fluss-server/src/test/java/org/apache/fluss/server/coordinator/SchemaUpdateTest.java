@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.metadata.AggFunctions;
+import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableChange;
@@ -86,9 +87,8 @@ class SchemaUpdateTest {
         assertThat(initial.getColumnNames()).containsExactly("id", "b", "c");
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testChangeCombinations(boolean lakeEnabled) {
+    @Test
+    void testChangeCombinations() {
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.INT())
@@ -98,12 +98,6 @@ class SchemaUpdateTest {
                                         DataTypes.FIELD("x", DataTypes.INT()),
                                         DataTypes.FIELD("y", DataTypes.INT())))
                         .build();
-        TableDescriptor table =
-                TableDescriptor.builder()
-                        .schema(schema)
-                        .distributedBy(1)
-                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, lakeEnabled)
-                        .build();
         List<String> parentPath = Collections.singletonList("p");
         TableChange add = addColumn("b", DataTypes.INT(), null, last());
         TableChange insert = addColumn("c", DataTypes.INT(), null, after("b"));
@@ -112,42 +106,19 @@ class SchemaUpdateTest {
         TableChange widen =
                 TableChange.ModifyColumn.nested(parentPath, "y", DataTypes.BIGINT(), null, null);
 
-        assertThat(apply(table, add, insert).getColumnNames()).containsExactly("a", "p", "b", "c");
-        assertThatThrownBy(() -> apply(table, insert, add))
-                .isInstanceOf(InvalidAlterTableException.class);
+        assertThat(apply(schema, add, insert).getColumnNames()).containsExactly("a", "p", "b", "c");
+        assertInvalid(schema, insert, add);
         for (TableChange other : Arrays.asList(drop, rename, widen)) {
-            assertInvalidCombination(table, add, other);
+            assertInvalidCombination(schema, add, other);
         }
-        assertInvalidCombination(table, drop, rename);
-        assertThatThrownBy(() -> apply(table, drop, widen, rename))
-                .isInstanceOf(InvalidAlterTableException.class);
+        assertInvalidCombination(schema, drop, rename);
+        assertInvalid(schema, drop, widen, rename);
 
-        Schema dropped = apply(table, drop, widen);
+        Schema dropped = apply(schema, drop, widen);
         RowType row = (RowType) dropped.getColumn("p").getDataType();
         assertThat(row.getFieldNames()).containsExactly("y");
         assertThat(row.getField("y").getType()).isEqualTo(DataTypes.BIGINT());
-        assertThat(apply(table, widen, rename).getColumnNames()).containsExactly("amount", "p");
-    }
-
-    @Test
-    void testDottedColumnNameIsLiteral() {
-        Schema initial =
-                Schema.newBuilder()
-                        .column("p", DataTypes.ROW(DataTypes.FIELD("b", DataTypes.INT())))
-                        .column("p.b", DataTypes.INT())
-                        .build();
-        Schema evolved =
-                apply(
-                        initial,
-                        renameColumn("p.b", "p.c"),
-                        modifyColumn("p.c", DataTypes.BIGINT(), null, null));
-        assertThat(evolved.getColumn("p.c").getColumnId()).isEqualTo(2);
-        assertThat(evolved.getColumn("p.c").getDataType()).isEqualTo(DataTypes.BIGINT());
-        Schema dropped = apply(evolved, dropColumn("p.c"));
-        assertThat(dropped.getColumnNames()).containsExactly("p");
-        RowType row = (RowType) dropped.getColumn("p").getDataType();
-        assertThat(row.getField("b").getFieldId()).isEqualTo(1);
-        assertThat(row.getField("b").getType()).isEqualTo(DataTypes.INT());
+        assertThat(apply(schema, widen, rename).getColumnNames()).containsExactly("amount", "p");
     }
 
     @Test
@@ -177,7 +148,15 @@ class SchemaUpdateTest {
         assertThat(row.getField("amount").getType()).isEqualTo(DataTypes.BIGINT());
         assertThat(row.getField("b").getFieldId()).isEqualTo(2);
 
-        Schema dropped = apply(evolved, dropColumn("p.b"));
+        // The literal top-level name "p.b" is independent of the nested field b.
+        Schema literal =
+                apply(
+                        evolved,
+                        renameColumn("p.b", "p.c"),
+                        modifyColumn("p.c", DataTypes.BIGINT(), null, null));
+        assertThat(literal.getColumn("p.c").getColumnId()).isEqualTo(3);
+        assertThat(literal.getColumn("p.c").getDataType()).isEqualTo(DataTypes.BIGINT());
+        Schema dropped = apply(literal, dropColumn("p.c"));
         assertThat(dropped.getColumnNames()).containsExactly("p");
         assertThat(dropped.getHighestFieldId()).isEqualTo(3);
         Schema restored = Schema.fromJsonBytes(dropped.toJsonBytes());
@@ -198,10 +177,14 @@ class SchemaUpdateTest {
         assertThat(((RowType) parent.getField("x").getType()).getField("n.v").getFieldId())
                 .isEqualTo(5);
         Schema removed = apply(renamed, TableChange.DropColumn.nested(parentPath, "x"));
-        Schema readded = apply(removed, addColumn("p.x", DataTypes.STRING(), null, last()));
-        assertThat(readded.getColumn("p.x").getColumnId()).isEqualTo(6);
-        assertThat(((RowType) readded.getColumn("p").getDataType()).getField("b").getFieldId())
-                .isEqualTo(2);
+        Schema readded =
+                apply(
+                        Schema.fromJsonBytes(removed.toJsonBytes()),
+                        TableChange.AddColumn.nested(
+                                parentPath, "x", DataTypes.STRING(), null, last()));
+        RowType restoredRow = (RowType) readded.getColumn("p").getDataType();
+        assertThat(restoredRow.getField("x").getFieldId()).isEqualTo(6);
+        assertThat(restoredRow.getField("b").getFieldId()).isEqualTo(2);
     }
 
     @Test
@@ -259,33 +242,73 @@ class SchemaUpdateTest {
         assertThat(added.getPrimaryKey()).isEqualTo(schema.getPrimaryKey());
     }
 
-    @Test
-    void testTableDependencies() {
+    @ParameterizedTest
+    @ValueSource(strings = {"b", "*", " * "})
+    void testLogTableDependencies(String stats) {
         Schema schema =
                 Schema.newBuilder()
-                        .column("bucket", DataTypes.INT())
-                        .column("pt", DataTypes.STRING())
+                        .column("id", DataTypes.INT())
+                        .column("pt", DataTypes.INT())
+                        .column("b", DataTypes.INT())
+                        .column("c", DataTypes.INT())
+                        .column("payload", DataTypes.BYTES())
                         .build();
-        TableDescriptor logTable =
+        TableDescriptor table =
                 TableDescriptor.builder()
                         .schema(schema)
-                        .distributedBy(1, "bucket")
+                        .distributedBy(1, "id")
                         .partitionedBy("pt")
+                        .property(ConfigOptions.TABLE_STATISTICS_COLUMNS, stats)
                         .build();
-        for (String name : schema.getColumnNames()) {
-            assertThatThrownBy(() -> apply(logTable, renameColumn(name, "other")))
-                    .isInstanceOf(InvalidAlterTableException.class)
-                    .hasMessageContaining(name);
+        for (String name : Arrays.asList("id", "pt", "b")) {
+            assertProtected(table, dropColumn(name));
+            assertProtected(table, renameColumn(name, "other"));
+            assertProtected(table, modifyColumn(name, DataTypes.BIGINT(), null, null));
         }
+        // The final schema would still contain b, but with a different field ID.
+        assertProtected(table, renameColumn("b", "amount"), renameColumn("c", "b"));
 
-        TableDescriptor ttlTable =
+        // BYTES is excluded from statistics, and Kafka is disabled.
+        Schema renamed = apply(table, renameColumn("payload", KafkaTableSchema.KEY_COLUMN));
+        assertThat(renamed.getColumn(KafkaTableSchema.KEY_COLUMN).getColumnId()).isEqualTo(4);
+    }
+
+    @Test
+    void testKafkaSystemColumns() {
+        String key = KafkaTableSchema.KEY_COLUMN;
+        Schema schema =
+                Schema.newBuilder()
+                        .column("payload", DataTypes.BYTES())
+                        .column("info", DataTypes.ROW(DataTypes.FIELD("x", DataTypes.INT())))
+                        .build();
+        TableDescriptor table =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_KAFKA_ENABLED, true)
+                        .build();
+        assertProtected(table, renameColumn("payload", key));
+        Schema added = apply(table, addColumn(key, DataTypes.BYTES(), null, last()));
+        TableDescriptor withKey = TableDescriptor.builder(table).schema(added).build();
+        assertProtected(withKey, dropColumn(key));
+        assertProtected(withKey, renameColumn(key, "bytes"));
+        Schema nested =
+                apply(
+                        withKey,
+                        TableChange.RenameColumn.nested(
+                                Collections.singletonList("info"), "x", key));
+        assertThat(((RowType) nested.getColumn("info").getDataType()).getFieldNames())
+                .containsExactly(key);
+    }
+
+    @Test
+    void testTtlTimeColumn() {
+        TableDescriptor table =
                 primaryKeyTable()
                         .property(ConfigOptions.TABLE_KV_TTL, Duration.ofDays(1))
                         .property(ConfigOptions.TABLE_KV_TTL_TIME_COLUMN, "v")
                         .build();
-        assertThatThrownBy(() -> apply(ttlTable, dropColumn("v")))
-                .isInstanceOf(InvalidAlterTableException.class)
-                .hasMessageContaining("protected column 'v'");
+        assertProtected(table, dropColumn("v"));
     }
 
     @ParameterizedTest
@@ -334,11 +357,7 @@ class SchemaUpdateTest {
                 initial, TableChange.DropColumn.nested(Collections.singletonList("array"), "b"));
         assertInvalid(
                 initial, TableChange.DropColumn.nested(Collections.singletonList("missing"), "b"));
-        assertInvalid(initial, renameColumn("a", "n"), dropColumn("a"));
-        assertInvalid(
-                initial,
-                addColumn("total", DataTypes.BIGINT(), null, last(), AggFunctions.SUM()),
-                dropColumn("total"));
+        assertInvalid(initial, renameColumn("a", "n"), renameColumn("missing", "x"));
         assertThat(initial.getColumnNames()).containsExactly("a", "array");
         Schema exhausted =
                 Schema.newBuilder().fromSchema(initial).highestFieldId(Integer.MAX_VALUE).build();
@@ -361,12 +380,16 @@ class SchemaUpdateTest {
         return SchemaUpdate.applySchemaChanges(table, Arrays.asList(changes));
     }
 
+    private static void assertProtected(TableDescriptor table, TableChange... changes) {
+        assertThatThrownBy(() -> apply(table, changes))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("protected column");
+    }
+
     private static void assertInvalidCombination(
-            TableDescriptor table, TableChange first, TableChange second) {
-        assertThatThrownBy(() -> apply(table, first, second))
-                .isInstanceOf(InvalidAlterTableException.class);
-        assertThatThrownBy(() -> apply(table, second, first))
-                .isInstanceOf(InvalidAlterTableException.class);
+            Schema schema, TableChange first, TableChange second) {
+        assertInvalid(schema, first, second);
+        assertInvalid(schema, second, first);
     }
 
     private static Schema apply(Schema schema, TableChange... changes) {

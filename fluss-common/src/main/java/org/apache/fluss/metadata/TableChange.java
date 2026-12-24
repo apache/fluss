@@ -49,8 +49,7 @@ public interface TableChange {
             DataType dataType,
             @Nullable String comment,
             ColumnPosition position) {
-        return new AddColumn(
-                Collections.emptyList(), columnName, dataType, comment, position, null);
+        return addColumn(columnName, dataType, comment, position, null);
     }
 
     /**

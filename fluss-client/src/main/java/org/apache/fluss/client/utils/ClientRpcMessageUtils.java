@@ -542,11 +542,6 @@ public class ClientRpcMessageUtils {
         List<PbAlterConfig> alterConfigs = new ArrayList<>();
         PbModifyBucketCount modifyBucketCount = null;
         for (TableChange tableChange : tableChanges) {
-            if (tableChange instanceof TableChange.ColumnChange) {
-                checkArgument(
-                        ((TableChange.ColumnChange) tableChange).getParentPath().isEmpty(),
-                        "Admin does not support altering nested columns yet.");
-            }
             if (tableChange instanceof TableChange.AddColumn) {
                 addColumns.add(toPbAddColumn((TableChange.AddColumn) tableChange));
             } else if (tableChange instanceof TableChange.DropColumn) {
@@ -865,6 +860,7 @@ public class ClientRpcMessageUtils {
     }
 
     public static PbAddColumn toPbAddColumn(TableChange.AddColumn addColumn) {
+        checkTopLevelColumn(addColumn);
         ColumnPositionType columnPositionType = ColumnPositionType.from(addColumn.getPosition());
 
         PbAddColumn pbAddColumn =
@@ -891,16 +887,19 @@ public class ClientRpcMessageUtils {
     }
 
     public static PbDropColumn toPbDropColumn(TableChange.DropColumn dropColumn) {
+        checkTopLevelColumn(dropColumn);
         return new PbDropColumn().setColumnName(dropColumn.getName());
     }
 
     public static PbRenameColumn toPbRenameColumn(TableChange.RenameColumn dropColumn) {
+        checkTopLevelColumn(dropColumn);
         return new PbRenameColumn()
                 .setOldColumnName(dropColumn.getOldColumnName())
                 .setNewColumnName(dropColumn.getNewColumnName());
     }
 
     public static PbModifyColumn toPbModifyColumn(TableChange.ModifyColumn modifyColumn) {
+        checkTopLevelColumn(modifyColumn);
         PbModifyColumn pbModifyColumn =
                 new PbModifyColumn()
                         .setColumnName(modifyColumn.getName())
@@ -916,6 +915,12 @@ public class ClientRpcMessageUtils {
             pbModifyColumn.setComment(modifyColumn.getComment());
         }
         return pbModifyColumn;
+    }
+
+    private static void checkTopLevelColumn(TableChange.ColumnChange change) {
+        checkArgument(
+                change.getParentPath().isEmpty(),
+                "Admin does not support altering nested columns yet.");
     }
 
     public static List<ConfigEntry> toConfigEntries(List<PbDescribeConfig> pbDescribeConfigs) {

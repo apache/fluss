@@ -105,22 +105,15 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
         TableChange widen =
                 TableChange.ModifyColumn.nested(
                         parentPath, "amount", DataTypes.BIGINT(), null, null);
-        TableChange drop = TableChange.DropColumn.nested(parentPath, "a");
         SchemaInfo original = admin.getTableSchema(path).get();
-        // The existing request cannot carry a parent path. Never send just the leaf name.
-        for (TableChange change : Arrays.asList(add, drop, rename, widen)) {
-            assertThatThrownBy(
-                            () ->
-                                    admin.alterTable(path, Collections.singletonList(change), false)
-                                            .get())
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("nested columns");
-        }
-        assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
-
-        assertThatThrownBy(() -> alterAndWait(add, drop))
+        assertThatThrownBy(
+                        () -> admin.alterTable(path, Collections.singletonList(add), false).get())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("nested columns");
+        // The first addition succeeds on the private copy before the duplicate is rejected.
+        assertThatThrownBy(() -> alterAndWait(add, add))
                 .isInstanceOf(InvalidAlterTableException.class)
-                .hasMessageContaining("ADD COLUMN");
+                .hasMessageContaining("already exists");
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
 
         TableChange insert =

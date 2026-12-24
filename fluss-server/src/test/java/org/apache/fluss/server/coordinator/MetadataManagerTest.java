@@ -154,12 +154,12 @@ class MetadataManagerTest {
     void testSchemaIdMustFitInRecordBatches() throws Exception {
         zookeeperClient.registerSchema(
                 TABLE_PATH, TABLE_DESCRIPTOR.getSchema(), Short.MAX_VALUE - 1);
-        metadataManager.alterTableSchema(TABLE_PATH, addValueColumn(), false, null);
+        alterSchema(
+                TableChange.addColumn(
+                        "value", DataTypes.INT(), null, TableChange.ColumnPosition.last()));
         assertThat(metadataManager.getLatestSchema(TABLE_PATH).getSchemaId())
                 .isEqualTo(Short.MAX_VALUE);
-        List<TableChange> rename =
-                Collections.singletonList(TableChange.renameColumn("value", "amount"));
-        assertThatThrownBy(() -> metadataManager.alterTableSchema(TABLE_PATH, rename, false, null))
+        assertThatThrownBy(() -> alterSchema(TableChange.renameColumn("value", "amount")))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining("maximum schema ID");
         assertThat(zookeeperClient.getSchemaById(TABLE_PATH, Short.MAX_VALUE + 1)).isEmpty();
@@ -174,22 +174,11 @@ class MetadataManagerTest {
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                         .build();
         metadataManager.createTable(TABLE_PATH, remoteDataDir, lakeTable, null, false);
-        assertThatThrownBy(
-                        () ->
-                                metadataManager.alterTableSchema(
-                                        TABLE_PATH,
-                                        Collections.singletonList(
-                                                TableChange.renameColumn("id", "other")),
-                                        false,
-                                        null))
+        assertThatThrownBy(() -> alterSchema(TableChange.renameColumn("id", "other")))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(
                         "Lake tables currently support only top-level ADD COLUMN LAST");
-        metadataManager.alterTableSchema(
-                TABLE_PATH,
-                Collections.singletonList(TableChange.renameColumn("id", "id")),
-                false,
-                null);
+        alterSchema(TableChange.renameColumn("id", "id"));
         assertThat(metadataManager.getLatestSchema(TABLE_PATH).getSchemaId()).isEqualTo(1);
     }
 
@@ -532,10 +521,9 @@ class MetadataManagerTest {
                 .isEqualTo(!dropDatabase);
     }
 
-    private static List<TableChange> addValueColumn() {
-        return Collections.singletonList(
-                TableChange.addColumn(
-                        "value", DataTypes.INT(), null, TableChange.ColumnPosition.last()));
+    private void alterSchema(TableChange change) {
+        metadataManager.alterTableSchema(
+                TABLE_PATH, Collections.singletonList(change), false, null);
     }
 
     private long createTable() {

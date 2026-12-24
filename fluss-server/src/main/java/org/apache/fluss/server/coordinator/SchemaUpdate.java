@@ -17,7 +17,9 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.InvalidAlterTableException;
+import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.Schema.Column;
 import org.apache.fluss.metadata.TableChange;
@@ -25,6 +27,7 @@ import org.apache.fluss.metadata.TableChange.ColumnChange;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.types.DataField;
 import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypeChecks;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.DecimalType;
 import org.apache.fluss.types.ReassignFieldId;
@@ -51,9 +54,11 @@ public final class SchemaUpdate {
     private final List<Column> columns;
     private final AtomicInteger highestFieldId;
     private final Set<String> protectedColumns = new HashSet<>();
+    private final boolean kafkaEnabled;
 
-    private SchemaUpdate(Schema schema) {
+    private SchemaUpdate(Schema schema, boolean kafkaEnabled) {
         initialSchema = schema;
+        this.kafkaEnabled = kafkaEnabled;
         columns = new ArrayList<>(schema.getColumns());
         highestFieldId = new AtomicInteger(schema.getHighestFieldId());
         protectedColumns.addAll(schema.getPrimaryKeyColumnNames());
@@ -77,7 +82,7 @@ public final class SchemaUpdate {
 
     /** Applies changes using the dependencies recorded in the schema. */
     public static Schema applySchemaChanges(Schema schema, List<TableChange> changes) {
-        return new SchemaUpdate(schema).apply(changes);
+        return new SchemaUpdate(schema, false).apply(changes);
     }
 
     /** Includes the dependencies stored in table properties and the distribution. */
@@ -87,10 +92,25 @@ public final class SchemaUpdate {
             throw new InvalidAlterTableException(
                     "Tables with a non-default merge engine only support top-level ADD COLUMN LAST.");
         }
-        SchemaUpdate update = new SchemaUpdate(table.getSchema());
+        SchemaUpdate update =
+                new SchemaUpdate(
+                        table.getSchema(),
+                        table.getProperties().get(ConfigOptions.TABLE_KAFKA_ENABLED));
         update.protectedColumns.addAll(table.getBucketKeys());
         update.protectedColumns.addAll(table.getPartitionKeys());
         table.getTableConfig().getKvTTLTimeColumn().ifPresent(update.protectedColumns::add);
+        // Resolve statistics before a rename can bind the same name to a different field.
+        String stats = table.getProperties().getString(ConfigOptions.TABLE_STATISTICS_COLUMNS, "");
+        if ("*".equals(stats.trim())) {
+            for (Column column : update.columns) {
+                if (DataTypeChecks.isSupportedStatisticsType(column.getDataType())) {
+                    update.protectedColumns.add(column.getName());
+                }
+            }
+        } else {
+            update.protectedColumns.addAll(
+                    table.getTableConfig().getStatisticsColumns().getColumns());
+        }
         return update.apply(changes);
     }
 
@@ -121,6 +141,13 @@ public final class SchemaUpdate {
         }
     }
 
+    private void checkNotProtected(String name) {
+        if (protectedColumns.contains(name)
+                || (kafkaEnabled && KafkaTableSchema.isReservedName(name))) {
+            throw new InvalidAlterTableException("Cannot alter protected column '" + name + "'.");
+        }
+    }
+
     private void apply(List<Column> siblings, ColumnChange change, int depth) {
         List<String> parentPath = change.getParentPath();
         boolean atLeaf = depth == parentPath.size();
@@ -129,8 +156,8 @@ public final class SchemaUpdate {
             return;
         }
         String name = atLeaf ? change.getName() : parentPath.get(depth);
-        if (depth == 0 && protectedColumns.contains(name)) {
-            throw new InvalidAlterTableException("Cannot alter protected column '" + name + "'.");
+        if (depth == 0) {
+            checkNotProtected(name);
         }
         int index = indexOf(siblings, name);
         Column column = siblings.get(index);
@@ -147,6 +174,10 @@ public final class SchemaUpdate {
             siblings.remove(index);
         } else if (change instanceof TableChange.RenameColumn) {
             String newName = ((TableChange.RenameColumn) change).getNewColumnName();
+            if (depth == 0) {
+                // An absent Kafka system column must not acquire a business field's ID.
+                checkNotProtected(newName);
+            }
             if (!name.equals(newName)) {
                 checkAvailable(siblings, newName);
                 siblings.set(index, replace(column, newName, column.getDataType()));
