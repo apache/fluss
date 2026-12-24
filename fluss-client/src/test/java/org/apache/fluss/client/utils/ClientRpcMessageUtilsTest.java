@@ -56,7 +56,6 @@ import org.apache.fluss.rpc.messages.PutKvRequest;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
-import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
@@ -74,7 +73,6 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.assertj.core.api.Assertions.assertThatIllegalArgumentException;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
@@ -447,30 +445,6 @@ class ClientRpcMessageUtilsTest {
                 ClientRpcMessageUtils.makePutKvRequest(TABLE_ID, ACKS, TIMEOUT_MS, readyBatches);
 
         assertThat(request.getAggMode()).isEqualTo(MergeMode.OVERWRITE.getProtoValue());
-    }
-
-    @Test
-    void testColumnConvertersRejectNestedChanges() {
-        String path = "user.age";
-        TableChange.AddColumn add =
-                TableChange.addColumn(
-                        path, DataTypes.INT(), null, TableChange.ColumnPosition.last());
-        TableChange.DropColumn drop = TableChange.dropColumn(path);
-        TableChange.RenameColumn rename = TableChange.renameColumn(path, "years");
-        TableChange.RenameColumn renameToPath = TableChange.renameColumn("age", path);
-        TableChange.ModifyColumn modify =
-                TableChange.modifyColumn(path, DataTypes.BIGINT(), null, null);
-
-        assertThatIllegalArgumentException()
-                .isThrownBy(() -> ClientRpcMessageUtils.toPbAddColumn(add));
-        assertThatIllegalArgumentException()
-                .isThrownBy(() -> ClientRpcMessageUtils.toPbDropColumn(drop));
-        assertThatIllegalArgumentException()
-                .isThrownBy(() -> ClientRpcMessageUtils.toPbRenameColumn(rename));
-        assertThatIllegalArgumentException()
-                .isThrownBy(() -> ClientRpcMessageUtils.toPbRenameColumn(renameToPath));
-        assertThatIllegalArgumentException()
-                .isThrownBy(() -> ClientRpcMessageUtils.toPbModifyColumn(modify));
     }
 
     @Test

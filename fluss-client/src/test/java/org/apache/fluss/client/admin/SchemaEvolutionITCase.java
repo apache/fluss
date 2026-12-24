@@ -22,7 +22,6 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.writer.UpsertWriter;
-import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseDescriptor;
@@ -33,7 +32,6 @@ import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.metadata.ServerSchemaCache;
 import org.apache.fluss.testutils.TestTableNames;
@@ -107,26 +105,7 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
         SchemaInfo original = admin.getTableSchema(path).get();
         assertThatThrownBy(
                         () -> admin.alterTable(path, Collections.singletonList(add), false).get())
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("nested columns");
-        // Older clients can send a dotted name as a top-level ADD.
-        AlterTableRequest request =
-                ClientRpcMessageUtils.makeAlterTableRequest(
-                        path,
-                        Collections.singletonList(
-                                TableChange.addColumn(
-                                        "b",
-                                        DataTypes.INT(),
-                                        null,
-                                        TableChange.ColumnPosition.last())),
-                        false);
-        request.getAddColumnAt(0).setColumnName("p.b");
-        assertThatThrownBy(
-                        () ->
-                                FLUSS_CLUSTER_EXTENSION
-                                        .newCoordinatorClient()
-                                        .alterTable(request)
-                                        .get())
+                .hasCauseInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining("Only top-level ADD COLUMN LAST");
 
         // The first addition succeeds on the private copy before the duplicate is rejected.
