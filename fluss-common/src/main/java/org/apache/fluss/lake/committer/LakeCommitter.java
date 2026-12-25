@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.committer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
@@ -73,6 +74,9 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      *     tiered log records may still in level0 which is not readable).
      * @throws LakeBaseChangedException if the base snapshot is no longer valid for this commit
      * @throws LakeCommitRejectedException if the lake definitely rejected the commit
+     * @throws TableNoLongerTierableException if the table can no longer be tiered safely.
+     *     Implementations must throw this exception only before committing any changes, as the
+     *     caller may delete the files prepared for this commit.
      * @throws IOException for other failures. If the commit outcome is unknown, the caller must
      *     keep the files because the lake may have already committed them.
      */
