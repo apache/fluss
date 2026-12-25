@@ -89,7 +89,7 @@ public interface PositionIndexStore {
     void deleteStaged(StagedBucketDelta staged) throws IOException;
 
     /**
-     * Deletes the delta of the delta manifest at {@code manifest}. Only a delta that no
+     * Deletes the delta at {@code manifest} and all of its bucket checkpoints. Only a delta that no
      * registration names may be deleted. Deleting a delta that does not exist does nothing.
      */
     void deleteDelta(String manifest) throws IOException;
@@ -104,13 +104,6 @@ public interface PositionIndexStore {
      */
     @Nullable
     IndexCheckpoint getCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
-            throws IOException;
-
-    /**
-     * Deletes the bucket's published checkpoint after its registration is removed. Does nothing if
-     * there is no readable checkpoint manifest.
-     */
-    void deleteCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
             throws IOException;
 
     /**

@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.server.zk.data.lake;
+package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
@@ -24,11 +24,11 @@ import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.Registered
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.server.coordinator.LakeTableHelper.SnapshotRetention;
 import org.apache.fluss.server.zk.ZooKeeperClient;
-import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper.SnapshotRetention;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -38,7 +38,11 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+
+import static org.apache.fluss.lake.committer.LakeCommitResult.KEEP_ALL_PREVIOUS;
 
 /**
  * Cleans up position index history for tables with deletion vectors.
@@ -51,24 +55,11 @@ import java.util.concurrent.Executor;
  * lists the index SSTs and maps file IDs to data files. Recovery locates the checkpoint by bucket
  * and delta ID, then replays that bucket's changes from later deltas in registration order.
  *
- * <p>Under the table's lake snapshot directory, deltas are grouped by delta ID and checkpoints by
- * bucket. Only partitioned tables include the bracketed path component.
- *
- * <pre>
- * rowPos/
- * |-- deltas/{deltaId}/
- * |   |-- rowpos-delta.manifest                  base snapshot and changed buckets
- * |   |-- [{partitionId}/]rowpos.manifest        changes per bucket in this partition
- * |   +-- [{partitionId}/]{bucket}/sst_N.sst     position changes for this bucket
- * +-- checkpoints/[{partitionId}/]{bucket}/{deltaId}/
- *     |-- rowpos-checkpoint.manifest             published SSTs and data file map
- *     +-- {attempt}.sst                          full bucket index for one writer attempt
- * </pre>
- *
  * <p>The delta manifest path registered in ZooKeeper supplies the same {@code deltaId} used in the
  * checkpoint path. This lets us look up a bucket's checkpoint without listing directories, even if
  * the delta did not touch that bucket. Delta IDs are random, so registration order determines which
- * checkpoint is newer.
+ * checkpoint is newer. See {@link org.apache.fluss.lake.deletionvectors.index.IndexLayout
+ * IndexLayout} for the file paths.
  *
  * <p>Since all buckets share the delta history, cleanup needs a checkpoint for every live tiered
  * bucket, including idle ones. Buckets of dropped partitions no longer need recovery. The earliest
@@ -91,8 +82,9 @@ import java.util.concurrent.Executor;
  * <p>Bucket A needs the registration at R5 to find its checkpoint. Keeping two extra deltas moves
  * the first retained registration to R3, so only R1 and R2 can be dropped.
  *
- * <p>Cleanup removes the old registrations from ZooKeeper only if the table version has not changed
- * since the check began. Only then can it delete the unreferenced offsets, checkpoints and deltas.
+ * <p>The asynchronous check only identifies the first registration to keep. A later registration
+ * drops the older entries in the same ZooKeeper write that appends its snapshot. Only after that
+ * write succeeds can cleanup delete the unreferenced offsets, checkpoints and deltas.
  */
 final class PositionIndexRetentionManager {
     private static final Logger LOG = LoggerFactory.getLogger(PositionIndexRetentionManager.class);
@@ -106,30 +98,32 @@ final class PositionIndexRetentionManager {
     private final ZooKeeperClient zkClient;
     private final Executor executor;
 
+    // Once applied, the boundary is the first retained snapshot. Reusing it drops nothing.
+    private final ConcurrentMap<Long, Long> earliestSnapshotIdsToKeep = new ConcurrentHashMap<>();
+
     /** Uses the coordinator's I/O executor to check and clean up position index history. */
     PositionIndexRetentionManager(ZooKeeperClient zkClient, Executor executor) {
         this.zkClient = zkClient;
         this.executor = executor;
     }
 
-    void maybeCleanUp(TableInfo table, PositionIndexStore store, int numRetainedSnapshots) {
-        // Use the retained history size so checks resume at the same threshold after failover.
-        if (numRetainedSnapshots == 0
-                || numRetainedSnapshots % INDEX_DELTAS_PER_RETENTION_CHECK != 0) {
-            return;
-        }
+    long earliestSnapshotIdToKeep(long tableId) {
+        return earliestSnapshotIdsToKeep.getOrDefault(tableId, KEEP_ALL_PREVIOUS);
+    }
+
+    void maybeScheduleCleanup(
+            TableInfo table, PositionIndexStore store, SnapshotRetention retention) {
         try {
-            executor.execute(
-                    () -> {
-                        try {
-                            cleanUp(table, store);
-                        } catch (Exception e) {
-                            LOG.warn(
-                                    "Failed to clean up position index history for table {}.",
-                                    table.getTableId(),
-                                    e);
-                        }
-                    });
+            if (!retention.dropped.isEmpty()) {
+                executor.execute(() -> deleteFilesForDroppedSnapshots(store, retention));
+            }
+            // The retained history size survives coordinator failover.
+            if (retention.kept.size() % INDEX_DELTAS_PER_RETENTION_CHECK == 0) {
+                earliestSnapshotIdsToKeep.putIfAbsent(
+                        table.getTableId(), retention.kept.get(0).getSnapshotId());
+                executor.execute(
+                        () -> updateEarliestSnapshotIdToKeep(table, store, retention.kept));
+            }
         } catch (RuntimeException e) {
             LOG.warn(
                     "Could not schedule position index cleanup for table {}.",
@@ -138,32 +132,31 @@ final class PositionIndexRetentionManager {
         }
     }
 
-    private void cleanUp(TableInfo tableInfo, PositionIndexStore store) throws Exception {
-        long tableId = tableInfo.getTableId();
-        VersionedData<LakeTable> read = zkClient.getLakeTableWithVersion(tableId).orElse(null);
-        if (read == null) {
-            return;
-        }
-        LakeTable table = read.data();
-        List<LakeSnapshotMetadata> history = table.getLakeSnapshotMetadatas();
-        if (history == null || history.isEmpty()) {
-            return;
-        }
-        // The merged offsets cover all tiered buckets, including idle ones.
-        Set<TableBucket> buckets =
-                table.getOrReadLatestTableSnapshot().getBucketLogEndOffset().keySet();
-        int firstKept =
-                findOldestCheckpoint(tableInfo, store, history, buckets) - EXTRA_DELTAS_TO_KEEP;
-        if (firstKept <= 0) {
-            return;
-        }
-        SnapshotRetention retention =
-                new SnapshotRetention(
-                        history.subList(firstKept, history.size()), history.subList(0, firstKept));
-        // If another snapshot was registered during the check, leave all files in place.
-        if (zkClient.tryWriteLakeTable(tableId, new LakeTable(retention.kept), read.zkVersion())) {
-            retention.discardUnusedOffsets();
-            deleteFilesForDroppedSnapshots(store, retention, buckets);
+    void removeTable(long tableId) {
+        earliestSnapshotIdsToKeep.remove(tableId);
+    }
+
+    private void updateEarliestSnapshotIdToKeep(
+            TableInfo table, PositionIndexStore store, List<LakeSnapshotMetadata> history) {
+        long tableId = table.getTableId();
+        try {
+            // The merged offsets cover all tiered buckets, including idle ones.
+            Set<TableBucket> buckets =
+                    new LakeTable(history)
+                            .getOrReadLatestTableSnapshot()
+                            .getBucketLogEndOffset()
+                            .keySet();
+            int firstKept =
+                    findOldestCheckpoint(table, store, history, buckets) - EXTRA_DELTAS_TO_KEEP;
+            if (firstKept > 0) {
+                // Ignore a late check if the boundary already advanced or the table was dropped.
+                earliestSnapshotIdsToKeep.replace(
+                        tableId,
+                        history.get(0).getSnapshotId(),
+                        history.get(firstKept).getSnapshotId());
+            }
+        } catch (Exception e) {
+            LOG.warn("Failed to check position index retention for table {}.", tableId, e);
         }
     }
 
@@ -226,21 +219,14 @@ final class PositionIndexRetentionManager {
     }
 
     private static void deleteFilesForDroppedSnapshots(
-            PositionIndexStore store, SnapshotRetention result, Set<TableBucket> buckets) {
+            PositionIndexStore store, SnapshotRetention result) {
+        result.discardUnusedOffsets();
         Set<String> retained = new HashSet<>();
         result.kept.forEach(record -> retained.add(record.getIndexRegistration().getManifest()));
         for (LakeSnapshotMetadata record : result.dropped) {
             RegisteredIndexDelta delta = registeredDelta(record);
             if (retained.contains(delta.getManifest())) {
                 continue;
-            }
-            // A checkpoint can finish during the retention check.
-            for (TableBucket bucket : buckets) {
-                try {
-                    store.deleteCheckpoint(bucket, delta);
-                } catch (IOException e) {
-                    LOG.warn("Failed to delete checkpoint of {} at {}.", bucket, delta, e);
-                }
             }
             try {
                 store.deleteDelta(delta.getManifest());

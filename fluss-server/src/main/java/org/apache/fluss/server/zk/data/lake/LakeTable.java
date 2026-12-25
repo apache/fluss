@@ -107,8 +107,9 @@ public class LakeTable {
         return null;
     }
 
+    /** Returns the metadata for the given snapshot, or {@code null} if it is not registered. */
     @Nullable
-    LakeSnapshotMetadata getLakeSnapshotMetadata(long snapshotId) {
+    public LakeSnapshotMetadata getLakeSnapshotMetadata(long snapshotId) {
         if (lakeSnapshotMetadatas != null) {
             for (LakeSnapshotMetadata lakeSnapshotMetadata : lakeSnapshotMetadatas) {
                 if (lakeSnapshotMetadata.snapshotId == snapshotId) {

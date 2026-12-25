@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.server.zk.data.lake;
+package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -45,6 +45,8 @@ import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.function.RunnableWithException;
@@ -677,14 +679,17 @@ class LakeTableHelperTest {
         zookeeperClient.registerPartitionAssignmentAndMetadata(
                 22L, "p2", assignment, remoteDataDir, path, tableId, 1);
         List<RegisteredIndexDelta> deltas = new ArrayList<>();
+        LakeTableHelper helper = new LakeTableHelper(zookeeperClient, tasks::add);
+        Map<TableBucket, Long> offsets = new HashMap<>();
+        offsets.put(b, 1L);
         long base = -1;
-        for (int i = 1; i <= 20; i++) {
-            // A fresh helper must still schedule cleanup on the twentieth registration.
-            LakeTableHelper helper = new LakeTableHelper(zookeeperClient, tasks::add);
+        for (int i = 1; i <= 21; i++) {
+            if (i == 20) {
+                // A new coordinator must still schedule the check at R20.
+                helper = new LakeTableHelper(zookeeperClient, tasks::add);
+            }
             long id = 100 - i; // registration order, not the numeric order of snapshot IDs
-            Map<TableBucket, Long> offsets = new HashMap<>();
             offsets.put(a, (long) i);
-            offsets.put(b, 1L);
             FsPath file =
                     helper.storeLakeTableOffsetsFile(
                             remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
@@ -692,14 +697,14 @@ class LakeTableHelperTest {
             LakeTable.LakeSnapshotMetadata snapshot =
                     new LakeTable.LakeSnapshotMetadata(id, file, file);
             deltas.add(new RegisteredIndexDelta(base, id, manifest));
-            assertThat(tasks).isEmpty();
             helper.registerLakeTableSnapshotV2(table, snapshot, base, store, manifest);
             helper.registerLakeTableSnapshotV2(table, snapshot, base, store, manifest);
+            assertThat(tasks).hasSize(i < 20 ? 0 : 1);
             base = id;
         }
 
-        assertThat(history(tableId)).hasSize(20);
-        assertThat(tasks).hasSize(1);
+        // R21 succeeds while the check triggered by R20 is still pending.
+        assertThat(history(tableId)).hasSize(21);
         store.writeCheckpoint(deltas.get(0), a, null, Collections.emptyMap());
         store.writeCheckpoint(deltas.get(16), a, null, Collections.emptyMap());
         if (idleCheckpoint) {
@@ -718,23 +723,46 @@ class LakeTableHelperTest {
             zookeeperClient.deletePartitionAssignment(11L);
         }
 
+        int version = zookeeperClient.getLakeTableWithVersion(tableId).get().zkVersion();
         tasks.remove(0).run();
+        assertThat(zookeeperClient.getLakeTableWithVersion(tableId).get().zkVersion())
+                .isEqualTo(version);
+        assertThat(store.getCheckpoint(a, deltas.get(0))).isNotNull();
+
+        // R22 applies the result in the same write that registers its own delta.
+        offsets.put(expiredPartitions == 2 ? new TableBucket(tableId, 33L, 0) : a, 22L);
+        FsPath file =
+                helper.storeLakeTableOffsetsFile(
+                        remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
+        helper.registerLakeTableSnapshotV2(
+                table,
+                new LakeTable.LakeSnapshotMetadata(78L, file, file),
+                base,
+                store,
+                emptyDelta(dir, base, 22));
+        assertThat(zookeeperClient.getLakeTableWithVersion(tableId).get().zkVersion())
+                .isEqualTo(version + 1);
         if (!idleCheckpoint && expiredPartitions == 0) {
-            assertThat(history(tableId)).hasSize(20);
+            assertThat(history(tableId)).hasSize(22);
+            assertThat(tasks).isEmpty();
             assertThat(store.getCheckpoint(a, deltas.get(0))).isNotNull();
             return;
         }
+        // File deletion runs only after the registration has succeeded.
+        assertThat(store.getCheckpoint(a, deltas.get(0))).isNotNull();
+        assertThat(tasks).hasSize(1);
+        tasks.remove(0).run();
         assertThatThrownBy(() -> store.readDeltaManifest(deltas.get(0).getManifest()))
                 .isInstanceOf(IOException.class);
         assertThat(store.getCheckpoint(a, deltas.get(0))).isNull();
         assertThat(store.getCheckpoint(b, deltas.get(0))).isNull();
         if (expiredPartitions == 2) {
-            // Keep R20 and its two predecessors when all old partitions have expired.
-            assertThat(history(tableId)).containsExactly(82L, 81L, 80L);
+            // Keep R20, its two predecessors and both newer registrations.
+            assertThat(history(tableId)).containsExactly(82L, 81L, 80L, 79L, 78L);
             assertThat(store.getCheckpoint(a, deltas.get(16))).isNull();
         } else {
             // A's R17 is the oldest checkpoint, so R15 (snapshot 85) and later survive.
-            assertThat(history(tableId)).containsExactly(85L, 84L, 83L, 82L, 81L, 80L);
+            assertThat(history(tableId)).containsExactly(85L, 84L, 83L, 82L, 81L, 80L, 79L, 78L);
             assertThat(store.getCheckpoint(a, deltas.get(16))).isNotNull();
             assertThat(store.readDeltaManifest(deltas.get(14).getManifest())).isNotNull();
         }

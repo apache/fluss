@@ -175,15 +175,6 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     }
 
     @Override
-    public void deleteCheckpoint(TableBucket bucket, RegisteredIndexDelta registeredDelta)
-            throws IOException {
-        IndexCheckpoint checkpoint = getCheckpoint(bucket, registeredDelta);
-        if (checkpoint != null) {
-            checkpoints.deleteCheckpoint(checkpoint);
-        }
-    }
-
-    @Override
     public LocalBucketCheckpoint readCheckpoint(IndexCheckpoint checkpoint, File localDir)
             throws IOException {
         return checkpoints.readCheckpoint(checkpoint, localDir);

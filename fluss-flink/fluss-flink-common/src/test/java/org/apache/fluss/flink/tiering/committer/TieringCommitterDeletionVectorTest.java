@@ -22,6 +22,8 @@ import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringCommitter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory.TestingLakeCommitter;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
@@ -70,8 +72,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Exercises the DV committer against a real coordinator and position index store. */
 class TieringCommitterDeletionVectorTest extends FlinkTestBase {
     private final Configuration conf = FLUSS_CLUSTER_EXTENSION.getClientConfig();
-    private final FlussTableLakeSnapshotCommitter snapshots =
-            new FlussTableLakeSnapshotCommitter(conf);
+    private final TestingSnapshotCommitter snapshots = new TestingSnapshotCommitter(conf);
     private final DvLakeCommitter lake = new DvLakeCommitter();
     private final TestingLakeTieringFactory factory = new TestingLakeTieringFactory(lake);
     private final TieringCommitter<TestingWriteResult, TestingCommittable> committer =
@@ -163,18 +164,44 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
     }
 
     @Test
+    void testCommitDeletesFilesWhenTableIsNoLongerTierable() throws Exception {
+        lake.tieringFailure = new TableNoLongerTierableException("Another engine changed rows");
+        assertThatThrownBy(() -> commitBucket(EMPTY_LAKE, 1)).isSameAs(lake.tieringFailure);
+        assertThat(lake.getAbortedCommittables()).hasSize(1);
+        assertCommitFilesExist(false);
+    }
+
+    @Test
     void testRecoverAfterLostCommitResponse() throws Exception {
         lake.loseNextResponse = true;
         assertThatThrownBy(() -> commitBucket(EMPTY_LAKE, 1))
                 .isInstanceOf(IOException.class)
                 .hasMessage("Lost commit response");
+        verifySnapshotRecovery();
+    }
+
+    @Test
+    void testRecoverAfterFailedSnapshotRegistration() throws Exception {
+        snapshots.failNextRegistration = true;
+        assertThatThrownBy(() -> commitBucket(EMPTY_LAKE, 1))
+                .isInstanceOf(IOException.class)
+                .hasMessage("Failed to register lake snapshot");
+        verifySnapshotRecovery();
+    }
+
+    private void verifySnapshotRecovery() throws Exception {
+        assertThat(lake.latest.getLakeSnapshotId()).isOne();
+        assertThatThrownBy(() -> admin.getLatestLakeSnapshot(defaultTablePath).get())
+                .cause()
+                .isInstanceOf(LakeTableSnapshotNotExistException.class);
         assertThat(lake.getAbortedCommittables()).isEmpty();
         assertCommitFilesExist(true);
         assertThat(maxFileId()).isZero();
 
-        // Register snapshot 1 and discard the round staged on the old base.
+        // Register snapshot 1 and discard the files staged by the retry.
         assertThatThrownBy(() -> commitBucket(EMPTY_LAKE, 2))
-                .hasMessageContaining("Replan the round");
+                .hasMessageContaining("previousSnapshotId=null, recoveredSnapshotId=1");
+        assertThat(lake.latest.getLakeSnapshotId()).isOne();
         assertThat(lake.getAbortedCommittables()).hasSize(1);
         assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId()).isOne();
         assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
@@ -353,15 +380,53 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         }
     }
 
+    private static final class TestingSnapshotCommitter extends FlussTableLakeSnapshotCommitter {
+        private boolean failNextRegistration;
+
+        private TestingSnapshotCommitter(Configuration conf) {
+            super(conf);
+        }
+
+        @Override
+        public void commit(
+                long tableId,
+                long snapshotId,
+                String offsets,
+                @Nullable String readableOffsets,
+                @Nullable String manifest,
+                Map<TableBucket, Long> logEndOffsets,
+                Map<TableBucket, Long> timestamps,
+                @Nullable Long earliestSnapshotIdToKeep)
+                throws IOException {
+            if (failNextRegistration) {
+                failNextRegistration = false;
+                throw new IOException("Failed to register lake snapshot");
+            }
+            super.commit(
+                    tableId,
+                    snapshotId,
+                    offsets,
+                    readableOffsets,
+                    manifest,
+                    logEndOffsets,
+                    timestamps,
+                    earliestSnapshotIdToKeep);
+        }
+    }
+
     private static final class DvLakeCommitter extends TestingLakeCommitter {
         private CommitContext context;
         private CommittedLakeSnapshot latest;
+        @Nullable private TableNoLongerTierableException tieringFailure;
         private boolean loseNextResponse;
 
         @Override
         public LakeCommitResult commit(TestingCommittable committable, CommitContext context)
                 throws IOException {
             this.context = context;
+            if (tieringFailure != null) {
+                throw tieringFailure;
+            }
             LakeCommitResult result = super.commit(committable, context);
             latest =
                     new CommittedLakeSnapshot(

@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.server.zk.data.lake;
+package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -25,7 +25,6 @@ import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.metadata.TableBucket;
@@ -33,6 +32,8 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
@@ -62,9 +63,13 @@ public class LakeTableHelper {
 
     /** Creates a helper that runs position index maintenance on the supplied executor. */
     public LakeTableHelper(ZooKeeperClient zkClient, Executor ioExecutor) {
+        this(zkClient, new PositionIndexRetentionManager(zkClient, ioExecutor));
+    }
+
+    LakeTableHelper(
+            ZooKeeperClient zkClient, PositionIndexRetentionManager positionIndexRetentionManager) {
         this.zkClient = zkClient;
-        this.positionIndexRetentionManager =
-                new PositionIndexRetentionManager(zkClient, ioExecutor);
+        this.positionIndexRetentionManager = positionIndexRetentionManager;
     }
 
     /**
@@ -111,7 +116,9 @@ public class LakeTableHelper {
             LakeTable.LakeSnapshotMetadata lakeSnapshotMetadata,
             @Nullable Long earliestSnapshotIDToKeep)
             throws Exception {
-        register(tableId, lakeSnapshotMetadata, earliestSnapshotIDToKeep, null, null);
+        SnapshotRetention retention =
+                register(tableId, lakeSnapshotMetadata, earliestSnapshotIDToKeep, null, null);
+        checkNotNull(retention).discardUnusedOffsets();
     }
 
     /**
@@ -125,7 +132,7 @@ public class LakeTableHelper {
      * that lost the response can retry.
      *
      * @param earliestSnapshotIDToKeep the retention boundary for tables without deletion vectors.
-     *     DV tables retain all snapshots at registration and clean up asynchronously.
+     *     DV tables use the boundary from the last completed checkpoint check.
      * @throws InvalidRequestException if the delta manifest is not one of the table's, if the
      *     snapshot is registered with another delta, if the delta does not apply to the latest
      *     registered snapshot, or if it uses lower file ids
@@ -144,9 +151,8 @@ public class LakeTableHelper {
         long tableId = table.getTableId();
         boolean deletionVectorsEnabled = table.getTableConfig().isDeletionVectorsEnabled();
         if (deletionVectorsEnabled) {
-            // Buckets may still need older deltas to recover from their last checkpoint.
-            // PositionIndexRetentionManager prunes the history asynchronously.
-            earliestSnapshotIDToKeep = LakeCommitResult.KEEP_ALL_PREVIOUS;
+            earliestSnapshotIDToKeep =
+                    positionIndexRetentionManager.earliestSnapshotIdToKeep(tableId);
         } else if (earliestSnapshotIDToKeep == null) {
             throw new InvalidRequestException(
                     String.format(
@@ -154,26 +160,29 @@ public class LakeTableHelper {
                                     + " does not say the earliest snapshot to keep.",
                             lakeSnapshotMetadata.getSnapshotId(), tableId));
         }
-        int numRetainedSnapshots =
+        SnapshotRetention retention =
                 register(
                         tableId,
                         lakeSnapshotMetadata,
                         earliestSnapshotIDToKeep,
                         indexStore,
                         checkNotNull(deltaManifest));
+        if (retention == null) {
+            return;
+        }
         if (deletionVectorsEnabled) {
-            positionIndexRetentionManager.maybeCleanUp(table, indexStore, numRetainedSnapshots);
+            positionIndexRetentionManager.maybeScheduleCleanup(table, indexStore, retention);
+        } else {
+            retention.discardUnusedOffsets();
         }
     }
 
     /**
-     * Registers the snapshot with one versioned read of the lake table and one write conditional on
-     * that version, then deletes the offsets of the snapshots it drops. If another write lands in
-     * between, the registration fails.
-     *
-     * @return the retained history size, or zero if the delta was already registered
+     * Appends the snapshot and drops old entries in one versioned write. Returns {@code null} if
+     * the delta was already registered.
      */
-    private int register(
+    @Nullable
+    private SnapshotRetention register(
             long tableId,
             LakeTable.LakeSnapshotMetadata snapshot,
             @Nullable Long earliestSnapshotIDToKeep,
@@ -186,7 +195,7 @@ public class LakeTableHelper {
         Integer zkVersion = read.map(VersionedData::zkVersion).orElse(null);
         if (deltaManifest != null) {
             if (alreadyRegistered(tableId, table, snapshotId, deltaManifest)) {
-                return 0;
+                return null;
             }
             LakeIndexRegistration index =
                     readIndexRegistration(
@@ -200,8 +209,7 @@ public class LakeTableHelper {
         if (!tryWrite(tableId, new LakeTable(retention.kept), zkVersion)) {
             throw registrationConflict(tableId, snapshotId, deltaManifest != null);
         }
-        retention.discardUnusedOffsets();
-        return retention.kept.size();
+        return retention;
     }
 
     private boolean tryWrite(long tableId, LakeTable lakeTable, @Nullable Integer zkVersion)

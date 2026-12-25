@@ -22,6 +22,7 @@ import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.CommittedLakeSnapshot;
 import org.apache.fluss.lake.committer.LakeCommitRejectedException;
@@ -119,13 +120,19 @@ public class TieringCommitter<WriteResult, Committable> {
         List<WriteResult> writeResults = new ArrayList<>();
         Map<TableBucket, Long> logEndOffsets = new HashMap<>();
         Map<TableBucket, Long> logMaxTieredTimestamps = new HashMap<>();
-        TableBucketWriteResult<WriteResult> failed = null;
+        IllegalStateException splitFailure = null;
         for (TableBucketWriteResult<WriteResult> writeResult : committableWriteResults) {
             if (writeResult.writeResult() != null) {
                 writeResults.add(writeResult.writeResult());
             }
-            if (failed == null && writeResult.failureReason() != null) {
-                failed = writeResult;
+            if (splitFailure == null && writeResult.failureReason() != null) {
+                splitFailure =
+                        new IllegalStateException(
+                                String.format(
+                                        "The split of bucket %s of table %s failed: %s",
+                                        writeResult.tableBucket(),
+                                        tablePath,
+                                        writeResult.failureReason()));
             }
             if (writeResult.logEndOffset() < 0) {
                 continue;
@@ -153,13 +160,13 @@ public class TieringCommitter<WriteResult, Committable> {
                         committableWriteResults,
                         logEndOffsets,
                         logMaxTieredTimestamps,
-                        failed);
+                        splitFailure);
             }
-            if (failed != null) {
+            if (splitFailure != null) {
                 if (!writeResults.isEmpty()) {
                     abortQuietly(lakeCommitter, committable, tablePath);
                 }
-                throw splitFailure(failed, tablePath);
+                throw splitFailure;
             }
             if (!hasTieringProgress) {
                 LOG.info(
@@ -241,15 +248,13 @@ public class TieringCommitter<WriteResult, Committable> {
             return new TieringCommitResult<>(
                     hasTieringProgress ? committable : null,
                     hasTieringProgress ? lakeCommitResult.getTieringStats() : null);
+        } catch (Exception failure) {
+            // A catalog error during setup or recovery can hide the original split failure.
+            if (splitFailure != null && failure != splitFailure) {
+                failure.addSuppressed(splitFailure);
+            }
+            throw failure;
         }
-    }
-
-    private static IllegalStateException splitFailure(
-            TableBucketWriteResult<?> failed, TablePath tablePath) {
-        return new IllegalStateException(
-                String.format(
-                        "The split of bucket %s of table %s failed: %s",
-                        failed.tableBucket(), tablePath, failed.failureReason()));
     }
 
     private TieringCommitResult<Committable> commitWithDeletionVectors(
@@ -259,7 +264,7 @@ public class TieringCommitter<WriteResult, Committable> {
             List<TableBucketWriteResult<WriteResult>> results,
             Map<TableBucket, Long> tieredLogEndOffsets,
             Map<TableBucket, Long> timestamps,
-            @Nullable TableBucketWriteResult<WriteResult> failed)
+            @Nullable IllegalStateException splitFailure)
             throws Exception {
         long tableId = table.getTableId();
         TablePath path = table.getTablePath();
@@ -276,13 +281,20 @@ public class TieringCommitter<WriteResult, Committable> {
             if (missing != null) {
                 registerMissingLakeSnapshot(tableId, lakeTableSnapshotDir, missing);
             }
-            if (failed != null) {
-                throw splitFailure(failed, path);
+            if (splitFailure != null) {
+                throw splitFailure;
             }
             if (tieredLogEndOffsets.isEmpty()) {
                 return new TieringCommitResult<>(null, null);
             }
-            checkState(missing == null, "Recovered a lake snapshot of %s. Replan the round.", path);
+            if (missing != null) {
+                throw new IllegalStateException(
+                        String.format(
+                                "Recovered a lake snapshot for table %s (previousSnapshotId=%s,"
+                                        + " recoveredSnapshotId=%s)."
+                                        + " Replan the tiering splits from the recovered snapshot.",
+                                path, baseSnapshotId, missing.getLakeSnapshotId()));
+            }
             // A split can advance through empty WAL batches without staging an index delta.
             long registeredBase = baseSnapshotId == null ? EMPTY_LAKE : baseSnapshotId;
             for (TableBucketWriteResult<WriteResult> result : results) {
@@ -292,7 +304,7 @@ public class TieringCommitter<WriteResult, Committable> {
                 checkState(
                         result.baseLakeSnapshotId() == registeredBase,
                         "Bucket %s was planned on snapshot %s, but the registered snapshot is %s."
-                                + " Replan the round.",
+                                + " Replan the tiering splits from the registered snapshot.",
                         result.tableBucket(),
                         result.baseLakeSnapshotId(),
                         registeredBase);
@@ -320,7 +332,7 @@ public class TieringCommitter<WriteResult, Committable> {
         LakeCommitResult committed;
         try {
             committed = lake.commit(committable, context);
-        } catch (LakeCommitRejectedException rejected) {
+        } catch (LakeCommitRejectedException | TableNoLongerTierableException rejected) {
             abortDeletionVectorCommit(lake, committable, path, store, offsets, manifest, rejected);
             throw rejected;
         }

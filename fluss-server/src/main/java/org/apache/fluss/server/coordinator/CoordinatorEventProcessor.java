@@ -154,7 +154,6 @@ import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdsZNode;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTarget;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadTransaction;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 import org.apache.fluss.utils.FlussPaths;
@@ -230,6 +229,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private final long zkRetryDelayMs;
     private final long offlineLeaderRetryDelayMs;
     private final CompletedSnapshotStoreManager completedSnapshotStoreManager;
+    private final PositionIndexRetentionManager positionIndexRetentionManager;
     private final LakeTableHelper lakeTableHelper;
     // Tracks the exact assignment last confirmed in ZooKeeper for an active rebalance bucket. A
     // write attempt invalidates the entry before it starts.
@@ -352,7 +352,9 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                 conf.get(ConfigOptions.COORDINATOR_BULKLOAD_RESULT_RETENTION).toMillis();
         this.zkRetryDelayMs = conf.get(ConfigOptions.ZOOKEEPER_RETRY_WAIT).toMillis();
         this.ioExecutor = ioExecutor;
-        this.lakeTableHelper = new LakeTableHelper(zooKeeperClient, ioExecutor);
+        this.positionIndexRetentionManager =
+                new PositionIndexRetentionManager(zooKeeperClient, ioExecutor);
+        this.lakeTableHelper = new LakeTableHelper(zooKeeperClient, positionIndexRetentionManager);
     }
 
     public CoordinatorEventManager getCoordinatorEventManager() {
@@ -1663,6 +1665,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         }
         if (dropTableEvent.isDataLakeEnabled()) {
             lakeTableTieringManager.removeLakeTable(tableId);
+            positionIndexRetentionManager.removeTable(tableId);
         }
 
         // for partitioned table, if all the partitions of this table have been deleted,

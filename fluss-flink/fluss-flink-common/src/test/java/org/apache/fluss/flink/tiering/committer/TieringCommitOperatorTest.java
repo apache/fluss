@@ -20,6 +20,7 @@ package org.apache.fluss.flink.tiering.committer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.tiering.FlussTableLakeSnapshotCommitter;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
@@ -399,6 +400,31 @@ class TieringCommitOperatorTest extends FlinkTestBase {
                                         .containsExactlyInAnyOrder(1, 2));
         assertThat(output).isEmpty();
         verifyNoLakeSnapshot(tablePath);
+    }
+
+    @Test
+    void testReportSplitFailureWhenCatalogIsUnavailable() throws Exception {
+        TablePath table = tableNames.tablePath("fluss", "catalog_unavailable");
+        long tableId = createTable(table, DEFAULT_PK_TABLE_DESCRIPTOR);
+        TestingLakeTieringFactory factory =
+                new TestingLakeTieringFactory() {
+                    @Override
+                    public TestingLakeCommitter createLakeCommitter(CommitterInitContext context)
+                            throws IOException {
+                        throw new IOException("Catalog unavailable");
+                    }
+                };
+        reopenCommitter(factory, new Configuration());
+        TableBucket bucket = new TableBucket(tableId, 0);
+        TieringLogSplit split = new TieringLogSplit(table, bucket, null, 0, 10, 1);
+        committerOperator.processElement(
+                new StreamRecord<>(
+                        TableBucketWriteResult.failed(
+                                split, new IOException("Split read failed"))));
+
+        awaitCommitEvent();
+        assertThat(((FailedTieringEvent) lastSourceEvent()).failReason())
+                .contains("Catalog unavailable", bucket.toString(), "Split read failed");
     }
 
     @Test
