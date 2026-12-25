@@ -238,9 +238,8 @@ macro_rules! group_methods {
             /// provided across scanners/processes using the same group and bucket.
             /// At most 64 commits may be pending per scanner. A full queue returns
             /// `Error::BufferExhausted` before enqueueing; retry after a pending commit finishes. Enqueue errors do not invoke the callback.
-            /// After a possibly late write, the scanner accepts a higher offset or an identical
-            /// offset and metadata for that bucket. An unsafe rewind, even after a seek, returns
-            /// `NeedsRecovery`. A late write can overwrite a higher commit and cause replay.
+            /// Even after a successful retry, a delayed earlier request can overwrite a
+            /// later offset or its metadata. This can undo a rewind or cause replay.
             pub fn commit_offsets_async(
                 &self,
                 offsets: HashMap<TableBucket, OffsetAndMetadata>,
@@ -280,7 +279,8 @@ macro_rules! group_methods {
             }
 
             /// Awaits persistence of explicit next offsets and optional metadata.
-            /// Bucket failures retain all outcomes. The rewind rules of `commit_offsets_async` apply.
+            /// Bucket failures retain all outcomes. As with `commit_offsets_async`, a delayed
+            /// earlier request can overwrite this commit.
             pub async fn commit_offsets_sync(
                 &self,
                 offsets: HashMap<TableBucket, OffsetAndMetadata>,

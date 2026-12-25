@@ -318,13 +318,6 @@ async fn bucket_admission_errors_retry_on_the_same_owner_but_after_append_is_unk
     );
     assert_eq!(&owner.received.lock()[2..], [10, 10, 10]);
     assert!(bootstrap.received.lock().is_empty());
-    assert!(matches!(
-        bootstrap
-            .group
-            .commit_sync(HashMap::from([(b, OffsetAndMetadata::new(0))]))
-            .await,
-        Err(OffsetCommitError::NeedsRecovery)
-    ));
 }
 
 #[tokio::test]
@@ -351,16 +344,6 @@ async fn bucket_retry_keeps_uncertainty_only_for_the_redirected_offset() {
     };
     assert!(matches!(&results[&a], OffsetCommitOutcome::Rejected(e) if e.code == 48));
     assert!(matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == 48));
-    assert!(matches!(
-        new.commit(0).await.unwrap()[&a],
-        OffsetCommitOutcome::Committed
-    ));
-    assert!(matches!(
-        new.group
-            .commit_sync(HashMap::from([(b, OffsetAndMetadata::new(0))]))
-            .await,
-        Err(OffsetCommitError::NeedsRecovery)
-    ));
 }
 
 #[tokio::test]
@@ -392,14 +375,7 @@ async fn failed_retry_keeps_acknowledged_buckets_and_lost_reply_uncertainty() {
     };
     assert!(matches!(results[&a], OffsetCommitOutcome::Committed));
     assert!(matches!(&results[&b], OffsetCommitOutcome::Unknown(e) if e.code == 48));
-    assert!(matches!(
-        new.group
-            .commit_sync(HashMap::from([(b, OffsetAndMetadata::new(0))]))
-            .await,
-        Err(OffsetCommitError::NeedsRecovery)
-    ));
-    new.commit(0).await.unwrap();
-    assert_eq!(*new.received.lock(), [20, 20, 0]);
+    assert_eq!(*new.received.lock(), [20, 20]);
 }
 
 #[tokio::test]
@@ -415,30 +391,21 @@ async fn disconnect_before_sending_allows_retry_and_rewind() {
 }
 
 #[tokio::test]
-async fn retry_after_lost_ack_cannot_fence_the_first_write() {
+async fn rewind_after_lost_ack_commits_the_whole_batch() {
     let peer = CommitPeer::start([Reply::Disconnect]).await;
     peer.commit(10).await.unwrap();
     assert_eq!(*peer.received.lock(), [10, 10]);
-    peer.commit(11).await.unwrap();
-    assert!(matches!(
-        peer.commit(9).await,
-        Err(OffsetCommitError::NeedsRecovery)
-    ));
-    let mut changed = OffsetAndMetadata::new(10);
-    changed.metadata = Some("new".into());
-    assert!(matches!(
-        peer.group
-            .enqueue(HashMap::from([(TableBucket::new(1, 0), changed)]))
-            .unwrap()
-            .await,
-        Err(OffsetCommitError::NeedsRecovery)
-    ));
-    let other = TableBucket::new(1, 1);
+
     peer.group
-        .enqueue(HashMap::from([(other, OffsetAndMetadata::new(1))]))
-        .unwrap()
+        .commit_sync(HashMap::from([
+            (TableBucket::new(1, 0), OffsetAndMetadata::new(9)),
+            (TableBucket::new(1, 1), OffsetAndMetadata::new(20)),
+        ]))
         .await
         .unwrap();
+    let mut batch = peer.received.lock()[2..].to_vec();
+    batch.sort_unstable();
+    assert_eq!(batch, [9, 20]);
 }
 
 #[tokio::test]
@@ -555,17 +522,14 @@ async fn admin_alter_reports_partial_failure_with_all_bucket_outcomes() {
 }
 
 #[tokio::test]
-async fn timeout_after_sending_guards_a_rewind() {
+async fn timeout_after_sending_does_not_block_a_rewind() {
     let peer = CommitPeer::start([Reply::Withhold]).await;
     assert!(matches!(
         peer.commit(10).await,
         Err(OffsetCommitError::Unknown(_))
     ));
-    peer.commit(11).await.unwrap();
-    assert!(matches!(
-        peer.commit(9).await,
-        Err(OffsetCommitError::NeedsRecovery)
-    ));
+    peer.commit(9).await.unwrap();
+    assert_eq!(*peer.received.lock(), [10, 9]);
 }
 
 #[tokio::test]
