@@ -3188,8 +3188,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                     throw missingPositionIndexManifestException(tableId);
                                 }
                                 // this involves IO operation (ZK), so we do it in ioExecutor
-                                lakeTableHelper.registerLakeTableSnapshotV1(
-                                        tableId, lakeTableSnapshotEntry.getValue());
+                                LakeTableHelper.registerLakeTableSnapshotV1(
+                                        zooKeeperClient,
+                                        tableId,
+                                        lakeTableSnapshotEntry.getValue());
                             } catch (Exception e) {
                                 failedTableIds.add(tableId);
                                 ApiError error = ApiError.fromThrowable(e);

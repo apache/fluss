@@ -48,7 +48,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
-import java.util.concurrent.Executor;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -61,11 +60,6 @@ public class LakeTableHelper {
     private final ZooKeeperClient zkClient;
     private final PositionIndexRetentionManager positionIndexRetentionManager;
 
-    /** Creates a helper that runs position index maintenance on the supplied executor. */
-    public LakeTableHelper(ZooKeeperClient zkClient, Executor ioExecutor) {
-        this(zkClient, new PositionIndexRetentionManager(zkClient, ioExecutor));
-    }
-
     LakeTableHelper(
             ZooKeeperClient zkClient, PositionIndexRetentionManager positionIndexRetentionManager) {
         this.zkClient = zkClient;
@@ -76,11 +70,13 @@ public class LakeTableHelper {
      * Upserts a lake table snapshot for the given table, stored in v1 format. Note: this method is
      * just for back compatibility.
      *
+     * @param zkClient the ZooKeeper client used to read and update the lake table
      * @param tableId the table ID
      * @param lakeTableSnapshot the new snapshot to upsert
      * @throws Exception if the operation fails
      */
-    public void registerLakeTableSnapshotV1(long tableId, LakeTableSnapshot lakeTableSnapshot)
+    public static void registerLakeTableSnapshotV1(
+            ZooKeeperClient zkClient, long tableId, LakeTableSnapshot lakeTableSnapshot)
             throws Exception {
         Optional<LakeTable> optPreviousLakeTable = zkClient.getLakeTable(tableId);
         // Merge with previous snapshot if exists
@@ -396,14 +392,10 @@ public class LakeTableHelper {
         }
     }
 
-    public TableBucketOffsets mergeTableBucketOffsets(
+    /** Merges new offsets with the previous snapshot, keeping offsets for idle buckets. */
+    public static TableBucketOffsets mergeTableBucketOffsets(
             LakeTable previousLakeTable, TableBucketOffsets newTableBucketOffsets)
             throws Exception {
-        // Merge current  with previous one since the current request
-        // may not carry all buckets for the table. It typically only carries buckets
-        // that were written after the previous commit.
-
-        // merge log end offsets, current will override the previous
         Map<TableBucket, Long> bucketLogEndOffset =
                 new HashMap<>(
                         previousLakeTable.getOrReadLatestTableSnapshot().getBucketLogEndOffset());
@@ -411,7 +403,8 @@ public class LakeTableHelper {
         return new TableBucketOffsets(newTableBucketOffsets.getTableId(), bucketLogEndOffset);
     }
 
-    public FsPath storeLakeTableOffsetsFile(
+    /** Writes the lake snapshot's bucket offsets and returns the file path. */
+    public static FsPath storeLakeTableOffsetsFile(
             String remoteDataDir, TablePath tablePath, TableBucketOffsets tableBucketOffsets)
             throws Exception {
         // get the remote file path to store the lake table snapshot offset information

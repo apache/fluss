@@ -120,13 +120,13 @@ public class TieringCommitter<WriteResult, Committable> {
         List<WriteResult> writeResults = new ArrayList<>();
         Map<TableBucket, Long> logEndOffsets = new HashMap<>();
         Map<TableBucket, Long> logMaxTieredTimestamps = new HashMap<>();
-        IllegalStateException splitFailure = null;
+        Exception firstSplitFailure = null;
         for (TableBucketWriteResult<WriteResult> writeResult : committableWriteResults) {
             if (writeResult.writeResult() != null) {
                 writeResults.add(writeResult.writeResult());
             }
-            if (splitFailure == null && writeResult.failureReason() != null) {
-                splitFailure =
+            if (firstSplitFailure == null && writeResult.failureReason() != null) {
+                firstSplitFailure =
                         new IllegalStateException(
                                 String.format(
                                         "The split of bucket %s of table %s failed: %s",
@@ -160,13 +160,13 @@ public class TieringCommitter<WriteResult, Committable> {
                         committableWriteResults,
                         logEndOffsets,
                         logMaxTieredTimestamps,
-                        splitFailure);
+                        firstSplitFailure);
             }
-            if (splitFailure != null) {
+            if (firstSplitFailure != null) {
                 if (!writeResults.isEmpty()) {
                     abortQuietly(lakeCommitter, committable, tablePath);
                 }
-                throw splitFailure;
+                throw firstSplitFailure;
             }
             if (!hasTieringProgress) {
                 LOG.info(
@@ -250,8 +250,8 @@ public class TieringCommitter<WriteResult, Committable> {
                     hasTieringProgress ? lakeCommitResult.getTieringStats() : null);
         } catch (Exception failure) {
             // A catalog error during setup or recovery can hide the original split failure.
-            if (splitFailure != null && failure != splitFailure) {
-                failure.addSuppressed(splitFailure);
+            if (firstSplitFailure != null && failure != firstSplitFailure) {
+                failure.addSuppressed(firstSplitFailure);
             }
             throw failure;
         }
@@ -264,7 +264,7 @@ public class TieringCommitter<WriteResult, Committable> {
             List<TableBucketWriteResult<WriteResult>> results,
             Map<TableBucket, Long> tieredLogEndOffsets,
             Map<TableBucket, Long> timestamps,
-            @Nullable IllegalStateException splitFailure)
+            @Nullable Exception firstSplitFailure)
             throws Exception {
         long tableId = table.getTableId();
         TablePath path = table.getTablePath();
@@ -281,8 +281,8 @@ public class TieringCommitter<WriteResult, Committable> {
             if (missing != null) {
                 registerMissingLakeSnapshot(tableId, lakeTableSnapshotDir, missing);
             }
-            if (splitFailure != null) {
-                throw splitFailure;
+            if (firstSplitFailure != null) {
+                throw firstSplitFailure;
             }
             if (tieredLogEndOffsets.isEmpty()) {
                 return new TieringCommitResult<>(null, null);

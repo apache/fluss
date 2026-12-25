@@ -939,11 +939,11 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                     new Object[] {
                                         1, "us", ANOTHER_ORIGINAL_PARTITION, "another-v1"
                                     })));
-            new LakeTableHelper(zkClient, Runnable::run)
-                    .registerLakeTableSnapshotV1(
-                            TABLE_ID,
-                            new LakeTableSnapshot(
-                                    1L, Collections.singletonMap(TABLE_BUCKET, lakeCommitOffset)));
+            LakeTableHelper.registerLakeTableSnapshotV1(
+                    zkClient,
+                    TABLE_ID,
+                    new LakeTableSnapshot(
+                            1L, Collections.singletonMap(TABLE_BUCKET, lakeCommitOffset)));
             assertThat(replica.getLakeLogEndOffset()).isEqualTo(-1L);
 
             // Dropping the leader KV tablet forces promotion to rebuild the historical overlay.
