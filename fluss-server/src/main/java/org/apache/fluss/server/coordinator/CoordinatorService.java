@@ -1163,7 +1163,8 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     private void alterTableSchema(
             TablePath tablePath, List<TableChange> changes, boolean ignoreIfNotExists) {
         // Keep the public contract at ADD LAST until readers and writers support evolution.
-        for (TableChange change : changes) {
+        for (int i = 0; i < changes.size(); i++) {
+            TableChange change = changes.get(i);
             if (SchemaUpdate.isTopLevelAppend(change)) {
                 continue;
             }
@@ -1173,6 +1174,12 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                     return;
                 }
                 throw new TableNotExistException("Table '" + tablePath + "' does not exist.");
+            }
+            if (i > 0) {
+                // Report errors in preceding ADDs first, without publishing a partial schema.
+                SchemaUpdate.applySchemaChanges(
+                        metadataManager.getLatestSchema(tablePath).getSchema(),
+                        changes.subList(0, i));
             }
             if (change instanceof TableChange.DropColumn) {
                 throw new SchemaChangeException("Not support drop column now.");

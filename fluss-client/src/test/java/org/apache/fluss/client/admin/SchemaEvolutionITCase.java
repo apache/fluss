@@ -206,13 +206,16 @@ class SchemaEvolutionITCase extends ClientToServerITCaseBase {
     void testAdminRejectsWholeRequestContainingUnsupportedChange() throws Exception {
         createOrders(ORDERS);
         SchemaInfo original = admin.getTableSchema(path).get();
-        List<TableChange> changes =
-                Arrays.asList(
-                        TableChange.addColumn(
-                                "x", DataTypes.INT(), null, TableChange.ColumnPosition.last()),
-                        TableChange.dropColumn("b"));
-        assertThatThrownBy(() -> admin.alterTable(path, changes, false).get())
+        TableChange.ColumnPosition last = TableChange.ColumnPosition.last();
+        TableChange addX = TableChange.addColumn("x", DataTypes.INT(), null, last);
+        TableChange addId = TableChange.addColumn("id", DataTypes.INT(), null, last);
+        TableChange drop = TableChange.dropColumn("b");
+        assertThatThrownBy(() -> admin.alterTable(path, Arrays.asList(addX, drop), false).get())
                 .hasMessageContaining("Not support drop column now.");
+        assertThatThrownBy(
+                        () -> admin.alterTable(path, Arrays.asList(addX, addId, drop), false).get())
+                .hasCauseInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("Column id already exists.");
         assertSchemaWithFieldIds(admin.getTableSchema(path).get(), original);
     }
 
