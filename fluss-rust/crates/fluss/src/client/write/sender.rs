@@ -2587,13 +2587,20 @@ mod tests {
         request_id
     }
 
-    /// `(request_id, batch_sequence)` of the next ProduceLog frame.
-    async fn read_produce_sequence(stream: &mut TcpStream) -> (i32, i32) {
+    async fn read_produce_batch(stream: &mut TcpStream) -> (i32, LogRecordBatch) {
         let (api_key, request_id, body) = read_write_request(stream).await;
         assert_eq!(api_key, 1014, "expected a ProduceLog request");
         let request = crate::proto::ProduceLogRequest::decode(&body[..]).expect("produce body");
-        let batch = LogRecordBatch::new(Bytes::copy_from_slice(&request.buckets_req[0].records));
+        assert_eq!(request.buckets_req.len(), 1);
+        let batch = LogRecordBatch::new(request.buckets_req[0].records.clone());
+        batch.ensure_valid().expect("valid log batch");
         assert_eq!(batch.writer_id(), 42);
+        (request_id, batch)
+    }
+
+    /// `(request_id, batch_sequence)` of the next ProduceLog frame.
+    async fn read_produce_sequence(stream: &mut TcpStream) -> (i32, i32) {
+        let (request_id, batch) = read_produce_batch(stream).await;
         (request_id, batch.batch_sequence())
     }
 
@@ -3701,6 +3708,73 @@ mod tests {
                 read_request_frame(&mut stream).now_or_never().is_none(),
                 "a batch from the old writer must not be sent"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn retried_log_batch_preserves_rows_after_sequence_adjustment() {
+        use crate::record::{ReadContext, to_arrow_schema};
+        use crate::row::DataGetters;
+
+        bounded(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let (sender, cluster, table) = ordered_write_stack(listener_port(&listener), 0, 2);
+            let path = Arc::new(PhysicalTablePath::of(Arc::new(table.table_path.clone())));
+            let append = |id: i32| {
+                let row = GenericRow::from_data(vec![id]);
+                let record = WriteRecord::for_append(table.clone(), path.clone(), 1, &row);
+                let result = sender
+                    .accumulator
+                    .append(&record, 0, &cluster, false)
+                    .unwrap();
+                sender.accumulator.wakeup_sender();
+                result.result_handle.unwrap()
+            };
+
+            let first = append(1);
+            let (tx, task) = run_sender(&sender);
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let (first_id, first_seq) = read_produce_sequence(&mut stream).await;
+            let second = append(2);
+            let (second_id, second_seq) = read_produce_sequence(&mut stream).await;
+            assert_eq!((first_seq, second_seq), (0, 1));
+
+            respond_produce(&mut stream, first_id, FlussError::AuthorizationException).await;
+            assert!(matches!(
+                first.wait().await.unwrap(),
+                Err(broadcast::Error::WriteFailed { code, .. })
+                    if code == FlussError::AuthorizationException.code()
+            ));
+            respond_produce(
+                &mut stream,
+                second_id,
+                FlussError::OutOfOrderSequenceException,
+            )
+            .await;
+
+            let (retry_id, retry) = read_produce_batch(&mut stream).await;
+            assert_eq!(retry.batch_sequence(), 0);
+            assert_eq!(retry.record_count(), 1);
+            let row_type = Arc::new(table.get_row_type().clone());
+            let context = ReadContext::new(to_arrow_schema(&row_type).unwrap(), row_type, false);
+            let ids: Vec<_> = retry
+                .records(&context)
+                .expect("decode retried rows")
+                .map(|record| record.row().get_int(0).unwrap())
+                .collect();
+            assert_eq!(ids, [2]);
+            assert!(second.wait().now_or_never().is_none());
+
+            respond_produce(&mut stream, retry_id, FlussError::None).await;
+            assert!(second.wait().await.unwrap().is_ok());
+            assert_eq!(
+                sender
+                    .idempotence_manager
+                    .in_flight_count(&TableBucket::new(1, 0)),
+                0
+            );
+            finish_sender(&sender, tx, task).await;
         })
         .await;
     }
