@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
-import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
 import org.apache.fluss.utils.BytesUtils;
@@ -155,12 +154,15 @@ final class PendingDeletes {
         store.reset();
     }
 
+    long readableOffset() {
+        return readableOffset;
+    }
+
     long nextOffsetToApply() {
         return nextOffsetToApply;
     }
 
-    @VisibleForTesting
-    long[] logDeletionVector() {
-        return logDeletionVector.toArray();
+    Roaring64Bitmap logDeletionVector() {
+        return logDeletionVector;
     }
 }

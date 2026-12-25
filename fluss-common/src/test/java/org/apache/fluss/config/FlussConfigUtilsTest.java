@@ -194,6 +194,13 @@ class FlussConfigUtilsTest {
                 .isInstanceOf(IllegalConfigurationException.class)
                 .hasMessageContaining(ConfigOptions.TABLET_SERVER_ID.key())
                 .hasMessageContaining("it must be greater than or equal 0");
+
+        conf.set(ConfigOptions.TABLET_SERVER_ID, 0);
+        validateTabletConfigs(conf);
+        conf.set(ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE, MemorySize.parse("2gb"));
+        assertThatThrownBy(() -> validateTabletConfigs(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE.key());
     }
 
     @Test

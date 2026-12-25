@@ -19,6 +19,11 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.DeletionVectorsTooLargeException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.metadata.TableBucket;
@@ -52,8 +57,6 @@ import java.util.function.LongSupplier;
  * <p>KV flushes write the pending deletes. Once the high watermark passes them, a background task
  * applies them to the deletion vectors. The local RocksDBs are in the KV tablet's directory and
  * close with the tablet.
- *
- * <p>TODO: a new leader's deletion vectors miss the changes before it, until #5303 rebuilds them.
  */
 @Internal
 @ThreadSafe
@@ -66,9 +69,12 @@ public final class DeletionVectorManager implements Closeable {
 
     @VisibleForTesting static final long RETRY_DELAY_MS = 1_000;
 
+    private static final long WARN_RESPONSE_SIZE = MemorySize.parse("64mb").getBytes();
+
     private final TableBucket tableBucket;
     private final LongSupplier highWatermark;
     private final Scheduler scheduler;
+    private final long maxResponseSize;
     private final AtomicBoolean taskScheduled = new AtomicBoolean();
 
     private final PendingDeletesStore pendingDeletesStore;
@@ -83,6 +89,17 @@ public final class DeletionVectorManager implements Closeable {
     @GuardedBy("this")
     private final Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
 
+    // -1 for the empty lake
+    @GuardedBy("this")
+    private long lakeSnapshotId = -1;
+
+    // the end offset that reads had before a snapshot switch, so they never go back
+    @GuardedBy("this")
+    private long minLogEndOffset;
+
+    @GuardedBy("this")
+    private boolean needsRebuild;
+
     @GuardedBy("this")
     private boolean closed;
 
@@ -91,13 +108,15 @@ public final class DeletionVectorManager implements Closeable {
             PendingDeletesStore pendingDeletesStore,
             PositionIndex positionIndex,
             LongSupplier highWatermark,
-            Scheduler scheduler) {
+            Scheduler scheduler,
+            long maxResponseSize) {
         this.tableBucket = tableBucket;
         this.pendingDeletesStore = pendingDeletesStore;
         this.pendingDeletes = new PendingDeletes(pendingDeletesStore);
         this.positionIndex = positionIndex;
         this.highWatermark = highWatermark;
         this.scheduler = scheduler;
+        this.maxResponseSize = maxResponseSize;
     }
 
     /**
@@ -110,7 +129,8 @@ public final class DeletionVectorManager implements Closeable {
             @Nullable Cache blockCache,
             @Nullable WriteBufferManager writeBufferManager,
             LongSupplier highWatermark,
-            Scheduler scheduler)
+            Scheduler scheduler,
+            long maxResponseSize)
             throws IOException {
         File dir = new File(kvTabletDir, DIR_NAME);
         PendingDeletesStore pendingDeletesStore =
@@ -123,7 +143,8 @@ public final class DeletionVectorManager implements Closeable {
                     PositionIndex.open(
                             new File(dir, "position-index"), blockCache, writeBufferManager),
                     highWatermark,
-                    scheduler);
+                    scheduler,
+                    maxResponseSize);
         } catch (Throwable t) {
             IOUtils.closeQuietly(pendingDeletesStore);
             throw t;
@@ -191,15 +212,100 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /** Moves to the next lake snapshot and builds the deletion vectors again for it. */
-    public synchronized void switchToSnapshot(long readableOffset, LocalBucketDelta indexDelta)
+    public synchronized void switchToSnapshot(
+            long lakeSnapshotId, long readableOffset, LocalBucketDelta indexDelta)
             throws IOException {
         if (closed) {
             return;
         }
         positionIndex.ingest(indexDelta);
+        this.lakeSnapshotId = lakeSnapshotId;
+        minLogEndOffset = Math.max(minLogEndOffset, pendingDeletes.nextOffsetToApply());
         lakeDeletionVectors.clear();
         pendingDeletes.advanceReadableOffset(readableOffset);
         requestApplyCommittedDeletes();
+    }
+
+    /**
+     * Refuses reads, since changes were written to the KV without their pending deletes.
+     *
+     * <p>TODO: rebuild the deletion vectors, see #5303.
+     */
+    public synchronized void markNeedsRebuild() {
+        needsRebuild = true;
+    }
+
+    /**
+     * Returns a copy of the deletion vectors up to the last applied change.
+     *
+     * @param requestedSnapshotId the lake snapshot they must be on, or null for any
+     * @throws DeletionVectorsNotReadyException if they can't be read yet
+     * @throws DeletionVectorsTooLargeException if they are larger than a response may be
+     */
+    public synchronized BucketDeletionVectors getDeletionVectors(
+            @Nullable Long requestedSnapshotId) {
+        if (closed) {
+            throw new NotLeaderOrFollowerException(
+                    String.format("Bucket %s is no longer led by this server.", tableBucket));
+        }
+        if (needsRebuild) {
+            throw new DeletionVectorsNotReadyException(
+                    String.format(
+                            "The deletion vectors of bucket %s are not rebuilt yet after its leader"
+                                    + " changed.",
+                            tableBucket));
+        }
+        if (requestedSnapshotId != null && requestedSnapshotId != lakeSnapshotId) {
+            throw new DeletionVectorsNotReadyException(
+                    String.format(
+                            "The deletion vectors of bucket %s are on lake snapshot %s, not on %s.",
+                            tableBucket, lakeSnapshotId, requestedSnapshotId));
+        }
+        long logEndOffset = pendingDeletes.nextOffsetToApply();
+        if (logEndOffset < minLogEndOffset) {
+            throw new DeletionVectorsNotReadyException(
+                    String.format(
+                            "The deletion vectors of bucket %s on lake snapshot %s are at offset %s,"
+                                    + " but were at %s before the snapshot switch.",
+                            tableBucket, lakeSnapshotId, logEndOffset, minLogEndOffset));
+        }
+        Roaring64Bitmap logDeletionVector = pendingDeletes.logDeletionVector();
+        checkSize(logDeletionVector);
+        Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
+        lakeDeletionVectors.forEach(
+                (dataFile, rows) -> copiedLakeDeletionVectors.put(dataFile, rows.clone()));
+        return new BucketDeletionVectors(
+                lakeSnapshotId,
+                pendingDeletes.readableOffset(),
+                logEndOffset,
+                logDeletionVector.clone(),
+                copiedLakeDeletionVectors);
+    }
+
+    @GuardedBy("this")
+    private void checkSize(Roaring64Bitmap logDeletionVector) {
+        long size = logDeletionVector.serializedSizeInBytes();
+        for (Roaring64Bitmap lakeDeletionVector : lakeDeletionVectors.values()) {
+            size += lakeDeletionVector.serializedSizeInBytes();
+        }
+        if (size > maxResponseSize) {
+            throw new DeletionVectorsTooLargeException(
+                    String.format(
+                            "The deletion vectors of bucket %s take %s bytes, more than the limit of"
+                                    + " %s bytes. Raise %s to read and tier the table again.",
+                            tableBucket,
+                            size,
+                            maxResponseSize,
+                            ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE.key()));
+        }
+        if (size >= WARN_RESPONSE_SIZE) {
+            LOG.warn(
+                    "The deletion vectors of bucket {} take {} bytes, and reads fail above {}."
+                            + " Check that the table's tiering keeps up.",
+                    tableBucket,
+                    size,
+                    maxResponseSize);
+        }
     }
 
     @VisibleForTesting
@@ -215,16 +321,6 @@ public final class DeletionVectorManager implements Closeable {
     @VisibleForTesting
     synchronized PositionIndex positionIndex() {
         return positionIndex;
-    }
-
-    @VisibleForTesting
-    synchronized long[] logDeletionVector() {
-        return pendingDeletes.logDeletionVector();
-    }
-
-    @VisibleForTesting
-    synchronized Map<String, Roaring64Bitmap> lakeDeletionVectors() {
-        return new HashMap<>(lakeDeletionVectors);
     }
 
     @Override

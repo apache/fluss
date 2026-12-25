@@ -38,6 +38,7 @@ import org.apache.fluss.config.cluster.AlterConfig;
 import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvSnapshotNotExistException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
@@ -1493,6 +1494,36 @@ public class FlussAuthorizationITCase {
                 .createKvSnapshotLease("test-acquire-lease", Duration.ofDays(1).toMillis())
                 .dropLease()
                 .get();
+    }
+
+    @Test
+    void testGetDeletionVectors() throws Exception {
+        TableBucket bucket =
+                new TableBucket(rootAdmin.getTableInfo(data1TablePathPk).get().getTableId(), 0);
+        allowGuest(OperationType.DESCRIBE, data1TablePathPk);
+        assertThatThrownBy(
+                        () -> guestAdmin.getDeletionVectors(data1TablePathPk, bucket, null).get())
+                .rootCause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining("operate READ on resource");
+
+        allowGuest(READ, data1TablePathPk);
+        assertThatThrownBy(
+                        () -> guestAdmin.getDeletionVectors(data1TablePathPk, bucket, null).get())
+                .rootCause()
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("has no deletion vectors");
+    }
+
+    private void allowGuest(OperationType operation, TablePath tablePath) throws Exception {
+        List<AclBinding> aclBindings =
+                Collections.singletonList(
+                        new AclBinding(
+                                Resource.table(tablePath),
+                                new AccessControlEntry(
+                                        guestPrincipal, "*", operation, PermissionType.ALLOW)));
+        rootAdmin.createAcls(aclBindings).all().get();
+        FLUSS_CLUSTER_EXTENSION.waitUntilAuthenticationSync(aclBindings, true);
     }
 
     @Test

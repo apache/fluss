@@ -39,6 +39,7 @@ import org.apache.fluss.row.encode.KvNamespace;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.log.FetchIsolation;
@@ -180,6 +181,11 @@ public class KvRecoverHelper {
 
         // the all data up to nextLogOffset has been flush into kv
         kvTablet.setFlushedLogOffset(nextLogOffset);
+        DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
+        if (deletionVectorManager != null && nextLogOffset > 0) {
+            // the changes before it wrote no pending deletes
+            deletionVectorManager.markNeedsRebuild();
+        }
         // if we have valid row count (means this table supports row count),
         // update the row count in kv tablet
         if (recoverPointRowCount != null) {

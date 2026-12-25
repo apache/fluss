@@ -662,7 +662,10 @@ public final class KvTablet {
                                 kv.getBlockCache(),
                                 kv.getWriteBufferManager(),
                                 logTablet::getHighWatermark,
-                                deletionVectorScheduler);
+                                deletionVectorScheduler,
+                                serverConf
+                                        .get(ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE)
+                                        .getBytes());
             } catch (Throwable t) {
                 // the tablet wasn't created, so its RocksDB must not keep the directory locked
                 IOUtils.closeQuietly(kv);
@@ -1828,7 +1831,6 @@ public final class KvTablet {
     }
 
     /** Returns the deletion vector state of the bucket, or null without deletion vectors. */
-    @VisibleForTesting
     @Nullable
     public DeletionVectorManager getDeletionVectorManager() {
         return deletionVectorManager;

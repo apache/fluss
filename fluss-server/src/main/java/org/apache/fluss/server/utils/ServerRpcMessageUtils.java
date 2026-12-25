@@ -90,6 +90,7 @@ import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.GetFileSystemSecurityTokenResponse;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataResponse;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
@@ -229,6 +230,7 @@ import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.StopReplicaResultForBucket;
+import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshot;
 import org.apache.fluss.server.kv.snapshot.CompletedSnapshotJsonSerde;
 import org.apache.fluss.server.kv.snapshot.KvSnapshotHandle;
@@ -251,11 +253,14 @@ import org.apache.fluss.utils.json.DataTypeJsonSerde;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.TableBucketOffsets;
 
+import org.roaringbitmap.longlong.Roaring64Bitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -278,6 +283,7 @@ import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.hasHistoricalProdu
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toByteBuffer;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclInfo;
 import static org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema.NON_PARTITIONED_PARTITION_ID;
+import static org.apache.fluss.server.utils.RoaringBitmapUtils.serializeRoaringBitmap64;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
@@ -2875,6 +2881,30 @@ public class ServerRpcMessageUtils {
                             reqForBucket.getBucketId()));
         }
         return tableBuckets;
+    }
+
+    public static GetDeletionVectorsResponse makeGetDeletionVectorsResponse(
+            BucketDeletionVectors deletionVectors) {
+        GetDeletionVectorsResponse response =
+                new GetDeletionVectorsResponse()
+                        .setReadableSnapshotId(deletionVectors.getLakeSnapshotId())
+                        .setLogStartOffset(deletionVectors.getLogStartOffset())
+                        .setLogEndOffset(deletionVectors.getLogEndOffset());
+        try {
+            if (!deletionVectors.getLogDeletionVector().isEmpty()) {
+                response.setLogDvBitmap(
+                        serializeRoaringBitmap64(deletionVectors.getLogDeletionVector()));
+            }
+            for (Map.Entry<String, Roaring64Bitmap> entry :
+                    deletionVectors.getLakeDeletionVectors().entrySet()) {
+                response.addLakeDvEntry()
+                        .setFilePath(entry.getKey())
+                        .setDeletedPositionsBitmap(serializeRoaringBitmap64(entry.getValue()));
+            }
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        return response;
     }
 
     public static GetTableStatsResponse makeGetTableStatsResponse(

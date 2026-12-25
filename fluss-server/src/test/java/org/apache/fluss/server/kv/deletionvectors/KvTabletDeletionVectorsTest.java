@@ -179,7 +179,7 @@ class KvTabletDeletionVectorsTest {
         assertThat(flushedPendingDeletes()).isEqualTo(expected);
         // every superseded version is in the log, so no key is in the lake
         assertThat(applyNextBatch(pendingDeletes, log.localLogEndOffset())).isEmpty();
-        assertThat(pendingDeletes.logDeletionVector())
+        assertThat(pendingDeletes.logDeletionVector().toArray())
                 .containsExactly(superseded.stream().mapToLong(Long::longValue).toArray());
 
         for (int k = 0; k < KEYS; k++) {
@@ -352,7 +352,8 @@ class KvTabletDeletionVectorsTest {
                 "The flush did not reach the log end or pressure did not clear.");
         assertThat(failure.get()).isNull();
         applyNextBatch(deletionVectors.pendingDeletes(), logEnd);
-        assertThat(deletionVectors.pendingDeletes().logDeletionVector()).containsExactly(0L);
+        assertThat(deletionVectors.pendingDeletes().logDeletionVector().toArray())
+                .containsExactly(0L);
     }
 
     @Test
@@ -445,7 +446,9 @@ class KvTabletDeletionVectorsTest {
         open(tableConf, DATA1_SCHEMA_PK, kvDir);
         put(upsert(1, "v1"));
         kv.close();
-        DeletionVectorManager.open(log.getTableBucket(), kvDir, null, null, () -> 0, null).close();
+        DeletionVectorManager.open(
+                        log.getTableBucket(), kvDir, null, null, () -> 0, null, Long.MAX_VALUE)
+                .close();
     }
 
     private void put(KvRecord... changes) throws Exception {

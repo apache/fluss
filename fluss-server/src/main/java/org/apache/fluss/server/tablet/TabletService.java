@@ -123,6 +123,7 @@ import org.apache.fluss.server.entity.ProduceLogDataForBucket;
 import org.apache.fluss.server.entity.PutKvDataForBucket;
 import org.apache.fluss.server.entity.StopReplicaData;
 import org.apache.fluss.server.entity.UserContext;
+import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.scan.OpenScanResult;
 import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.kv.scan.ScannerManager;
@@ -187,6 +188,7 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getTargetColum
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeCommitConsumerOffsetsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeFetchLogResponse;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetDeletionVectorsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetTableStatsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeInitWriterResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeLimitScanResponse;
@@ -1014,10 +1016,20 @@ public final class TabletService extends RpcServiceBase
     @Override
     public CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
             GetDeletionVectorsRequest request) {
-        CompletableFuture<GetDeletionVectorsResponse> response = new CompletableFuture<>();
-        response.completeExceptionally(
-                new UnsupportedOperationException("getDeletionVectors is not supported yet"));
-        return response;
+        authorizeTable(READ, request.getTableId());
+        TableBucket tableBucket =
+                new TableBucket(
+                        request.getTableId(),
+                        request.hasPartitionId() ? request.getPartitionId() : null,
+                        request.getBucketId());
+        BucketDeletionVectors deletionVectors =
+                replicaManager
+                        .getReplicaOrException(tableBucket)
+                        .getDeletionVectors(
+                                request.hasRequestedSnapshotId()
+                                        ? request.getRequestedSnapshotId()
+                                        : null);
+        return CompletableFuture.completedFuture(makeGetDeletionVectorsResponse(deletionVectors));
     }
 
     @Override

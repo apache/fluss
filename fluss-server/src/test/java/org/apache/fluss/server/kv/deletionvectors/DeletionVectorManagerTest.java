@@ -17,11 +17,18 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.DeletionVectorsTooLargeException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
+import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
+import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.utils.concurrent.Scheduler;
 
 import org.junit.jupiter.api.AfterEach;
@@ -31,6 +38,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -44,7 +52,9 @@ import java.util.concurrent.ScheduledFuture;
 
 import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager.RETRY_DELAY_MS;
 import static org.apache.fluss.server.kv.deletionvectors.PendingDeletes.BATCH_SIZE;
+import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetDeletionVectorsResponse;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link DeletionVectorManager}. */
 class DeletionVectorManagerTest {
@@ -68,18 +78,12 @@ class DeletionVectorManagerTest {
     private long logEndOffset;
     private long highWatermark;
     private long readableOffset;
+    private long lakeSnapshotId = -1;
 
     @BeforeEach
     void beforeEach() throws Exception {
         bucketDeltas = new TestingLocalBucketDeltas(BUCKET, tempDir);
-        manager =
-                DeletionVectorManager.open(
-                        BUCKET,
-                        new File(tempDir, "kv"),
-                        null,
-                        null,
-                        () -> highWatermark,
-                        scheduler);
+        manager = open(Long.MAX_VALUE);
     }
 
     @AfterEach
@@ -111,6 +115,7 @@ class DeletionVectorManagerTest {
             if (random.nextInt(50) == 0) {
                 long tiered = highWatermark - readableOffset;
                 tier(readableOffset + random.nextInt((int) tiered + 1));
+                runNextAndAssertCaughtUp();
                 assertOnlyLiveVersionsAreVisible();
             }
         }
@@ -118,8 +123,8 @@ class DeletionVectorManagerTest {
         runNextAndAssertCaughtUp();
         assertOnlyLiveVersionsAreVisible();
         // the test covered both kinds of deletion vectors
-        assertThat(manager.lakeDeletionVectors()).isNotEmpty();
-        assertThat(manager.logDeletionVector()).isNotEmpty();
+        assertThat(lakeDeletionVectors()).isNotEmpty();
+        assertThat(logDeletionVector()).isNotEmpty();
     }
 
     /** One task is scheduled at a time, and each applies one batch. */
@@ -155,21 +160,21 @@ class DeletionVectorManagerTest {
         upsert("a");
         commit(logEndOffset);
         runNextAndAssertCaughtUp();
-        assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1");
+        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1");
 
         upsert("a");
         upsert("b");
         commit(logEndOffset);
         scheduler.runNext();
         assertThat(nextOffsetToApply()).isEqualTo(3);
-        assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1");
-        assertThat(manager.logDeletionVector()).isEmpty();
+        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1");
+        assertThat(logDeletionVector()).isEmpty();
         assertThat(scheduler.delays).containsExactly(RETRY_DELAY_MS);
 
         switchToSnapshot(row("b"), Collections.singletonList("file2"));
         runNextAndAssertCaughtUp();
-        assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
-        assertThat(manager.logDeletionVector()).containsExactly(2L);
+        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
+        assertThat(logDeletionVector()).containsExactly(2L);
     }
 
     /** A retry continues with the failed batch, and keeps the results of the batches before it. */
@@ -190,7 +195,7 @@ class DeletionVectorManagerTest {
         scheduler.runNext();
         long failedOffset = nextOffsetToApply();
         assertThat(failedOffset).isEqualTo(highWatermark - 1);
-        long[] logDeletionVector = manager.logDeletionVector();
+        long[] logDeletionVector = logDeletionVector();
         scheduler.runNext();
         assertThat(scheduler.delays).containsExactly(RETRY_DELAY_MS);
         assertThat(nextOffsetToApply()).isEqualTo(failedOffset);
@@ -202,15 +207,52 @@ class DeletionVectorManagerTest {
             manager.positionIndex().ingest(delta);
         }
         runNextAndAssertCaughtUp();
-        assertThat(manager.lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
-        assertThat(manager.logDeletionVector())
-                .hasSize(BATCH_SIZE - 1)
-                .containsExactly(logDeletionVector);
+        assertThat(lakeDeletionVectors()).containsOnlyKeys("file1", "file2");
+        assertThat(logDeletionVector()).hasSize(BATCH_SIZE - 1).containsExactly(logDeletionVector);
     }
 
-    /** A task and a new lake snapshot can come after the close. */
+    /** After a switch, reads wait until the changes that earlier reads saw are applied again. */
     @Test
-    void testCallsAfterCloseDoNothing() throws Exception {
+    void testReadsDoNotGoBackAfterASnapshotSwitch() throws Exception {
+        for (int i = 0; i < 3; i++) {
+            upsert("k");
+        }
+        commit(logEndOffset);
+        runNextAndAssertCaughtUp();
+        assertThat(manager.getDeletionVectors(-1L).getLogEndOffset()).isEqualTo(3);
+
+        tier(1);
+        assertThatThrownBy(this::read).isInstanceOf(DeletionVectorsNotReadyException.class);
+        runNextAndAssertCaughtUp();
+        assertOnlyLiveVersionsAreVisible();
+
+        // this snapshot has all changes, so there is nothing to wait for
+        tier(3);
+        assertOnlyLiveVersionsAreVisible();
+        assertThat(manager.getDeletionVectors(lakeSnapshotId).getLogEndOffset()).isEqualTo(3);
+        assertThatThrownBy(() -> manager.getDeletionVectors(-1L))
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("on lake snapshot " + lakeSnapshotId + ", not on -1");
+    }
+
+    @Test
+    void testTooLargeDeletionVectorsAreRefused() throws Exception {
+        manager.close();
+        manager = open(20);
+        assertOnlyLiveVersionsAreVisible();
+
+        upsert("k");
+        upsert("k");
+        commit(logEndOffset);
+        scheduler.runNext();
+        assertThatThrownBy(this::read)
+                .isInstanceOf(DeletionVectorsTooLargeException.class)
+                .hasMessageContaining(ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE.key());
+    }
+
+    /** A task, a new lake snapshot and a read can come after the close. */
+    @Test
+    void testCallsAfterClose() throws Exception {
         upsert("a");
         commit(logEndOffset);
         manager.close();
@@ -219,6 +261,18 @@ class DeletionVectorManagerTest {
         switchToSnapshot(new TreeMap<>(), Collections.singletonList("file"));
         assertThat(nextOffsetToApply()).isZero();
         assertThat(scheduler.delays).isEmpty();
+        assertThatThrownBy(this::read).isInstanceOf(NotLeaderOrFollowerException.class);
+    }
+
+    private DeletionVectorManager open(long maxResponseSize) throws IOException {
+        return DeletionVectorManager.open(
+                BUCKET,
+                new File(tempDir, "kv"),
+                null,
+                null,
+                () -> highWatermark,
+                scheduler,
+                maxResponseSize);
     }
 
     private void upsert(String key) {
@@ -286,14 +340,46 @@ class DeletionVectorManagerTest {
             throws Exception {
         try (LocalBucketDelta delta =
                 bucketDeltas.next(rows, addedFiles, Collections.emptyList())) {
-            manager.switchToSnapshot(readableOffset, delta);
+            // the ids don't grow with the snapshots, as in Iceberg
+            lakeSnapshotId = 1000 - readableOffset;
+            manager.switchToSnapshot(lakeSnapshotId, readableOffset, delta);
         }
     }
 
-    private void assertOnlyLiveVersionsAreVisible() {
-        long endOffset = nextOffsetToApply();
+    private GetDeletionVectorsResponse read() throws IOException {
+        return makeGetDeletionVectorsResponse(manager.getDeletionVectors(null));
+    }
+
+    private long[] logDeletionVector() throws IOException {
+        GetDeletionVectorsResponse response = read();
+        return response.hasLogDvBitmap()
+                ? deserialize(response.getLogDvBitmap()).toArray()
+                : new long[0];
+    }
+
+    private Map<String, Roaring64Bitmap> lakeDeletionVectors() throws IOException {
+        Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
+        for (PbLakeDvEntry entry : read().getLakeDvEntriesList()) {
+            lakeDeletionVectors.put(
+                    entry.getFilePath(), deserialize(entry.getDeletedPositionsBitmap()));
+        }
+        return lakeDeletionVectors;
+    }
+
+    private static Roaring64Bitmap deserialize(byte[] bytes) throws IOException {
+        Roaring64Bitmap bitmap = new Roaring64Bitmap();
+        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, bytes);
+        return bitmap;
+    }
+
+    private void assertOnlyLiveVersionsAreVisible() throws IOException {
+        GetDeletionVectorsResponse response = read();
+        assertThat(response.getReadableSnapshotId()).isEqualTo(lakeSnapshotId);
+        assertThat(response.getLogStartOffset()).isEqualTo(readableOffset);
+        long endOffset = response.getLogEndOffset();
+        assertThat(endOffset).isEqualTo(nextOffsetToApply());
         TreeSet<Long> visible = new TreeSet<>();
-        Map<String, Roaring64Bitmap> lakeDeletionVectors = manager.lakeDeletionVectors();
+        Map<String, Roaring64Bitmap> lakeDeletionVectors = lakeDeletionVectors();
         for (Map.Entry<String, List<Version>> file : lakeRows.entrySet()) {
             Roaring64Bitmap deleted =
                     lakeDeletionVectors.getOrDefault(file.getKey(), new Roaring64Bitmap());
@@ -305,7 +391,7 @@ class DeletionVectorManagerTest {
             }
         }
         visible.addAll(versions.subMap(readableOffset, endOffset).keySet());
-        for (long offset : manager.logDeletionVector()) {
+        for (long offset : logDeletionVector()) {
             assertThat(visible.remove(offset)).isTrue();
         }
 

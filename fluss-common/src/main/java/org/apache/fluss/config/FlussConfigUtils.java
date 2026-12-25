@@ -158,6 +158,7 @@ public class FlussConfigUtils {
                             "Configuration %s must be set.", ConfigOptions.TABLET_SERVER_ID.key()));
         }
         validMinValue(ConfigOptions.TABLET_SERVER_ID, serverId.get(), 0);
+        validMaxIntBytes(conf, ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE);
     }
 
     public static void validateRemoteDataDirs(Configuration conf) {
@@ -254,11 +255,15 @@ public class FlussConfigUtils {
                 1);
         validateHistoricalLookupCacheRatio(conf);
 
-        if (conf.get(ConfigOptions.LOG_SEGMENT_FILE_SIZE).getBytes() > Integer.MAX_VALUE) {
+        validMaxIntBytes(conf, ConfigOptions.LOG_SEGMENT_FILE_SIZE);
+    }
+
+    private static void validMaxIntBytes(Configuration conf, ConfigOption<MemorySize> option) {
+        if (conf.get(option).getBytes() > Integer.MAX_VALUE) {
             throw new IllegalConfigurationException(
                     String.format(
                             "Invalid configuration for %s, it must be less than or equal %d bytes.",
-                            ConfigOptions.LOG_SEGMENT_FILE_SIZE.key(), Integer.MAX_VALUE));
+                            option.key(), Integer.MAX_VALUE));
         }
     }
 
