@@ -639,12 +639,16 @@ message GetLakeSnapshotRequest {
   required PbTablePath table_path = 1;
   optional int64 snapshot_id = 2; // If not set, returns the latest snapshot
   optional bool readable = 3; // If true, returns the latest readable snapshot
+  // If true, also returns the paths of the registered position index delta manifests
+  optional bool include_position_index_delta_manifest_paths = 4;
 }
 
 message GetLakeSnapshotResponse {
   required int64 table_id = 1;
   required int64 snapshotId = 2;
   repeated PbLakeSnapshotForBucket bucket_snapshots = 3;
+  // The delta manifests registered with the table's lake snapshots, oldest first
+  repeated string position_index_delta_manifest_paths = 4;
 }
 
 message GetFileSystemSecurityTokenRequest {

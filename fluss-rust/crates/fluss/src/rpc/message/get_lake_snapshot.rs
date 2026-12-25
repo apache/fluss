@@ -40,6 +40,7 @@ impl GetLakeSnapshotRequest {
                 table_path: to_table_path(table_path),
                 snapshot_id,
                 readable,
+                include_position_index_delta_manifest_paths: None,
             },
         }
     }

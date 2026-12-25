@@ -23,6 +23,10 @@ import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
@@ -31,6 +35,7 @@ import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshotLegacyJsonSerde;
 import org.apache.fluss.testutils.TestTableNames;
+import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -41,11 +46,14 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.NO_FILE_ID;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -191,6 +199,41 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
         readLakeSnapshot = admin.getReadableLakeSnapshot(tablePath).get();
         assertThat(readLakeSnapshot.getSnapshotId()).isEqualTo(snapshotId2);
         assertThat(readLakeSnapshot.getTableBucketsOffset()).isEqualTo(bucketLogOffsets);
+    }
+
+    @Test
+    void testListPositionIndexDeltaManifestPaths() throws Exception {
+        TablePath tablePath = tableNames.tablePath("fluss", "test_list_delta_manifests");
+        long tableId = createTable(tablePath, false).f0;
+        PositionIndexStore store =
+                new FlussPositionIndexStore(
+                        FlussPaths.remoteLakeTableSnapshotDir(
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, tableId));
+
+        flussTableLakeSnapshotCommitter.commitLakeSnapshot(
+                tableId, tablePath, 1L, Collections.emptyMap());
+        assertThat(admin.listPositionIndexDeltaManifestPaths(tablePath).get()).isEmpty();
+
+        List<String> manifests = new ArrayList<>();
+        for (long baseSnapshotId = 1; baseSnapshotId <= 2; baseSnapshotId++) {
+            try (IndexDeltaWriter delta =
+                    store.newDelta(new PositionIndexDeltaBase(baseSnapshotId, NO_FILE_ID))) {
+                manifests.add(delta.finish().getManifest());
+            }
+            String offsets =
+                    flussTableLakeSnapshotCommitter.prepareLakeSnapshot(
+                            tableId, tablePath, Collections.emptyMap());
+            flussTableLakeSnapshotCommitter.commit(
+                    tableId,
+                    baseSnapshotId + 1,
+                    offsets,
+                    offsets,
+                    manifests.get(manifests.size() - 1),
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    LakeCommitResult.KEEP_ALL_PREVIOUS);
+        }
+        assertThat(admin.listPositionIndexDeltaManifestPaths(tablePath).get()).isEqualTo(manifests);
     }
 
     @Test

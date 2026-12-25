@@ -106,6 +106,7 @@ import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperUtils;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.types.RowType;
 
@@ -733,8 +734,15 @@ public abstract class RpcServiceBase extends RpcGatewayService implements AdminR
                                                         ? request.getSnapshotId()
                                                         : null);
                         if (optSnapshot.isPresent()) {
-                            resultFuture.complete(
-                                    makeGetLakeSnapshotResponse(tableId, optSnapshot.get()));
+                            GetLakeSnapshotResponse response =
+                                    makeGetLakeSnapshotResponse(tableId, optSnapshot.get());
+                            if (request.hasIncludePositionIndexDeltaManifestPaths()
+                                    && request.isIncludePositionIndexDeltaManifestPaths()) {
+                                zkClient.getLakeTable(tableId)
+                                        .map(LakeTable::getPositionIndexDeltaManifestPaths)
+                                        .ifPresent(response::addAllPositionIndexDeltaManifestPaths);
+                            }
+                            resultFuture.complete(response);
                         } else {
                             String snapshotType =
                                     requestReadableSnapshot ? "readable snapshot" : "snapshot";

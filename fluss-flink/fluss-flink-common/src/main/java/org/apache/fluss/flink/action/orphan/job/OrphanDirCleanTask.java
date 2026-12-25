@@ -20,8 +20,8 @@ package org.apache.fluss.flink.action.orphan.job;
 import org.apache.fluss.annotation.Internal;
 
 /**
- * Work item for cleaning an orphan table or partition directory. The directory has already been
- * identified as an orphan candidate by {@link ScopeEnumeratorFunction} (ID guard satisfied).
+ * Work item for cleaning an orphan table, partition or position index directory. The directory has
+ * already been identified as an orphan candidate by {@link ScopeEnumeratorFunction}.
  */
 @Internal
 public final class OrphanDirCleanTask implements CleanTask {

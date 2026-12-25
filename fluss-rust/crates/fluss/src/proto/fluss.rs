@@ -834,6 +834,9 @@ pub struct GetLakeSnapshotRequest {
     /// If true, returns the latest readable snapshot
     #[prost(bool, optional, tag = "3")]
     pub readable: ::core::option::Option<bool>,
+    /// If true, also returns the paths of the registered position index delta manifests
+    #[prost(bool, optional, tag = "4")]
+    pub include_position_index_delta_manifest_paths: ::core::option::Option<bool>,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct GetLakeSnapshotResponse {
@@ -843,6 +846,11 @@ pub struct GetLakeSnapshotResponse {
     pub snapshot_id: i64,
     #[prost(message, repeated, tag = "3")]
     pub bucket_snapshots: ::prost::alloc::vec::Vec<PbLakeSnapshotForBucket>,
+    /// The delta manifests registered with the table's lake snapshots, oldest first
+    #[prost(string, repeated, tag = "4")]
+    pub position_index_delta_manifest_paths: ::prost::alloc::vec::Vec<
+        ::prost::alloc::string::String,
+    >,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct GetFileSystemSecurityTokenRequest {}

@@ -98,6 +98,7 @@ import org.apache.fluss.rpc.messages.GetDatabaseInfoRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetKvSnapshotMetadataRequest;
 import org.apache.fluss.rpc.messages.GetLakeSnapshotRequest;
+import org.apache.fluss.rpc.messages.GetLakeSnapshotResponse;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.GetProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetTableInfoRequest;
@@ -695,6 +696,19 @@ public class FlussAdmin implements Admin {
         }
         return gateway.listKvSnapshots(request)
                 .thenApply(ClientRpcMessageUtils::toActiveKvSnapshots);
+    }
+
+    @Override
+    public CompletableFuture<List<String>> listPositionIndexDeltaManifestPaths(
+            TablePath tablePath) {
+        GetLakeSnapshotRequest request = new GetLakeSnapshotRequest();
+        request.setTablePath()
+                .setDatabaseName(tablePath.getDatabaseName())
+                .setTableName(tablePath.getTableName());
+        request.setIncludePositionIndexDeltaManifestPaths(true);
+        return readOnlyGateway
+                .getLakeSnapshot(request)
+                .thenApply(GetLakeSnapshotResponse::getPositionIndexDeltaManifestPathsList);
     }
 
     @Override

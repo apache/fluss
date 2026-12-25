@@ -20,11 +20,23 @@ package org.apache.fluss.flink.action.orphan;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.tiering.FlussTableLakeSnapshotCommitter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.action.orphan.config.OrphanCleanConfig;
 import org.apache.fluss.flink.adapter.MultipleParameterToolAdapter;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.committer.LakeCommitResult;
+import org.apache.fluss.lake.deletionvectors.FilePos;
+import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.IndexLayout;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
+import org.apache.fluss.lake.deletionvectors.index.RowPosDeltaManifest;
+import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -34,10 +46,13 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.BucketSnapshot;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
+import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.ZkData.BucketSnapshotsZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionZNode;
 import org.apache.fluss.testutils.common.MultiVersionTest;
@@ -74,7 +89,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** End-to-end tests for orphan files cleanup safety scenarios. */
@@ -825,6 +843,152 @@ abstract class OrphanFilesCleanITCase extends AbstractTestBase {
                                 m.contains("action=deleted")
                                         && m.contains("rule=log-segment")
                                         && m.contains(orphan.toString()));
+    }
+
+    @Test
+    void deletesOnlyPositionIndexFilesOlderThanLatestRegisteredDelta() throws Exception {
+        String dbName = newDatabaseName("posindex");
+        TablePath tablePath = TablePath.of(dbName, "dv_table");
+        TableBucket bucket = new TableBucket(createTableWithDeletionVectors(tablePath), 0);
+        FsPath lakeTableDir =
+                FlussPaths.remoteLakeTableSnapshotDir(
+                        FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(), tablePath, bucket.getTableId());
+        PositionIndexStore store = new FlussPositionIndexStore(lakeTableDir);
+        Path stagingDir = localPath(new IndexLayout(lakeTableDir).stagingDir());
+
+        Path registered = writeDelta(store, bucket, EMPTY_LAKE);
+        registerDelta(tablePath, bucket, 1L, registered);
+        Path leftover = writeDelta(store, bucket, 1L);
+        Path leftoverStage =
+                stagingDir.resolve(String.valueOf(stage(store, bucket, 1L).getStageId()));
+        Path latestRegistered = writeDelta(store, bucket, 1L);
+        registerDelta(tablePath, bucket, 2L, latestRegistered);
+        // its lake snapshot may be committed, with only the registration missing
+        Path newerThanRegistered = writeDelta(store, bucket, 2L);
+
+        setAge(registered, Duration.ofDays(6));
+        setAge(leftover, Duration.ofDays(5));
+        setAge(leftoverStage, Duration.ofDays(5));
+        setAge(latestRegistered, Duration.ofDays(4));
+        setAge(newerThanRegistered, Duration.ofDays(3));
+
+        runCleanerForDatabase(false, dbName);
+
+        assertThat(leftover).doesNotExist();
+        assertThat(leftoverStage).doesNotExist();
+        assertThat(registered.resolve("0/sst_0.sst")).exists();
+        assertThat(latestRegistered.resolve("0/sst_0.sst")).exists();
+        assertThat(newerThanRegistered.resolve("0/sst_0.sst")).exists();
+        assertThat(auditMessages())
+                .filteredOn(m -> m.contains("action=deleted"))
+                .hasSize(4)
+                .allMatch(m -> m.contains("rule=position-index"));
+    }
+
+    @Test
+    void keepsPositionIndexFilesOfTableWithoutRegisteredDelta() throws Exception {
+        String dbName = newDatabaseName("posindexempty");
+        TablePath tablePath = TablePath.of(dbName, "dv_table");
+        TableBucket bucket = new TableBucket(createTableWithDeletionVectors(tablePath), 0);
+        PositionIndexStore store =
+                new FlussPositionIndexStore(
+                        FlussPaths.remoteLakeTableSnapshotDir(
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                tablePath,
+                                bucket.getTableId()));
+        // the first lake snapshot may be committed, with only the registration missing
+        Path unregistered = writeDelta(store, bucket, EMPTY_LAKE);
+        setAge(unregistered, Duration.ofDays(3));
+
+        runCleanerForDatabase(false, dbName);
+
+        assertThat(unregistered.resolve("0/sst_0.sst")).exists();
+        assertThat(auditMessages()).anyMatch(m -> m.contains("action=skip_position_index"));
+    }
+
+    private static long createTableWithDeletionVectors(TablePath tablePath) throws Exception {
+        admin.createDatabase(tablePath.getDatabaseName(), DatabaseDescriptor.EMPTY, true).get();
+        // the API refuses tables with deletion vectors until they are turned on
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
+                        .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION,
+                                KvValueLayout.TAGGED.version())
+                        .build()
+                        .withReplicationFactor(1);
+        long tableId =
+                FLUSS_CLUSTER_EXTENSION
+                        .getMetadataManager()
+                        .createTable(
+                                tablePath,
+                                FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
+                                descriptor,
+                                TableAssignment.builder().add(0, BucketAssignment.of(0)).build(),
+                                false);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+        return tableId;
+    }
+
+    private static StagedBucketDelta stage(
+            PositionIndexStore store, TableBucket bucket, long baseSnapshotId) throws Exception {
+        try (StagedBucketWriter writer = store.stageBucket(bucket, baseSnapshotId)) {
+            writer.put(new byte[] {1}, new FilePos(0, 0));
+            writer.addFile(0, "data.parquet");
+            return writer.finish();
+        }
+    }
+
+    /** Writes a delta without its staged part left over, and returns its directory. */
+    private static Path writeDelta(PositionIndexStore store, TableBucket bucket, long base)
+            throws Exception {
+        StagedBucketDelta staged = stage(store, bucket, base);
+        try (IndexDeltaWriter delta = store.newDelta(new PositionIndexDeltaBase(base, base))) {
+            delta.addStagedBucket(staged);
+            return localPath(new FsPath(delta.finish().getManifest())).getParent();
+        } finally {
+            store.deleteStaged(staged);
+        }
+    }
+
+    private static void registerDelta(
+            TablePath tablePath, TableBucket bucket, long snapshotId, Path delta) throws Exception {
+        try (FlussTableLakeSnapshotCommitter committer =
+                new FlussTableLakeSnapshotCommitter(FLUSS_CLUSTER_EXTENSION.getClientConfig())) {
+            committer.open();
+            String offsets =
+                    committer.prepareLakeSnapshot(
+                            bucket.getTableId(),
+                            tablePath,
+                            Collections.singletonMap(bucket, snapshotId));
+            committer.commit(
+                    bucket.getTableId(),
+                    snapshotId,
+                    offsets,
+                    offsets,
+                    new FsPath(delta.toUri().toString(), RowPosDeltaManifest.FILE_NAME).toString(),
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    LakeCommitResult.KEEP_ALL_PREVIOUS);
+        }
+    }
+
+    /** Sets the modification time of {@code dir} and all that is in it. */
+    private static void setAge(Path dir, Duration age) throws Exception {
+        FileTime time = FileTime.fromMillis(System.currentTimeMillis() - age.toMillis());
+        try (Stream<Path> paths = Files.walk(dir)) {
+            for (Path path : paths.collect(Collectors.toList())) {
+                Files.setLastModifiedTime(path, time);
+            }
+        }
     }
 
     private TablePath createLogTable(String databaseName, String tableName) throws Exception {
