@@ -295,6 +295,7 @@ import static org.apache.fluss.server.utils.TableAssignmentUtils.generateAssignm
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.apache.fluss.utils.PartitionUtils.validateAutoPartitionTime;
 import static org.apache.fluss.utils.PartitionUtils.validatePartitionSpec;
+import static org.apache.fluss.utils.PartitionUtils.validatePartitionValueTypes;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.concurrent.FutureUtils.completeFromCallable;
 
@@ -1446,12 +1447,18 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         ResolvedPartitionSpec partitionToCreate =
                 ResolvedPartitionSpec.fromPartitionSpec(
                         tableInfo.getPartitionKeys(), partitionSpec);
-        if (request.isIgnoreIfNotExists()
-                && metadataManager
-                        .getOptionalPartitionRegistration(
-                                tablePath, partitionToCreate.getPartitionName())
-                        .isPresent()) {
+        boolean ignoreIfExists = request.isIgnoreIfNotExists();
+        if (ignoreIfExists && metadataManager.partitionExists(tableInfo, partitionToCreate)) {
             return CompletableFuture.completedFuture(response);
+        }
+
+        try {
+            validatePartitionValueTypes(tableInfo, partitionToCreate);
+        } catch (InvalidPartitionException e) {
+            if (!ignoreIfExists && metadataManager.partitionExists(tableInfo, partitionToCreate)) {
+                throw MetadataManager.partitionAlreadyExists(tablePath, partitionToCreate);
+            }
+            throw e;
         }
 
         long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? tableInfo.getNumBuckets() : 0;
@@ -1475,7 +1482,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                 remoteDataDir,
                 partitionAssignment,
                 partitionToCreate,
-                request.isIgnoreIfNotExists(),
+                ignoreIfExists,
                 tableInfo.getNumBuckets());
         return CompletableFuture.completedFuture(response);
     }

@@ -29,9 +29,11 @@ import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 
+import java.time.DateTimeException;
 import java.time.Instant;
 import java.time.ZonedDateTime;
 import java.time.format.DateTimeFormatter;
@@ -43,6 +45,7 @@ import java.util.Map;
 
 import static org.apache.fluss.metadata.TablePath.detectInvalidName;
 import static org.apache.fluss.metadata.TablePath.validatePrefix;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Utils for partition. */
 public class PartitionUtils {
@@ -99,6 +102,41 @@ public class PartitionUtils {
         }
 
         validatePartitionValues(reOrderedPartitionValues, isCreate);
+    }
+
+    /** Validates the encoding and type of each value before registering a new partition. */
+    public static void validatePartitionValueTypes(
+            TableInfo tableInfo, ResolvedPartitionSpec partition) {
+        for (int i = 0; i < partition.getPartitionKeys().size(); i++) {
+            String key = partition.getPartitionKeys().get(i);
+            String value = partition.getPartitionValues().get(i);
+            DataType type = tableInfo.getRowType().getField(key).getType();
+            DataTypeRoot root = type.getTypeRoot();
+            try {
+                checkArgument(PartitionNameConverters.hasValidFormat(value, root));
+                Object parsed = parseValueOfType(value, root);
+                if (requiresCanonicalFormat(root)) {
+                    checkArgument(value.equals(convertValueOfType(parsed, root)));
+                }
+            } catch (IllegalArgumentException | DateTimeException e) {
+                throw new InvalidPartitionException(
+                        String.format(
+                                "Invalid partition value '%s' for key '%s' of type %s in table '%s'.",
+                                value, key, type, tableInfo.getTablePath()));
+            }
+        }
+    }
+
+    private static boolean requiresCanonicalFormat(DataTypeRoot type) {
+        switch (type) {
+            case FLOAT:
+            case DOUBLE:
+            case TIMESTAMP_WITHOUT_TIME_ZONE:
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
+                return false;
+            default:
+                return true;
+        }
     }
 
     @VisibleForTesting
