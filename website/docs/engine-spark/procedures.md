@@ -71,8 +71,11 @@ CALL [catalog_name.]sys.get_cluster_configs(config_keys => ARRAY('key1', 'key2')
 **Returns:** A table with columns:
 
 - `config_key`: The configuration key name
-- `config_value`: The current value
-- `config_source`: The source of the configuration (e.g., `DEFAULT`, `DYNAMIC`, `STATIC`)
+- `config_value`: The current value (nullable)
+- `config_source`: The source of the configuration (e.g., `DYNAMIC`, `STATIC`)
+- `default_value`: The declared default value from the Spark connector's `ConfigOptions`, or `NULL` when the key is unknown or the option has no declared default (nullable). This can differ from the cluster when the connector and server run different versions.
+- `is_default`: Whether the current value equals the declared default. Values are compared by parsed type, so equivalent units match (for example `600 s` and `10 min`). `NULL` when there is no known default (nullable)
+- `description`: The description of the option from the Spark connector's `ConfigOptions`, or `NULL` when the key is not a known `ConfigOptions` entry (nullable)
 
 **Example:**
 
@@ -85,6 +88,9 @@ CALL sys.get_cluster_configs();
 
 -- Get specific configurations
 CALL sys.get_cluster_configs(config_keys => ARRAY('kv.rocksdb.shared-rate-limiter.bytes-per-sec', 'datalake.format'));
+
+-- Inspect whether a configuration has been overridden from its default
+CALL sys.get_cluster_configs(config_keys => ARRAY('kv.rocksdb.shared-rate-limiter.bytes-per-sec'));
 ```
 
 ### set_cluster_configs

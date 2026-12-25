@@ -42,6 +42,16 @@ class Spark4SqlExtensionTest extends FlussSparkTestBase {
     Seq("false", "true").foreach(mode => withSQLConf(legacyBinding -> mode)(test))
   }
 
+  private def clusterConfigRow(key: String): Row =
+    Row(
+      key,
+      "1 s",
+      "STATIC",
+      "10 min",
+      false,
+      "The interval to perform periodic snapshot for kv data. " +
+        "The default setting is 10 minutes.")
+
   test("ordinary SQL preserves named and positional parameter binding in both modes") {
     inBothBindingModes {
       checkAnswer(
@@ -61,7 +71,7 @@ class Spark4SqlExtensionTest extends FlussSparkTestBase {
           s"CALL $DEFAULT_CATALOG.sys.get_cluster_configs(config_keys => array(:key))",
           Map("key" -> key)),
         spark.sql(s"CALL $DEFAULT_CATALOG.sys.get_cluster_configs(array(?))", Array[Any](key))
-      ).foreach(result => checkAnswer(result, Row(key, "1 s", "STATIC") :: Nil))
+      ).foreach(result => checkAnswer(result, clusterConfigRow(key) :: Nil))
     }
   }
 
@@ -110,12 +120,12 @@ class Spark4SqlExtensionTest extends FlussSparkTestBase {
         spark.sql(
           s"CALL IDENTIFIER('$DEFAULT_CATALOG.sys.' || 'get_cluster_configs')(array(:key))",
           Map("key" -> key)),
-        Row(key, "1 s", "STATIC") :: Nil)
+        clusterConfigRow(key) :: Nil)
       checkAnswer(
         spark.sql(
           "CALL IDENTIFIER(:proc)(config_keys => array(:key))",
           Map("proc" -> s"`$DEFAULT_CATALOG`.`get_cluster_configs`", "key" -> key)),
-        Row(key, "1 s", "STATIC") :: Nil
+        clusterConfigRow(key) :: Nil
       )
     }
   }
