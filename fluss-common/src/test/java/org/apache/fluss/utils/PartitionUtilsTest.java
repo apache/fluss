@@ -53,6 +53,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.utils.PartitionUtils.convertValueOfType;
 import static org.apache.fluss.utils.PartitionUtils.generateAutoPartition;
+import static org.apache.fluss.utils.PartitionUtils.isAutoPartitionValueCompatible;
 import static org.apache.fluss.utils.PartitionUtils.isPastAutoPartition;
 import static org.apache.fluss.utils.PartitionUtils.parseValueOfType;
 import static org.apache.fluss.utils.PartitionUtils.validateAutoPartitionTime;
@@ -170,6 +171,34 @@ class PartitionUtilsTest {
                 Arguments.of(DataTypes.TIMESTAMP(), "2026-01-01", "2026-01-01-00-00-00-extra"),
                 Arguments.of(
                         DataTypes.TIMESTAMP(), "2026-01-01-00-00-00_", "2026-01-01-24-00-00_"));
+    }
+
+    @Test
+    void testAutoPartitionValueCompatibilityRequiresExactSpelling() {
+        String shortDate = "2026-01-01";
+        String midnightTimestamp = "2026-01-01-00-00-00_";
+
+        assertThat(parseValueOfType(shortDate, DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE))
+                .isInstanceOf(TimestampNtz.class);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("pt", DataTypes.TIMESTAMP(3)).build())
+                        .distributedBy(1)
+                        .partitionedBy("pt")
+                        .build();
+        TableInfo table =
+                TableInfo.of(DATA1_TABLE_PATH, 1L, 1, descriptor, DEFAULT_REMOTE_DATA_DIR, 1L, 1L);
+        validatePartitionValueTypes(
+                table, ResolvedPartitionSpec.fromPartitionValue("pt", shortDate));
+
+        assertThat(
+                        isAutoPartitionValueCompatible(
+                                shortDate, DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE))
+                .isFalse();
+        assertThat(
+                        isAutoPartitionValueCompatible(
+                                midnightTimestamp, DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE))
+                .isTrue();
     }
 
     @Test
