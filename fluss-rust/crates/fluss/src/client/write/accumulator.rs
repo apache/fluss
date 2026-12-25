@@ -1373,6 +1373,20 @@ impl RecordAccumulator {
         }
     }
 
+    pub(super) fn fail_queued_batches_for_tables(
+        &self,
+        tables: &HashSet<&TablePath>,
+        error: broadcast::Error,
+    ) {
+        self.fail_queued_batches(
+            self.write_batches
+                .iter_mut()
+                .filter(|entry| tables.contains(entry.key().get_table_path())),
+            |_| true,
+            error,
+        );
+    }
+
     /// Fails the queued batches of `table_path` that were appended under
     /// `table_id`, so a dropped table's pending writes complete instead of
     /// waiting on a leader that never arrives. Batches belonging to another
