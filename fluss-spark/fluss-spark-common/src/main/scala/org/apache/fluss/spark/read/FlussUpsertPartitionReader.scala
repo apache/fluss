@@ -229,7 +229,7 @@ class FlussUpsertPartitionReader(
   }
 }
 
-private[read] object FlussUpsertPartitionReader {
+private[spark] object FlussUpsertPartitionReader {
 
   /** Collects the log records in the requested offset range and optional time window. */
   def collectLogRecords(
