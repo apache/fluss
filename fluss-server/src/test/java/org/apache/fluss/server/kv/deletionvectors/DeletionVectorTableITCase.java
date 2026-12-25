@@ -56,7 +56,6 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -68,7 +67,6 @@ import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequ
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
-import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -224,20 +222,18 @@ class DeletionVectorTableITCase {
                 kv.getDeletionVectorManager().pendingDeletesStore(), key -> "k" + keyIndex(key));
     }
 
-    /** Asserts the deletion vectors on the empty lake, once they reach {@code logEndOffset}. */
+    /**
+     * Asserts the deletion vectors on the empty lake. They cover {@code logEndOffset} at once,
+     * since {@link #put} waits for its acknowledgement.
+     */
     private static void assertDeletionVectors(
             TabletServerGateway gateway,
             TableBucket tb,
             long logEndOffset,
             long... logDeletionVector)
             throws Exception {
-        GetDeletionVectorsResponse response =
-                waitValue(
-                        () ->
-                                Optional.of(getDeletionVectors(gateway, tb, null).get())
-                                        .filter(r -> r.getLogEndOffset() == logEndOffset),
-                        Duration.ofMinutes(1),
-                        "The deletion vectors did not reach offset " + logEndOffset);
+        GetDeletionVectorsResponse response = getDeletionVectors(gateway, tb, null).get();
+        assertThat(response.getLogEndOffset()).isEqualTo(logEndOffset);
         assertThat(response.getReadableSnapshotId()).isEqualTo(-1);
         assertThat(response.getLogStartOffset()).isZero();
         assertThat(response.getLakeDvEntriesList()).isEmpty();
