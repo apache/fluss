@@ -271,12 +271,9 @@ do not retry successful buckets just because another failed. A rejection means t
 not to have applied. If a dispatched attempt may have applied, the result can be unknown even if a
 retry was rejected.
 
-If a write may still arrive, the same scanner can commit a higher offset for that bucket or repeat
-the same offset and metadata. A batch that goes below the highest potentially late offset or changes
-its metadata at that offset fails with `NeedsRecovery`, even after a seek. Other buckets can still
-be committed separately. A late write can overwrite a higher acknowledged offset, so recovery may
-replay records. Neither reading the stored offset nor creating a new scanner fences that write:
-settle outstanding writes before intentionally rewinding.
+The scanner accepts lower offsets and changes to metadata at the same offset. Even after a
+successful retry, a delayed earlier request can overwrite a later commit. On restart, this
+can replay records or skip records you intended to read again after a rewind.
 
 Process each batch before committing. A crash between processing and commit can replay that
 batch, so downstream effects must tolerate replay.
@@ -305,7 +302,7 @@ Group scanners enable automatic commits by default with a five-second interval. 
 `auto_commit_enabled = false` for manual commits. When enabled, the interval must be positive.
 Once it has elapsed, the next poll enqueues the current positions, including explicit seeks. Process the whole previous result before
 polling again. There is no timer writing offsets while the application is processing a batch.
-Poll does not wait for a periodic commit. Failures are logged. After an unknown outcome, the same per-bucket rewind rules apply as for explicit commits.
+Poll does not wait for a periodic commit. Failures are logged.
 
 For shutdown, finish processing the last result, use `commit_sync().await?` to confirm the final positions, then call `scanner.close().await?`. Close submits a periodic commit only if due and waits up to the group timeout for outstanding commits. Drop alone does not commit. Applications
 that dispatch work to another thread should use explicit commits after that work completes.

@@ -1370,7 +1370,7 @@ struct OffsetCommitResult {
     Result result;
     bool outcome_unknown{false};
     std::vector<BucketOffsetCommitResult> buckets;
-    /// This request was not sent: an earlier write could overwrite the requested rewind.
+    /// Retained for compatibility. Scanners no longer reject rewinds after an uncertain commit.
     bool needs_recovery{false};
 
     bool Ok() const {
@@ -2563,7 +2563,7 @@ class LogScanner {
     /// Enqueues a snapshot now. Calls on one scanner execute in invocation order.
     /// Ready callbacks run on a subsequent Poll, commit or Close. Keep them short.
     /// An enqueue error is returned directly and does not invoke the callback.
-    /// After an unknown outcome, unsafe rewinds are rejected.
+    /// Even after a successful retry, a delayed earlier request can overwrite a later commit.
     /// Drive polls, subscriptions and commit initiation from one consumer thread.
     Result CommitAsync(OffsetCommitCallback callback);
     Result CommitAsync(const std::vector<ConsumerOffset>& offsets, OffsetCommitCallback callback);
@@ -2629,8 +2629,7 @@ class RecordBatchLogScanner {
     /// Consumer offset methods have the same contracts as LogScanner's methods.
     /// Process all batches returned by Poll before calling no-argument CommitSync/Async.
     /// Use explicit offsets for partially processed batches. Drive the scanner from one
-    /// consumer thread; the scanner submits commits in order and guards rewinds after an unknown
-    /// outcome.
+    /// consumer thread; the scanner submits commits in order.
     OffsetCommitResult CommitSync();
     /// Resolves this group's positions on poll. Buckets without a commit use the group's
     /// auto_offset_reset policy.

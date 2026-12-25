@@ -155,9 +155,7 @@ pub enum OffsetCommitError {
     /// The request may have been applied. A late write can cause replay on recovery.
     #[error("Offset commit outcome unknown: {0}")]
     Unknown(#[source] Error),
-    /// A late write could undo the requested rewind or replace metadata at the same offset.
-    /// Fetching offsets does not fence a late write. Settle the previous writer
-    /// before resuming with a new scanner.
+    /// Retained for compatibility. Scanners no longer reject rewinds after an uncertain commit.
     #[error(
         "A late offset commit could overwrite this position or its metadata; settle it before rewinding"
     )]
@@ -224,8 +222,6 @@ const MAX_PENDING_COMMITS: usize = 64;
 pub(crate) struct ConsumerGroup {
     slots: Arc<tokio::sync::Semaphore>,
     client: ConsumerGroupClient,
-    // Held through the response, not just dispatch: the server may reorder concurrent commits.
-    late_writes: tokio::sync::Mutex<HashMap<TableBucket, OffsetAndMetadata>>,
     callbacks: Mutex<VecDeque<(PendingCommit, CommitCallback)>>,
     tail: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     pub(crate) delivered: Mutex<HashMap<TableBucket, OffsetAndMetadata>>,
@@ -240,7 +236,6 @@ impl ConsumerGroup {
         Self {
             slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_COMMITS)),
             client: ConsumerGroupClient::new(options, connections, metadata),
-            late_writes: tokio::sync::Mutex::new(HashMap::new()),
             callbacks: Mutex::default(),
             tail: Mutex::new(None),
             delivered: Mutex::new(HashMap::new()),
@@ -383,7 +378,7 @@ impl ConsumerGroup {
 
     async fn commit(
         &self,
-        offsets: HashMap<TableBucket, OffsetAndMetadata>,
+        mut offsets: HashMap<TableBucket, OffsetAndMetadata>,
         deadline: tokio::time::Instant,
     ) -> std::result::Result<OffsetCommitResult, OffsetCommitError> {
         if offsets.is_empty() {
@@ -393,20 +388,7 @@ impl ConsumerGroup {
             .client
             .commit_request(&offsets)
             .map_err(OffsetCommitError::Rejected)?;
-        let mut late = self.late_writes.lock().await;
-        if offsets.iter().any(|(bucket, next)| {
-            late.get(bucket).is_some_and(|old| {
-                next.offset < old.offset
-                    || (next.offset == old.offset && next.metadata != old.metadata)
-            })
-        }) {
-            return Err(OffsetCommitError::NeedsRecovery);
-        }
-        let mut attempt = CommitAttempt {
-            offsets,
-            late: &mut late,
-            started: false,
-        };
+        let mut write_started = false;
         let mut outcomes = HashMap::new();
         let mut lost_reply = false;
         let result = tokio::time::timeout_at(deadline, async {
@@ -419,7 +401,7 @@ impl ConsumerGroup {
                                 message::CommitConsumerOffsetsRequest {
                                     inner_request: request.clone(),
                                 },
-                                &mut attempt.started,
+                                &mut write_started,
                                 Some(deadline),
                             )
                             .await
@@ -429,8 +411,8 @@ impl ConsumerGroup {
                 let mut rediscover = true;
                 match response {
                     Ok(response) => {
-                        let results = decode_commit(response, &attempt.offsets)?;
-                        attempt.started = false;
+                        let results = decode_commit(response, &offsets)?;
+                        write_started = false;
                         rediscover = false;
                         for (bucket, mut outcome) in results {
                             let retry = match &outcome {
@@ -456,39 +438,32 @@ impl ConsumerGroup {
                                 }
                             }
                             if !retry {
-                                if matches!(outcome, OffsetCommitOutcome::Unknown(_)) {
-                                    attempt.remember(&bucket);
-                                }
-                                attempt.offsets.remove(&bucket);
+                                offsets.remove(&bucket);
                             }
                             outcomes.insert(bucket, outcome);
                         }
-                        if attempt.offsets.is_empty() {
+                        if offsets.is_empty() {
                             return Ok(());
                         }
-                        request = self.client.commit_request(&attempt.offsets)?;
+                        request = self.client.commit_request(&offsets)?;
                     }
                     Err(RequestFailure::NotSent(error)) => {
-                        attempt.started = false;
+                        write_started = false;
                         if !error.is_retriable() {
                             return Err(error);
                         }
                     }
                     Err(RequestFailure::MaybeSent(error)) if routing_error(&error) => {
-                        attempt.started = false;
+                        write_started = false;
                     }
                     Err(RequestFailure::MaybeSent(error)) if definite_rejection(&error) => {
-                        attempt.started = false;
+                        write_started = false;
                         return Err(error);
                     }
                     Err(RequestFailure::MaybeSent(Error::RpcError { source, .. }))
                         if source.is_transport_failure() =>
                     {
-                        // A successful replay cannot rule out a late copy of the first attempt.
-                        if !lost_reply {
-                            attempt.remember_all();
-                        }
-                        attempt.started = false;
+                        write_started = false;
                         lost_reply = true;
                     }
                     Err(RequestFailure::MaybeSent(error)) => return Err(error),
@@ -506,7 +481,7 @@ impl ConsumerGroup {
             Err(offset_timeout("offset commit"))
         });
         if let Err(error) = result {
-            let uncertain = attempt.started || lost_reply;
+            let uncertain = write_started || lost_reply;
             if uncertain {
                 self.client.invalidate_owner();
             }
@@ -522,12 +497,9 @@ impl ConsumerGroup {
                 Error::FlussAPIError { api_error } => api_error,
                 other => FlussError::UnknownServerError.to_api_error(Some(other.to_string())),
             };
-            for (bucket, offset) in &attempt.offsets {
+            for bucket in offsets.keys() {
                 let prior_unknown =
                     matches!(outcomes.get(bucket), Some(OffsetCommitOutcome::Unknown(_)));
-                if uncertain || prior_unknown {
-                    attempt.late.insert(bucket.clone(), offset.clone());
-                }
                 // Between attempts the last bucket response is more useful than a local timeout.
                 if timed_out && !uncertain {
                     continue;
@@ -766,34 +738,6 @@ impl ConsumerGroupClient {
             })
             .await?;
         all_committed(decode_commit(response, &offsets).map_err(OffsetCommitError::Unknown)?)
-    }
-}
-
-// Retain only the highest potentially late position per affected bucket. A later ACK
-// is not a fence. Dropping a request after its socket write began is ambiguous too.
-struct CommitAttempt<'a> {
-    offsets: HashMap<TableBucket, OffsetAndMetadata>,
-    late: &'a mut HashMap<TableBucket, OffsetAndMetadata>,
-    started: bool,
-}
-
-impl CommitAttempt<'_> {
-    fn remember(&mut self, bucket: &TableBucket) {
-        self.late
-            .insert(bucket.clone(), self.offsets[bucket].clone());
-    }
-
-    fn remember_all(&mut self) {
-        self.late
-            .extend(self.offsets.iter().map(|(b, v)| (b.clone(), v.clone())));
-    }
-}
-
-impl Drop for CommitAttempt<'_> {
-    fn drop(&mut self) {
-        if self.started {
-            self.remember_all();
-        }
     }
 }
 

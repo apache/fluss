@@ -646,10 +646,12 @@ close deliver ready callbacks in submission order on the consumer thread. A succ
 Check each callback for its own result.
 
 If `OffsetCommitResult::Ok()` is false, inspect `result` and `outcome_unknown` for the request and each bucket.
-After a possibly late write, the scanner accepts a higher offset for that bucket or the same
-offset and metadata (`std::nullopt` differs from an empty string). An unsafe rewind sets
-`needs_recovery`: this request was not sent. A late write may cause replay even after a higher
-commit succeeds. Different scanners and processes are not fenced.
+Metadata distinguishes `std::nullopt` from an empty string.
+
+The scanner accepts lower offsets and changes to metadata at the same offset. Even after a
+successful retry, a delayed earlier request can overwrite a later commit. On restart, this
+can replay records or skip records you intended to read again after a rewind.
+Different scanners and processes are not fenced.
 
 For an expired position, see [Recovering a consumer group](./error-handling.md#recovering-a-consumer-group-from-an-expired-log-position).
 
