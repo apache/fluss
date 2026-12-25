@@ -18,17 +18,22 @@
 package org.apache.fluss.spark
 
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
+import org.apache.fluss.client.table.scanner.ScanRecord
+import org.apache.fluss.client.table.scanner.log.ScanRecords
 import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.exception.FetchException
 import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
+import org.apache.fluss.record.ChangeType
 import org.apache.fluss.row.GenericRow
-import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussUpsertInputPartition, FlussUpsertPartitionReader, FlussUpsertScan}
+import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussTimeRange, FlussUpsertInputPartition, FlussUpsertPartitionReader, FlussUpsertScan}
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.{FilterExec, SparkPlan}
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanExec
 import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV2ScanRelation}
 import org.assertj.core.api.Assertions.assertThat
+
+import java.util.Collections
 
 import scala.collection.JavaConverters._
 import scala.concurrent.Await
@@ -53,6 +58,39 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
       s"set ${SparkFlussConf.SPARK_FLUSS_CONF_PREFIX}${SparkFlussConf.SCAN_START_UP_MODE.key()}=full")
     sql(
       s"set ${SparkFlussConf.SPARK_FLUSS_CONF_PREFIX}${SparkFlussConf.READ_OPTIMIZED_OPTION.key()}=false")
+  }
+
+  private val logBucket = new TableBucket(1L, 2L, 0)
+  private val logPartition =
+    FlussUpsertInputPartition(logBucket, TableBucketSnapshot.NO_SNAPSHOT_ID, 0L, 5L)
+
+  private def logRecord(offset: Long): ScanRecord =
+    new ScanRecord(offset, offset * 10, ChangeType.INSERT, GenericRow.of(Long.box(offset)))
+
+  private def logBatch(consumed: Long, rows: ScanRecord*): ScanRecords =
+    new ScanRecords(
+      Collections.singletonMap(logBucket, rows.asJava),
+      Collections.singletonMap[TableBucket, java.lang.Long](logBucket, consumed))
+
+  test("Spark Read: primary key scan waits through timeouts and partial progress") {
+    val polls =
+      Iterator(ScanRecords.EMPTY, logBatch(1), logBatch(2), logBatch(4, logRecord(2)), logBatch(5))
+    val rows = FlussUpsertPartitionReader.collectLogRecords(logPartition, () => polls.next())
+    assert(rows.toList == List(logRecord(2)))
+    assert(!polls.hasNext)
+  }
+
+  test("Spark Read: primary key scan excludes rows at and beyond the stopping offset") {
+    val polls = Iterator(logBatch(7, logRecord(0), logRecord(3), logRecord(5), logRecord(6)))
+    val rows = FlussUpsertPartitionReader.collectLogRecords(logPartition, () => polls.next())
+    assert(rows.toList == List(logRecord(0), logRecord(3)))
+  }
+
+  test("Spark Read: primary key scan applies the time window before finishing on an empty batch") {
+    val polls = Iterator(logBatch(5, logRecord(0), logRecord(1), logRecord(2)))
+    val window = logPartition.copy(timeRange = Some(FlussTimeRange(10, 30)))
+    val rows = FlussUpsertPartitionReader.collectLogRecords(window, () => polls.next())
+    assert(rows.toList == List(logRecord(1), logRecord(2)))
   }
 
   test("Spark Read: primary key scan finishes on empty log batches") {
