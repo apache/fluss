@@ -22,6 +22,7 @@ import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.DeleteResult;
 import org.apache.fluss.client.table.writer.UpsertResult;
+import org.apache.fluss.exception.DisconnectException;
 import org.apache.fluss.flink.utils.TestLogScanner;
 import org.apache.fluss.flink.utils.TestUpsertWriter;
 import org.apache.fluss.metadata.TableBucket;
@@ -53,6 +54,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -98,7 +100,7 @@ class UndoRecoveryExecutorTest {
         // Use short timeout for testing
         executor =
                 new UndoRecoveryExecutor(
-                        mockScanner, mockWriter, undoComputer, TEST_MAX_TOTAL_WAIT_TIME_MS);
+                        mockScanner, mockWriter, undoComputer, TEST_MAX_TOTAL_WAIT_TIME_MS, null);
     }
 
     @Test
@@ -149,7 +151,8 @@ class UndoRecoveryExecutorTest {
                 .thenThrow(
                         new AssertionError("Recovery polled after consuming both bucket ranges"));
 
-        new UndoRecoveryExecutor(scanner, mockWriter, undoComputer, TEST_MAX_TOTAL_WAIT_TIME_MS)
+        new UndoRecoveryExecutor(
+                        scanner, mockWriter, undoComputer, TEST_MAX_TOTAL_WAIT_TIME_MS, null)
                 .execute(Arrays.asList(ctx0, ctx1));
 
         assertThat(mockWriter.getAllUpsertedRows())
@@ -222,7 +225,8 @@ class UndoRecoveryExecutorTest {
         mockScanner.setRecordsForBucket(bucket, records);
         mockScanner.setBatchSize(1);
         UndoRecoveryExecutor recovery =
-                new UndoRecoveryExecutor(mockScanner, writer, new UndoComputer(keyEncoder, writer));
+                new UndoRecoveryExecutor(
+                        mockScanner, writer, new UndoComputer(keyEncoder, writer), null);
 
         FutureTask<Map<TableBucket, Long>> result =
                 new FutureTask<>(
@@ -260,7 +264,7 @@ class UndoRecoveryExecutorTest {
         if (outcome != LateAcknowledgement.SUCCESS) {
             TestLogScanner retryScanner = new TestLogScanner();
             retryScanner.setRecordsForBucket(bucket, records);
-            new UndoRecoveryExecutor(retryScanner, mockWriter, undoComputer)
+            new UndoRecoveryExecutor(retryScanner, mockWriter, undoComputer, null)
                     .execute(
                             Collections.singletonList(new BucketRecoveryContext(bucket, 0L, 2L)),
                             temporaryRoot);
@@ -388,11 +392,59 @@ class UndoRecoveryExecutorTest {
                 };
         writer.setShouldFail(true);
         UndoRecoveryExecutor recovery =
-                new UndoRecoveryExecutor(mockScanner, writer, new UndoComputer(keyEncoder, writer));
+                new UndoRecoveryExecutor(
+                        mockScanner, writer, new UndoComputer(keyEncoder, writer), null);
 
         assertThatThrownBy(() -> recovery.execute(Collections.singletonList(ctx), temporaryRoot))
                 .hasMessageContaining("Simulated write failure");
         assertThat(temporaryRoot).isEmptyDirectory();
+    }
+
+    @Test
+    void testPartitionDroppedAfterScanCompletes() throws Exception {
+        TableBucket dropped = new TableBucket(TABLE_ID, 1L, 0);
+        TableBucket live = new TableBucket(TABLE_ID, 2L, 0);
+        mockScanner.setRecordsForBucket(
+                dropped,
+                Collections.singletonList(
+                        new ScanRecord(0L, 0L, ChangeType.INSERT, row(1, "a", 100))));
+        UndoRecoveryExecutor recovery =
+                new UndoRecoveryExecutor(
+                        mockScanner,
+                        mockWriter,
+                        undoComputer,
+                        () -> {
+                            mockScanner.setConsumedUpToOffset(live, 1L);
+                            return Collections.singleton(live.getPartitionId());
+                        });
+        List<BucketRecoveryContext> contexts =
+                Arrays.asList(
+                        new BucketRecoveryContext(dropped, 0, 1),
+                        new BucketRecoveryContext(live, 0, 1));
+        assertThat(recovery.execute(contexts, temporaryRoot)).containsOnlyKeys(live);
+    }
+
+    @Test
+    void testRetryPartitionDiscoveryOnEmptyPoll() throws Exception {
+        TableBucket bucket = new TableBucket(TABLE_ID, 1L, 0);
+        AtomicInteger attempts = new AtomicInteger();
+        UndoRecoveryExecutor recovery =
+                new UndoRecoveryExecutor(
+                        mockScanner,
+                        mockWriter,
+                        undoComputer,
+                        () -> {
+                            if (attempts.getAndIncrement() == 0) {
+                                throw new DisconnectException("disconnected");
+                            }
+                            return Collections.emptySet();
+                        });
+        assertThat(
+                        recovery.execute(
+                                Collections.singletonList(new BucketRecoveryContext(bucket, 0, 1)),
+                                temporaryRoot))
+                .isEmpty();
+        assertThat(attempts.get()).isEqualTo(2);
     }
 
     /**

@@ -27,6 +27,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.utils.function.ThrowingSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -40,6 +41,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 
@@ -81,6 +83,7 @@ public class UndoRecoveryManager {
 
     private final Table table;
     private final Path temporaryRoot;
+    @Nullable private final ThrowingSupplier<Set<Long>, Exception> livePartitionIdsSupplier;
     @Nullable private final int[] targetColumnIndexes;
 
     /**
@@ -91,7 +94,7 @@ public class UndoRecoveryManager {
      */
     @VisibleForTesting
     UndoRecoveryManager(Table table, @Nullable int[] targetColumnIndexes) {
-        this(table, targetColumnIndexes, Paths.get(CLIENT_IO_TMP_DIR.defaultValue()));
+        this(table, targetColumnIndexes, Paths.get(CLIENT_IO_TMP_DIR.defaultValue()), null);
     }
 
     /**
@@ -100,9 +103,14 @@ public class UndoRecoveryManager {
      * @param table the Fluss table
      * @param targetColumnIndexes optional partial update columns
      * @param temporaryRoot local parent directory for the recovery key store
+     * @param livePartitionIdsSupplier optional partition lookup for empty polls
      */
     public UndoRecoveryManager(
-            Table table, @Nullable int[] targetColumnIndexes, Path temporaryRoot) {
+            Table table,
+            @Nullable int[] targetColumnIndexes,
+            Path temporaryRoot,
+            @Nullable ThrowingSupplier<Set<Long>, Exception> livePartitionIdsSupplier) {
+        this.livePartitionIdsSupplier = livePartitionIdsSupplier;
         this.temporaryRoot = temporaryRoot;
         this.table = table;
         this.targetColumnIndexes = targetColumnIndexes;
@@ -168,7 +176,9 @@ public class UndoRecoveryManager {
                             schema.getRowType(), schema.getPrimaryKey().get().getColumnNames());
             UndoComputer undoComputer = new UndoComputer(keyEncoder, writer);
 
-            UndoRecoveryExecutor executor = new UndoRecoveryExecutor(scanner, writer, undoComputer);
+            UndoRecoveryExecutor executor =
+                    new UndoRecoveryExecutor(
+                            scanner, writer, undoComputer, livePartitionIdsSupplier);
             // This is a blocking operation that reads changelog and executes undo operations.
             // It may take a significant amount of time depending on the volume of records to
             // process.

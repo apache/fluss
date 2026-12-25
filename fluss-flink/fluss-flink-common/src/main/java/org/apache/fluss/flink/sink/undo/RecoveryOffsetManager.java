@@ -22,6 +22,10 @@ import org.apache.fluss.client.admin.ListOffsetsResult;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.admin.RegisterResult;
+import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.flink.sink.ChannelComputer;
 import org.apache.fluss.flink.sink.state.WriterState;
 import org.apache.fluss.flink.sink.undo.UndoRecoveryManager.UndoOffsets;
@@ -29,6 +33,7 @@ import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -43,6 +48,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -88,6 +94,7 @@ public class RecoveryOffsetManager {
     private final int parallelism;
     private final long pollIntervalMs;
     private final long maxPollTimeoutMs;
+    private final long metadataRequestTimeoutMs;
     private final TablePath tablePath;
     private final long tableId;
 
@@ -172,43 +179,20 @@ public class RecoveryOffsetManager {
             int parallelism,
             long pollIntervalMs,
             long maxPollTimeoutMs,
+            long metadataRequestTimeoutMs,
             TablePath tablePath,
             TableInfo tableInfo) {
-        this(
-                admin,
-                producerId,
-                subtaskIndex,
-                parallelism,
-                pollIntervalMs,
-                maxPollTimeoutMs,
-                tablePath,
-                tableInfo.getTableId(),
-                tableInfo.getNumBuckets(),
-                tableInfo.isPartitioned());
-    }
-
-    /** Package-private constructor for testing without TableInfo dependency. */
-    RecoveryOffsetManager(
-            Admin admin,
-            String producerId,
-            int subtaskIndex,
-            int parallelism,
-            long pollIntervalMs,
-            long maxPollTimeoutMs,
-            TablePath tablePath,
-            long tableId,
-            int numBuckets,
-            boolean isPartitioned) {
         this.admin = admin;
         this.producerId = producerId;
         this.subtaskIndex = subtaskIndex;
         this.parallelism = parallelism;
         this.pollIntervalMs = pollIntervalMs;
         this.maxPollTimeoutMs = maxPollTimeoutMs;
+        this.metadataRequestTimeoutMs = metadataRequestTimeoutMs;
         this.tablePath = tablePath;
-        this.tableId = tableId;
-        this.isPartitioned = isPartitioned;
-        this.numBuckets = numBuckets;
+        this.tableId = tableInfo.getTableId();
+        this.isPartitioned = tableInfo.isPartitioned();
+        this.numBuckets = tableInfo.getNumBuckets();
     }
 
     // ==================== Public API ====================
@@ -253,14 +237,11 @@ public class RecoveryOffsetManager {
         Map<TableBucket, UndoOffsets> undoOffsets = new HashMap<>();
         List<TableBucket> legacyStateGaps = new ArrayList<>();
 
-        for (TableBucket bucket : filteredBuckets) {
+        for (Map.Entry<TableBucket, Long> entry : currentOffsets.entrySet()) {
+            TableBucket bucket = entry.getKey();
             Long sourceOffset = recoveryOffsets.get(bucket);
             long baseline = sourceOffset == null ? 0L : sourceOffset;
-            Long currentOffset = currentOffsets.get(bucket);
-            if (currentOffset == null) {
-                throw new IllegalStateException("missing latest offset for live bucket " + bucket);
-            }
-            long current = currentOffset;
+            long current = entry.getValue();
 
             if (stateKind == RecoveryStateKind.V1_LEGACY && sourceOffset == null && current > 0) {
                 legacyStateGaps.add(bucket);
@@ -604,7 +585,16 @@ public class RecoveryOffsetManager {
         return offsets;
     }
 
-    // ==================== Partition Info Cache ====================
+    // ==================== Partition Info ====================
+
+    Set<Long> fetchLivePartitionIds() throws Exception {
+        return admin
+                .listPartitionInfos(tablePath)
+                .get(metadataRequestTimeoutMs, TimeUnit.MILLISECONDS)
+                .stream()
+                .map(PartitionInfo::getPartitionId)
+                .collect(Collectors.toSet());
+    }
 
     private List<PartitionInfo> getPartitionInfos() throws Exception {
         if (cachedPartitionInfos == null) {
@@ -649,19 +639,14 @@ public class RecoveryOffsetManager {
             int bucketCount,
             Map<TableBucket, Long> offsets)
             throws Exception {
-        List<Integer> bucketIds = new ArrayList<>(bucketCount);
+        List<TableBucket> buckets = new ArrayList<>(bucketCount);
         for (int i = 0; i < bucketCount; i++) {
-            bucketIds.add(i);
-        }
-        ListOffsetsResult result = listOffsets(partitionName, bucketIds);
-
-        for (int bucketId : bucketIds) {
-            TableBucket bucket =
+            buckets.add(
                     partitionId != null
-                            ? new TableBucket(tableId, partitionId, bucketId)
-                            : new TableBucket(tableId, bucketId);
-            offsets.put(bucket, getOffset(result, bucketId));
+                            ? new TableBucket(tableId, partitionId, i)
+                            : new TableBucket(tableId, i));
         }
+        fetchBucketOffsets(partitionName, buckets, offsets);
     }
 
     private void fetchBucketOffsets(
@@ -671,11 +656,35 @@ public class RecoveryOffsetManager {
             throws Exception {
         List<Integer> bucketIds =
                 buckets.stream().map(TableBucket::getBucket).collect(Collectors.toList());
-        ListOffsetsResult result = listOffsets(partitionName, bucketIds);
-
-        for (TableBucket bucket : buckets) {
-            offsets.put(bucket, getOffset(result, bucket.getBucket()));
+        try {
+            ListOffsetsResult result = listOffsets(partitionName, bucketIds);
+            for (TableBucket bucket : buckets) {
+                offsets.put(bucket, getOffset(result, bucket.getBucket()));
+            }
+        } catch (Exception failure) {
+            if (partitionName == null || !mayIndicateDeletedPartition(failure)) {
+                throw failure;
+            }
+            Long partitionId = buckets.get(0).getPartitionId();
+            if (fetchLivePartitionIds().contains(partitionId)) {
+                throw failure;
+            }
+            buckets.forEach(offsets::remove);
+            LOG.info(
+                    "Skipping deleted partition {} of {} while fetching offsets",
+                    partitionName,
+                    tablePath);
         }
+    }
+
+    private static boolean mayIndicateDeletedPartition(Throwable failure) {
+        return ExceptionUtils.findThrowable(failure, PartitionNotExistException.class).isPresent()
+                || ExceptionUtils.findThrowable(failure, UnknownTableOrBucketException.class)
+                        .isPresent()
+                || ExceptionUtils.findThrowable(failure, NotLeaderOrFollowerException.class)
+                        .isPresent()
+                || ExceptionUtils.findThrowable(failure, LeaderNotAvailableException.class)
+                        .isPresent();
     }
 
     private ListOffsetsResult listOffsets(@Nullable String partitionName, List<Integer> bucketIds)

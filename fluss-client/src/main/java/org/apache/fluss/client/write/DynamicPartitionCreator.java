@@ -92,6 +92,8 @@ public class DynamicPartitionCreator {
             } else if (forceCheckPartitionExist(physicalTablePath)) {
                 // if the partition exists, we should skip creating it.
                 LOG.debug("Partition {} already exists, skipping.", physicalTablePath);
+            } else if (!dynamicPartitionEnabled) {
+                return false;
             } else {
                 // Validate early, before touching any state. The strategy is only resolved here,
                 // on the partition-creation path, not on the common "already exists" path.

@@ -19,6 +19,7 @@ package org.apache.fluss.client.write;
 
 import org.apache.fluss.client.admin.FlussAdmin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
@@ -96,6 +97,23 @@ class DynamicPartitionCreatorTest {
                     return super.sendRequest(node, apiKey, request);
                 }
             };
+
+    @Test
+    void testDisabledCreationAfterFailedMetadataRefresh() {
+        MetadataUpdater updater =
+                new TestingMetadataUpdater(Collections.singletonMap(TABLE_PATH, TABLE_INFO)) {
+                    @Override
+                    public boolean checkAndUpdatePartitionMetadata(PhysicalTablePath path) {
+                        return false;
+                    }
+                };
+        try (FlussAdmin admin = new FlussAdmin(rpcClient, updater)) {
+            DynamicPartitionCreator creator =
+                    new DynamicPartitionCreator(updater, admin, false, ignored -> {});
+            assertThat(creator.checkAndCreatePartitionAsync(PARTITION_PATH, TABLE_INFO)).isFalse();
+            assertThat(createRequests).isEmpty();
+        }
+    }
 
     @Test
     void testCachedPartitionNeedsNoCreation() {
