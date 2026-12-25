@@ -736,7 +736,7 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
     <tr>
       <td rowspan="1">request_processor_index</td>
       <td>requestQueueSize</td>
-      <td>The CoordinatorServer node network waiting queue size labeled with <code>processor_index</code>.</td>
+      <td>The number of queued requests for connections currently owned by the worker identified by <code>processor_index</code>. Work stealing can transfer queued requests between workers.</td>
       <td>Gauge</td>
     </tr>
     <tr>
@@ -749,7 +749,7 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
     <tr>
       <td rowspan="1">request_processor_index</td>
       <td>requestQueueSize</td>
-      <td>The TabletServer node network waiting queue size labeled with <code>processor_index</code>.</td>
+      <td>The number of queued requests for connections currently owned by the worker identified by <code>processor_index</code>. Work stealing can transfer queued requests between workers.</td>
       <td>Gauge</td>
     </tr>
     <tr>
