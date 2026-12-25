@@ -63,7 +63,7 @@ case class LogChangesIterator(
       }
   }
 
-  private var recordsIterator = SingleElementHeadIterator.addElementToHead(
+  private val recordsIterator = SingleElementHeadIterator.addElementToHead(
     sortedLogRecords.head,
     CloseableIterator.wrap(sortedLogRecords.tail.toIterator.asJava))
 
@@ -78,19 +78,15 @@ case class LogChangesIterator(
     }
 
     currentScanRecord = recordsIterator.next()
-    var continue = true
-    while (continue && recordsIterator.hasNext) {
+    while (
+      recordsIterator.hasNext && hasSamePrimaryKey(currentScanRecord, recordsIterator.peek())
+    ) {
       val next = recordsIterator.next()
-      if (hasSamePrimaryKey(currentScanRecord, next)) {
-        next.getChangeType match {
-          case ChangeType.INSERT | ChangeType.UPDATE_AFTER | ChangeType.DELETE =>
-            currentScanRecord = next
-          case ChangeType.UPDATE_BEFORE => // Keep the preceding change.
-          case other => throw new IllegalArgumentException(s"Unknown change type: $other")
-        }
-      } else {
-        recordsIterator = SingleElementHeadIterator.addElementToHead(next, recordsIterator)
-        continue = false
+      next.getChangeType match {
+        case ChangeType.INSERT | ChangeType.UPDATE_AFTER | ChangeType.DELETE =>
+          currentScanRecord = next
+        case ChangeType.UPDATE_BEFORE => // Keep the preceding change.
+        case other => throw new IllegalArgumentException(s"Unknown change type: $other")
       }
     }
     true

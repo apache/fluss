@@ -18,6 +18,7 @@
 package org.apache.fluss.spark
 
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
+import org.apache.fluss.client.table.writer.UpsertWriter
 import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
 import org.apache.fluss.row.GenericRow
@@ -142,6 +143,31 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
   }
 
   test("full scan excludes a snapshot row updated and then deleted") {
+    withOrdersSnapshot {
+      (tableName, writer) =>
+        writer.upsert(GenericRow.of(Int.box(1), Int.box(11))).get()
+        writer.delete(GenericRow.of(Int.box(1), null)).get()
+        writer.flush()
+
+        checkAnswer(sql(s"SELECT id, amount FROM $tableName"), Row(2, 20) :: Nil)
+    }
+  }
+
+  test("full scan returns only the new value for a key reinserted in a later log batch") {
+    withOrdersSnapshot {
+      (tableName, writer) =>
+        writer.delete(GenericRow.of(Int.box(1), null)).get()
+        writer.delete(GenericRow.of(Int.box(2), null)).get()
+        writer.flush()
+
+        writer.upsert(GenericRow.of(Int.box(1), Int.box(12))).get()
+        writer.flush()
+
+        checkAnswer(sql(s"SELECT id, amount FROM $tableName"), Row(1, 12) :: Nil)
+    }
+  }
+
+  private def withOrdersSnapshot(body: (String, UpsertWriter) => Unit): Unit = {
     val tableName = scopedTableName("orders")
     withTable(tableName) {
       val tablePath = createTablePath(tableName)
@@ -154,16 +180,10 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
 
       val table = loadFlussTable(tablePath)
       try {
-        val writer = table.newUpsert().createWriter()
-        writer.upsert(GenericRow.of(Int.box(1), Int.box(11))).get()
-        writer.delete(GenericRow.of(Int.box(1), null)).get()
-        writer.flush()
+        body(tableName, table.newUpsert().createWriter())
       } finally {
         table.close()
       }
-
-      val rows = sql(s"SELECT id, amount FROM $tableName").collect().toList
-      assertThat(rows).isEqualTo(List(Row(2, 20)))
     }
   }
 
