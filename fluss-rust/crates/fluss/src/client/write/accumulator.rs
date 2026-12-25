@@ -1342,7 +1342,7 @@ impl RecordAccumulator {
     }
 
     /// Stop blocked producers when the sender can no longer drain the accumulator.
-    pub fn force_close(&self) {
+    pub(super) fn force_close(&self) {
         self.memory_limiter.close();
         self.abort_batches(broadcast::Error::Client {
             message: "Writer force closed (shutdown timeout exceeded)".to_string(),
@@ -3751,39 +3751,58 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_append_waiting_for_memory_checks_the_routing_count_again() -> Result<()> {
-        let accumulator = Arc::new(RecordAccumulator::new(
-            Config::default(),
-            disabled_idempotence(),
-        ));
+    fn append_with_full_buffer(
+        while_waiting: impl FnOnce(&RecordAccumulator, &Arc<Cluster>) -> Result<()>,
+    ) -> Result<RecordAppendResult> {
+        let accumulator = RecordAccumulator::new(Config::default(), disabled_idempotence());
         let (table_info, partition_path) = partitioned_table(8, false);
         let cold = partitioned_cluster(&table_info, &partition_path, None);
         let warm = partitioned_cluster(&table_info, &partition_path, Some(4));
-        let permit = accumulator
-            .memory_limiter
-            .acquire(accumulator.buffer_total_bytes())?;
-        let producer = {
-            let (accumulator, partition_path) =
-                (Arc::clone(&accumulator), Arc::clone(&partition_path));
-            std::thread::spawn(move || -> Result<RecordAppendResult> {
+        let result = std::thread::scope(|scope| {
+            let permit = accumulator
+                .memory_limiter
+                .acquire(accumulator.buffer_total_bytes())?;
+            let producer = scope.spawn(|| {
                 let row = partition_row();
                 let record = WriteRecord::for_append(table_info, partition_path, 1, &row);
-                let path = &record.physical_table_path;
-                let count = accumulator.routing_bucket_count(path, &record.table_info, &cold)?;
-                accumulator.append_with_bucket_count(&record, 0, count, &cold, false)
-            })
-        };
-        while accumulator.buffer_waiting_threads() == 0 {
-            std::thread::yield_now();
-        }
+                accumulator.append(&record, 0, &cold, false)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while accumulator.buffer_waiting_threads() == 0 {
+                assert!(Instant::now() < deadline, "append did not block on memory");
+                std::thread::yield_now();
+            }
 
-        accumulator.ready(&warm)?;
-        drop(permit);
-
-        assert!(producer.join().expect("producer")?.routing_changed);
+            while_waiting(&accumulator, &warm)?;
+            drop(permit);
+            producer.join().expect("producer")
+        });
         assert!(!accumulator.has_undrained());
+        assert!(!accumulator.has_incomplete());
+        assert_eq!(
+            accumulator.buffer_available_bytes(),
+            accumulator.buffer_total_bytes()
+        );
+        result
+    }
+
+    #[test]
+    fn an_append_waiting_for_memory_checks_the_routing_count_again() -> Result<()> {
+        let result = append_with_full_buffer(|accumulator, warm| {
+            accumulator.ready(warm)?;
+            Ok(())
+        })?;
+        assert!(result.routing_changed);
         Ok(())
+    }
+
+    #[test]
+    fn an_append_waiting_for_memory_fails_when_closed() {
+        let result = append_with_full_buffer(|accumulator, _| {
+            accumulator.close();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::WriterClosed { .. })));
     }
 
     #[test]
