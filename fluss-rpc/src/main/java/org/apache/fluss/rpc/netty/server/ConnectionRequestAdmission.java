@@ -153,8 +153,8 @@ public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAd
         while (!closed && hasBufferedFrames()) {
             ByteBuf nextFrame = bufferedFrames.peekFirst();
             if (bypassesRequestQueue(nextFrame)) {
-                // grantWaitingSlot() may have pre-reserved a slot for this wakeup; if auth state
-                // changed while buffered, return that slot to the next waiter before dispatching.
+                // If auth state changed while buffered, return any slot reserved for this wakeup
+                // before dispatching.
                 connection.releaseSlot();
                 dispatch(ctx, bufferedFrames.removeFirst());
                 continue;

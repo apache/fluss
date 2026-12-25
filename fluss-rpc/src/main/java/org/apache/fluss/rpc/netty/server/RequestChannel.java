@@ -22,11 +22,12 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayDeque;
-import java.util.BitSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -35,15 +36,17 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 /**
  * A worker's view of the per-connection request queues in a listener resource group.
  *
- * <p>All workers in a listener resource group share one {@link ChannelGroup} and lock:
+ * <p>Workers share a {@link ChannelGroup} for admission. Each worker locks its own ready queue,
+ * running connection and owned FIFOs. Steals take both locks in worker index order. Admission and
+ * resume callbacks run outside worker locks.
  *
  * <ul>
  *   <li>Each TCP {@link Connection} has its own FIFO and at most one synchronous request in flight
  *       ({@code running == connection}), preserving per-connection ordering without pinning a
  *       connection to one worker.
- *   <li>Idle workers poll their own {@code ready} queue first and otherwise steal the oldest
- *       eligible ready connection ({@code readyOrder}) from another worker, transferring {@code
- *       connection.owner} without moving the Netty EventLoop.
+ *   <li>Idle workers poll their own {@code ready} queue first and otherwise prefer the oldest
+ *       observed eligible ready connection ({@code readyOrder}) when stealing from another worker,
+ *       transferring {@code connection.owner} without moving the Netty EventLoop.
  *   <li>Admission bounds queued requests plus EventLoop pre-reserved slots by {@code
  *       group.capacity}, while each connection's FIFO is bounded by {@code
  *       maxPendingPerConnection}.
@@ -51,13 +54,20 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  */
 @ThreadSafe
 public class RequestChannel {
+    private static final int SLOT_NONE = 0;
+    private static final int SLOT_WAITING = 1;
+    private static final int SLOT_RESERVED = 2;
+
     final ChannelGroup group;
-    private final Condition available;
+    @VisibleForTesting final ReentrantLock lock = new ReentrantLock();
+    private final Condition available = lock.newCondition();
     private final ArrayDeque<Connection> ready = new ArrayDeque<>();
     private Connection running;
     private final int workerIndex;
-    // Updates still use the group lock. Per-worker gauges read a single snapshot.
     private volatile int queued;
+    private volatile boolean waiting;
+    private volatile boolean stealable;
+    private volatile long oldestStealableOrder;
 
     /** Creates a standalone request channel. */
     @VisibleForTesting
@@ -69,7 +79,6 @@ public class RequestChannel {
     private RequestChannel(ChannelGroup group, int workerIndex) {
         this.workerIndex = workerIndex;
         this.group = group;
-        this.available = group.lock.newCondition();
     }
 
     static ChannelGroup forGroup(int workers, int capacity, int maxPendingPerConnection) {
@@ -83,57 +92,64 @@ public class RequestChannel {
 
     /** Claims a connection head and advances that connection only after synchronous completion. */
     public RpcRequest pollRequest(long timeoutMs) {
-        group.lock.lock();
-        try {
-            checkState(running == null, "Previous request has not finished.");
-            long remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
-            Connection connection;
-            while ((connection = claimReady()) == null) {
+        long remaining = TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        while (true) {
+            RpcRequest request = tryClaim(this);
+            if (request != null) {
+                return request;
+            }
+            request = trySteal();
+            if (request != null) {
+                return request;
+            }
+            lock.lock();
+            try {
+                if (!ready.isEmpty()) {
+                    continue;
+                }
                 if (group.closed) {
                     return ShutdownRequest.INSTANCE;
                 }
                 if (remaining <= 0) {
                     return null;
                 }
-                group.waitingWorkers.set(workerIndex);
+                setWaiting(true);
                 try {
+                    // Publish waiting before checking for donors, paired with makeReady's
+                    // publication of stealable work before checking waitingCount.
+                    if (group.stealableCount.get() > 0) {
+                        continue;
+                    }
                     remaining = available.awaitNanos(remaining);
                 } finally {
-                    group.waitingWorkers.clear(workerIndex);
+                    setWaiting(false);
                 }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return null;
+            } finally {
+                lock.unlock();
             }
-            running = connection;
-            queued--;
-            // A worker woken to steal may have claimed local work instead. Wake another thief.
-            wakeIdleWorkerIfStealable();
-            boolean wasFull = connection.pending.size() == group.maxPendingPerConnection;
-            RpcRequest request = connection.pending.removeFirst();
-            // Slots bound queued/reserved work rather than worker execution (already capped by
-            // worker count), so release on claim to allow pipelining; requestFinished() enforces
-            // the single-in-flight ordering per connection.
-            group.releaseQueueSlot(connection, wasFull);
-            return request;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return null;
-        } finally {
-            group.lock.unlock();
         }
     }
 
     /** Makes the next request from the claimed connection eligible to run. */
     public void requestFinished() {
-        group.lock.lock();
+        boolean wake = false;
+        lock.lock();
         try {
             Connection connection = running;
             running = null;
             if (!connection.pending.isEmpty()) {
-                makeReady(connection);
+                wake = makeReady(connection);
             } else {
                 updateStealableState();
             }
         } finally {
-            group.lock.unlock();
+            lock.unlock();
+        }
+        if (wake) {
+            group.wakeOneIdleWorker();
         }
     }
 
@@ -146,53 +162,107 @@ public class RequestChannel {
         return new Connection(this, onResume);
     }
 
-    private void makeReady(Connection connection) {
-        connection.readyOrder = group.nextReadyOrder++;
+    private boolean makeReady(Connection connection) {
+        connection.readyOrder = group.nextReadyOrder.getAndIncrement();
         ready.addLast(connection);
-        boolean stealable = updateStealableState();
-        if (group.waitingWorkers.get(workerIndex)) {
+        updateStealableState();
+        if (waiting) {
             signal();
-        } else if (stealable) {
-            wakeIdleWorkerIfStealable();
+            return false;
         }
+        return stealable && group.waitingCount.get() > 0;
     }
 
-    private Connection claimReady() {
-        if (!ready.isEmpty()) {
-            return ready.removeFirst();
-        }
-        Connection oldest = null;
-        BitSet donors = group.stealableWorkers;
-        for (int i = donors.nextSetBit(0); i >= 0; i = donors.nextSetBit(i + 1)) {
-            Connection candidate = group.workers[i].peekStealableConnection();
-            if (oldest == null || candidate.readyOrder < oldest.readyOrder) {
-                oldest = candidate;
+    private RpcRequest trySteal() {
+        while (group.stealableCount.get() > 0) {
+            RequestChannel donor = null;
+            long oldest = Long.MAX_VALUE;
+            for (RequestChannel worker : group.workers) {
+                if (worker != this && worker.stealable) {
+                    long order = worker.oldestStealableOrder;
+                    if (donor == null || order < oldest) {
+                        oldest = order;
+                        donor = worker;
+                    }
+                }
             }
-        }
-        if (oldest != null) {
-            RequestChannel donor = oldest.owner;
-            donor.ready.removeFirstOccurrence(oldest);
-            donor.updateStealableState();
-            int pending = oldest.pending.size();
-            donor.queued -= pending;
-            queued += pending;
-            oldest.owner = this;
-            return oldest;
+            if (donor == null) {
+                return null;
+            }
+            RpcRequest request = tryClaim(donor);
+            if (request != null) {
+                return request;
+            }
         }
         return null;
     }
 
-    // Claiming local work replaces one ready connection with one running connection,
-    // so the donor set changes only on enqueue, completion or a steal from this worker.
-    private boolean updateStealableState() {
-        boolean stealable = ready.size() > (running == null ? 1 : 0);
-        group.stealableWorkers.set(workerIndex, stealable);
-        return stealable;
+    private RpcRequest tryClaim(RequestChannel donor) {
+        RequestChannel first = workerIndex <= donor.workerIndex ? this : donor;
+        RequestChannel second = first == this ? donor : this;
+        Connection connection;
+        RpcRequest request;
+        boolean wasFull;
+        boolean wasWaitingForLocal;
+        first.lock.lock();
+        if (second != first) {
+            second.lock.lock();
+        }
+        try {
+            checkState(running == null, "Previous request has not finished.");
+            if (!ready.isEmpty()) {
+                connection = ready.removeFirst();
+            } else {
+                if (donor == this) {
+                    return null;
+                }
+                connection = donor.peekStealableConnection();
+                if (connection == null) {
+                    return null;
+                }
+                donor.ready.removeFirstOccurrence(connection);
+                donor.queued -= connection.pendingCount;
+                queued += connection.pendingCount;
+                connection.owner = this;
+                donor.updateStealableState();
+            }
+            running = connection;
+            queued--;
+            wasFull = connection.pendingCount == group.maxPendingPerConnection;
+            wasWaitingForLocal = connection.waitingForLocalSlot;
+            connection.waitingForLocalSlot = false;
+            request = connection.pending.removeFirst();
+            connection.pendingCount = connection.pending.size();
+            updateStealableState();
+        } finally {
+            if (second != first) {
+                second.lock.unlock();
+            }
+            first.lock.unlock();
+        }
+        group.releaseQueueSlot(connection, wasFull, wasWaitingForLocal);
+        // A worker woken to steal may have claimed local work instead. Wake another thief.
+        group.wakeIdleWorkerIfStealable();
+        return request;
+    }
+
+    private void updateStealableState() {
+        Connection candidate = peekStealableConnection();
+        if (candidate != null) {
+            oldestStealableOrder = candidate.readyOrder;
+        }
+        if (stealable != (candidate != null)) {
+            stealable = candidate != null;
+            group.stealableCount.addAndGet(stealable ? 1 : -1);
+        }
     }
 
     private Connection peekStealableConnection() {
         if (running != null) {
-            return ready.getFirst();
+            return ready.peekFirst();
+        }
+        if (ready.size() < 2) {
+            return null;
         }
         // Leave the oldest ready connection for this worker while it is between requests (or
         // signalled and waking up), so stealing cannot strand it idle.
@@ -201,18 +271,15 @@ public class RequestChannel {
         return candidates.next();
     }
 
-    private void wakeIdleWorkerIfStealable() {
-        if (group.stealableWorkers.isEmpty()) {
-            return;
-        }
-        int idle = group.waitingWorkers.nextSetBit(0);
-        if (idle >= 0) {
-            group.workers[idle].signal();
+    private void setWaiting(boolean value) {
+        if (waiting != value) {
+            waiting = value;
+            group.waitingCount.addAndGet(value ? 1 : -1);
         }
     }
 
     private void signal() {
-        group.waitingWorkers.clear(workerIndex);
+        setWaiting(false);
         available.signal();
     }
 
@@ -227,12 +294,14 @@ public class RequestChannel {
         private final ChannelGroup group;
         private final ArrayDeque<RpcRequest> pending = new ArrayDeque<>(1);
         private final Runnable onResume;
-        private RequestChannel owner;
+        private volatile RequestChannel owner;
+        private volatile int pendingCount;
         private long readyOrder;
         private boolean waitingForLocalSlot;
-        // Includes slots granted before the EventLoop runs its resume task.
-        private boolean slotReserved;
-        private boolean closed;
+        // Only this connection's EventLoop calls tryAcquireSlot and enqueue, so admission has
+        // a single producer even when workers grant slots concurrently.
+        private final AtomicInteger slotState = new AtomicInteger(SLOT_NONE);
+        private volatile boolean closed;
 
         Connection(RequestChannel owner, Runnable onResume) {
             this.group = owner.group;
@@ -246,98 +315,124 @@ public class RequestChannel {
          * unused reservation.
          */
         boolean tryAcquireSlot() {
-            group.lock.lock();
-            try {
-                if (group.closed || closed) {
-                    return false;
-                }
-                if (slotReserved) {
-                    return true;
-                }
-                if (pending.size() == group.maxPendingPerConnection) {
-                    waitingForLocalSlot = true;
-                } else if (group.usedSlots == group.capacity) {
-                    group.slotWaiters.add(this);
-                } else {
-                    group.reserveSlot(this);
-                    return true;
-                }
+            if (group.closed || closed) {
                 return false;
-            } finally {
-                group.lock.unlock();
+            }
+            int state = slotState.get();
+            if (state == SLOT_RESERVED) {
+                return true;
+            }
+            if (state == SLOT_WAITING) {
+                return false;
+            }
+            // Only the EventLoop enqueues, so pendingCount can only decrease concurrently.
+            if (pendingCount >= group.maxPendingPerConnection) {
+                RequestChannel current = lockOwner();
+                try {
+                    if (pending.size() == group.maxPendingPerConnection) {
+                        waitingForLocalSlot = true;
+                        slotState.set(SLOT_WAITING);
+                        if (closed || group.closed) {
+                            slotState.compareAndSet(SLOT_WAITING, SLOT_NONE);
+                        }
+                        return false;
+                    }
+                } finally {
+                    current.lock.unlock();
+                }
+            }
+            if (!group.tryReserve(this)) {
+                return group.awaitSlot(this);
+            }
+            if (group.closed || closed) {
+                releaseSlot();
+                return false;
+            }
+            return true;
+        }
+
+        private RequestChannel lockOwner() {
+            while (true) {
+                RequestChannel current = owner;
+                current.lock.lock();
+                if (owner == current) {
+                    return current;
+                }
+                current.lock.unlock();
             }
         }
 
         EnqueueResult enqueue(RpcRequest request) {
-            group.lock.lock();
+            RequestChannel current = lockOwner();
+            boolean wake = false;
+            boolean rejected = false;
             try {
+                boolean reserved = slotState.compareAndSet(SLOT_RESERVED, SLOT_NONE);
                 if (group.closed || closed) {
-                    group.releaseReservedSlot(this);
+                    rejected = reserved;
                     return EnqueueResult.CLOSED;
                 }
-                checkState(slotReserved, "Request has no reserved slot.");
-                slotReserved = false;
+                checkState(reserved, "Request has no reserved slot.");
                 pending.addLast(request);
                 int size = pending.size();
-                owner.queued++;
-                if (size == 1 && owner.running != this) {
-                    owner.makeReady(this);
+                pendingCount = size;
+                current.queued++;
+                if (size == 1 && current.running != this) {
+                    wake = current.makeReady(this);
                 }
                 if (size == group.maxPendingPerConnection) {
                     return EnqueueResult.CONNECTION_LIMIT_REACHED;
                 }
                 return EnqueueResult.ACCEPTED;
             } finally {
-                group.lock.unlock();
+                current.lock.unlock();
+                if (rejected) {
+                    group.releaseOneSlot();
+                } else if (wake) {
+                    group.wakeOneIdleWorker();
+                }
             }
         }
 
         void releaseSlot() {
-            group.lock.lock();
-            try {
-                group.releaseReservedSlot(this);
-            } finally {
-                group.lock.unlock();
-            }
+            group.releaseReservedSlot(this);
         }
 
         boolean hasLocalCapacity() {
-            group.lock.lock();
-            try {
-                return !group.closed && !closed && pending.size() < group.maxPendingPerConnection;
-            } finally {
-                group.lock.unlock();
-            }
+            return !group.closed && !closed && pendingCount < group.maxPendingPerConnection;
         }
 
         void close() {
-            group.lock.lock();
+            boolean released;
+            group.admissionLock.lock();
             try {
-                group.slotWaiters.remove(this);
                 closed = true;
-                group.releaseReservedSlot(this);
+                group.removeWaiter(this);
+                released = slotState.getAndSet(SLOT_NONE) == SLOT_RESERVED;
             } finally {
-                group.lock.unlock();
+                group.admissionLock.unlock();
+            }
+            if (released) {
+                group.releaseOneSlot();
             }
         }
     }
 
     static final class ChannelGroup {
-        private final ReentrantLock lock = new ReentrantLock();
+        @VisibleForTesting final ReentrantLock admissionLock = new ReentrantLock();
         final RequestChannel[] workers;
         private final int capacity;
         private final int maxPendingPerConnection;
         private final LinkedHashSet<Connection> slotWaiters = new LinkedHashSet<>();
-        private int usedSlots;
-        private final BitSet waitingWorkers;
-        private final BitSet stealableWorkers;
-        private long nextReadyOrder;
-        private boolean closed;
+        private volatile boolean hasSlotWaiters;
+        private final AtomicInteger usedSlots = new AtomicInteger();
+        private final AtomicInteger waitingCount = new AtomicInteger();
+        private final AtomicInteger stealableCount = new AtomicInteger();
+        private final AtomicLong nextReadyOrder = new AtomicLong();
+        private volatile boolean closed;
 
         private ChannelGroup(int workers, int capacity, int maxPendingPerConnection) {
             this.workers = new RequestChannel[workers];
-            this.waitingWorkers = new BitSet(workers);
-            this.stealableWorkers = new BitSet(workers);
             this.capacity = Math.max(1, capacity);
             this.maxPendingPerConnection = Math.max(1, maxPendingPerConnection);
         }
@@ -352,59 +447,166 @@ public class RequestChannel {
         }
 
         void close() {
-            lock.lock();
+            admissionLock.lock();
             try {
                 closed = true;
-                slotWaiters.clear();
-                for (RequestChannel worker : workers) {
-                    worker.signal();
+                for (Connection waiter : slotWaiters) {
+                    waiter.slotState.set(SLOT_NONE);
                 }
+                slotWaiters.clear();
+                hasSlotWaiters = false;
             } finally {
-                lock.unlock();
+                admissionLock.unlock();
+            }
+            for (RequestChannel worker : workers) {
+                worker.lock.lock();
+                try {
+                    worker.signal();
+                } finally {
+                    worker.lock.unlock();
+                }
             }
         }
 
-        private void reserveSlot(Connection connection) {
-            usedSlots++;
-            connection.slotReserved = true;
+        private void wakeIdleWorkerIfStealable() {
+            if (stealableCount.get() > 0 && waitingCount.get() > 0) {
+                wakeOneIdleWorker();
+            }
+        }
+
+        private void wakeOneIdleWorker() {
+            for (RequestChannel worker : workers) {
+                if (worker.waiting) {
+                    worker.lock.lock();
+                    try {
+                        if (worker.waiting) {
+                            worker.signal();
+                            return;
+                        }
+                    } finally {
+                        worker.lock.unlock();
+                    }
+                }
+            }
+        }
+
+        private boolean tryReserve(Connection connection) {
+            // An in-progress reservation may overtake a newly registered waiter. Subsequent
+            // attempts defer to the waiter queue once hasSlotWaiters is published.
+            while (!hasSlotWaiters) {
+                int current = usedSlots.get();
+                if (current >= capacity) {
+                    return false;
+                }
+                if (usedSlots.compareAndSet(current, current + 1)) {
+                    connection.slotState.set(SLOT_RESERVED);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private boolean awaitSlot(Connection connection) {
+            admissionLock.lock();
+            try {
+                if (closed || connection.closed) {
+                    return false;
+                }
+                if (tryReserve(connection)) {
+                    return true;
+                }
+                connection.slotState.set(SLOT_WAITING);
+                slotWaiters.add(connection);
+                hasSlotWaiters = true;
+                if (slotWaiters.size() == 1 && tryGrantSlot(connection)) {
+                    return true;
+                }
+            } finally {
+                admissionLock.unlock();
+            }
+            grantWaitingSlots();
+            return false;
         }
 
         private void releaseReservedSlot(Connection connection) {
-            if (connection.slotReserved) {
-                connection.slotReserved = false;
-                usedSlots--;
-                grantWaitingSlot();
+            if (connection.slotState.compareAndSet(SLOT_RESERVED, SLOT_NONE)) {
+                releaseOneSlot();
             }
         }
 
-        private void releaseQueueSlot(Connection connection, boolean wasFull) {
-            usedSlots--;
-            if (wasFull && !closed && !connection.closed) {
-                if (connection.waitingForLocalSlot) {
+        private void releaseQueueSlot(
+                Connection connection, boolean wasFull, boolean wasWaitingForLocal) {
+            if (wasFull && wasWaitingForLocal) {
+                admissionLock.lock();
+                try {
                     // An already buffered frame competes in arrival order with other waiters.
-                    connection.waitingForLocalSlot = false;
-                    slotWaiters.add(connection);
-                } else {
-                    // Resume socket reads without reserving a slot for a possibly idle connection.
-                    scheduleResume(connection);
+                    if (!closed && !connection.closed) {
+                        slotWaiters.add(connection);
+                        hasSlotWaiters = true;
+                    } else {
+                        connection.slotState.compareAndSet(SLOT_WAITING, SLOT_NONE);
+                    }
+                    usedSlots.decrementAndGet();
+                } finally {
+                    admissionLock.unlock();
+                }
+                grantWaitingSlots();
+                return;
+            }
+            releaseOneSlot();
+            if (wasFull && !closed && !connection.closed) {
+                // Resume socket reads without reserving a slot for a possibly idle connection.
+                if (!scheduleResume(connection)) {
+                    connection.close();
                 }
             }
-            grantWaitingSlot();
         }
 
-        private void grantWaitingSlot() {
-            while (!closed && usedSlots < capacity && !slotWaiters.isEmpty()) {
-                Iterator<Connection> iterator = slotWaiters.iterator();
-                Connection connection = iterator.next();
-                iterator.remove();
-                // Pre-reserve under the lock so newly arriving frames on other connections cannot
-                // jump the queue before the woken EventLoop runs.
-                reserveSlot(connection);
-                if (scheduleResume(connection)) {
-                    return;
+        private void releaseOneSlot() {
+            usedSlots.decrementAndGet();
+            if (hasSlotWaiters) {
+                grantWaitingSlots();
+            }
+        }
+
+        private void removeWaiter(Connection connection) {
+            slotWaiters.remove(connection);
+            hasSlotWaiters = !slotWaiters.isEmpty();
+        }
+
+        private boolean tryGrantSlot(Connection connection) {
+            while (true) {
+                int current = usedSlots.get();
+                if (current >= capacity) {
+                    return false;
                 }
-                connection.slotReserved = false;
-                usedSlots--;
+                if (usedSlots.compareAndSet(current, current + 1)) {
+                    connection.slotState.set(SLOT_RESERVED);
+                    removeWaiter(connection);
+                    return true;
+                }
+            }
+        }
+
+        private void grantWaitingSlots() {
+            while (!closed && hasSlotWaiters && usedSlots.get() < capacity) {
+                Connection connection;
+                admissionLock.lock();
+                try {
+                    if (closed || slotWaiters.isEmpty()) {
+                        return;
+                    }
+                    connection = slotWaiters.iterator().next();
+                    if (!tryGrantSlot(connection)) {
+                        return;
+                    }
+                } finally {
+                    admissionLock.unlock();
+                }
+                if (!scheduleResume(connection)
+                        && connection.slotState.compareAndSet(SLOT_RESERVED, SLOT_NONE)) {
+                    usedSlots.decrementAndGet();
+                }
             }
         }
 

@@ -730,7 +730,7 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
       <th rowspan="2"><strong>coordinator</strong></th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
-      <td>The CoordinatorServer node network waiting queue size.</td>
+      <td>The number of queued requests across CoordinatorServer workers, excluding reserved slots and requests being processed. The count is approximate during work stealing.</td>
       <td>Gauge</td>
     </tr>
     <tr>
@@ -743,7 +743,7 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
       <th rowspan="12">tabletserver</th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
-      <td>The TabletServer node network waiting queue size.</td>
+      <td>The number of queued requests across TabletServer workers, excluding reserved slots and requests being processed. The count is approximate during work stealing.</td>
       <td>Gauge</td>
     </tr>
     <tr>
