@@ -155,11 +155,6 @@ pub enum OffsetCommitError {
     /// The request may have been applied. A late write can cause replay on recovery.
     #[error("Offset commit outcome unknown: {0}")]
     Unknown(#[source] Error),
-    /// Retained for compatibility. Scanners no longer reject rewinds after an uncertain commit.
-    #[error(
-        "A late offset commit could overwrite this position or its metadata; settle it before rewinding"
-    )]
-    NeedsRecovery,
 }
 
 pub(crate) fn invalid(message: &str) -> Error {

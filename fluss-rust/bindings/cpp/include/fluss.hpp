@@ -1370,8 +1370,6 @@ struct OffsetCommitResult {
     Result result;
     bool outcome_unknown{false};
     std::vector<BucketOffsetCommitResult> buckets;
-    /// Retained for compatibility. Scanners no longer reject rewinds after an uncertain commit.
-    bool needs_recovery{false};
 
     bool Ok() const {
         if (!result.Ok() || outcome_unknown) return false;

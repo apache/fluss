@@ -55,7 +55,6 @@ impl ffi::FfiConsumerOffsetsResult {
         Self {
             result: ok_result(),
             unknown: offsets.iter().any(|offset| offset.unknown),
-            needs_recovery: false,
             offsets,
         }
     }
@@ -63,7 +62,6 @@ impl ffi::FfiConsumerOffsetsResult {
     fn failure(error: OffsetCommitError) -> Self {
         Self {
             unknown: matches!(&error, OffsetCommitError::Unknown(_)),
-            needs_recovery: matches!(&error, OffsetCommitError::NeedsRecovery),
             result: match error {
                 OffsetCommitError::BucketFailures(outcomes) => {
                     return commit_response(Ok(outcomes));
@@ -71,7 +69,6 @@ impl ffi::FfiConsumerOffsetsResult {
                 OffsetCommitError::Rejected(error) | OffsetCommitError::Unknown(error) => {
                     err_from_core_error(&error)
                 }
-                OffsetCommitError::NeedsRecovery => client_err(error.to_string()),
             },
             offsets: Vec::new(),
         }
@@ -256,7 +253,6 @@ impl Admin {
             result,
             unknown,
             offsets,
-            needs_recovery: false,
         }
     }
     pub(super) fn list_consumer_groups(&self) -> ffi::FfiConsumerGroupsResult {
@@ -374,17 +370,5 @@ mod tests {
         assert!(unknown);
         entries.sort_unstable();
         assert_eq!(entries, [(0, 0, false), (1, code, true)]);
-    }
-
-    #[test]
-    fn rewind_guard_is_distinct_from_an_unknown_write() {
-        let refused = ffi::FfiConsumerOffsetsResult::failure(OffsetCommitError::NeedsRecovery);
-        assert!(refused.needs_recovery && !refused.unknown);
-        let unknown = ffi::FfiConsumerOffsetsResult::failure(OffsetCommitError::Unknown(
-            fcore::error::Error::IllegalArgument {
-                message: "test".into(),
-            },
-        ));
-        assert!(unknown.unknown && !unknown.needs_recovery);
     }
 }
