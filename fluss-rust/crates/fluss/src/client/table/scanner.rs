@@ -5025,6 +5025,12 @@ mod tests {
         let metadata = Arc::new(Metadata::new_for_test(cluster));
         let status = Arc::new(LogScannerStatus::new());
         status.assign_scan_bucket(TableBucket::new(1, 0), 0);
+        // Only the fetcher owns this manager, so dropping the fetcher also stops the token refresh.
+        let token_manager = Arc::new(SecurityTokenManager::new(
+            rpc_client.clone(),
+            metadata.clone(),
+        ));
+        token_manager.start();
         LogFetcher::new(
             table_info.clone(),
             rpc_client,
@@ -5036,6 +5042,7 @@ mod tests {
             None,
             test_scanner_metrics(&table_path),
             test_schema_getter(&table_info, &metadata),
+            token_manager,
         )
     }
 
