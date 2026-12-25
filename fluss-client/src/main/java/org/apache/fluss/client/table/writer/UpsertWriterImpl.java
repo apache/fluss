@@ -106,7 +106,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         .isPresent();
     }
 
-    boolean isConditionalDeleteEnabled() {
+    private boolean isConditionalDeleteEnabled() {
         return conditionalDeleteRowEncoder != null;
     }
 

@@ -25,6 +25,7 @@ import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
 
+import java.util.BitSet;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -33,38 +34,38 @@ import java.util.concurrent.CompletableFuture;
  */
 class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
 
-    private final UpsertWriterImpl delegate;
-    private final TableInfo tableInfo;
+    private final UpsertWriter delegate;
     private final RowType tableSchema;
-    @Nullable private final int[] targetColumns;
-    private final boolean keyOnlyDelete;
 
-    private final RowType pkProjection;
+    private final RowType deleteProjection;
     @Nullable private final RowType targetProjection;
 
     private final PojoToRowConverter<T> pojoToRowConverter;
-    private final PojoToRowConverter<T> pkConverter;
+    private final PojoToRowConverter<T> deleteConverter;
     @Nullable private final PojoToRowConverter<T> targetConverter;
 
     TypedUpsertWriterImpl(
-            UpsertWriterImpl delegate,
+            UpsertWriter delegate,
             Class<T> pojoClass,
             TableInfo tableInfo,
-            int[] targetColumns) {
+            @Nullable int[] targetColumns) {
         this.delegate = delegate;
-        this.tableInfo = tableInfo;
         this.tableSchema = tableInfo.getRowType();
-        this.targetColumns = targetColumns;
-        this.keyOnlyDelete = !delegate.isConditionalDeleteEnabled();
 
         // Precompute projections
-        this.pkProjection = this.tableSchema.project(tableInfo.getPrimaryKeys());
+        BitSet deleteColumns =
+                ConditionalDeleteRowEncoder.resolveTargetedSequenceColumns(
+                        tableInfo.getSchema(), targetColumns);
+        for (int pk : tableInfo.getSchema().getPrimaryKeyIndexes()) {
+            deleteColumns.set(pk);
+        }
+        this.deleteProjection = tableSchema.project(deleteColumns.stream().toArray());
         this.targetProjection =
                 (targetColumns == null) ? null : this.tableSchema.project(targetColumns);
 
         // Initialize reusable converters
         this.pojoToRowConverter = PojoToRowConverter.of(pojoClass, tableSchema, tableSchema);
-        this.pkConverter = PojoToRowConverter.of(pojoClass, tableSchema, pkProjection);
+        this.deleteConverter = PojoToRowConverter.of(pojoClass, tableSchema, deleteProjection);
         this.targetConverter =
                 (targetProjection == null)
                         ? null
@@ -98,15 +99,15 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         if (record instanceof InternalRow) {
             return delegate.delete((InternalRow) record);
         }
-        return delegate.delete(convertPojo(record, keyOnlyDelete));
+        return delegate.delete(convertPojo(record, true));
     }
 
-    private InternalRow convertPojo(T pojo, boolean keyOnly) {
+    private InternalRow convertPojo(T pojo, boolean forDelete) {
         final RowType projection;
         final PojoToRowConverter<T> converter;
-        if (keyOnly) {
-            projection = pkProjection;
-            converter = pkConverter;
+        if (forDelete) {
+            projection = deleteProjection;
+            converter = deleteConverter;
         } else if (targetProjection != null && targetConverter != null) {
             projection = targetProjection;
             converter = targetConverter;
@@ -121,22 +122,10 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         }
         // expand projected row to full row if needed
         GenericRow full = new GenericRow(tableSchema.getFieldCount());
-        if (keyOnly) {
-            // set PK fields, others null
-            for (String pk : tableInfo.getPrimaryKeys()) {
-                int projIndex = projection.getFieldIndex(pk);
-
-                // TODO: this can be optimized by pre-computing
-                // the index mapping in the constructor?
-                int fullIndex = tableSchema.getFieldIndex(pk);
-                full.setField(fullIndex, projected.getField(projIndex));
-            }
-        } else if (targetColumns != null) {
-            for (int i = 0; i < projection.getFieldCount(); i++) {
-                String name = projection.getFieldNames().get(i);
-                int fullIdx = tableSchema.getFieldIndex(name);
-                full.setField(fullIdx, projected.getField(i));
-            }
+        for (int i = 0; i < projection.getFieldCount(); i++) {
+            String name = projection.getFieldNames().get(i);
+            int fullIdx = tableSchema.getFieldIndex(name);
+            full.setField(fullIdx, projected.getField(i));
         }
         return full;
     }

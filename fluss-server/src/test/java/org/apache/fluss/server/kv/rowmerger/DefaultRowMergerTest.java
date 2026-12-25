@@ -19,18 +19,28 @@ package org.apache.fluss.server.kv.rowmerger;
 
 import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidTargetColumnException;
+import org.apache.fluss.memory.UnmanagedPagedOutputView;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.record.BinaryValue;
+import org.apache.fluss.record.DefaultKvRecordBatch;
+import org.apache.fluss.record.KvRecordBatch;
+import org.apache.fluss.record.KvRecordBatchBuilder;
+import org.apache.fluss.record.KvRecordReadContext;
+import org.apache.fluss.record.MutationType;
+import org.apache.fluss.record.TestingSchemaGetter;
+import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.TimestampLtz;
 import org.apache.fluss.row.TimestampNtz;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -133,6 +143,52 @@ class DefaultRowMergerTest {
 
     private static BinaryValue value(Schema schema, Object... fields) {
         return new BinaryValue((short) 1, compactedRow(schema.getRowType(), fields));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"COMPACTED,false", "COMPACTED,true", "INDEXED,false", "INDEXED,true"})
+    void testConditionalDeleteRequiresCompleteSequence(KvFormat format, boolean remove)
+            throws Exception {
+        DataType integer = DataTypes.INT();
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", integer.copy(false))
+                        .column("epoch", integer)
+                        .column("ts", integer.copy(false))
+                        .column("v", integer)
+                        .primaryKey("id")
+                        .sequenceGroup(asList("epoch", "ts"), singletonList("v"), remove)
+                        .build();
+        RowMerger merger =
+                new DefaultRowMerger(format, DeleteBehavior.ALLOW)
+                        .configureTargetColumns(null, (short) 1, schema);
+        RowType nullable = RowType.of(integer, integer, integer, integer);
+        Object[] fields = {null, 20, null, null};
+        BinaryRow sparse =
+                format == KvFormat.COMPACTED
+                        ? compactedRow(nullable, fields)
+                        : indexedRow(nullable, fields);
+        BinaryValue stored = sequenceRow(format, schema, 1, 10, 5, 42);
+        byte[] original = stored.encodeValue();
+        try (KvRecordBatchBuilder builder =
+                KvRecordBatchBuilder.builder(
+                        1, Integer.MAX_VALUE, new UnmanagedPagedOutputView(100), format, true)) {
+            builder.append(MutationType.DELETE, new byte[] {1}, sparse);
+            builder.append(
+                    MutationType.UPSERT,
+                    new byte[] {2},
+                    sequenceRow(format, schema, 2, 30, 6, 7).row);
+            KvRecordBatch batch = DefaultKvRecordBatch.pointToBytesView(builder.build());
+            KvRecordReadContext context =
+                    KvRecordReadContext.createReadContext(
+                            format, new TestingSchemaGetter(1, schema));
+            BinaryValue delete =
+                    new BinaryValue((short) 1, batch.records(context).iterator().next().getRow());
+            assertThatThrownBy(() -> merger.delete(stored, delete))
+                    .isInstanceOf(InvalidKvMutationException.class)
+                    .hasMessageContaining("Sequence column 'ts' must not be null");
+            assertThat(stored.encodeValue()).containsExactly(original);
+        }
     }
 
     @ParameterizedTest
@@ -316,15 +372,13 @@ class DefaultRowMergerTest {
         RowMerger merger =
                 new DefaultRowMerger(format, DeleteBehavior.ALLOW)
                         .configureTargetColumns(null, (short) 1, schema);
-        BinaryValue low = sequenceRow(format, schema, "old", older);
-        BinaryValue high = sequenceRow(format, schema, "new", newer);
+        BinaryValue low = sequenceRow(format, schema, 1, "old", older);
+        BinaryValue high = sequenceRow(format, schema, 1, "new", newer);
         assertThat(merger.merge(low, high)).as("%s %s", format, sequenceType).isEqualTo(high);
         assertThat(merger.merge(high, low)).as("%s %s", format, sequenceType).isEqualTo(high);
     }
 
-    private static BinaryValue sequenceRow(
-            KvFormat format, Schema schema, String payload, Object sequence) {
-        Object[] fields = {1, payload, sequence};
+    private static BinaryValue sequenceRow(KvFormat format, Schema schema, Object... fields) {
         return format == KvFormat.COMPACTED
                 ? value(schema, fields)
                 : new BinaryValue((short) 1, indexedRow(schema.getRowType(), fields));

@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
@@ -430,13 +431,15 @@ class MultiTableWriterImpl implements MultiTableWriter {
     }
 
     /** Encoding state for a primary-key (KV) table; only supports UPSERT / DELETE. */
-    private static final class PrimaryTableWriteState extends TableWriteState {
+    @VisibleForTesting
+    static final class PrimaryTableWriteState extends TableWriteState {
         final KeyEncoder primaryKeyEncoder;
         final KeyEncoder kvBucketKeyEncoder;
         final KvFormat kvFormat;
         final WriteFormat kvWriteFormat;
         final RowEncoder kvRowEncoder;
         @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
+        private boolean emitMutationType;
 
         PrimaryTableWriteState(TablePath tablePath, TableInfo tableInfo) {
             super(tablePath, tableInfo);
@@ -480,6 +483,18 @@ class MultiTableWriterImpl implements MultiTableWriter {
 
         WriteRecord buildUpsertRecord(InternalRow row) {
             byte[] key = primaryKeyEncoder.encodeKey(row);
+            if (emitMutationType) {
+                return WriteRecord.forMutation(
+                        MutationType.UPSERT,
+                        tableInfo,
+                        getPhysicalPath(row),
+                        encodeKvRow(row),
+                        key,
+                        encodeBucketKey(row, key),
+                        kvWriteFormat,
+                        null /*targetColumns*/,
+                        MergeMode.DEFAULT);
+            }
             return WriteRecord.forUpsert(
                     tableInfo,
                     getPhysicalPath(row),
@@ -494,16 +509,19 @@ class MultiTableWriterImpl implements MultiTableWriter {
         WriteRecord buildDeleteRecord(InternalRow row) {
             byte[] key = primaryKeyEncoder.encodeKey(row);
             if (conditionalDeleteRowEncoder != null) {
-                return WriteRecord.forMutation(
-                        MutationType.DELETE,
-                        tableInfo,
-                        getPhysicalPath(row),
-                        conditionalDeleteRowEncoder.encode(row),
-                        key,
-                        encodeBucketKey(row, key),
-                        kvWriteFormat,
-                        null /*targetColumns*/,
-                        MergeMode.DEFAULT);
+                WriteRecord record =
+                        WriteRecord.forMutation(
+                                MutationType.DELETE,
+                                tableInfo,
+                                getPhysicalPath(row),
+                                conditionalDeleteRowEncoder.encode(row),
+                                key,
+                                encodeBucketKey(row, key),
+                                kvWriteFormat,
+                                null /*targetColumns*/,
+                                MergeMode.DEFAULT);
+                emitMutationType = true;
+                return record;
             }
             return WriteRecord.forDelete(
                     tableInfo,

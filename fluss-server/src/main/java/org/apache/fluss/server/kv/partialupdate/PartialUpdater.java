@@ -222,6 +222,7 @@ public class PartialUpdater {
                 throw new InvalidKvMutationException(
                         "Conditional deletes require sequence groups in the default merge engine.");
             }
+            validateDeleteSequences(deleteValue.row);
             targets = resolveTargets(oldValue.row, deleteValue.row, true);
             if (targets == null) {
                 return null;
@@ -249,6 +250,17 @@ public class PartialUpdater {
                             : flussFieldGetters[i].getFieldOrNull(source));
         }
         return new BinaryValue(targetSchemaId, rowEncoder.finishRow());
+    }
+
+    private void validateDeleteSequences(InternalRow row) {
+        for (int i = sequenceCols.nextSetBit(0); i >= 0; i = sequenceCols.nextSetBit(i + 1)) {
+            if (!fieldDataTypes[i].isNullable() && isMissingOrNull(row, i)) {
+                throw new InvalidKvMutationException(
+                        String.format(
+                                "Sequence column '%s' must not be null during a conditional delete.",
+                                rowType.getFields().get(i).getName()));
+            }
+        }
     }
 
     private boolean isFieldsNull(InternalRow internalRow, BitSet excludeColumns) {

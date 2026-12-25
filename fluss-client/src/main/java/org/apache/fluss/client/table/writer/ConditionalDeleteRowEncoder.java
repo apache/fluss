@@ -40,6 +40,13 @@ final class ConditionalDeleteRowEncoder {
     @Nullable
     static ConditionalDeleteRowEncoder create(
             Schema schema, KvFormat kvFormat, @Nullable int[] targetColumns) {
+        BitSet sequences = resolveTargetedSequenceColumns(schema, targetColumns);
+        return sequences.isEmpty()
+                ? null
+                : new ConditionalDeleteRowEncoder(schema.getRowType(), kvFormat, sequences);
+    }
+
+    static BitSet resolveTargetedSequenceColumns(Schema schema, @Nullable int[] targetColumns) {
         RowType rowType = schema.getRowType();
         BitSet sequences = new BitSet();
         for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
@@ -52,9 +59,7 @@ final class ConditionalDeleteRowEncoder {
                 }
             }
         }
-        return sequences.isEmpty()
-                ? null
-                : new ConditionalDeleteRowEncoder(rowType, kvFormat, sequences);
+        return sequences;
     }
 
     private ConditionalDeleteRowEncoder(RowType rowType, KvFormat kvFormat, BitSet sequences) {

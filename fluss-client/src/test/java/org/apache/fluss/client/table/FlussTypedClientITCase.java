@@ -60,6 +60,7 @@ import java.util.Objects;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** End-to-end tests for writing and scanning POJOs via client API. */
 public class FlussTypedClientITCase extends ClientToServerITCaseBase {
@@ -96,6 +97,31 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
             assertThat(result.getLong(schema.getRowType().getFieldIndex("big")))
                     .isEqualTo(record.big);
             assertThat(result.isNullAt(schema.getRowType().getFieldIndex("intv"))).isTrue();
+        }
+    }
+
+    @Test
+    void testTypedDeleteSkipsProtectedChar() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_char_delete");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("region", DataTypes.STRING())
+                        .column("payload", DataTypes.CHAR(1))
+                        .primaryKey("id")
+                        .sequenceGroup("region", "payload")
+                        .build();
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<PartitionedPojo> writer =
+                    table.newUpsert().createTypedWriter(PartitionedPojo.class);
+            writer.upsert(new PartitionedPojo(1, "a", "x")).get();
+            PartitionedPojo record = new PartitionedPojo(1, "b", "");
+            assertThatThrownBy(() -> writer.upsert(record))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Field payload expects exactly one character");
+            writer.delete(record).get();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).isNullAt(2)).isTrue();
         }
     }
 
