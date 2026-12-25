@@ -128,6 +128,9 @@ defmodule Fluss.Native do
 
   # LogScanner
   def log_scanner_new(_table), do: :erlang.nif_error(:nif_not_loaded)
+
+  def log_scanner_check_table_ids(_scanner, _table_ids), do: :erlang.nif_error(:nif_not_loaded)
+
   def log_scanner_subscribe(_scanner, _bucket, _offset), do: :erlang.nif_error(:nif_not_loaded)
 
   def log_scanner_subscribe_buckets(_scanner, _bucket_offsets),
