@@ -210,11 +210,32 @@ Log and bucket scanners reject an empty projection at creation.
 | `Filter(Predicate predicate) -> TableScan&`                          | Replaces the scan predicate; use `Filter(a.And(b))` to require both conditions. UnionRead returns exact matches; Arrow log scans may return non-matching rows. |
 | `Limit(int32_t row_number) -> TableScan&`                            | Set a positive row limit (enables `CreateBucketBatchScanner`; rejected by log scanners) |
 | `CreateLogScanner(LogScanner& out) -> Result`                        | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `change_type`) |
+| `CreateLogScannerWithFields(const std::vector<ScanProjection>& fields, LogScanner& out) -> Result` | Select literal columns and top-level VARIANT fields for this scanner only |
 | `CreateRecordBatchLogScanner(RecordBatchLogScanner& out) -> Result`  | Create a strongly typed scanner for an Arrow log table. For a primary-key changelog with per-record change types, use `CreateLogScanner`. |
 | `CreateRecordBatchLogReader(const std::vector<RecordBatchLogReadRange>& ranges, RecordBatchLogReader& out) -> Result` | Create a bounded reader directly from per-bucket offset ranges |
 | `CreateRecordBatchLogReader(Admin& admin, const std::vector<TableBucket>& buckets, const TimestampRange& range, RecordBatchLogReader& out) -> Result` | Resolve a timestamp range per bucket and create a bounded reader |
 | `CreateRecordBatchLogScanner(LogScanner& out) -> Result` | Legacy overload; prefer the strongly typed scanner above. |
 | `CreateBucketBatchScanner(const TableBucket& bucket, BatchScanner& out) -> Result` | Bounded scan of one bucket (requires `Limit`) |
+
+### Projecting VARIANT fields
+
+For record-mode log scans, `ProjectByName({"id", "v:x", "v:x::INT"})`
+selects a column, a VARIANT child and a nullable cast. Exact column names
+take precedence. If a column is named `v:x`, select the child explicitly
+on a scan without `ProjectByName` or `ProjectByIndex`:
+
+```cpp
+using fluss::ScanProjection;
+fluss::LogScanner scanner;
+auto result = table.NewScan().CreateLogScannerWithFields(
+    {ScanProjection::Column("id"), ScanProjection::VariantField("v", "x"),
+     ScanProjection::VariantField("v", "x", fluss::DataType::Int())},
+    scanner);
+```
+
+Missing fields and failed casts yield SQL NULL. An uncast JSON null remains
+a VARIANT value. Name-based getters throw for duplicate output names; use
+indexes instead. Arrow batch and limit scans select whole columns only.
 
 ## Filter predicates
 

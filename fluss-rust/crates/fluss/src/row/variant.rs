@@ -18,6 +18,7 @@
 mod binary;
 use super::{Datum, Variant};
 use crate::error::{Error, Result};
+use crate::metadata::DataType;
 pub(crate) use binary::Container;
 use binary::{Action, visit};
 use parquet_variant::{Variant as Value, VariantMetadata};
@@ -46,6 +47,90 @@ pub(crate) fn dictionary<'a>(metadata: &'a [u8], value: &[u8]) -> Result<Variant
         name?;
     }
     Ok(md)
+}
+
+// One validated dictionary and root index per input row, shared by
+// all fields in a projection. Child buffers retain their original bytes.
+pub(crate) struct VariantRef<'a> {
+    metadata: &'a [u8],
+    md: VariantMetadata<'a>,
+    root: Option<Container<'a>>,
+}
+
+impl<'a> VariantRef<'a> {
+    pub(crate) fn new(metadata: &'a [u8], bytes: &'a [u8]) -> Result<Self> {
+        let md = dictionary(metadata, bytes)?;
+        let root = binary::inspect(&md, bytes, &mut Action::Read)?;
+        Ok(Self { metadata, md, root })
+    }
+
+    fn lookup(&self, name: &str) -> Result<Option<&'a [u8]>> {
+        match &self.root {
+            Some(obj) if obj.is_object() => obj.field(&self.md, name),
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn field(&self, name: &str) -> Result<Option<ProjectedField<'a>>> {
+        let Some(bytes) = self.lookup(name)? else {
+            return Ok(None);
+        };
+        let scalar = if bytes.first().is_some_and(|tag| tag & 3 >= 2) {
+            visit(&self.md, bytes, &mut Action::Read)?;
+            // Containers are valid raw fields but have no scalar cast.
+            Scalar::Value(Value::Null)
+        } else {
+            binary::check_scalar_size(bytes)?;
+            match binary::native_time(bytes) {
+                Some(parts) => Scalar::Time(bytes[0], parts),
+                None => Scalar::Value(binary::decode(&self.md, bytes)?),
+            }
+        };
+        Ok(Some(ProjectedField {
+            raw: self.child(bytes),
+            scalar,
+        }))
+    }
+
+    fn child(&self, bytes: &'a [u8]) -> Variant<'a> {
+        Variant {
+            metadata: self.metadata.into(),
+            value: bytes.into(),
+        }
+    }
+}
+
+pub(crate) struct ProjectedField<'a> {
+    raw: Variant<'a>,
+    scalar: Scalar<'a>,
+}
+
+enum Scalar<'a> {
+    Value(Value<'a, 'a>),
+    Time(u8, (i64, i32)),
+}
+
+impl<'a> ProjectedField<'a> {
+    pub(crate) fn project(&self, target: &DataType) -> Datum<'a> {
+        if matches!(target, DataType::Variant(_)) {
+            return self.raw.clone().into();
+        }
+        match &self.scalar {
+            Scalar::Value(value) => super::variant_cast::cast(value, target),
+            Scalar::Time(tag, parts) => match target {
+                DataType::Timestamp(_) | DataType::TimestampLTz(_) => {
+                    super::variant_cast::timestamp(*parts, target)
+                }
+                DataType::Date(_) if *tag == 44 => {
+                    super::Date::new((parts.0 / 86400) as i32).into()
+                }
+                DataType::String(_) => super::variant_cast::temporal_string(*tag, *parts)
+                    .map(Datum::from)
+                    .unwrap_or(Datum::Null),
+                _ => Datum::Null,
+            },
+        }
+    }
 }
 
 impl<'a> Variant<'a> {
@@ -96,16 +181,9 @@ impl<'a> Variant<'a> {
 
     /// Missing fields and non-object inputs return None. JSON null is a value.
     pub fn get_field(&self, name: &str) -> Result<Option<Variant<'_>>> {
-        let md = dictionary(&self.metadata, &self.value)?;
-        let Some(object) = binary::inspect(&md, &self.value, &mut Action::Read)? else {
-            return Ok(None);
-        };
-        if !object.is_object() {
-            return Ok(None);
-        }
-        object
-            .field(&md, name)?
-            .map(|bytes| self.child(&md, bytes))
+        let view = VariantRef::new(&self.metadata, &self.value)?;
+        view.lookup(name)?
+            .map(|bytes| self.child(&view.md, bytes))
             .transpose()
     }
 

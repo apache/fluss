@@ -61,7 +61,9 @@ pub use reader::{
 pub use remote_log::{
     DEFAULT_REMOTE_FILE_DOWNLOAD_THREAD_NUM, DEFAULT_SCANNER_REMOTE_LOG_PREFETCH_NUM,
 };
-pub use scanner::{LogScanner, RecordBatchLogScanner, TableScan};
+#[doc(hidden)]
+pub use scanner::bindings;
+pub use scanner::{LogScanner, RecordBatchLogScanner, ScanProjection, TableScan};
 pub use upsert::{TableUpsert, UpsertWriter};
 
 #[allow(dead_code)]

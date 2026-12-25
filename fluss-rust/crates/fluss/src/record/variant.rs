@@ -341,6 +341,104 @@ impl Shredded {
         }
     }
 
+    fn selected(&self, i: usize, md: &VariantMetadata<'_>) -> &(usize, Vec<Selected>) {
+        self.selected.get_or_init(|| {
+            let fields = self
+                .typed
+                .fields()
+                .iter()
+                .zip(self.typed.columns())
+                .map(|(field, pair)| {
+                    let children = pair.as_struct();
+                    let fallback = children.column_by_name("value").unwrap();
+                    Selected {
+                        name: field.name().clone(),
+                        id: md.get_entry(field.name()).map(|e| e.0),
+                        pair: pair.clone(),
+                        fallback: fallback.as_binary::<i32>().clone(),
+                        scalar: children.column_by_name("typed_value").unwrap().clone(),
+                    }
+                })
+                .collect();
+            (i, fields)
+        })
+    }
+
+    pub(super) fn scalar(&self, name: &str) -> Option<&ArrayRef> {
+        self.typed
+            .column_by_name(name)?
+            .as_struct()
+            .column_by_name("typed_value")
+    }
+
+    /// A direct projection must see the same nulls and validation as reconstruction.
+    /// Use the regular decoder for mixed layouts, dictionary extensions or values
+    /// whose encoded size cannot be bounded cheaply.
+    pub(super) fn can_project_directly(
+        &self,
+        parent: &StructArray,
+        metadata: &BinaryArray,
+        residual: &BinaryArray,
+    ) -> Result<bool> {
+        if residual.null_count() != parent.len()
+            || self.typed.null_count() > parent.null_count()
+            || residual.value_data().len() > 16 << 20
+        {
+            return Ok(false);
+        }
+        let Some(first) = (0..parent.len()).find(|&i| parent.is_valid(i)) else {
+            return Ok(false);
+        };
+        if metadata.is_null(first) {
+            return Err(invalid("missing metadata"));
+        }
+        let dictionary = metadata.value(first);
+        let md = parse_dictionary(dictionary, &[])?;
+        let (cached, fields) = self.selected(first, &md);
+        if *cached != first {
+            return Ok(false);
+        }
+        // At most 4 bytes each for ID and offset, 9 for the tag and fixed
+        // payload. The sum of all string buffers bounds any one row's strings.
+        let mut bound = 9 + 17 * fields.len() as u64;
+        for field in fields {
+            if field.id.is_none()
+                || field.pair.null_count() != 0
+                || field.fallback.null_count() != parent.len()
+            {
+                return Ok(false);
+            }
+            if let DataType::Utf8 = field.scalar.data_type() {
+                bound += field.scalar.as_string::<i32>().value_data().len() as u64;
+            }
+        }
+        if bound > 16 << 20 {
+            return Ok(false);
+        }
+        let mut previous = dictionary;
+        for i in 0..parent.len() {
+            if parent.is_null(i) {
+                if fields.iter().any(|f| f.scalar.is_valid(i)) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            if self.typed.is_null(i) || metadata.is_null(i) {
+                return Ok(false);
+            }
+            let bytes = metadata.value(i);
+            if bytes == previous {
+                continue;
+            }
+            let md = parse_dictionary(bytes, &[])?;
+            if fields.iter().any(|f| md.get_entry(&f.name).is_none()) {
+                return Ok(false);
+            }
+            previous = bytes;
+        }
+        Ok(true)
+    }
+
     fn unshredded<'a>(&self, residual: &'a BinaryArray, i: usize) -> Result<Option<&'a [u8]>> {
         if self.typed.is_valid(i) {
             return Ok(None);
@@ -387,26 +485,7 @@ impl Shredded {
     ) -> Result<Option<Vec<u8>>> {
         let dictionary = metadata.value(i);
         let md = parse_dictionary(dictionary, residual.value(i))?;
-        let (first, fields) = self.selected.get_or_init(|| {
-            let fields = self
-                .typed
-                .fields()
-                .iter()
-                .zip(self.typed.columns())
-                .map(|(field, pair)| {
-                    let children = pair.as_struct();
-                    let fallback = children.column_by_name("value").unwrap();
-                    Selected {
-                        name: field.name().clone(),
-                        id: md.get_entry(field.name()).map(|e| e.0),
-                        pair: pair.clone(),
-                        fallback: fallback.as_binary::<i32>().clone(),
-                        scalar: children.column_by_name("typed_value").unwrap().clone(),
-                    }
-                })
-                .collect();
-            (i, fields)
-        });
+        let (first, fields) = self.selected(i, &md);
         let Scratch {
             extra,
             scalars,

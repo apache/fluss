@@ -1532,6 +1532,23 @@ Result TableScan::CreateLogScanner(const ConsumerGroupOptions& group,
     return DoCreateScanner(out, false, &group, options);
 }
 
+Result TableScan::CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                             LogScanner& out) {
+    return DoCreateScanner(out, false, nullptr, {}, &fields);
+}
+
+Result TableScan::CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                             const ConsumerGroupOptions& group, LogScanner& out) {
+    return DoCreateScanner(out, false, &group, {}, &fields);
+}
+
+Result TableScan::CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
+                                             const ConsumerGroupOptions& group,
+                                             const ConsumerOffsetOptions& options,
+                                             LogScanner& out) {
+    return DoCreateScanner(out, false, &group, options, &fields);
+}
+
 Result TableScan::CreateRecordBatchLogScanner(RecordBatchLogScanner& out) {
     return DoCreateBatchScanner(out, nullptr);
 }
@@ -1607,7 +1624,8 @@ TableScan::EncodedPredicate TableScan::EncodePredicate() const {
 
 Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
                                   const ConsumerGroupOptions* group,
-                                  const ConsumerOffsetOptions& options) {
+                                  const ConsumerOffsetOptions& options,
+                                  const std::vector<ScanProjection>* selections) {
     if (table_ == nullptr) {
         return utils::make_client_error("Table not available");
     }
@@ -1617,15 +1635,36 @@ Result TableScan::DoCreateScanner(LogScanner& out, bool is_record_batch,
     }
 
     try {
-        auto resolved_indices = ResolveProjection();
         rust::Vec<size_t> rust_indices;
-        for (size_t idx : resolved_indices) {
-            rust_indices.push_back(idx);
+        rust::Vec<rust::String> names;
+        rust::Vec<ffi::FfiScanProjection> fields;
+        if (selections) {
+            if (projection_)
+                throw std::invalid_argument(
+                    "Cannot combine explicit fields with ProjectByName or ProjectByIndex");
+            if (selections->empty())
+                throw std::invalid_argument("Scanner projection cannot be empty");
+            for (const auto& selection : *selections) {
+                ffi::FfiScanProjection f{};
+                f.column = rust::String(selection.column_);
+                f.is_field = selection.field_.has_value();
+                if (selection.field_) f.field = rust::String(*selection.field_);
+                if (selection.target_) utils::data_type_to_nodes(*selection.target_, "", f.target);
+                fields.push_back(std::move(f));
+            }
+        } else if (projection_ && !projection_->names.empty()) {
+            for (const auto& name : projection_->names) {
+                names.push_back(rust::String(name));
+            }
+        } else {
+            for (size_t idx : ResolveProjection()) {
+                rust_indices.push_back(idx);
+            }
         }
 
-        auto ffi_result =
-            table_->create_scanner(std::move(rust_indices), EncodePredicate().nodes,
-                                   is_record_batch, utils::to_ffi_group_options(group, options));
+        auto ffi_result = table_->create_scanner(
+            std::move(rust_indices), std::move(names), std::move(fields), EncodePredicate().nodes,
+            is_record_batch, utils::to_ffi_group_options(group, options));
         auto result = utils::from_ffi_result(ffi_result.result);
         if (result.Ok()) {
             out.scanner_ = utils::ptr_from_ffi<ffi::LogScanner>(ffi_result);
@@ -2689,8 +2728,10 @@ Result LogScanner::Poll(int64_t timeout_ms, ScanRecords& out) {
     auto col_count = data->raw->sv_column_count();
     for (size_t i = 0; i < col_count; ++i) {
         auto name = data->raw->sv_column_name(i);
-        data->columns[std::string(name.data(), name.size())] = {
-            i, static_cast<TypeId>(data->raw->sv_column_type(i))};
+        auto [it, inserted] = data->columns.try_emplace(
+            std::string(name.data(), name.size()),
+            detail::ColumnInfo{i, static_cast<TypeId>(data->raw->sv_column_type(i))});
+        if (!inserted) it->second.index = detail::ColumnInfo::kAmbiguousIndex;
     }
     out.data_ = std::move(data);
     return utils::make_ok();

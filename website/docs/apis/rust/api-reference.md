@@ -191,6 +191,7 @@ series are shared by `AppendWriter` (log tables) and `UpsertWriter` (PK tables).
 | `fn with_consumer_group(self, options: ConsumerGroupOptions) -> Result<Self>` | Configure [consumer group](./example/consumer-groups.md) offsets for a log scanner. |
 | `fn project(self, indices: &[usize]) -> Result<Self>`                       | Project columns by index                |
 | `fn project_by_name(self, names: &[&str]) -> Result<Self>`                  | Project columns by name                 |
+| `fn project_fields(self, fields: &[ScanProjection<'_>]) -> Result<Self>` | Select literal columns and top-level VARIANT fields in output order |
 | `fn limit(self, n: i32) -> Result<Self>`                                    | Set a row limit (enables `create_bucket_batch_scanner`; rejected by log scanners) |
 | `fn filter(self, predicate: Predicate) -> Result<Self>`                     | Push a predicate down to log scanners; whole batches are pruned by statistics, and returned batches can still hold non-matching rows (see [Filter Pushdown](example/filter-pushdown.md); rejected by `create_bucket_batch_scanner`) |
 | `fn create_log_scanner(self) -> Result<LogScanner>`                         | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `ChangeType`) |
@@ -198,6 +199,28 @@ series are shared by `AppendWriter` (log tables) and `UpsertWriter` (PK tables).
 | `async fn create_bounded_log_reader(self, ranges: Vec<BoundedLogReadRange>) -> Result<RecordBatchLogReader>` | Read frozen ranges of an append log or a primary-key changelog. Use `ScanBatch::change_types` for CDC. |
 | `fn create_follow_log_reader(self, offsets: HashMap<TableBucket, i64>) -> Result<FollowLogReader>` | [Follow buckets](./example/log-tables.md#following-a-log) from concrete next offsets, retaining changelog change types. |
 | `fn create_bucket_batch_scanner(self, bucket: TableBucket) -> Result<LimitBatchScanner>` | Bounded scan of one bucket (requires `limit`; runs on first `next_batch`) |
+
+### Projecting VARIANT fields
+
+For record-mode log scans, `project_by_name(&["id", "v:x", "v:x::INT"])`
+selects a column, a VARIANT child and a nullable cast. Exact column names
+take precedence. If a column is named `v:x`, use `project_fields` to select
+the child explicitly:
+
+```rust
+use fluss::client::ScanProjection;
+use fluss::metadata::DataTypes;
+
+let scanner = table.new_scan().project_fields(&[
+    ScanProjection::column("id"),
+    ScanProjection::variant_field("v", "x"),
+    ScanProjection::variant_field_as("v", "x", DataTypes::int()),
+])?.create_log_scanner()?;
+```
+
+Missing fields and failed casts yield SQL NULL. An uncast JSON null remains
+a VARIANT value. Read duplicate output names by position. Arrow batch and
+limit scans select whole columns only.
 
 ## `LogScanner`
 

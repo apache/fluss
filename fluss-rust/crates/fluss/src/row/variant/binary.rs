@@ -203,7 +203,7 @@ impl<'a> Container<'a> {
     }
 }
 
-fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Result<Value<'m, 'v>> {
+pub(super) fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Result<Value<'m, 'v>> {
     // The physical width constrains the coefficient, not the scale. Widen
     // only the parsed number; raw projections retain the original encoding.
     let expanded = match bytes {
@@ -223,7 +223,7 @@ fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Result<Value<'m,
 
 // Arrow accepts prefixes. Fluss frames one scalar per slice. Check the
 // physical width before interpreting dates/times in a narrower host type.
-fn check_scalar_size(bytes: &[u8]) -> Result<()> {
+pub(super) fn check_scalar_size(bytes: &[u8]) -> Result<()> {
     let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
     // The low two bits select the basic type. Only primitive tags have a fixed width.
     let size = match tag {
@@ -251,26 +251,32 @@ pub(super) enum Action<'a> {
     Json(&'a mut Vec<u8>),
 }
 
+/// Return seconds and nonnegative nanoseconds without narrowing via chrono.
+pub(super) fn native_time(bytes: &[u8]) -> Option<(i64, i32)> {
+    match bytes {
+        [44, days @ ..] => Some((
+            i64::from(i32::from_le_bytes(days.try_into().ok()?)) * 86400,
+            0,
+        )),
+        [48 | 52, micros @ ..] => {
+            let n = i64::from_le_bytes(micros.try_into().ok()?);
+            Some((
+                n.div_euclid(1_000_000),
+                n.rem_euclid(1_000_000) as i32 * 1000,
+            ))
+        }
+        _ => None,
+    }
+}
+
 // Java formats the entire wire range, which exceeds chrono and jiff.
 // Gregorian dates repeat every 400 years; only the year needs adjusting.
 fn append_temporal_json(bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
     use std::io::Write;
 
     const CYCLE_SECONDS: i64 = 146_097 * 86_400;
-    let (seconds, nanos) = match bytes {
-        [44, days @ ..] => (
-            i64::from(i32::from_le_bytes(days.try_into().map_err(invalid)?)) * 86_400,
-            0,
-        ),
-        [48 | 52, micros @ ..] => {
-            let n = i64::from_le_bytes(micros.try_into().map_err(invalid)?);
-            (
-                n.div_euclid(1_000_000),
-                n.rem_euclid(1_000_000) as i32 * 1000,
-            )
-        }
-        _ => return Err(invalid("Invalid VARIANT temporal tag")),
-    };
+    let (seconds, nanos) =
+        native_time(bytes).ok_or_else(|| invalid("Invalid VARIANT temporal value"))?;
     let ts = jiff::Timestamp::new(seconds.rem_euclid(CYCLE_SECONDS), nanos).map_err(invalid)?;
     let dt = jiff::tz::TimeZone::UTC.to_datetime(ts);
     let year = i64::from(dt.year()) + 400 * seconds.div_euclid(CYCLE_SECONDS);
