@@ -38,6 +38,7 @@ import org.apache.fluss.flink.action.orphan.rule.OrphanDirDetector;
 import org.apache.fluss.fs.FileStatus;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.deletionvectors.index.IndexLayout;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -56,6 +57,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -139,6 +141,14 @@ public final class ScopeEnumeratorFunction extends ProcessFunction<Integer, Clea
                 for (LiveTableScope liveTable : dbState.liveTables) {
                     emitBucketTasks(
                             liveTable, fetcher, audit, clusterRemoteDataDir, clusterRoots, out);
+                    emitPositionIndexTasks(
+                            admin,
+                            liveTable,
+                            audit,
+                            clusterRemoteDataDir,
+                            clusterRoots,
+                            remoteFsOpRateLimiter,
+                            out);
                     emitOrphanPartitionDirTasks(
                             liveTable, tracker, clusterRoots, audit, remoteFsOpRateLimiter, out);
                 }
@@ -477,6 +487,79 @@ public final class ScopeEnumeratorFunction extends ProcessFunction<Integer, Clea
     // -------------------------------------------------------------------------
     // Emit OrphanDirCleanTasks
     // -------------------------------------------------------------------------
+
+    /**
+     * Emits a task for each staged part of a table with deletion vectors, and for each of its
+     * position index deltas that is not registered.
+     *
+     * <p>An unregistered delta may belong to a committed lake snapshot that is registered later. It
+     * is newer than the latest registered delta, so only files older than that one are deleted.
+     */
+    private void emitPositionIndexTasks(
+            Admin admin,
+            LiveTableScope liveTable,
+            AuditLogger audit,
+            @Nullable String clusterRemoteDataDir,
+            List<String> clusterRoots,
+            RateLimiter remoteFsOpRateLimiter,
+            Collector<CleanTask> out)
+            throws IOException {
+        if (!liveTable.tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+            return;
+        }
+        String remoteDataDir =
+                resolveRemoteDataDir(liveTable.tableInfo, null, clusterRemoteDataDir);
+        if (!clusterRoots.contains(normalizeRoot(remoteDataDir))) {
+            audit.logSkipPositionIndex(liveTable.tableId, "out-of-scope-root");
+            return;
+        }
+
+        IndexLayout layout =
+                new IndexLayout(
+                        FlussPaths.remoteLakeTableSnapshotDir(
+                                remoteDataDir, liveTable.tablePath, liveTable.tableId));
+        Set<String> registeredDeltas = new HashSet<>();
+        long cutoffMillis;
+        try {
+            List<String> manifestPaths =
+                    admin.listPositionIndexDeltaManifestPaths(liveTable.tablePath).get();
+            if (manifestPaths.isEmpty()) {
+                audit.logSkipPositionIndex(liveTable.tableId, "no-registered-delta");
+                return;
+            }
+            for (String manifestPath : manifestPaths) {
+                registeredDeltas.add(String.valueOf(layout.parseAndValidateDeltaId(manifestPath)));
+            }
+            FsPath latestManifest = new FsPath(manifestPaths.get(manifestPaths.size() - 1));
+            remoteFsOpRateLimiter.acquire();
+            cutoffMillis =
+                    Math.min(
+                            config.olderThanMillis(),
+                            latestManifest
+                                    .getFileSystem()
+                                    .getFileStatus(latestManifest)
+                                    .getModificationTime());
+        } catch (Exception e) {
+            audit.logSkipPositionIndex(liveTable.tableId, classifyName(e));
+            return;
+        }
+
+        Consumer<FsPath> emitTask =
+                dir ->
+                        out.collect(
+                                new OrphanDirCleanTask(
+                                        dir.toString(),
+                                        cutoffMillis,
+                                        config.dryRun(),
+                                        config.allowDeleteManifest()));
+        forEachOrphanDirUnderParent(
+                layout.stagingDir(), dirName -> true, remoteFsOpRateLimiter, emitTask);
+        forEachOrphanDirUnderParent(
+                layout.deltasDir(),
+                dirName -> !registeredDeltas.contains(dirName),
+                remoteFsOpRateLimiter,
+                emitTask);
+    }
 
     private void emitOrphanTableDirTasks(
             DbScanState dbState,

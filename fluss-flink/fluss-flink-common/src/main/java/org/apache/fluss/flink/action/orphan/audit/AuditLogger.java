@@ -172,6 +172,15 @@ public final class AuditLogger {
                 Instant.now());
     }
 
+    /** Skip the position index of a table without known registered deltas. */
+    public void logSkipPositionIndex(long tableId, String reason) {
+        AUDIT.warn(
+                "action=skip_position_index reason={} table_id={} ts={}",
+                reason,
+                tableId,
+                Instant.now());
+    }
+
     /** Default-conservative skip of an orphan-table dir (opt-in flag not set). */
     public void logSkipOrphanTable(FsPath dir, String reason) {
         AUDIT.info("action=skip_orphan_table reason={} path={} ts={}", reason, dir, Instant.now());

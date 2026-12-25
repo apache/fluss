@@ -41,6 +41,7 @@ impl GetLatestLakeSnapshotRequest {
             },
             snapshot_id: None,
             readable: None,
+            include_position_index_delta_manifest_paths: None,
         };
 
         Self { inner_request }

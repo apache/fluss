@@ -18,6 +18,7 @@
 
 package org.apache.fluss.lake.deletionvectors.index;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.shaded.guava32.com.google.common.primitives.Longs;
@@ -40,9 +41,12 @@ import javax.annotation.Nullable;
  * <p>Stage and delta ids are random, so a retry never writes to the directory of an earlier
  * attempt, and a lake snapshot id that is reused never names two deltas.
  */
-final class IndexLayout {
+@Internal
+public final class IndexLayout {
 
     private static final String ROW_POS_DIR = "rowPos";
+    private static final String STAGING_DIR = "staging";
+    private static final String DELTAS_DIR = "deltas";
     private static final String CHECKPOINTS_DIR = "checkpoints";
 
     /** The format version of staged SSTs, which the staged part records. */
@@ -50,16 +54,26 @@ final class IndexLayout {
 
     private final FsPath rowPosDir;
 
-    IndexLayout(FsPath lakeTableDir) {
+    public IndexLayout(FsPath lakeTableDir) {
         this.rowPosDir = new FsPath(lakeTableDir, ROW_POS_DIR);
     }
 
+    /** The parent directory of all staged parts. */
+    public FsPath stagingDir() {
+        return new FsPath(rowPosDir, STAGING_DIR);
+    }
+
+    /** The parent directory of all deltas. */
+    public FsPath deltasDir() {
+        return new FsPath(rowPosDir, DELTAS_DIR);
+    }
+
     FsPath stageDir(long stageId) {
-        return new FsPath(rowPosDir, "staging/" + stageId);
+        return new FsPath(stagingDir(), String.valueOf(stageId));
     }
 
     FsPath deltaDir(long deltaId) {
-        return new FsPath(rowPosDir, "deltas/" + deltaId);
+        return new FsPath(deltasDir(), String.valueOf(deltaId));
     }
 
     /**
@@ -96,7 +110,7 @@ final class IndexLayout {
      * @throws IllegalArgumentException if {@code manifest} is not a delta manifest of this store,
      *     such as one of another table
      */
-    long parseAndValidateDeltaId(String manifest) {
+    public long parseAndValidateDeltaId(String manifest) {
         FsPath path = new FsPath(manifest);
         FsPath dir = path.getParent();
         Long deltaId = dir == null ? null : Longs.tryParse(dir.getName());

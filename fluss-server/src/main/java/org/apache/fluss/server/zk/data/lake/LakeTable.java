@@ -31,6 +31,7 @@ import javax.annotation.Nullable;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -123,6 +124,20 @@ public class LakeTable {
     @Nullable
     public List<LakeSnapshotMetadata> getLakeSnapshotMetadatas() {
         return lakeSnapshotMetadatas;
+    }
+
+    /** Returns the paths of the registered position index delta manifests, oldest first. */
+    public List<String> getPositionIndexDeltaManifestPaths() {
+        List<String> manifests = new ArrayList<>();
+        if (lakeSnapshotMetadatas != null) {
+            for (LakeSnapshotMetadata lakeSnapshotMetadata : lakeSnapshotMetadatas) {
+                LakeIndexRegistration registration = lakeSnapshotMetadata.getIndexRegistration();
+                if (registration != null) {
+                    manifests.add(registration.getManifest());
+                }
+            }
+        }
+        return manifests;
     }
 
     @Nullable

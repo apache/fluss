@@ -1136,4 +1136,20 @@ public interface Admin extends AutoCloseable {
      * @return per-bucket active snapshot ids grouped by bucket
      */
     CompletableFuture<ActiveKvSnapshots> listKvSnapshots(long tableId, @Nullable Long partitionId);
+
+    /**
+     * Lists the manifest paths of the position index deltas registered for a table, oldest first.
+     *
+     * <p>Exceptions expected when calling {@code get()} on the returned future:
+     *
+     * <ul>
+     *   <li>{@link TableNotExistException}: If the table does not exist.
+     *   <li>{@link LakeTableSnapshotNotExistException}: If no lake snapshot is registered yet.
+     * </ul>
+     *
+     * @param tablePath the table to query
+     * @return the paths, empty for a table without a position index
+     * @since 1.1
+     */
+    CompletableFuture<List<String>> listPositionIndexDeltaManifestPaths(TablePath tablePath);
 }
