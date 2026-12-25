@@ -1840,6 +1840,9 @@ struct Configuration {
     // Cap (ms) for the delays of lookup_retry_backoff_ms after exponential growth, before +/-20%
     // jitter; must be >= lookup_retry_backoff_ms
     uint64_t lookup_retry_max_backoff_ms{1000};
+    // Positive retry delay (ms) for failed filesystem token renewals, capped at 5000 ms
+    // until the first token is obtained.
+    uint64_t filesystem_security_token_renewal_backoff_ms{30000};
 };
 
 class Connection {

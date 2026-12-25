@@ -110,10 +110,10 @@ impl FlussConnection {
             Arc::new(Metadata::new(arg.bootstrap_servers.as_str(), connections.clone()).await?);
 
         Ok(FlussConnection {
-            security_token_manager: Arc::new(SecurityTokenManager::new(
-                Arc::clone(&connections),
-                Arc::clone(&metadata),
-            )),
+            security_token_manager: Arc::new(
+                SecurityTokenManager::new(Arc::clone(&connections), Arc::clone(&metadata))
+                    .with_config(&arg),
+            ),
             metadata,
             network_connects: connections,
             args: arg.clone(),

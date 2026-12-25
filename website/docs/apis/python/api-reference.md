@@ -29,6 +29,7 @@ Complete API reference for the Fluss Python client.
 | `writer_dynamic_create_partition_enabled` | `writer.dynamic-create-partition.enabled` | Get/set whether a write creates a partition that doesn't exist yet (default `true`); when `false`, such writes fail with `ErrorCode.PARTITION_NOT_EXISTS` |
 | `scanner_remote_log_prefetch_num`     | `scanner.remote-log.prefetch-num`     | Get/set number of remote log segments to prefetch                                       |
 | `remote_file_download_thread_num`     | `remote-file.download-thread-num`     | Get/set number of threads for remote log downloads                                      |
+| `filesystem_security_token_renewal_backoff_ms` | `filesystem.security-token.renewal-backoff-ms` | Positive retry delay in milliseconds after a failed filesystem token renewal (default `30000`). Until the first token is obtained, the delay is capped at 5 seconds for all errors. |
 | `scanner_remote_log_read_concurrency` | `scanner.remote-log.read-concurrency` | Get/set streaming read concurrency within a remote log file                             |
 | `scanner_io_tmp_dir`                  | `scanner.io.tmpdir`                  | Parent for remote log downloads; `None` uses the OS temporary directory plus `/fluss`                |
 | `scanner_log_max_poll_records`        | `scanner.log.max-poll-records`        | Get/set max number of records returned in a single poll()                               |

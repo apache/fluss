@@ -114,6 +114,7 @@ mod ffi {
         lookup_max_retries: i32,
         lookup_retry_backoff_ms: u64,
         lookup_retry_max_backoff_ms: u64,
+        filesystem_security_token_renewal_backoff_ms: u64,
     }
 
     struct FfiResult {
@@ -1483,6 +1484,8 @@ fn new_connection(config: &ffi::FfiConfig) -> ffi::FfiPtrResult {
         lookup_max_retries: config.lookup_max_retries,
         lookup_retry_backoff_ms: config.lookup_retry_backoff_ms,
         lookup_retry_max_backoff_ms: config.lookup_retry_max_backoff_ms,
+        filesystem_security_token_renewal_backoff_ms: config
+            .filesystem_security_token_renewal_backoff_ms,
     };
 
     let conn = RUNTIME.block_on(async { fcore::client::FlussConnection::new(config_core).await });

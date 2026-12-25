@@ -29,6 +29,7 @@ const DEFAULT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED: bool = true;
 const DEFAULT_RETRIES: i32 = i32::MAX;
 const DEFAULT_PREFETCH_NUM: usize = 4;
 const DEFAULT_DOWNLOAD_THREADS: usize = 3;
+pub(crate) const DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS: u64 = 30_000;
 const DEFAULT_SCANNER_REMOTE_LOG_READ_CONCURRENCY: usize = 4;
 const DEFAULT_MAX_POLL_RECORDS: usize = 500;
 const DEFAULT_SCANNER_LOG_FETCH_MAX_BYTES: i32 = 16 * 1024 * 1024;
@@ -144,6 +145,11 @@ pub struct Config {
     /// With `kv-snapshot`, must not exceed `tokio::sync::Semaphore::MAX_PERMITS`.
     #[arg(long, default_value_t = DEFAULT_DOWNLOAD_THREADS)]
     pub remote_file_download_thread_num: usize,
+
+    /// Positive delay in milliseconds before retrying a failed filesystem token renewal.
+    /// Until the first token is obtained, the delay is capped at 5 seconds for all errors.
+    #[arg(long, default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS)]
+    pub filesystem_security_token_renewal_backoff_ms: u64,
 
     /// Intra-file read concurrency for remote log and KV snapshot downloads.
     /// Download path always uses streaming reader.
@@ -370,6 +376,10 @@ impl std::fmt::Debug for Config {
                 &self.remote_file_download_thread_num,
             )
             .field(
+                "filesystem_security_token_renewal_backoff_ms",
+                &self.filesystem_security_token_renewal_backoff_ms,
+            )
+            .field(
                 "scanner_log_max_poll_records",
                 &self.scanner_log_max_poll_records,
             )
@@ -464,6 +474,8 @@ impl Default for Config {
                 DEFAULT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED,
             scanner_remote_log_prefetch_num: DEFAULT_PREFETCH_NUM,
             remote_file_download_thread_num: DEFAULT_DOWNLOAD_THREADS,
+            filesystem_security_token_renewal_backoff_ms:
+                DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS,
             scanner_remote_log_read_concurrency: DEFAULT_SCANNER_REMOTE_LOG_READ_CONCURRENCY,
             scanner_io_tmp_dir: None,
             scanner_log_max_poll_records: DEFAULT_MAX_POLL_RECORDS,
@@ -671,6 +683,9 @@ impl Config {
         if self.remote_file_download_thread_num == 0 {
             return Err("remote_file_download_thread_num must be > 0".to_string());
         }
+        if self.filesystem_security_token_renewal_backoff_ms == 0 {
+            return Err("filesystem_security_token_renewal_backoff_ms must be > 0".to_string());
+        }
         #[cfg(feature = "kv-snapshot")]
         if self.remote_file_download_thread_num > tokio::sync::Semaphore::MAX_PERMITS {
             return Err(format!(
@@ -785,6 +800,25 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_filesystem_security_token_renewal_backoff_config() {
+        let default = Config::parse_from(["fluss"]);
+        assert_eq!(default.filesystem_security_token_renewal_backoff_ms, 30_000);
+        let mut config = Config::parse_from([
+            "fluss",
+            "--filesystem-security-token-renewal-backoff-ms",
+            "2500",
+        ]);
+        assert_eq!(config.filesystem_security_token_renewal_backoff_ms, 2500);
+        assert!(config.validate_scanner().is_ok());
+
+        config.filesystem_security_token_renewal_backoff_ms = 0;
+        assert_eq!(
+            config.validate_scanner().unwrap_err(),
+            "filesystem_security_token_renewal_backoff_ms must be > 0"
+        );
+    }
 
     #[test]
     fn test_default_is_not_sasl() {

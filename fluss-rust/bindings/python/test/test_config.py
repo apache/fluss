@@ -32,6 +32,23 @@ def test_remote_log_directory_configuration():
     assert config.scanner_io_tmp_dir is None
 
 
+async def test_filesystem_security_token_renewal_backoff_configuration():
+    assert fluss.Config().filesystem_security_token_renewal_backoff_ms == 30_000
+
+    key = "filesystem.security-token.renewal-backoff-ms"
+    config = fluss.Config({key: "2500"})
+    assert config.filesystem_security_token_renewal_backoff_ms == 2500
+    with pytest.raises(fluss.FlussError, match="Invalid value '30s'"):
+        fluss.Config({key: "30s"})
+
+    config.filesystem_security_token_renewal_backoff_ms = 0
+    with pytest.raises(
+        fluss.FlussError,
+        match="filesystem_security_token_renewal_backoff_ms must be > 0",
+    ):
+        await fluss.FlussConnection.create(config)
+
+
 def test_kv_backpressure_configuration():
     config = fluss.Config({"writer.kv-backpressure.max-throttle-ms": "1500"})
     assert config.writer_kv_backpressure_max_throttle_ms == 1500

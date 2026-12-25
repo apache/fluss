@@ -37,6 +37,7 @@ defmodule Fluss.Config do
   defstruct bootstrap_servers: nil,
             connect_timeout_ms: nil,
             connection_max_idle_time_ms: nil,
+            filesystem_security_token_renewal_backoff_ms: nil,
             lookup_batch_timeout_ms: nil,
             lookup_max_batch_size: nil,
             lookup_max_inflight_requests: nil,
@@ -79,6 +80,7 @@ defmodule Fluss.Config do
           bootstrap_servers: String.t(),
           connect_timeout_ms: non_neg_integer() | nil,
           connection_max_idle_time_ms: non_neg_integer() | nil,
+          filesystem_security_token_renewal_backoff_ms: pos_integer() | nil,
           lookup_batch_timeout_ms: non_neg_integer() | nil,
           lookup_max_batch_size: non_neg_integer() | nil,
           lookup_max_inflight_requests: non_neg_integer() | nil,
@@ -148,6 +150,15 @@ defmodule Fluss.Config do
   @spec set_connection_max_idle_time_ms(t(), non_neg_integer()) :: t()
   def set_connection_max_idle_time_ms(%__MODULE__{} = config, ms) when is_non_neg_integer(ms),
     do: %{config | connection_max_idle_time_ms: ms}
+
+  @doc """
+  Sets the retry delay in milliseconds after a failed filesystem token renewal.
+  Defaults to `30_000`. Until the first token is obtained, the delay is capped at `5_000`.
+  """
+  @spec set_filesystem_security_token_renewal_backoff_ms(t(), pos_integer()) :: t()
+  def set_filesystem_security_token_renewal_backoff_ms(%__MODULE__{} = config, ms)
+      when is_integer(ms) and ms > 0,
+      do: %{config | filesystem_security_token_renewal_backoff_ms: ms}
 
   @spec set_lookup_batch_timeout_ms(t(), non_neg_integer()) :: t()
   def set_lookup_batch_timeout_ms(%__MODULE__{} = config, ms) when is_non_neg_integer(ms),
