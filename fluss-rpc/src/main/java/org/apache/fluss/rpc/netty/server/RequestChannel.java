@@ -17,6 +17,8 @@
 
 package org.apache.fluss.rpc.netty.server;
 
+import org.apache.fluss.annotation.VisibleForTesting;
+
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.ArrayDeque;
@@ -58,6 +60,7 @@ public class RequestChannel {
     private volatile int queued;
 
     /** Creates a standalone request channel. */
+    @VisibleForTesting
     public RequestChannel(int queueCapacity) {
         this(new ChannelGroup(1, queueCapacity, queueCapacity), 0);
         group.workers[0] = this;
@@ -340,17 +343,12 @@ public class RequestChannel {
         }
 
         int requestsCount() {
-            // A steal moves all pending requests between workers in one critical section.
-            lock.lock();
-            try {
-                int total = 0;
-                for (RequestChannel worker : workers) {
-                    total += worker.queued;
-                }
-                return total;
-            } finally {
-                lock.unlock();
+            // This lock-free metric read may be approximate during work stealing.
+            int total = 0;
+            for (RequestChannel worker : workers) {
+                total += worker.queued;
             }
+            return total;
         }
 
         void close() {

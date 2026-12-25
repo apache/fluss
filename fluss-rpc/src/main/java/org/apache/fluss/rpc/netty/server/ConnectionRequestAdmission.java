@@ -37,7 +37,6 @@ import java.util.ArrayDeque;
 @NotThreadSafe
 public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAdapter {
     private final RequestChannel.Connection connection;
-    private final Runnable resumeTask = this::resumeReads;
     protected volatile ChannelHandlerContext ctx;
     private ArrayDeque<ByteBuf> bufferedFrames;
     private Throwable deferredFramingFailure;
@@ -45,7 +44,8 @@ public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAd
     private boolean closed;
 
     protected ConnectionRequestAdmission(RequestChannel requestChannel) {
-        this.connection = requestChannel.newConnection(() -> ctx.executor().execute(resumeTask));
+        this.connection =
+                requestChannel.newConnection(() -> ctx.executor().execute(this::resumeReads));
     }
 
     /** Returns whether the protocol handles this frame without a worker. */
