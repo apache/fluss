@@ -19,6 +19,8 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.metadata.TableBucket;
@@ -52,8 +54,6 @@ import java.util.function.LongSupplier;
  * <p>KV flushes write the pending deletes. Once the high watermark passes them, a background task
  * applies them to the deletion vectors. The local RocksDBs are in the KV tablet's directory and
  * close with the tablet.
- *
- * <p>TODO: a new leader's deletion vectors miss the changes before it, until #5303 rebuilds them.
  */
 @Internal
 @ThreadSafe
@@ -82,6 +82,17 @@ public final class DeletionVectorManager implements Closeable {
     // the superseded rows of the lake snapshot, by data file
     @GuardedBy("this")
     private final Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
+
+    // -1 for the empty lake
+    @GuardedBy("this")
+    private long lakeSnapshotId = -1;
+
+    // the end offset that reads had before a snapshot switch, so they never go back
+    @GuardedBy("this")
+    private long publishedEndOffset;
+
+    @GuardedBy("this")
+    private boolean needsRebuild;
 
     @GuardedBy("this")
     private boolean closed;
@@ -191,15 +202,71 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /** Moves to the next lake snapshot and builds the deletion vectors again for it. */
-    public synchronized void switchToSnapshot(long readableOffset, LocalBucketDelta indexDelta)
+    public synchronized void switchToSnapshot(
+            long lakeSnapshotId, long readableOffset, LocalBucketDelta indexDelta)
             throws IOException {
         if (closed) {
             return;
         }
         positionIndex.ingest(indexDelta);
+        this.lakeSnapshotId = lakeSnapshotId;
+        publishedEndOffset = Math.max(publishedEndOffset, pendingDeletes.nextOffsetToApply());
         lakeDeletionVectors.clear();
         pendingDeletes.advanceReadableOffset(readableOffset);
         requestApplyCommittedDeletes();
+    }
+
+    /**
+     * Refuses reads, since changes were written to the KV without their pending deletes.
+     *
+     * <p>TODO: rebuild the deletion vectors, see #5303.
+     */
+    public synchronized void markNeedsRebuild() {
+        needsRebuild = true;
+    }
+
+    /**
+     * Returns a copy of the deletion vectors up to the last applied change.
+     *
+     * @param requestedSnapshotId the lake snapshot they must be on, or null for any
+     * @throws DeletionVectorsNotReadyException if they can't be read yet
+     */
+    public synchronized BucketDeletionVectors getDeletionVectors(
+            @Nullable Long requestedSnapshotId) {
+        if (closed) {
+            throw new NotLeaderOrFollowerException(
+                    String.format("Bucket %s is no longer led by this server.", tableBucket));
+        }
+        if (needsRebuild) {
+            throw new DeletionVectorsNotReadyException(
+                    String.format(
+                            "The deletion vectors of bucket %s are not rebuilt yet after its leader"
+                                    + " changed.",
+                            tableBucket));
+        }
+        if (requestedSnapshotId != null && requestedSnapshotId != lakeSnapshotId) {
+            throw new DeletionVectorsNotReadyException(
+                    String.format(
+                            "The deletion vectors of bucket %s are on lake snapshot %s, not on %s.",
+                            tableBucket, lakeSnapshotId, requestedSnapshotId));
+        }
+        long appliedEndOffset = pendingDeletes.nextOffsetToApply();
+        if (appliedEndOffset < publishedEndOffset) {
+            throw new DeletionVectorsNotReadyException(
+                    String.format(
+                            "The deletion vectors of bucket %s on lake snapshot %s are at offset %s,"
+                                    + " but were at %s before the snapshot switch.",
+                            tableBucket, lakeSnapshotId, appliedEndOffset, publishedEndOffset));
+        }
+        Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
+        lakeDeletionVectors.forEach(
+                (dataFile, rows) -> copiedLakeDeletionVectors.put(dataFile, rows.clone()));
+        return new BucketDeletionVectors(
+                lakeSnapshotId,
+                pendingDeletes.readableOffset(),
+                appliedEndOffset,
+                pendingDeletes.logDeletionVector().clone(),
+                copiedLakeDeletionVectors);
     }
 
     @VisibleForTesting
@@ -215,16 +282,6 @@ public final class DeletionVectorManager implements Closeable {
     @VisibleForTesting
     synchronized PositionIndex positionIndex() {
         return positionIndex;
-    }
-
-    @VisibleForTesting
-    synchronized long[] logDeletionVector() {
-        return pendingDeletes.logDeletionVector();
-    }
-
-    @VisibleForTesting
-    synchronized Map<String, Roaring64Bitmap> lakeDeletionVectors() {
-        return new HashMap<>(lakeDeletionVectors);
     }
 
     @Override

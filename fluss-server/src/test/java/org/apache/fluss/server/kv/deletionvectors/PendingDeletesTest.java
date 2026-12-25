@@ -99,10 +99,10 @@ class PendingDeletesTest {
         pendingDeletes.write(flush(21));
 
         assertThat(applyNextBatch(pendingDeletes, 16)).containsExactly(key("c").get());
-        assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 12L);
+        assertThat(pendingDeletes.logDeletionVector().toArray()).containsExactly(10L, 12L);
 
         assertThat(applyNextBatch(pendingDeletes, 21)).isEmpty();
-        assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 12L, 14L);
+        assertThat(pendingDeletes.logDeletionVector().toArray()).containsExactly(10L, 12L, 14L);
     }
 
     /** A flush written again, as a retried flush does, is stored and applied once. */
@@ -118,7 +118,7 @@ class PendingDeletesTest {
         assertThat(applyNextBatch(pendingDeletes, 22)).isEmpty();
         assertThat(applyNextBatch(pendingDeletes, 22)).isEmpty();
         assertThat(stored()).containsExactly("b@12 supersedes 10", "e@21 supersedes 15");
-        assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 15L);
+        assertThat(pendingDeletes.logDeletionVector().toArray()).containsExactly(10L, 15L);
     }
 
     /**
@@ -137,10 +137,10 @@ class PendingDeletesTest {
         pendingDeletes.advanceReadableOffset(13);
         assertThat(stored())
                 .containsExactly("a@13 supersedes 11", "b@15 supersedes 12", "a@16 supersedes 13");
-        assertThat(pendingDeletes.logDeletionVector()).isEmpty();
+        assertThat(pendingDeletes.logDeletionVector().toArray()).isEmpty();
         assertThat(applyNextBatch(pendingDeletes, 17))
                 .containsExactly(key("a").get(), key("b").get());
-        assertThat(pendingDeletes.logDeletionVector()).containsExactly(13L);
+        assertThat(pendingDeletes.logDeletionVector().toArray()).containsExactly(13L);
     }
 
     @Test
@@ -152,7 +152,7 @@ class PendingDeletesTest {
         store.close();
         pendingDeletes.advanceReadableOffset(12);
         assertThat(pendingDeletes.nextOffsetToApply()).isEqualTo(12);
-        assertThat(pendingDeletes.logDeletionVector()).isEmpty();
+        assertThat(pendingDeletes.logDeletionVector().toArray()).isEmpty();
     }
 
     @Test
@@ -165,12 +165,12 @@ class PendingDeletesTest {
 
         pendingDeletes.reset();
         assertThat(stored()).isEmpty();
-        assertThat(pendingDeletes.logDeletionVector()).isEmpty();
+        assertThat(pendingDeletes.logDeletionVector().toArray()).isEmpty();
 
         pendingDeletes.write(flushed);
         applyNextBatch(pendingDeletes, 14);
         assertThat(stored()).containsExactly("a@12 supersedes 10", "b@13 supersedes 11");
-        assertThat(pendingDeletes.logDeletionVector()).containsExactly(10L, 11L);
+        assertThat(pendingDeletes.logDeletionVector().toArray()).containsExactly(10L, 11L);
     }
 
     /** A close waits for a running read, and calls after the close fail. */

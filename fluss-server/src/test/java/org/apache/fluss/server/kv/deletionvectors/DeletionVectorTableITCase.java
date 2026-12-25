@@ -19,6 +19,8 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.TableBucket;
@@ -32,17 +34,21 @@ import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
+import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
+import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.TestTableNames;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import javax.annotation.Nullable;
 
@@ -50,6 +56,8 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
@@ -60,7 +68,9 @@ import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequ
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitValue;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests a table with deletion vectors through a leader change. */
 class DeletionVectorTableITCase {
@@ -110,7 +120,22 @@ class DeletionVectorTableITCase {
         assertThat(kv.getKvValueLayout()).isSameAs(KvValueLayout.TAGGED);
         assertVersions(replica, 4L, null, 2L);
         assertThat(pendingDeletes(kv)).containsExactly("k1@4 supersedes 0", "k2@5 supersedes 1");
-        waitUntilLogDeletionVectorIs(kv, 0, 1);
+        // k1's version 0 and k2's version 1
+        assertDeletionVectors(gateway, tb, replica.getLocalLogEndOffset(), 0, 1);
+        assertThatThrownBy(() -> getDeletionVectors(gateway, tb, 5L).get())
+                .rootCause()
+                .isInstanceOf(DeletionVectorsNotReadyException.class);
+        int follower = (leader + 1) % 3;
+        assertThatThrownBy(
+                        () ->
+                                getDeletionVectors(
+                                                FLUSS_CLUSTER_EXTENSION
+                                                        .newTabletServerClientForNode(follower),
+                                                tb,
+                                                null)
+                                        .get())
+                .rootCause()
+                .isInstanceOf(NotLeaderOrFollowerException.class);
         FLUSS_CLUSTER_EXTENSION.triggerAndWaitSnapshot(tb);
 
         // only in the log after the snapshot: k3 updated (-U at 6, +U at 7), k4 inserted at 8
@@ -140,7 +165,9 @@ class DeletionVectorTableITCase {
             assertThat(pendingDeletes(restored))
                     .containsExactly("k1@10 supersedes 4", "k4@12 supersedes 8");
             // versions 0, 1 and 2, superseded before the leader change, are missing until #5303
-            waitUntilLogDeletionVectorIs(restored, 4, 8);
+            assertThatThrownBy(() -> getDeletionVectors(newGateway, tb, null).get())
+                    .rootCause()
+                    .isInstanceOf(DeletionVectorsNotReadyException.class);
             assertLookups(newGateway, tableId, "a3", null, "c2", "d2");
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(leader);
@@ -197,12 +224,38 @@ class DeletionVectorTableITCase {
                 kv.getDeletionVectorManager().pendingDeletesStore(), key -> "k" + keyIndex(key));
     }
 
-    /** The pending deletes are applied in the background, once the high watermark passes them. */
-    private static void waitUntilLogDeletionVectorIs(KvTablet kv, long... offsets) {
-        waitUntil(
-                () -> Arrays.equals(kv.getDeletionVectorManager().logDeletionVector(), offsets),
-                Duration.ofMinutes(1),
-                "The log deletion vector did not become " + Arrays.toString(offsets));
+    /** Asserts the deletion vectors on the empty lake, once they reach {@code logEndOffset}. */
+    private static void assertDeletionVectors(
+            TabletServerGateway gateway,
+            TableBucket tb,
+            long logEndOffset,
+            long... logDeletionVector)
+            throws Exception {
+        GetDeletionVectorsResponse response =
+                waitValue(
+                        () ->
+                                Optional.of(getDeletionVectors(gateway, tb, null).get())
+                                        .filter(r -> r.getLogEndOffset() == logEndOffset),
+                        Duration.ofMinutes(1),
+                        "The deletion vectors did not reach offset " + logEndOffset);
+        assertThat(response.getReadableSnapshotId()).isEqualTo(-1);
+        assertThat(response.getLogStartOffset()).isZero();
+        assertThat(response.getLakeDvEntriesList()).isEmpty();
+        Roaring64Bitmap bitmap = new Roaring64Bitmap();
+        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, response.getLogDvBitmap());
+        assertThat(bitmap.toArray()).containsExactly(logDeletionVector);
+    }
+
+    private static CompletableFuture<GetDeletionVectorsResponse> getDeletionVectors(
+            TabletServerGateway gateway, TableBucket tb, @Nullable Long lakeSnapshotId) {
+        GetDeletionVectorsRequest request =
+                new GetDeletionVectorsRequest()
+                        .setTableId(tb.getTableId())
+                        .setBucketId(tb.getBucket());
+        if (lakeSnapshotId != null) {
+            request.setRequestedSnapshotId(lakeSnapshotId);
+        }
+        return gateway.getDeletionVectors(request);
     }
 
     private void assertLookups(

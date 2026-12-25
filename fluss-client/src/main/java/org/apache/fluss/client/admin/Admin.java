@@ -692,6 +692,7 @@ public interface Admin extends AutoCloseable {
      * <ul>
      *   <li>{@link DeletionVectorsNotReadyException}: If the leader cannot serve them yet, for
      *       example while it rebuilds its position index.
+     *   <li>{@link InvalidTableException}: If the table has no deletion vectors.
      *   <li>{@link LeaderNotAvailableException}: If the bucket's leader is unknown.
      * </ul>
      *

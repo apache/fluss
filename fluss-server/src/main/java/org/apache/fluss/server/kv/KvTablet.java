@@ -1828,7 +1828,6 @@ public final class KvTablet {
     }
 
     /** Returns the deletion vector state of the bucket, or null without deletion vectors. */
-    @VisibleForTesting
     @Nullable
     public DeletionVectorManager getDeletionVectorManager() {
         return deletionVectorManager;

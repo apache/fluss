@@ -75,6 +75,8 @@ import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.KvValueTagSpec;
 import org.apache.fluss.server.kv.RemoteLogFetcher;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
+import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
 import org.apache.fluss.server.kv.historical.HistoricalValueLookup;
 import org.apache.fluss.server.kv.historical.LocalValueLookupResult;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
@@ -2072,6 +2074,30 @@ public final class Replica {
                         throw new KvStorageException(errorMsg, e);
                     }
                 });
+    }
+
+    /**
+     * Returns the deletion vectors of the bucket, see {@link
+     * DeletionVectorManager#getDeletionVectors}.
+     */
+    public BucketDeletionVectors getDeletionVectors(@Nullable Long requestedSnapshotId) {
+        if (!getTableConfig().isDeletionVectorsEnabled()) {
+            throw new InvalidTableException(
+                    String.format("Table %s has no deletion vectors.", getTablePath()));
+        }
+        DeletionVectorManager deletionVectorManager =
+                inReadLock(
+                        leaderIsrUpdateLock,
+                        () -> {
+                            if (!isLeader()) {
+                                throw new NotLeaderOrFollowerException(
+                                        String.format(
+                                                "Leader not local for bucket %s on tabletServer %d",
+                                                tableBucket, localTabletServerId));
+                            }
+                            return checkNotNull(kvTablet).getDeletionVectorManager();
+                        });
+        return checkNotNull(deletionVectorManager).getDeletionVectors(requestedSnapshotId);
     }
 
     public DefaultValueRecordBatch limitKvScan(int limit) {
