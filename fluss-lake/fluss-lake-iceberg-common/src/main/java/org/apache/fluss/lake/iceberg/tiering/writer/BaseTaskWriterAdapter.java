@@ -57,9 +57,10 @@ abstract class BaseTaskWriterAdapter extends BaseTaskWriter<Record> {
     private static GenericAppenderFactory createWriterFactory(
             Table table, @Nullable int[] equalityFieldIds) {
         if (equalityFieldIds == null) {
-            return new GenericAppenderFactory(table.schema(), table.spec());
+            return new GenericAppenderFactory(
+                    table, table.schema(), table.spec(), null, null, null, null);
         }
         return new GenericAppenderFactory(
-                table.schema(), table.spec(), equalityFieldIds, table.schema(), null);
+                table, table.schema(), table.spec(), null, equalityFieldIds, table.schema(), null);
     }
 }

@@ -24,6 +24,7 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.InternalRecordWrapper;
 import org.apache.iceberg.data.Record;
+import org.apache.iceberg.deletes.DeleteGranularity;
 import org.apache.iceberg.io.OutputFileFactory;
 
 import javax.annotation.Nullable;
@@ -75,7 +76,7 @@ class GenericRecordDeltaWriter extends BaseTaskWriterAdapter {
 
         private GenericEqualityDeltaWriter(
                 PartitionKey partition, Schema schema, Schema eqDeleteSchema) {
-            super(partition, schema, eqDeleteSchema);
+            super(partition, schema, eqDeleteSchema, DeleteGranularity.FILE);
             this.wrapper = new InternalRecordWrapper(schema.asStruct());
             this.keyWrapper = new InternalRecordWrapper(eqDeleteSchema.asStruct());
         }
