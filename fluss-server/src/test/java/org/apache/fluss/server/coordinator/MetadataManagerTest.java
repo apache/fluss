@@ -17,9 +17,11 @@
 
 package org.apache.fluss.server.coordinator;
 
+import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -41,6 +43,7 @@ import org.apache.fluss.server.zk.data.IndexRegistration;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.TableAssignment;
+import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.ZkData.IndexZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdsZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionTombstoneZNode;
@@ -56,6 +59,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.lang.management.ManagementFactory;
@@ -67,6 +72,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Stream;
 
 import static org.apache.fluss.server.coordinator.CoordinatorTestUtils.indexedPartitionedTable;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
@@ -146,6 +152,146 @@ class MetadataManagerTest {
         assertThat(metadataManager.getTableRegistration(path).customProperties)
                 .containsEntry(legacyKey, "dt")
                 .containsEntry("owner", "new-owner");
+    }
+
+    @ParameterizedTest
+    @MethodSource("incompatibleEnableFormats")
+    void testAlterEnableIncompatibleAutoPartitionIsRejected(String name, String timeFormat) {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "enable_incompatible_" + name);
+        metadataManager.createTable(
+                path, remoteDataDir, timestampPartitionTable(false, timeFormat), null, false);
+        Map<String, String> propertiesBefore =
+                metadataManager.getTableRegistration(path).properties;
+        assertThat(metadataManager.getTable(path).isAutoPartitioned()).isFalse();
+
+        TablePropertyChanges.Builder changes = TablePropertyChanges.builder();
+        changes.setTableProperty(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "true");
+        assertThatThrownBy(() -> alterTableProperties(path, changes.build()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("auto partition key 'ts'")
+                .hasMessageContaining(timeFormat == null ? "20241111" : "2024-11-11");
+
+        assertThat(metadataManager.getTableRegistration(path).properties)
+                .isEqualTo(propertiesBefore);
+        assertThat(metadataManager.getTable(path).isAutoPartitioned()).isFalse();
+    }
+
+    private static Stream<Arguments> incompatibleEnableFormats() {
+        return Stream.of(
+                Arguments.of("default_format", null), Arguments.of("short_format", "yyyy-MM-dd"));
+    }
+
+    @Test
+    void testAlterEnableCompatibleMidnightAutoPartition() {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "enable_midnight_format");
+        String timeFormat = "yyyy-MM-dd-00-00-00_";
+        metadataManager.createTable(
+                path, remoteDataDir, timestampPartitionTable(false, timeFormat), null, false);
+
+        TablePropertyChanges.Builder changes = TablePropertyChanges.builder();
+        changes.setTableProperty(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "true");
+        alterTableProperties(path, changes.build());
+
+        TableRegistration registration = metadataManager.getTableRegistration(path);
+        assertThat(registration.properties)
+                .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "true")
+                .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key(), timeFormat);
+        TableInfo table = metadataManager.getTable(path);
+        assertThat(table.isAutoPartitioned()).isTrue();
+        assertThat(table.getPartitionKeys()).containsExactly("ts");
+        assertThat(table.getTableConfig().getAutoPartitionStrategy().timeUnit())
+                .isEqualTo(AutoPartitionTimeUnit.DAY);
+        assertThat(table.getTableConfig().getAutoPartitionStrategy().timeFormat())
+                .isEqualTo(timeFormat);
+    }
+
+    @Test
+    void testAlterRetentionOnLegacyIncompatibleAutoPartitionIsRejected() {
+        TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "legacy_retention_edit");
+        metadataManager.createTable(
+                path, remoteDataDir, timestampPartitionTable(true, null), null, false);
+        assertThat(
+                        metadataManager
+                                .getTable(path)
+                                .getTableConfig()
+                                .getAutoPartitionStrategy()
+                                .numToRetain())
+                .isEqualTo(7);
+        Map<String, String> propertiesBefore =
+                metadataManager.getTableRegistration(path).properties;
+
+        TablePropertyChanges.Builder changes = TablePropertyChanges.builder();
+        changes.setTableProperty(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key(), "9");
+        assertThatThrownBy(() -> alterTableProperties(path, changes.build()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition value '20241111'");
+
+        assertThat(metadataManager.getTableRegistration(path).properties)
+                .isEqualTo(propertiesBefore);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testAlterDisableThenReenableLegacyIncompatibleAutoPartition(boolean reset) {
+        TablePath path =
+                TablePath.of(
+                        TABLE_PATH.getDatabaseName(),
+                        "disable_reenable_" + (reset ? "reset" : "set"));
+        metadataManager.createTable(
+                path, remoteDataDir, timestampPartitionTable(true, null), null, false);
+        assertThat(metadataManager.getTable(path).isAutoPartitioned()).isTrue();
+
+        TablePropertyChanges.Builder disable = TablePropertyChanges.builder();
+        if (reset) {
+            disable.resetTableProperty(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key());
+        } else {
+            disable.setTableProperty(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "false");
+        }
+        alterTableProperties(path, disable.build());
+        assertThat(metadataManager.getTable(path).isAutoPartitioned()).isFalse();
+
+        Map<String, String> propertiesBefore =
+                metadataManager.getTableRegistration(path).properties;
+        TablePropertyChanges.Builder enable = TablePropertyChanges.builder();
+        enable.setTableProperty(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "true");
+        assertThatThrownBy(() -> alterTableProperties(path, enable.build()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition value '20241111'");
+
+        assertThat(metadataManager.getTableRegistration(path).properties)
+                .isEqualTo(propertiesBefore);
+        assertThat(metadataManager.getTable(path).isAutoPartitioned()).isFalse();
+    }
+
+    private void alterTableProperties(TablePath path, TablePropertyChanges changes) {
+        metadataManager.alterTableProperties(
+                path,
+                Collections.emptyList(),
+                changes,
+                false,
+                null,
+                (current, updated) -> {},
+                (current, updated) -> {},
+                ZkVersion.MATCH_ANY_VERSION.getVersion());
+    }
+
+    private static TableDescriptor timestampPartitionTable(
+            boolean autoPartitionEnabled, String timeFormat) {
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("ts", DataTypes.TIMESTAMP(3))
+                                        .build())
+                        .distributedBy(1, "id")
+                        .partitionedBy("ts")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, autoPartitionEnabled);
+        if (timeFormat != null) {
+            builder.property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, timeFormat);
+        }
+        return builder.build();
     }
 
     @Test

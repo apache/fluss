@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.utils;
 
+import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.InvalidAlterTableException;
@@ -403,6 +404,168 @@ class TableDescriptorValidationTest {
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining(
                         "Bucket key column 'payload' has unsupported data type VARIANT");
+    }
+
+    @ParameterizedTest
+    @MethodSource("incompatibleAutoPartitionKeys")
+    void testRejectIncompatibleAutoPartitionKey(DataType type, AutoPartitionTimeUnit unit) {
+        TableDescriptor descriptor =
+                autoPartitionTable(type)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT, unit)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition value '")
+                .hasMessageContaining("auto partition key 'pt'")
+                .hasMessageContaining(type.toString())
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT.key())
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key());
+    }
+
+    @Test
+    void testRejectIncompatibleAutoPartitionKeyWithExplicitFormat() {
+        TableDescriptor descriptor =
+                autoPartitionTable(DataTypes.TIMESTAMP(3))
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.DAY)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, "yyyy-MM-dd")
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition value '2024-11-11'")
+                .hasMessageContaining("auto partition key 'pt'")
+                .hasMessageContaining("TIMESTAMP(3)")
+                .hasMessageContaining("same spelling")
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT.key())
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key());
+    }
+
+    @Test
+    void testRejectIncompatibleAutoPartitionKeyWithDefaultFormat() {
+        TableDescriptor descriptor =
+                autoPartitionTable(DataTypes.TIMESTAMP(3))
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.DAY)
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition value '20241111'")
+                .hasMessageContaining("auto partition key 'pt'")
+                .hasMessageContaining("TIMESTAMP(3)")
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT.key())
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key());
+    }
+
+    private static Stream<Arguments> incompatibleAutoPartitionKeys() {
+        return Stream.of(
+                Arguments.of(DataTypes.BOOLEAN(), AutoPartitionTimeUnit.DAY),
+                Arguments.of(DataTypes.TINYINT(), AutoPartitionTimeUnit.YEAR),
+                Arguments.of(DataTypes.SMALLINT(), AutoPartitionTimeUnit.MONTH),
+                Arguments.of(DataTypes.SMALLINT(), AutoPartitionTimeUnit.DAY),
+                Arguments.of(DataTypes.SMALLINT(), AutoPartitionTimeUnit.HOUR),
+                Arguments.of(DataTypes.TIME(), AutoPartitionTimeUnit.DAY),
+                Arguments.of(DataTypes.FLOAT(), AutoPartitionTimeUnit.DAY),
+                Arguments.of(DataTypes.DOUBLE(), AutoPartitionTimeUnit.DAY),
+                Arguments.of(DataTypes.TIMESTAMP(), AutoPartitionTimeUnit.DAY),
+                Arguments.of(DataTypes.TIMESTAMP_LTZ(), AutoPartitionTimeUnit.DAY));
+    }
+
+    @Test
+    void testCompatibleAutoPartitionKeys() {
+        validate(
+                autoPartitionTable(DataTypes.SMALLINT())
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .build(),
+                null);
+        validate(
+                autoPartitionTable(DataTypes.TIMESTAMP())
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT,
+                                "yyyy-MM-dd-00-00-00_")
+                        .build(),
+                null);
+        validate(
+                autoPartitionTable(DataTypes.FLOAT())
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.YEAR)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, "yyyy_0")
+                        .build(),
+                null);
+        validate(
+                autoPartitionTable(DataTypes.TIMESTAMP_LTZ())
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT,
+                                AutoPartitionTimeUnit.HOUR)
+                        .property(
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT,
+                                "yyyy-MM-dd-HH-00-00_")
+                        .build(),
+                null);
+    }
+
+    @Test
+    void testOnlySelectedAutoPartitionKeyMustMatchTimeFormat() {
+        TableDescriptor.Builder table =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("ts", DataTypes.TIMESTAMP())
+                                        .column("day", DataTypes.INT())
+                                        .build())
+                        .distributedBy(1, "id")
+                        .partitionedBy("ts", "day")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_NUM_PRECREATE, 0);
+
+        validate(table.property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "day").build(), null);
+        TableDescriptor invalid =
+                table.property(ConfigOptions.TABLE_AUTO_PARTITION_KEY, "ts").build();
+        assertThatThrownBy(() -> validate(invalid, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("auto partition key 'ts'");
+    }
+
+    @Test
+    void testRegularTimestampPartitionKey() {
+        validate(
+                autoPartitionTable(DataTypes.TIMESTAMP())
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, false)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, "yyyy-MM-dd")
+                        .build(),
+                null);
+    }
+
+    @Test
+    void testRejectInvalidExplicitTimeFormatWhenAutoPartitionDisabled() {
+        TableDescriptor descriptor =
+                autoPartitionTable(DataTypes.TIMESTAMP())
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, false)
+                        .property(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT, "yyyy-M-dd")
+                        .build();
+        assertThatThrownBy(() -> validate(descriptor, null))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key())
+                .hasMessageContaining("must have fixed width 2");
+    }
+
+    private static TableDescriptor.Builder autoPartitionTable(DataType type) {
+        return TableDescriptor.builder()
+                .schema(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("pt", type)
+                                .build())
+                .distributedBy(1, "id")
+                .partitionedBy("pt")
+                .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                .property(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED, true);
     }
 
     @Test

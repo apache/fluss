@@ -75,7 +75,8 @@ import static org.apache.fluss.metadata.TableDescriptor.LOG_OFFSET_COLUMN;
 import static org.apache.fluss.metadata.TableDescriptor.OFFSET_COLUMN_NAME;
 import static org.apache.fluss.metadata.TableDescriptor.TIMESTAMP_COLUMN_NAME;
 import static org.apache.fluss.utils.PartitionUtils.PARTITION_KEY_SUPPORTED_TYPES;
-import static org.apache.fluss.utils.PartitionUtils.validateTimeFormat;
+import static org.apache.fluss.utils.PartitionUtils.isAutoPartitionValueCompatible;
+import static org.apache.fluss.utils.PartitionUtils.validateTimeFormatAndGetSample;
 
 /** Validator of {@link TableDescriptor}. */
 public class TableDescriptorValidation {
@@ -987,16 +988,19 @@ public class TableDescriptorValidation {
                 }
             }
 
-            if (hasExplicitTimeFormat) {
-                try {
-                    validateTimeFormat(autoPartition.timeUnit(), autoPartition);
-                } catch (IllegalArgumentException e) {
-                    throw new InvalidTableException(
-                            String.format(
-                                    "Invalid table property '%s': %s",
-                                    ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key(),
-                                    e.getMessage()));
-                }
+            if (!hasExplicitTimeFormat && !autoPartition.isAutoPartitionEnabled()) {
+                return;
+            }
+            String samplePartition;
+            try {
+                samplePartition =
+                        validateTimeFormatAndGetSample(autoPartition.timeUnit(), autoPartition);
+            } catch (IllegalArgumentException e) {
+                throw new InvalidTableException(
+                        String.format(
+                                "Invalid table property '%s': %s",
+                                ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key(),
+                                e.getMessage()));
             }
 
             if (autoPartition.isAutoPartitionEnabled()) {
@@ -1042,6 +1046,17 @@ public class TableDescriptorValidation {
                         rowType.getTypeAt(rowType.getFieldIndex(autoPartitionKey));
                 checkDateAutoPartitionCompatibility(
                         autoPartition, autoPartitionKey, autoPartitionDataType);
+                if (!isAutoPartitionValueCompatible(
+                        samplePartition, autoPartitionDataType.getTypeRoot())) {
+                    throw new InvalidTableException(
+                            String.format(
+                                    "The representative generated partition value '%s' cannot be produced by auto partition key '%s' of type %s with the same spelling. Check '%s' and '%s'.",
+                                    samplePartition,
+                                    autoPartitionKey,
+                                    autoPartitionDataType,
+                                    ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT.key(),
+                                    ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key()));
+                }
             }
         }
     }

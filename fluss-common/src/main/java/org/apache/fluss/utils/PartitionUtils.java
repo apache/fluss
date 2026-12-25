@@ -45,7 +45,6 @@ import java.util.Map;
 
 import static org.apache.fluss.metadata.TablePath.detectInvalidName;
 import static org.apache.fluss.metadata.TablePath.validatePrefix;
-import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Utils for partition. */
 public class PartitionUtils {
@@ -112,18 +111,38 @@ public class PartitionUtils {
             String value = partition.getPartitionValues().get(i);
             DataType type = tableInfo.getRowType().getField(key).getType();
             DataTypeRoot root = type.getTypeRoot();
-            try {
-                checkArgument(PartitionNameConverters.hasValidFormat(value, root));
-                Object parsed = parseValueOfType(value, root);
-                if (requiresCanonicalFormat(root)) {
-                    checkArgument(value.equals(convertValueOfType(parsed, root)));
-                }
-            } catch (IllegalArgumentException | DateTimeException e) {
+            if (!isValidPartitionValue(value, root, requiresCanonicalFormat(root))) {
                 throw new InvalidPartitionException(
                         String.format(
                                 "Invalid partition value '%s' for key '%s' of type %s in table '%s'.",
                                 value, key, type, tableInfo.getTablePath()));
             }
+        }
+    }
+
+    /**
+     * Returns whether the given auto-partition value can be written by row routing for {@code type}
+     * with the exact same spelling. The value is checked against the partition-name format, parsed
+     * as the type's internal representation, and converted back using the same conversion as row
+     * routing; the converted string must equal {@code value}.
+     *
+     * <p>Only the type root is inspected. Declared CHAR/BINARY width and timestamp precision are
+     * not considered. Malformed or unparseable values return {@code false}.
+     */
+    public static boolean isAutoPartitionValueCompatible(String value, DataTypeRoot type) {
+        return isValidPartitionValue(value, type, true);
+    }
+
+    private static boolean isValidPartitionValue(
+            String value, DataTypeRoot type, boolean requireCanonicalFormat) {
+        if (!PartitionNameConverters.hasValidFormat(value, type)) {
+            return false;
+        }
+        try {
+            Object parsed = parseValueOfType(value, type);
+            return !requireCanonicalFormat || value.equals(convertValueOfType(parsed, type));
+        } catch (IllegalArgumentException | DateTimeException e) {
+            return false;
         }
     }
 
@@ -312,18 +331,36 @@ public class PartitionUtils {
     }
 
     /**
-     * Validates that a custom time format preserves time order under string comparison.
+     * Validates the configured custom time format when present. Does nothing when the strategy uses
+     * the default format for the time unit.
      *
      * @param timeUnit the auto-partition time unit
-     * @param autoPartitionStrategy the auto-partition strategy containing the custom format
-     * @throws IllegalArgumentException if the pattern is invalid or does not preserve time order
+     * @param autoPartitionStrategy the auto-partition strategy, optionally with a custom format
+     * @throws IllegalArgumentException if the custom pattern is invalid, has missing or
+     *     out-of-order fields, or generates a partition value rejected by partition-name validation
      */
     public static void validateTimeFormat(
             AutoPartitionTimeUnit timeUnit, AutoPartitionStrategy autoPartitionStrategy) {
-        String timeFormat = autoPartitionStrategy.timeFormat();
-        if (timeFormat == null) {
-            return;
+        if (autoPartitionStrategy.timeFormat() != null) {
+            validateTimeFormatAndGetSample(timeUnit, autoPartitionStrategy);
         }
+    }
+
+    /**
+     * Validates the effective time format (custom or default for the time unit) and returns a
+     * representative generated partition value.
+     *
+     * <p>The sample is generated from 2024-11-11 11:00:00 in the strategy's time zone.
+     *
+     * @param timeUnit the auto-partition time unit
+     * @param autoPartitionStrategy the auto-partition strategy, optionally with a custom format
+     * @return the representative generated partition value
+     * @throws IllegalArgumentException if the pattern is invalid, has missing or out-of-order
+     *     fields, or generates a partition value rejected by partition-name validation
+     */
+    public static String validateTimeFormatAndGetSample(
+            AutoPartitionTimeUnit timeUnit, AutoPartitionStrategy autoPartitionStrategy) {
+        String timeFormat = getPartitionTimeFormat(timeUnit, autoPartitionStrategy);
         try {
             DateTimeFormatter.ofPattern(timeFormat);
         } catch (IllegalArgumentException e) {
@@ -331,11 +368,7 @@ public class PartitionUtils {
                     String.format("Invalid date-time format pattern '%s'.", timeFormat), e);
         }
         validateTimeFields(timeFormat, timeUnit);
-        validateTimeFormatPartitionValue(timeFormat, autoPartitionStrategy);
-    }
 
-    private static void validateTimeFormatPartitionValue(
-            String timeFormat, AutoPartitionStrategy autoPartitionStrategy) {
         ZonedDateTime representativeTime =
                 ZonedDateTime.of(
                         2024, 11, 11, 11, 0, 0, 0, autoPartitionStrategy.timeZone().toZoneId());
@@ -347,6 +380,7 @@ public class PartitionUtils {
                             "Time format '%s' generates invalid partition value '%s': %s.",
                             timeFormat, partitionValue, invalidReason));
         }
+        return partitionValue;
     }
 
     private static void validateTimeFields(String timeFormat, AutoPartitionTimeUnit timeUnit) {

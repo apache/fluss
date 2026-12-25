@@ -287,25 +287,33 @@ class PaimonTableToFlussTableDescriptorTest {
                 .doesNotContainKey(ConfigOptions.TABLE_AUTO_PARTITION_NUM_RETENTION.key());
     }
 
-    @Test
-    void testConvertDateTimePartition() throws Exception {
-        TableDescriptor isoDateDescriptor =
+    @ParameterizedTest
+    @MethodSource("compatibleTimePartitionKeys")
+    void testConvertCompatibleTimePartition(DataType type, String formatter) throws Exception {
+        TableDescriptor descriptor =
                 convert(
-                        "iso_date_partition",
+                        "compatible_time_partition",
                         Schema.newBuilder()
-                                .column("dt", org.apache.paimon.types.DataTypes.DATE())
+                                .column("dt", type)
                                 .partitionKeys("dt")
                                 .option(CoreOptions.BUCKET.key(), "-1")
-                                .option(
-                                        CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(),
-                                        "yyyy-MM-dd")
+                                .option(CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(), formatter)
+                                .option("sink.process-time-zone", "UTC")
                                 .build());
 
-        assertThat(isoDateDescriptor.getPartitionKeys()).containsExactly("dt");
-        assertThat(isoDateDescriptor.getProperties())
+        assertThat(descriptor.getPartitionKeys()).containsExactly("dt");
+        assertThat(descriptor.getProperties())
                 .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(), "true")
+                .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_KEY.key(), "dt")
                 .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT.key(), "DAY")
-                .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key(), "yyyy-MM-dd");
+                .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key(), formatter)
+                .containsEntry(ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE.key(), "UTC");
+    }
+
+    private static Stream<Arguments> compatibleTimePartitionKeys() {
+        return Stream.of(
+                Arguments.of(DataTypes.DATE(), "yyyy-MM-dd"),
+                Arguments.of(DataTypes.TIMESTAMP(3), "yyyy-MM-dd-00-00-00_"));
     }
 
     @ParameterizedTest
@@ -316,8 +324,56 @@ class PaimonTableToFlussTableDescriptorTest {
         assertThat(descriptor.getProperties()).isEmpty();
     }
 
+    @Test
+    void testKeepPrimaryKeyPropertiesWhenTimeAutoPartitionUnmappable() throws Exception {
+        TableDescriptor descriptor =
+                convert(
+                        "primary_key_unmappable_time_partition",
+                        Schema.newBuilder()
+                                .column("id", org.apache.paimon.types.DataTypes.BIGINT().notNull())
+                                .column(
+                                        "dt",
+                                        org.apache.paimon.types.DataTypes.TIMESTAMP(3).notNull())
+                                .primaryKey("id", "dt")
+                                .partitionKeys("dt")
+                                .option(CoreOptions.BUCKET.key(), "4")
+                                .option(CoreOptions.IGNORE_DELETE.key(), "true")
+                                .option(
+                                        CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(),
+                                        "yyyy-MM-dd")
+                                .option("sink.process-time-zone", "UTC")
+                                .build());
+
+        assertThat(descriptor.hasPrimaryKey()).isTrue();
+        assertThat(descriptor.getSchema().getPrimaryKeyColumnNames()).containsExactly("id", "dt");
+        assertThat(descriptor.getPartitionKeys()).containsExactly("dt");
+        assertThat(
+                        Configuration.fromMap(descriptor.getProperties())
+                                .get(ConfigOptions.TABLE_DELETE_BEHAVIOR))
+                .isEqualTo(DeleteBehavior.IGNORE);
+        assertThat(descriptor.getProperties())
+                .doesNotContainKeys(
+                        ConfigOptions.TABLE_AUTO_PARTITION_ENABLED.key(),
+                        ConfigOptions.TABLE_AUTO_PARTITION_KEY.key(),
+                        ConfigOptions.TABLE_AUTO_PARTITION_TIME_UNIT.key(),
+                        ConfigOptions.TABLE_AUTO_PARTITION_TIME_FORMAT.key(),
+                        ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE.key());
+    }
+
     private static Stream<Arguments> unmappableTimePartitionSchemas() {
         return Stream.of(
+                Arguments.of(
+                        "timestamp_partition",
+                        Schema.newBuilder()
+                                .column("region", org.apache.paimon.types.DataTypes.STRING())
+                                .column("dt", DataTypes.TIMESTAMP(3))
+                                .partitionKeys("region", "dt")
+                                .option(CoreOptions.BUCKET.key(), "-1")
+                                .option(CoreOptions.PARTITION_TIMESTAMP_PATTERN.key(), "$dt")
+                                .option(
+                                        CoreOptions.PARTITION_TIMESTAMP_FORMATTER.key(),
+                                        "yyyy-MM-dd")
+                                .build()),
                 Arguments.of(
                         "compact_date_partition",
                         Schema.newBuilder()
