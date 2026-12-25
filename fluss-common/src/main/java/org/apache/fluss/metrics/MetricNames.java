@@ -307,6 +307,30 @@ public class MetricNames {
     public static final String ROCKSDB_BLOCK_CACHE_FILTER_MISS_TOTAL =
             "rocksdbBlockCacheFilterMissTotal";
 
+    /** Total bytes written to RocksDB blob files across all buckets of this table. */
+    public static final String ROCKSDB_BLOB_FILE_BYTES_WRITTEN_TOTAL =
+            "rocksdbBlobFileBytesWrittenTotal";
+
+    /** Total bytes read from RocksDB blob files across all buckets of this table. */
+    public static final String ROCKSDB_BLOB_FILE_BYTES_READ_TOTAL = "rocksdbBlobFileBytesReadTotal";
+
+    /** Total bytes relocated by RocksDB BlobDB garbage collection across all buckets. */
+    public static final String ROCKSDB_BLOB_GC_BYTES_RELOCATED_TOTAL =
+            "rocksdbBlobGcBytesRelocatedTotal";
+
+    /** Total keys relocated by RocksDB BlobDB garbage collection across all buckets. */
+    public static final String ROCKSDB_BLOB_GC_NUM_KEYS_RELOCATED_TOTAL =
+            "rocksdbBlobGcNumKeysRelocatedTotal";
+
+    /** Total number of blob files garbage-collected across all buckets of this table. */
+    public static final String ROCKSDB_BLOB_GC_NUM_FILES_TOTAL = "rocksdbBlobGcNumFilesTotal";
+
+    /** Total size in bytes of all RocksDB blob files across all buckets of this table. */
+    public static final String ROCKSDB_TOTAL_BLOB_FILE_SIZE_TOTAL = "rocksdbTotalBlobFileSizeTotal";
+
+    /** Total size in bytes of live RocksDB blob files across all buckets of this table. */
+    public static final String ROCKSDB_LIVE_BLOB_FILE_SIZE_TOTAL = "rocksdbLiveBlobFileSizeTotal";
+
     // Server-level RocksDB metrics (aggregated from all tables, Sum aggregation)
     /** Total memory usage across all RocksDB instances in this server (Sum aggregation). */
     public static final String ROCKSDB_MEMORY_USAGE_TOTAL = "rocksdbMemoryUsageTotal";

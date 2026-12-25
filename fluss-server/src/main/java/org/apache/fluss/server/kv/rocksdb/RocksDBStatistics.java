@@ -148,6 +148,51 @@ public class RocksDBStatistics implements AutoCloseable {
         return getTickerValue(TickerType.COMPACT_WRITE_BYTES);
     }
 
+    /**
+     * Get total bytes written to RocksDB blob files.
+     *
+     * @return blob file bytes written, or 0 if not available
+     */
+    public long getBlobFileBytesWritten() {
+        return getTickerValue(TickerType.BLOB_DB_BLOB_FILE_BYTES_WRITTEN);
+    }
+
+    /**
+     * Get total bytes read from RocksDB blob files.
+     *
+     * @return blob file bytes read, or 0 if not available
+     */
+    public long getBlobFileBytesRead() {
+        return getTickerValue(TickerType.BLOB_DB_BLOB_FILE_BYTES_READ);
+    }
+
+    /**
+     * Get total bytes relocated by RocksDB BlobDB garbage collection.
+     *
+     * @return blob GC bytes relocated, or 0 if not available
+     */
+    public long getBlobGcBytesRelocated() {
+        return getTickerValue(TickerType.BLOB_DB_GC_BYTES_RELOCATED);
+    }
+
+    /**
+     * Get total keys relocated by RocksDB BlobDB garbage collection.
+     *
+     * @return blob GC keys relocated, or 0 if not available
+     */
+    public long getBlobGcNumKeysRelocated() {
+        return getTickerValue(TickerType.BLOB_DB_GC_NUM_KEYS_RELOCATED);
+    }
+
+    /**
+     * Get total number of blob files garbage-collected by RocksDB BlobDB.
+     *
+     * @return blob GC files count, or 0 if not available
+     */
+    public long getBlobGcNumFiles() {
+        return getTickerValue(TickerType.BLOB_DB_GC_NUM_FILES);
+    }
+
     // ==================== Property-based Metrics ====================
 
     /**
@@ -204,6 +249,24 @@ public class RocksDBStatistics implements AutoCloseable {
      */
     public long getCompactionPending() {
         return getPropertyValue("rocksdb.compaction-pending");
+    }
+
+    /**
+     * Get total size in bytes of all blob files in the default column family.
+     *
+     * @return total blob file size in bytes, or 0 if not available
+     */
+    public long getTotalBlobFileSize() {
+        return getPropertyValue(defaultColumnFamilyHandle, "rocksdb.total-blob-file-size");
+    }
+
+    /**
+     * Get total size in bytes of live blob files in the default column family.
+     *
+     * @return live blob file size in bytes, or 0 if not available
+     */
+    public long getLiveBlobFileSize() {
+        return getPropertyValue(defaultColumnFamilyHandle, "rocksdb.live-blob-file-size");
     }
 
     /**

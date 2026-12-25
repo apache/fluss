@@ -19,6 +19,7 @@ package org.apache.fluss.server.utils;
 
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidDatabaseException;
@@ -226,6 +227,133 @@ class TableDescriptorValidationTest {
         assertThatThrownBy(() -> validateAlterTableProperties(logTable, Collections.singleton(key)))
                 .isInstanceOf(InvalidAlterTableException.class)
                 .hasMessageContaining(key);
+    }
+
+    @Test
+    void testRocksDBBlobTableOptionsValidation() {
+        // Valid PK table with all BlobDB options set
+        TableDescriptor validPk =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("payload", DataTypes.STRING())
+                                        .primaryKey("id")
+                                        .build())
+                        .distributedBy(3, "id")
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 3)
+                        .property(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED, true)
+                        .property(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE, MemorySize.ZERO)
+                        .property(
+                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE,
+                                MemorySize.parse("128mb"))
+                        .property(
+                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPRESSION_TYPE,
+                                ConfigOptions.KvCompressionType.ZSTD)
+                        .property(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_ENABLED, true)
+                        .property(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF, 0.25)
+                        .property(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD, 0.5)
+                        .property(
+                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE,
+                                MemorySize.ZERO)
+                        .property(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL, 0)
+                        .build();
+        assertThatCode(() -> validate(validPk, null)).doesNotThrowAnyException();
+
+        // Reject invalid bounds on PK tables
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE.key(),
+                                                "0b"),
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE.key());
+
+        for (String invalidRatio : new String[] {"-0.1", "1.1", "NaN", "Infinity"}) {
+            assertThatThrownBy(
+                            () ->
+                                    validate(
+                                            pkTableWithProperty(
+                                                    ConfigOptions
+                                                            .TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF
+                                                            .key(),
+                                                    invalidRatio),
+                                            null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF.key());
+            assertThatThrownBy(
+                            () ->
+                                    validate(
+                                            pkTableWithProperty(
+                                                    ConfigOptions
+                                                            .TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD
+                                                            .key(),
+                                                    invalidRatio),
+                                            null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(
+                            ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD.key());
+        }
+
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        pkTableWithProperty(
+                                                ConfigOptions
+                                                        .TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL
+                                                        .key(),
+                                                "-1"),
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL.key());
+
+        // Reject BlobDB options on log (non-PK) tables on create and alter
+        List<String> blobKeys =
+                Arrays.asList(
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPRESSION_TYPE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_ENABLED.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL.key());
+        TableDescriptor log =
+                logTableWithProperty(ConfigOptions.TABLE_REPLICATION_FACTOR.key(), "3");
+        TableInfo logTable =
+                TableInfo.of(TablePath.of("db", "log"), 1L, 1, log, "file://remote", 1L, 1L);
+        TableInfo pkTable =
+                TableInfo.of(
+                        TablePath.of("db", "pk"),
+                        2L,
+                        1,
+                        pkTableWithProperty(ConfigOptions.TABLE_REPLICATION_FACTOR.key(), "3"),
+                        "file://remote",
+                        1L,
+                        1L);
+        for (String key : blobKeys) {
+            assertThatThrownBy(
+                            () ->
+                                    validateAlterTableProperties(
+                                            logTable, Collections.singleton(key)))
+                    .isInstanceOf(InvalidAlterTableException.class)
+                    .hasMessageContaining(key);
+            assertThatCode(() -> validateAlterTableProperties(pkTable, Collections.singleton(key)))
+                    .doesNotThrowAnyException();
+        }
+        assertThatThrownBy(
+                        () ->
+                                validate(
+                                        logTableWithProperty(
+                                                ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED.key(),
+                                                "true"),
+                                        null))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED.key());
     }
 
     @ParameterizedTest
