@@ -19,8 +19,10 @@ package org.apache.fluss.spark
 
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
 import org.apache.fluss.config.{ConfigOptions, Configuration}
+import org.apache.fluss.exception.FetchException
 import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
-import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussUpsertInputPartition, FlussUpsertScan}
+import org.apache.fluss.row.GenericRow
+import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussUpsertInputPartition, FlussUpsertPartitionReader, FlussUpsertScan}
 
 import org.apache.spark.sql.{DataFrame, Row}
 import org.apache.spark.sql.execution.{FilterExec, SparkPlan}
@@ -29,6 +31,8 @@ import org.apache.spark.sql.execution.datasources.v2.{BatchScanExec, DataSourceV
 import org.assertj.core.api.Assertions.assertThat
 
 import scala.collection.JavaConverters._
+import scala.concurrent.Await
+import scala.concurrent.duration._
 
 /** This test case is used to verify the correctness of primary key table read. */
 class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
@@ -49,6 +53,86 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
       s"set ${SparkFlussConf.SPARK_FLUSS_CONF_PREFIX}${SparkFlussConf.SCAN_START_UP_MODE.key()}=full")
     sql(
       s"set ${SparkFlussConf.SPARK_FLUSS_CONF_PREFIX}${SparkFlussConf.READ_OPTIMIZED_OPTION.key()}=false")
+  }
+
+  test("Spark Read: primary key scan finishes on empty log batches") {
+    withTable(testTableName) {
+      val path = createTablePath(testTableName)
+      sql(s"""
+             |CREATE TABLE $testTableName (id INT, v INT)
+             |TBLPROPERTIES("primary.key" = "id", "bucket.num" = 1)
+             |""".stripMargin)
+      val table = loadFlussTable(path)
+      try {
+        val writer = table.newUpsert().createWriter()
+        def deleteMissingKey(): Unit = {
+          writer.delete(GenericRow.of(Int.box(99), null)).get()
+          writer.flush()
+        }
+
+        def readRows(): Seq[Row] = {
+          val result = sql(s"SELECT * FROM $testTableName").rdd.collectAsync()
+          try {
+            Await.result(result, 30.seconds).sortBy(_.getInt(0))
+          } finally {
+            if (!result.isCompleted) {
+              result.cancel()
+            }
+          }
+        }
+
+        // A missing-key delete advances the log without producing a row. No more writes
+        // will unblock the scan while it waits for the last offset.
+        deleteMissingKey()
+        assert(genInputPartition(path, null).head.logStoppingOffset == 1L)
+        assert(readRows().isEmpty)
+
+        writer.upsert(GenericRow.of(Int.box(1), Int.box(10))).get()
+        writer.flush()
+        flussServer.triggerAndWaitSnapshot(path)
+
+        writer.upsert(GenericRow.of(Int.box(2), Int.box(20))).get()
+        deleteMissingKey()
+        writer.upsert(GenericRow.of(Int.box(3), Int.box(30))).get()
+        deleteMissingKey()
+        deleteMissingKey()
+        val partition = genInputPartition(path, null).head
+        assert(hasSnapshotData(partition) && hasLogChanges(partition))
+        assert(readRows() == Seq(Row(1, 10), Row(2, 20), Row(3, 30)))
+      } finally {
+        table.close()
+      }
+    }
+  }
+
+  test("Spark Read: missing log history fails a planned primary key scan") {
+    withTable(testTableName) {
+      val path = createTablePath(testTableName)
+      sql(s"""
+             |CREATE TABLE $testTableName (id INT, v INT)
+             |TBLPROPERTIES("primary.key" = "id", "bucket.num" = 1)
+             |""".stripMargin)
+      sql(s"INSERT INTO $testTableName VALUES (1, 10)")
+      flussServer.triggerAndWaitSnapshot(path)
+      sql(s"INSERT INTO $testTableName VALUES (2, 20)")
+      val partition = genInputPartition(path, null).head
+      assert(hasSnapshotData(partition) && hasLogChanges(partition))
+      flussServer
+        .waitAndGetLeaderReplica(partition.tableBucket)
+        .truncateFullyAndStartAt(partition.logStoppingOffset)
+
+      val error = intercept[FetchException] {
+        new FlussUpsertPartitionReader(
+          path,
+          Array(0, 1),
+          None,
+          partition,
+          flussServer.getClientConfig)
+          .close()
+      }
+      assertThat(error).hasMessageContaining(
+        s"fetching offset ${partition.logStartingOffset} is out of range")
+    }
   }
 
   test("Spark Read: primary key table") {
