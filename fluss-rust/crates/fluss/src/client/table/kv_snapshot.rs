@@ -19,9 +19,7 @@ use super::FlussTable;
 use super::kv_value_decoder::{KvValueDecoder, read_schema_id};
 use super::remote_log::RemoteLogDownloader;
 use crate::SnapshotId;
-use crate::client::{
-    ClientSchemaGetter, FlussAdmin, RemoteStorageCredentials, SecurityTokenManager,
-};
+use crate::client::{ClientSchemaGetter, FlussAdmin, RemoteStorageCredentials};
 use crate::error::{Error, Result};
 use crate::metadata::{
     KvSnapshotLeaseForBucket, KvSnapshotLeaseForTable, KvSnapshotMetadata, RemotePathAndLocalFile,
@@ -241,7 +239,7 @@ impl FlussTable<'_> {
         let table_info = self.table_info.clone();
         let config = self.conn.config().clone();
         let download_slots = self.conn.snapshot_download_slots();
-        let tokens = SecurityTokenManager::new(self.conn.get_connections(), self.metadata.clone());
+        let tokens = self.conn.security_token_manager();
         let (mut tx, rx) = oneshot::channel();
         // This task owns acquisition as well as cleanup: dropping the caller cannot race a
         // successful acquire response or remove a directory underneath an in-flight file write.
@@ -291,8 +289,7 @@ impl FlussTable<'_> {
                     let directory = tempfile::Builder::new()
                         .prefix("kv-snapshot-")
                         .tempdir_in(parent)?;
-                    let mut credentials = tokens.subscribe_for_download();
-                    tokens.start();
+                    let mut credentials = None;
                     for file in &metadata.snapshot_files {
                         if tx.is_closed() {
                             return Err(snapshot_error("Snapshot creation cancelled"));
@@ -300,7 +297,7 @@ impl FlussTable<'_> {
                         download_snapshot_file(
                             file,
                             directory.path(),
-                            &mut credentials,
+                            credentials.get_or_insert_with(|| tokens.credentials_for_download()),
                             &download_slots,
                             &mut tx,
                             config.scanner_remote_log_read_concurrency.max(1),
