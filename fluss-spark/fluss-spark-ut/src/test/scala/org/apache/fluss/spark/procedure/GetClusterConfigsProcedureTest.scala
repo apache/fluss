@@ -210,4 +210,15 @@ class GetClusterConfigsProcedureTest extends FlussSparkTestBase {
       GetClusterConfigsProcedure.formatDefaultValue(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME)
     assert(formatted == "500 ms")
   }
+
+  test("get_cluster_configs: list and map defaults use configuration string format") {
+    assert(
+      GetClusterConfigsProcedure.formatDefaultValue(ConfigOptions.KAFKA_LISTENER_NAMES) == "KAFKA")
+    assert(
+      GetClusterConfigsProcedure.formatDefaultValue(
+        ConfigOptions.SERVER_SSL_ENABLED_PROTOCOLS) == "TLSv1.2,TLSv1.3")
+    assert(
+      GetClusterConfigsProcedure.formatDefaultValue(
+        ConfigOptions.SERVER_SECURITY_PROTOCOL_MAP) == "")
+  }
 }

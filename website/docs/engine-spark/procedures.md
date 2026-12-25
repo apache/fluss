@@ -72,10 +72,10 @@ CALL [catalog_name.]sys.get_cluster_configs(config_keys => ARRAY('key1', 'key2')
 
 - `config_key`: The configuration key name
 - `config_value`: The current value (nullable)
-- `config_source`: The source of the configuration (e.g., `DEFAULT`, `DYNAMIC`, `STATIC`)
-- `default_value`: The declared default value, or `NULL` when the key is unknown or the option has no declared default (nullable)
+- `config_source`: The source of the configuration (e.g., `DYNAMIC`, `STATIC`)
+- `default_value`: The declared default value from the Spark connector's `ConfigOptions`, or `NULL` when the key is unknown or the option has no declared default (nullable). This can differ from the cluster when the connector and server run different versions.
 - `is_default`: Whether the current value equals the declared default. Values are compared by parsed type, so equivalent units match (for example `600 s` and `10 min`). `NULL` when there is no known default (nullable)
-- `description`: The description of the option, or `NULL` when the key is not a known `ConfigOptions` entry (nullable)
+- `description`: The description of the option from the Spark connector's `ConfigOptions`, or `NULL` when the key is not a known `ConfigOptions` entry (nullable)
 
 **Example:**
 

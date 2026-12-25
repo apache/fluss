@@ -17,19 +17,15 @@
 
 package org.apache.fluss.spark.procedure
 
-import org.apache.fluss.config.{ConfigOption, ConfigOptions, Configuration, MemorySize}
+import org.apache.fluss.config.{ConfigOption, ConfigOptions, Configuration, ConfigurationUtils}
 import org.apache.fluss.config.cluster.ConfigEntry
-import org.apache.fluss.utils.TimeUtils
 
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.connector.catalog.TableCatalog
 import org.apache.spark.sql.types.{BooleanType, DataTypes, Metadata, StructField, StructType}
 import org.apache.spark.unsafe.types.UTF8String
 
-import java.time.Duration
-
 import scala.collection.JavaConverters._
-import scala.collection.mutable
 
 /**
  * Procedure to get cluster configuration(s).
@@ -117,8 +113,7 @@ class GetClusterConfigsProcedure(tableCatalog: TableCatalog) extends BaseProcedu
   private def resolveConfigMeta(
       key: String,
       resolvedValue: String): (String, java.lang.Boolean, String) = {
-    val option = GetClusterConfigsProcedure.CONFIG_OPTIONS_MAP.get(key)
-    option match {
+    Option(ConfigOptions.getConfigOption(key)) match {
       case Some(configOption) =>
         val defaultValue = GetClusterConfigsProcedure.formatDefaultValue(configOption)
         val description = configOption.description()
@@ -173,36 +168,17 @@ object GetClusterConfigsProcedure {
   )
 
   /**
-   * Lazily builds a map from config key to its [[ConfigOption]] by reflection over the static
-   * fields of [[ConfigOptions]]. This is used to enrich the procedure output with the declared
-   * default value and description.
+   * Formats a config option's default value as a user-facing string.
+   *
+   * Uses the same conversion as [[Configuration#toMap]], so lists and maps stay copy-pasteable (for
+   * example {@code KAFKA} rather than {@code [KAFKA]}).
    */
-  lazy val CONFIG_OPTIONS_MAP: Map[String, ConfigOption[_]] = {
-    val map = mutable.Map[String, ConfigOption[_]]()
-    val fields = classOf[ConfigOptions].getDeclaredFields
-    fields.foreach {
-      field =>
-        field.setAccessible(true)
-        if (classOf[ConfigOption[_]].isAssignableFrom(field.getType)) {
-          field.get(null) match {
-            case option: ConfigOption[_] => map.put(option.key(), option)
-            case _ =>
-          }
-        }
-    }
-    map.toMap
-  }
-
-  /** Formats a config option's default value as a user-facing string. */
   def formatDefaultValue(option: ConfigOption[_]): String = {
     val value = option.defaultValue()
     if (value == null) {
-      return null
-    }
-    value match {
-      case duration: Duration => TimeUtils.formatWithHighestUnit(duration)
-      case memorySize: MemorySize => memorySize.toString
-      case other => other.toString
+      null
+    } else {
+      ConfigurationUtils.convertValue[String](value, classOf[String])
     }
   }
 
