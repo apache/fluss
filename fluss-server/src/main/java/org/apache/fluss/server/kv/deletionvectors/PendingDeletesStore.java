@@ -19,19 +19,12 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.StorageBackpressureException;
-import org.apache.fluss.rocksdb.RocksDBHandle;
 import org.apache.fluss.rocksdb.RocksIteratorWrapper;
 import org.apache.fluss.server.kv.rocksdb.RocksDBWriteBatchWrapper;
 import org.apache.fluss.server.utils.ResourceGuard;
-import org.apache.fluss.utils.FileUtils;
 
-import io.github.fluss_contrib.rocksdb.BlockBasedTableConfig;
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyHandle;
-import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
-import io.github.fluss_contrib.rocksdb.CompressionType;
-import io.github.fluss_contrib.rocksdb.DBOptions;
-import io.github.fluss_contrib.rocksdb.LRUCache;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.WriteBatch;
@@ -45,7 +38,6 @@ import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.file.Files;
 import java.util.List;
 
 /**
@@ -54,94 +46,33 @@ import java.util.List;
  * newer lake snapshot holds. There is no WAL and the store opens empty, since the log has every
  * change.
  *
- * <p>Each call and each open cursor holds a lease of {@link #guard}: a close waits for them, and
- * later calls fail.
+ * <p>Each call holds a lease of {@link #guard}: a close waits for them, and later calls fail.
  */
 @ThreadSafe
 final class PendingDeletesStore implements Closeable {
 
-    private static final int MAX_OPEN_FILES = 64;
-    private static final long WRITE_BUFFER_BYTES = 4L << 20;
-    private static final long OWN_BLOCK_CACHE_BYTES = 8L << 20;
-
-    private final RocksDBHandle handle;
+    private final RocksDBInstance rocksDB;
     private final RocksDB db;
     private final ColumnFamilyHandle cfHandle;
-    private final DBOptions dbOptions;
-    private final WriteOptions writeOptions;
+    private final WriteOptions writeOptions = new WriteOptions().setDisableWAL(true);
     // for the writes of a KV flush, which holds the KV lock and must not wait for RocksDB
-    private final WriteOptions noSlowdownWriteOptions;
-    private final Cache blockCache;
-    private final boolean ownsBlockCache;
+    private final WriteOptions noSlowdownWriteOptions =
+            new WriteOptions().setDisableWAL(true).setNoSlowdown(true);
     private final ResourceGuard guard = new ResourceGuard();
     private boolean closed;
 
-    private PendingDeletesStore(
-            RocksDBHandle handle,
-            DBOptions dbOptions,
-            WriteOptions writeOptions,
-            WriteOptions noSlowdownWriteOptions,
-            Cache blockCache,
-            boolean ownsBlockCache) {
-        this.handle = handle;
-        this.db = handle.getDb();
-        this.cfHandle = handle.getDefaultColumnFamilyHandle();
-        this.dbOptions = dbOptions;
-        this.writeOptions = writeOptions;
-        this.noSlowdownWriteOptions = noSlowdownWriteOptions;
-        this.blockCache = blockCache;
-        this.ownsBlockCache = ownsBlockCache;
+    private PendingDeletesStore(RocksDBInstance rocksDB) {
+        this.rocksDB = rocksDB;
+        this.db = rocksDB.db();
+        this.cfHandle = rocksDB.cfHandle();
     }
 
-    /**
-     * Opens an empty store in {@code dir}, using the KV tablet's block cache and write buffer
-     * manager if given.
-     */
+    /** Opens an empty store in {@code dir}; see {@link RocksDBInstance#openEmpty}. */
     static PendingDeletesStore open(
             File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
-        FileUtils.deleteDirectory(dir);
-        Files.createDirectories(dir.toPath());
-        DBOptions dbOptions =
-                new DBOptions()
-                        .setCreateIfMissing(true)
-                        .setMaxOpenFiles(MAX_OPEN_FILES)
-                        .setKeepLogFileNum(2)
-                        .setMaxLogFileSize(1 << 20);
-        if (writeBufferManager != null) {
-            dbOptions.setWriteBufferManager(writeBufferManager);
-        }
-        boolean ownsBlockCache = blockCache == null;
-        Cache cache = ownsBlockCache ? new LRUCache(OWN_BLOCK_CACHE_BYTES) : blockCache;
-        // read only by offset ranges, so no bloom filter; LZ4 as in the KV
-        ColumnFamilyOptions cfOptions =
-                new ColumnFamilyOptions()
-                        .setWriteBufferSize(WRITE_BUFFER_BYTES)
-                        .setMaxWriteBufferNumber(2)
-                        .setCompressionType(CompressionType.LZ4_COMPRESSION)
-                        .setTableFormatConfig(
-                                new BlockBasedTableConfig()
-                                        .setBlockCache(cache)
-                                        .setCacheIndexAndFilterBlocks(true)
-                                        .setCacheIndexAndFilterBlocksWithHighPriority(true));
-        WriteOptions writeOptions = new WriteOptions().setDisableWAL(true);
-        WriteOptions noSlowdownWriteOptions =
-                new WriteOptions().setDisableWAL(true).setNoSlowdown(true);
-        RocksDBHandle handle = new RocksDBHandle(dir, dbOptions, cfOptions);
-        try {
-            handle.openDB();
-            return new PendingDeletesStore(
-                    handle, dbOptions, writeOptions, noSlowdownWriteOptions, cache, ownsBlockCache);
-        } catch (IOException e) {
-            handle.close();
-            noSlowdownWriteOptions.close();
-            writeOptions.close();
-            dbOptions.close();
-            if (ownsBlockCache) {
-                cache.close();
-            }
-            throw new IOException("Failed to open the pending deletes at " + dir, e);
-        }
+        return new PendingDeletesStore(
+                RocksDBInstance.openEmpty(dir, blockCache, writeBufferManager));
     }
 
     /**
@@ -185,64 +116,40 @@ final class PendingDeletesStore implements Closeable {
         deleteBelow(Long.MAX_VALUE);
     }
 
-    /**
-     * Returns a cursor over the pending deletes in [{@code fromOffset}, {@code toOffset}), which
-     * the caller closes.
-     */
-    Cursor cursor(long fromOffset, long toOffset) throws IOException {
-        return new Cursor(guard.acquireResource(), fromOffset, toOffset);
-    }
-
     /** Receives pending deletes in offset order; {@code key} is positioned at the key. */
     interface PendingDeleteSink {
         void accept(long offset, long supersededVersionOffset, ByteBuffer key) throws IOException;
     }
 
-    /** Reads the pending deletes a chunk at a time. */
-    final class Cursor implements Closeable {
-        private final ResourceGuard.Lease lease;
-        private final long toOffset;
-        private final RocksIteratorWrapper it;
-
-        private Cursor(ResourceGuard.Lease lease, long fromOffset, long toOffset) {
-            this.lease = lease;
-            this.toOffset = toOffset;
-            this.it = new RocksIteratorWrapper(db.newIterator(cfHandle));
-            it.seek(key(Math.max(0, fromOffset)));
-        }
-
-        /**
-         * Reads at most {@code max} more pending deletes. Returns false once there are none left.
-         */
-        boolean next(int max, PendingDeleteSink sink) throws IOException {
-            int read = 0;
-            try {
-                while (it.isValid() && read < max) {
-                    // offsets are not negative, so their big-endian keys sort as the offsets do
-                    long offset = ByteBuffer.wrap(it.key()).getLong();
-                    if (offset >= toOffset) {
-                        break;
-                    }
-                    ByteBuffer value = ByteBuffer.wrap(it.value());
-                    long supersededVersionOffset = value.getLong();
-                    sink.accept(offset, supersededVersionOffset, value);
-                    read++;
-                    it.next();
+    /**
+     * Reads pending deletes in [{@code fromOffset}, {@code toOffset}). Returns whether it stopped
+     * at {@code max}, so that there may be more.
+     */
+    boolean read(long fromOffset, long toOffset, int max, PendingDeleteSink sink)
+            throws IOException {
+        int read = 0;
+        try (ResourceGuard.Lease lease = guard.acquireResource();
+                RocksIteratorWrapper it = new RocksIteratorWrapper(db.newIterator(cfHandle))) {
+            it.seek(key(fromOffset));
+            while (it.isValid() && read < max) {
+                // offsets are not negative, so their big-endian keys sort as the offsets do
+                long offset = ByteBuffer.wrap(it.key()).getLong();
+                if (offset >= toOffset) {
+                    break;
                 }
-            } catch (RuntimeException e) {
-                if (e.getCause() instanceof RocksDBException) {
-                    throw new IOException("Failed to iterate pending deletes", e.getCause());
-                }
-                throw e;
+                ByteBuffer value = ByteBuffer.wrap(it.value());
+                long supersededVersionOffset = value.getLong();
+                sink.accept(offset, supersededVersionOffset, value);
+                read++;
+                it.next();
             }
-            return read > 0;
+        } catch (RuntimeException e) {
+            if (e.getCause() instanceof RocksDBException) {
+                throw new IOException("Failed to read pending deletes", e.getCause());
+            }
+            throw e;
         }
-
-        @Override
-        public void close() {
-            it.close();
-            lease.close();
-        }
+        return read == max;
     }
 
     @Override
@@ -252,13 +159,9 @@ final class PendingDeletesStore implements Closeable {
         }
         closed = true;
         guard.close();
-        handle.close();
+        rocksDB.close();
         noSlowdownWriteOptions.close();
         writeOptions.close();
-        dbOptions.close();
-        if (ownsBlockCache) {
-            blockCache.close();
-        }
     }
 
     @VisibleForTesting
@@ -268,7 +171,7 @@ final class PendingDeletesStore implements Closeable {
 
     @VisibleForTesting
     Cache blockCache() {
-        return blockCache;
+        return rocksDB.blockCache();
     }
 
     private static byte[] key(long offset) {

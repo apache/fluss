@@ -178,6 +178,7 @@ class KvTabletSchemaEvolutionTest {
                         null,
                         flushScheduler,
                         null,
+                        null,
                         autoIncrementManager,
                         SystemClock.getInstance(),
                         tableInfo,

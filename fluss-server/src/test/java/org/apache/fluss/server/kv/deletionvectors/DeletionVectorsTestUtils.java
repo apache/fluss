@@ -36,21 +36,25 @@ final class DeletionVectorsTestUtils {
     static List<String> stored(PendingDeletesStore store, Function<byte[], String> keyName)
             throws IOException {
         List<String> stored = new ArrayList<>();
-        try (PendingDeletesStore.Cursor cursor = store.cursor(0, Long.MAX_VALUE)) {
-            boolean more;
-            do {
-                more =
-                        cursor.next(
-                                3,
-                                (offset, supersededVersionOffset, key) ->
-                                        stored.add(
-                                                describe(
-                                                        keyName.apply(BytesUtils.toArray(key)),
-                                                        offset,
-                                                        supersededVersionOffset)));
-            } while (more);
-        }
+        store.read(
+                0,
+                Long.MAX_VALUE,
+                Integer.MAX_VALUE,
+                (offset, supersededVersionOffset, key) ->
+                        stored.add(
+                                describe(
+                                        keyName.apply(BytesUtils.toArray(key)),
+                                        offset,
+                                        supersededVersionOffset)));
         return stored;
+    }
+
+    /** Applies the next batch and returns its keys whose superseded versions are in the lake. */
+    static List<byte[]> applyNextBatch(PendingDeletes pendingDeletes, long highWatermark)
+            throws IOException {
+        PendingDeletes.Batch batch = pendingDeletes.readNextBatch(highWatermark);
+        pendingDeletes.apply(batch);
+        return batch.keysInLake;
     }
 
     /** Returns {@code key@offset supersedes supersededVersionOffset}. */
