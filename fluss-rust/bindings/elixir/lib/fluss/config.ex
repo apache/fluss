@@ -55,6 +55,7 @@ defmodule Fluss.Config do
             scanner_remote_log_prefetch_num: nil,
             scanner_remote_log_read_concurrency: nil,
             security_protocol: nil,
+            security_sasl_authorization_id: nil,
             security_sasl_mechanism: nil,
             security_sasl_password: nil,
             security_sasl_username: nil,
@@ -97,6 +98,7 @@ defmodule Fluss.Config do
           scanner_remote_log_prefetch_num: non_neg_integer() | nil,
           scanner_remote_log_read_concurrency: non_neg_integer() | nil,
           security_protocol: String.t() | nil,
+          security_sasl_authorization_id: String.t() | nil,
           security_sasl_mechanism: String.t() | nil,
           security_sasl_password: String.t() | nil,
           security_sasl_username: String.t() | nil,
@@ -251,6 +253,15 @@ defmodule Fluss.Config do
   @spec set_security_protocol(t(), String.t()) :: t()
   def set_security_protocol(%__MODULE__{} = config, protocol) when is_binary(protocol),
     do: %{config | security_protocol: protocol}
+
+  @doc """
+  Sets the SASL/PLAIN user to act as, which requires a server-side proxy grant.
+  Unset or empty uses the authenticated user.
+  """
+  @spec set_security_sasl_authorization_id(t(), String.t()) :: t()
+  def set_security_sasl_authorization_id(%__MODULE__{} = config, authorization_id)
+      when is_binary(authorization_id),
+      do: %{config | security_sasl_authorization_id: authorization_id}
 
   @spec set_security_sasl_mechanism(t(), String.t()) :: t()
   def set_security_sasl_mechanism(%__MODULE__{} = config, mechanism) when is_binary(mechanism),
