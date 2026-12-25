@@ -79,6 +79,15 @@ TEST(FfiConverterTest, RemoteLogDirectoryConfiguration) {
     EXPECT_EQ(std::string(ffi_config.scanner_io_tmp_dir), "/tmp/fluss logs");
 }
 
+TEST(FfiConverterTest, FilesystemSecurityTokenRenewalBackoffConfiguration) {
+    fluss::Configuration config;
+    EXPECT_EQ(config.filesystem_security_token_renewal_backoff_ms, 30000u);
+
+    config.filesystem_security_token_renewal_backoff_ms = 2500;
+    auto ffi_config = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(ffi_config.filesystem_security_token_renewal_backoff_ms, 2500u);
+}
+
 TEST(FfiConverterTest, WriterRetryBackoffConfiguration) {
     fluss::Configuration config;
     EXPECT_EQ(config.writer_retry_backoff_ms, 100u);

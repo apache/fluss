@@ -973,17 +973,8 @@ mod tests {
                 },
             )
             .await;
-            let mut reply = read_request(&mut stream, token_api).await;
-            reply[0] = 1;
-            ErrorResponse {
-                error_code: FlussError::NetworkException.code(),
-                error_message: None,
-            }
-            .encode(&mut reply)
-            .unwrap();
+            serve_error(&mut stream, token_api, FlussError::NetworkException).await;
             let failed_at = tokio::time::Instant::now();
-            write_reply(&mut stream, &reply).await;
-
             read_request(&mut stream, token_api).await;
             assert!(failed_at.elapsed() >= backoff);
         })

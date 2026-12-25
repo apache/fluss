@@ -33,6 +33,7 @@ pub struct NifConfig {
     pub bootstrap_servers: String,
     pub connect_timeout_ms: Option<u64>,
     pub connection_max_idle_time_ms: Option<u64>,
+    pub filesystem_security_token_renewal_backoff_ms: Option<u64>,
     pub lookup_batch_timeout_ms: Option<u64>,
     pub lookup_max_batch_size: Option<u64>,
     pub lookup_max_inflight_requests: Option<u64>,
@@ -84,6 +85,9 @@ impl NifConfig {
         }
         if let Some(max_idle_time) = self.connection_max_idle_time_ms {
             config.connection_max_idle_time_ms = max_idle_time;
+        }
+        if let Some(backoff) = self.filesystem_security_token_renewal_backoff_ms {
+            config.filesystem_security_token_renewal_backoff_ms = backoff;
         }
         if let Some(n) = self.remote_file_download_thread_num {
             config.remote_file_download_thread_num = n as usize;
@@ -209,6 +213,7 @@ mod tests {
             bootstrap_servers: "localhost:9123".to_string(),
             connect_timeout_ms: None,
             connection_max_idle_time_ms: None,
+            filesystem_security_token_renewal_backoff_ms: None,
             lookup_batch_timeout_ms: None,
             lookup_max_batch_size: None,
             lookup_max_inflight_requests: None,
@@ -271,6 +276,17 @@ mod tests {
         let mut config = default_config();
         config.connection_max_idle_time_ms = Some(0);
         assert_eq!(config.into_core().connection_max_idle_time_ms, 0);
+    }
+
+    #[test]
+    fn filesystem_security_token_renewal_backoff_is_preserved_in_core_config() {
+        let core = default_config().into_core();
+        assert_eq!(core.filesystem_security_token_renewal_backoff_ms, 30_000);
+
+        let mut config = default_config();
+        config.filesystem_security_token_renewal_backoff_ms = Some(2_500);
+        let core = config.into_core();
+        assert_eq!(core.filesystem_security_token_renewal_backoff_ms, 2_500);
     }
 
     #[test]

@@ -146,17 +146,9 @@ pub struct Config {
     #[arg(long, default_value_t = DEFAULT_DOWNLOAD_THREADS)]
     pub remote_file_download_thread_num: usize,
 
-    /// Delay in milliseconds before retrying a failed filesystem token renewal. Must be positive.
-    /// Retriable failures before the first token arrives cap this delay at 5 seconds.
-    #[arg(
-        long,
-        visible_alias = "client.filesystem.security.token.renewal.backoff",
-        default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS
-    )]
-    #[serde(
-        alias = "client.filesystem.security.token.renewal.backoff",
-        default = "default_filesystem_security_token_renewal_backoff_ms"
-    )]
+    /// Positive delay in milliseconds before retrying a failed filesystem token renewal.
+    /// Until the first token is obtained, the delay is capped at 5 seconds for all errors.
+    #[arg(long, default_value_t = DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS)]
     pub filesystem_security_token_renewal_backoff_ms: u64,
 
     /// Intra-file read concurrency for remote log and KV snapshot downloads.
@@ -525,10 +517,6 @@ impl Default for Config {
     }
 }
 
-fn default_filesystem_security_token_renewal_backoff_ms() -> u64 {
-    DEFAULT_FILESYSTEM_SECURITY_TOKEN_RENEWAL_BACKOFF_MS
-}
-
 impl Config {
     /// Returns true when the security protocol indicates SASL authentication
     /// should be performed. Matches Java's `SaslAuthenticationPlugin` which
@@ -817,32 +805,19 @@ mod tests {
     fn test_filesystem_security_token_renewal_backoff_config() {
         let default = Config::parse_from(["fluss"]);
         assert_eq!(default.filesystem_security_token_renewal_backoff_ms, 30_000);
-        let key = "client.filesystem.security.token.renewal.backoff";
-        let custom = Config::parse_from(["fluss", &format!("--{key}"), "2500"]);
-        assert_eq!(custom.filesystem_security_token_renewal_backoff_ms, 2500);
-        assert!(custom.validate_scanner().is_ok());
-        assert!(
-            Config {
-                filesystem_security_token_renewal_backoff_ms: 0,
-                ..Config::default()
-            }
-            .validate_scanner()
-            .is_err()
-        );
+        let mut config = Config::parse_from([
+            "fluss",
+            "--filesystem-security-token-renewal-backoff-ms",
+            "2500",
+        ]);
+        assert_eq!(config.filesystem_security_token_renewal_backoff_ms, 2500);
+        assert!(config.validate_scanner().is_ok());
 
-        let mut json = serde_json::to_value(Config::default()).unwrap();
-        json["security_sasl_password"] = "".into();
-        json.as_object_mut()
-            .unwrap()
-            .remove("filesystem_security_token_renewal_backoff_ms");
-        let restored: Config = serde_json::from_value(json.clone()).unwrap();
+        config.filesystem_security_token_renewal_backoff_ms = 0;
         assert_eq!(
-            restored.filesystem_security_token_renewal_backoff_ms,
-            30_000
+            config.validate_scanner().unwrap_err(),
+            "filesystem_security_token_renewal_backoff_ms must be > 0"
         );
-        json[key] = 2500.into();
-        let restored: Config = serde_json::from_value(json).unwrap();
-        assert_eq!(restored.filesystem_security_token_renewal_backoff_ms, 2500);
     }
 
     #[test]
