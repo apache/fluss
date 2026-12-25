@@ -20,6 +20,7 @@ set -xe
 
 DIR="$(cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd)"
 BAZEL_BUILD_FLAGS="${BAZEL_BUILD_FLAGS:--c opt}"
+export CARGO="${CARGO:-$(command -v cargo)}"
 
 # Set Bazel output base to bazel-build directory
 # This ensures all Bazel outputs are in bazel-build/.bazel-output-base
@@ -34,22 +35,21 @@ bazel() {
 }
 
 compile() {
-    bazel build ${BAZEL_BUILD_FLAGS} //:fluss_cpp
+    bazel build ${BAZEL_BUILD_FLAGS} //bindings/cpp:fluss_cpp
 }
 
 build_example() {
-    bazel build ${BAZEL_BUILD_FLAGS} //:fluss_cpp_example
+    bazel build ${BAZEL_BUILD_FLAGS} //bindings/cpp:fluss_cpp_example
 }
 
 run_example() {
     build_example
-    bazel run ${BAZEL_BUILD_FLAGS} //:fluss_cpp_example
+    bazel run ${BAZEL_BUILD_FLAGS} //bindings/cpp:fluss_cpp_example
 }
 
 clean() {
-    bazel clean
-    # Remove bazel-* symlinks (Bazel automatically creates these)
-    rm -f "$DIR"/bazel-*
+    # Also removes the bazel-* symlinks, and the output base with its read-only files
+    bazel clean --expunge
     # Also remove the bazel-build directory if it exists
     if [ -d "$DIR/bazel-build" ]; then
         rm -rf "$DIR/bazel-build"
@@ -59,13 +59,13 @@ clean() {
 
 show_outputs() {
     echo "=== Library outputs ==="
-    bazel cquery //:fluss_cpp --output=files 2>/dev/null || echo "Run 'bazel build //:fluss_cpp' first"
+    bazel cquery ${BAZEL_BUILD_FLAGS} //bindings/cpp:fluss_cpp --output=files 2>/dev/null || echo "Run 'bazel build //bindings/cpp:fluss_cpp' first"
     echo ""
     echo "=== Example binary outputs ==="
-    bazel cquery //:fluss_cpp_example --output=files 2>/dev/null || echo "Run 'bazel build //:fluss_cpp_example' first"
+    bazel cquery ${BAZEL_BUILD_FLAGS} //bindings/cpp:fluss_cpp_example --output=files 2>/dev/null || echo "Run 'bazel build //bindings/cpp:fluss_cpp_example' first"
     echo ""
     echo "=== To run the example ==="
-    echo "  bazel run //:fluss_cpp_example"
+    echo "  bazel run //bindings/cpp:fluss_cpp_example"
     echo ""
     echo "=== To find outputs manually ==="
     echo "  bazel info bazel-bin"

@@ -28,10 +28,9 @@ By default, CMake now uses `Release` when `CMAKE_BUILD_TYPE` is not specified.
 
 ```bash
 cd bindings/cpp
-bazel build //...
+bazel build --action_env=CARGO="$(command -v cargo)" //...
 ```
-`ci.sh` defaults to optimized builds via `-c opt` (override with `BAZEL_BUILD_FLAGS` if needed).
-See [ci.sh](ci.sh) for the CI build sequence.
+[ci.sh](ci.sh) wraps the common Bazel commands. It defaults to optimized builds via `-c opt` (override with `BAZEL_BUILD_FLAGS` if needed).
 
 ## Log filter pushdown
 
