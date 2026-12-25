@@ -12,11 +12,11 @@ foldhash@0.1.5						X
 gen@0.1.0	X					
 getrandom@0.4.2	X			X		
 hashbrown@0.15.5	X			X		
-hashbrown@0.16.1	X			X		
+hashbrown@0.17.1	X			X		
 heck@0.5.0	X			X		
-indexmap@2.13.1	X			X		
+indexmap@2.15.0	X			X		
 itertools@0.14.0	X			X		
-libc@0.2.184	X			X		
+libc@0.2.192	X			X		
 linux-raw-sys@0.12.1	X	X		X		
 log@0.4.35	X			X		
 multimap@0.10.1	X			X		
