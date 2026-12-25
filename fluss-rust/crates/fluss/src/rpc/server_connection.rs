@@ -2145,6 +2145,21 @@ mod tests {
         );
     }
 
+    async fn dispatch_fetch_log(
+        request: &crate::rpc::message::FetchLogRequest,
+        min_version: i32,
+        max_version: i32,
+    ) -> Vec<u8> {
+        let (conn, mut server) = duplex_conn(4096);
+        *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
+            api_key: 1015,
+            min_version,
+            max_version,
+        }]));
+        let _pending = conn.dispatch_request(request).await.unwrap();
+        server.read_message(4096).await.unwrap()
+    }
+
     #[tokio::test]
     async fn ordinary_fetch_log_preserves_projection_and_filter_across_versions() {
         use crate::proto::{
@@ -2177,14 +2192,7 @@ mod tests {
         };
         let request = crate::rpc::message::FetchLogRequest::new(body.clone());
         for (min, max) in [(0, 0), (0, 1), (1, 1)] {
-            let (conn, mut server) = duplex_conn(4096);
-            *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
-                api_key: 1015,
-                min_version: min,
-                max_version: max,
-            }]));
-            let _pending = conn.dispatch_request(&request).await.unwrap();
-            let frame = server.read_message(4096).await.unwrap();
+            let frame = dispatch_fetch_log(&request, min, max).await;
             assert_eq!(i16::from_be_bytes([frame[2], frame[3]]), max as i16);
             assert_eq!(&frame[REQUEST_HEADER_LENGTH..], body.encode_to_vec());
         }
@@ -2209,14 +2217,7 @@ mod tests {
         });
         // A retry against a newer peer must still carry the original hints.
         for version in [0, 1] {
-            let (conn, mut server) = duplex_conn(4096);
-            *conn.api_versions.lock() = Some(server_api_versions(&[PbApiVersion {
-                api_key: 1015,
-                min_version: 0,
-                max_version: version,
-            }]));
-            let _pending = conn.dispatch_request(&request).await.unwrap();
-            let frame = server.read_message(4096).await.unwrap();
+            let frame = dispatch_fetch_log(&request, 0, version).await;
             assert_eq!(i16::from_be_bytes([frame[2], frame[3]]), version as i16);
             let body = FetchLogRequest::decode(&frame[REQUEST_HEADER_LENGTH..]).unwrap();
             let table = &body.tables_req[0];

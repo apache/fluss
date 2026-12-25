@@ -18,7 +18,7 @@
 use super::ArrowReader;
 use crate::error::{Error, Result};
 use crate::metadata::{
-    DataType, DataTypes, DecimalType, RowType, TimeType, TimestampLTzType, TimestampType,
+    Column, DataType, DataTypes, DecimalType, TimeType, TimestampLTzType, TimestampType,
 };
 use crate::proto::PbVariantFieldProjection;
 use crate::row::column_vector::{TimestampColumn, TypedColumn};
@@ -31,8 +31,8 @@ use arrow::array::TimestampMillisecondBuilder;
 /// selection made with `variant_field("v", "x")`.
 #[derive(Debug, Clone)]
 pub struct ScanProjection<'a> {
-    pub(crate) column: &'a str,
-    pub(crate) field: Option<&'a str>,
+    column: &'a str,
+    field: Option<&'a str>,
     target: Option<DataType>,
 }
 
@@ -62,22 +62,38 @@ impl<'a> ScanProjection<'a> {
         }
     }
 
-    fn parse(row: &'a RowType, name: &'a str) -> Result<Self> {
-        if row.get_field_index(name).is_some() {
-            return Ok(Self::column(name));
+    fn resolve(mut self, columns: &[Column], by_name: bool) -> Result<(usize, Self)> {
+        let name = self.column;
+        if let Some(index) = columns.iter().position(|c| c.name() == name) {
+            return Ok((index, self));
         }
-        let (column, suffix) = row
-            .fields()
+        let missing = || Error::IllegalArgument {
+            message: format!("Column '{name}' not found"),
+        };
+        if !by_name
+            || !name.contains(':')
+            || !columns
+                .iter()
+                .any(|c| matches!(c.data_type(), DataType::Variant(_)))
+        {
+            return Err(missing());
+        }
+        // Exact names win. A column name can itself contain a colon.
+        let (index, suffix) = columns
             .iter()
-            .filter_map(|f| Some((f.name(), name.strip_prefix(f.name())?.strip_prefix(':')?)))
-            .max_by_key(|(column, _)| column.len())
-            .ok_or_else(|| Error::IllegalArgument {
-                message: format!("Column '{name}' not found"),
-            })?;
-        Ok(match suffix.split_once("::") {
-            Some((key, ty)) => Self::variant_field_as(column, key, cast_type(ty)?),
-            None => Self::variant_field(column, suffix),
-        })
+            .enumerate()
+            .filter_map(|(i, c)| Some((i, name.strip_prefix(c.name())?.strip_prefix(':')?)))
+            .min_by_key(|(_, suffix)| suffix.len())
+            .ok_or_else(missing)?;
+        let key = match suffix.split_once("::") {
+            Some((key, ty)) => {
+                self.target = Some(cast_type(ty)?);
+                key
+            }
+            None => suffix,
+        };
+        self.field = Some(key);
+        Ok((index, self))
     }
 }
 
@@ -113,7 +129,19 @@ pub(crate) struct ScanColumns {
 #[derive(Default)]
 struct Source {
     whole: Vec<usize>,
-    fields: Vec<(String, Vec<usize>)>,
+    fields: Vec<FieldPlan>,
+    targets: Vec<Target>,
+}
+
+struct FieldPlan {
+    name: String,
+    targets: Vec<usize>,
+}
+
+struct Target {
+    output: usize,
+    ty: DataType,
+    arrow: arrow_schema::DataType,
 }
 
 enum FieldWriter {
@@ -123,15 +151,19 @@ enum FieldWriter {
 }
 
 impl FieldWriter {
-    fn new(target: &DataType, count: usize) -> Result<Self> {
+    fn new(target: &Target, count: usize) -> Result<Self> {
         use arrow_schema::{DataType::Timestamp, TimeUnit::Nanosecond};
-        let ty = super::to_arrow_type(target)?;
-        Ok(match ty {
+        Ok(match &target.arrow {
             Timestamp(Nanosecond, _) => Self::Timestamp(
                 TimestampMillisecondBuilder::with_capacity(count),
                 Vec::with_capacity(count),
             ),
-            _ => Self::Arrow(Box::new(ColumnWriter::create(target, &ty, 0, count)?)),
+            _ => Self::Arrow(Box::new(ColumnWriter::create(
+                &target.ty,
+                &target.arrow,
+                0,
+                count,
+            )?)),
         })
     }
 
@@ -174,35 +206,41 @@ impl FieldWriter {
 // Source positions refer to the deduplicated batch; hints use table column indices.
 pub(crate) struct VariantProjection {
     sources: Vec<Source>,
-    pub output: RowType,
+    pub output: Vec<Column>,
+    repeats: Vec<(usize, usize)>,
     pub hints: Vec<PbVariantFieldProjection>,
 }
 
 impl VariantProjection {
-    pub fn parse(row: &RowType, names: &[&str]) -> Result<ScanColumns> {
-        let selections = names
-            .iter()
-            .map(|name| ScanProjection::parse(row, name))
-            .collect::<Result<Vec<_>>>()?;
-        Self::plan(row, &selections, Some(names))
+    pub fn parse(columns: &[Column], names: &[&str]) -> Result<ScanColumns> {
+        Self::plan(
+            columns,
+            names.iter().map(|name| ScanProjection::column(name)),
+            true,
+        )
     }
 
-    pub fn plan(
-        row: &RowType,
-        fields: &[ScanProjection<'_>],
-        names: Option<&[&str]>,
+    pub fn plan<'a>(
+        columns: &[Column],
+        fields: impl Iterator<Item = ScanProjection<'a>>,
+        by_name: bool,
     ) -> Result<ScanColumns> {
+        let resolved = fields
+            .map(|f| f.resolve(columns, by_name))
+            .collect::<Result<Vec<_>>>()?;
+        if resolved.iter().all(|(_, f)| f.field.is_none()) {
+            return Ok(ScanColumns {
+                indices: resolved.into_iter().map(|(idx, _)| idx).collect(),
+                variant: None,
+            });
+        }
         let mut indices = Vec::new();
         let mut sources = Vec::new();
-        let mut output = Vec::new();
-        for (i, selection) in fields.iter().enumerate() {
-            let column = selection.column;
-            let index = row
-                .get_field_index(column)
-                .ok_or_else(|| Error::IllegalArgument {
-                    message: format!("Column '{column}' not found"),
-                })?;
-            let parent = &row.fields()[index];
+        let mut output = Vec::with_capacity(resolved.len());
+        let mut repeats = Vec::new();
+        for (index, selection) in resolved {
+            let parent = &columns[index];
+            let column = parent.name();
             let pos = indices.iter().position(|&v| v == index).unwrap_or_else(|| {
                 indices.push(index);
                 sources.push(Source::default());
@@ -210,7 +248,7 @@ impl VariantProjection {
             });
             let source = &mut sources[pos];
             let Some(key) = selection.field else {
-                source.whole.push(i);
+                source.whole.push(output.len());
                 output.push(parent.clone());
                 continue;
             };
@@ -224,38 +262,50 @@ impl VariantProjection {
                 });
             }
             let target = selection.target.as_ref().map(nullable_target).transpose()?;
-            let label = match (names, &target) {
-                (Some(names), _) => names[i].to_owned(),
+            let label = match (by_name, &target) {
+                (true, _) => selection.column.to_owned(),
                 (_, Some(ty)) => format!("{column}:{key}::{ty}"),
                 _ => format!("{column}:{key}"),
             };
-            output.push(DataTypes::field(
-                label,
-                target.unwrap_or_else(DataTypes::variant),
-            ));
-            if let Some((_, positions)) = source.fields.iter_mut().find(|(k, _)| k == key) {
-                positions.push(i);
+            let ty = target.unwrap_or_else(DataTypes::variant);
+            let field = if let Some(f) = source.fields.iter_mut().find(|f| f.name == key) {
+                f
             } else {
-                source.fields.push((key.to_owned(), vec![i]));
+                source.fields.push(FieldPlan {
+                    name: key.to_owned(),
+                    targets: Vec::new(),
+                });
+                source.fields.last_mut().unwrap()
+            };
+            // Repeated outputs share the same writer even when their labels differ.
+            let targets = &mut source.targets;
+            if let Some(&slot) = field.targets.iter().find(|&&i| targets[i].ty == ty) {
+                repeats.push((output.len(), targets[slot].output));
+            } else {
+                field.targets.push(targets.len());
+                targets.push(Target {
+                    output: output.len(),
+                    arrow: super::to_arrow_type(&ty)?,
+                    ty: ty.clone(),
+                });
             }
+            output.push(Column::new(label, ty));
         }
-
-        // Asking for a whole parent suppresses all pruning hints for it.
         let hints = indices
             .iter()
             .zip(&sources)
             .filter(|(_, s)| s.whole.is_empty())
             .map(|(&index, s)| PbVariantFieldProjection {
                 column_index: Some(index as i32),
-                field_names: s.fields.iter().map(|(key, _)| key.clone()).collect(),
+                field_names: s.fields.iter().map(|f| f.name.clone()).collect(),
             })
             .collect();
-        let output = RowType::new(output);
         Ok(ScanColumns {
             indices,
             variant: Some(Self {
                 sources,
                 output,
+                repeats,
                 hints,
             }),
         })
@@ -263,55 +313,99 @@ impl VariantProjection {
 
     pub fn project(&self, batch: &ArrowReader) -> Result<ArrowReader> {
         let count = batch.row_count();
-        let ty = |i: usize| self.output.fields()[i].data_type();
-        let mut columns = Vec::with_capacity(self.output.fields().len());
+        let mut columns = vec![None; self.output.len()];
         for (source, column) in self.sources.iter().zip(batch.columns()) {
             for &i in &source.whole {
-                columns.push((i, column.clone()));
+                columns[i] = Some(column.clone());
             }
-            if source.fields.is_empty() {
-                continue;
-            }
-            let mut writers = Vec::new();
-            for (key, positions) in &source.fields {
-                let mut group = Vec::with_capacity(positions.len());
-                for &i in positions {
-                    group.push((i, FieldWriter::new(ty(i), count)?));
-                }
-                writers.push((key, group));
-            }
-            let mut row = GenericRow::new(1);
-            for j in 0..count {
-                let view = if column.is_null_at(j) {
-                    None
-                } else {
-                    let (md, value) = column.variant_buffers(j)?;
-                    Some(VariantRef::new(md, value)?)
-                };
-                for (key, group) in &mut writers {
-                    let child = match &view {
-                        Some(v) => v.field(key)?.map(|bytes| (v, bytes)),
-                        None => None,
-                    };
-                    for (i, writer) in group {
-                        let datum = match child {
-                            Some((v, bytes)) => v.project(bytes, ty(*i))?,
-                            None => Datum::Null,
-                        };
-                        row.set_field(0, datum);
-                        writer.append(&row)?;
-                    }
-                }
-            }
-            for (i, writer) in writers.into_iter().flat_map(|(_, group)| group) {
-                columns.push((i, writer.finish(ty(i))?));
+            if !source.fields.is_empty() && !source.direct(column, &mut columns)? {
+                source.extract(column, count, &mut columns)?;
             }
         }
-        columns.sort_unstable_by_key(|(i, _)| *i);
+        for &(out, first) in &self.repeats {
+            columns[out] = columns[first].clone();
+        }
         Ok(ArrowReader::projected(
-            columns.into_iter().map(|(_, c)| c).collect(),
+            columns.into_iter().map(Option::unwrap).collect(),
             count,
         ))
+    }
+}
+
+impl Source {
+    fn direct(&self, column: &TypedColumn, derived: &mut [Option<TypedColumn>]) -> Result<bool> {
+        let TypedColumn::Variant {
+            array,
+            metadata,
+            value,
+            shredded: Some(shredded),
+        } = column
+        else {
+            return Ok(false);
+        };
+        // If one cast needs reconstruction, extract all fields in the same pass.
+        if self.fields.len() != self.targets.len() {
+            return Ok(false);
+        }
+        let mut arrays = Vec::with_capacity(self.fields.len());
+        for (field, target) in self.fields.iter().zip(&self.targets) {
+            // Native timestamps still require range and precision checks.
+            let Some(scalar) = shredded.scalar(&field.name) else {
+                return Ok(false);
+            };
+            if scalar.data_type() != &target.arrow
+                || matches!(target.arrow, arrow_schema::DataType::Timestamp(..))
+            {
+                return Ok(false);
+            }
+            arrays.push(scalar);
+        }
+        if !shredded.can_project_directly(array, metadata, value)? {
+            return Ok(false);
+        }
+        for (scalar, target) in arrays.into_iter().zip(&self.targets) {
+            derived[target.output] = Some(TypedColumn::build(scalar.as_ref(), &target.ty)?);
+        }
+        Ok(true)
+    }
+
+    fn extract(
+        &self,
+        column: &TypedColumn,
+        count: usize,
+        derived: &mut [Option<TypedColumn>],
+    ) -> Result<()> {
+        let mut writers = self
+            .targets
+            .iter()
+            .map(|t| FieldWriter::new(t, count))
+            .collect::<Result<Vec<_>>>()?;
+        let mut row = GenericRow::new(1);
+        for j in 0..count {
+            let view = if column.is_null_at(j) {
+                None
+            } else {
+                let (md, value) = column.variant_buffers(j)?;
+                Some(VariantRef::new(md, value)?)
+            };
+            for field in &self.fields {
+                let child = match &view {
+                    Some(v) => v.field(&field.name)?,
+                    None => None,
+                };
+                for &slot in &field.targets {
+                    let datum = child
+                        .as_ref()
+                        .map_or(Datum::Null, |v| v.project(&self.targets[slot].ty));
+                    row.set_field(0, datum);
+                    writers[slot].append(&row)?;
+                }
+            }
+        }
+        for (target, writer) in self.targets.iter().zip(writers) {
+            derived[target.output] = Some(writer.finish(&target.ty)?);
+        }
+        Ok(())
     }
 }
 
@@ -324,19 +418,18 @@ fn cast_type(text: &str) -> Result<DataType> {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_uppercase();
-    let text = text.strip_suffix(" NOT NULL").unwrap_or(&text);
-    let (text, local) = if let Some(prefix) = text.strip_suffix(" WITH LOCAL TIME ZONE") {
-        (prefix, true)
-    } else if let Some(prefix) = text.strip_suffix(" WITHOUT TIME ZONE") {
-        if !matches!(
-            prefix.split('(').next().unwrap().trim(),
-            "TIME" | "TIMESTAMP"
-        ) {
-            return Err(invalid());
-        }
-        (prefix, false)
+    let text = text
+        .strip_suffix(" NOT NULL")
+        .or_else(|| text.strip_suffix(" NULL"))
+        .unwrap_or(&text);
+    const LOCAL: &str = " WITH LOCAL TIME ZONE";
+    const WITHOUT: &str = " WITHOUT TIME ZONE";
+    let (text, zone) = if let Some(prefix) = text.strip_suffix(LOCAL) {
+        (prefix, Some(LOCAL))
+    } else if let Some(prefix) = text.strip_suffix(WITHOUT) {
+        (prefix, Some(WITHOUT))
     } else {
-        (text, false)
+        (text, None)
     };
     let (name, args) = match text.split_once('(') {
         None => (text, Vec::new()),
@@ -349,10 +442,10 @@ fn cast_type(text: &str) -> Result<DataType> {
                 .collect::<Result<Vec<_>>>()?,
         ),
     };
-    let name = match (name, local) {
-        ("TIMESTAMP", true) => "TIMESTAMP_LTZ",
-        (_, true) => return Err(invalid()),
-        _ => name,
+    let name = match (name, zone) {
+        ("TIMESTAMP", Some(LOCAL)) => "TIMESTAMP_LTZ",
+        ("TIME" | "TIMESTAMP", Some(WITHOUT)) | (_, None) => name,
+        _ => return Err(invalid()),
     };
     Ok(match (name, args.as_slice()) {
         ("BOOLEAN", []) => DataTypes::boolean(),
@@ -383,8 +476,16 @@ fn cast_type(text: &str) -> Result<DataType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metadata::RowType;
     use arrow::array::RecordBatch;
     use std::sync::Arc;
+
+    fn columns(row: &RowType) -> Vec<Column> {
+        row.fields()
+            .iter()
+            .map(|f| Column::new(f.name(), f.data_type().clone()))
+            .collect()
+    }
 
     #[test]
     fn explicit_projection_distinguishes_literal_and_child_after_evolution() -> Result<()> {
@@ -404,23 +505,32 @@ mod tests {
         let batch = builder.build_arrow_record_batch()?;
         let field = ScanProjection::variant_field("v", "x");
         let plan = VariantProjection::plan(
-            &schema,
-            &[
+            &columns(&schema),
+            [
                 field.clone(),
                 ScanProjection::column("v:x"),
                 ScanProjection::variant_field_as("v", "x", DataTypes::string().as_non_nullable()),
                 field,
-            ],
-            None,
+            ]
+            .into_iter(),
+            false,
         )?;
         let projection = plan.variant.unwrap();
-        assert!(projection.output.fields()[2].data_type().is_nullable());
+        assert!(projection.output[2].data_type().is_nullable());
         let reader = projection.project(&ArrowReader::new(batch, Arc::new(schema))?)?;
         let row = reader.read(0);
         assert_eq!(row.get_variant(0)?.value.as_ref(), &bytes[5..]);
         assert_eq!(row.get_int(1)?, 99);
         assert_eq!(row.get_string(2)?, "0.0000000001");
-        assert_eq!(row.get_variant(3)?, row.get_variant(0)?);
+        assert_eq!(
+            row.get_variant(3)?.value.as_ptr(),
+            row.get_variant(0)?.value.as_ptr()
+        );
+        assert_eq!(
+            cast_type("TIME(3) WITHOUT TIME ZONE")?,
+            DataTypes::time_with_precision(3)
+        );
+        assert!(cast_type("INT WITHOUT TIME ZONE").is_err());
         assert_eq!(
             cast_type("timestamp(6) with local time zone")?,
             DataTypes::timestamp_ltz_with_precision(6)
@@ -459,7 +569,7 @@ mod tests {
         );
         let batch = RecordBatch::try_new(schema, vec![Arc::new(column)])?;
         let plan = VariantProjection::parse(
-            &row,
+            &columns(&row),
             &[
                 "v:x::TIMESTAMP(6)",
                 "v:x::TIMESTAMP_LTZ(9)",
@@ -517,8 +627,10 @@ mod tests {
             let value = Variant::new(&md, &bytes)?;
             builder.append(&GenericRow::from_data(vec![value]))?;
         }
-        let plan =
-            VariantProjection::parse(&schema, &["v:x::TIMESTAMP(9)", "v:x::TIMESTAMP_LTZ(9)"])?;
+        let plan = VariantProjection::parse(
+            &columns(&schema),
+            &["v:x::TIMESTAMP(9)", "v:x::TIMESTAMP_LTZ(9)"],
+        )?;
         let batch = builder.build_arrow_record_batch()?;
         let reader = plan
             .variant
@@ -553,8 +665,10 @@ mod tests {
             DataTypes::field("v:id", DataTypes::int()),
             DataTypes::field("v:obj", DataTypes::variant()),
         ]);
-        let plan =
-            VariantProjection::parse(&schema, &["v:obj:x", "v:id", "v:a", "v:obj:x::INT", "v"])?;
+        let plan = VariantProjection::parse(
+            &columns(&schema),
+            &["v:obj:x", "v:id", "v:a", "v:obj:x::INT", "v"],
+        )?;
         assert_eq!(plan.indices, [2, 1, 0]);
         let projection = plan.variant.unwrap();
         assert_eq!(
@@ -570,10 +684,11 @@ mod tests {
             "v:a.b",
             "v:a[0]",
             "v:x::DECIMAL(2,3)",
+            "v:x::INT NULL NOT NULL",
             "v:x::ROW",
         ] {
             assert!(
-                VariantProjection::parse(&schema, &[invalid]).is_err(),
+                VariantProjection::parse(&columns(&schema), &[invalid]).is_err(),
                 "{invalid}"
             );
         }

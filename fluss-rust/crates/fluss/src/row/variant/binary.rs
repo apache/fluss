@@ -223,7 +223,7 @@ pub(super) fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Resul
 
 // Arrow accepts prefixes. Fluss frames one scalar per slice. Check the
 // physical width before interpreting dates/times in a narrower host type.
-fn check_scalar_size(bytes: &[u8]) -> Result<()> {
+pub(super) fn check_scalar_size(bytes: &[u8]) -> Result<()> {
     let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
     // The low two bits select the basic type. Only primitive tags have a fixed width.
     let size = match tag {

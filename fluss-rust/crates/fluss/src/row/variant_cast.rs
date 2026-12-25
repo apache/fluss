@@ -24,12 +24,17 @@ use parquet_variant::Variant;
 mod float;
 
 /// FetchLog projections are lenient: bad conversions yield SQL NULL for this field.
-pub(crate) fn cast(value: &Variant<'_, '_>, target: &DataType) -> Datum<'static> {
+pub(crate) fn cast<'a>(value: &Variant<'_, 'a>, target: &DataType) -> Datum<'a> {
     try_cast(value, target).unwrap_or(Datum::Null)
 }
 
-fn try_cast(v: &Variant, target: &DataType) -> Option<Datum<'static>> {
-    let text = v.as_string().map(|s| s.trim_matches(|c| c <= ' '));
+fn try_cast<'a>(v: &Variant<'_, 'a>, target: &DataType) -> Option<Datum<'a>> {
+    let source = match v {
+        Variant::String(s) => Some(*s),
+        Variant::ShortString(s) => Some(s.as_str()),
+        _ => None,
+    };
+    let text = source.map(|s| s.trim_matches(|c| c <= ' '));
     let integer = || match text {
         Some(s) => s.parse::<i64>().ok(),
         None => v.as_int64(),
@@ -86,10 +91,14 @@ fn try_cast(v: &Variant, target: &DataType) -> Option<Datum<'static>> {
             Datum::Decimal(Decimal::from_big_decimal(n, ty.precision(), ty.scale()).ok()?)
         }
         DataType::Bytes(_) => match v {
-            Variant::Binary(bytes) => bytes.to_vec().into(),
-            _ => v.as_string()?.as_bytes().to_vec().into(),
+            Variant::Binary(bytes) => (*bytes).into(),
+            _ => source?.as_bytes().into(),
         },
-        DataType::String(_) => string(v)?.into(),
+        DataType::String(_) => match v {
+            Variant::String(_) | Variant::ShortString(_) => source?.into(),
+            Variant::Binary(bytes) => Datum::String(String::from_utf8_lossy(bytes)),
+            _ => string(v)?.into(),
+        },
         DataType::Date(_) => Date::new(parse_date(v.as_string()?)? as i32).into(),
         DataType::Time(ty) => {
             let t = parse_time(v.as_string()?, true)?;
@@ -116,8 +125,6 @@ fn decimal(v: &Variant) -> Option<BigDecimal> {
 fn string(v: &Variant) -> Option<String> {
     // Native dates and timestamps are handled before decoding via chrono.
     Some(match v {
-        Variant::String(_) | Variant::ShortString(_) => v.as_string()?.to_owned(),
-        Variant::Binary(bytes) => String::from_utf8_lossy(bytes).into_owned(),
         Variant::BooleanTrue | Variant::BooleanFalse => v.as_boolean()?.to_string(),
         Variant::Float(f) => float::string(*f),
         Variant::Double(f) => float::string(*f),
@@ -282,6 +289,23 @@ pub(crate) fn timestamp((seconds, nanos): (i64, i32), target: &DataType) -> Datu
 mod tests {
     use super::*;
     use crate::metadata::DataTypes;
+
+    #[test]
+    fn projection_borrows_unmodified_strings_and_bytes() {
+        use std::borrow::Cow;
+        let text = Variant::from(" x ");
+        let binary = Variant::Binary(b" x ");
+        for value in [text, binary] {
+            assert!(matches!(
+                cast(&value, &DataTypes::string()),
+                Datum::String(Cow::Borrowed(" x "))
+            ));
+            assert!(matches!(
+                cast(&value, &DataTypes::bytes()),
+                Datum::Blob(Cow::Borrowed(b" x "))
+            ));
+        }
+    }
 
     #[test]
     fn projection_numbers_follow_java_width_and_rounding() {

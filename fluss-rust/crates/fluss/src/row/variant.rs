@@ -64,52 +64,71 @@ impl<'a> VariantRef<'a> {
         Ok(Self { metadata, md, root })
     }
 
-    pub(crate) fn field(&self, name: &str) -> Result<Option<&'a [u8]>> {
+    fn lookup(&self, name: &str) -> Result<Option<&'a [u8]>> {
         match &self.root {
-            Some(obj) if obj.is_object() => {
-                let child = obj.field(&self.md, name)?;
-                if let Some(bytes) = child {
-                    visit(&self.md, bytes, &mut Action::Read)?;
-                }
-                Ok(child)
-            }
+            Some(obj) if obj.is_object() => obj.field(&self.md, name),
             _ => Ok(None),
         }
     }
 
-    pub(crate) fn project(&self, bytes: &'a [u8], target: &DataType) -> Result<Datum<'a>> {
-        if matches!(target, DataType::Variant(_)) {
-            return Ok(self.child(bytes).into());
-        }
-        if bytes[0] & 3 >= 2 {
-            return Ok(Datum::Null);
-        }
-        if let Some(parts) = binary::native_time(bytes) {
-            match target {
-                DataType::Timestamp(_) | DataType::TimestampLTz(_) => {
-                    return Ok(super::variant_cast::timestamp(parts, target));
-                }
-                DataType::Date(_) if bytes[0] == 44 => {
-                    return Ok(super::Date::new((parts.0 / 86400) as i32).into());
-                }
-                DataType::String(_) => {
-                    return Ok(super::variant_cast::temporal_string(bytes[0], parts)
-                        .map(Datum::from)
-                        .unwrap_or(Datum::Null));
-                }
-                _ => return Ok(Datum::Null),
+    pub(crate) fn field(&self, name: &str) -> Result<Option<ProjectedField<'a>>> {
+        let Some(bytes) = self.lookup(name)? else {
+            return Ok(None);
+        };
+        let scalar = if bytes.first().is_some_and(|tag| tag & 3 >= 2) {
+            visit(&self.md, bytes, &mut Action::Read)?;
+            // Containers are valid raw fields but have no scalar cast.
+            Scalar::Value(Value::Null)
+        } else {
+            binary::check_scalar_size(bytes)?;
+            match binary::native_time(bytes) {
+                Some(parts) => Scalar::Time(bytes[0], parts),
+                None => Scalar::Value(binary::decode(&self.md, bytes)?),
             }
-        }
-        Ok(super::variant_cast::cast(
-            &binary::decode(&self.md, bytes)?,
-            target,
-        ))
+        };
+        Ok(Some(ProjectedField {
+            raw: self.child(bytes),
+            scalar,
+        }))
     }
 
     fn child(&self, bytes: &'a [u8]) -> Variant<'a> {
         Variant {
             metadata: self.metadata.into(),
             value: bytes.into(),
+        }
+    }
+}
+
+pub(crate) struct ProjectedField<'a> {
+    raw: Variant<'a>,
+    scalar: Scalar<'a>,
+}
+
+enum Scalar<'a> {
+    Value(Value<'a, 'a>),
+    Time(u8, (i64, i32)),
+}
+
+impl<'a> ProjectedField<'a> {
+    pub(crate) fn project(&self, target: &DataType) -> Datum<'a> {
+        if matches!(target, DataType::Variant(_)) {
+            return self.raw.clone().into();
+        }
+        match &self.scalar {
+            Scalar::Value(value) => super::variant_cast::cast(value, target),
+            Scalar::Time(tag, parts) => match target {
+                DataType::Timestamp(_) | DataType::TimestampLTz(_) => {
+                    super::variant_cast::timestamp(*parts, target)
+                }
+                DataType::Date(_) if *tag == 44 => {
+                    super::Date::new((parts.0 / 86400) as i32).into()
+                }
+                DataType::String(_) => super::variant_cast::temporal_string(*tag, *parts)
+                    .map(Datum::from)
+                    .unwrap_or(Datum::Null),
+                _ => Datum::Null,
+            },
         }
     }
 }
@@ -163,7 +182,9 @@ impl<'a> Variant<'a> {
     /// Missing fields and non-object inputs return None. JSON null is a value.
     pub fn get_field(&self, name: &str) -> Result<Option<Variant<'_>>> {
         let view = VariantRef::new(&self.metadata, &self.value)?;
-        Ok(view.field(name)?.map(|bytes| view.child(bytes)))
+        view.lookup(name)?
+            .map(|bytes| self.child(&view.md, bytes))
+            .transpose()
     }
 
     fn child<'b>(&'b self, md: &VariantMetadata<'_>, bytes: &'b [u8]) -> Result<Variant<'b>> {

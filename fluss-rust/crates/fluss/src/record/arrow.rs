@@ -3244,7 +3244,7 @@ mod tests {
         ));
     }
 
-    fn shredded_ipc(key: &str, fallback: &[u8]) -> Result<(RowType, Bytes)> {
+    fn shredded_ipc(key: &str, fallback: Option<&[u8]>) -> Result<(RowType, Bytes)> {
         use arrow::array::{BinaryArray, Int8Array, Int32Array};
         let row = RowType::with_data_types_and_field_names(
             vec![DataTypes::variant(), DataTypes::int()],
@@ -3268,7 +3268,7 @@ mod tests {
             ),
             field(
                 "value",
-                Arc::new(BinaryArray::from(vec![None, Some(fallback)])),
+                Arc::new(BinaryArray::from(vec![None, fallback])),
                 true,
             ),
         ]);
@@ -3282,13 +3282,20 @@ mod tests {
             field("typed_value", Arc::new(typed), true),
             field(
                 "metadata",
-                Arc::new(BinaryArray::from(vec![dictionary, partial])),
+                Arc::new(BinaryArray::from(vec![
+                    dictionary,
+                    if fallback.is_some() {
+                        partial
+                    } else {
+                        dictionary
+                    },
+                ])),
                 false,
             ),
             field(
                 "value",
                 Arc::new(BinaryArray::from(vec![
-                    Some(&[2, 1, 0, 0, 2, 12, 1][..]),
+                    fallback.map(|_| &[2, 1, 0, 0, 2, 12, 1][..]),
                     None,
                 ])),
                 true,
@@ -3313,7 +3320,7 @@ mod tests {
     #[test]
     fn row_scan_defers_only_the_requested_variant() -> Result<()> {
         // The second row has both a readable id and a truncated fallback.
-        let (row, bytes) = shredded_ipc("x", &[20])?;
+        let (row, bytes) = shredded_ipc("x", Some(&[20]))?;
         let schema = to_arrow_schema(&row)?;
         let ctx = ReadContext::with_projection_pushdown(
             schema,
@@ -3336,8 +3343,8 @@ mod tests {
 
     #[test]
     fn projected_file_keeps_its_layout_when_another_batch_arrives() -> Result<()> {
-        let (row, first) = shredded_ipc("x", &[0])?;
-        let (_, second) = shredded_ipc("y", &[0])?;
+        let (row, first) = shredded_ipc("x", Some(&[0]))?;
+        let (_, second) = shredded_ipc("y", Some(&[0]))?;
         let ctx = ReadContext::with_projection_pushdown(
             to_arrow_schema(&row)?,
             Arc::new(row.project(&[0])?),
@@ -3368,9 +3375,62 @@ mod tests {
     }
 
     #[test]
+    fn projection_reuses_compatible_shredded_buffers() -> Result<()> {
+        use crate::row::column_vector::TypedColumn;
+        use arrow::array::AsArray;
+        let (row, bytes) = shredded_ipc("x", None)?;
+        let schema = crate::metadata::Schema::builder()
+            .with_row_type(&DataType::Row(row.clone()))
+            .build()?;
+        let plan =
+            crate::record::VariantProjection::parse(schema.columns(), &["v:x::TINYINT", "id"])?;
+        let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
+        let reader = ctx.row_reader(bytes.into())?;
+        let TypedColumn::Variant {
+            shredded: Some(shredded),
+            ..
+        } = &reader.columns()[0]
+        else {
+            unreachable!()
+        };
+        let scalar = shredded
+            .scalar("x")
+            .unwrap()
+            .as_primitive::<arrow::datatypes::Int8Type>();
+        let plan = plan.variant.unwrap();
+        let projected = plan.project(&reader)?;
+        let TypedColumn::TinyInt(values) = &projected.columns()[0] else {
+            unreachable!()
+        };
+        assert_eq!(values.values().as_ptr(), scalar.values().as_ptr());
+        assert_eq!(projected.read(0).get_byte(0)?, 7);
+        assert!(projected.read(1).is_null_at(0)?);
+
+        // Arrow can retain a non-null child underneath a null parent.
+        let mut columns = reader.columns().to_vec();
+        let TypedColumn::Variant { array, .. } = &mut columns[0] else {
+            unreachable!()
+        };
+        *array = StructArray::new(
+            array.fields().clone(),
+            array.columns().to_vec(),
+            Some(vec![false, true].into()),
+        );
+        let masked = plan.project(&ArrowReader::projected(columns, 2))?;
+        assert!(masked.read(0).is_null_at(0)?);
+        Ok(())
+    }
+
+    #[test]
     fn field_projection_preserves_shredded_dictionary_ids() -> Result<()> {
-        let (row, bytes) = shredded_ipc("x", &[2, 1, 2, 0, 2, 12, 42])?;
-        let plan = crate::record::VariantProjection::parse(&row, &["v:x", "id", "v:x::INT", "v"])?;
+        let (row, bytes) = shredded_ipc("x", Some(&[2, 1, 2, 0, 2, 12, 42]))?;
+        let schema = crate::metadata::Schema::builder()
+            .with_row_type(&DataType::Row(row.clone()))
+            .build()?;
+        let plan = crate::record::VariantProjection::parse(
+            schema.columns(),
+            &["v:x", "id", "v:x::INT NULL", "v"],
+        )?;
         let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
         let projected = plan
             .variant
@@ -3389,7 +3449,7 @@ mod tests {
     #[test]
     fn remote_projection_restores_shredded_variant_and_following_column() -> Result<()> {
         use arrow::array::AsArray;
-        let (row, bytes) = shredded_ipc("x", &[2, 1, 2, 0, 2, 12, 42])?;
+        let (row, bytes) = shredded_ipc("x", Some(&[2, 1, 2, 0, 2, 12, 42]))?;
         let schema = to_arrow_schema(&row)?;
         for pos in [0, 1] {
             let ctx = ReadContext::with_projection_pushdown(

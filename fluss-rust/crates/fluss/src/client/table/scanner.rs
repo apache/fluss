@@ -102,19 +102,7 @@ pub mod bindings {
             Some(ScanColumns {
                 variant: Some(plan),
                 ..
-            }) => plan
-                .output
-                .fields()
-                .iter()
-                .map(|field| {
-                    let column = Column::new(field.name(), field.data_type().clone())
-                        .with_id(field.field_id());
-                    match &field.description {
-                        Some(comment) => column.with_comment(comment),
-                        None => column,
-                    }
-                })
-                .collect(),
+            }) => plan.output.clone(),
             Some(plan) => plan.indices.iter().map(|&i| columns[i].clone()).collect(),
         }
     }
@@ -379,21 +367,20 @@ impl<'a> TableScan<'a> {
     /// Select literal columns and VARIANT fields separately, in output order.
     /// Field selections require a record-mode log scan. Use positional access
     /// when multiple selections produce the same name.
-    pub fn project_fields(mut self, fields: &[ScanProjection<'_>]) -> Result<Self> {
-        let row = self.table_info.row_type();
-        if fields.iter().all(|f| f.field.is_none()) {
-            let indices = fields
-                .iter()
-                .map(|f| {
-                    row.get_field_index(f.column)
-                        .ok_or_else(|| Error::IllegalArgument {
-                            message: format!("Column '{}' not found", f.column),
-                        })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            return self.project(&indices);
+    pub fn project_fields(self, fields: &[ScanProjection<'_>]) -> Result<Self> {
+        let plan = VariantProjection::plan(
+            self.table_info.get_schema().columns(),
+            fields.iter().cloned(),
+            false,
+        )?;
+        self.apply_projection(plan)
+    }
+
+    fn apply_projection(mut self, plan: ScanColumns) -> Result<Self> {
+        if plan.variant.is_none() {
+            return self.project(&plan.indices);
         }
-        self.projected_fields = Some(VariantProjection::plan(row, fields, None)?);
+        self.projected_fields = Some(plan);
         Ok(self)
     }
 
@@ -464,41 +451,24 @@ impl<'a> TableScan<'a> {
     ///     # Ok(())
     /// # }
     /// ```
-    pub fn project_by_name(mut self, column_names: &[&str]) -> Result<Self> {
+    pub fn project_by_name(self, column_names: &[&str]) -> Result<Self> {
         if column_names.is_empty() {
             return Err(Error::IllegalArgument {
                 message: "Column names cannot be empty".to_string(),
             });
         }
-        let row_type = self.table_info.row_type();
-        let mut indices = Vec::new();
-
-        for name in column_names {
-            let Some(idx) = row_type.get_field_index(name) else {
-                if !name.contains(':')
-                    || !row_type
-                        .field_types()
-                        .any(|ty| matches!(ty, crate::metadata::DataType::Variant(_)))
-                {
+        let plan = VariantProjection::parse(self.table_info.get_schema().columns(), column_names)?;
+        if plan.variant.is_none() {
+            let mut seen = HashSet::with_capacity(column_names.len());
+            for &name in column_names {
+                if !seen.insert(name) {
                     return Err(Error::IllegalArgument {
-                        message: format!("Column '{name}' not found"),
+                        message: format!("Duplicate column name: '{name}'"),
                     });
                 }
-                self.projected_fields = Some(VariantProjection::parse(row_type, column_names)?);
-                return Ok(self);
-            };
-            indices.push(idx);
-        }
-
-        let mut seen = HashSet::with_capacity(column_names.len());
-        for &name in column_names {
-            if !seen.insert(name) {
-                return Err(Error::IllegalArgument {
-                    message: format!("Duplicate column name: '{name}'"),
-                });
             }
         }
-        self.project(&indices)
+        self.apply_projection(plan)
     }
 
     /// Creates a record-mode log scanner, polled for individual [`ScanRecord`]s.
