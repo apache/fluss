@@ -65,6 +65,7 @@ pub struct NifConfig {
     pub writer_dynamic_batch_size_min: Option<i32>,
     pub writer_dynamic_create_partition_enabled: Option<bool>,
     pub writer_enable_idempotence: Option<bool>,
+    pub writer_recover_on_out_of_order_sequence: Option<bool>,
     pub writer_max_inflight_requests_per_bucket: Option<u64>,
     pub writer_request_max_size: Option<i32>,
     pub writer_retries: Option<i32>,
@@ -160,6 +161,9 @@ impl NifConfig {
         if let Some(enabled) = self.writer_enable_idempotence {
             config.writer_enable_idempotence = enabled;
         }
+        if let Some(enabled) = self.writer_recover_on_out_of_order_sequence {
+            config.writer_recover_on_out_of_order_sequence = enabled;
+        }
         if let Some(requests_limit) = self.writer_max_inflight_requests_per_bucket {
             config.writer_max_inflight_requests_per_bucket = requests_limit as usize;
         }
@@ -241,6 +245,7 @@ mod tests {
             writer_dynamic_batch_size_min: None,
             writer_dynamic_create_partition_enabled: None,
             writer_enable_idempotence: None,
+            writer_recover_on_out_of_order_sequence: None,
             writer_max_inflight_requests_per_bucket: None,
             writer_request_max_size: None,
             writer_retries: None,
@@ -256,6 +261,18 @@ mod tests {
             config.writer_dynamic_create_partition_enabled = enabled;
             assert_eq!(
                 config.into_core().writer_dynamic_create_partition_enabled,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn writer_recover_on_out_of_order_sequence_is_preserved_in_core_config() {
+        for (enabled, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let mut config = default_config();
+            config.writer_recover_on_out_of_order_sequence = enabled;
+            assert_eq!(
+                config.into_core().writer_recover_on_out_of_order_sequence,
                 expected
             );
         }

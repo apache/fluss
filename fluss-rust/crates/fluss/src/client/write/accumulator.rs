@@ -28,7 +28,7 @@ use crate::error::{Error, FlussError, Result};
 use crate::metadata::{
     PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TableInfo, TableOrPartition, TablePath,
 };
-use crate::record::{ArrowBatchConfig, NO_BATCH_SEQUENCE, NO_WRITER_ID};
+use crate::record::{ArrowBatchConfig, NO_BATCH_SEQUENCE};
 use crate::util::current_time_ms;
 use crate::{BucketId, PartitionId, TableId};
 use dashmap::DashMap;
@@ -195,6 +195,16 @@ impl Drop for MemoryPermit {
 // Type alias to simplify complex nested types
 type BucketBatches = Vec<(BucketId, Arc<Mutex<VecDeque<WriteBatch>>>)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DequeuedBatchAbortPolicy {
+    /// Aborting a sequenced batch for a dropped/recreated table instance blocks
+    /// future writer ID recovery (matching Java `RecordAccumulator.abortBatch`).
+    BlockWriterIdRecovery,
+    /// Aborting a retried batch targeting a recreated partition only releases the
+    /// old partition's in-flight slot; no RPC was sent to the new partition.
+    PreserveWriterIdRecovery,
+}
+
 #[allow(dead_code)]
 pub struct RecordAccumulator {
     config: Config,
@@ -221,6 +231,9 @@ pub struct RecordAccumulator {
     /// from `throttle_expiry_ms` so that a short retry backoff can never shorten a
     /// server-driven backpressure throttle, nor the other way round.
     retry_backoff_expiry_ms: DashMap<TableBucket, i64>,
+    /// Fatal writer error recorded by the sender when idempotent recovery can no
+    /// longer guarantee ordering or exactly-once delivery.
+    fatal_error: Mutex<Option<broadcast::Error>>,
 }
 
 impl RecordAccumulator {
@@ -249,7 +262,31 @@ impl RecordAccumulator {
             throttle_expiry_ms: Default::default(),
             max_throttle_ms,
             retry_backoff_expiry_ms: Default::default(),
+            fatal_error: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn record_fatal_error(&self, error: broadcast::Error) -> bool {
+        let mut guard = self.fatal_error.lock();
+        if guard.is_none() {
+            *guard = Some(error);
+            drop(guard);
+            // Publish the cause before closing appends and waking blocked producers.
+            self.closed.store(true, Ordering::Release);
+            self.memory_limiter.close();
+            self.wakeup_sender();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn fatal_error(&self) -> Option<broadcast::Error> {
+        self.fatal_error.lock().clone()
+    }
+
+    pub(crate) fn has_fatal_error(&self) -> bool {
+        self.fatal_error.lock().is_some()
     }
 
     /// Total writer buffer memory in bytes (constant).
@@ -382,6 +419,9 @@ impl RecordAccumulator {
         table_info: &TableInfo,
         cluster: &Cluster,
     ) -> Result<i32> {
+        if let Some(fatal) = self.fatal_error() {
+            return Err(fatal.into_client_error());
+        }
         let cached = self
             .write_batches
             .get(physical_table_path)
@@ -512,6 +552,9 @@ impl RecordAccumulator {
         cluster: &Cluster,
         abort_if_batch_full: bool,
     ) -> Result<RecordAppendResult> {
+        if let Some(fatal) = self.fatal_error() {
+            return Err(fatal.into_client_error());
+        }
         let physical_table_path = &record.physical_table_path;
         let (dq, routing, compression_ratio_estimator, dynamic_target) = {
             let Some(mut binding) = self.write_batches.get_mut(physical_table_path) else {
@@ -536,6 +579,11 @@ impl RecordAccumulator {
         };
 
         let mut dq_guard = dq.lock();
+        // Recheck under the deque lock so any batch accepted before a fatal error is
+        // guaranteed to be observed by `abort_batches` when it locks the same deque.
+        if let Some(fatal) = self.fatal_error() {
+            return Err(fatal.into_client_error());
+        }
         // Under the deque lock, so `resolve_routing` sees every batch built with an older count.
         if routing.current() != bucket_count {
             return Ok(RecordAppendResult::routing_changed());
@@ -557,12 +605,24 @@ impl RecordAccumulator {
         let batch_size = dynamic_target.unwrap_or(self.config.writer_batch_size as usize);
         let record_size = record.estimated_record_size();
         let alloc_size = batch_size.max(record_size);
-        let permit = self
+        let permit = match self
             .memory_limiter
-            .acquire_within(alloc_size, record.submit_deadline)?;
+            .acquire_within(alloc_size, record.submit_deadline)
+        {
+            Ok(permit) => permit,
+            Err(e) => {
+                if let Some(fatal) = self.fatal_error() {
+                    return Err(fatal.into_client_error());
+                }
+                return Err(e);
+            }
+        };
 
         // Re-acquire dq lock after memory is available
         let mut dq_guard = dq.lock();
+        if let Some(fatal) = self.fatal_error() {
+            return Err(fatal.into_client_error());
+        }
         if routing.current() != bucket_count {
             return Ok(RecordAppendResult::routing_changed());
         }
@@ -700,7 +760,7 @@ impl RecordAccumulator {
         }
 
         for (bucket_id, batch) in std::mem::take(&mut entry.bucket_batches) {
-            let batch_guard = batch.lock();
+            let mut batch_guard = batch.lock();
             if batch_guard.is_empty() {
                 continue;
             }
@@ -735,8 +795,38 @@ impl RecordAccumulator {
                     ready_nodes,
                     next_delay,
                 );
+            } else if batch.table_id() < table_bucket.table_id() {
+                // A recreated table may have fewer buckets. A removed bucket will
+                // never have a leader, so drain cannot retire its old batches.
+                drop(batch_guard);
+                self.fail_dropped_table_batches_for_partition(
+                    physical_table_path,
+                    table_bucket.table_id(),
+                );
             } else {
-                unknown_leader_tables.insert(Arc::clone(physical_table_path));
+                // A retry can arrive after the new partition's layout was resolved.
+                // If it has fewer buckets, drain will never visit the removed ones.
+                let stale_count = batch_guard
+                    .iter()
+                    .take_while(|batch| {
+                        batch.table_id() == table_bucket.table_id()
+                            && Self::sequence_partition_order(batch, &table_bucket).is_lt()
+                    })
+                    .count();
+                if stale_count == 0 {
+                    unknown_leader_tables.insert(Arc::clone(physical_table_path));
+                    continue;
+                }
+                let dropped = batch_guard.drain(..stale_count).collect();
+                if !batch_guard.is_empty() {
+                    next_delay = 0;
+                }
+                drop(batch_guard);
+                self.fail_dropped_partition_batches(
+                    physical_table_path,
+                    table_bucket.partition_id(),
+                    dropped,
+                );
             }
         }
         Ok(next_delay)
@@ -758,7 +848,7 @@ impl RecordAccumulator {
         }
         // Read after `resolve`, so a deque created later only holds batches with the new count,
         // and a recreated table's records were routed after its bucket key was set.
-        let (deques, has_bucket_key): (BucketBatches, bool) =
+        let (deques, has_bucket_key, partition_id): (BucketBatches, bool, Option<PartitionId>) =
             match self.write_batches.get(physical_table_path) {
                 Some(context) => (
                     context
@@ -767,6 +857,7 @@ impl RecordAccumulator {
                         .map(|(bucket_id, dq)| (*bucket_id, Arc::clone(dq)))
                         .collect(),
                     context.has_bucket_key,
+                    context.partition_id,
                 ),
                 None => return,
             };
@@ -779,15 +870,22 @@ impl RecordAccumulator {
                 *bucket_id >= bucket_count && dq.lock().iter().any(routed_with_provisional)
             });
         let mut failed = Vec::new();
+        let mut dropped_partition_batches = Vec::new();
         for (_, dq) in &deques {
             let mut dq = dq.lock();
             if fail {
                 let mut kept = VecDeque::with_capacity(dq.len());
                 while let Some(batch) = dq.pop_front() {
-                    if routed_with_provisional(&batch) {
-                        failed.push(batch);
-                    } else {
+                    if !routed_with_provisional(&batch) {
                         kept.push_back(batch);
+                    } else if batch.has_batch_sequence()
+                        && batch.sequence_partition_id() < partition_id
+                    {
+                        // A retry belongs to the old partition even when its bucket count
+                        // changed. Only fresh records can be submitted with the new layout.
+                        dropped_partition_batches.push(batch);
+                    } else {
+                        failed.push(batch);
                     }
                 }
                 *dq = kept;
@@ -799,6 +897,11 @@ impl RecordAccumulator {
                 }
             }
         }
+        self.fail_dropped_partition_batches(
+            physical_table_path,
+            partition_id,
+            dropped_partition_batches,
+        );
         if failed.is_empty() {
             return;
         }
@@ -891,7 +994,9 @@ impl RecordAccumulator {
         if !self.idempotence_manager.is_enabled() {
             return false;
         }
-        if !self.idempotence_manager.is_writer_id_valid() {
+        if !self.idempotence_manager.is_writer_id_valid()
+            || self.idempotence_manager.is_recovering_writer_id()
+        {
             return true;
         }
 
@@ -965,8 +1070,7 @@ impl RecordAccumulator {
     }
 
     /// Drops every pending retry backoff so re-enqueued batches are immediately
-    /// drainable again. Tests use this to reach a re-enqueued batch without
-    /// waiting out the backoff, mirroring `update_throttle(bucket, 0.0)`.
+    /// drainable again in tests.
     #[cfg(test)]
     pub(crate) fn clear_retry_backoff(&self) {
         self.retry_backoff_expiry_ms.clear();
@@ -1047,9 +1151,18 @@ impl RecordAccumulator {
                         (
                             batch.table_id(),
                             Self::sequence_partition_order(batch, &table_bucket),
+                            batch.has_batch_sequence()
+                                && batch
+                                    .sequenced_bucket()
+                                    .is_some_and(|sequenced| sequenced != &table_bucket),
                         )
                     });
-                    if let Some((head_table_id, head_partition_order)) = head {
+                    if let Some((
+                        head_table_id,
+                        head_partition_order,
+                        head_sequenced_for_other_bucket,
+                    )) = head
+                    {
                         if head_table_id < table_bucket.table_id() {
                             // Table ids only ever grow, so a lower one means these belong to
                             // a dropped table. Take every consecutive stale head batch in one
@@ -1075,11 +1188,17 @@ impl RecordAccumulator {
                                 break;
                             }
                             continue;
-                        } else if head_partition_order.is_lt() {
+                        } else if head_partition_order.is_lt() || head_sequenced_for_other_bucket {
                             // A re-created partition starts its sequences over, so resending these
                             // could be deduplicated against its new batches and silently lost.
                             while batch_lock.front().is_some_and(|batch| {
-                                Self::sequence_partition_order(batch, &table_bucket).is_lt()
+                                let order = Self::sequence_partition_order(batch, &table_bucket);
+                                order.is_lt()
+                                    || (!order.is_gt()
+                                        && batch.has_batch_sequence()
+                                        && batch
+                                            .sequenced_bucket()
+                                            .is_some_and(|sequenced| sequenced != &table_bucket))
                             }) {
                                 dropped_partition_batches.push(batch_lock.pop_front().unwrap());
                             }
@@ -1105,6 +1224,23 @@ impl RecordAccumulator {
                                 continue;
                             }
 
+                            if self.idempotence_manager.is_enabled() {
+                                let first_batch_mut = batch_lock.front_mut().unwrap();
+                                if !first_batch_mut.has_batch_sequence() {
+                                    if !self
+                                        .idempotence_manager
+                                        .try_assign_sequence(first_batch_mut, &table_bucket)
+                                    {
+                                        if current_index == start {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                } else {
+                                    self.sync_adjusted_writer_state(&table_bucket, first_batch_mut);
+                                }
+                            }
+
                             maybe_batch = Some(batch_lock.pop_front().unwrap());
                         }
                     }
@@ -1114,32 +1250,9 @@ impl RecordAccumulator {
                 self.fail_stale_batches(table_path, &table_bucket, stale_batches);
                 self.fail_dropped_partition_batches(
                     table_path,
-                    &table_bucket,
+                    table_bucket.partition_id(),
                     dropped_partition_batches,
                 );
-
-                if let Some(ref mut batch) = maybe_batch {
-                    // Assign writer state to fresh batches (matching Java's drain loop)
-                    let writer_id = if self.idempotence_manager.is_enabled() {
-                        self.idempotence_manager.writer_id()
-                    } else {
-                        NO_WRITER_ID
-                    };
-                    if writer_id != NO_WRITER_ID && !batch.has_batch_sequence() {
-                        self.idempotence_manager
-                            .maybe_update_writer_id(&table_bucket);
-                        let seq = self
-                            .idempotence_manager
-                            .next_sequence_and_increment(&table_bucket);
-                        batch.set_writer_state(writer_id, seq);
-                        batch.set_sequence_partition_id(table_bucket.partition_id());
-                        self.idempotence_manager.add_in_flight_batch(
-                            &table_bucket,
-                            seq,
-                            batch.batch_id(),
-                        );
-                    }
-                }
 
                 if let Some(mut batch) = maybe_batch {
                     // A drained batch must not accept new records when re-enqueued for retry.
@@ -1206,30 +1319,61 @@ impl RecordAccumulator {
             .map(|est| est.current())
     }
 
-    pub fn re_enqueue(&self, mut ready_write_batch: ReadyWriteBatch) {
-        ready_write_batch.write_batch.re_enqueued();
+    #[cfg(feature = "integration_tests")]
+    pub(crate) fn writer_id(&self) -> Option<i64> {
+        let id = self.idempotence_manager.writer_id();
+        (id != crate::record::NO_WRITER_ID).then_some(id)
+    }
 
-        // Sync WriteBatch sequence with IdempotenceManager's adjusted sequence.
-        // When handle_failed_batch adjusts InFlightBatch sequences (after a prior
-        // batch fails), the WriteBatch is not updated (unlike Java which calls
-        // resetWriterState on the actual batch). We must sync here so that:
-        // 1. should_stop_drain_batches_for_bucket comparisons work correctly
-        // 2. build() produces bytes with the correct (adjusted) sequence
-        if self.idempotence_manager.is_enabled()
-            && ready_write_batch.write_batch.has_batch_sequence()
-        {
-            if let Some(adjusted_seq) = self.idempotence_manager.get_adjusted_sequence(
-                &ready_write_batch.table_bucket,
-                ready_write_batch.write_batch.batch_id(),
-            ) {
-                if adjusted_seq != ready_write_batch.write_batch.batch_sequence() {
-                    let writer_id = ready_write_batch.write_batch.writer_id();
-                    ready_write_batch
-                        .write_batch
-                        .set_writer_state(writer_id, adjusted_seq);
-                }
+    /// Syncs a sequenced `WriteBatch`'s `(writer_id, batch_sequence)` with
+    /// `IdempotenceManager` after sequence adjustments or writer ID recovery.
+    pub(crate) fn sync_adjusted_writer_state(
+        &self,
+        table_bucket: &TableBucket,
+        batch: &mut WriteBatch,
+    ) {
+        self.sync_writer_state(table_bucket, batch, false);
+    }
+
+    /// Syncs a sequenced `WriteBatch` right before encoding and clears any reset
+    /// marker so rejections on the new attempt are not treated as stale.
+    pub(crate) fn sync_writer_state_for_send(
+        &self,
+        table_bucket: &TableBucket,
+        batch: &mut WriteBatch,
+    ) {
+        self.sync_writer_state(table_bucket, batch, true);
+    }
+
+    fn sync_writer_state(
+        &self,
+        table_bucket: &TableBucket,
+        batch: &mut WriteBatch,
+        consume_reset_marker: bool,
+    ) {
+        if !self.idempotence_manager.is_enabled() || !batch.has_batch_sequence() {
+            return;
+        }
+        let adjusted = if consume_reset_marker {
+            self.idempotence_manager
+                .sync_writer_state_for_send(table_bucket, batch.batch_id())
+        } else {
+            self.idempotence_manager
+                .get_adjusted_writer_state(table_bucket, batch.batch_id())
+        };
+        if let Some((writer_id, adjusted_seq)) = adjusted {
+            if writer_id != batch.writer_id() || adjusted_seq != batch.batch_sequence() {
+                batch.set_writer_state(writer_id, adjusted_seq);
             }
         }
+    }
+
+    pub fn re_enqueue(&self, mut ready_write_batch: ReadyWriteBatch) {
+        ready_write_batch.write_batch.re_enqueued();
+        self.sync_adjusted_writer_state(
+            &ready_write_batch.table_bucket,
+            &mut ready_write_batch.write_batch,
+        );
 
         let dq = self.get_or_create_deque(&ready_write_batch);
         let mut dq_guard = dq.lock();
@@ -1276,11 +1420,26 @@ impl RecordAccumulator {
             return;
         }
 
-        // Keep retries ordered ahead of batches that have never been sent.
-        let batch_seq = ready_write_batch.write_batch.batch_sequence();
+        // Compare using a consistent snapshot of in-flight sequences so retries
+        // whose sequences were adjusted stay ordered ahead of unsent batches.
+        let sequences = self
+            .idempotence_manager
+            .in_flight_sequences(&ready_write_batch.table_bucket);
+        let batch_seq = sequences
+            .get(&ready_write_batch.write_batch.batch_id())
+            .copied()
+            .unwrap_or_else(|| ready_write_batch.write_batch.batch_sequence());
         let mut insert_pos = dq.len();
         for (i, existing) in dq.iter().enumerate() {
-            if !existing.has_batch_sequence() || existing.batch_sequence() > batch_seq {
+            if !existing.has_batch_sequence() {
+                insert_pos = i;
+                break;
+            }
+            let existing_seq = sequences
+                .get(&existing.batch_id())
+                .copied()
+                .unwrap_or_else(|| existing.batch_sequence());
+            if existing_seq > batch_seq {
                 insert_pos = i;
                 break;
             }
@@ -1341,6 +1500,10 @@ impl RecordAccumulator {
             for deque in entry.value_mut().batches.values_mut() {
                 let mut dq = deque.lock();
                 while let Some(batch) = dq.pop_front() {
+                    if self.idempotence_manager.recovery_enabled() && batch.has_batch_sequence() {
+                        self.idempotence_manager
+                            .prevent_writer_id_recovery_for_batch(&batch, "aborted queued batch");
+                    }
                     batch.complete(Err(error.clone()));
                 }
             }
@@ -1418,8 +1581,8 @@ impl RecordAccumulator {
         }
     }
 
-    /// Fails the queued batches of `physical_table_path` appended to a table that was dropped
-    /// before table `table_id` was created under the same path. Table ids only ever grow.
+    /// Fails pending writes for older table instances at this physical path.
+    /// A path can also refer to a non-partitioned table.
     pub fn fail_dropped_table_batches_for_partition(
         &self,
         physical_table_path: &PhysicalTablePath,
@@ -1432,7 +1595,7 @@ impl RecordAccumulator {
             broadcast::Error::WriteFailed {
                 code: FlussError::TableNotExist.code(),
                 message: format!(
-                    "Table {table_path} now resolves to table_id={table_id}, so this write to a dropped table instance was not sent."
+                    "Table {table_path} now resolves to table_id={table_id}, so this write to a dropped table instance will not be retried."
                 ),
             },
         );
@@ -1487,6 +1650,10 @@ impl RecordAccumulator {
                 // Outside the deque lock, as the Java accumulator does, so waking
                 // a writer never runs under it.
                 for batch in stale {
+                    if self.idempotence_manager.recovery_enabled() && batch.has_batch_sequence() {
+                        self.idempotence_manager
+                            .prevent_writer_id_recovery_for_batch(&batch, "failed queued batch");
+                    }
                     completed_batch_ids.push(batch.batch_id());
                     batch.complete(Err(error.clone()));
                     self.release_idempotence_slot(&batch);
@@ -1524,13 +1691,17 @@ impl RecordAccumulator {
         let error = broadcast::Error::WriteFailed {
             code: FlussError::TableNotExist.code(),
             message: format!(
-                "Table {} now resolves to table_id={}, so this write to table_id={} was not sent.",
+                "Table {} now resolves to table_id={}. The pending write to the previous table instance (table_id={}) will not be retried.",
                 table_path.as_ref(),
                 table_bucket.table_id(),
                 stale_table_id
             ),
         };
-        self.fail_dequeued_batches(stale_batches, error);
+        self.fail_dequeued_batches(
+            stale_batches,
+            error,
+            DequeuedBatchAbortPolicy::BlockWriterIdRecovery,
+        );
     }
 
     /// Orders the partition a retried batch was sequenced in against the one `table_bucket`
@@ -1553,7 +1724,7 @@ impl RecordAccumulator {
     fn fail_dropped_partition_batches(
         &self,
         table_path: &Arc<PhysicalTablePath>,
-        table_bucket: &TableBucket,
+        partition_id: Option<PartitionId>,
         batches: Vec<WriteBatch>,
     ) {
         let Some(dropped_partition_id) = batches.first().map(|batch| batch.sequence_partition_id())
@@ -1564,7 +1735,7 @@ impl RecordAccumulator {
             "Partition {} was dropped and re-created. Old id: {:?}, new id: {:?}. Failing {} retried batches sent to the old partition.",
             table_path.as_ref(),
             dropped_partition_id,
-            table_bucket.partition_id(),
+            partition_id,
             batches.len()
         );
         let error = broadcast::Error::WriteFailed {
@@ -1572,17 +1743,33 @@ impl RecordAccumulator {
             message: format!(
                 "Partition {} now resolves to partition_id={:?}, so this retried write to partition_id={:?} was not sent again.",
                 table_path.as_ref(),
-                table_bucket.partition_id(),
+                partition_id,
                 dropped_partition_id
             ),
         };
-        self.fail_dequeued_batches(batches, error);
+        self.fail_dequeued_batches(
+            batches,
+            error,
+            DequeuedBatchAbortPolicy::PreserveWriterIdRecovery,
+        );
     }
 
-    /// Fails batches that `drain` took out of their queue.
-    fn fail_dequeued_batches(&self, batches: Vec<WriteBatch>, error: broadcast::Error) {
+    /// Fails batches detached from their queue. Call outside the deque lock.
+    fn fail_dequeued_batches(
+        &self,
+        batches: Vec<WriteBatch>,
+        error: broadcast::Error,
+        abort_policy: DequeuedBatchAbortPolicy,
+    ) {
         for batch in batches {
             if batch.complete(Err(error.clone())) {
+                if abort_policy == DequeuedBatchAbortPolicy::BlockWriterIdRecovery
+                    && self.idempotence_manager.recovery_enabled()
+                    && batch.has_batch_sequence()
+                {
+                    self.idempotence_manager
+                        .prevent_writer_id_recovery_for_batch(&batch, "aborted stale table batch");
+                }
                 self.release_idempotence_slot(&batch);
                 self.incomplete_batches.write().remove(&batch.batch_id());
             }
@@ -3444,9 +3631,32 @@ mod tests {
         Ok(())
     }
 
+    fn recovery_accumulator() -> (RecordAccumulator, Arc<IdempotenceManager>) {
+        let manager = Arc::new(IdempotenceManager::new_with_recovery(true, 5, true));
+        manager.set_writer_id(100);
+        let accumulator = RecordAccumulator::new(
+            Config {
+                writer_recover_on_out_of_order_sequence: true,
+                ..Config::default()
+            },
+            Arc::clone(&manager),
+        );
+        (accumulator, manager)
+    }
+
     #[test]
     fn a_recreated_partition_fails_keyed_batches_routed_with_the_old_count() -> Result<()> {
         let accumulator = RecordAccumulator::new(Config::default(), disabled_idempotence());
+        check_local_routing_failure(&accumulator)
+    }
+
+    #[test]
+    fn local_routing_failure_keeps_the_writer_usable_with_recovery_enabled() -> Result<()> {
+        let (accumulator, _) = recovery_accumulator();
+        check_local_routing_failure(&accumulator)
+    }
+
+    fn check_local_routing_failure(accumulator: &RecordAccumulator) -> Result<()> {
         let (table_info, partition_path) = partitioned_table(8, true);
         let dropped = partitioned_cluster_with_id(&table_info, &partition_path, 10, Some(4));
         let recreated = partitioned_cluster_with_id(&table_info, &partition_path, 11, Some(8));
@@ -3459,13 +3669,95 @@ mod tests {
         accumulator.ready(&dropped)?;
 
         accumulator.ready(&recreated)?;
-        assert!(matches!(
-            handle.wait().now_or_never().expect("failed by ready"),
-            Ok(Err(broadcast::Error::WriteFailed { code: 74, .. }))
-        ));
+        let result = handle.wait().now_or_never().expect("failed by ready")?;
+        assert_eq!(
+            handle.result(result).unwrap_err().api_error(),
+            Some(FlussError::InvalidBucketRouting)
+        );
+        assert!(!accumulator.has_fatal_error());
+        assert!(!accumulator.has_incomplete());
         assert_eq!(
             accumulator.routing_bucket_count(&partition_path, &record.table_info, &recreated)?,
             8
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn replay_to_recreated_keyed_partition_with_a_new_bucket_count() -> Result<()> {
+        check_replay_after_partition_recreation(8, false)
+    }
+
+    #[test]
+    fn late_replay_fails_when_the_recreated_partition_has_fewer_buckets() -> Result<()> {
+        check_replay_after_partition_recreation(1, true)
+    }
+
+    fn check_replay_after_partition_recreation(
+        new_bucket_count: i32,
+        resolve_before_rejection: bool,
+    ) -> Result<()> {
+        let (accumulator, manager) = recovery_accumulator();
+        let (table_info, path) = partitioned_table(8, true);
+        let original = partitioned_cluster_with_id(&table_info, &path, 10, Some(4));
+        let recreated = partitioned_cluster_with_id(&table_info, &path, 11, Some(new_bucket_count));
+        let nodes = HashSet::from([original.get_tablet_server(1).unwrap().clone()]);
+        let row = partition_row();
+        let record = WriteRecord::for_append(table_info, path, 1, &row);
+        let enqueue = || -> Result<_> {
+            let handle = accumulator
+                .append(&record, 1, &original, false)?
+                .result_handle
+                .unwrap();
+            accumulator.ready(&original)?;
+            let mut drained = accumulator.drain(Arc::clone(&original), &nodes, 1024 * 1024)?;
+            Ok((drained.remove(&1).unwrap().pop().unwrap(), handle))
+        };
+        let (first, _) = enqueue()?;
+        manager.handle_completed_batch(&first.table_bucket, first.write_batch.batch_id(), 100);
+        first.write_batch.complete(Ok(()));
+        accumulator.remove_incomplete_batches(first.write_batch.batch_id());
+        let (replay, handle) = enqueue()?;
+        if resolve_before_rejection {
+            accumulator.ready(&recreated)?;
+            assert_eq!(
+                accumulator.routing_bucket_count(
+                    &record.physical_table_path,
+                    &record.table_info,
+                    &recreated
+                )?,
+                new_bucket_count
+            );
+        }
+        assert!(manager.request_writer_id_recovery(
+            &replay.table_bucket,
+            &replay.write_batch,
+            FlussError::OutOfOrderSequenceException,
+            "expired".into()
+        ));
+        let old_bucket = replay.table_bucket.clone();
+        accumulator.re_enqueue(replay);
+        manager.complete_writer_id_recovery(101).unwrap();
+
+        let ready = accumulator.ready(&recreated)?;
+        assert!(ready.unknown_leader_tables.is_empty());
+        assert!(
+            accumulator
+                .drain(recreated, &nodes, 1024 * 1024)?
+                .is_empty()
+        );
+        let result = handle
+            .wait()
+            .now_or_never()
+            .expect("replay must have completed")?;
+        assert_eq!(manager.in_flight_count(&old_bucket), 0);
+        assert!(!accumulator.has_incomplete());
+        assert!(!accumulator.has_fatal_error());
+        let err = handle.result(result).unwrap_err();
+        assert_eq!(
+            err.api_error(),
+            Some(FlussError::PartitionNotExists),
+            "{err}"
         );
         Ok(())
     }

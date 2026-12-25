@@ -18,10 +18,12 @@
 use crate::client::broadcast::{BatchWriteResult, BroadcastOnce};
 use crate::client::{Record, ResultHandle, WriteRecord};
 use crate::error::{Error, Result};
-use crate::metadata::{KvFormat, PhysicalTablePath};
+use crate::metadata::{KvFormat, PhysicalTablePath, TableBucket};
 use crate::record::kv::KvRecordBatchBuilder;
-use crate::record::{ArrowBatchConfig, MemoryLogRecordsArrowBuilder};
-use crate::record::{NO_BATCH_SEQUENCE, NO_WRITER_ID};
+use crate::record::{
+    ArrowBatchConfig, MemoryLogRecordsArrowBuilder, NO_BATCH_SEQUENCE, NO_WRITER_ID,
+    rewrite_log_batch_writer_state,
+};
 use crate::{PartitionId, TableId};
 use bytes::Bytes;
 use std::cmp::max;
@@ -39,9 +41,14 @@ pub struct InnerWriteBatch {
     drained_ms: i64,
     batch_sequence: i32,
     writer_id: i64,
-    /// The partition the batch sequence was assigned in, `None` for a non-partitioned table.
-    sequence_partition_id: Option<PartitionId>,
+    /// The bucket whose idempotence state assigned this batch's current sequence.
+    sequenced_bucket: Option<TableBucket>,
     last_acked_sequence_at_send: i32,
+    /// Set once any send attempt for this batch may have been appended on the server.
+    /// Scoped to this batch (unlike `IdempotenceState::writer_id_recovery_blocked`, which
+    /// persists for the writer's lifetime once an RPC may still arrive later) so this batch
+    /// can never trigger writer ID recovery or have its sequence reclaimed.
+    delivery_uncertain: AtomicBool,
     /// The bucket count the bucket id was computed with, or 0 before routing sets it.
     routing_bucket_count: i32,
 }
@@ -64,8 +71,9 @@ impl InnerWriteBatch {
             drained_ms: -1,
             batch_sequence: NO_BATCH_SEQUENCE,
             writer_id: NO_WRITER_ID,
-            sequence_partition_id: None,
+            sequenced_bucket: None,
             last_acked_sequence_at_send: -1,
+            delivery_uncertain: AtomicBool::new(false),
             routing_bucket_count: 0,
         }
     }
@@ -262,11 +270,30 @@ impl WriteBatch {
     }
 
     pub(crate) fn sequence_partition_id(&self) -> Option<PartitionId> {
-        self.inner_batch().sequence_partition_id
+        self.inner_batch()
+            .sequenced_bucket
+            .as_ref()
+            .and_then(TableBucket::partition_id)
     }
 
-    pub(crate) fn set_sequence_partition_id(&mut self, partition_id: Option<PartitionId>) {
-        self.inner_batch_mut().sequence_partition_id = partition_id;
+    pub(crate) fn sequenced_bucket(&self) -> Option<&TableBucket> {
+        self.inner_batch().sequenced_bucket.as_ref()
+    }
+
+    pub(crate) fn set_sequenced_bucket(&mut self, bucket: TableBucket) {
+        self.inner_batch_mut().sequenced_bucket = Some(bucket);
+    }
+
+    pub(crate) fn mark_delivery_uncertain(&self) {
+        self.inner_batch()
+            .delivery_uncertain
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn has_uncertain_delivery(&self) -> bool {
+        self.inner_batch()
+            .delivery_uncertain
+            .load(Ordering::Acquire)
     }
 
     pub(crate) fn routing_bucket_count(&self) -> Option<i32> {
@@ -331,7 +358,11 @@ impl ArrowLogWriteBatch {
             .set_writer_state(writer_id, batch_base_sequence);
         self.write_batch.batch_sequence = batch_base_sequence;
         self.write_batch.writer_id = writer_id;
-        self.built_records = None;
+        // First build drains the Arrow column builders via finish(), so rewrite the header
+        // fields and CRC onto a copy of the cached bytes instead of re-encoding the Arrow payload.
+        if let Some(ref mut built) = self.built_records {
+            *built = rewrite_log_batch_writer_state(built, writer_id, batch_base_sequence);
+        }
     }
 
     pub fn build(&mut self) -> Result<Bytes> {
@@ -930,5 +961,102 @@ mod tests {
             appended2 > 500,
             "second batch should accept more records with updated ratio, got: {appended2}"
         );
+    }
+
+    #[test]
+    fn arrow_batch_set_writer_state_after_build_preserves_rows_and_updates_crc() {
+        use crate::client::WriteRecord;
+        use crate::compression::{
+            ArrowCompressionInfo, ArrowCompressionRatioEstimator, ArrowCompressionType,
+        };
+        use crate::metadata::{DataField, DataTypes, RowType};
+        use crate::record::{LogRecordBatch, ReadContext, to_arrow_schema};
+        use crate::row::{DataGetters, GenericRow};
+
+        let row_type = RowType::new(vec![
+            DataField::new("id".to_string(), DataTypes::int(), None),
+            DataField::new("name".to_string(), DataTypes::string(), None),
+        ]);
+        let table_path = TablePath::new("db".to_string(), "tbl".to_string());
+        let table_info = Arc::new(build_table_info(table_path.clone(), 1, 1));
+        let physical_table_path = Arc::new(PhysicalTablePath::of(Arc::new(table_path)));
+
+        for stats_index_mapping in [None, Some(vec![0])] {
+            let mut batch =
+                ArrowLogWriteBatch::new(
+                    1,
+                    Arc::clone(&physical_table_path),
+                    1,
+                    ArrowBatchConfig {
+                        schema_id: 1,
+                        row_type: row_type.clone(),
+                        stats_index_mapping,
+                        compression: ArrowCompressionInfo {
+                            compression_type: ArrowCompressionType::None,
+                            compression_level: -1,
+                        },
+                        write_limit: 2 * 1024 * 1024,
+                        compression_ratio_estimator: Arc::new(
+                            ArrowCompressionRatioEstimator::default(),
+                        ),
+                    },
+                    0,
+                    false,
+                )
+                .unwrap();
+
+            for i in 0..3 {
+                let mut row = GenericRow::new(2);
+                row.set_field(0, i);
+                row.set_field(1, format!("row-{i}"));
+                let record = WriteRecord::for_append(
+                    Arc::clone(&table_info),
+                    Arc::clone(&physical_table_path),
+                    1,
+                    &row,
+                );
+                batch.try_append(&record).unwrap();
+            }
+
+            batch.set_writer_state(42, 7);
+            let initial_bytes = batch.build().unwrap();
+            let initial_record_batch = LogRecordBatch::new(initial_bytes);
+            initial_record_batch.ensure_valid().unwrap();
+            assert_eq!(initial_record_batch.writer_id(), 42);
+            assert_eq!(initial_record_batch.batch_sequence(), 7);
+
+            batch.set_writer_state(99, 0);
+            let rewritten_bytes = batch.build().unwrap();
+            let rewritten_record_batch = LogRecordBatch::new(rewritten_bytes);
+            rewritten_record_batch.ensure_valid().unwrap();
+            assert_eq!(rewritten_record_batch.writer_id(), 99);
+            assert_eq!(rewritten_record_batch.batch_sequence(), 0);
+            assert_eq!(rewritten_record_batch.record_count(), 3);
+
+            let read_context = ReadContext::new(
+                to_arrow_schema(&row_type).unwrap(),
+                Arc::new(row_type.clone()),
+                false,
+            );
+            let rows: Vec<_> = rewritten_record_batch
+                .records(&read_context)
+                .unwrap()
+                .map(|r| {
+                    let row = r.row();
+                    (
+                        row.get_int(0).unwrap(),
+                        row.get_string(1).unwrap().to_string(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                rows,
+                vec![
+                    (0, "row-0".to_string()),
+                    (1, "row-1".to_string()),
+                    (2, "row-2".to_string()),
+                ]
+            );
+        }
     }
 }

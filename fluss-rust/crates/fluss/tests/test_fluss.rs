@@ -38,4 +38,5 @@ mod integration {
 
     mod dynamic_batch_size;
     mod table_remote_scan;
+    mod writer_id_recovery;
 }

@@ -26,6 +26,24 @@ Fluss.AppendWriter.append(writer, [1_700_000_000, "hello"])
 :ok = Fluss.AppendWriter.flush(writer)
 ```
 
+When writer ID recovery (`Fluss.Config.set_writer_recover_on_out_of_order_sequence/2`) is enabled,
+inspect each write's handle with `Fluss.WriteHandle.wait/1` rather than relying on `flush/1` alone,
+since `flush/1` only waits for pending batches to finish without returning per-batch errors:
+
+```elixir
+config =
+  Fluss.Config.new("127.0.0.1:9123")
+  |> Fluss.Config.set_writer_recover_on_out_of_order_sequence(true)
+
+conn = Fluss.Connection.new!(config)
+table = Fluss.Table.get!(conn, "my_db", "events")
+writer = Fluss.AppendWriter.new!(table)
+
+{:ok, handle} = Fluss.AppendWriter.append(writer, [1_700_000_000, "hello"])
+:ok = Fluss.AppendWriter.flush(writer)
+:ok = Fluss.WriteHandle.wait(handle)
+```
+
 ## Read
 
 A scanner subscribes to buckets, each from a starting offset. `Fluss.LogScanner.poll/2`

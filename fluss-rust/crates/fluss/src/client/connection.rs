@@ -240,6 +240,14 @@ impl FlussConnection {
             .and_then(|c| c.estimated_batch_size_for_table(table_path))
     }
 
+    #[cfg(feature = "integration_tests")]
+    pub fn writer_id(&self) -> Option<i64> {
+        self.writer_client
+            .read()
+            .as_ref()
+            .and_then(|c| c.writer_id())
+    }
+
     /// Gets or creates a lookup client for batched lookup operations.
     pub fn get_or_create_lookup_client(&self) -> Result<Arc<LookupClient>> {
         // 1. Fast path: Attempt to acquire a read lock to check if the client already exists.
