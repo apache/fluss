@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.committer;
 
 import org.apache.fluss.annotation.PublicEvolving;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
@@ -73,6 +74,9 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      *     tiered log records may still in level0 which is not readable).
      * @throws LakeBaseChangedException if the base snapshot is no longer valid for this commit
      * @throws LakeCommitRejectedException if the lake definitely rejected the commit
+     * @throws TableNoLongerTierableException if the table can no longer be tiered safely.
+     *     Implementations must throw this exception only before committing any changes, as the
+     *     caller may delete the files prepared for this commit.
      * @throws IOException for other failures. If the commit outcome is unknown, the caller must
      *     keep the files because the lake may have already committed them.
      */
@@ -101,8 +105,8 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
          * Creates a commit context with a base snapshot.
          *
          * @param snapshotProperties the properties stored in the lake snapshot
-         * @param tieredLogEndOffsets the previous lake snapshot offsets merged with this commit's
-         *     log end offsets
+         * @param tieredLogEndOffsets this round's log end offsets for tables with Fluss deletion
+         *     vectors, or the offsets merged with the previous snapshot otherwise
          * @param baseSnapshotId the lake snapshot the commit is based on, -1 for none
          */
         public CommitContext(
@@ -119,7 +123,11 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
             return snapshotProperties;
         }
 
-        /** Returns the tiered log end offsets. */
+        /**
+         * Returns the tiered log end offsets. For tables with Fluss deletion vectors, this map
+         * covers only the current round. The offsets file referenced by the snapshot properties
+         * covers all tiered buckets.
+         */
         public Map<TableBucket, Long> tieredLogEndOffsets() {
             return tieredLogEndOffsets;
         }
@@ -140,6 +148,16 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
      * @throws IOException if an I/O error occurs
      */
     void abort(CommittableT committable) throws IOException;
+
+    /**
+     * Returns the properties of the specified snapshot. Required for tables with deletion vectors.
+     *
+     * @throws IOException if the snapshot is unavailable
+     * @throws UnsupportedOperationException if the lake cannot read snapshot properties
+     */
+    default Map<String, String> getSnapshotProperties(long snapshotId) throws IOException {
+        throw new UnsupportedOperationException("Reading snapshot properties is not supported.");
+    }
 
     /**
      * Get missing lake snapshot that has been committed to lake but didn't commit to fluss.

@@ -63,8 +63,8 @@ import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.rpc.protocol.ReadMode;
+import org.apache.fluss.server.coordinator.LakeTableHelper;
 import org.apache.fluss.server.zk.ZooKeeperClient;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableMap;
 import org.apache.fluss.types.DataTypes;
@@ -534,8 +534,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                                 new TableBucket(tableId, partitionId, 0), 50L,
                                 new TableBucket(tableId, partitionId, 1), 50L,
                                 new TableBucket(tableId, partitionId, 2), 50L));
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zooKeeperClient);
-        lakeTableHelper.registerLakeTableSnapshotV1(tableId, lakeTableSnapshot);
+        LakeTableHelper.registerLakeTableSnapshotV1(zooKeeperClient, tableId, lakeTableSnapshot);
 
         ResolvedPartitionSpec partitionSpec =
                 ResolvedPartitionSpec.fromPartitionName(
@@ -1693,8 +1692,7 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
                                 new TableBucket(tableId, hybridPartitionId, 0), lakeEndOffset,
                                 new TableBucket(tableId, hybridPartitionId, 1), lakeEndOffset,
                                 new TableBucket(tableId, hybridPartitionId, 2), lakeEndOffset));
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zooKeeperClient);
-        lakeTableHelper.registerLakeTableSnapshotV1(tableId, lakeTableSnapshot);
+        LakeTableHelper.registerLakeTableSnapshotV1(zooKeeperClient, tableId, lakeTableSnapshot);
 
         // Create PartitionInfo for lake partitions
         List<PartitionInfo> lakePartitionInfos = new ArrayList<>();

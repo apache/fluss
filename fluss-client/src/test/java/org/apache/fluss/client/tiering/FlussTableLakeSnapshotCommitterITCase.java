@@ -112,6 +112,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 lakeSnapshotFilePath1,
                 // don't care readable snapshot and offsets,
                 null,
+                null,
                 // don't care end offsets, maxTieredTimestamps
                 Collections.emptyMap(),
                 Collections.emptyMap(),
@@ -141,6 +142,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 lakeSnapshotFilePath2,
                 // make readable file path is same to lakeSnapshotFilePath
                 lakeSnapshotFilePath2,
+                null,
                 // don't care end offsets, maxTieredTimestamps
                 Collections.emptyMap(),
                 Collections.emptyMap(),
@@ -166,6 +168,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 snapshotId3,
                 lakeSnapshotFilePath3,
                 // make readable file path null
+                null,
                 null,
                 // don't care end offsets, maxTieredTimestamps
                 Collections.emptyMap(),
@@ -309,6 +312,7 @@ class FlussTableLakeSnapshotCommitterITCase extends ClientToServerITCaseBase {
                 tableId,
                 1L,
                 offsetsPath,
+                null,
                 null,
                 Collections.emptyMap(),
                 Collections.emptyMap(),

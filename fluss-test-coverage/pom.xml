@@ -608,6 +608,7 @@
                                             org.apache.fluss.flink.tiering.LakeTieringJobBuilder
                                         </exclude>
                                         <exclude>org.apache.fluss.lake.committer.LakeCommitResult*</exclude>
+                                        <exclude>org.apache.fluss.lake.committer.LakeCommitter</exclude>
                                         <exclude>org.apache.fluss.lake.committer.LakeCommitter.CommitContext</exclude>
                                         <exclude>org.apache.fluss.flink.tiering.FlussLakeTieringEntrypoint</exclude>
                                         <exclude>org.apache.fluss.flink.tiering.FlussLakeTiering</exclude>

@@ -55,6 +55,7 @@ import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.coordinator.LakeTableHelper;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.entity.LakeBucketOffset;
 import org.apache.fluss.server.entity.LookupDataForBucket;
@@ -81,7 +82,6 @@ import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.DataField;
@@ -939,11 +939,11 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                                     new Object[] {
                                         1, "us", ANOTHER_ORIGINAL_PARTITION, "another-v1"
                                     })));
-            new LakeTableHelper(zkClient)
-                    .registerLakeTableSnapshotV1(
-                            TABLE_ID,
-                            new LakeTableSnapshot(
-                                    1L, Collections.singletonMap(TABLE_BUCKET, lakeCommitOffset)));
+            LakeTableHelper.registerLakeTableSnapshotV1(
+                    zkClient,
+                    TABLE_ID,
+                    new LakeTableSnapshot(
+                            1L, Collections.singletonMap(TABLE_BUCKET, lakeCommitOffset)));
             assertThat(replica.getLakeLogEndOffset()).isEqualTo(-1L);
 
             // Dropping the leader KV tablet forces promotion to rebuild the historical overlay.

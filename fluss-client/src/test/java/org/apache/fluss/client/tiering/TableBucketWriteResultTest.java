@@ -32,7 +32,23 @@ class TableBucketWriteResultTest {
 
     private static final TieringSplit SPLIT =
             new TieringLogSplit(
-                    TablePath.of("db", "table"), new TableBucket(1, 2L, 0), "p1", 5, 10, 3);
+                    TablePath.of("db", "table"),
+                    new TableBucket(1, 2L, 0),
+                    "p1",
+                    5,
+                    10,
+                    3,
+                    false,
+                    0,
+                    100L,
+                    42L);
+
+    @Test
+    void testResultsWithoutDataKeepBaseLakeSnapshot() {
+        assertThat(TableBucketWriteResult.empty(SPLIT).baseLakeSnapshotId()).isEqualTo(42L);
+        assertThat(TableBucketWriteResult.completed(SPLIT, null, 10, -1).baseLakeSnapshotId())
+                .isEqualTo(42L);
+    }
 
     @Test
     void testFailureReasonNamesCauses() {
@@ -47,6 +63,7 @@ class TableBucketWriteResultTest {
         assertThat(result.tableBucket()).isEqualTo(SPLIT.getTableBucket());
         assertThat(result.partitionName()).isEqualTo("p1");
         assertThat(result.numberOfWriteResults()).isEqualTo(3);
+        assertThat(result.baseLakeSnapshotId()).isEqualTo(42L);
     }
 
     @Test

@@ -23,11 +23,14 @@ import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
+import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
 import org.apache.fluss.metadata.TableBucket;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -41,9 +44,7 @@ import java.util.List;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-import static org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas.checkpointIds;
-import static org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas.checkpointsDir;
-import static org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas.deltaId;
+import static org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas.deltaDir;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
@@ -78,10 +79,6 @@ class FlussPositionIndexStoreCheckpointTest {
         // an empty index
         store.writeCheckpoint(registeredDeltas.get(2), bucket, null, Collections.emptyMap());
 
-        // writers never delete a checkpoint
-        assertThat(checkpointIds(root, bucket))
-                .containsExactlyInAnyOrder(
-                        deltaId(registeredDeltas.get(0)), deltaId(registeredDeltas.get(2)));
         assertThat(store.getCheckpoint(bucket, registeredDeltas.get(1))).isNull();
         assertThat(store.getCheckpoint(new TableBucket(TABLE_ID, 9L, 0), registeredDeltas.get(0)))
                 .isNull();
@@ -265,6 +262,37 @@ class FlussPositionIndexStoreCheckpointTest {
     }
 
     @Test
+    void testDeleteDeltaDeletesItsCheckpoints() throws Exception {
+        RegisteredIndexDelta dropped = registeredDeltas.appendEmpty();
+        RegisteredIndexDelta kept = registeredDeltas.appendEmpty();
+        TableBucket other = new TableBucket(TABLE_ID, 1);
+        File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1}).toFile();
+        store.writeCheckpoint(dropped, B0, sst, Collections.emptyMap());
+        store.writeCheckpoint(dropped, other, null, Collections.emptyMap());
+        store.writeCheckpoint(kept, B0, sst, Collections.emptyMap());
+
+        store.deleteDelta(dropped.getManifest());
+
+        assertThat(store.getCheckpoint(B0, dropped)).isNull();
+        assertThat(store.getCheckpoint(other, dropped)).isNull();
+        assertThat(deltaDir(dropped.getManifest())).doesNotExist();
+        assertThat(store.getCheckpoint(B0, kept)).isNotNull();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"../a.sst", "dir/a.sst", "dir\\a.sst", "file:a.sst", "other.txt"})
+    void testCheckpointRejectsInvalidSstName(String name) throws Exception {
+        RegisteredIndexDelta delta = registeredDeltas.appendEmpty();
+        Files.createDirectories(checkpointDir(B0, delta));
+        RowPosCheckpointManifest manifest =
+                new RowPosCheckpointManifest(
+                        Collections.singletonList(new SstFileEntry(name, 1)),
+                        Collections.emptyMap());
+        Files.write(manifestPath(B0, delta), manifest.toJsonBytes());
+        assertThat(store.getCheckpoint(B0, delta)).isNull();
+    }
+
+    @Test
     void testCheckpointLayout() throws Exception {
         appendEmpty(1);
         File sst = Files.write(tempDir.resolve("full.sst"), new byte[] {1, 2, 3}).toFile();
@@ -281,8 +309,8 @@ class FlussPositionIndexStoreCheckpointTest {
         TableBucket partitioned = new TableBucket(TABLE_ID, 7L, 2);
         store.writeCheckpoint(registeredDeltas.get(0), partitioned, null, Collections.emptyMap());
         assertThat(
-                        root.resolve("rowPos/checkpoints/7/2")
-                                .resolve(String.valueOf(deltaId(registeredDeltas.get(0))))
+                        deltaDir(registeredDeltas.get(0).getManifest())
+                                .resolve("checkpoints/7/2")
                                 .resolve(RowPosCheckpointManifest.FILE_NAME))
                 .exists();
     }
@@ -331,7 +359,11 @@ class FlussPositionIndexStoreCheckpointTest {
     }
 
     private Path checkpointDir(TableBucket bucket, RegisteredIndexDelta registeredDelta) {
-        return checkpointsDir(root, bucket).resolve(String.valueOf(deltaId(registeredDelta)));
+        Path dir = deltaDir(registeredDelta.getManifest()).resolve("checkpoints");
+        if (bucket.getPartitionId() != null) {
+            dir = dir.resolve(String.valueOf(bucket.getPartitionId()));
+        }
+        return dir.resolve(String.valueOf(bucket.getBucket()));
     }
 
     private Path manifestPath(TableBucket bucket, RegisteredIndexDelta registeredDelta) {

@@ -69,6 +69,9 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
     // why the bucket's split failed, or null
     @Nullable private final String failureReason;
 
+    private final long baseLakeSnapshotId;
+
+    /** Creates a result with the lake snapshot on which its split was planned. */
     public TableBucketWriteResult(
             TablePath tablePath,
             TableBucket tableBucket,
@@ -77,7 +80,8 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
             long logEndOffset,
             long maxTimestamp,
             int numberOfWriteResults,
-            @Nullable String failureReason) {
+            @Nullable String failureReason,
+            long baseLakeSnapshotId) {
         this.tablePath = tablePath;
         this.tableBucket = tableBucket;
         this.partitionName = partitionName;
@@ -86,11 +90,21 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
         this.maxTimestamp = maxTimestamp;
         this.numberOfWriteResults = numberOfWriteResults;
         this.failureReason = failureReason;
+        this.baseLakeSnapshotId = baseLakeSnapshotId;
+    }
+
+    /** Creates a completed split result, including progress made without writing any data. */
+    public static <WriteResult> TableBucketWriteResult<WriteResult> completed(
+            TieringSplit split,
+            @Nullable WriteResult writeResult,
+            long logEndOffset,
+            long maxTimestamp) {
+        return fromSplit(split, writeResult, logEndOffset, maxTimestamp, null);
     }
 
     /** Creates the result of a split that tiered nothing. */
     public static <WriteResult> TableBucketWriteResult<WriteResult> empty(TieringSplit split) {
-        return withoutWriteResult(split, null);
+        return completed(split, null, UNKNOWN_BUCKET_OFFSET, UNKNOWN_BUCKET_TIMESTAMP);
     }
 
     /** Creates the result of a split that failed. */
@@ -102,20 +116,26 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
             reason.append("; caused by ").append(cause);
         }
         reason.setLength(Math.min(reason.length(), MAX_FAILURE_REASON_LENGTH));
-        return withoutWriteResult(split, reason.toString());
+        return fromSplit(
+                split, null, UNKNOWN_BUCKET_OFFSET, UNKNOWN_BUCKET_TIMESTAMP, reason.toString());
     }
 
-    private static <WriteResult> TableBucketWriteResult<WriteResult> withoutWriteResult(
-            TieringSplit split, @Nullable String failureReason) {
+    private static <WriteResult> TableBucketWriteResult<WriteResult> fromSplit(
+            TieringSplit split,
+            @Nullable WriteResult writeResult,
+            long logEndOffset,
+            long maxTimestamp,
+            @Nullable String failureReason) {
         return new TableBucketWriteResult<>(
                 split.getTablePath(),
                 split.getTableBucket(),
                 split.getPartitionName(),
-                null,
-                UNKNOWN_BUCKET_OFFSET,
-                UNKNOWN_BUCKET_TIMESTAMP,
+                writeResult,
+                logEndOffset,
+                maxTimestamp,
                 split.getNumberOfSplits(),
-                failureReason);
+                failureReason,
+                split.getBaseLakeSnapshotId());
     }
 
     public TablePath tablePath() {
@@ -146,6 +166,11 @@ public class TableBucketWriteResult<WriteResult> implements Serializable {
 
     public long maxTimestamp() {
         return maxTimestamp;
+    }
+
+    /** Returns the base lake snapshot ID from {@link TieringSplit#getBaseLakeSnapshotId()}. */
+    public long baseLakeSnapshotId() {
+        return baseLakeSnapshotId;
     }
 
     /**

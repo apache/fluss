@@ -63,7 +63,7 @@ public interface PositionIndexStore {
      * Opens a writer of a delta on {@code base}. Each delta is written to a directory of its own,
      * so a retry never overwrites the files of an earlier attempt.
      */
-    IndexDeltaWriter newDelta(IndexBase base);
+    IndexDeltaWriter newDelta(PositionIndexDeltaBase base);
 
     /**
      * Reads the delta manifest at {@code manifest}, and throws if it does not exist.
@@ -89,7 +89,7 @@ public interface PositionIndexStore {
     void deleteStaged(StagedBucketDelta staged) throws IOException;
 
     /**
-     * Deletes the delta of the delta manifest at {@code manifest}. Only a delta that no
+     * Deletes the delta at {@code manifest} and all of its bucket checkpoints. Only a delta that no
      * registration names may be deleted. Deleting a delta that does not exist does nothing.
      */
     void deleteDelta(String manifest) throws IOException;
@@ -118,8 +118,8 @@ public interface PositionIndexStore {
 
     /**
      * Stores the bucket's full index at the registration {@code registeredDelta}, unless there is a
-     * checkpoint already. A checkpoint is written once and never replaced or deleted, even an
-     * incomplete one; a later registration gets a new checkpoint instead.
+     * checkpoint already. Writers never replace a checkpoint, even an incomplete one. Only the
+     * retention manager may delete a checkpoint after its registration is removed.
      *
      * @param localIndexSst the SST of the index, or null for an empty index
      * @param dataFileNamesById the data files the index uses, by their file ids
@@ -230,10 +230,11 @@ public interface PositionIndexStore {
     }
 
     /** The registered index a delta applies to. */
-    final class IndexBase {
+    final class PositionIndexDeltaBase {
         /** The base of the first delta, on an empty lake. */
-        public static final IndexBase EMPTY_LAKE =
-                new IndexBase(LakeIndexRegistration.EMPTY_LAKE, LakeIndexRegistration.NO_FILE_ID);
+        public static final PositionIndexDeltaBase EMPTY_LAKE =
+                new PositionIndexDeltaBase(
+                        LakeIndexRegistration.EMPTY_LAKE, LakeIndexRegistration.NO_FILE_ID);
 
         private final long snapshotId;
         private final long maxFileId;
@@ -245,7 +246,7 @@ public interface PositionIndexStore {
          * @param maxFileId the largest file id the index of that snapshot uses, {@link
          *     LakeIndexRegistration#NO_FILE_ID} if none; the delta numbers its data files above it
          */
-        public IndexBase(long snapshotId, long maxFileId) {
+        public PositionIndexDeltaBase(long snapshotId, long maxFileId) {
             this.snapshotId = snapshotId;
             this.maxFileId = maxFileId;
         }

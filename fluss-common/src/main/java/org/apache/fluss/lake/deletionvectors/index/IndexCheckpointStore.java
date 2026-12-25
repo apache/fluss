@@ -47,14 +47,14 @@ import static org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStor
 /**
  * The checkpoints of a {@link FlussPositionIndexStore}: one bucket's full index at a registration.
  *
- * <p>A checkpoint lives in a directory named after the delta of its registration and is written
- * once. Each writer attempt uploads its own SST, then creates the checkpoint manifest ({@link
- * RowPosCheckpointManifest}) only if there is none; the manifest makes the checkpoint complete. A
- * checkpoint is never replaced, even an incomplete one, so a delayed writer cannot destroy a
- * complete checkpoint that another writer published. Readers skip a checkpoint whose manifest is
- * missing, cut short by a crash or in a format this release cannot read, and a later registration
- * gets a new checkpoint. A reader finds a checkpoint through the manifest of a registration it
- * knows, so a rebuild never lists the store.
+ * <p>Each bucket writes its checkpoint under the delta directory of its registration. Each writer
+ * attempt uploads its own SST and publishes a {@link RowPosCheckpointManifest} only if none exists.
+ * The manifest marks the checkpoint as complete. Writers never replace a manifest, even an
+ * incomplete one, so a delayed writer cannot overwrite another writer's checkpoint.
+ *
+ * <p>Readers skip missing, truncated or unsupported manifests and can use a checkpoint at another
+ * registration. The registered delta manifest path identifies the checkpoint directory for each
+ * bucket, so recovery never lists the store.
  */
 final class IndexCheckpointStore {
 
@@ -159,7 +159,18 @@ final class IndexCheckpointStore {
             return null;
         }
         try {
-            return RowPosCheckpointManifest.fromJsonBytes(bytes);
+            RowPosCheckpointManifest manifest = RowPosCheckpointManifest.fromJsonBytes(bytes);
+            // Reads resolve these names relative to the checkpoint directory.
+            for (SstFileEntry sst : manifest.getSsts()) {
+                String name = sst.getFileName();
+                if (!name.endsWith(SST_SUFFIX)
+                        || name.contains("/")
+                        || name.contains("\\")
+                        || name.contains(":")) {
+                    return null;
+                }
+            }
+            return manifest;
         } catch (UncheckedIOException | IllegalArgumentException e) {
             return null;
         }

@@ -232,7 +232,6 @@ import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.server.zk.data.bulkload.BulkLoadBucket;
 import org.apache.fluss.server.zk.data.lake.LakeTable;
-import org.apache.fluss.server.zk.data.lake.LakeTableHelper;
 import org.apache.fluss.server.zk.data.producer.ProducerOffsets;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.utils.ExceptionUtils;
@@ -329,7 +328,6 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     private final LakeTableTieringManager lakeTableTieringManager;
     private final LakeCatalogDynamicLoader lakeCatalogDynamicLoader;
     private final ExecutorService ioExecutor;
-    private final LakeTableHelper lakeTableHelper;
     private final ProducerOffsetsManager producerOffsetsManager;
     private final KvSnapshotLeaseManager kvSnapshotLeaseManager;
     private final CoordinatorLeaderElection coordinatorLeaderElection;
@@ -377,7 +375,6 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
         this.metadataCache = metadataCache;
         this.lakeCatalogDynamicLoader = lakeCatalogDynamicLoader;
         this.ioExecutor = ioExecutor;
-        this.lakeTableHelper = new LakeTableHelper(zkClient);
         this.remoteDirDynamicLoader = remoteDirDynamicLoader;
 
         // Initialize and start the producer snapshot manager
@@ -1816,7 +1813,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                                     if (optPreviousLakeTable.isPresent()) {
                                         // need to merge with previous lake table
                                         tableBucketOffsets =
-                                                lakeTableHelper.mergeTableBucketOffsets(
+                                                LakeTableHelper.mergeTableBucketOffsets(
                                                         optPreviousLakeTable.get(),
                                                         tableBucketOffsets);
                                     }
@@ -1831,7 +1828,7 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                                                     tablePath));
                                 }
                                 FsPath fsPath =
-                                        lakeTableHelper.storeLakeTableOffsetsFile(
+                                        LakeTableHelper.storeLakeTableOffsetsFile(
                                                 tableRegistration.get().remoteDataDir,
                                                 tablePath,
                                                 tableBucketOffsets);

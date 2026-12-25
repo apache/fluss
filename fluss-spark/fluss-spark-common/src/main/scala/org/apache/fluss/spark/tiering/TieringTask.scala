@@ -165,15 +165,7 @@ object TieringTask extends Logging {
         s"Finished tiering log split for bucket $tableBucket," +
           s" logEndOffset=$stoppingOffset, maxTimestamp=$maxTimestamp")
 
-      new TableBucketWriteResult(
-        split.getTablePath,
-        tableBucket,
-        split.getPartitionName,
-        writeResult,
-        stoppingOffset,
-        maxTimestamp,
-        split.getNumberOfSplits,
-        null)
+      TableBucketWriteResult.completed(split, writeResult, stoppingOffset, maxTimestamp)
     } finally {
       closeQuietly(lakeWriter, "LakeWriter")
       closeQuietly(logScanner, "LogScanner")
@@ -219,16 +211,7 @@ object TieringTask extends Logging {
         s"Finished tiering snapshot split for bucket $tableBucket," +
           s" snapshotId=${split.getSnapshotId}, logEndOffset=$logEndOffset")
 
-      new TableBucketWriteResult(
-        split.getTablePath,
-        tableBucket,
-        split.getPartitionName,
-        writeResult,
-        logEndOffset,
-        UNKNOWN_BUCKET_TIMESTAMP,
-        split.getNumberOfSplits,
-        null
-      )
+      TableBucketWriteResult.completed(split, writeResult, logEndOffset, UNKNOWN_BUCKET_TIMESTAMP)
     } finally {
       closeQuietly(lakeWriter, "LakeWriter")
       closeQuietly(batchScanner, "BatchScanner")

@@ -87,7 +87,7 @@ public final class FlussPositionIndexStore implements PositionIndexStore {
     }
 
     @Override
-    public IndexDeltaWriter newDelta(IndexBase base) {
+    public IndexDeltaWriter newDelta(PositionIndexDeltaBase base) {
         return new FsIndexDeltaWriter(
                 layout, localTmpDir, randomId(), base.getSnapshotId(), base.getMaxFileId());
     }

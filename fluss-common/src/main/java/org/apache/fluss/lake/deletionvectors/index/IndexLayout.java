@@ -32,11 +32,9 @@ import javax.annotation.Nullable;
  * rowPos/deltas/{deltaId}/[{partitionId}/]{bucket}/sst_N.sst  key -> varint(fileId) varint(pos)
  * rowPos/deltas/{deltaId}/[{partitionId}/]rowpos.manifest     manifest per partition
  * rowPos/deltas/{deltaId}/rowpos-delta.manifest               written last
- * rowPos/checkpoints/[{partitionId}/]{bucket}/{deltaId}/      the bucket's index at the
- *                                                             registration of the delta:
- *                                                             {attempt}.sst per writer attempt,
- *                                                             and rowpos-checkpoint.manifest,
- *                                                             written last
+ * rowPos/deltas/{deltaId}/checkpoints/[{partitionId}/]{bucket}/
+ *     {attempt}.sst                                           full index per writer attempt
+ *     rowpos-checkpoint.manifest                              written last
  * </pre>
  *
  * <p>Stage and delta ids are random, so a retry never writes to the directory of an earlier
@@ -76,7 +74,7 @@ final class IndexLayout {
         Long partitionId = bucket.getPartitionId();
         String partition = partitionId == null ? "" : partitionId + "/";
         return new FsPath(
-                rowPosDir, CHECKPOINTS_DIR + "/" + partition + bucket.getBucket() + "/" + deltaId);
+                deltaDir(deltaId), CHECKPOINTS_DIR + "/" + partition + bucket.getBucket());
     }
 
     FsPath deltaManifestPath(long deltaId) {

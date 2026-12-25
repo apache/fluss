@@ -119,6 +119,7 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
         TableBucketWriteResult<TestingWriteResult> result = fetchResult();
         assertThat(result.failureReason()).isNull();
         assertThat(result.logEndOffset()).isEqualTo(6);
+        assertThat(result.baseLakeSnapshotId()).isEqualTo(5L);
         TestingLakeWriter writer = onlyWriter();
         assertThat(writer.isCompleted()).isTrue();
         assertThat(writer.getWrittenRecords()).containsExactly("5+U");

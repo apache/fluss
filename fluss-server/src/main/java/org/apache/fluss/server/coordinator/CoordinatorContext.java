@@ -89,6 +89,8 @@ public class CoordinatorContext {
     // a map of partition assignment, <table_id, partition_id> -> <bucket, bucket_replicas>
     private final Map<TablePartition, Map<Integer, List<Integer>>> partitionAssignments =
             new HashMap<>();
+    // table_id -> partition IDs with bucket assignments, so lookups skip unrelated tables.
+    private final Map<Long, Set<Long>> assignedPartitions = new HashMap<>();
     private final Map<TablePartition, Integer> partitionBucketCounts = new HashMap<>();
     // a map from partition_id -> physicalTablePath
     private final Map<Long, PhysicalTablePath> pathByPartitionId = new HashMap<>();
@@ -525,6 +527,9 @@ public class CoordinatorContext {
                     tableAssignments.computeIfAbsent(
                             tableBucket.getTableId(), (k) -> new HashMap<>());
         } else {
+            assignedPartitions
+                    .computeIfAbsent(tableBucket.getTableId(), ignored -> new HashSet<>())
+                    .add(tableBucket.getPartitionId());
             assignments =
                     partitionAssignments.computeIfAbsent(
                             new TablePartition(
@@ -592,6 +597,15 @@ public class CoordinatorContext {
 
     public ReplicaState removeReplicaState(TableBucketReplica replica) {
         return replicaStates.remove(replica);
+    }
+
+    /** Includes assigned buckets of every partition, even while their leaders are unavailable. */
+    public Set<TableBucket> getAssignedBuckets(long tableId) {
+        Set<TableBucket> buckets = getAllBucketsForTable(tableId);
+        for (long partition : assignedPartitions.getOrDefault(tableId, Collections.emptySet())) {
+            buckets.addAll(getAllBucketsForPartition(tableId, partition));
+        }
+        return buckets;
     }
 
     public Set<TableBucket> getAllBucketsForTable(long tableId) {
@@ -874,6 +888,12 @@ public class CoordinatorContext {
     }
 
     public void removePartition(TablePartition tablePartition) {
+        assignedPartitions.computeIfPresent(
+                tablePartition.getTableId(),
+                (id, partitions) -> {
+                    partitions.remove(tablePartition.getPartitionId());
+                    return partitions.isEmpty() ? null : partitions;
+                });
         partitionBucketCounts.remove(tablePartition);
         partitionsToBeDeleted.remove(tablePartition);
         Map<Integer, List<Integer>> assignment = partitionAssignments.remove(tablePartition);
@@ -926,6 +946,7 @@ public class CoordinatorContext {
     private void clearTablesState() {
         tableAssignments.clear();
         partitionAssignments.clear();
+        assignedPartitions.clear();
         partitionBucketCounts.clear();
         bucketLeaderAndIsr.clear();
         unverifiedBulkLoadBuckets.clear();

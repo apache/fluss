@@ -20,9 +20,9 @@ package org.apache.fluss.lake.deletionvectors.index;
 
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
@@ -150,7 +150,7 @@ class FlussPositionIndexStoreFormatTest {
                         staged.getFiles(),
                         staged.getRemovedFiles());
 
-        try (IndexDeltaWriter delta = store.newDelta(IndexBase.EMPTY_LAKE)) {
+        try (IndexDeltaWriter delta = store.newDelta(PositionIndexDeltaBase.EMPTY_LAKE)) {
             assertThatThrownBy(() -> delta.addStagedBucket(newer))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessage("Unsupported staged position index part version: 2");
@@ -170,7 +170,7 @@ class FlussPositionIndexStoreFormatTest {
 
     /** Writes a delta on an empty lake of the staged part. */
     private LakeIndexRegistration writeDelta(StagedBucketDelta staged) throws IOException {
-        try (IndexDeltaWriter delta = store.newDelta(IndexBase.EMPTY_LAKE)) {
+        try (IndexDeltaWriter delta = store.newDelta(PositionIndexDeltaBase.EMPTY_LAKE)) {
             delta.addStagedBucket(staged);
             return delta.finish();
         }

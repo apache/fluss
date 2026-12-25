@@ -16,7 +16,7 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.server.zk.data.lake;
+package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -30,16 +30,23 @@ import org.apache.fluss.fs.local.LocalFileSystem;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
+import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.ZooKeeperUtils;
+import org.apache.fluss.server.zk.data.BucketAssignment;
+import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.TableRegistration;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.function.RunnableWithException;
@@ -50,6 +57,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import javax.annotation.Nullable;
 
@@ -60,7 +69,10 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.Executor;
 
+import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -101,7 +113,7 @@ class LakeTableHelperTest {
                 ConfigOptions.ZOOKEEPER_ADDRESS,
                 ZOO_KEEPER_EXTENSION_WRAPPER.getCustomExtension().getConnectString());
         conf.setString(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper lakeTableHelper = createHelper(zookeeperClient, Runnable::run);
         try (ZooKeeperClient zooKeeperClient =
                 ZooKeeperUtils.startZookeeperClient(conf, NOPErrorHandler.INSTANCE)) {
             // first create a table
@@ -120,7 +132,8 @@ class LakeTableHelperTest {
             LakeTableSnapshot lakeTableSnapshot =
                     new LakeTableSnapshot(snapshotId, bucketLogEndOffset);
             // Write version 1 format data(simulating old system behavior)
-            lakeTableHelper.registerLakeTableSnapshotV1(tableId, lakeTableSnapshot);
+            LakeTableHelper.registerLakeTableSnapshotV1(
+                    zookeeperClient, tableId, lakeTableSnapshot);
 
             // Verify version 1 data can be read
             Optional<LakeTable> optionalLakeTable = zooKeeperClient.getLakeTable(tableId);
@@ -136,7 +149,7 @@ class LakeTableHelperTest {
 
             long snapshot2Id = 2L;
             FsPath tieredOffsetsPath =
-                    lakeTableHelper.storeLakeTableOffsetsFile(
+                    LakeTableHelper.storeLakeTableOffsetsFile(
                             tableReg.remoteDataDir,
                             tablePath,
                             new TableBucketOffsets(tableId, newBucketLogEndOffset));
@@ -173,7 +186,7 @@ class LakeTableHelperTest {
             // add a new snapshot 3 again, verify snapshot
             long snapshot3Id = 3L;
             tieredOffsetsPath =
-                    lakeTableHelper.storeLakeTableOffsetsFile(
+                    LakeTableHelper.storeLakeTableOffsetsFile(
                             tableReg.remoteDataDir,
                             tablePath,
                             new TableBucketOffsets(tableId, newBucketLogEndOffset));
@@ -188,7 +201,7 @@ class LakeTableHelperTest {
 
     @Test
     void testRegisterLakeTableSnapshotWithRetention() throws Exception {
-        LakeTableHelper lakeTableHelper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper lakeTableHelper = createHelper(zookeeperClient, Runnable::run);
         long tableId = 1L;
         TablePath tablePath = TablePath.of("test_db", "retention_test");
 
@@ -197,13 +210,13 @@ class LakeTableHelperTest {
         FileSystem fs = LocalFileSystem.getSharedInstance();
 
         // 1. Create Snapshot 1 (ID=1)
-        FsPath path1 = storeOffsetFile(lakeTableHelper, tablePath, tableId, 100L);
+        FsPath path1 = storeOffsetFile(tablePath, tableId, 100L);
         LakeTable.LakeSnapshotMetadata meta1 = new LakeTable.LakeSnapshotMetadata(1L, path1, path1);
         lakeTableHelper.registerLakeTableSnapshotV2(
                 tableId, meta1, LakeCommitResult.KEEP_ALL_PREVIOUS);
 
         // 2. Create Snapshot 2 (ID=2)
-        FsPath path2 = storeOffsetFile(lakeTableHelper, tablePath, tableId, 200L);
+        FsPath path2 = storeOffsetFile(tablePath, tableId, 200L);
         LakeTable.LakeSnapshotMetadata meta2 = new LakeTable.LakeSnapshotMetadata(2L, path2, path2);
         lakeTableHelper.registerLakeTableSnapshotV2(
                 tableId, meta2, LakeCommitResult.KEEP_ALL_PREVIOUS);
@@ -217,7 +230,7 @@ class LakeTableHelperTest {
 
         // --- Scenario A: earliestSnapshotIDToKeep = KEEP_LATEST (Aggressive Cleanup) ---
         // Expected behavior: Only the latest snapshot is retained; all previous ones are discarded.
-        FsPath path3 = storeOffsetFile(lakeTableHelper, tablePath, tableId, 300L);
+        FsPath path3 = storeOffsetFile(tablePath, tableId, 300L);
         LakeTable.LakeSnapshotMetadata meta3 = new LakeTable.LakeSnapshotMetadata(3L, path3, path3);
 
         lakeTableHelper.registerLakeTableSnapshotV2(tableId, meta3, LakeCommitResult.KEEP_LATEST);
@@ -232,7 +245,7 @@ class LakeTableHelperTest {
 
         // --- Scenario B: earliestSnapshotIDToKeep = KEEP_ALL_PREVIOUS (Infinite Retention) ---
         // Expected behavior: No previous snapshots are discarded regardless of history size.
-        FsPath path4 = storeOffsetFile(lakeTableHelper, tablePath, tableId, 400L);
+        FsPath path4 = storeOffsetFile(tablePath, tableId, 400L);
         LakeTable.LakeSnapshotMetadata meta4 = new LakeTable.LakeSnapshotMetadata(4L, path4, path4);
 
         lakeTableHelper.registerLakeTableSnapshotV2(
@@ -246,12 +259,12 @@ class LakeTableHelperTest {
 
         // --- Scenario C: earliestSnapshotIDToKeep = Specific ID (Positional Slicing) ---
         // Setup: Current history [3, 4], adding [5, 6].
-        FsPath path5 = storeOffsetFile(lakeTableHelper, tablePath, tableId, 500L);
+        FsPath path5 = storeOffsetFile(tablePath, tableId, 500L);
         LakeTable.LakeSnapshotMetadata meta5 = new LakeTable.LakeSnapshotMetadata(5L, path5, path5);
         lakeTableHelper.registerLakeTableSnapshotV2(
                 tableId, meta5, LakeCommitResult.KEEP_ALL_PREVIOUS);
 
-        FsPath path6 = storeOffsetFile(lakeTableHelper, tablePath, tableId, 600L);
+        FsPath path6 = storeOffsetFile(tablePath, tableId, 600L);
         LakeTable.LakeSnapshotMetadata meta6 = new LakeTable.LakeSnapshotMetadata(6L, path6, path6);
 
         // Action: Set retention boundary to Snapshot 4.
@@ -272,12 +285,12 @@ class LakeTableHelperTest {
 
     @Test
     void testRegisterLakeTableSnapshotPreservesReferencedOffsets() throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper helper = createHelper(zookeeperClient, Runnable::run);
         long tableId = 1L;
         TablePath tablePath = TablePath.of("test_db", "shared_offsets");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
 
-        FsPath tieredPath = storeOffsetFile(helper, tablePath, tableId, 100L);
+        FsPath tieredPath = storeOffsetFile(tablePath, tableId, 100L);
         // Recovery registers only tiered offsets.
         helper.registerLakeTableSnapshotV2(
                 tableId,
@@ -303,7 +316,7 @@ class LakeTableHelperTest {
                                 .getOrReadLatestReadableTableSnapshot())
                 .isEqualTo(expected);
 
-        FsPath readablePath = storeOffsetFile(helper, tablePath, tableId, 200L);
+        FsPath readablePath = storeOffsetFile(tablePath, tableId, 200L);
         helper.registerLakeTableSnapshotV2(
                 tableId,
                 new LakeTable.LakeSnapshotMetadata(2L, tieredPath, readablePath),
@@ -314,7 +327,7 @@ class LakeTableHelperTest {
                 new LakeTable.LakeSnapshotMetadata(3L, readablePath, tieredPath),
                 LakeCommitResult.KEEP_ALL_PREVIOUS);
 
-        FsPath latestPath = storeOffsetFile(helper, tablePath, tableId, 300L);
+        FsPath latestPath = storeOffsetFile(tablePath, tableId, 300L);
         // Snapshots 1 and 2 expire, but retained snapshot 3 still needs both files.
         helper.registerLakeTableSnapshotV2(
                 tableId, new LakeTable.LakeSnapshotMetadata(4L, latestPath, latestPath), 3L);
@@ -342,7 +355,7 @@ class LakeTableHelperTest {
      */
     @Test
     void testIndexRegistrationsFormOneLinearHistory() throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper helper = createHelper(zookeeperClient, Runnable::run);
         long tableId = 1L;
         TablePath tablePath = TablePath.of("test_db", "indexed");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
@@ -393,7 +406,7 @@ class LakeTableHelperTest {
      */
     @Test
     void testIndexRegistrationThatWouldBreakTheHistoryIsRefused() throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper helper = createHelper(zookeeperClient, Runnable::run);
         long tableId = 2L;
         TablePath tablePath = TablePath.of("test_db", "indexed_checked");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
@@ -405,12 +418,12 @@ class LakeTableHelperTest {
         assertThat(zookeeperClient.getLakeTable(tableId)).isEmpty();
         registerDelta(helper, tablePath, tableId, 1L, emptyDelta(lakeDir, -1L, 0));
 
-        FsPath offsets = storeOffsetFile(helper, tablePath, tableId, 20);
+        FsPath offsets = storeOffsetFile(tablePath, tableId, 20);
         String m2 = emptyDelta(lakeDir, 1L, 5);
         assertThatThrownBy(
                         () ->
                                 helper.registerLakeTableSnapshotV2(
-                                        tableId,
+                                        tableInfo(tablePath, tableId),
                                         new LakeTable.LakeSnapshotMetadata(2L, offsets, offsets),
                                         null,
                                         new FlussPositionIndexStore(lakeDir),
@@ -435,7 +448,7 @@ class LakeTableHelperTest {
      */
     @Test
     void testRegisteredDeltaManifestIsNotReadAgain() throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper helper = createHelper(zookeeperClient, Runnable::run);
         long tableId = 4L;
         TablePath tablePath = TablePath.of("test_db", "indexed_manifest_gone");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
@@ -459,7 +472,7 @@ class LakeTableHelperTest {
     /** A delta manifest of another table's position index is refused without being read. */
     @Test
     void testDeltaOfAnotherTableIsRefused() throws Exception {
-        LakeTableHelper helper = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper helper = createHelper(zookeeperClient, Runnable::run);
         long tableId = 5L;
         TablePath tablePath = TablePath.of("test_db", "indexed_foreign");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
@@ -481,7 +494,7 @@ class LakeTableHelperTest {
         TablePath tablePath = TablePath.of("test_db", "indexed_racing_itself");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
         String manifest = emptyDelta(lakeDir(tablePath, tableId), -1L, 0);
-        LakeTableHelper other = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper other = createHelper(zookeeperClient, Runnable::run);
         LakeTableHelper racing =
                 racingHelper(() -> registerDelta(other, tablePath, tableId, 1L, manifest));
 
@@ -502,7 +515,7 @@ class LakeTableHelperTest {
         TablePath tablePath = TablePath.of("test_db", "indexed_racing");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
         FsPath lakeDir = lakeDir(tablePath, tableId);
-        LakeTableHelper other = new LakeTableHelper(zookeeperClient);
+        LakeTableHelper other = createHelper(zookeeperClient, Runnable::run);
         registerDelta(other, tablePath, tableId, 1L, emptyDelta(lakeDir, -1L, 0));
         String m2 = emptyDelta(lakeDir, 1L, 0);
         LakeTableHelper racing =
@@ -528,19 +541,19 @@ class LakeTableHelperTest {
         long tableId = 7L;
         TablePath tablePath = TablePath.of("test_db", "racing");
         zookeeperClient.registerTable(tablePath, createTableReg(tableId));
-        LakeTableHelper other = new LakeTableHelper(zookeeperClient);
-        FsPath first = storeOffsetFile(other, tablePath, tableId, 10);
+        LakeTableHelper other = createHelper(zookeeperClient, Runnable::run);
+        FsPath first = storeOffsetFile(tablePath, tableId, 10);
         other.registerLakeTableSnapshotV2(
                 tableId, new LakeTable.LakeSnapshotMetadata(1L, first, first));
 
-        FsPath winner = storeOffsetFile(other, tablePath, tableId, 30);
+        FsPath winner = storeOffsetFile(tablePath, tableId, 30);
         LakeTableHelper racing =
                 racingHelper(
                         () ->
                                 other.registerLakeTableSnapshotV2(
                                         tableId,
                                         new LakeTable.LakeSnapshotMetadata(3L, winner, winner)));
-        FsPath late = storeOffsetFile(racing, tablePath, tableId, 20);
+        FsPath late = storeOffsetFile(tablePath, tableId, 20);
         assertThatThrownBy(
                         () ->
                                 racing.registerLakeTableSnapshotV2(
@@ -553,11 +566,15 @@ class LakeTableHelperTest {
         assertThat(winner.getFileSystem().exists(winner)).isTrue();
     }
 
+    private static LakeTableHelper createHelper(ZooKeeperClient zkClient, Executor executor) {
+        return new LakeTableHelper(zkClient, new PositionIndexRetentionManager(zkClient, executor));
+    }
+
     /** A helper that runs {@code competing} once, just before its first write of a lake table. */
     private static LakeTableHelper racingHelper(RunnableWithException competing) {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
-        return new LakeTableHelper(
+        return createHelper(
                 new ZooKeeperClient(zookeeperClient.getCuratorFrameworkWrapper(), conf) {
                     private boolean raced;
 
@@ -571,7 +588,8 @@ class LakeTableHelperTest {
                         }
                         return super.tryWriteLakeTable(tableId, lakeTable, zkVersion);
                     }
-                });
+                },
+                Runnable::run);
     }
 
     /**
@@ -601,13 +619,17 @@ class LakeTableHelperTest {
             String manifest,
             long earliestToKeep)
             throws Exception {
-        FsPath offsets = storeOffsetFile(helper, tablePath, tableId, snapshotId * 10);
+        FsPath offsets = storeOffsetFile(tablePath, tableId, snapshotId * 10);
         helper.registerLakeTableSnapshotV2(
-                tableId,
+                tableInfo(tablePath, tableId),
                 new LakeTable.LakeSnapshotMetadata(snapshotId, offsets, offsets),
                 earliestToKeep,
                 new FlussPositionIndexStore(lakeDir(tablePath, tableId)),
                 manifest);
+    }
+
+    private static TableInfo tableInfo(TablePath path, long tableId) {
+        return TableInfo.of(path, tableId, 1, DATA1_TABLE_DESCRIPTOR_PK, remoteDataDir, 0L, 0L);
     }
 
     /** The table's remote lake directory, which holds its position index. */
@@ -618,9 +640,142 @@ class LakeTableHelperTest {
     /** Writes an empty position index delta on {@code base}, and returns its delta manifest. */
     private static String emptyDelta(FsPath lakeDir, long base, long maxFileId) throws IOException {
         try (IndexDeltaWriter delta =
-                new FlussPositionIndexStore(lakeDir).newDelta(new IndexBase(base, maxFileId))) {
+                new FlussPositionIndexStore(lakeDir)
+                        .newDelta(new PositionIndexDeltaBase(base, maxFileId))) {
             return delta.finish().getManifest();
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, 0", "false, 0", "false, 1", "false, 2"})
+    void testRetentionNeedsCheckpointsOfLivePartitions(
+            boolean idleCheckpoint, int expiredPartitions) throws Exception {
+        long tableId = 43;
+        TablePath path = TablePath.of("test_db", "retention");
+        zookeeperClient.registerTable(path, createTableReg(tableId));
+        FsPath dir = lakeDir(path, tableId);
+        FlussPositionIndexStore store = new FlussPositionIndexStore(dir);
+        List<Runnable> tasks = new ArrayList<>();
+        TableInfo table =
+                TableInfo.of(
+                        path,
+                        tableId,
+                        1,
+                        TableDescriptor.builder()
+                                .schema(
+                                        Schema.newBuilder()
+                                                .fromSchema(DATA1_SCHEMA)
+                                                .primaryKey("a", "b")
+                                                .build())
+                                .partitionedBy("b")
+                                .distributedBy(1, "a")
+                                .property(
+                                        ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                                .build(),
+                        remoteDataDir,
+                        0L,
+                        0L);
+        TableBucket a = new TableBucket(tableId, 11L, 0);
+        TableBucket b = new TableBucket(tableId, 22L, 0);
+        PartitionAssignment assignment =
+                new PartitionAssignment(
+                        tableId, Collections.singletonMap(0, BucketAssignment.of(0)));
+        zookeeperClient.registerPartitionAssignmentAndMetadata(
+                11L, "p1", assignment, remoteDataDir, path, tableId, 1);
+        zookeeperClient.registerPartitionAssignmentAndMetadata(
+                22L, "p2", assignment, remoteDataDir, path, tableId, 1);
+        List<RegisteredIndexDelta> deltas = new ArrayList<>();
+        LakeTableHelper helper = createHelper(zookeeperClient, tasks::add);
+        Map<TableBucket, Long> offsets = new HashMap<>();
+        offsets.put(b, 1L);
+        long base = -1;
+        for (int i = 1; i <= 21; i++) {
+            if (i == 20) {
+                // A new coordinator must still schedule the check at R20.
+                helper = createHelper(zookeeperClient, tasks::add);
+            }
+            long id = 100 - i; // registration order, not the numeric order of snapshot IDs
+            offsets.put(a, (long) i);
+            FsPath file =
+                    LakeTableHelper.storeLakeTableOffsetsFile(
+                            remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
+            String manifest = emptyDelta(dir, base, i);
+            LakeTable.LakeSnapshotMetadata snapshot =
+                    new LakeTable.LakeSnapshotMetadata(id, file, file);
+            deltas.add(new RegisteredIndexDelta(base, id, manifest));
+            helper.registerLakeTableSnapshotV2(table, snapshot, base, store, manifest);
+            helper.registerLakeTableSnapshotV2(table, snapshot, base, store, manifest);
+            assertThat(tasks).hasSize(i < 20 ? 0 : 1);
+            base = id;
+        }
+
+        // R21 succeeds while the check triggered by R20 is still pending.
+        assertThat(history(tableId)).hasSize(21);
+        store.writeCheckpoint(deltas.get(0), a, null, Collections.emptyMap());
+        store.writeCheckpoint(deltas.get(16), a, null, Collections.emptyMap());
+        if (idleCheckpoint) {
+            store.writeCheckpoint(deltas.get(19), b, null, Collections.emptyMap());
+        }
+        if (expiredPartitions > 0) {
+            store.writeCheckpoint(deltas.get(0), b, null, Collections.emptyMap());
+            // The old ID remains in the offsets even when the partition name is reused.
+            zookeeperClient.deletePartition(path, "p2");
+            zookeeperClient.deletePartitionAssignment(22L);
+            zookeeperClient.registerPartitionAssignmentAndMetadata(
+                    33L, "p2", assignment, remoteDataDir, path, tableId, 1);
+        }
+        if (expiredPartitions == 2) {
+            zookeeperClient.deletePartition(path, "p1");
+            zookeeperClient.deletePartitionAssignment(11L);
+        }
+
+        int version = zookeeperClient.getLakeTableWithVersion(tableId).get().zkVersion();
+        tasks.remove(0).run();
+        assertThat(zookeeperClient.getLakeTableWithVersion(tableId).get().zkVersion())
+                .isEqualTo(version);
+        assertThat(store.getCheckpoint(a, deltas.get(0))).isNotNull();
+
+        // R22 applies the result in the same write that registers its own delta.
+        offsets.put(expiredPartitions == 2 ? new TableBucket(tableId, 33L, 0) : a, 22L);
+        FsPath file =
+                LakeTableHelper.storeLakeTableOffsetsFile(
+                        remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
+        helper.registerLakeTableSnapshotV2(
+                table,
+                new LakeTable.LakeSnapshotMetadata(78L, file, file),
+                base,
+                store,
+                emptyDelta(dir, base, 22));
+        assertThat(zookeeperClient.getLakeTableWithVersion(tableId).get().zkVersion())
+                .isEqualTo(version + 1);
+        if (!idleCheckpoint && expiredPartitions == 0) {
+            assertThat(history(tableId)).hasSize(22);
+            assertThat(tasks).isEmpty();
+            assertThat(store.getCheckpoint(a, deltas.get(0))).isNotNull();
+            return;
+        }
+        // File deletion runs only after the registration has succeeded.
+        assertThat(store.getCheckpoint(a, deltas.get(0))).isNotNull();
+        assertThat(tasks).hasSize(1);
+        tasks.remove(0).run();
+        assertThatThrownBy(() -> store.readDeltaManifest(deltas.get(0).getManifest()))
+                .isInstanceOf(IOException.class);
+        assertThat(store.getCheckpoint(a, deltas.get(0))).isNull();
+        assertThat(store.getCheckpoint(b, deltas.get(0))).isNull();
+        if (expiredPartitions == 2) {
+            // Keep R20, its two predecessors and both newer registrations.
+            assertThat(history(tableId)).containsExactly(82L, 81L, 80L, 79L, 78L);
+            assertThat(store.getCheckpoint(a, deltas.get(16))).isNull();
+        } else {
+            // A's R17 is the oldest checkpoint, so R15 (snapshot 85) and later survive.
+            assertThat(history(tableId)).containsExactly(85L, 84L, 83L, 82L, 81L, 80L, 79L, 78L);
+            assertThat(store.getCheckpoint(a, deltas.get(16))).isNotNull();
+            assertThat(store.readDeltaManifest(deltas.get(14).getManifest())).isNotNull();
+        }
+        if (idleCheckpoint) {
+            assertThat(store.getCheckpoint(b, deltas.get(19))).isNotNull();
+        }
+        assertThat(store.readDeltaManifest(deltas.get(17).getManifest())).isNotNull();
     }
 
     private static List<Long> history(long tableId) throws Exception {
@@ -633,11 +788,11 @@ class LakeTableHelperTest {
     }
 
     /** Helper to store offset files and return the FsPath. */
-    private FsPath storeOffsetFile(
-            LakeTableHelper helper, TablePath path, long tableId, long offset) throws Exception {
+    private static FsPath storeOffsetFile(TablePath path, long tableId, long offset)
+            throws Exception {
         Map<TableBucket, Long> offsets = new HashMap<>();
         offsets.put(new TableBucket(tableId, 0), offset);
-        return helper.storeLakeTableOffsetsFile(
+        return LakeTableHelper.storeLakeTableOffsetsFile(
                 remoteDataDir, path, new TableBucketOffsets(tableId, offsets));
     }
 

@@ -288,7 +288,14 @@ class UnionReadBoundaryPlannerITCase extends ClientToServerITCaseBase {
                     committer.prepareLakeSnapshot(
                             tableId, path, Collections.singletonMap(bucket, 1L));
             committer.commit(
-                    tableId, 42L, tieredPath, readablePath, tiered, Collections.emptyMap(), null);
+                    tableId,
+                    42L,
+                    tieredPath,
+                    readablePath,
+                    null,
+                    tiered,
+                    Collections.emptyMap(),
+                    null);
             PbUnionReadContext captured = UnionReadBoundaryPlanner.captureReadContext(admin, path);
             assertThat(captured.getLake().getSnapshotId()).isEqualTo(42);
             assertThat(captured.getLogRangeAt(0).getBaseline()).isEqualTo(1);
