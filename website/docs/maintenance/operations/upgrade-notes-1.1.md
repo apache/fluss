@@ -68,7 +68,7 @@ Projection is currently exposed through explicit Java row-based log scans. The
 Flink Source does not yet generate field projection hints from SQL expressions;
 see [#5568](https://github.com/apache/fluss/issues/5568). Missing fields and failed
 casts return SQL NULL; raw JSON null remains a Variant value. See
-[Variant field projection](../../table-design/data-types.md#projecting-variant-fields-in-java-log-scans)
+[Variant field projection](../../table-design/data-types/variant.md#projecting-variant-fields-in-java-log-scans)
 for explicit selections, casts, and ownership semantics.
 
 Compatibility tests exercise the current Java scanner against real RPC endpoints

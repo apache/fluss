@@ -177,53 +177,13 @@ SELECT shop_id, total_amount FROM pk_table WHERE num_orders > 1;
 
 ## Type Conversion
 
-Fluss's integration for Spark automatically converts between Spark and Fluss types.
-
 ### Fluss -> Apache Spark
 
-| Fluss         | Spark            |
-|---------------|------------------|
-| BOOLEAN       | BooleanType      |
-| TINYINT       | ByteType         |
-| SMALLINT      | ShortType        |
-| INT           | IntegerType      |
-| BIGINT        | LongType         |
-| FLOAT         | FloatType        |
-| DOUBLE        | DoubleType       |
-| CHAR          | CharType         |
-| STRING        | StringType       |
-| DECIMAL       | DecimalType      |
-| DATE          | DateType         |
-| TIMESTAMP     | TimestampNTZType |
-| TIMESTAMP_LTZ | TimestampType    |
-| BYTES         | BinaryType       |
-| ARRAY         | ArrayType        |
-| MAP           | MapType          |
-| ROW           | StructType       |
-
-:::note
-The `MAP` type is currently supported for table creation and schema mapping, but **read and write operations on MAP columns are not yet supported**. Full MAP type read/write support will be available soon.
-:::
+See [Data Type Mapping](../table-design/data-types/mapping.md) for the Spark
+type of each Fluss column. Check the [read](reads.md#all-data-types) and
+[write](writes.md#all-data-types) limitations for complex types such as `MAP`.
 
 ### Apache Spark -> Fluss
 
-| Spark            | Fluss                                         |
-|------------------|-----------------------------------------------|
-| BooleanType      | BOOLEAN                                       |
-| ByteType         | TINYINT                                       |
-| ShortType        | SMALLINT                                      |
-| IntegerType      | INT                                           |
-| LongType         | BIGINT                                        |
-| FloatType        | FLOAT                                         |
-| DoubleType       | DOUBLE                                        |
-| CharType         | CHAR                                          |
-| StringType       | STRING                                        |
-| VarcharType      | STRING                                        |
-| DecimalType      | DECIMAL                                       |
-| DateType         | DATE                                          |
-| TimestampType    | TIMESTAMP_LTZ                                 |
-| TimestampNTZType | TIMESTAMP                                     |
-| BinaryType       | BYTES                                         |
-| ArrayType        | ARRAY                                         |
-| MapType          | MAP (read/write not yet supported)             |
-| StructType       | ROW                                           |
+See the [Spark conversion rules](../table-design/data-types/mapping.md#apache-spark)
+for the reverse mapping, including binary values and timestamp precision.
