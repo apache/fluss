@@ -18,6 +18,10 @@
 package org.apache.fluss.rpc.netty.server;
 
 import org.apache.fluss.rpc.protocol.RequestType;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
+import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
+import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -36,6 +40,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
@@ -68,6 +73,55 @@ class RequestChannelTest {
         assertThat(connection.tryAcquireSlot()).isTrue();
         connection.releaseSlot();
         worker.requestFinished();
+    }
+
+    @Test
+    void testLateGrantAfterBufferedFrameBypassesQueue() {
+        RequestChannel worker = new RequestChannel(1);
+        RequestChannel.Connection other = worker.newConnection(() -> {});
+        AtomicBoolean bypass = new AtomicBoolean();
+        RpcRequest first = new TestRequest();
+        ConnectionRequestAdmission admission =
+                new ConnectionRequestAdmission(worker) {
+                    @Override
+                    protected boolean bypassesRequestQueue(ByteBuf frame) {
+                        return bypass.get();
+                    }
+
+                    @Override
+                    protected void processFrame(ChannelHandlerContext ctx, ByteBuf frame) {
+                        frame.release();
+                        if (!bypass.get()) {
+                            enqueue(first);
+                        }
+                    }
+
+                    @Override
+                    protected void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
+                        throw new AssertionError(cause);
+                    }
+                };
+        EmbeddedChannel channel = new EmbeddedChannel(admission);
+        try {
+            channel.pipeline().fireChannelRead(Unpooled.buffer().writeByte(1));
+            assertThat(worker.pollRequest(0)).isSameAs(first);
+            worker.requestFinished();
+            assertThat(other.tryAcquireSlot()).isTrue();
+
+            ByteBuf buffered = Unpooled.buffer().writeByte(2);
+            channel.pipeline().fireChannelRead(buffered);
+            assertThat(buffered.refCnt()).isOne();
+            bypass.set(true);
+            channel.runPendingTasks();
+            assertThat(buffered.refCnt()).isZero();
+
+            other.releaseSlot();
+            channel.runPendingTasks();
+            assertThat(other.tryAcquireSlot()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+            other.close();
+        }
     }
 
     @Test

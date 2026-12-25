@@ -81,7 +81,8 @@ public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAd
             frame.release();
             return;
         }
-        if (!hasBufferedFrames() && (bypassesRequestQueue(frame) || tryAcquireSlot())) {
+        boolean wasEmpty = !hasBufferedFrames();
+        if (wasEmpty && (bypassesRequestQueue(frame) || tryAcquireSlot())) {
             dispatch(ctx, frame);
             return;
         }
@@ -89,7 +90,9 @@ public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAd
             bufferedFrames = new ArrayDeque<>(1);
         }
         bufferedFrames.addLast(frame);
-        ctx.channel().config().setAutoRead(false);
+        if (wasEmpty) {
+            ctx.channel().config().setAutoRead(false);
+        }
     }
 
     /** Delivers a framing failure only after valid frames preceding the malformed suffix. */
@@ -172,7 +175,11 @@ public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAd
             Throwable failure = deferredFramingFailure;
             closeAdmission();
             handleFailure(ctx, failure);
-        } else if (connection.hasLocalCapacity()) {
+            return;
+        }
+        // Return any late reservation when no buffered frame remains to consume it.
+        connection.releaseSlot();
+        if (connection.hasLocalCapacity()) {
             ctx.channel().config().setAutoRead(true);
         }
     }
