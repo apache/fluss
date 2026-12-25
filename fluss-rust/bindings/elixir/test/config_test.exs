@@ -193,6 +193,26 @@ defmodule Fluss.ConfigTest do
     assert config.security_protocol == "sasl"
   end
 
+  test "security_sasl_authorization_id defaults to nil" do
+    assert Fluss.Config.new("localhost:9123").security_sasl_authorization_id == nil
+  end
+
+  test "set_security_sasl_authorization_id/2 sets the SASL authorization ID" do
+    config =
+      Fluss.Config.new("localhost:9123")
+      |> Fluss.Config.set_security_sasl_authorization_id("alice")
+
+    assert config.security_sasl_authorization_id == "alice"
+  end
+
+  test "set_security_sasl_authorization_id/2 accepts an empty authorization ID" do
+    config =
+      Fluss.Config.new("localhost:9123")
+      |> Fluss.Config.set_security_sasl_authorization_id("")
+
+    assert config.security_sasl_authorization_id == ""
+  end
+
   test "set_security_sasl_mechanism/2 sets the SASL mechanism" do
     config =
       Fluss.Config.new("localhost:9123")

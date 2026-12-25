@@ -51,6 +51,7 @@ pub struct NifConfig {
     pub scanner_remote_log_prefetch_num: Option<u64>,
     pub scanner_remote_log_read_concurrency: Option<u64>,
     pub security_protocol: Option<String>,
+    pub security_sasl_authorization_id: Option<String>,
     pub security_sasl_mechanism: Option<String>,
     pub security_sasl_password: Option<String>,
     pub security_sasl_username: Option<String>,
@@ -77,6 +78,7 @@ impl NifConfig {
         let mut config = Config {
             bootstrap_servers: self.bootstrap_servers,
             scanner_io_tmp_dir: self.scanner_io_tmp_dir,
+            security_sasl_authorization_id: self.security_sasl_authorization_id,
             ..Config::default()
         };
         if let Some(timeout) = self.connect_timeout_ms {
@@ -227,6 +229,7 @@ mod tests {
             scanner_remote_log_prefetch_num: None,
             scanner_remote_log_read_concurrency: None,
             security_protocol: None,
+            security_sasl_authorization_id: None,
             security_sasl_mechanism: None,
             security_sasl_password: None,
             security_sasl_username: None,
@@ -300,6 +303,19 @@ mod tests {
             let core = config.into_core();
             assert_eq!(core.scanner_io_tmp_dir.as_deref(), directory);
             assert_eq!(core.bootstrap_servers, "localhost:9123");
+        }
+    }
+
+    #[test]
+    fn security_sasl_authorization_id_is_preserved_in_core_config() {
+        for authorization_id in [None, Some("alice"), Some("")] {
+            let mut config = default_config();
+            config.security_sasl_authorization_id = authorization_id.map(str::to_string);
+            let core = config.into_core();
+            assert_eq!(
+                core.security_sasl_authorization_id.as_deref(),
+                authorization_id
+            );
         }
     }
 }
