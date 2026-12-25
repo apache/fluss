@@ -43,6 +43,7 @@ public abstract class ConnectionRequestAdmission extends ChannelInboundHandlerAd
     private boolean releaseSlotOnReturn;
     private boolean closed;
 
+    /** Creates one connection initially assigned to the supplied worker. */
     protected ConnectionRequestAdmission(RequestChannel requestChannel) {
         this.connection =
                 requestChannel.newConnection(() -> ctx.executor().execute(this::resumeReads));

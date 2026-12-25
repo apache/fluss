@@ -37,8 +37,8 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * A worker's view of the per-connection request queues in a listener resource group.
  *
  * <p>Workers share a {@link ChannelGroup} for admission. Each worker locks its own ready queue,
- * running connection and owned FIFOs. Steals take both locks in worker index order. Admission and
- * resume callbacks run outside worker locks.
+ * running connection and owned FIFOs. Steals take both locks in worker index order. Group admission
+ * and resume callbacks run outside worker locks. Local capacity checks may acquire the owner lock.
  *
  * <ul>
  *   <li>Each TCP {@link Connection} has its own FIFO and at most one synchronous request in flight
@@ -438,7 +438,8 @@ public class RequestChannel {
         }
 
         int requestsCount() {
-            // This lock-free metric read may be approximate during work stealing.
+            // This lock-free metric read is approximate during concurrent queue updates,
+            // including work stealing.
             int total = 0;
             for (RequestChannel worker : workers) {
                 total += worker.queued;

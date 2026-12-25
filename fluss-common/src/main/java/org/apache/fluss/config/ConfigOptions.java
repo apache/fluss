@@ -1461,8 +1461,8 @@ public class ConfigOptions {
                     .intType()
                     .defaultValue(500)
                     .withDescription(
-                            "The maximum number of requests waiting to be claimed by workers "
-                                    + "in each listener resource group, including reserved reads. "
+                            "The hard limit on queued requests plus reserved admission slots "
+                                    + "per listener resource group. "
                                     + "A separate internal listener has its own quota. All external "
                                     + "listeners share one quota.");
 

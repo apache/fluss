@@ -26,6 +26,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -34,6 +36,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -195,7 +198,9 @@ class RequestChannelTest {
         assertThat(secondWorker.requestsCount()).isOne();
 
         firstWorker.requestFinished();
-        assertThat(firstWorker.pollRequest(0)).isNull();
+        assertThat(firstWorker.pollRequest(0))
+                .as("third must remain queued until second finishes")
+                .isNull();
         secondWorker.requestFinished();
         assertThat(secondWorker.pollRequest(0)).isSameAs(third);
         secondWorker.requestFinished();
@@ -345,9 +350,16 @@ class RequestChannelTest {
         RequestChannel home = group.workers[0];
         ExecutorService pool = Executors.newFixedThreadPool(producers + group.workers.length);
         AtomicIntegerArray next = new AtomicIntegerArray(producers);
+        AtomicIntegerArray inFlight = new AtomicIntegerArray(producers);
         CountDownLatch stolen = new CountDownLatch(1);
-        CountDownLatch drained = new CountDownLatch(producers * requests);
-        List<Future<?>> writers = new ArrayList<>();
+        AtomicInteger remaining = new AtomicInteger(producers * requests + producers);
+        CompletableFuture<Void> drained = new CompletableFuture<>();
+        Runnable finishRequestOrWriter =
+                () -> {
+                    if (remaining.decrementAndGet() == 0) {
+                        drained.complete(null);
+                    }
+                };
         List<Future<?>> readers = new ArrayList<>();
         try {
             for (int i = 0; i < producers; i++) {
@@ -359,31 +371,30 @@ class RequestChannelTest {
                 if (admitted) {
                     connection.enqueue(new SequencedRequest(id, 0));
                 }
-                writers.add(
-                        pool.submit(
-                                () -> {
-                                    assertThat(stolen.await(5, TimeUnit.SECONDS)).isTrue();
-                                    for (int sequence = admitted ? 1 : 0;
-                                            sequence < requests;
-                                            sequence++) {
-                                        while (!connection.tryAcquireSlot()) {
-                                            assertThat(resume.tryAcquire(5, TimeUnit.SECONDS))
-                                                    .isTrue();
-                                        }
-                                        assertThat(
-                                                        connection.enqueue(
-                                                                new SequencedRequest(id, sequence)))
-                                                .isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
-                                    }
-                                    connection.tryAcquireSlot();
-                                    connection.close();
-                                    assertThat(connection.tryAcquireSlot()).isFalse();
-                                    return null;
-                                }));
+                submitTask(
+                        pool,
+                        drained,
+                        () -> {
+                            assertThat(stolen.await(5, TimeUnit.SECONDS)).isTrue();
+                            for (int sequence = admitted ? 1 : 0; sequence < requests; sequence++) {
+                                while (!connection.tryAcquireSlot()) {
+                                    assertThat(resume.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
+                                }
+                                assertThat(connection.enqueue(new SequencedRequest(id, sequence)))
+                                        .isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
+                            }
+                            connection.tryAcquireSlot();
+                            connection.close();
+                            assertThat(connection.tryAcquireSlot()).isFalse();
+                            finishRequestOrWriter.run();
+                            return null;
+                        });
             }
             for (RequestChannel worker : group.workers) {
                 readers.add(
-                        pool.submit(
+                        submitTask(
+                                pool,
+                                drained,
                                 () -> {
                                     if (worker == home) {
                                         assertThat(stolen.await(5, TimeUnit.SECONDS)).isTrue();
@@ -396,26 +407,16 @@ class RequestChannelTest {
                                         }
                                         stolen.countDown();
                                         SequencedRequest item = (SequencedRequest) request;
+                                        assertThat(inFlight.compareAndSet(item.id, 0, 1)).isTrue();
                                         assertThat(next.getAndIncrement(item.id))
                                                 .isEqualTo(item.sequence);
+                                        inFlight.set(item.id, 0);
                                         worker.requestFinished();
-                                        drained.countDown();
+                                        finishRequestOrWriter.run();
                                     }
                                 }));
             }
-            try {
-                for (Future<?> writer : writers) {
-                    writer.get(10, TimeUnit.SECONDS);
-                }
-                assertThat(drained.await(5, TimeUnit.SECONDS)).isTrue();
-            } catch (Exception | AssertionError failure) {
-                for (Future<?> reader : readers) {
-                    if (reader.isDone()) {
-                        reader.get();
-                    }
-                }
-                throw failure;
-            }
+            drained.get(10, TimeUnit.SECONDS);
             assertThat(group.requestsCount()).isZero();
             for (int i = 0; i < producers; i++) {
                 assertThat(next.get(i)).isEqualTo(requests);
@@ -430,6 +431,19 @@ class RequestChannelTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    private static Future<?> submitTask(
+            ExecutorService pool, CompletableFuture<Void> drained, Callable<Void> task) {
+        return pool.submit(
+                () -> {
+                    try {
+                        return task.call();
+                    } catch (Throwable failure) {
+                        drained.completeExceptionally(failure);
+                        throw failure;
+                    }
+                });
     }
 
     private static void submit(RequestChannel.Connection connection, RpcRequest request) {
