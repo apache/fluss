@@ -69,6 +69,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# Debug info makes the Rust caches much larger.
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 # At peak hours ubuntu-latest jobs wait over an hour, while jobs on an explicit
 # label start within minutes. So jobs here name a label directly.
 jobs:
@@ -203,7 +207,7 @@ jobs:
       - name: Install RocksDB build dependencies
         run: sudo apt-get update && sudo apt-get install -y libclang-dev
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -249,7 +253,7 @@ jobs:
       - name: Install protobuf compiler
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             fluss-gateway
@@ -298,7 +302,7 @@ jobs:
         with:
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -352,7 +356,7 @@ jobs:
         with:
           save-cache: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -399,7 +403,7 @@ jobs:
       - name: Install C++ binding MSRV
         run: rustup toolchain install 1.95.0 --profile minimal
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
@@ -460,7 +464,7 @@ jobs:
           otp-version: ${{ env.OTP_VERSION }}
           elixir-version: ${{ env.ELIXIR_VERSION }}
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}

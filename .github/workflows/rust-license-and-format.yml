@@ -62,6 +62,10 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
+# Debug info makes the Rust caches much larger.
+env:
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 defaults:
   run:
     working-directory: fluss-rust
@@ -111,7 +115,7 @@ jobs:
           done
 
       - name: Rust Cache
-        uses: Swatinem/rust-cache@c19371144df3bb44fab255c43d04cbc2ab54d1c4 # v2.9.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: fluss-rust
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
