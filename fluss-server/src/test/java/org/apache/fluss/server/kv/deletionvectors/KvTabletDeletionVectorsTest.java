@@ -446,9 +446,7 @@ class KvTabletDeletionVectorsTest {
         open(tableConf, DATA1_SCHEMA_PK, kvDir);
         put(upsert(1, "v1"));
         kv.close();
-        DeletionVectorManager.open(
-                        log.getTableBucket(), kvDir, null, null, () -> 0, null, Long.MAX_VALUE)
-                .close();
+        DeletionVectorManager.open(log.getTableBucket(), kvDir, null, null, () -> 0, null).close();
     }
 
     private void put(KvRecord... changes) throws Exception {

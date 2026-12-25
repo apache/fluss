@@ -17,9 +17,7 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
-import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
-import org.apache.fluss.exception.DeletionVectorsTooLargeException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
@@ -83,7 +81,14 @@ class DeletionVectorManagerTest {
     @BeforeEach
     void beforeEach() throws Exception {
         bucketDeltas = new TestingLocalBucketDeltas(BUCKET, tempDir);
-        manager = open(Long.MAX_VALUE);
+        manager =
+                DeletionVectorManager.open(
+                        BUCKET,
+                        new File(tempDir, "kv"),
+                        null,
+                        null,
+                        () -> highWatermark,
+                        scheduler);
     }
 
     @AfterEach
@@ -235,21 +240,6 @@ class DeletionVectorManagerTest {
                 .hasMessageContaining("on lake snapshot " + lakeSnapshotId + ", not on -1");
     }
 
-    @Test
-    void testTooLargeDeletionVectorsAreRefused() throws Exception {
-        manager.close();
-        manager = open(20);
-        assertOnlyLiveVersionsAreVisible();
-
-        upsert("k");
-        upsert("k");
-        commit(logEndOffset);
-        scheduler.runNext();
-        assertThatThrownBy(this::read)
-                .isInstanceOf(DeletionVectorsTooLargeException.class)
-                .hasMessageContaining(ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE.key());
-    }
-
     /** A task, a new lake snapshot and a read can come after the close. */
     @Test
     void testCallsAfterClose() throws Exception {
@@ -262,17 +252,6 @@ class DeletionVectorManagerTest {
         assertThat(nextOffsetToApply()).isZero();
         assertThat(scheduler.delays).isEmpty();
         assertThatThrownBy(this::read).isInstanceOf(NotLeaderOrFollowerException.class);
-    }
-
-    private DeletionVectorManager open(long maxResponseSize) throws IOException {
-        return DeletionVectorManager.open(
-                BUCKET,
-                new File(tempDir, "kv"),
-                null,
-                null,
-                () -> highWatermark,
-                scheduler,
-                maxResponseSize);
     }
 
     private void upsert(String key) {

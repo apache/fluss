@@ -662,10 +662,7 @@ public final class KvTablet {
                                 kv.getBlockCache(),
                                 kv.getWriteBufferManager(),
                                 logTablet::getHighWatermark,
-                                deletionVectorScheduler,
-                                serverConf
-                                        .get(ConfigOptions.KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE)
-                                        .getBytes());
+                                deletionVectorScheduler);
             } catch (Throwable t) {
                 // the tablet wasn't created, so its RocksDB must not keep the directory locked
                 IOUtils.closeQuietly(kv);

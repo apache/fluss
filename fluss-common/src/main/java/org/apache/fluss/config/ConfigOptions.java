@@ -3248,17 +3248,6 @@ public class ConfigOptions {
                             "Pins the top-level blocks of partitioned indexes and filters in the block cache. "
                                     + "Managed RocksDB memory always pins these blocks regardless of this option.");
 
-    public static final ConfigOption<MemorySize> KV_DELETION_VECTORS_MAX_READ_VIEW_SIZE =
-            key("kv.deletion-vectors.max-read-view-size")
-                    .memoryType()
-                    .defaultValue(MemorySize.parse("1gb"))
-                    .withDescription(
-                            "The maximum size of the deletion vectors that a bucket's leader "
-                                    + "returns to one read. They grow with the changes that are "
-                                    + "not tiered yet. If they are larger, union reads and tiering "
-                                    + "of the table fail until this is raised. It must be less "
-                                    + "than 2 GiB.");
-
     // ------------------------------------------------------------------------
     //  ConfigOptions for Kv recovering
     // ------------------------------------------------------------------------

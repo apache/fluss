@@ -37,7 +37,6 @@ import org.apache.fluss.exception.DatabaseAlreadyExistException;
 import org.apache.fluss.exception.DatabaseNotEmptyException;
 import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
-import org.apache.fluss.exception.DeletionVectorsTooLargeException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidDatabaseException;
@@ -693,8 +692,6 @@ public interface Admin extends AutoCloseable {
      * <ul>
      *   <li>{@link DeletionVectorsNotReadyException}: If the leader cannot serve them yet, for
      *       example while it rebuilds its position index.
-     *   <li>{@link DeletionVectorsTooLargeException}: If they are larger than {@code
-     *       kv.deletion-vectors.max-read-view-size} of the tablet server.
      *   <li>{@link InvalidTableException}: If the table has no deletion vectors.
      *   <li>{@link LeaderNotAvailableException}: If the bucket's leader is unknown.
      * </ul>
