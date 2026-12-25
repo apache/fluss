@@ -26,6 +26,7 @@ public enum RuleId {
     LOG_MANIFEST("log-manifest"),
     KV_SNAPSHOT_FILE("kv-snapshot-file"),
     KV_SHARED_SST("kv-shared-sst"),
+    POSITION_INDEX("position-index"),
     UNKNOWN("unknown");
 
     private final String auditTag;

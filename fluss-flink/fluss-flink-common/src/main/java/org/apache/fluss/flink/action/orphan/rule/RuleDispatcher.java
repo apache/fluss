@@ -43,6 +43,7 @@ public final class RuleDispatcher {
     private final FileRule logManifestRule;
     private final FileRule kvSnapshotFileRule = new KvSnapshotFileRule();
     private final FileRule kvSharedSstRule = new KvSharedSstRule();
+    private final FileRule positionIndexRule = new PositionIndexRule();
 
     public RuleDispatcher() {
         this(false);
@@ -72,6 +73,9 @@ public final class RuleDispatcher {
         }
         if (LogSegmentRule.isSegmentDir(parentName)) {
             return logSegmentRule;
+        }
+        if (PositionIndexRule.isIndexFile(path)) {
+            return positionIndexRule;
         }
         return UNKNOWN_RULE;
     }

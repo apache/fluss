@@ -185,6 +185,10 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         assertThat(latestSnapshot().getSnapshotId()).isEqualTo(10);
         assertThat(admin.getPositionIndexDeltaManifestPath(tableId, 1).get())
                 .isEqualTo(originalManifest);
+        assertThat(admin.listPositionIndexDeltaManifestPaths(tableId).get())
+                .containsExactly(
+                        originalManifest,
+                        admin.getPositionIndexDeltaManifestPath(tableId, 10).get());
         assertThatThrownBy(() -> admin.getPositionIndexDeltaManifestPath(tableId, 2).get())
                 .cause()
                 .isInstanceOf(LakeTableSnapshotNotExistException.class);

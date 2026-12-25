@@ -114,6 +114,7 @@ import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsRequest;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
 import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
 import org.apache.fluss.rpc.messages.ListTablesRequest;
@@ -707,6 +708,13 @@ public class FlussAdmin implements Admin {
                         .setSnapshotId(snapshotId);
         return gateway.listPositionIndexDeltaManifests(request)
                 .thenApply(response -> response.getManifestPathAt(0));
+    }
+
+    @Override
+    public CompletableFuture<List<String>> listPositionIndexDeltaManifestPaths(long tableId) {
+        return gateway.listPositionIndexDeltaManifests(
+                        new ListPositionIndexDeltaManifestsRequest().setTableId(tableId))
+                .thenApply(ListPositionIndexDeltaManifestsResponse::getManifestPathsList);
     }
 
     @Override
