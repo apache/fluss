@@ -79,6 +79,19 @@ TEST(FfiConverterTest, RemoteLogDirectoryConfiguration) {
     EXPECT_EQ(std::string(ffi_config.scanner_io_tmp_dir), "/tmp/fluss logs");
 }
 
+TEST(FfiConverterTest, SaslAuthorizationIdConfiguration) {
+    fluss::Configuration config;
+    EXPECT_TRUE(config.security_sasl_authorization_id.empty());
+    EXPECT_TRUE(fluss::utils::to_ffi_config(config).security_sasl_authorization_id.empty());
+
+    config.security_sasl_authorization_id = "alice";
+    auto ffi_config = fluss::utils::to_ffi_config(config);
+    EXPECT_EQ(std::string(ffi_config.security_sasl_authorization_id), "alice");
+
+    config.security_sasl_authorization_id = "";
+    EXPECT_TRUE(fluss::utils::to_ffi_config(config).security_sasl_authorization_id.empty());
+}
+
 TEST(FfiConverterTest, WriterRetryBackoffConfiguration) {
     fluss::Configuration config;
     EXPECT_EQ(config.writer_retry_backoff_ms, 100u);

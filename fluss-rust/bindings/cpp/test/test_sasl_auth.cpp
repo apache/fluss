@@ -110,6 +110,63 @@ TEST_F(SaslAuthTest, SaslConnectWithUnknownUser) {
         << "Expected 'Authentication failed' in: " << result.error_message;
 }
 
+TEST_F(SaslAuthTest, SaslAuthorizationIdOfAuthenticatedUser) {
+    // An empty or own authorization ID keeps the authenticated user.
+    for (const std::string authorization_id : {"", "admin"}) {
+        fluss::Configuration config;
+        config.bootstrap_servers = sasl_servers();
+        config.security_protocol = "sasl";
+        config.security_sasl_mechanism = "PLAIN";
+        config.security_sasl_username = "admin";
+        config.security_sasl_password = "admin-secret";
+        config.security_sasl_authorization_id = authorization_id;
+
+        fluss::Connection conn;
+        ASSERT_OK(fluss::Connection::Create(config, conn));
+
+        fluss::Admin admin;
+        ASSERT_OK(conn.GetAdmin(admin));
+
+        bool exists = false;
+        ASSERT_OK(admin.DatabaseExists("some_nonexistent_db_authorization_id", exists));
+        ASSERT_FALSE(exists);
+    }
+}
+
+TEST_F(SaslAuthTest, SaslAuthorizationIdWithoutProxyGrant) {
+    // Acting as another user without a proxy grant is rejected by the server.
+    fluss::Configuration config;
+    config.bootstrap_servers = sasl_servers();
+    config.security_protocol = "sasl";
+    config.security_sasl_mechanism = "PLAIN";
+    config.security_sasl_username = "admin";
+    config.security_sasl_password = "admin-secret";
+    config.security_sasl_authorization_id = "alice";
+
+    fluss::Connection conn;
+    auto result = fluss::Connection::Create(config, conn);
+    ASSERT_FALSE(result.Ok());
+    EXPECT_EQ(result.error_code, fluss::ErrorCode::AUTHENTICATE_EXCEPTION);
+}
+
+TEST_F(SaslAuthTest, SaslAuthorizationIdIsValidatedOnConnect) {
+    fluss::Configuration config;
+    config.bootstrap_servers = sasl_servers();
+    config.security_protocol = "sasl";
+    config.security_sasl_mechanism = "PLAIN";
+    config.security_sasl_username = "admin";
+    config.security_sasl_password = "admin-secret";
+    config.security_sasl_authorization_id = std::string("ali\0ce", 6);
+
+    fluss::Connection conn;
+    auto result = fluss::Connection::Create(config, conn);
+    ASSERT_FALSE(result.Ok());
+    EXPECT_NE(
+        result.error_message.find("security_sasl_authorization_id must not contain NUL bytes"),
+        std::string::npos)
+        << "Expected a NUL byte validation error in: " << result.error_message;
+}
+
 TEST_F(SaslAuthTest, SaslClientToPlaintextServer) {
     fluss::Configuration config;
     config.bootstrap_servers = plaintext_servers();
