@@ -69,6 +69,9 @@ public class RocksDBKv implements AutoCloseable {
     /** RocksDB property name for the total size of SST files in the current LSM tree. */
     private static final String LIVE_SST_FILES_SIZE = "rocksdb.live-sst-files-size";
 
+    /** RocksDB property name for the total size of live BlobDB files. */
+    private static final String LIVE_BLOB_FILE_SIZE = "rocksdb.live-blob-file-size";
+
     private static final float DELAYED_WRITE_PRESSURE_FLOOR = 0.8f;
 
     private static final long L0_REFRESH_INTERVAL_NANOS = TimeUnit.MILLISECONDS.toNanos(100);
@@ -491,6 +494,11 @@ public class RocksDBKv implements AutoCloseable {
     /** Returns the total size in bytes of the live SST files. */
     public long liveSstFilesSize() {
         return readLongProperty(LIVE_SST_FILES_SIZE);
+    }
+
+    /** Returns the total size in bytes of the live BlobDB files. */
+    public long liveBlobFilesSize() {
+        return readLongProperty(LIVE_BLOB_FILE_SIZE);
     }
 
     @Override
