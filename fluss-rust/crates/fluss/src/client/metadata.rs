@@ -407,8 +407,12 @@ impl Metadata {
     }
 
     /// A rolling replacement can invalidate every cached address. Try each known tablet
-    /// once, then rediscover nodes from bootstrap using the existing backoff.
-    pub(super) async fn refresh_server_nodes(&self, target: Option<GatewayTarget>) -> Result<()> {
+    /// once, then rediscover nodes from bootstrap using the existing backoff. Returns the
+    /// tablet server that answered, or `None` when rediscovered through bootstrap.
+    pub(super) async fn refresh_server_nodes(
+        &self,
+        target: Option<GatewayTarget>,
+    ) -> Result<Option<ServerNode>> {
         let mut tablets = self.get_cluster().get_server_nodes();
         tablets.retain(|s| s.server_type() == &ServerType::TabletServer);
         tablets.shuffle(&mut rand::rng());
@@ -421,7 +425,10 @@ impl Metadata {
             )
             .await
             {
-                Ok(response) => return self.update(response).await,
+                Ok(response) => {
+                    self.update(response).await?;
+                    return Ok(Some(tablet));
+                }
                 Err(error) if GatewayTarget::needs_refresh(&error) => continue,
                 Err(error) => return Err(error),
             }
@@ -433,7 +440,8 @@ impl Metadata {
             target,
         )
         .await?;
-        self.update(response).await
+        self.update(response).await?;
+        Ok(None)
     }
 
     pub async fn update_tables_metadata(
