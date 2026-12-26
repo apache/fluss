@@ -31,6 +31,7 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
+import org.apache.fluss.row.encode.ConditionalDeleteRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
@@ -63,6 +64,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     /** Whether this table supports retract (only AGGREGATION merge engine). */
     private final boolean supportsRetract;
 
+    @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
     private volatile boolean emitMutationType;
 
     UpsertWriterImpl(
@@ -92,6 +94,11 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
 
         this.tableInfo = tableInfo;
         this.mergeMode = mergeMode;
+        this.conditionalDeleteRowEncoder =
+                mergeMode == MergeMode.DEFAULT
+                        ? ConditionalDeleteRowEncoder.create(
+                                tableInfo.getSchema(), kvFormat, targetColumns)
+                        : null;
         this.supportsRetract =
                 tableInfo
                         .getTableConfig()
@@ -220,12 +227,14 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =
-                emitMutationType
+                (conditionalDeleteRowEncoder != null || emitMutationType)
                         ? WriteRecord.forMutation(
                                 MutationType.DELETE,
                                 tableInfo,
                                 getPhysicalPath(row),
-                                null,
+                                conditionalDeleteRowEncoder != null
+                                        ? conditionalDeleteRowEncoder.encode(row)
+                                        : null,
                                 key,
                                 bucketKey,
                                 writeFormat,
@@ -239,6 +248,9 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 writeFormat,
                                 targetColumns,
                                 mergeMode);
+        if (conditionalDeleteRowEncoder != null) {
+            emitMutationType = true;
+        }
         return sendWithResult(record, DeleteResult::new);
     }
 

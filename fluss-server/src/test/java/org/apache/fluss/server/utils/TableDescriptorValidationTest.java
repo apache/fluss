@@ -28,6 +28,7 @@ import org.apache.fluss.metadata.AggFunction;
 import org.apache.fluss.metadata.AggFunctionType;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.KvFormat;
@@ -46,6 +47,7 @@ import org.apache.fluss.types.DataTypes;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -89,6 +91,50 @@ class TableDescriptorValidationTest {
             assertThatThrownBy(() -> validate(descriptor, null))
                     .isInstanceOf(InvalidConfigException.class)
                     .hasMessageContaining(engine.name().toLowerCase(Locale.ROOT));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "false, false,        , false",
+        "false, false, ALLOW  , false",
+        "false, true,         , true",
+        "false, false, IGNORE , true",
+        "false, false, DISABLE, true",
+        "true,  false,        , true"
+    })
+    void testSequenceGroupProtectedColumnNullability(
+            boolean nullable,
+            boolean removeRecordOnDelete,
+            DeleteBehavior behavior,
+            boolean valid) {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("ts", DataTypes.INT().copy(false))
+                        .column("v", DataTypes.STRING().copy(nullable))
+                        .primaryKey("k")
+                        .sequenceGroup(
+                                Collections.singletonList("ts"),
+                                Collections.singletonList("v"),
+                                removeRecordOnDelete)
+                        .build();
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1);
+        if (behavior != null) {
+            builder.property(ConfigOptions.TABLE_DELETE_BEHAVIOR, behavior);
+        }
+        TableDescriptor descriptor = builder.build();
+        if (valid) {
+            assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        } else {
+            assertThatThrownBy(() -> validate(descriptor, null))
+                    .isInstanceOf(InvalidConfigException.class)
+                    .hasMessageContaining(
+                            "Protected column 'v' in a sequence group must be nullable");
         }
     }
 

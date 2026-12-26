@@ -22,11 +22,13 @@ import org.apache.fluss.metadata.Schema;
 
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
 import static org.apache.fluss.config.FlussConfigUtils.SEQUENCE_GROUP_OPTION_PREFIX;
 import static org.apache.fluss.config.FlussConfigUtils.SEQUENCE_GROUP_OPTION_SUFFIX;
+import static org.apache.fluss.config.FlussConfigUtils.SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** Converts between Flink table options and Fluss sequence groups. */
@@ -34,20 +36,42 @@ final class SequenceGroupOptions {
     private SequenceGroupOptions() {}
 
     static List<Schema.SequenceGroup> parse(Map<String, String> options) {
-        List<Schema.SequenceGroup> groups = new ArrayList<>();
+        List<Map.Entry<String, String>> declarations = new ArrayList<>();
+        Map<List<String>, Boolean> removalPolicies = new HashMap<>();
         for (Map.Entry<String, String> entry : options.entrySet()) {
             String key = entry.getKey();
-            if (FlussConfigUtils.isSequenceGroupOption(key)) {
-                String names =
-                        key.substring(
-                                SEQUENCE_GROUP_OPTION_PREFIX.length(),
-                                key.length() - SEQUENCE_GROUP_OPTION_SUFFIX.length());
-                groups.add(
-                        new Schema.SequenceGroup(
-                                splitColumns(names, key, "sequence columns"),
-                                splitColumns(entry.getValue(), key, "protected columns")));
+            if (!key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX)) {
+                continue;
+            }
+            if (hasSuffix(key, SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX)) {
+                String value = entry.getValue();
+                checkArgument(
+                        "true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value),
+                        "Invalid option '%s': expected true or false.",
+                        key);
+                List<String> columns = sequenceColumns(key, SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX);
+                checkArgument(
+                        removalPolicies.put(columns, Boolean.parseBoolean(value)) == null,
+                        "Duplicate delete policy for sequence columns %s.",
+                        columns);
+            } else if (hasSuffix(key, SEQUENCE_GROUP_OPTION_SUFFIX)) {
+                declarations.add(entry);
             }
         }
+        List<Schema.SequenceGroup> groups = new ArrayList<>();
+        for (Map.Entry<String, String> entry : declarations) {
+            String key = entry.getKey();
+            List<String> columns = sequenceColumns(key, SEQUENCE_GROUP_OPTION_SUFFIX);
+            groups.add(
+                    new Schema.SequenceGroup(
+                            columns,
+                            splitColumns(entry.getValue(), key, "protected columns"),
+                            Boolean.TRUE.equals(removalPolicies.remove(columns))));
+        }
+        checkArgument(
+                removalPolicies.isEmpty(),
+                "Missing matching sequence-group declaration for remove-record-on-delete on %s.",
+                removalPolicies.keySet());
         groups.sort(
                 Comparator.comparing(group -> String.join(",", group.getSequenceColumnNames())));
         return groups;
@@ -55,7 +79,10 @@ final class SequenceGroupOptions {
 
     static void addToSchema(Map<String, String> options, Schema.Builder builder) {
         for (Schema.SequenceGroup group : parse(options)) {
-            builder.sequenceGroup(group.getSequenceColumnNames(), group.getProtectedColumnNames());
+            builder.sequenceGroup(
+                    group.getSequenceColumnNames(),
+                    group.getProtectedColumnNames(),
+                    group.isRemoveRecordOnDelete());
         }
     }
 
@@ -63,11 +90,15 @@ final class SequenceGroupOptions {
         // Legacy custom properties can describe groups that the server never enforced.
         options.keySet().removeIf(FlussConfigUtils::isSequenceGroupOption);
         for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
-            String key =
+            String prefix =
                     SEQUENCE_GROUP_OPTION_PREFIX
-                            + formatGroupColumns(group.getSequenceColumnNames())
-                            + SEQUENCE_GROUP_OPTION_SUFFIX;
-            options.put(key, formatGroupColumns(group.getProtectedColumnNames()));
+                            + formatGroupColumns(group.getSequenceColumnNames());
+            options.put(
+                    prefix + SEQUENCE_GROUP_OPTION_SUFFIX,
+                    formatGroupColumns(group.getProtectedColumnNames()));
+            if (group.isRemoveRecordOnDelete()) {
+                options.put(prefix + SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX, "true");
+            }
         }
     }
 
@@ -79,6 +110,19 @@ final class SequenceGroupOptions {
                     column);
         }
         return String.join(",", columns);
+    }
+
+    private static boolean hasSuffix(String key, String suffix) {
+        return key.length() >= SEQUENCE_GROUP_OPTION_PREFIX.length() + suffix.length()
+                && key.endsWith(suffix);
+    }
+
+    private static List<String> sequenceColumns(String key, String suffix) {
+        return splitColumns(
+                key.substring(
+                        SEQUENCE_GROUP_OPTION_PREFIX.length(), key.length() - suffix.length()),
+                key,
+                "sequence columns");
     }
 
     private static List<String> splitColumns(String value, String key, String description) {

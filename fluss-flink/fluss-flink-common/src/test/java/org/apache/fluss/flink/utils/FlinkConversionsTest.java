@@ -474,6 +474,14 @@ public class FlinkConversionsTest {
 
     @Test
     void testInvalidSequenceGroupOptions() {
+        Map<String, String> policies = new LinkedHashMap<>();
+        policies.put("fields.g1.sequence-group", "a");
+        policies.put("fields.g1.sequence-group.remove-record-on-delete", "yes");
+        assertRejected(policies, "expected true or false");
+        assertRejected(
+                Collections.singletonMap(
+                        "fields.g2.sequence-group.remove-record-on-delete", "false"),
+                "Missing matching sequence-group");
         assertThatThrownBy(
                         () ->
                                 FlinkConversions.parseSequenceGroups(
@@ -510,9 +518,11 @@ public class FlinkConversionsTest {
                 TableDescriptor.builder(toFlussTableWithOptions(Collections.emptyMap()))
                         .customProperty("fields.g1.sequence-group", "a")
                         .customProperty("fields.sequence-group", "custom")
+                        .customProperty("fields.sequence-group.remove-record-on-delete", "custom")
                         .build();
         assertThat(toFlinkOptions(descriptor))
                 .containsEntry("fields.sequence-group", "custom")
+                .containsEntry("fields.sequence-group.remove-record-on-delete", "custom")
                 .doesNotContainKey("fields.g1.sequence-group");
     }
 

@@ -57,6 +57,16 @@ public class FirstRowRowMerger implements RowMerger {
         throw RowMerger.unsupportedRetract();
     }
 
+    @Override
+    public boolean supportsConditionalDelete() {
+        return false;
+    }
+
+    @Override
+    public BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow) {
+        throw RowMerger.unsupportedConditionalDelete();
+    }
+
     @Nullable
     @Override
     public BinaryValue delete(BinaryValue oldRow) {

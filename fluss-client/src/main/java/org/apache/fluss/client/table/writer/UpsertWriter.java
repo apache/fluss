@@ -95,13 +95,15 @@ public interface UpsertWriter extends TableWriter {
 
     /**
      * Delete a certain record from the Fluss table. The input must contain the primary key fields.
-     * Full writes request deletion of the record; partial writes clear the target value fields. The
-     * configured table delete behavior determines whether deletion is allowed. Non-key values in
-     * the input are not used as aggregation contributions; use {@link #retract(InternalRow)} for
-     * field-level retraction.
+     * When targeting sequence groups, the delete compares the input sequences and clears accepted
+     * groups while retaining their sequences, or removes the record if configured. Otherwise,
+     * deletes are unconditional: full writes remove the record and partial writes clear the target
+     * value fields. The configured table delete behavior determines whether deletion is allowed.
+     * Non-key values in the input are not used as aggregation contributions; use {@link
+     * #retract(InternalRow)} for field-level retraction.
      *
      * @param record the record to delete.
-     * @return A {@link CompletableFuture} that always delete result when complete normally.
+     * @return A future containing the delete result.
      */
     CompletableFuture<DeleteResult> delete(InternalRow record);
 }

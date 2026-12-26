@@ -31,11 +31,13 @@ import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
+import org.apache.fluss.row.encode.ConditionalDeleteRowEncoder;
 import org.apache.fluss.row.encode.IndexedRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
@@ -435,6 +437,8 @@ class MultiTableWriterImpl implements MultiTableWriter {
         final KvFormat kvFormat;
         final WriteFormat kvWriteFormat;
         final RowEncoder kvRowEncoder;
+        @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
+        private volatile boolean emitMutationType;
 
         PrimaryTableWriteState(TablePath tablePath, TableInfo tableInfo) {
             super(tablePath, tableInfo);
@@ -455,6 +459,8 @@ class MultiTableWriterImpl implements MultiTableWriter {
             this.kvFormat = tableInfo.getTableConfig().getKvFormat();
             this.kvWriteFormat = WriteFormat.fromKvFormat(this.kvFormat);
             this.kvRowEncoder = RowEncoder.create(this.kvFormat, rowType);
+            this.conditionalDeleteRowEncoder =
+                    ConditionalDeleteRowEncoder.create(tableInfo.getSchema(), this.kvFormat, null);
         }
 
         @Override
@@ -476,6 +482,18 @@ class MultiTableWriterImpl implements MultiTableWriter {
 
         WriteRecord buildUpsertRecord(InternalRow row) {
             byte[] key = primaryKeyEncoder.encodeKey(row);
+            if (emitMutationType) {
+                return WriteRecord.forMutation(
+                        MutationType.UPSERT,
+                        tableInfo,
+                        getPhysicalPath(row),
+                        encodeKvRow(row),
+                        key,
+                        encodeBucketKey(row, key),
+                        kvWriteFormat,
+                        null /*targetColumns*/,
+                        MergeMode.DEFAULT);
+            }
             return WriteRecord.forUpsert(
                     tableInfo,
                     getPhysicalPath(row),
@@ -489,6 +507,21 @@ class MultiTableWriterImpl implements MultiTableWriter {
 
         WriteRecord buildDeleteRecord(InternalRow row) {
             byte[] key = primaryKeyEncoder.encodeKey(row);
+            if (conditionalDeleteRowEncoder != null) {
+                WriteRecord record =
+                        WriteRecord.forMutation(
+                                MutationType.DELETE,
+                                tableInfo,
+                                getPhysicalPath(row),
+                                conditionalDeleteRowEncoder.encode(row),
+                                key,
+                                encodeBucketKey(row, key),
+                                kvWriteFormat,
+                                null /*targetColumns*/,
+                                MergeMode.DEFAULT);
+                emitMutationType = true;
+                return record;
+            }
             return WriteRecord.forDelete(
                     tableInfo,
                     getPhysicalPath(row),

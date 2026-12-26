@@ -124,6 +124,16 @@ public class AggregateRowMerger implements RowMerger {
     }
 
     @Override
+    public boolean supportsConditionalDelete() {
+        return false;
+    }
+
+    @Override
+    public BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow) {
+        throw RowMerger.unsupportedConditionalDelete();
+    }
+
+    @Override
     public BinaryValue delete(BinaryValue oldValue) {
         // Remove the entire row (returns null to indicate deletion)
         return null;
@@ -395,6 +405,16 @@ public class AggregateRowMerger implements RowMerger {
             }
             return retractFields(
                     contextCache, targetSchemaId, oldValue, retractValue, targetColumnIdBitSet);
+        }
+
+        @Override
+        public boolean supportsConditionalDelete() {
+            return false;
+        }
+
+        @Override
+        public BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow) {
+            throw RowMerger.unsupportedConditionalDelete();
         }
 
         @Override
