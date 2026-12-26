@@ -42,6 +42,10 @@ on:
       - 'fluss-rust/bindings/**'
       - 'fluss-rust/Cargo.toml'
       - 'fluss-rust/Cargo.lock'
+      - 'fluss-rust/BUILD.bazel'
+      - 'fluss-rust/MODULE.bazel'
+      - 'fluss-rust/.bazelignore'
+      - 'fluss-rust/.bazelrc'
       - 'fluss-gateway/**'
       - '.github/workflows/client-integration.yml'
   pull_request:
@@ -59,6 +63,10 @@ on:
       - 'fluss-rust/bindings/**'
       - 'fluss-rust/Cargo.toml'
       - 'fluss-rust/Cargo.lock'
+      - 'fluss-rust/BUILD.bazel'
+      - 'fluss-rust/MODULE.bazel'
+      - 'fluss-rust/.bazelignore'
+      - 'fluss-rust/.bazelrc'
       - 'fluss-gateway/**'
       - '.github/workflows/client-integration.yml'
   workflow_dispatch:
@@ -110,7 +118,7 @@ jobs:
           has '^(fluss-rpc/src/main/proto/|fluss-server/|fluss-common/|fluss-dist/|LICENSE-bin$|NOTICE-bin$|docker/fluss/)' && protocol=true || true
           has '^(fluss-rust/crates/|fluss-rust/Cargo\.)' && core=true || true
           has '^fluss-rust/bindings/python/' && py=true || true
-          has '^fluss-rust/bindings/cpp/' && cpp=true || true
+          has '^fluss-rust/(bindings/cpp/|BUILD\.bazel$|MODULE\.bazel$|\.bazelignore$|\.bazelrc$)' && cpp=true || true
           has '^fluss-rust/bindings/elixir/' && ex=true || true
           has '^fluss-gateway/' && gateway=true || true
           # a suite runs if: non-PR (all) OR core crate OR server/proto OR its own sources changed
@@ -382,6 +390,7 @@ jobs:
         working-directory: fluss-rust
     env:
       RUSTUP_TOOLCHAIN: 1.95.0
+      USE_BAZEL_VERSION: 9.3.3
       FLUSS_TEST_CLUSTER_BIN: ${{ github.workspace }}/fluss-rust/target/debug/fluss-test-cluster
       FLUSS_IMAGE: fluss
       FLUSS_VERSION: dev
@@ -426,6 +435,37 @@ jobs:
             -DCMAKE_CXX_COMPILER_LAUNCHER=sccache
           cmake --build build --parallel 4
           sccache --show-stats
+      # Bazel compiles only against the files BUILD.bazel declares, so it catches a missing header
+      # that CMake finds on disk. It runs in this job to reuse the Rust library CMake just built,
+      # which needs the same cargo settings.
+      - name: Configure Bazel
+        run: |
+          cat > ~/.bazelrc <<EOF
+          build --disk_cache=/tmp/bazel-arrow
+          build --action_env=CARGO=$(command -v cargo)
+          build --action_env=RUSTUP_TOOLCHAIN
+          build --action_env=CARGO_INCREMENTAL
+          build --action_env=CARGO_PROFILE_DEV_DEBUG
+          build --action_env=CMAKE_BUILD_PARALLEL_LEVEL=4
+          EOF
+      - name: Restore Arrow C++ built by Bazel
+        id: bazel-arrow
+        uses: actions/cache/restore@v4
+        with:
+          path: /tmp/bazel-arrow
+          key: bazel-arrow-${{ runner.os }}-${{ runner.arch }}-${{ env.USE_BAZEL_VERSION }}-${{ hashFiles('fluss-rust/MODULE.bazel', 'fluss-rust/bindings/cpp/bazel/cpp/deps.bzl') }}
+      # Built and saved on its own: the full build adds over 1 GB to the disk cache.
+      - name: Build Arrow C++ with Bazel
+        if: steps.bazel-arrow.outputs.cache-hit != 'true'
+        run: bazel build @apache_arrow_cpp//:arrow_cpp
+      - name: Save Arrow C++ built by Bazel
+        if: steps.bazel-arrow.outputs.cache-hit != 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: /tmp/bazel-arrow
+          key: ${{ steps.bazel-arrow.outputs.cache-primary-key }}
+      - name: Build C++ bindings and examples with Bazel
+        run: bazel build -- //... -//bindings/cpp:cargo_build_release
       - name: Run fluss-cpp Rust unit tests
         run: cargo test -p fluss-cpp --lib
       - name: Run C++ integration tests (parallel)
@@ -434,6 +474,31 @@ jobs:
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
+
+  # The optimized Bazel build users and release verifiers run. It compiles the Rust library
+  # in release mode, so it runs nightly, and on macOS too.
+  cpp-bazel-release:
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: fluss-rust/bindings/cpp
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev libclang-dev
+      - name: Build C++ bindings and examples with Bazel
+        run: >-
+          bazel build -c opt
+          --action_env=CARGO="$(command -v cargo)"
+          --action_env=CMAKE_BUILD_PARALLEL_LEVEL=4
+          -- //... -//bindings/cpp:cargo_build_debug
 
   elixir-integration:
     needs: [detect-changes, build-server-image]

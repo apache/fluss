@@ -20,6 +20,9 @@
 # Enable BzlMod
 common --enable_bzlmod
 
+# Actions don't see the caller's PATH. Set CARGO if cargo isn't in a system directory.
+build --action_env=CARGO
+
 # Debug configuration (matches BUILD.bazel settings)
 build:debug --compilation_mode=dbg
 build:debug --copt=-g3
