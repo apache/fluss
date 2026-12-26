@@ -2696,6 +2696,16 @@ public class ConfigOptions {
                             "The column name of the version column for the `versioned` merge engine. "
                                     + "If the merge engine is set to `versioned`, the version column must be set.");
 
+    /** Whether the versioned merge engine updates existing rows on equal versions. */
+    public static final ConfigOption<Boolean> TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL =
+            key("table.merge-engine.versioned.update-on-equal")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Only supported when `table.merge-engine` is `versioned`. "
+                                    + "When `true` (default), an incoming row with the same version replaces the existing row. "
+                                    + "When `false`, the server ignores rows with equal versions and replaces the existing row only for a strictly higher version.");
+
     public static final ConfigOption<DeleteBehavior> TABLE_DELETE_BEHAVIOR =
             key("table.delete.behavior")
                     .enumType(DeleteBehavior.class)

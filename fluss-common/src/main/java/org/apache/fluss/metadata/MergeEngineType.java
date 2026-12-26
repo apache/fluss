@@ -46,9 +46,9 @@ public enum MergeEngineType {
      * same primary key.
      *
      * <ul>
-     *   <li>If the new version is larger to or the same with the old version , then it will replace
-     *       the existing row with the new row.
-     *   <li>If the new version is smaller to the old version, then it will ignore the new row.
+     *   <li>A higher version replaces the existing row. A lower version is ignored.
+     *   <li>For equal versions, {@code table.merge-engine.versioned.update-on-equal} selects the
+     *       incoming row ({@code true}, the default) or the existing row ({@code false}).
      *   <li>Null version value is treated as the smallest version (i.e., Long.MIN_VALUE)
      * </ul>
      */

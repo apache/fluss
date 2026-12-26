@@ -2148,6 +2148,94 @@ class FlussTableITCase extends ClientToServerITCaseBase {
     }
 
     @Test
+    void testMergeEngineWithVersionWithoutUpdateOnEqual() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("ver", DataTypes.BIGINT())
+                        .column("val", DataTypes.STRING())
+                        .primaryKey("id")
+                        .build();
+        TableDescriptor tableDescriptor =
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .property(ConfigOptions.TABLE_MERGE_ENGINE, MergeEngineType.VERSIONED)
+                        .property(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN, "ver")
+                        .property(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_UPDATE_ON_EQUAL, false)
+                        .build();
+        RowType rowType = schema.getRowType();
+        TablePath tablePath =
+                tableNames.tablePath(
+                        TablePath.of("test_db_1", "test_versioned_without_update_on_equal"));
+        createTable(tablePath, tableDescriptor, false);
+
+        try (Table table = conn.getTable(tablePath)) {
+            UpsertWriter upsertWriter = table.newUpsert().createWriter();
+            Lookuper lookuper = table.newLookup().createLookuper();
+
+            // First insert at version 1000.
+            upsertWriter.upsert(row(1, 1000L, "v1"));
+            upsertWriter.flush();
+            assertThatRow(lookuper.lookup(row(1)).get().getSingletonRow())
+                    .withSchema(rowType)
+                    .isEqualTo(row(1, 1000L, "v1"));
+
+            // Equal and lower versions must be ignored when update-on-equal is false.
+            upsertWriter.upsert(row(1, 1000L, "v1_dup"));
+            upsertWriter.upsert(row(1, 999L, "v0"));
+            upsertWriter.flush();
+            assertThatRow(lookuper.lookup(row(1)).get().getSingletonRow())
+                    .withSchema(rowType)
+                    .isEqualTo(row(1, 1000L, "v1"));
+
+            // Strictly higher version updates the row.
+            upsertWriter.upsert(row(1, 1001L, "v2"));
+            upsertWriter.flush();
+            assertThatRow(lookuper.lookup(row(1)).get().getSingletonRow())
+                    .withSchema(rowType)
+                    .isEqualTo(row(1, 1001L, "v2"));
+
+            // Subsequent equal version in its own batch is ignored; a trailing sentinel row on
+            // another key bounds the changelog scan so any spurious update would be caught.
+            upsertWriter.upsert(row(1, 1001L, "v2_dup"));
+            upsertWriter.flush();
+            upsertWriter.upsert(row(2, 1L, "sentinel"));
+            upsertWriter.flush();
+            assertThatRow(lookuper.lookup(row(1)).get().getSingletonRow())
+                    .withSchema(rowType)
+                    .isEqualTo(row(1, 1001L, "v2"));
+
+            // Verify changelog only contains INSERT(v1), UPDATE_BEFORE(v1), UPDATE_AFTER(v2),
+            // and INSERT(sentinel).
+            List<ScanRecord> expectedScanRecords = new ArrayList<>();
+            expectedScanRecords.add(new ScanRecord(-1, -1, ChangeType.INSERT, row(1, 1000L, "v1")));
+            expectedScanRecords.add(
+                    new ScanRecord(-1, -1, ChangeType.UPDATE_BEFORE, row(1, 1000L, "v1")));
+            expectedScanRecords.add(
+                    new ScanRecord(-1, -1, ChangeType.UPDATE_AFTER, row(1, 1001L, "v2")));
+            expectedScanRecords.add(
+                    new ScanRecord(-1, -1, ChangeType.INSERT, row(2, 1L, "sentinel")));
+
+            try (LogScanner logScanner = table.newScan().createLogScanner()) {
+                logScanner.subscribeFromBeginning(0);
+                List<ScanRecord> actualLogRecords = new ArrayList<>();
+                while (actualLogRecords.size() < expectedScanRecords.size()) {
+                    ScanRecords scanRecords = logScanner.poll(Duration.ofSeconds(1));
+                    scanRecords.forEach(actualLogRecords::add);
+                }
+                assertThat(actualLogRecords).hasSize(expectedScanRecords.size());
+                for (int i = 0; i < expectedScanRecords.size(); i++) {
+                    assertThat(actualLogRecords.get(i).getChangeType())
+                            .isEqualTo(expectedScanRecords.get(i).getChangeType());
+                    assertThatRow(actualLogRecords.get(i).getRow())
+                            .withSchema(rowType)
+                            .isEqualTo(expectedScanRecords.get(i).getRow());
+                }
+            }
+        }
+    }
+
+    @Test
     void testFileSystemRecognizeConnectionConf() throws Exception {
         Configuration config = new Configuration(clientConf);
         config.setString("client.fs.test.key", "fs_test_value");

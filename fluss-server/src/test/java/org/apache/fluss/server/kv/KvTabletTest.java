@@ -1364,6 +1364,37 @@ class KvTabletTest {
                 .isEqualTo(expectedLogs);
     }
 
+    @Test
+    void testVersionedWithoutUpdateOnEqualChangelog() throws Exception {
+        Map<String, String> config = new HashMap<>();
+        config.put("table.merge-engine", "versioned");
+        config.put("table.merge-engine.versioned.ver-column", "event_time");
+        config.put("table.merge-engine.versioned.update-on-equal", "false");
+        initLogTabletAndKvTablet(eventTimeSchema(), config);
+        RowType rowType = eventTimeSchema().getRowType();
+        KvRecordTestUtils.KvRecordFactory f = KvRecordTestUtils.KvRecordFactory.of(rowType);
+        Object[] first = {1, 2L, "first"};
+        Object[] higher = {1, 3L, "higher"};
+        kvTablet.putAsLeader(
+                kvRecordBatchFactory.ofRecords(
+                        f.ofRecord("k1", first),
+                        f.ofRecord("k1", new Object[] {1, 2L, "eq"}),
+                        f.ofRecord("k1", new Object[] {1, 1L, "low"}),
+                        f.ofRecord("k1", higher)),
+                null);
+        kvTablet.putAsLeader(kvRecordBatchFactory.ofRecords(f.ofRecord("k1", higher)), null);
+        assertThat(kvTablet.getKvPreWriteBuffer().get(Key.of("k1".getBytes())))
+                .isEqualTo(valueOf(compactedRow(rowType, higher)));
+        List<ChangeType> changes =
+                Arrays.asList(ChangeType.INSERT, ChangeType.UPDATE_BEFORE, ChangeType.UPDATE_AFTER);
+        checkEqual(
+                readLogRecords(),
+                Arrays.asList(
+                        logRecords(rowType, 0, changes, Arrays.asList(first, first, higher)),
+                        logRecords(rowType, 3, Collections.emptyList(), Collections.emptyList())),
+                rowType);
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testVersionRowMergeEngine(boolean doProjection) throws Exception {
