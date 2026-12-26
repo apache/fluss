@@ -472,6 +472,12 @@ public class FlinkTableSink
         return pkNames;
     }
 
+    /** Returns the configuration forwarded to the sink. */
+    @VisibleForTesting
+    public Configuration getFlussConfig() {
+        return new Configuration(flussConfig);
+    }
+
     @VisibleForTesting
     public List<String> getBucketKeys() {
         return bucketKeys;

@@ -296,6 +296,17 @@ public class FlinkConnectorOptions {
                                     + "together with sink.ignore-delete. When false, changelog "
                                     + "negotiation and deletion retain their existing behavior.");
 
+    public static final ConfigOption<Duration> SINK_UNDO_OFFSET_REFRESH_INTERVAL =
+            ConfigOptions.key("sink.undo-recovery.offset-refresh-interval")
+                    .durationType()
+                    .defaultValue(Duration.ofHours(1))
+                    .withDescription(
+                            "Fixed delay from the end of one aggregation sink observation round to the start of the next. "
+                                    + "Each round refreshes offsets for buckets unchanged since the previous round. "
+                                    + "A local write skips the next poll. Allow for refresh execution time when sizing log retention. "
+                                    + "Set to 0 ms to disable. Checkpoints may retain offsets for previously "
+                                    + "untouched buckets and expired partitions until restart or recovery.");
+
     public static final ConfigOption<String> SINK_PRODUCER_ID =
             ConfigOptions.key("sink.producer-id")
                     .stringType()

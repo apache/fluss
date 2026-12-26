@@ -105,6 +105,73 @@ public class RecoveryOffsetManagerTest {
         return new PartitionInfo(partitionId, spec, DEFAULT_REMOTE_DATA_DIR, 1);
     }
 
+    @Test
+    void testIdleRefreshQueriesOnlyUnchangedOffsetsAndRetriesMissingResults() throws Exception {
+        TableBucket active = new TableBucket(TABLE_ID, 0);
+        TableBucket idle = new TableBucket(TABLE_ID, 1);
+        TableBucket missing = new TableBucket(TABLE_ID, 2);
+        Map<TableBucket, Long> remote = new HashMap<>();
+        remote.put(active, 99L);
+        remote.put(idle, 12L);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(remote);
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(3, false));
+        Map<TableBucket, Long> local = new HashMap<>();
+        local.put(missing, 4L);
+        manager.refreshIdleOffsets(local, local::put, 1000);
+        assertThat(admin.queries).isEmpty();
+
+        local.put(active, 5L);
+        manager.refreshIdleOffsets(local, local::put, 1000);
+        assertThat(admin.queries).containsExactlyInAnyOrder(idle, missing);
+        assertThat(admin.listOffsetsCalls).isEqualTo(1);
+        assertThat(local)
+                .containsEntry(active, 5L)
+                .containsEntry(idle, 12L)
+                .containsEntry(missing, 4L);
+
+        admin.queries.clear();
+        remote.put(missing, 8L);
+        remote.put(idle, 14L);
+        local.put(active, 6L);
+        manager.refreshIdleOffsets(local, local::put, 1000);
+        assertThat(admin.queries).containsExactlyInAnyOrder(idle, missing);
+        assertThat(local).containsEntry(missing, 8L).containsEntry(idle, 14L);
+
+        admin.queries.clear();
+        local.put(active, 7L);
+        local.put(idle, 15L);
+        remote.put(missing, 7L);
+        Map<TableBucket, Long> reports = new HashMap<>();
+        manager.refreshIdleOffsets(local, reports::put, 1000);
+        assertThat(admin.queries).containsExactly(missing);
+        assertThat(reports).isEmpty();
+    }
+
+    @Test
+    void testIdleRefreshRediscoversPartitionsAndUsesPhysicalBucketCounts() throws Exception {
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(new HashMap<>());
+        RecoveryOffsetManager manager = createManager(admin, 1, 2, createTableInfo(4, true));
+        admin.setPartitions(Collections.singletonList(createPartitionInfo(1L, "old")));
+        Map<TableBucket, Long> local = new HashMap<>();
+        manager.refreshIdleOffsets(local, local::put, 1000);
+        admin.setPartitions(
+                Arrays.asList(
+                        createPartitionInfoWithBucketCount(2L, "old", 2),
+                        createPartitionInfo(3L, "a")));
+        manager.refreshIdleOffsets(local, local::put, 1000);
+        assertThat(admin.queries).isEmpty();
+        // At parallelism two, subtask one owns bucket one of a two-bucket partition
+        // and bucket zero of the single-bucket partition "a" (odd name hash).
+        TableBucket second = new TableBucket(TABLE_ID, 2L, 1);
+        TableBucket third = new TableBucket(TABLE_ID, 3L, 0);
+        admin.currentOffsets.put(new TableBucket(TABLE_ID, 1L, 1), 99L);
+        admin.currentOffsets.put(second, 3L);
+        admin.currentOffsets.put(third, 7L);
+        manager.refreshIdleOffsets(local, local::put, 1000);
+        assertThat(admin.queries).containsExactlyInAnyOrder(second, third);
+        assertThat(local).hasSize(2).containsEntry(second, 3L).containsEntry(third, 7L);
+    }
+
     // ==================== FRESH_START Tests ====================
 
     @Test
@@ -932,6 +999,8 @@ public class RecoveryOffsetManagerTest {
      */
     private static class RecoveryTestAdmin extends TestAdminAdapter {
         private final Map<TableBucket, Long> currentOffsets;
+        private final List<TableBucket> queries = new ArrayList<>();
+        private int listOffsetsCalls;
         private List<PartitionInfo> partitions = new ArrayList<>();
 
         // For simulating registration behavior
@@ -986,43 +1055,28 @@ public class RecoveryOffsetManagerTest {
 
         @Override
         public ListOffsetsResult listOffsets(
-                TablePath tablePath, Collection<Integer> buckets, OffsetSpec offsetSpec) {
-            if (listOffsetsFailure != null) {
-                return createFailedListOffsetsResult(buckets, listOffsetsFailure);
-            }
-            return createListOffsetsResult(null, buckets);
-        }
-
-        @Override
-        public ListOffsetsResult listOffsets(
                 TablePath tablePath,
-                String partitionName,
+                long tableId,
+                Long partitionId,
                 Collection<Integer> buckets,
                 OffsetSpec offsetSpec) {
+            assertThat(tableId).isEqualTo(TABLE_ID);
             if (listOffsetsFailure != null) {
                 return createFailedListOffsetsResult(buckets, listOffsetsFailure);
             }
-            Long partitionId = findPartitionId(partitionName);
             return createListOffsetsResult(partitionId, buckets);
-        }
-
-        private Long findPartitionId(String partitionName) {
-            for (PartitionInfo p : partitions) {
-                if (p.getPartitionName().equals(partitionName)) {
-                    return p.getPartitionId();
-                }
-            }
-            return null;
         }
 
         private ListOffsetsResult createListOffsetsResult(
                 Long partitionId, Collection<Integer> buckets) {
+            listOffsetsCalls++;
             Map<Integer, CompletableFuture<Long>> futures = new HashMap<>();
             for (Integer bucketId : buckets) {
                 TableBucket tb =
                         partitionId != null
                                 ? new TableBucket(TABLE_ID, partitionId, bucketId)
                                 : new TableBucket(TABLE_ID, bucketId);
+                queries.add(tb);
                 if (currentOffsets.containsKey(tb)) {
                     futures.put(
                             bucketId, CompletableFuture.completedFuture(currentOffsets.get(tb)));
