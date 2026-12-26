@@ -19,6 +19,7 @@
 
 package org.apache.fluss.client.write;
 
+import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.client.metrics.TestingWriterMetricGroup;
 import org.apache.fluss.client.utils.MetadataUtils;
 import org.apache.fluss.cluster.BucketLocation;
@@ -75,6 +76,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -487,6 +489,160 @@ class BucketRoutingTest {
             accumulator.close();
             accumulator.abortAllBatches(new RuntimeException("test cleanup"));
             accumulator.destroyResources();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testAbortsHistoricalBatchesRoutedToBucketsMissingFromLatestMetadata(boolean tableRecreated)
+            throws Exception {
+        TableInfo table = tableInfo(4, false, false, true);
+        long currentTableId = tableRecreated ? table.getTableId() + 1 : table.getTableId();
+        PhysicalTablePath original1 = PhysicalTablePath.of(PATH.getTablePath(), "20000101");
+        PhysicalTablePath original2 = PhysicalTablePath.of(PATH.getTablePath(), "20000102");
+        PhysicalTablePath historicalPath =
+                PhysicalTablePath.of(PATH.getTablePath(), HISTORICAL_PARTITION_VALUE);
+        RecordAccumulator accumulator = accumulator(ConfigOptions.NoKeyAssigner.ROUND_ROBIN);
+        try {
+            accumulator.routeWritesTo(table, original1, historicalPath, PARTITION_ID);
+            accumulator.routeWritesTo(table, original2, historicalPath, PARTITION_ID);
+
+            List<CompletableFuture<Exception>> futures = new ArrayList<>();
+            Cluster oldCluster = cluster(4, true, PARTITION_ID, historicalPath);
+            for (int key = 0; key < 4; key++) {
+                CompletableFuture<Exception> future = new CompletableFuture<>();
+                futures.add(future);
+                accumulator.append(
+                        record(table, WriteFormat.INDEXED_LOG, key, 1, original1),
+                        (bucket, offset, error) -> future.complete(error),
+                        oldCluster);
+            }
+            CompletableFuture<Exception> otherOriginalFuture = new CompletableFuture<>();
+            futures.add(otherOriginalFuture);
+            accumulator.append(
+                    record(table, WriteFormat.INDEXED_LOG, 0, 1, original2),
+                    (bucket, offset, error) -> otherOriginalFuture.complete(error),
+                    oldCluster);
+
+            Cluster shrunkCluster = cluster(1, true, PARTITION_ID + 1, historicalPath);
+            RecordAccumulator.ReadyCheckResult result = accumulator.ready(shrunkCluster);
+            assertThat(result.bucketLayoutCheckTables).containsExactly(historicalPath);
+            assertThat(futures).noneMatch(CompletableFuture::isDone);
+
+            assertThat(accumulator.abortBatchesBeyondBucketCount(historicalPath, currentTableId, 4))
+                    .isFalse();
+            assertThat(futures).noneMatch(CompletableFuture::isDone);
+
+            assertThat(accumulator.abortBatchesBeyondBucketCount(historicalPath, currentTableId, 1))
+                    .isTrue();
+            for (CompletableFuture<Exception> future : futures) {
+                if (tableRecreated) {
+                    assertThat(future.getNow(null))
+                            .isInstanceOf(TableNotExistException.class)
+                            .hasMessageContaining("dropped and re-created");
+                } else {
+                    assertThat(future.getNow(null))
+                            .isInstanceOf(InvalidBucketRoutingException.class)
+                            .hasMessageContaining("from 4 to 1");
+                }
+            }
+            assertThat(accumulator.hasIncomplete()).isFalse();
+
+            accumulator.append(
+                    record(table, WriteFormat.INDEXED_LOG, 0, 2, original1),
+                    (bucket, offset, error) -> {},
+                    shrunkCluster);
+            accumulator.append(
+                    record(table, WriteFormat.INDEXED_LOG, 0, 2, original2),
+                    (bucket, offset, error) -> {},
+                    shrunkCluster);
+            assertThat(accumulator.getReadyDeque(original1, 0).peekFirst().getBucketCount())
+                    .isEqualTo(1);
+            assertThat(accumulator.getReadyDeque(original2, 0).peekFirst().getBucketCount())
+                    .isEqualTo(1);
+        } finally {
+            accumulator.close();
+            accumulator.abortAllBatches(new RuntimeException("test cleanup"));
+            accumulator.destroyResources();
+        }
+    }
+
+    @Test
+    void testSenderAbortsHistoricalWritesWhenTableRecreatedWithFewerBuckets() throws Exception {
+        TableInfo oldTable = tableInfo(4, false, false, true);
+        PhysicalTablePath originalPath = PhysicalTablePath.of(PATH.getTablePath(), "20000101");
+        PhysicalTablePath historicalPath =
+                PhysicalTablePath.of(PATH.getTablePath(), HISTORICAL_PARTITION_VALUE);
+        TestingBucketAssigner assigner = new TestingBucketAssigner();
+        IdempotenceManager idempotenceManager = new IdempotenceManager(false, 5, null, null);
+        TestingWriterMetricGroup metrics = TestingWriterMetricGroup.newInstance();
+        RecordAccumulator accumulator =
+                new RecordAccumulator(
+                        configuration(ConfigOptions.NoKeyAssigner.STICKY, 64 * 1024),
+                        idempotenceManager,
+                        metrics,
+                        SystemClock.getInstance(),
+                        (tableInfo, path) -> assigner);
+        TestingMetadataUpdater metadataUpdater =
+                new TestingMetadataUpdater(
+                        Collections.singletonMap(oldTable.getTablePath(), oldTable));
+        Sender sender =
+                new Sender(
+                        accumulator,
+                        5000,
+                        1024 * 1024,
+                        (short) -1,
+                        Integer.MAX_VALUE,
+                        metadataUpdater,
+                        idempotenceManager,
+                        metrics);
+        try {
+            accumulator.checkAndCacheHistoricalPartitionEnabled(oldTable);
+            accumulator.routeWritesTo(oldTable, originalPath, historicalPath, PARTITION_ID);
+
+            CompletableFuture<Exception> future = new CompletableFuture<>();
+            assigner.setBucketId(3);
+            accumulator.append(
+                    record(oldTable, WriteFormat.ARROW_LOG, 0, 1, originalPath),
+                    (bucket, offset, error) -> future.complete(error),
+                    cluster(4, true, PARTITION_ID, historicalPath));
+
+            long newTableId = oldTable.getTableId() + 1;
+            long newPartitionId = PARTITION_ID + 1;
+            Cluster recreatedCluster =
+                    new Cluster(
+                            Collections.singletonMap(
+                                    TestingMetadataUpdater.NODE1.id(),
+                                    TestingMetadataUpdater.NODE1),
+                            TestingMetadataUpdater.COORDINATOR,
+                            Collections.singletonMap(
+                                    historicalPath,
+                                    Collections.singletonList(
+                                            new BucketLocation(
+                                                    historicalPath,
+                                                    new TableBucket(newTableId, newPartitionId, 0),
+                                                    TestingMetadataUpdater.NODE1.id(),
+                                                    new int[] {
+                                                        TestingMetadataUpdater.NODE1.id()
+                                                    }))),
+                            Collections.singletonMap(historicalPath.getTablePath(), newTableId),
+                            Collections.singletonMap(historicalPath, newPartitionId),
+                            Collections.singletonMap(
+                                    TableOrPartition.ofPartition(newPartitionId), 1),
+                            Collections.emptyMap());
+            metadataUpdater.updateCluster(recreatedCluster);
+            metadataUpdater.setCoordinatorBucketCount(
+                    historicalPath, CompletableFuture.completedFuture(OptionalInt.of(1)));
+
+            sender.runOnce();
+
+            assertThat(metadataUpdater.bucketLayoutChecks()).isOne();
+            assertThat(future.getNow(null))
+                    .isInstanceOf(TableNotExistException.class)
+                    .hasMessageContaining("dropped and re-created");
+            assertThat(accumulator.hasIncomplete()).isFalse();
+        } finally {
+            sender.destroyResources();
         }
     }
 
