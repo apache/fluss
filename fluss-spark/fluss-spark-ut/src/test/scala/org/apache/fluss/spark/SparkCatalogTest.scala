@@ -263,6 +263,77 @@ class SparkCatalogTest extends FlussSparkTestBase {
     modifyTablePropertiesWithCheck()
   }
 
+  test("Partition: DATE DDL and writes use the same partition with reordered keys") {
+    val table = scopedTableName("date_partitions")
+    val path = createTablePath(table)
+    withTable(table) {
+      sql(s"CREATE TABLE $table (id INT, dt DATE, region STRING) PARTITIONED BY (region, dt)")
+      val spec = "dt = DATE '2026-01-01', region = 'east'"
+      sql(s"ALTER TABLE $table ADD PARTITION ($spec)")
+      sql(s"ALTER TABLE $table ADD IF NOT EXISTS PARTITION ($spec)")
+      sql(
+        s"INSERT INTO $table VALUES (1, DATE '2026-01-01', 'east'), (2, DATE '2026-01-02', 'west')")
+      checkAnswer(
+        sql(s"SHOW PARTITIONS $table PARTITION (dt = DATE '2026-01-01')"),
+        Seq(Row("dt=2026-01-01/region=east")))
+      assert(
+        admin.listPartitionInfos(path).get().asScala.map(_.getPartitionName).toSet ==
+          Set("east$2026-01-01", "west$2026-01-02"))
+      sql(s"ALTER TABLE $table DROP PARTITION ($spec)")
+      sql(s"ALTER TABLE $table DROP IF EXISTS PARTITION ($spec)")
+      checkAnswer(sql(s"SHOW PARTITIONS $table"), Seq(Row("dt=2026-01-02/region=west")))
+    }
+  }
+
+  test("Partition: timestamp DDL preserves microseconds and session time zone semantics") {
+    val table = scopedTableName("timestamp_partitions")
+    withSQLConf("spark.sql.session.timeZone" -> "Asia/Shanghai") {
+      withTable(table) {
+        sql(
+          s"CREATE TABLE $table (id INT, ntz TIMESTAMP_NTZ, ltz TIMESTAMP_LTZ) PARTITIONED BY (ntz, ltz)")
+        val spec = "ntz = '1969-12-31 23:59:59.999999', ltz = '1970-01-01 08:00:00.123456'"
+        sql(s"ALTER TABLE $table ADD PARTITION ($spec)")
+        val partitions = admin.listPartitionInfos(createTablePath(table)).get().asScala
+        assert(
+          partitions.map(_.getPartitionName).toList ==
+            List("1969-12-31-23-59-59_999999$1970-01-01-00-00-00_123456"))
+        assert(sql(s"SHOW PARTITIONS $table PARTITION ($spec)").collect().length == 1)
+        sql(s"ALTER TABLE $table DROP PARTITION ($spec)")
+        assert(admin.listPartitionInfos(createTablePath(table)).get().isEmpty)
+      }
+    }
+  }
+
+  test("Partition: targeted DDL ignores unrelated nanosecond partitions") {
+    val table = scopedTableName("nanosecond_partitions")
+    val path = createTablePath(table)
+    withTable(table) {
+      val schema = Schema
+        .newBuilder()
+        .column("id", DataTypes.INT())
+        .column("region", DataTypes.STRING())
+        .column("ts", DataTypes.TIMESTAMP(9))
+        .build()
+      createFlussTable(
+        path,
+        TableDescriptor
+          .builder()
+          .schema(schema)
+          .partitionedBy("region", "ts")
+          .distributedBy(1)
+          .build())
+      val other =
+        new PartitionSpec(Map("region" -> "east", "ts" -> "1970-01-01-00-00-00_123456789").asJava)
+      admin.createPartition(path, other, false).get()
+      val spec = "region = 'east', ts = '1970-01-01 00:00:00.123456'"
+      sql(s"ALTER TABLE $table ADD PARTITION ($spec)")
+      assert(sql(s"SHOW PARTITIONS $table PARTITION ($spec)").collect().length == 1)
+      sql(s"ALTER TABLE $table DROP PARTITION ($spec)")
+      assert(
+        admin.listPartitionInfos(path).get().asScala.map(_.getPartitionSpec).toList == List(other))
+    }
+  }
+
   test("Partition: show partitions") {
     val tableName = scopedTableName("t")
 
