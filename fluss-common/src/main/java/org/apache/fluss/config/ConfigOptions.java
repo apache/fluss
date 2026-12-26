@@ -20,6 +20,7 @@ package org.apache.fluss.config;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.PublicEvolving;
 import org.apache.fluss.annotation.docs.ConfigOverrideDefault;
+import org.apache.fluss.annotation.docs.ConfigSection;
 import org.apache.fluss.compression.ArrowCompressionType;
 import org.apache.fluss.metadata.ChangelogImage;
 import org.apache.fluss.metadata.DataLakeFormat;
@@ -54,6 +55,10 @@ import static org.apache.fluss.config.ConfigOptions.NoKeyAssigner.STICKY;
 /**
  * Config options for Fluss.
  *
+ * <p>The options are grouped by responsibility with {@link ConfigGroups}. Each group starts with a
+ * section marker field, annotated with {@code @ConfigSection}. The docs generator reads the
+ * markers, and {@link #getConfigOption(String)} reads every option field of this class.
+ *
  * @since 0.1
  */
 @PublicEvolving
@@ -74,9 +79,9 @@ public class ConfigOptions {
                 "ch.qos.logback"
             };
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Fluss Cluster
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.CLUSTER)
+    ConfigOption<?> cluster = ConfigGroups.section();
+
     public static final ConfigOption<List<String>> CONFIG_PROVIDERS =
             key("config.providers")
                     .stringType()
@@ -540,9 +545,9 @@ public class ConfigOptions {
                                     + "more frequent statvfs calls (which are in-memory and cheap). "
                                     + "The default 30s is suitable for typical write workloads.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Coordinator Server
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.COORDINATOR_SERVER)
+    ConfigOption<?> coordinatorServer = ConfigGroups.section();
+
     /**
      * The config parameter defining the network address to connect to for communication with the
      * coordinator server.
@@ -653,9 +658,9 @@ public class ConfigOptions {
                                     + "control-plane request before treating it as failed "
                                     + "and retrying.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Tablet Server
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.TABLET_SERVER)
+    ConfigOption<?> tabletServer = ConfigGroups.section();
+
     /**
      * The external address of the network interface where the tablet server is exposed.
      *
@@ -721,9 +726,8 @@ public class ConfigOptions {
                                     + "from 'security.sasl.plain.credentials' when that credential map is set, "
                                     + "and can also be configured directly for compatibility.");
 
-    // ------------------------------------------------------------------------
-    //  Server-side TLS (transport encryption + mTLS) options
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.SERVER_TLS)
+    ConfigOption<?> serverTls = ConfigGroups.section();
 
     public static final ConfigOption<List<String>> SERVER_SSL_ENABLED_LISTENERS =
             key("security.ssl.enabled.listeners")
@@ -1089,9 +1093,8 @@ public class ConfigOptions {
                     .withDescription(
                             "Defines how long the buffer pool will block when waiting for segments to become available.");
 
-    // ------------------------------------------------------------------
-    // ZooKeeper Settings
-    // ------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.ZOOKEEPER)
+    ConfigOption<?> zookeeper = ConfigGroups.section();
 
     /** The ZooKeeper address to use, when running Fluss with ZooKeeper. */
     public static final ConfigOption<String> ZOOKEEPER_ADDRESS =
@@ -1109,9 +1112,9 @@ public class ConfigOptions {
                     .withDescription(
                             "The root path under which Fluss stores its entries in ZooKeeper.");
 
-    // ------------------------------------------------------------------------
-    //  ZooKeeper Client Settings
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.ZOOKEEPER_CLIENT)
+    ConfigOption<?> zookeeperClient = ConfigGroups.section();
+
     public static final ConfigOption<Integer> ZOOKEEPER_MAX_INFLIGHT_REQUESTS =
             key("zookeeper.client.max-inflight-requests")
                     .intType()
@@ -1190,9 +1193,8 @@ public class ConfigOptions {
                                     + "This corresponds to the jute.maxbuffer property. "
                                     + "Default is 100MB to match the RPC frame length limit.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Log
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.LOG)
+    ConfigOption<?> log = ConfigGroups.section();
 
     public static final ConfigOption<MemorySize> LOG_SEGMENT_FILE_SIZE =
             key("log.segment.file-size")
@@ -1375,9 +1377,8 @@ public class ConfigOptions {
                                     + "write with acks = -1. This will ensure that the writer raises an "
                                     + "exception if a majority of replicas don't receive a write.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Log tiered storage
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.LOG_TIERED_STORAGE)
+    ConfigOption<?> logTieredStorage = ConfigGroups.section();
 
     public static final ConfigOption<Duration> REMOTE_LOG_TASK_INTERVAL_DURATION =
             key("remote.log.task-interval-duration")
@@ -1428,9 +1429,8 @@ public class ConfigOptions {
                                     + "remote log file can be  data file, index file and remote log metadata file. "
                                     + "This option is deprecated. Please use server.io-pool.size instead.");
 
-    // ------------------------------------------------------------------------
-    //  Netty Settings
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.NETTY)
+    ConfigOption<?> netty = ConfigGroups.section();
 
     public static final ConfigOption<Integer> NETTY_SERVER_NUM_NETWORK_THREADS =
             key("netty.server.num-network-threads")
@@ -1513,9 +1513,8 @@ public class ConfigOptions {
                                     + "By default, inner clients (server-to-server) use false "
                                     + "and non-inner clients (external) use true.");
 
-    // ------------------------------------------------------------------------
-    //  Client Settings
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.CLIENT)
+    ConfigOption<?> client = ConfigGroups.section();
 
     public static final ConfigOption<String> CLIENT_ID =
             key("client.id")
@@ -1892,9 +1891,8 @@ public class ConfigOptions {
                                     + "the server JVM but still need to load authentication plugins "
                                     + "shipped in plugins/.");
 
-    // ------------------------------------------------------------------------
-    //  Client-side TLS (transport encryption + mTLS) options
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.CLIENT_TLS)
+    ConfigOption<?> clientTls = ConfigGroups.section();
 
     public static final ConfigOption<Boolean> CLIENT_SSL_ENABLED =
             key("client.security.ssl.enabled")
@@ -2293,9 +2291,9 @@ public class ConfigOptions {
                                     + "account is used. A different user requires a server-side grant "
                                     + "in 'security.sasl.listener.name.<listener>.plain.proxy-users'.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Fluss Table
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.TABLE)
+    ConfigOption<?> table = ConfigGroups.section();
+
     public static final ConfigOption<Integer> TABLE_REPLICATION_FACTOR =
             key("table.replication.factor")
                     .intType()
@@ -2788,9 +2786,8 @@ public class ConfigOptions {
                                     + "is declared, keys are stored even when this option is omitted. "
                                     + "Without this column, keys are not stored and this option must be left unset.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Consumer Offsets
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.CONSUMER_OFFSETS)
+    ConfigOption<?> consumerOffsets = ConfigGroups.section();
 
     public static final ConfigOption<MemorySize> OFFSET_METADATA_MAX_BYTES =
             key("server.consumer-offsets.metadata.max-size")
@@ -2830,9 +2827,9 @@ public class ConfigOptions {
                     .withDescription(
                             "The maximum time to wait for all replicas to acknowledge an offset commit.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Kv
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.KV)
+    ConfigOption<?> kv = ConfigGroups.section();
+
     public static final ConfigOption<Duration> KV_SNAPSHOT_INTERVAL =
             key("kv.snapshot.interval")
                     .durationType()
@@ -3033,9 +3030,8 @@ public class ConfigOptions {
                                     + "Zero disables the legacy shared write buffer manager. Managed RocksDB memory ignores this setting. "
                                     + "Changes require a TabletServer restart.");
 
-    // --------------------------------------------------------------------------
-    // Provided configurable ColumnFamilyOptions within Fluss
-    // --------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.KV_ROCKSDB)
+    ConfigOption<?> kvRocksdb = ConfigGroups.section();
 
     public static final ConfigOption<CompactionStyle> KV_COMPACTION_STYLE =
             key("kv.rocksdb.compaction.style")
@@ -3248,9 +3244,9 @@ public class ConfigOptions {
                             "Pins the top-level blocks of partitioned indexes and filters in the block cache. "
                                     + "Managed RocksDB memory always pins these blocks regardless of this option.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for Kv recovering
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.KV_RECOVERING)
+    ConfigOption<?> kvRecovering = ConfigGroups.section();
+
     public static final ConfigOption<MemorySize> KV_RECOVER_LOG_RECORD_BATCH_MAX_SIZE =
             key("kv.recover.log-record-batch.max-size")
                     .memoryType()
@@ -3278,9 +3274,8 @@ public class ConfigOptions {
                                     + "KV recovery. Should be less than or equal to "
                                     + "'kv.recover.remote-log.prefetch-num'.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for KV backpressure
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.KV_BACKPRESSURE)
+    ConfigOption<?> kvBackpressure = ConfigGroups.section();
 
     public static final ConfigOption<Integer> KV_BACKPRESSURE_L0_SLOWDOWN_TRIGGER =
             key("kv.backpressure.l0-slowdown-trigger")
@@ -3293,9 +3288,9 @@ public class ConfigOptions {
                                     + "so that clients begin throttling before the storage engine is forced to throttle itself. "
                                     + "The gap between this value and the storage trigger forms the throttle ramp-up window.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for metrics
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.METRICS)
+    ConfigOption<?> metrics = ConfigGroups.section();
+
     public static final ConfigOption<List<String>> METRICS_REPORTERS =
             key("metrics.reporters")
                     .stringType()
@@ -3316,9 +3311,9 @@ public class ConfigOptions {
                                     + "the CoordinatorServer) it is advisable to use a port range "
                                     + "like 9250-9260.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for prometheus push gateway reporter
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.METRICS_PROMETHEUS_PUSH_GATEWAY)
+    ConfigOption<?> metricsPrometheusPushGateway = ConfigGroups.section();
+
     public static final ConfigOption<String> METRICS_REPORTER_PROMETHEUS_PUSHGATEWAY_HOST_URL =
             key("metrics.reporter.prometheus-push.host-url")
                     .stringType()
@@ -3383,9 +3378,9 @@ public class ConfigOptions {
                                     + "The value is automatically redacted when the configuration "
                                     + "is logged or displayed.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for jmx reporter
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.METRICS_JMX)
+    ConfigOption<?> metricsJmx = ConfigGroups.section();
+
     public static final ConfigOption<String> METRICS_REPORTER_JMX_HOST =
             key("metrics.reporter.jmx.port")
                     .stringType()
@@ -3398,9 +3393,9 @@ public class ConfigOptions {
                                     + "the CoordinatorServer) it is advisable to use a port range "
                                     + "like 9990-9999.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for influxdb reporter
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.METRICS_INFLUXDB)
+    ConfigOption<?> metricsInfluxdb = ConfigGroups.section();
+
     public static final ConfigOption<String> METRICS_REPORTER_INFLUXDB_VERSION =
             key("metrics.reporter.influxdb.version")
                     .stringType()
@@ -3442,9 +3437,9 @@ public class ConfigOptions {
                     .defaultValue(Duration.ofSeconds(10))
                     .withDescription("The interval of reporting metrics to InfluxDB.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for lakehouse storage
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.LAKEHOUSE)
+    ConfigOption<?> lakehouse = ConfigGroups.section();
+
     public static final ConfigOption<Boolean> DATALAKE_ENABLED =
             key("datalake.enabled")
                     .booleanType()
@@ -3465,9 +3460,8 @@ public class ConfigOptions {
                             "The datalake format used by Fluss as lakehouse storage. Currently, supported formats are Paimon, Iceberg, Hudi, and Lance. "
                                     + "In the future, more kinds of data lake format will be supported, such as DeltaLake.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for tiering service
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.TIERING)
+    ConfigOption<?> tiering = ConfigGroups.section();
 
     public static final ConfigOption<Boolean> LAKE_TIERING_AUTO_EXPIRE_SNAPSHOT =
             key("lake.tiering.auto-expire-snapshot")
@@ -3505,9 +3499,9 @@ public class ConfigOptions {
                     .withDescription(
                             "The number of threads the tiering service uses to commit tables concurrently. Must be positive.");
 
-    // ------------------------------------------------------------------------
-    //  ConfigOptions for fluss kafka
-    // ------------------------------------------------------------------------
+    @ConfigSection(ConfigGroups.KAFKA)
+    ConfigOption<?> kafka = ConfigGroups.section();
+
     public static final ConfigOption<Boolean> KAFKA_ENABLED =
             key("kafka.enabled")
                     .booleanType()
@@ -3594,7 +3588,9 @@ public class ConfigOptions {
                 }
                 try {
                     ConfigOption<?> configOption = (ConfigOption<?>) field.get(null);
-                    options.put(configOption.key(), configOption);
+                    if (configOption != null) {
+                        options.put(configOption.key(), configOption);
+                    }
                 } catch (IllegalAccessException e) {
                     // Ignore fields that cannot be accessed
                 }
