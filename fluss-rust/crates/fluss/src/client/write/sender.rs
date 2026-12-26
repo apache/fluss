@@ -27,11 +27,11 @@ use crate::error::{Error, FlussError, Result};
 use crate::metadata::{PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TablePath};
 use crate::metrics::WriterMetrics;
 use crate::proto::{
-    PbProduceLogRespForBucket, PbPutKvRespForBucket, PbTablePath, ProduceLogResponse, PutKvResponse,
+    PbProduceLogRespForBucket, PbPutKvRespForBucket, ProduceLogResponse, PutKvResponse,
 };
 use crate::record::{NO_BATCH_SEQUENCE, NO_WRITER_ID};
-use crate::rpc::ServerConnection;
 use crate::rpc::message::{InitWriterRequest, ProduceLogRequest, PutKvRequest};
+use crate::rpc::{ServerConnection, to_table_path};
 use crate::{BucketId, PartitionId, TableId};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -197,7 +197,7 @@ impl Sender {
             match self.try_init_writer_id().await {
                 Ok(()) => return Ok(()),
                 Err(e) => {
-                    // Authorization errors are not transient — fail immediately.
+                    // A denial during connection setup is not scoped to an InitWriter request.
                     if e.api_error() == Some(FlussError::AuthorizationException) {
                         return Err(e);
                     }
@@ -229,29 +229,9 @@ impl Sender {
     }
 
     async fn try_init_writer_id(&self) -> Result<()> {
-        // Deduplicate by (database, table) since multiple physical paths (partitions)
-        // may share the same table. Matches Java's Set<TablePath> dedup.
-        let mut seen = HashSet::new();
-        let table_paths: Vec<PbTablePath> = self
-            .accumulator
-            .get_physical_table_paths_in_batches()
-            .iter()
-            .filter_map(|path| {
-                let key = (
-                    path.get_database_name().to_string(),
-                    path.get_table_name().to_string(),
-                );
-                if seen.insert(key.clone()) {
-                    Some(PbTablePath {
-                        database_name: key.0,
-                        table_name: key.1,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect();
-        if table_paths.is_empty() {
+        let paths = self.accumulator.get_physical_table_paths_in_batches();
+        let tables: HashSet<_> = paths.iter().map(|path| path.get_table_path()).collect();
+        if tables.is_empty() {
             debug!("No table paths in batches, skipping writer ID allocation");
             return Ok(());
         }
@@ -261,9 +241,26 @@ impl Sender {
             source: None,
         })?;
         let connection = self.metadata.get_connection(server).await?;
-        let response = connection
-            .request(InitWriterRequest::new(table_paths))
-            .await?;
+        let request = InitWriterRequest::new(tables.iter().copied().map(to_table_path).collect());
+        let response = match connection.request(request).await {
+            Ok(response) => response,
+            Err(Error::FlussAPIError { api_error })
+                if api_error.code == FlussError::AuthorizationException.code() =>
+            {
+                // Only queued writes for these tables were denied. Other tables can
+                // trigger another InitWriter, and sent writes keep their own RPC result.
+                warn!("InitWriter denied for the requested tables: {api_error}");
+                self.accumulator.fail_queued_batches_for_tables(
+                    &tables,
+                    broadcast::Error::WriteFailed {
+                        code: api_error.code,
+                        message: api_error.message,
+                    },
+                );
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
         self.idempotence_manager.set_writer_id(response.writer_id);
         debug!(
             "Allocated writer ID {} for idempotent writes",
@@ -272,13 +269,18 @@ impl Sender {
         Ok(())
     }
 
-    fn maybe_abort_batches(&self, error: &crate::error::Error) {
-        if self.accumulator.has_incomplete() {
-            warn!("Aborting write batches due to fatal error: {error}");
-            self.accumulator.abort_batches(broadcast::Error::Client {
+    fn abort_on_init_failure(&self, error: Error) {
+        let batch_error = match error {
+            Error::FlussAPIError { api_error } => broadcast::Error::WriteFailed {
+                code: api_error.code,
+                message: api_error.message,
+            },
+            _ => broadcast::Error::Client {
                 message: format!("Writer ID allocation failed: {error}"),
-            });
-        }
+            },
+        };
+        self.accumulator.abort_batches(batch_error);
+        self.in_flight_batches.lock().clear();
     }
 
     /// Fully synchronous drain: `ready()` → `drain()` → enqueue ordered requests.
@@ -1493,8 +1495,8 @@ impl Sender {
                     match result {
                         Ok(()) => need_drain = true,
                         Err(e) => {
-                            warn!("Failed to allocate writer ID after retries: {e}");
-                            self.maybe_abort_batches(&e);
+                            warn!("Failed to allocate writer ID, aborting pending batches: {e}");
+                            self.abort_on_init_failure(e);
                         }
                     }
                 }
@@ -1626,18 +1628,19 @@ impl WriteResponse for PutKvResponse {
 mod tests {
     use super::*;
     use crate::client::write::write_format::WriteFormat;
-    use crate::client::{ResultHandle, WriteRecord};
+    use crate::client::{ResultHandle, WriteCallbackBatch, WriteRecord, WriteResultFuture};
     use crate::cluster::ServerType;
     use crate::config::Config;
     use crate::metadata::{PhysicalTablePath, TableInfo, TablePath};
     use crate::proto::{
-        ApiVersionsResponse, PbApiVersion, PbProduceLogRespForBucket, ProduceLogResponse,
+        ApiVersionsResponse, ErrorResponse, InitWriterResponse, PbApiVersion,
+        PbProduceLogRespForBucket, PbTablePath, ProduceLogResponse,
     };
     use crate::record::LogRecordBatch;
     use crate::record::kv::KvRecordBatch;
     use crate::row::{Datum, GenericRow};
-    use crate::rpc::FlussError;
     use crate::rpc::message::REQUEST_HEADER_LENGTH;
+    use crate::rpc::{ApiKey, FlussError};
     use crate::test_utils::{
         build_cluster_arc, build_cluster_arc_with_port, build_cluster_with_tables, build_table_info,
     };
@@ -2550,7 +2553,7 @@ mod tests {
         )
     }
 
-    /// ApiVersions reply covering the handshake plus both write APIs.
+    /// ApiVersions reply covering the handshake, both write APIs and InitWriter.
     fn api_versions_response() -> ApiVersionsResponse {
         let version = |api_key| PbApiVersion {
             api_key,
@@ -2558,7 +2561,7 @@ mod tests {
             max_version: 0,
         };
         ApiVersionsResponse {
-            api_versions: vec![version(1000), version(1014), version(1016)],
+            api_versions: vec![version(1000), version(1014), version(1016), version(1026)],
             server_type: Some(ServerType::TabletServer.to_type_id()),
         }
     }
@@ -3596,6 +3599,10 @@ mod tests {
     async fn finish_sender(sender: &Sender, tx: mpsc::Sender<()>, task: JoinHandle<Result<()>>) {
         drop(tx);
         task.await.expect("sender task").expect("sender result");
+        assert_batches_released(sender);
+    }
+
+    fn assert_batches_released(sender: &Sender) {
         assert!(!sender.accumulator.has_incomplete());
         assert!(sender.in_flight_batches.lock().is_empty());
         assert_eq!(
@@ -3703,6 +3710,185 @@ mod tests {
             );
         })
         .await;
+    }
+
+    fn two_table_write_stack(port: u32) -> (Arc<Sender>, Arc<Cluster>, [Arc<TableInfo>; 2]) {
+        let first = Arc::new(build_table_info(TablePath::new("db", "first"), 1, 1));
+        let second = Arc::new(build_table_info(TablePath::new("db", "second"), 2, 1));
+        let cluster = Arc::new(build_cluster_with_tables(
+            &[(&first.table_path, 1, 1), (&second.table_path, 2, 1)],
+            port,
+        ));
+        let sender = write_stack_over(Arc::clone(&cluster), 0, 5);
+        (sender, cluster, [first, second])
+    }
+
+    async fn read_init_writer(stream: &mut TcpStream) -> (i32, Vec<PbTablePath>) {
+        let (api, id, body) = read_write_request(stream).await;
+        assert_eq!(api, i16::from(ApiKey::InitWriter));
+        let request = crate::proto::InitWriterRequest::decode(&body[..]).unwrap();
+        (id, request.table_path)
+    }
+
+    async fn respond_init_error(stream: &mut TcpStream, id: i32, error: FlussError) {
+        let body = ErrorResponse {
+            error_code: error.code(),
+            error_message: Some("InitWriter failed".into()),
+        }
+        .encode_to_vec();
+        stream.write_i32((5 + body.len()) as i32).await.unwrap();
+        stream.write_u8(1).await.unwrap();
+        stream.write_i32(id).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    }
+
+    async fn assert_init_error(handle: ResultHandle, expected: FlussError) {
+        let error = WriteResultFuture::new(handle).await.unwrap_err();
+        let Error::FlussAPIError { api_error } = error else {
+            panic!("expected a structured InitWriter error, got {error:?}");
+        };
+        assert_eq!(api_error.code, expected.code());
+        assert_eq!(api_error.message, "InitWriter failed");
+    }
+
+    async fn complete_kv_after_init(stream: &mut TcpStream, table: &TableInfo) {
+        let (id, tables) = read_init_writer(stream).await;
+        assert!(tables.contains(&to_table_path(&table.table_path)));
+        write_controlled_response(stream, id, InitWriterResponse { writer_id: 43 }).await;
+        let (id, sequence) = read_kv_sequence(stream).await;
+        assert_eq!(sequence, 0);
+        respond_kv(stream, id).await;
+    }
+
+    #[tokio::test]
+    async fn init_denial_preserves_writes_to_tables_outside_the_request() {
+        bounded(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (sender, cluster, [first, second]) =
+                two_table_write_stack(listener_port(&listener));
+            sender.idempotence_manager.reset_writer_id();
+            let denied = append_write(&sender, &cluster, &first, false);
+            let (tx, task) = run_sender(&sender);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (id, tables) = read_init_writer(&mut stream).await;
+            assert_eq!(tables, [to_table_path(&first.table_path)]);
+
+            let allowed = append_write(&sender, &cluster, &second, true);
+            let error = FlussError::AuthorizationException;
+            respond_init_error(&mut stream, id, error).await;
+            assert_init_error(denied, error).await;
+            assert!(allowed.wait().now_or_never().is_none());
+
+            complete_kv_after_init(&mut stream, &second).await;
+            WriteResultFuture::new(allowed).await.unwrap();
+            finish_sender(&sender, tx, task).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn init_denial_preserves_in_flight_writes() {
+        bounded(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (sender, cluster, tables) = two_table_write_stack(listener_port(&listener));
+            let sent = append_write(&sender, &cluster, &tables[0], false);
+            let (tx, task) = run_sender(&sender);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let produce_id = read_produce_request(&mut stream).await;
+
+            sender.idempotence_manager.reset_writer_id();
+            let queued = tables.map(|table| append_write(&sender, &cluster, &table, false));
+            let (id, paths) = read_init_writer(&mut stream).await;
+            assert_eq!(paths.len(), 2);
+            let error = FlussError::AuthorizationException;
+            respond_init_error(&mut stream, id, error).await;
+            for handle in queued {
+                assert_init_error(handle, error).await;
+            }
+            respond_produce(&mut stream, produce_id, FlussError::None).await;
+            WriteResultFuture::new(sent).await.unwrap();
+            finish_sender(&sender, tx, task).await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn init_retry_exhaustion_aborts_all_batches_and_allows_new_writes() {
+        bounded(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (sender, cluster, [first, second]) =
+                two_table_write_stack(listener_port(&listener));
+
+            // Hold an old writer's batch across reinitialization on another table.
+            let in_flight = append_write(&sender, &cluster, &first, false);
+            let mut drained = sender.drain_ready_sends(&SendQueues::default()).unwrap().0;
+            let old_batch = drained.remove(&1).unwrap().pop().unwrap();
+            sender.idempotence_manager.reset_writer_id();
+            let queued = append_write(&sender, &cluster, &second, false);
+            let (tx, task) = run_sender(&sender);
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for _ in 0..=Sender::WRITER_ID_RETRY_TIMES {
+                let (id, _) = read_init_writer(&mut stream).await;
+                respond_init_error(&mut stream, id, FlussError::RequestTimeOut).await;
+            }
+
+            for handle in [queued, in_flight] {
+                assert_init_error(handle, FlussError::RequestTimeOut).await;
+            }
+            assert_batches_released(&sender);
+            assert!(!sender.accumulator.has_undrained());
+            assert!(old_batch.write_batch.is_done());
+            // A late success must not publish a second result.
+            sender.complete_batch(old_batch);
+
+            let next = append_write(&sender, &cluster, &second, true);
+            complete_kv_after_init(&mut stream, &second).await;
+            WriteResultFuture::new(next).await.unwrap();
+            finish_sender(&sender, tx, task).await;
+        })
+        .await;
+    }
+
+    #[test]
+    fn abort_preserves_a_batch_registered_during_completion() {
+        let (sender, cluster, table) = ordered_write_stack(9092, 0, 5);
+        sender.idempotence_manager.reset_writer_id();
+        let handle = append_write(&sender, &cluster, &table, false);
+
+        // Run the dispatcher inline to submit the next write before abort finishes cleanup.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let producer = Arc::clone(&sender);
+        assert!(
+            WriteResultFuture::new(handle)
+                .try_on_complete(
+                    move |result| {
+                        let next = append_write(&producer, &cluster, &table, false);
+                        tx.send((result, next)).unwrap();
+                    },
+                    WriteCallbackBatch::run,
+                )
+                .is_ok()
+        );
+
+        let aborter = Arc::clone(&sender);
+        let task = std::thread::spawn(move || {
+            aborter.abort_on_init_failure(Error::UnexpectedError {
+                message: "No tablet server available".into(),
+                source: None,
+            });
+        });
+        let (result, next) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        task.join().unwrap();
+        assert!(matches!(result, Err(Error::UnexpectedError { message, .. })
+            if message.contains("No tablet server available")));
+        assert!(sender.accumulator.has_incomplete());
+        assert!(next.wait().now_or_never().is_none());
+
+        sender.idempotence_manager.set_writer_id(43);
+        let mut drained = sender.drain_ready_sends(&SendQueues::default()).unwrap().0;
+        sender.complete_batch(drained.remove(&1).unwrap().pop().unwrap());
+        assert!(WriteResultFuture::new(next).now_or_never().unwrap().is_ok());
+        assert_batches_released(&sender);
     }
 
     #[tokio::test]

@@ -26,7 +26,7 @@ use crate::{PartitionId, TableId};
 use bytes::Bytes;
 use std::cmp::max;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, Ordering};
 
 pub struct InnerWriteBatch {
     batch_id: i64,
@@ -34,7 +34,6 @@ pub struct InnerWriteBatch {
     table_id: TableId,
     create_ms: i64,
     results: BroadcastOnce<BatchWriteResult>,
-    completed: AtomicBool,
     attempts: AtomicI32,
     drained_ms: i64,
     batch_sequence: i32,
@@ -59,7 +58,6 @@ impl InnerWriteBatch {
             table_id,
             create_ms,
             results: Default::default(),
-            completed: AtomicBool::new(false),
             attempts: AtomicI32::new(0),
             drained_ms: -1,
             batch_sequence: NO_BATCH_SEQUENCE,
@@ -95,15 +93,7 @@ impl InnerWriteBatch {
     }
 
     fn complete(&self, write_result: BatchWriteResult) -> bool {
-        if self
-            .completed
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return false;
-        }
-        self.results.broadcast(write_result);
-        true
+        self.results.try_broadcast(write_result)
     }
 
     fn drained(&mut self, now_ms: i64) {
@@ -127,7 +117,7 @@ impl InnerWriteBatch {
     }
 
     fn is_done(&self) -> bool {
-        self.completed.load(Ordering::Acquire)
+        self.results.is_done()
     }
 }
 

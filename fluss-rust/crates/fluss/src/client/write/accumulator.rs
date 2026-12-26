@@ -563,6 +563,13 @@ impl RecordAccumulator {
 
         // Re-acquire dq lock after memory is available
         let mut dq_guard = dq.lock();
+        // A producer that obtained a permit just before shutdown must not register a
+        // batch after the sender has finished draining this queue.
+        if self.is_closed() {
+            return Err(Error::WriterClosed {
+                message: "Cannot send: writer is closed".to_string(),
+            });
+        }
         if routing.current() != bucket_count {
             return Ok(RecordAppendResult::routing_changed());
         }
@@ -1334,25 +1341,50 @@ impl RecordAccumulator {
         self.closed.load(Ordering::Acquire)
     }
 
-    pub fn abort_batches(&self, error: broadcast::Error) {
+    /// Stop blocked producers when the sender can no longer drain the accumulator.
+    pub(super) fn force_close(&self) {
         self.memory_limiter.close();
-        // Complete batches still in deques (not yet drained).
-        for mut entry in self.write_batches.iter_mut() {
-            for deque in entry.value_mut().batches.values_mut() {
-                let mut dq = deque.lock();
-                while let Some(batch) = dq.pop_front() {
-                    batch.complete(Err(error.clone()));
-                }
-            }
-        }
-        // Fail any remaining handles (including in-flight batches that were
-        // drained but not yet completed). This is a no-op for handles already
-        // completed above via WriteBatch::complete.
-        let mut incomplete = self.incomplete_batches.write();
-        for (handle, _permit) in incomplete.values() {
+        self.abort_batches(broadcast::Error::Client {
+            message: "Writer force closed (shutdown timeout exceeded)".to_string(),
+        });
+    }
+
+    /// Abort all outstanding batches without preventing the next writer ID allocation.
+    pub fn abort_batches(&self, error: broadcast::Error) {
+        let closed = self.is_closed();
+        // Snapshot at failure time. Producers can register new batches while we visit the
+        // queues, and flush must still see each old handle until it has been completed.
+        let mut pending: HashMap<_, _> = self
+            .incomplete_batches
+            .read()
+            .iter()
+            .map(|(&id, (handle, _))| (id, handle.clone()))
+            .collect();
+        self.fail_queued_batches(
+            self.write_batches.iter_mut(),
+            // On shutdown also catch producers that were already inside the deque lock.
+            |batch| pending.remove(&batch.batch_id()).is_some() || closed,
+            error.clone(),
+        );
+        // Drained batches are owned by the sender and may still receive a response.
+        for (id, handle) in pending {
             handle.fail(error.clone());
+            self.remove_incomplete_batches(id);
         }
-        incomplete.clear();
+    }
+
+    pub(super) fn fail_queued_batches_for_tables(
+        &self,
+        tables: &HashSet<&TablePath>,
+        error: broadcast::Error,
+    ) {
+        self.fail_queued_batches(
+            self.write_batches
+                .iter_mut()
+                .filter(|entry| tables.contains(entry.key().get_table_path())),
+            |_| true,
+            error,
+        );
     }
 
     /// Fails the queued batches of `table_path` that were appended under
@@ -1464,43 +1496,35 @@ impl RecordAccumulator {
     fn fail_queued_batches(
         &self,
         entries: impl IntoIterator<Item = impl DerefMut<Target = BucketAndWriteBatches>>,
-        matches_batch: impl Fn(&WriteBatch) -> bool,
+        mut matches_batch: impl FnMut(&WriteBatch) -> bool,
         error: broadcast::Error,
     ) -> usize {
-        let mut completed_batch_ids = Vec::new();
+        let mut failed = Vec::new();
         for mut entry in entries {
             for deque in entry.batches.values_mut() {
-                let stale: Vec<WriteBatch> = {
-                    let mut dq = deque.lock();
-                    let mut kept = VecDeque::with_capacity(dq.len());
-                    let mut stale = Vec::new();
-                    while let Some(batch) = dq.pop_front() {
-                        if matches_batch(&batch) {
-                            stale.push(batch);
-                        } else {
-                            kept.push_back(batch);
-                        }
+                let mut dq = deque.lock();
+                for _ in 0..dq.len() {
+                    let batch = dq.pop_front().unwrap();
+                    if matches_batch(&batch) {
+                        failed.push(batch);
+                    } else {
+                        dq.push_back(batch);
                     }
-                    *dq = kept;
-                    stale
-                };
-                // Outside the deque lock, as the Java accumulator does, so waking
-                // a writer never runs under it.
-                for batch in stale {
-                    completed_batch_ids.push(batch.batch_id());
-                    batch.complete(Err(error.clone()));
-                    self.release_idempotence_slot(&batch);
                 }
             }
         }
 
-        // Drop the completed batches' handles and memory permits.
-        let failed = completed_batch_ids.len();
-        let mut incomplete = self.incomplete_batches.write();
-        for batch_id in completed_batch_ids {
-            incomplete.remove(&batch_id);
+        // A woken producer can append to the same queue. Release both the deque and
+        // the DashMap shard before publishing any results.
+        for batch in &failed {
+            batch.complete(Err(error.clone()));
+            self.release_idempotence_slot(batch);
         }
-        failed
+        let mut incomplete = self.incomplete_batches.write();
+        for batch in &failed {
+            incomplete.remove(&batch.batch_id());
+        }
+        failed.len()
     }
 
     /// Fails batches whose table instance no longer matches the bucket they would
@@ -2348,6 +2372,20 @@ mod tests {
             batch_result,
             Err(broadcast::Error::Client { message }) if message == "test abort"
         ));
+        assert_eq!(
+            accumulator.buffer_available_bytes(),
+            accumulator.buffer_total_bytes()
+        );
+        let next = accumulator.append(&record, 0, &cluster, false)?;
+        assert!(next.new_batch_created);
+        accumulator.close();
+        accumulator.force_close();
+        assert!(next.result_handle.unwrap().wait().await?.is_err());
+        assert!(matches!(
+            accumulator.memory_limiter.acquire(1),
+            Err(Error::WriterClosed { .. })
+        ));
+        assert!(!accumulator.has_incomplete());
         Ok(())
     }
 
@@ -3727,39 +3765,58 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn an_append_waiting_for_memory_checks_the_routing_count_again() -> Result<()> {
-        let accumulator = Arc::new(RecordAccumulator::new(
-            Config::default(),
-            disabled_idempotence(),
-        ));
+    fn append_with_full_buffer(
+        while_waiting: impl FnOnce(&RecordAccumulator, &Arc<Cluster>) -> Result<()>,
+    ) -> Result<RecordAppendResult> {
+        let accumulator = RecordAccumulator::new(Config::default(), disabled_idempotence());
         let (table_info, partition_path) = partitioned_table(8, false);
         let cold = partitioned_cluster(&table_info, &partition_path, None);
         let warm = partitioned_cluster(&table_info, &partition_path, Some(4));
-        let permit = accumulator
-            .memory_limiter
-            .acquire(accumulator.buffer_total_bytes())?;
-        let producer = {
-            let (accumulator, partition_path) =
-                (Arc::clone(&accumulator), Arc::clone(&partition_path));
-            std::thread::spawn(move || -> Result<RecordAppendResult> {
+        let result = std::thread::scope(|scope| {
+            let permit = accumulator
+                .memory_limiter
+                .acquire(accumulator.buffer_total_bytes())?;
+            let producer = scope.spawn(|| {
                 let row = partition_row();
                 let record = WriteRecord::for_append(table_info, partition_path, 1, &row);
-                let path = &record.physical_table_path;
-                let count = accumulator.routing_bucket_count(path, &record.table_info, &cold)?;
-                accumulator.append_with_bucket_count(&record, 0, count, &cold, false)
-            })
-        };
-        while accumulator.buffer_waiting_threads() == 0 {
-            std::thread::yield_now();
-        }
+                accumulator.append(&record, 0, &cold, false)
+            });
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while accumulator.buffer_waiting_threads() == 0 {
+                assert!(Instant::now() < deadline, "append did not block on memory");
+                std::thread::yield_now();
+            }
 
-        accumulator.ready(&warm)?;
-        drop(permit);
-
-        assert!(producer.join().expect("producer")?.routing_changed);
+            while_waiting(&accumulator, &warm)?;
+            drop(permit);
+            producer.join().expect("producer")
+        });
         assert!(!accumulator.has_undrained());
+        assert!(!accumulator.has_incomplete());
+        assert_eq!(
+            accumulator.buffer_available_bytes(),
+            accumulator.buffer_total_bytes()
+        );
+        result
+    }
+
+    #[test]
+    fn an_append_waiting_for_memory_checks_the_routing_count_again() -> Result<()> {
+        let result = append_with_full_buffer(|accumulator, warm| {
+            accumulator.ready(warm)?;
+            Ok(())
+        })?;
+        assert!(result.routing_changed);
         Ok(())
+    }
+
+    #[test]
+    fn an_append_waiting_for_memory_fails_when_closed() {
+        let result = append_with_full_buffer(|accumulator, _| {
+            accumulator.close();
+            Ok(())
+        });
+        assert!(matches!(result, Err(Error::WriterClosed { .. })));
     }
 
     #[test]
