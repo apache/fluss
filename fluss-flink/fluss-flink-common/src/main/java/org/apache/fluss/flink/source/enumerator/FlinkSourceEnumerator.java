@@ -22,6 +22,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.initializer.BucketOffsetsRetrieverImpl;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
+import org.apache.fluss.client.initializer.OffsetInitializationContext;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer.BucketOffsetsRetriever;
 import org.apache.fluss.client.initializer.SnapshotOffsetsInitializer;
@@ -1243,9 +1244,15 @@ public class FlinkSourceEnumerator
         }
 
         if (!bucketsNeedInitOffset.isEmpty()) {
+            OffsetInitializationContext offsetContext =
+                    new OffsetInitializationContext(
+                            tableInfo.getTableId(),
+                            partitionId,
+                            partitionName,
+                            bucketsNeedInitOffset);
             Map<Integer, Long> startingOffsets =
                     effectiveStartingOffsetsInitializer.getBucketOffsets(
-                            partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
+                            offsetContext, bucketOffsetsRetriever);
             Map<Integer, Long> stoppingOffsets =
                     stoppingOffsetsInitializer.getBucketOffsets(
                             partitionName, bucketsNeedInitOffset, bucketOffsetsRetriever);
@@ -1266,7 +1273,7 @@ public class FlinkSourceEnumerator
                         stoppingOffset);
                 splits.add(
                         new LogSplit(
-                                new TableBucket(tableInfo.getTableId(), partitionId, bucketId),
+                                offsetContext.getTableBucket(bucketId),
                                 partitionName,
                                 startingOffset,
                                 stoppingOffset));
