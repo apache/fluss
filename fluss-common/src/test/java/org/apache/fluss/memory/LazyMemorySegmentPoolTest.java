@@ -38,6 +38,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,6 +54,23 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link org.apache.fluss.memory.LazyMemorySegmentPool}. */
 public class LazyMemorySegmentPoolTest {
+
+    @Test
+    void testTryAllocatePagesNeverWaitsOrPartiallyAllocates() throws Exception {
+        try (LazyMemorySegmentPool pool = buildLazyMemorySegmentSource(2, 64, Long.MAX_VALUE, 64)) {
+            MemorySegment held = pool.nextSegment();
+            assertThat(
+                            CompletableFuture.supplyAsync(() -> pool.tryAllocatePages(2))
+                                    .get(10, TimeUnit.SECONDS))
+                    .isEmpty();
+            assertThat(pool.freePages()).isOne();
+            pool.returnPage(held);
+            List<MemorySegment> pages = pool.tryAllocatePages(2).get();
+            assertThat(pages).hasSize(2);
+            assertThat(pool.freePages()).isZero();
+            pool.returnAll(pages);
+        }
+    }
 
     @Test
     void testSimpleAllocateAndReturnPages() throws Exception {

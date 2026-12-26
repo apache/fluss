@@ -18,7 +18,9 @@
 package org.apache.fluss.kafka.backend.produce;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.security.acl.FlussPrincipal;
+import org.apache.fluss.server.metadata.MetadataView;
 
 import javax.annotation.Nullable;
 
@@ -92,6 +94,15 @@ public final class KafkaProduceCommand {
         return principal;
     }
 
+    Session session() {
+        return new Session((short) 0, listenerName, false, clientAddress, principal);
+    }
+
+    KafkaProduceCommand withTopics(List<TopicWrite> selected) {
+        return new KafkaProduceCommand(
+                acks, timeoutMs, selected, listenerName, clientAddress, principal);
+    }
+
     private static <T> List<T> immutableCopy(List<T> values) {
         return Collections.unmodifiableList(new ArrayList<>(checkNotNull(values)));
     }
@@ -105,11 +116,25 @@ public final class KafkaProduceCommand {
     public static final class TopicWrite {
         private final String topicName;
         private final List<PartitionWrite> partitions;
+        private final @Nullable MetadataView.Table partitionedTable;
 
         /** Creates the writes for one topic. */
         public TopicWrite(String topicName, List<PartitionWrite> partitions) {
             this.topicName = checkNotNull(topicName);
             this.partitions = immutableCopy(partitions);
+            this.partitionedTable = null;
+        }
+
+        TopicWrite(TopicWrite topic, MetadataView.Table partitionedTable) {
+            this.topicName = topic.topicName;
+            this.partitions = topic.partitions;
+            this.partitionedTable = partitionedTable;
+        }
+
+        /** Returns the table identity and bucket count captured when this topic was routed. */
+        @Nullable
+        MetadataView.Table partitionedTable() {
+            return partitionedTable;
         }
 
         /** Returns the original request topic name, including any default-database alias. */
