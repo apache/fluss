@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.metadata.AggFunctions;
@@ -205,19 +206,7 @@ class KvTabletDeletionVectorsTest {
         kv.close();
         log.updateHighWatermark(1);
 
-        open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK, new File(tempDir, "new-leader"));
-        new KvRecoverHelper(
-                        kv,
-                        log,
-                        0,
-                        null,
-                        null,
-                        Integer.MAX_VALUE,
-                        DATA1_TABLE_INFO_PK,
-                        new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, SCHEMA_ID)),
-                        null, // the whole log is local
-                        false)
-                .recover();
+        openNewLeader();
         assertThat(kv.getFlushedLogOffset()).isEqualTo(1);
 
         log.updateHighWatermark(4);
@@ -226,6 +215,30 @@ class KvTabletDeletionVectorsTest {
                         DeletionVectorsTestUtils.stored(
                                 kv.getDeletionVectorManager().pendingDeletesStore(), key -> "k1"))
                 .containsExactly("k1@2 supersedes 0", "k1@3 supersedes 2");
+    }
+
+    /**
+     * The previous leader can have acknowledged changes that are above the new leader's high
+     * watermark, so reads wait for them.
+     */
+    @Test
+    void testReadsOfANewLeaderWaitForItsWholeLog() throws Exception {
+        open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK);
+        put(upsert(1, "v1"));
+        put(upsert(1, "v2"));
+        kv.close();
+
+        openNewLeader();
+        DeletionVectorManager manager = kv.getDeletionVectorManager();
+        assertThatThrownBy(() -> manager.getDeletionVectors(null))
+                .isInstanceOf(DeletionVectorsNotReadyException.class)
+                .hasMessageContaining("reads must reach 3");
+
+        log.updateHighWatermark(3);
+        flushAndWait(kv, 3);
+        applyNextBatch(manager.pendingDeletes(), 3);
+        assertThat(manager.getDeletionVectors(null).getLogDeletionVector().toArray())
+                .containsExactly(0);
     }
 
     @Test
@@ -447,6 +460,23 @@ class KvTabletDeletionVectorsTest {
         put(upsert(1, "v1"));
         kv.close();
         DeletionVectorManager.open(log.getTableBucket(), kvDir, null, null, () -> 0, null).close();
+    }
+
+    /** Opens a KV tablet on another server's empty directory, and recovers it from the log. */
+    private void openNewLeader() throws Exception {
+        open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK, new File(tempDir, "new-leader"));
+        new KvRecoverHelper(
+                        kv,
+                        log,
+                        0,
+                        null,
+                        null,
+                        Integer.MAX_VALUE,
+                        DATA1_TABLE_INFO_PK,
+                        new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, SCHEMA_ID)),
+                        null, // the whole log is local
+                        false)
+                .recover();
     }
 
     private void put(KvRecord... changes) throws Exception {

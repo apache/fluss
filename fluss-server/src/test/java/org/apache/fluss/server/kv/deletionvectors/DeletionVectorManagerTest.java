@@ -47,6 +47,7 @@ import java.util.Random;
 import java.util.TreeMap;
 import java.util.TreeSet;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager.RETRY_DELAY_MS;
 import static org.apache.fluss.server.kv.deletionvectors.PendingDeletes.BATCH_SIZE;
@@ -238,6 +239,31 @@ class DeletionVectorManagerTest {
         assertThatThrownBy(() -> manager.getDeletionVectors(-1L))
                 .isInstanceOf(DeletionVectorsNotReadyException.class)
                 .hasMessageContaining("on lake snapshot " + lakeSnapshotId + ", not on -1");
+    }
+
+    /** Every read covers the acknowledged writes, also after a snapshot switch. */
+    @Test
+    void testWritesAreAcknowledgedOnceReadsCoverThem() throws Exception {
+        AtomicInteger appliedBatches = new AtomicInteger();
+        manager.setBatchAppliedListener(appliedBatches::incrementAndGet);
+        for (int i = 0; i < 3; i++) {
+            upsert("k");
+        }
+        commit(logEndOffset);
+        assertThat(manager.canAcknowledge(3)).isFalse();
+        runNextAndAssertCaughtUp();
+        assertThat(appliedBatches).hasValue(1);
+        assertThat(manager.canAcknowledge(3)).isTrue();
+
+        tier(1);
+        upsert("k");
+        commit(logEndOffset);
+        assertThatThrownBy(this::read).isInstanceOf(DeletionVectorsNotReadyException.class);
+        assertThat(manager.canAcknowledge(3)).isTrue();
+        assertThat(manager.canAcknowledge(4)).isFalse();
+        runNextAndAssertCaughtUp();
+        assertThat(manager.canAcknowledge(4)).isTrue();
+        assertOnlyLiveVersionsAreVisible();
     }
 
     /** A task, a new lake snapshot and a read can come after the close. */

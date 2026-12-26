@@ -182,9 +182,13 @@ public class KvRecoverHelper {
         // the all data up to nextLogOffset has been flush into kv
         kvTablet.setFlushedLogOffset(nextLogOffset);
         DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
-        if (deletionVectorManager != null && nextLogOffset > 0) {
-            // the changes before it wrote no pending deletes
-            deletionVectorManager.markNeedsRebuild();
+        if (deletionVectorManager != null) {
+            // the previous leader can have acknowledged changes above this high watermark
+            deletionVectorManager.advancePublishedEndOffset(logTablet.localLogEndOffset());
+            if (nextLogOffset > 0) {
+                // the changes before it wrote no pending deletes
+                deletionVectorManager.markNeedsRebuild();
+            }
         }
         // if we have valid row count (means this table supports row count),
         // update the row count in kv tablet
