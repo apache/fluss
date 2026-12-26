@@ -19,6 +19,7 @@
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.io.OutputFileFactory;
@@ -36,12 +37,13 @@ public class GenericRecordAppendOnlyWriter extends BaseTaskWriterAdapter {
 
     GenericRecordAppendOnlyWriter(
             Table icebergTable,
+            Schema schema,
             FileFormat format,
             OutputFileFactory fileFactory,
             long targetFileSize,
             @Nullable String partitionName,
             int bucket) {
-        super(icebergTable, format, fileFactory, targetFileSize, null);
+        super(icebergTable, schema, format, fileFactory, targetFileSize, null);
         currentWriter = new RollingFileWriter(toPartition(icebergTable, partitionName, bucket));
     }
 

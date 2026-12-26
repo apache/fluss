@@ -197,21 +197,20 @@ final class DeletionVectorSplitHandler {
     }
 
     /**
-     * Finishes the split once its log is read: checks that every masked offset was read, and writes
-     * the lake deletion vectors as position deletes. Asks for the lake writer only if there are
-     * any.
-     *
-     * @throws DeletionVectorsMismatchException if the deletion vectors do not match the split
-     * @throws IOException if writing the position deletes failed
+     * Decodes each lake deletion vector and passes the deleted row positions to the lake writer.
      */
-    void finish(SupplierWithException<LakeWriter<?>, IOException> lakeWriterSupplier)
+    void writePositionDeletes(SupplierWithException<LakeWriter<?>, IOException> lakeWriterSupplier)
             throws IOException {
-        checkNotNull(logFilter).validateMaskCoverage();
         for (Map.Entry<String, byte[]> entry : checkNotNull(lakeDeletionVectors).entrySet()) {
             Roaring64Bitmap positions =
                     deserialize("deletion vector of " + entry.getKey(), entry.getValue());
             lakeWriterSupplier.get().writePositionDeletes(entry.getKey(), iterator(positions));
         }
+    }
+
+    /** Checks that the split read every masked offset before completing its writer. */
+    void finish() throws DeletionVectorsMismatchException {
+        checkNotNull(logFilter).validateMaskCoverage();
     }
 
     private Roaring64Bitmap deserialize(String what, byte[] bytes)

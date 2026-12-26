@@ -43,13 +43,15 @@ public interface LakeWriter<WriteResult> extends Closeable {
     void write(LogRecord record) throws IOException;
 
     /**
-     * Writes the positions of deleted rows of a data file of the base snapshot ({@link
-     * WriterInitContext#baseSnapshotId()}); {@link #complete()} returns the resulting delete files.
+     * Records the positions of rows to delete from a data file in the {@link
+     * WriterInitContext#baseSnapshotId() base snapshot}.
      *
-     * <p>Called only for tables with deletion vectors that have a base snapshot, on the thread that
-     * calls {@link #write}, before {@link #complete()}. A data file may come several times. The
-     * writer consumes the positions before it returns. A data file the base snapshot does not have
-     * fails with {@link TableNoLongerTierableException}, here or in {@link #complete()}.
+     * <p>For tables with deletion vectors and a base snapshot, supply all position deletes on the
+     * writer thread before the first call to {@link #write} or {@link #complete()}. The same file
+     * may be supplied multiple times. The writer consumes the positions before returning.
+     *
+     * <p>If the file is missing from the base snapshot, this method or {@link #complete()} throws
+     * {@link TableNoLongerTierableException}.
      *
      * @param dataFile the name of a data file of the base snapshot
      * @param positions the zero-based positions of the deleted rows

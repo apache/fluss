@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.data.GenericAppenderFactory;
 import org.apache.iceberg.data.Record;
@@ -36,6 +37,7 @@ abstract class BaseTaskWriterAdapter extends BaseTaskWriter<Record> {
 
     BaseTaskWriterAdapter(
             Table table,
+            Schema dataSchema,
             FileFormat format,
             OutputFileFactory fileFactory,
             long targetFileSize,
@@ -43,7 +45,7 @@ abstract class BaseTaskWriterAdapter extends BaseTaskWriter<Record> {
         super(
                 table.spec(),
                 format,
-                createWriterFactory(table, equalityFieldIds),
+                createWriterFactory(table, dataSchema, equalityFieldIds),
                 fileFactory,
                 table.io(),
                 targetFileSize);
@@ -55,9 +57,9 @@ abstract class BaseTaskWriterAdapter extends BaseTaskWriter<Record> {
     }
 
     private static GenericAppenderFactory createWriterFactory(
-            Table table, @Nullable int[] equalityFieldIds) {
+            Table table, Schema dataSchema, @Nullable int[] equalityFieldIds) {
         if (equalityFieldIds == null) {
-            return new GenericAppenderFactory(table.schema(), table.spec());
+            return new GenericAppenderFactory(dataSchema, table.spec());
         }
         return new GenericAppenderFactory(
                 table.schema(), table.spec(), equalityFieldIds, table.schema(), null);

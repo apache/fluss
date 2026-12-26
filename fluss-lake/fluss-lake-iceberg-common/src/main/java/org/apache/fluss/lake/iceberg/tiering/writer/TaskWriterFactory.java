@@ -58,12 +58,31 @@ public class TaskWriterFactory {
                 bucket);
     }
 
+    /** Caps the compaction target at the smaller of the read split size and write target size. */
+    public static long compactionTargetSize(Table table) {
+        long splitSize =
+                PropertyUtil.propertyAsLong(
+                        table.properties(),
+                        TableProperties.SPLIT_SIZE,
+                        TableProperties.SPLIT_SIZE_DEFAULT);
+        return Math.min(splitSize, targetFileSize(table));
+    }
+
     /** Writes data files only, including for keyed tables whose deletes come by position. */
     static GenericRecordAppendOnlyWriter createAppendWriter(
             Table table, @Nullable String partition, int bucket) {
-        FileFormat format = fileFormat(table);
+        return createAppendWriter(table, table.schema(), fileFormat(table), partition, bucket);
+    }
+
+    static GenericRecordAppendOnlyWriter createAppendWriter(
+            Table table,
+            Schema dataSchema,
+            FileFormat format,
+            @Nullable String partition,
+            int bucket) {
         return new GenericRecordAppendOnlyWriter(
                 table,
+                dataSchema,
                 format,
                 outputFileFactory(table, bucket, format),
                 targetFileSize(table),
@@ -75,7 +94,7 @@ public class TaskWriterFactory {
         return OutputFileFactory.builderFor(table, bucket, 0).format(format).build();
     }
 
-    private static FileFormat fileFormat(Table icebergTable) {
+    static FileFormat fileFormat(Table icebergTable) {
         String formatString =
                 PropertyUtil.propertyAsString(
                         icebergTable.properties(),

@@ -17,30 +17,51 @@
 
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
+import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
 import org.apache.fluss.lake.iceberg.tiering.IcebergWriteResult;
 import org.apache.fluss.lake.iceberg.tiering.RecordWriter;
+import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
 import org.apache.fluss.lake.iceberg.utils.IcebergUtils;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.encode.KeyEncoder;
+import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DeleteFile;
+import org.apache.iceberg.FileContent;
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableUtil;
+import org.apache.iceberg.deletes.Deletes;
+import org.apache.iceberg.deletes.PositionDeleteIndex;
+import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.WriteResult;
+
+import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.List;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.PrimitiveIterator;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.function.Predicate;
+
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** Streams surviving rows to Iceberg and stages their primary-key positions for the committer. */
 public final class DeletionVectorTaskWriter extends RecordWriter {
@@ -54,26 +75,45 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
     // Exposes the file and zero-based row position of the next append, even across file rolls.
     private final GenericRecordAppendOnlyWriter dataWriter;
 
-    // Merges this round's deleted positions with earlier deletes for each affected data file.
+    // Fluss deletion vectors keyed by data file name in the base snapshot.
+    private final Map<String, PositionDeleteIndex> positionDeletes = new HashMap<>();
+
+    // Merges pending and committed position deletes for each data file.
     private final PositionDeletesWriter deleteWriter;
 
     // Stages this bucket's index changes for the committer to publish.
     private final PositionIndexStore store;
 
     // Sorts index entries by primary key and log offset, spilling to disk under memory pressure.
-    private final PositionIndexBuffer buffer;
+    private final PositionIndexBuffer positionIndexBuffer;
 
     // Encodes the physical primary key shared by live rows and their tombstones.
     private final KeyEncoder keyEncoder;
 
-    // Each file's index in this list is its local ID in the staged bucket.
-    private final List<String> fileNames = new ArrayList<>();
+    @Nullable private final ExecutorService compactionExecutor;
+    private final long compactionBufferBytes;
+    @Nullable private DeletionVectorCompaction compaction;
+    private boolean hasWrittenRecords;
 
     // Once complete() hands off the files or close() aborts them, further closes are a no-op.
     private boolean closed;
 
     /** Creates a writer for a primary-key Iceberg table with deletion vectors enabled. */
     public static DeletionVectorTaskWriter create(Table table, WriterInitContext context) {
+        ExecutorService compactionExecutor = null;
+        if (context.tableInfo().getTableConfig().isDataLakeAutoCompaction()
+                && context.baseSnapshotId() >= 0) {
+            compactionExecutor =
+                    Executors.newSingleThreadExecutor(
+                            new ExecutorThreadFactory("iceberg-compact-" + context.tableBucket()));
+        }
+        return create(table, context, compactionExecutor);
+    }
+
+    /** Allows tests to control when the compaction task runs. */
+    @VisibleForTesting
+    public static DeletionVectorTaskWriter create(
+            Table table, WriterInitContext context, @Nullable ExecutorService compactionExecutor) {
         TableInfo info = context.tableInfo();
         if (!info.hasPrimaryKey()
                 || IcebergUtils.isLegacyTable(table.schema())
@@ -87,17 +127,12 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
             throw new IllegalArgumentException(
                     "Missing position index directory for " + context.tablePath());
         }
-        KeyEncoder encoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        info.getRowType(),
-                        info.getPhysicalPrimaryKeys(),
-                        info.getTableConfig(),
-                        info.isDefaultBucketKey());
         return new DeletionVectorTaskWriter(
                 table,
                 context,
                 positionIndexBaseDir,
-                encoder,
+                newKeyEncoder(info),
+                compactionExecutor,
                 TaskWriterFactory.createAppendWriter(
                         table, context.partition(), context.tableBucket().getBucket()));
     }
@@ -107,12 +142,14 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
             WriterInitContext context,
             FsPath positionIndexBaseDir,
             KeyEncoder encoder,
+            @Nullable ExecutorService compactionExecutor,
             GenericRecordAppendOnlyWriter dataWriter) {
         super(dataWriter, table, context.tableInfo().getRowType(), context.tableBucket());
         this.context = context;
         this.dataWriter = dataWriter;
         this.deleteWriter = new PositionDeletesWriter(table, context);
         this.keyEncoder = encoder;
+        this.compactionExecutor = compactionExecutor;
         String[] ioTmpDirs = context.ioTmpDirs();
         File localTmpDir =
                 new File(
@@ -121,60 +158,87 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
                                 : ioTmpDirs[0]);
         this.store = new FlussPositionIndexStore(positionIndexBaseDir, localTmpDir);
         WriterMemoryPool pool = context.writerMemoryPool();
-        this.buffer =
-                new PositionIndexBuffer(
-                        pool == null ? new WriterMemoryPool(DEFAULT_BUFFER_BYTES) : pool,
-                        localTmpDir);
+        if (pool == null) {
+            pool = new WriterMemoryPool(DEFAULT_BUFFER_BYTES);
+        }
+        this.positionIndexBuffer = new PositionIndexBuffer(pool, localTmpDir);
+        this.compactionBufferBytes = Math.max(1, pool.capacity() / 2);
     }
 
     @Override
     public void write(LogRecord record) throws IOException {
+        if (!hasWrittenRecords && compactionExecutor != null) {
+            compaction = startCompaction();
+        }
+        hasWrittenRecords = true;
         switch (record.getChangeType()) {
             case UPDATE_BEFORE:
                 return;
             case DELETE:
-                buffer.add(keyEncoder.encodeKey(record.getRow()), record.logOffset(), -1, -1);
+                positionIndexBuffer.add(
+                        keyEncoder.encodeKey(record.getRow()), record.logOffset(), -1, -1);
                 return;
             case INSERT:
             case UPDATE_AFTER:
-                // Like Iceberg's BaseEqualityDeltaWriter, capture the position before writing.
-                // The write may roll the file as soon as it appends this row.
-                long position = dataWriter.currentRows();
-                if (position == 0) {
-                    fileNames.add(new FsPath(dataWriter.currentPath().toString()).getName());
-                }
+                positionIndexBuffer.addRow(
+                        keyEncoder.encodeKey(record.getRow()), record.logOffset(), dataWriter);
                 flussRecordAsIcebergRecord.setFlussRecord(record);
                 dataWriter.write(flussRecordAsIcebergRecord);
-                buffer.add(
-                        keyEncoder.encodeKey(record.getRow()),
-                        record.logOffset(),
-                        fileNames.size() - 1,
-                        position);
                 return;
             default:
                 throw new IOException("Unsupported change type " + record.getChangeType());
         }
     }
 
+    /**
+     * Records the zero-based row positions to delete from a file in the base snapshot. Compaction
+     * skips these rows if it rewrites the file. Otherwise, {@link #complete()} writes the deletes
+     * for the original file.
+     */
     @Override
     public void writePositionDeletes(String name, PrimitiveIterator.OfLong positions)
             throws IOException {
-        deleteWriter.add(name, positions);
+        // Compaction can start on the first log record and miss later deletes when deciding
+        // which rows to skip and which files need position deletes.
+        checkState(
+                !hasWrittenRecords,
+                "Position deletes must be written before the first log record.");
+        if (!positions.hasNext()) {
+            return;
+        }
+        PositionDeleteIndex index =
+                positionDeletes.computeIfAbsent(
+                        name, ignored -> Deletes.toPositionIndex(CloseableIterable.empty()));
+        while (positions.hasNext()) {
+            long position = positions.nextLong();
+            if (position < 0) {
+                throw new IOException("Negative row position " + position + " for " + name);
+            }
+            index.delete(position);
+        }
     }
 
     @Override
     public IcebergWriteResult complete() throws IOException {
-        try {
-            WriteResult dataResult = dataWriter.complete();
-            WriteResult deleteResult = deleteWriter.complete();
-            WriteResult files = WriteResult.builder().add(dataResult).add(deleteResult).build();
-            IcebergWriteResult result =
-                    new IcebergWriteResult(files, icebergTable.specs(), null, stagePositionIndex());
-            closed = true;
-            return result;
-        } finally {
-            buffer.close();
+        WriteResult.Builder files = WriteResult.builder().add(dataWriter.complete());
+        RewriteDataFileResult rewrite = null;
+        if (compaction != null) {
+            rewrite = compaction.finish();
+            if (rewrite != null) {
+                positionIndexBuffer.mergeFrom(compaction.indexBuffer());
+                files.addRewrittenDeleteFiles(compaction.rewrittenDeleteFiles());
+            }
+            files.add(writeDeleteFiles(compaction.filesForPositionDeletes()));
+        } else if (!positionDeletes.isEmpty()) {
+            files.add(writeDeleteFiles(loadBucketFiles(positionDeletes::containsKey).values()));
         }
+        positionDeletes.clear();
+        IcebergWriteResult result =
+                new IcebergWriteResult(
+                        files.build(), icebergTable.specs(), rewrite, stagePositionIndex(rewrite));
+        closeResources();
+        closed = true;
+        return result;
     }
 
     @Override
@@ -183,18 +247,125 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
             return;
         }
         closed = true;
-        buffer.close();
-        deleteWriter.abort();
-        dataWriter.abort();
+        try {
+            if (compaction != null) {
+                compaction.abort();
+            }
+        } finally {
+            closeResources();
+            deleteWriter.abort();
+            dataWriter.abort();
+        }
     }
 
-    private StagedBucketDelta stagePositionIndex() throws IOException {
+    private void closeResources() {
+        if (compactionExecutor != null) {
+            compactionExecutor.shutdown();
+        }
+        if (compaction != null) {
+            compaction.indexBuffer().close();
+        }
+        positionIndexBuffer.close();
+    }
+
+    private DeletionVectorCompaction startCompaction() throws IOException {
+        DeletionVectorCompaction rewrite =
+                new DeletionVectorCompaction(
+                        icebergTable,
+                        context,
+                        positionDeletes,
+                        newKeyEncoder(context.tableInfo()),
+                        positionIndexBuffer.split(compactionBufferBytes));
+        rewrite.start(compactionExecutor, this::loadFilesForCompaction);
+        return rewrite;
+    }
+
+    private WriteResult writeDeleteFiles(Collection<FileScanTask> files) throws IOException {
+        Map<FileScanTask, PositionDeleteIndex> deletesByFile = new HashMap<>();
+        for (FileScanTask task : files) {
+            String name = new FsPath(task.file().location()).getName();
+            deletesByFile.put(task, positionDeletes.get(name));
+        }
+        return deleteWriter.complete(deletesByFile);
+    }
+
+    private Map<String, FileScanTask> loadFilesForCompaction() throws IOException {
+        return loadBucketFiles(name -> true);
+    }
+
+    private Map<String, FileScanTask> loadBucketFiles(Predicate<String> fileNameFilter)
+            throws IOException {
+        long snapshotId = context.baseSnapshotId();
+        Map<String, FileScanTask> files = new HashMap<>();
+        try (CloseableIterable<FileScanTask> tasks = planBucketFiles(snapshotId)) {
+            for (FileScanTask task : tasks) {
+                String name = new FsPath(task.file().location()).getName();
+                if (!fileNameFilter.test(name)) {
+                    continue;
+                }
+                if (files.put(name, task) != null) {
+                    throw new TableNoLongerTierableException(
+                            "Ambiguous data file " + name + " in snapshot " + snapshotId,
+                            snapshotId);
+                }
+                for (DeleteFile delete : task.deletes()) {
+                    if (delete.content() != FileContent.POSITION_DELETES) {
+                        throw new TableNoLongerTierableException(
+                                "Unexpected equality delete for " + name, snapshotId);
+                    }
+                }
+            }
+        }
+        for (String name : positionDeletes.keySet()) {
+            if (!files.containsKey(name)) {
+                throw new TableNoLongerTierableException(
+                        "Data file " + name + " is missing from snapshot " + snapshotId,
+                        snapshotId);
+            }
+        }
+        return files;
+    }
+
+    private CloseableIterable<FileScanTask> planBucketFiles(long snapshotId) throws IOException {
+        if (icebergTable.snapshot(snapshotId) == null) {
+            icebergTable.refresh();
+            if (icebergTable.snapshot(snapshotId) == null) {
+                // Catalog lag can hide the base. Leave lineage checks to the committer.
+                throw new IOException(
+                        "Missing Iceberg base snapshot " + snapshotId + " after refresh");
+            }
+        }
+        String bucketKey = context.tableInfo().getBucketKeys().get(0);
+        int numBuckets = context.tableInfo().getNumBuckets();
+        // TODO: Track live files across snapshots to avoid replanning manifests for each bucket.
+        return icebergTable
+                .newScan()
+                .useSnapshot(snapshotId)
+                .filter(
+                        IcebergConversions.toFilterExpression(
+                                icebergTable, context.partition(), bucket))
+                .filter(Expressions.equal(Expressions.bucket(bucketKey, numBuckets), bucket))
+                .planFiles();
+    }
+
+    private static KeyEncoder newKeyEncoder(TableInfo info) {
+        return KeyEncoder.ofPrimaryKeyEncoder(
+                info.getRowType(),
+                info.getPhysicalPrimaryKeys(),
+                info.getTableConfig(),
+                info.isDefaultBucketKey());
+    }
+
+    private StagedBucketDelta stagePositionIndex(@Nullable RewriteDataFileResult rewrite)
+            throws IOException {
         try (StagedBucketWriter writer =
                 store.stageBucket(context.tableBucket(), context.baseSnapshotId())) {
-            for (int id = 0; id < fileNames.size(); id++) {
-                writer.addFile(id, fileNames.get(id));
+            if (rewrite != null) {
+                for (DataFile file : rewrite.deletedDataFiles()) {
+                    writer.removeFile(new FsPath(file.location()).getName());
+                }
             }
-            buffer.writeTo(writer);
+            positionIndexBuffer.writeTo(writer);
             return writer.finish();
         }
     }

@@ -18,16 +18,12 @@
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.fluss.exception.TableNoLongerTierableException;
-import org.apache.fluss.fs.FsPath;
-import org.apache.fluss.lake.iceberg.utils.IcebergConversions;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.shaded.guava32.com.google.common.collect.Iterables;
-import org.apache.fluss.shaded.guava32.com.google.common.collect.Sets;
 
 import org.apache.iceberg.CatalogUtil;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
-import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
@@ -37,14 +33,11 @@ import org.apache.iceberg.TableUtil;
 import org.apache.iceberg.data.BaseDeleteLoader;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.deletes.BaseDVFileWriter;
-import org.apache.iceberg.deletes.Deletes;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptingFileIO;
-import org.apache.iceberg.expressions.Expressions;
-import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.DeleteWriteResult;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.io.WriteResult;
@@ -57,54 +50,30 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.Collection;
-import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
-import java.util.PrimitiveIterator;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
-/** Coalesces all calls for a data file and replaces its file-scoped deletes in one round. */
+/** Writes position deletes and replaces existing file-scoped deletes. */
 final class PositionDeletesWriter {
     private final Table table;
     private final WriterInitContext context;
     // Multiple deletion vectors can share one physical Puffin file.
     private final Set<String> newDeleteFilePaths = new HashSet<>();
-    private final Map<String, PositionDeleteIndex> positions = new HashMap<>();
 
     PositionDeletesWriter(Table table, WriterInitContext context) {
         this.table = table;
         this.context = context;
     }
 
-    void add(String name, PrimitiveIterator.OfLong rows) throws IOException {
-        if (!rows.hasNext()) {
-            return;
-        }
-        PositionDeleteIndex index =
-                positions.computeIfAbsent(
-                        name,
-                        ignored ->
-                                Deletes.toPositionIndex(
-                                        CloseableIterable.withNoopClose(
-                                                Collections.<Long>emptyList())));
-        while (rows.hasNext()) {
-            long position = rows.nextLong();
-            if (position < 0) {
-                throw new IOException("Negative row position " + position + " for " + name);
-            }
-            index.delete(position);
-        }
-    }
-
-    WriteResult complete() throws IOException {
+    WriteResult complete(Map<FileScanTask, PositionDeleteIndex> deletesByFile) throws IOException {
         WriteResult.Builder result = WriteResult.builder();
-        if (positions.isEmpty()) {
+        if (deletesByFile.isEmpty()) {
             return result.build();
         }
-        Map<String, FileScanTask> files = resolveFiles(positions.keySet());
-        Map<String, PositionDeleteIndex> previousDeletes = loadPreviousDeletes(files.values());
+        Map<String, PositionDeleteIndex> previousDeletes =
+                loadPreviousDeletes(deletesByFile.keySet());
         boolean useDvs = TableUtil.formatVersion(table) >= 3;
         OutputFileFactory outputs =
                 OutputFileFactory.builderFor(table, context.tableBucket().getBucket(), 0)
@@ -112,11 +81,10 @@ final class PositionDeletesWriter {
                         .build();
         if (useDvs) {
             BaseDVFileWriter writer = new BaseDVFileWriter(outputs, previousDeletes::remove);
-            for (Map.Entry<String, FileScanTask> entry : files.entrySet()) {
-                DataFile file = entry.getValue().file();
+            for (Map.Entry<FileScanTask, PositionDeleteIndex> entry : deletesByFile.entrySet()) {
+                DataFile file = entry.getKey().file();
                 PartitionSpec spec = table.specs().get(file.specId());
-                positions
-                        .remove(entry.getKey())
+                entry.getValue()
                         .forEach(
                                 pos ->
                                         writer.delete(
@@ -133,12 +101,12 @@ final class PositionDeletesWriter {
                     .addReferencedDataFiles(deletes.referencedDataFiles())
                     .addRewrittenDeleteFiles(deletes.rewrittenDeleteFiles());
         } else {
-            for (Map.Entry<String, FileScanTask> entry : files.entrySet()) {
-                FileScanTask task = entry.getValue();
+            for (Map.Entry<FileScanTask, PositionDeleteIndex> entry : deletesByFile.entrySet()) {
+                FileScanTask task = entry.getKey();
                 writePositionFile(
                         outputs,
                         task,
-                        positions.remove(entry.getKey()),
+                        entry.getValue(),
                         previousDeletes.remove(task.file().location()),
                         result);
             }
@@ -150,56 +118,6 @@ final class PositionDeletesWriter {
         if (!newDeleteFilePaths.isEmpty()) {
             CatalogUtil.deleteFiles(table.io(), newDeleteFilePaths, "delete file", true);
         }
-    }
-
-    private Map<String, FileScanTask> resolveFiles(Set<String> fileNames) throws IOException {
-        long snapshotId = context.baseSnapshotId();
-        Map<String, FileScanTask> files = new HashMap<>();
-        try (CloseableIterable<FileScanTask> tasks = planBucketFiles(snapshotId)) {
-            for (FileScanTask task : tasks) {
-                String name = new FsPath(task.file().location()).getName();
-                if (!fileNames.contains(name)) {
-                    continue;
-                }
-                if (files.put(name, task) != null) {
-                    throw new TableNoLongerTierableException(
-                            "Ambiguous data file " + name + " in snapshot " + snapshotId,
-                            snapshotId);
-                }
-                for (DeleteFile delete : task.deletes()) {
-                    if (delete.content() != FileContent.POSITION_DELETES) {
-                        throw new TableNoLongerTierableException(
-                                "Unexpected equality delete for " + name, snapshotId);
-                    }
-                }
-            }
-        }
-        if (files.size() != fileNames.size()) {
-            String missing = Sets.difference(fileNames, files.keySet()).iterator().next();
-            throw new TableNoLongerTierableException(
-                    "Data file " + missing + " is missing from snapshot " + snapshotId, snapshotId);
-        }
-        return files;
-    }
-
-    private CloseableIterable<FileScanTask> planBucketFiles(long snapshotId) throws IOException {
-        if (table.snapshot(snapshotId) == null) {
-            table.refresh();
-            if (table.snapshot(snapshotId) == null) {
-                // Catalog lag can hide the base. Leave lineage checks to the committer.
-                throw new IOException(
-                        "Missing Iceberg base snapshot " + snapshotId + " after refresh");
-            }
-        }
-        int bucket = context.tableBucket().getBucket();
-        String bucketKey = context.tableInfo().getBucketKeys().get(0);
-        int numBuckets = context.tableInfo().getNumBuckets();
-        // TODO: Track live files across snapshots to avoid replanning manifests for each bucket.
-        return table.newScan()
-                .useSnapshot(snapshotId)
-                .filter(IcebergConversions.toFilterExpression(table, context.partition(), bucket))
-                .filter(Expressions.equal(Expressions.bucket(bucketKey, numBuckets), bucket))
-                .planFiles();
     }
 
     private long checkedPosition(DataFile file, long position) {
@@ -263,7 +181,7 @@ final class PositionDeletesWriter {
                                 .withReferencedDataFile(path)
                                 .build())
                 .addReferencedDataFiles(path);
-        // A shared file may still be needed by data files outside this round.
+        // Other data files may still reference a shared delete file.
         for (DeleteFile previous : task.deletes()) {
             if (ContentFileUtil.isFileScoped(previous)) {
                 result.addRewrittenDeleteFiles(previous);

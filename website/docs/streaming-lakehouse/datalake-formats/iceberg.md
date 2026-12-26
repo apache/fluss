@@ -241,7 +241,7 @@ Newly created Iceberg tables (**clean** tables) contain only the user-defined co
 :::note
 The **Primary Key Tables**, **Log Tables**, and **Partitioned Tables** sections below describe the mapping for the current **clean** layout: only user columns, the bucket transform on the user bucket key (if any), the identity transform on user partition keys, and no sort order.
 
-Iceberg tables created by earlier Fluss versions (**legacy** tables) additionally carry the three trailing `__bucket`/`__offset`/`__timestamp` columns, an `identity(__bucket)` partition for bucket-unaware tables, and an `ASC(__offset)` sort order. These tables are **not** migrated and remain fully readable and writable. Fluss detects the layout from the physical schema — a table is treated as legacy when it carries the system columns, and clean otherwise — so both layouts are supported side by side without any manual migration.
+Iceberg tables created before Fluss 1.0 (**legacy** tables) additionally carry the three trailing `__bucket`/`__offset`/`__timestamp` columns, an `identity(__bucket)` partition for bucket-unaware tables, and an `ASC(__offset)` sort order. These tables are **not** migrated and remain fully readable and writable. Fluss detects the layout from the physical schema — a table is treated as legacy when it carries the system columns, and clean otherwise — so both layouts are supported side by side without any manual migration.
 
 The names `__bucket`, `__offset`, and `__timestamp` remain reserved for Fluss internal use, so user columns must not use these names.
 
@@ -441,7 +441,7 @@ CREATE TABLE daily_sales (
 
 ### System Columns
 
-**Legacy** Iceberg tables (created by earlier Fluss versions) include three trailing system columns. Newly created **clean** tables do not include them.
+**Legacy** Iceberg tables created before Fluss 1.0 include three trailing system columns. Starting with Fluss 1.0, new Iceberg tables omit these columns.
 
 | Column        | Type          | Description                                   |
 |---------------|---------------|-----------------------------------------------|
@@ -581,33 +581,18 @@ When integrating with Iceberg, Fluss automatically converts between Fluss data t
 
 ### Auto Compaction
 
-The table option `table.datalake.auto-compaction` (disabled by default) provides per-table control over automatic compaction.
-When enabled for a specific table, compaction is automatically triggered during write operations to that table by the tiering service.
+The tiering service can merge small Iceberg files during writes. Auto compaction is disabled by default.
 
-:::note
-Tiering-managed auto compaction is currently only supported for legacy Iceberg lake tables (tables that still carry the `__bucket`/`__offset`/`__timestamp` system columns). Newly created ("clean") Iceberg lake tables contain only user columns and have no `__bucket` column to scope per-bucket compaction, so `table.datalake.auto-compaction` is a no-op for them (a warning is logged by the tiering service). Use external Iceberg compaction to maintain small files for such tables.
-:::
+**Legacy Iceberg tables** created before Fluss 1.0 include the [system columns](#system-columns) `__bucket`, `__offset`, and `__timestamp`.
+To enable auto compaction for these tables, run `ALTER TABLE` on the corresponding Fluss table.
 
-#### Configuration
-
-As noted above, `table.datalake.auto-compaction` only takes effect for legacy tables. The following shows the option syntax; it is a no-op on a newly created clean table.
-
-```sql title="Flink SQL (legacy tables only)"
-CREATE TABLE example_table (
-    id BIGINT,
-    data STRING,
-    PRIMARY KEY (id) NOT ENFORCED
-) WITH (
-    'table.datalake.enabled' = 'true',
+```sql title="Flink SQL"
+ALTER TABLE example_table SET (
     'table.datalake.auto-compaction' = 'true'
 );
 ```
 
-#### Compaction Benefits
-
-- **Performance**: Reduces file count and improves query performance
-- **Storage**: Optimizes storage usage by removing duplicate data
-- **Maintenance**: Automatically handles data organization
+For Iceberg tables without these columns, auto compaction requires a Fluss primary key table with deletion vectors enabled.
 
 ### Snapshot Metadata
 

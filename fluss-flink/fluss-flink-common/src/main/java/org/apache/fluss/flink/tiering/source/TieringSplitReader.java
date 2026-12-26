@@ -278,6 +278,7 @@ public class TieringSplitReader<WriteResult>
             if (handler.isLogRangeEmpty()) {
                 return TableBucketWriteResult.empty(split);
             }
+            handler.writePositionDeletes(() -> getOrCreateLakeWriter(split));
             subscribeLog(split, handler.startingOffset(), handler.stoppingOffset());
         }
 
@@ -301,7 +302,7 @@ public class TieringSplitReader<WriteResult>
         if (!finished) {
             return null;
         }
-        handler.finish(() -> getOrCreateLakeWriter(split));
+        handler.finish();
         return completeLakeWriter(
                 split, stoppingOffset, currentTableTieredOffsetAndTimestamp.get(bucket).timestamp);
     }
