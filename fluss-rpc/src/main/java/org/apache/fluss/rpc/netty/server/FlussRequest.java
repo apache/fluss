@@ -21,6 +21,7 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.protocol.ApiMethod;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.security.acl.FlussPrincipal;
+import org.apache.fluss.shaded.guava32.com.google.common.collect.ImmutableList;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.util.ReferenceCountUtil;
 
@@ -30,6 +31,7 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.net.InetAddress;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -46,7 +48,7 @@ public final class FlussRequest implements RpcRequest {
     private final ByteBuf buffer;
     private final String listenerName;
     private final boolean isInternal;
-    private final FlussPrincipal principal;
+    private final List<FlussPrincipal> principals;
     private final InetAddress address;
     private final CompletableFuture<ApiMessage> responseFuture;
 
@@ -58,6 +60,7 @@ public final class FlussRequest implements RpcRequest {
     // Set once by the decoder before the request is published through the queue.
     @Nullable private RequestsMetrics.Metrics metrics;
 
+    /** Creates a request with an immutable snapshot of the authenticated principals. */
     public FlussRequest(
             short apiKey,
             short apiVersion,
@@ -67,7 +70,7 @@ public final class FlussRequest implements RpcRequest {
             ByteBuf buffer,
             String listenerName,
             boolean isInternal,
-            FlussPrincipal principal,
+            Iterable<FlussPrincipal> principals,
             InetAddress address,
             CompletableFuture<ApiMessage> responseFuture) {
         this.apiKey = apiKey;
@@ -78,7 +81,7 @@ public final class FlussRequest implements RpcRequest {
         this.buffer = checkNotNull(buffer);
         this.responseFuture = responseFuture;
         this.isInternal = isInternal;
-        this.principal = principal;
+        this.principals = ImmutableList.copyOf(principals);
         this.address = address;
         this.listenerName = listenerName;
         this.startTimeMs = System.currentTimeMillis();
@@ -173,8 +176,9 @@ public final class FlussRequest implements RpcRequest {
         return address;
     }
 
-    public FlussPrincipal getPrincipal() {
-        return principal;
+    /** Returns the authenticated principals associated with this request. */
+    public List<FlussPrincipal> getPrincipals() {
+        return principals;
     }
 
     public boolean isInternal() {
