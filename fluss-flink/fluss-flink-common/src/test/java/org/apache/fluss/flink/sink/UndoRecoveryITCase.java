@@ -34,7 +34,6 @@ import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.MultiVersionTest;
 
-import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.configuration.CheckpointingOptions;
 import org.apache.flink.configuration.Configuration;
@@ -180,120 +179,33 @@ abstract class UndoRecoveryITCase {
 
     // ==================== Test Methods ====================
 
-    /**
-     * Tests checkpoint-based failover recovery.
-     *
-     * <p>This test verifies that undo recovery works correctly when a job fails and automatically
-     * recovers from a checkpoint. The test uses FailingCountingSource to inject a failure at a
-     * controlled point.
-     *
-     * <p>Pattern:
-     *
-     * <ol>
-     *   <li>Phase 1: Write 10 records, checkpoint completes
-     *   <li>Phase 2: Failure is triggered (simulating crash)
-     *   <li>Phase 3: Auto-recover from checkpoint, undo any uncommitted writes, write 3 new records
-     * </ol>
-     *
-     * <p>Expected result: Final sum = (10 + 3) * VALUE_PER_RECORD = 130 (Any writes after the
-     * checkpoint are undone during recovery)
-     */
+    /** Tests undo of durable writes made after a completed checkpoint. */
     @Test
     @MultiVersionTest
     void testCheckpointFailoverRecovery() throws Exception {
-        String tableName = "undo_checkpoint_failover_" + System.currentTimeMillis();
-        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        TablePath tablePath =
+                new TestTableNames().tablePath(DEFAULT_DB, "undo_checkpoint_failover");
+        initTableEnvironment(null, false).executeSql(createAggTableDDL(tablePath.getTableName()));
+        FailingCountingSource source =
+                createFailoverSource(10, 3, false).withCheckpointBeforeFailure();
+        JobClient job = startFailoverJob(tablePath, null, source, true);
 
-        initTableEnvironment(null, false).executeSql(createAggTableDDL(tableName));
-
-        // Configure: 10 records before failure, 3 records after recovery
-        int recordsBeforeFailure = 10;
-        int recordsAfterFailure = 3;
-
-        // Start job with FailingCountingSource
-        JobClient job =
-                startFailoverJob(
-                        tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
-
-        // Wait for checkpoint to complete before failure triggers
-        waitForCheckpoint(job.getJobID());
-
-        // Wait for final sum after recovery
-        // Expected: (10 + 3) * VALUE_PER_RECORD = 130
-        long expectedFinalSum = (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD;
-        retry(
-                DEFAULT_TIMEOUT,
-                () -> {
-                    Long sum = lookupSum(tablePath, 1L);
-                    assertThat(sum)
-                            .as("Final sum after checkpoint failover recovery")
-                            .isEqualTo(expectedFinalSum);
-                });
-
-        // Cancel the job after verification
-        job.cancel().get();
-        waitForJobTermination(job, DEFAULT_TIMEOUT);
-
-        // Final verification
-        Long finalSum = lookupSum(tablePath, 1L);
-        LOG.info("Final sum: {}, expected: {}", finalSum, expectedFinalSum);
-        assertThat(finalSum)
-                .as(
-                        "Final sum should equal (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD")
-                .isEqualTo(expectedFinalSum);
+        verifyCheckpointFailover(tablePath, job, source, 10, 3, false);
     }
 
     /** Tests checkpoint-based failover recovery through the SQL/Table API sink path. */
     @Test
     void testCheckpointFailoverRecoverySQLJob() throws Exception {
-        String tableName = "undo_checkpoint_failover_sql_" + System.currentTimeMillis();
-        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
-
-        // Configure: 10 records before failure, 3 records after recovery
-        int recordsBeforeFailure = 10;
-        int recordsAfterFailure = 3;
-
-        // Start job with FailingCountingSource
-        TableResult tableResult =
-                startFailoverSqlJob(
-                        tablePath,
-                        createAggTableDDL(tableName),
-                        recordsBeforeFailure,
-                        recordsAfterFailure,
-                        1,
-                        false);
-
+        TablePath tablePath =
+                new TestTableNames().tablePath(DEFAULT_DB, "undo_checkpoint_failover_sql");
+        FailingCountingSource source =
+                createFailoverSource(10, 3, false).withCheckpointBeforeFailure();
         JobClient job =
-                tableResult
+                startFailoverSqlJob(tablePath, createAggTableDDL(tablePath.getTableName()), source)
                         .getJobClient()
-                        .orElseThrow(() -> new RuntimeException("JobClient not available"));
+                        .orElseThrow(() -> new IllegalStateException("JobClient not available"));
 
-        // Wait for checkpoint to complete before failure triggers
-        waitForCheckpoint(job.getJobID());
-
-        // Wait for final sum after recovery
-        // Expected: (10 + 3) * VALUE_PER_RECORD = 130
-        long expectedFinalSum = (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD;
-        retry(
-                DEFAULT_TIMEOUT,
-                () -> {
-                    Long sum = lookupSum(tablePath, 1L);
-                    assertThat(sum)
-                            .as("Final sum after checkpoint failover recovery")
-                            .isEqualTo(expectedFinalSum);
-                });
-
-        // Cancel the job after verification
-        job.cancel().get();
-        waitForJobTermination(job, DEFAULT_TIMEOUT);
-
-        // Final verification
-        Long finalSum = lookupSum(tablePath, 1L);
-        LOG.info("Final sum: {}, expected: {}", finalSum, expectedFinalSum);
-        assertThat(finalSum)
-                .as(
-                        "Final sum should equal (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD")
-                .isEqualTo(expectedFinalSum);
+        verifyCheckpointFailover(tablePath, job, source, 10, 3, false);
     }
 
     @Test
@@ -392,149 +304,35 @@ abstract class UndoRecoveryITCase {
         }
     }
 
-    /**
-     * Tests undo recovery with multiple keys using checkpoint-based failover.
-     *
-     * <p>This test verifies that undo recovery works correctly across multiple keys when a job
-     * fails and automatically recovers from a checkpoint. The test uses FailingCountingSource in
-     * multi-key mode to emit records for keys 1, 2, 3.
-     *
-     * <p>Pattern:
-     *
-     * <ol>
-     *   <li>Phase 1: Write 10 records per key (30 total), checkpoint completes
-     *   <li>Phase 2: Failure is triggered (simulating crash)
-     *   <li>Phase 3: Auto-recover from checkpoint, undo any uncommitted writes, write 3 records per
-     *       key
-     * </ol>
-     *
-     * <p>Expected result: Each key's final sum = (10 + 3) * VALUE_PER_RECORD = 130
-     */
+    /** Tests that checkpoint recovery undoes durable writes for every key. */
     @Test
     void testUndoRecoveryMultipleKeys() throws Exception {
-        String tableName = "undo_multi_keys_" + System.currentTimeMillis();
-        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        TablePath tablePath = new TestTableNames().tablePath(DEFAULT_DB, "undo_multi_keys");
+        initTableEnvironment(null, false).executeSql(createAggTableDDL(tablePath.getTableName()));
+        FailingCountingSource source =
+                createFailoverSource(10, 3, true).withCheckpointBeforeFailure();
+        JobClient job = startFailoverJob(tablePath, null, source, true);
 
-        initTableEnvironment(null, false).executeSql(createAggTableDDL(tableName));
-
-        // Configure: 10 records per key before failure, 3 records per key after recovery
-        int recordsBeforeFailurePerKey = 10;
-        int recordsAfterFailurePerKey = 3;
-
-        // Start job with FailingCountingSource in multi-key mode
-        JobClient job =
-                startFailoverJob(
-                        tablePath,
-                        null,
-                        recordsBeforeFailurePerKey,
-                        recordsAfterFailurePerKey,
-                        1,
-                        true); // multiKey = true
-
-        // Wait for checkpoint to complete before failure triggers
-        waitForCheckpoint(job.getJobID());
-
-        // Wait for final sums after recovery for all 3 keys
-        // Expected per key: (10 + 3) * VALUE_PER_RECORD = 130
-        long expectedFinalSumPerKey =
-                (recordsBeforeFailurePerKey + recordsAfterFailurePerKey) * VALUE_PER_RECORD;
-        retry(
-                DEFAULT_TIMEOUT,
-                () -> {
-                    Long[] sums = lookupSumsForKeys(tablePath, 1L, 2L, 3L);
-                    for (int i = 0; i < 3; i++) {
-                        assertThat(sums[i])
-                                .as(
-                                        "Key "
-                                                + (i + 1)
-                                                + " final sum after checkpoint failover recovery")
-                                .isEqualTo(expectedFinalSumPerKey);
-                    }
-                });
-
-        // Cancel the job after verification
-        job.cancel().get();
-        waitForJobTermination(job, DEFAULT_TIMEOUT);
-
-        // Final verification
-        Long[] finalSums = lookupSumsForKeys(tablePath, 1L, 2L, 3L);
-        LOG.info(
-                "Final sums: key1={}, key2={}, key3={}, expected={}",
-                finalSums[0],
-                finalSums[1],
-                finalSums[2],
-                expectedFinalSumPerKey);
-
-        for (int i = 0; i < 3; i++) {
-            assertThat(finalSums[i])
-                    .as("Key " + (i + 1) + " final sum")
-                    .isEqualTo(expectedFinalSumPerKey);
-        }
+        verifyCheckpointFailover(tablePath, job, source, 10, 3, true);
     }
 
-    /**
-     * Tests producer offset recovery when failure occurs before any checkpoint completes.
-     *
-     * <p>This test verifies that undo recovery works even without checkpoint state, using the
-     * producer offset stored on the server side. The test uses FailingCountingSource configured to
-     * fail quickly (after just 2 records) before a checkpoint can complete.
-     *
-     * <p>Pattern:
-     *
-     * <ol>
-     *   <li>Write 2 records (failure triggers before checkpoint)
-     *   <li>Failure is triggered
-     *   <li>Auto-recover from fresh state (no checkpoint to restore from)
-     *   <li>Producer offset recovery undoes the 2 pre-failure records
-     *   <li>Source emits total of 7 records (2+5), but only 7 are persisted after undo
-     * </ol>
-     *
-     * <p>Expected result: Final sum = 7 * VALUE_PER_RECORD = 70
-     *
-     * <p>Note: Even without checkpoint state, Fluss can perform undo recovery using the producer
-     * offset stored on the server. The pre-failure writes ARE undone because the producer ID allows
-     * the server to identify uncommitted writes from the previous run.
-     */
+    /** Tests undo of durable pre-failure writes with checkpointing disabled. */
     @Test
     void testProducerOffsetRecoveryWithFailover() throws Exception {
-        String tableName = "undo_producer_offset_" + System.currentTimeMillis();
-        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        TablePath tablePath = new TestTableNames().tablePath(DEFAULT_DB, "undo_producer_offset");
+        initTableEnvironment(null, false).executeSql(createAggTableDDL(tablePath.getTableName()));
+        FailingCountingSource source = createFailoverSource(2, 5, false);
+        JobClient job = startFailoverJob(tablePath, null, source, false);
 
-        initTableEnvironment(null, false).executeSql(createAggTableDDL(tableName));
-
-        // Configure to fail quickly before checkpoint completes
-        int recordsBeforeFailure = 2;
-        int recordsAfterFailure = 5;
-
-        // Start job with FailingCountingSource
-        JobClient job =
-                startFailoverJob(
-                        tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
-
-        // Wait for final sum after recovery
-        // Expected: 7 * VALUE_PER_RECORD = 70
-        // Pre-failure writes ARE undone via producer offset recovery
-        long expectedFinalSum = (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD;
-        retry(
-                DEFAULT_TIMEOUT,
-                () -> {
-                    Long sum = lookupSum(tablePath, 1L);
-                    assertThat(sum)
-                            .as("Final sum after producer offset recovery")
-                            .isEqualTo(expectedFinalSum);
-                });
-
-        // Cancel the job after verification
-        job.cancel().get();
-        waitForJobTermination(job, DEFAULT_TIMEOUT);
-
-        // Final verification
-        Long finalSum = lookupSum(tablePath, 1L);
-        LOG.info("Final sum: {}, expected: {}", finalSum, expectedFinalSum);
-        assertThat(finalSum)
-                .as(
-                        "Final sum should equal (recordsBeforeFailure + recordsAfterFailure) * VALUE_PER_RECORD")
-                .isEqualTo(expectedFinalSum);
+        try {
+            waitForSums(tablePath, 2 * VALUE_PER_RECORD, false);
+            source.triggerFailure();
+            retry(DEFAULT_TIMEOUT, () -> assertThat(source.getRestoredRecordCount()).isZero());
+            job.getJobExecutionResult().get(60, TimeUnit.SECONDS);
+        } finally {
+            cancelIfRunning(job);
+        }
+        assertSums(tablePath, 7 * VALUE_PER_RECORD, false);
     }
 
     /** Tests Rescale Up - undo recovery when parallelism increases (1 -> 2). */
@@ -754,7 +552,7 @@ abstract class UndoRecoveryITCase {
                     }
                 });
 
-        waitForCheckpoint(phase1Job.getJobID());
+        completeCheckpoint(phase1Job);
 
         Long[] sumsAtSavepoint = lookupSumsForKeys(tablePath, 1L, 2L, 3L);
         LOG.info(
@@ -832,7 +630,7 @@ abstract class UndoRecoveryITCase {
                 });
 
         // Verify producer offsets have been cleaned up from ZK after checkpoint (Comment #8)
-        waitForCheckpoint(phase3Job.getJobID());
+        completeCheckpoint(phase3Job);
         verifyProducerOffsetsCleanedUp(producerId);
 
         phase3Job.cancel().get();
@@ -934,59 +732,36 @@ abstract class UndoRecoveryITCase {
         return env.executeAsync(jobName);
     }
 
-    /**
-     * Starts a job with FailingCountingSource for checkpoint-based failover testing.
-     *
-     * <p>This method configures a job that will:
-     *
-     * <ol>
-     *   <li>Emit {@code recordsBeforeFailure} records
-     *   <li>Trigger a failure (RuntimeException)
-     *   <li>Auto-recover from checkpoint and emit {@code recordsAfterFailure} records
-     * </ol>
-     *
-     * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use the default
-     * @param recordsBeforeFailure records to emit before triggering failure
-     * @param recordsAfterFailure records to emit after recovery
-     * @param parallelism job parallelism
-     * @param multiKey if true, emit to keys 1,2,3 in round-robin
-     * @return JobClient for monitoring the job
-     */
+    private FailingCountingSource createFailoverSource(
+            int recordsBeforeFailure, int recordsAfterFailure, boolean multiKey) {
+        return multiKey
+                ? FailingCountingSource.multiKey(
+                        failureMarkerDir,
+                        VALUE_PER_RECORD,
+                        recordsBeforeFailure,
+                        recordsAfterFailure)
+                : FailingCountingSource.singleKey(
+                        failureMarkerDir,
+                        1L,
+                        VALUE_PER_RECORD,
+                        recordsBeforeFailure,
+                        recordsAfterFailure);
+    }
+
     private JobClient startFailoverJob(
             TablePath tablePath,
             @Nullable String producerId,
-            int recordsBeforeFailure,
-            int recordsAfterFailure,
-            int parallelism,
-            boolean multiKey)
+            FailingCountingSource source,
+            boolean checkpointing)
             throws Exception {
-
-        Configuration conf = new Configuration();
-        // No savepoint path - this is for checkpoint-based failover
-
-        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
-        env.setParallelism(parallelism);
-        env.enableCheckpointing(1000);
-
-        FailingCountingSource source =
-                multiKey
-                        ? FailingCountingSource.multiKey(
-                                failureMarkerDir,
-                                VALUE_PER_RECORD,
-                                recordsBeforeFailure,
-                                recordsAfterFailure)
-                        : FailingCountingSource.singleKey(
-                                failureMarkerDir,
-                                1L,
-                                VALUE_PER_RECORD,
-                                recordsBeforeFailure,
-                                recordsAfterFailure);
-
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setParallelism(1);
+        if (checkpointing) {
+            // Only the checkpoint explicitly triggered by the test may commit the baseline.
+            env.enableCheckpointing(Duration.ofHours(1).toMillis());
+        }
         DataStreamSource<RowData> stream =
                 env.fromSource(source, WatermarkStrategy.noWatermarks(), "failing-counting-source");
-
-        FlussSink<RowData> sink;
         FlussSinkBuilder<RowData> sinkBuilder =
                 FlussSink.<RowData>builder()
                         .setBootstrapServers(bootstrapServers)
@@ -996,78 +771,28 @@ abstract class UndoRecoveryITCase {
         if (producerId != null) {
             sinkBuilder.setProducerId(producerId);
         }
-        sink = sinkBuilder.build();
-
-        stream.sinkTo(sink).name("Fluss Sink");
-
-        String jobName =
-                multiKey ? "Multi-Key Failover Test" : "Failover Test (p=" + parallelism + ")";
-        return env.executeAsync(jobName);
+        stream.sinkTo(sinkBuilder.build()).name("Fluss Sink");
+        return env.executeAsync("Undo Recovery Failover Test");
     }
 
-    /**
-     * Starts a job with FailingCountingSource for checkpoint-based failover testing.
-     *
-     * <p>This method configures a job that will:
-     *
-     * <ol>
-     *   <li>Emit {@code recordsBeforeFailure} records
-     *   <li>Trigger a failure (RuntimeException)
-     *   <li>Auto-recover from checkpoint and emit {@code recordsAfterFailure} records
-     * </ol>
-     *
-     * @param tablePath target table
-     * @param recordsBeforeFailure records to emit before triggering failure
-     * @param recordsAfterFailure records to emit after recovery
-     * @param parallelism job parallelism
-     * @param multiKey if true, emit to keys 1,2,3 in round-robin
-     * @return JobClient for monitoring the job
-     */
     private TableResult startFailoverSqlJob(
-            TablePath tablePath,
-            String ddl,
-            int recordsBeforeFailure,
-            int recordsAfterFailure,
-            int parallelism,
-            boolean multiKey)
-            throws Exception {
-
-        Configuration conf = new Configuration();
-
-        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment(conf);
-        env.setParallelism(parallelism);
-        env.enableCheckpointing(1000);
-
+            TablePath tablePath, String ddl, FailingCountingSource source) throws Exception {
+        StreamExecutionEnvironment env = StreamExecutionEnvironment.getExecutionEnvironment();
+        env.setParallelism(1);
+        env.enableCheckpointing(Duration.ofHours(1).toMillis());
         StreamTableEnvironment tEnv =
                 StreamTableEnvironment.create(env, EnvironmentSettings.inStreamingMode());
-
         tEnv.executeSql(
                 String.format(
                         "CREATE CATALOG %s WITH ('type' = 'fluss', '%s' = '%s')",
                         CATALOG_NAME, BOOTSTRAP_SERVERS.key(), bootstrapServers));
         tEnv.executeSql("USE CATALOG " + CATALOG_NAME);
-
-        FailingCountingSource source =
-                multiKey
-                        ? FailingCountingSource.multiKey(
-                                failureMarkerDir,
-                                VALUE_PER_RECORD,
-                                recordsBeforeFailure,
-                                recordsAfterFailure)
-                        : FailingCountingSource.singleKey(
-                                failureMarkerDir,
-                                1L,
-                                VALUE_PER_RECORD,
-                                recordsBeforeFailure,
-                                recordsAfterFailure);
-
         DataStreamSource<RowData> stream =
                 env.fromSource(
                         source,
                         WatermarkStrategy.noWatermarks(),
                         "failing-counting-source",
                         source.getProducedType());
-
         tEnv.createTemporaryView(
                 "source_table",
                 stream,
@@ -1075,15 +800,55 @@ abstract class UndoRecoveryITCase {
                         .column("key", DataTypes.BIGINT())
                         .column("value", DataTypes.BIGINT())
                         .build());
-
         tEnv.executeSql(ddl).await();
-
         return tEnv.executeSql(
                 "INSERT INTO `"
                         + tablePath.getDatabaseName()
                         + "`.`"
                         + tablePath.getTableName()
                         + "` SELECT * FROM source_table");
+    }
+
+    private void verifyCheckpointFailover(
+            TablePath tablePath,
+            JobClient job,
+            FailingCountingSource source,
+            int checkpointedRecordsPerKey,
+            int recordsAfterFailurePerKey,
+            boolean multiKey)
+            throws Exception {
+        long expectedSum =
+                (checkpointedRecordsPerKey + recordsAfterFailurePerKey) * VALUE_PER_RECORD;
+        try {
+            waitForSums(tablePath, checkpointedRecordsPerKey * VALUE_PER_RECORD, multiKey);
+            completeCheckpoint(job);
+            source.emitUncheckpointedRecords();
+            waitForSums(tablePath, (checkpointedRecordsPerKey + 1) * VALUE_PER_RECORD, multiKey);
+            source.triggerFailure();
+            // A fresh restart can produce the same sum; require the checkpoint's source position.
+            retry(
+                    DEFAULT_TIMEOUT,
+                    () ->
+                            assertThat(source.getRestoredRecordCount())
+                                    .isEqualTo(checkpointedRecordsPerKey * (multiKey ? 3 : 1)));
+            job.getJobExecutionResult().get(60, TimeUnit.SECONDS);
+        } finally {
+            cancelIfRunning(job);
+        }
+        assertSums(tablePath, expectedSum, multiKey);
+    }
+
+    private void waitForSums(TablePath tablePath, long expectedSum, boolean multiKey) {
+        retry(DEFAULT_TIMEOUT, () -> assertSums(tablePath, expectedSum, multiKey));
+    }
+
+    private void assertSums(TablePath tablePath, long expectedSum, boolean multiKey)
+            throws Exception {
+        for (long key = 1; key <= (multiKey ? 3 : 1); key++) {
+            assertThat(lookupSum(tablePath, key))
+                    .as("Sum for key %s in %s", key, tablePath)
+                    .isEqualTo(expectedSum);
+        }
     }
 
     /**
@@ -1174,6 +939,17 @@ abstract class UndoRecoveryITCase {
         return config;
     }
 
+    private void cancelIfRunning(JobClient job) throws Exception {
+        if (!job.getJobStatus().get(30, TimeUnit.SECONDS).isTerminalState()) {
+            job.cancel().get(30, TimeUnit.SECONDS);
+        }
+        waitForJobTermination(job, DEFAULT_TIMEOUT);
+    }
+
+    private void completeCheckpoint(JobClient job) throws Exception {
+        miniCluster.getMiniCluster().triggerCheckpoint(job.getJobID()).get(60, TimeUnit.SECONDS);
+    }
+
     protected void waitForJobTermination(JobClient jobClient, Duration timeout) {
         waitUntil(
                 () -> {
@@ -1185,22 +961,5 @@ abstract class UndoRecoveryITCase {
                 },
                 timeout,
                 "Timeout waiting for job termination");
-    }
-
-    protected void waitForCheckpoint(JobID jobId) {
-        String jobIdStr = jobId.toHexString();
-        waitUntil(
-                () -> {
-                    File jobCheckpointDir = new File(checkpointDir, jobIdStr);
-                    if (!jobCheckpointDir.exists()) {
-                        return false;
-                    }
-                    File[] checkpoints =
-                            jobCheckpointDir.listFiles(
-                                    f -> f.isDirectory() && f.getName().startsWith("chk-"));
-                    return checkpoints != null && checkpoints.length > 0;
-                },
-                DEFAULT_TIMEOUT,
-                "Timeout waiting for checkpoint for job " + jobIdStr);
     }
 }

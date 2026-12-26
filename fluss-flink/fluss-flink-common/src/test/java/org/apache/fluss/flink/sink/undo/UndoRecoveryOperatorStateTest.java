@@ -52,6 +52,7 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -96,6 +97,39 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
                     .containsEntry(firstWrite.getBucket(), firstWrite.getLogEndOffset());
             assertThat(secondSink.getBucketOffsets())
                     .containsEntry(secondWrite.getBucket(), secondWrite.getLogEndOffset());
+        }
+    }
+
+    @Test
+    void testDefaultProducerOffsetsSurviveParallelStatelessRetry() throws Exception {
+        AggTable table = createAggTable("default_parallel_retry", 2);
+        List<WrittenRow> existingRows = writeRowsToDistinctBuckets(table);
+        Map<TableBucket, Long> initialOffsets = new HashMap<>();
+        for (WrittenRow existing : existingRows) {
+            initialOffsets.put(existing.bucket, latestOffset(table.tablePath, existing.bucket));
+        }
+
+        JobID jobId = new JobID();
+        assertThat(initializeDefaultParallelSink(table, jobId))
+                .containsExactlyInAnyOrderEntriesOf(initialOffsets);
+
+        Map<TableBucket, Long> dirtyOffsets = new HashMap<>();
+        for (WrittenRow existing : existingRows) {
+            UpsertResult dirtyWrite = upsert(table.tablePath, existing.key, 7L);
+            assertThat(dirtyWrite.getBucket()).isEqualTo(existing.bucket);
+            assertThat(dirtyWrite.getLogEndOffset())
+                    .isGreaterThan(initialOffsets.get(existing.bucket));
+            dirtyOffsets.put(existing.bucket, dirtyWrite.getLogEndOffset());
+            assertThat(lookupValue(table.tablePath, existing.key)).isEqualTo(existing.value + 7L);
+        }
+
+        // Recreate both subtasks without a checkpoint; the registered default ID must be reused.
+        Map<TableBucket, Long> recoveredOffsets = initializeDefaultParallelSink(table, jobId);
+        for (WrittenRow existing : existingRows) {
+            assertThat(lookupValue(table.tablePath, existing.key)).isEqualTo(existing.value);
+            long recoveredOffset = latestOffset(table.tablePath, existing.bucket);
+            assertThat(recoveredOffset).isGreaterThan(dirtyOffsets.get(existing.bucket));
+            assertThat(recoveredOffsets).containsEntry(existing.bucket, recoveredOffset);
         }
     }
 
@@ -312,6 +346,46 @@ public class UndoRecoveryOperatorStateTest extends FlinkTestBase {
                 table.numBuckets,
                 false,
                 producerId);
+    }
+
+    private Map<TableBucket, Long> initializeDefaultParallelSink(AggTable table, JobID jobId)
+            throws Exception {
+        UndoRecoveryOperatorFactory<InternalRow> factory =
+                new UndoRecoveryOperatorFactory<>(
+                        table.tablePath,
+                        new Configuration(clientConf),
+                        AGG_SCHEMA.getRowType(),
+                        null,
+                        table.numBuckets,
+                        false,
+                        null,
+                        10L,
+                        5000L);
+        try (MockEnvironment firstEnv =
+                        MockEnvironment.builder()
+                                .setJobID(jobId)
+                                .setMaxParallelism(2)
+                                .setParallelism(2)
+                                .setSubtaskIndex(0)
+                                .build();
+                MockEnvironment secondEnv =
+                        MockEnvironment.builder()
+                                .setJobID(jobId)
+                                .setMaxParallelism(2)
+                                .setParallelism(2)
+                                .setSubtaskIndex(1)
+                                .build();
+                UndoOperatorHarness first = new UndoOperatorHarness(factory, firstEnv);
+                UndoOperatorHarness second = new UndoOperatorHarness(factory, secondEnv)) {
+            first.open();
+            second.open();
+            assertThat(first.getBucketOffsets()).hasSize(1);
+            assertThat(second.getBucketOffsets()).hasSize(1);
+            Map<TableBucket, Long> offsets = new HashMap<>(first.getBucketOffsets());
+            offsets.putAll(second.getBucketOffsets());
+            assertThat(offsets).hasSize(2);
+            return offsets;
+        }
     }
 
     private static final class AggTable {

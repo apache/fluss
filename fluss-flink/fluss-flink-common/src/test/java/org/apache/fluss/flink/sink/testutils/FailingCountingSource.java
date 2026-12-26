@@ -34,32 +34,40 @@ import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.runtime.typeutils.InternalTypeInfo;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.concurrent.ExecutorThreadFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
+import java.io.IOException;
 import java.io.Serializable;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 /**
  * A counting source that can inject failures at specified points for testing checkpoint-based
  * failover recovery.
  *
- * <p>This source emits records like CountingSource but throws a RuntimeException after emitting a
- * configured number of records. The failure is "one-shot" - after recovery from checkpoint, the
- * source continues without failing again.
+ * <p>This source pauses after emitting a configured number of records. The test can wait for
+ * durable writes and a checkpoint before releasing one extra record per key, then explicitly
+ * trigger a one-shot failure. Waiting for file-based signals does not block the source mailbox.
  *
  * <p>The source operates in three phases:
  *
  * <ol>
  *   <li>Phase 1: Emit {@code recordsBeforeFailure} records
- *   <li>Phase 2: Throw RuntimeException to trigger job failover
- *   <li>Phase 3: After recovery, emit {@code recordsAfterFailure} records
+ *   <li>Phase 2: Wait for the test to release the failure, optionally emitting uncheckpointed data
+ *   <li>Phase 3: Resume from restored source state after failover
  * </ol>
  *
  * <p>The {@code hasFailed} flag is tracked using a file-based marker. This allows failure state to
@@ -83,6 +91,7 @@ public class FailingCountingSource
     private final int recordsBeforeFailure;
     private final int recordsAfterFailure;
     private final boolean multiKey;
+    private boolean checkpointBeforeFailure;
 
     private FailingCountingSource(
             String sourceId,
@@ -154,12 +163,36 @@ public class FailingCountingSource
                 true);
     }
 
+    /** Pause for a checkpoint before emitting one extra uncheckpointed record per key. */
+    public FailingCountingSource withCheckpointBeforeFailure() {
+        checkpointBeforeFailure = true;
+        return this;
+    }
+
+    /** Release uncheckpointed records after the test has completed its checkpoint. */
+    public void emitUncheckpointedRecords() throws IOException {
+        Files.createFile(new File(markerDirPath, sourceId + "-emit-dirty").toPath());
+    }
+
+    /** Release the failure after the test has confirmed that the preceding writes are durable. */
+    public void triggerFailure() throws IOException {
+        Files.createFile(new File(markerDirPath, sourceId + "-fail").toPath());
+    }
+
+    /** Return the restored source position, or null until the recovering reader reports it. */
+    @Nullable
+    public Integer getRestoredRecordCount() throws IOException {
+        File restored = new File(markerDirPath, sourceId + "-restored");
+        if (!restored.exists()) {
+            return null;
+        }
+        String position = new String(Files.readAllBytes(restored.toPath()), StandardCharsets.UTF_8);
+        return position.isEmpty() ? null : Integer.valueOf(position);
+    }
+
     @Override
     public Boundedness getBoundedness() {
-        // CONTINUOUS_UNBOUNDED allows the source to idle after emitting records
-        // This is needed for checkpoint tests where we want checkpoints to complete
-        // after all records are emitted but before the job terminates
-        return Boundedness.CONTINUOUS_UNBOUNDED;
+        return Boundedness.BOUNDED;
     }
 
     @Override
@@ -201,7 +234,8 @@ public class FailingCountingSource
                 value,
                 multiKey,
                 recordsBeforeFailure,
-                recordsAfterFailure);
+                recordsAfterFailure,
+                checkpointBeforeFailure);
     }
 
     @Override
@@ -382,10 +416,11 @@ public class FailingCountingSource
         @Override
         public void addReader(int subtaskId) {
             if (!splitAssigned && subtaskId == 0) {
-                // Assign a fresh split - failure state is tracked in static map
+                // Assign a fresh split; the file marker preserves the one-shot failure status.
                 context.assignSplit(new FailingCountingSplit(0, 0, false), subtaskId);
                 splitAssigned = true;
             }
+            context.signalNoMoreSplits(subtaskId);
         }
 
         @Override
@@ -422,13 +457,19 @@ public class FailingCountingSource
         private final boolean multiKey;
         private final int recordsBeforeFailure;
         private final int recordsAfterFailure;
+        private final boolean checkpointBeforeFailure;
         private final Queue<FailingCountingSplit> splits = new ArrayDeque<>();
-        private CompletableFuture<Void> availableFuture = new CompletableFuture<>();
+        private volatile CompletableFuture<Void> availableFuture = new CompletableFuture<>();
+        @Nullable private volatile File awaitedSignal;
+        private final ScheduledExecutorService signalChecker =
+                Executors.newSingleThreadScheduledExecutor(
+                        new ExecutorThreadFactory("failing-source-signal"));
 
         // State tracked across checkpoints
         private int totalEmitted = 0;
         private boolean hasFailed = false;
         private int keyIndex = 0;
+        private boolean noMoreSplits;
 
         FailingCountingReader(
                 String sourceId,
@@ -437,7 +478,8 @@ public class FailingCountingSource
                 long value,
                 boolean multiKey,
                 int recordsBeforeFailure,
-                int recordsAfterFailure) {
+                int recordsAfterFailure,
+                boolean checkpointBeforeFailure) {
             this.sourceId = sourceId;
             this.markerDirPath = markerDirPath;
             this.singleKey = singleKey;
@@ -445,29 +487,46 @@ public class FailingCountingSource
             this.multiKey = multiKey;
             this.recordsBeforeFailure = recordsBeforeFailure;
             this.recordsAfterFailure = recordsAfterFailure;
+            this.checkpointBeforeFailure = checkpointBeforeFailure;
         }
 
         private boolean hasFailedGlobally() {
             return new java.io.File(markerDirPath, sourceId).exists();
         }
 
-        private void markFailedGlobally() {
-            java.io.File markerDir = new java.io.File(markerDirPath);
-            markerDir.mkdirs();
-            try {
-                new java.io.File(markerDir, sourceId).createNewFile();
-            } catch (Exception e) {
-                // Ignore
-            }
+        private void markFailedGlobally() throws IOException {
+            Files.createFile(new File(markerDirPath, sourceId).toPath());
         }
 
         @Override
-        public void start() {}
+        public void start() {
+            signalChecker.scheduleWithFixedDelay(
+                    () -> {
+                        File signal = awaitedSignal;
+                        if (signal != null && signal.exists()) {
+                            availableFuture.complete(null);
+                        }
+                    },
+                    0,
+                    10,
+                    TimeUnit.MILLISECONDS);
+        }
+
+        private boolean awaitSignal(String suffix) {
+            File signal = new File(markerDirPath, sourceId + suffix);
+            if (signal.exists()) {
+                awaitedSignal = null;
+                return false;
+            }
+            availableFuture = new CompletableFuture<>();
+            awaitedSignal = signal;
+            return true;
+        }
 
         @Override
         public InputStatus pollNext(ReaderOutput<RowData> output) throws Exception {
             if (splits.isEmpty()) {
-                return InputStatus.NOTHING_AVAILABLE;
+                return noMoreSplits ? InputStatus.END_OF_INPUT : InputStatus.NOTHING_AVAILABLE;
             }
 
             // Calculate total records based on mode
@@ -476,19 +535,26 @@ public class FailingCountingSource
             int totalRecordsAfterFailure = multiKey ? recordsAfterFailure * 3 : recordsAfterFailure;
             int totalRecords = totalRecordsBeforeFailure + totalRecordsAfterFailure;
 
-            // Check if we should fail (one-shot)
-            // Use file-based marker to track failure across restarts
-            if (!hasFailed && !hasFailedGlobally() && totalEmitted >= totalRecordsBeforeFailure) {
-                hasFailed = true;
-                markFailedGlobally();
-                throw new RuntimeException("Injected failure for testing checkpoint recovery");
+            if (!hasFailed && !hasFailedGlobally()) {
+                int dirtyRecords = checkpointBeforeFailure ? (multiKey ? 3 : 1) : 0;
+                if (checkpointBeforeFailure
+                        && totalEmitted >= totalRecordsBeforeFailure
+                        && awaitSignal("-emit-dirty")) {
+                    return InputStatus.NOTHING_AVAILABLE;
+                }
+                if (totalEmitted >= totalRecordsBeforeFailure + dirtyRecords) {
+                    if (awaitSignal("-fail")) {
+                        return InputStatus.NOTHING_AVAILABLE;
+                    }
+                    markFailedGlobally();
+                    hasFailed = true;
+                    throw new RuntimeException("Injected failure after durable writes");
+                }
             }
 
             // Check if we've emitted all records
             if (totalEmitted >= totalRecords) {
-                // All records emitted, idle (don't return END_OF_INPUT)
-                // This allows checkpoints/savepoints to be taken
-                return InputStatus.NOTHING_AVAILABLE;
+                return InputStatus.END_OF_INPUT;
             }
 
             // Emit a record
@@ -502,9 +568,6 @@ public class FailingCountingSource
             row.setField(1, value);
             output.collect(row);
             totalEmitted++;
-
-            // Small delay to avoid overwhelming the system
-            Thread.sleep(10);
 
             return InputStatus.MORE_AVAILABLE;
         }
@@ -528,6 +591,16 @@ public class FailingCountingSource
                 this.totalEmitted = split.getEmittedRecords();
                 this.hasFailed = split.hasFailed();
                 this.keyIndex = split.getKeyIndex();
+                if (hasFailedGlobally()) {
+                    try {
+                        Files.write(
+                                new File(markerDirPath, sourceId + "-restored").toPath(),
+                                Integer.toString(totalEmitted).getBytes(StandardCharsets.UTF_8));
+                    } catch (IOException e) {
+                        throw new IllegalStateException(
+                                "Cannot record restored source position", e);
+                    }
+                }
                 splits.add(split);
             }
             availableFuture.complete(null);
@@ -536,11 +609,14 @@ public class FailingCountingSource
 
         @Override
         public void notifyNoMoreSplits() {
-            // No action needed
+            noMoreSplits = true;
+            availableFuture.complete(null);
         }
 
         @Override
-        public void close() {}
+        public void close() {
+            signalChecker.shutdownNow();
+        }
     }
 
     // ==================== Serializers ====================
