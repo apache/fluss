@@ -278,7 +278,6 @@ impl WriteBatch {
 pub struct ArrowLogWriteBatch {
     pub write_batch: InnerWriteBatch,
     pub(crate) arrow_builder: MemoryLogRecordsArrowBuilder,
-    built_records: Option<Bytes>,
 }
 
 impl ArrowLogWriteBatch {
@@ -294,7 +293,6 @@ impl ArrowLogWriteBatch {
         Ok(Self {
             write_batch: base,
             arrow_builder: MemoryLogRecordsArrowBuilder::new(config, to_append_record_batch)?,
-            built_records: None,
         })
     }
 
@@ -321,16 +319,10 @@ impl ArrowLogWriteBatch {
             .set_writer_state(writer_id, batch_base_sequence);
         self.write_batch.batch_sequence = batch_base_sequence;
         self.write_batch.writer_id = writer_id;
-        self.built_records = None;
     }
 
     pub fn build(&mut self) -> Result<Bytes> {
-        if let Some(bytes) = &self.built_records {
-            return Ok(bytes.clone());
-        }
-        let bytes = Bytes::from(self.arrow_builder.build()?);
-        self.built_records = Some(bytes.clone());
-        Ok(bytes)
+        self.arrow_builder.build_bytes()
     }
 
     pub fn is_closed(&self) -> bool {
@@ -344,13 +336,7 @@ impl ArrowLogWriteBatch {
     /// Get an estimate of the number of bytes written to the underlying buffer.
     /// The returned value is exactly correct if the batch has been built.
     pub fn estimated_size_in_bytes(&self) -> usize {
-        if let Some(ref bytes) = self.built_records {
-            // Return actual size if already built
-            bytes.len()
-        } else {
-            // Delegate to arrow builder for estimated size
-            self.arrow_builder.estimated_size_in_bytes()
-        }
+        self.arrow_builder.estimated_size_in_bytes()
     }
 }
 
@@ -920,5 +906,110 @@ mod tests {
             appended2 > 500,
             "second batch should accept more records with updated ratio, got: {appended2}"
         );
+    }
+
+    #[test]
+    fn arrow_batch_retry_preserves_rows_and_updates_crc() -> Result<()> {
+        use crate::compression::{ArrowCompressionInfo, TABLE_LOG_ARROW_COMPRESSION_TYPE};
+        use crate::metadata::{DataField, DataTypes};
+        use crate::record::{LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1};
+        use crate::test_utils::build_table_info_with_columns;
+        use std::collections::HashMap;
+
+        let table = Arc::new(build_table_info_with_columns(
+            TablePath::new("db".to_string(), "tbl".to_string()),
+            1,
+            1,
+            vec![
+                DataField::new("id", DataTypes::int(), None),
+                DataField::new("name", DataTypes::string(), None),
+            ],
+        ));
+        for prebuilt in [false, true] {
+            for magic in [LOG_MAGIC_VALUE_V0, LOG_MAGIC_VALUE_V1] {
+                for codec in ["NONE", "LZ4_FRAME", "ZSTD"] {
+                    let mut config = uncompressed_config(table.get_row_type(), 4096);
+                    if magic == LOG_MAGIC_VALUE_V1 {
+                        config.stats_index_mapping = Some(vec![0]);
+                    }
+                    config.compression = ArrowCompressionInfo::from_conf(&HashMap::from([(
+                        TABLE_LOG_ARROW_COMPRESSION_TYPE.to_string(),
+                        codec.to_string(),
+                    )]))?;
+                    check_arrow_batch_retry(&table, config, prebuilt, magic)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn check_arrow_batch_retry(
+        table: &Arc<crate::metadata::TableInfo>,
+        config: ArrowBatchConfig,
+        prebuilt: bool,
+        magic: u8,
+    ) -> Result<()> {
+        use crate::record::{LogRecordBatch, RECORDS_COUNT_OFFSET, ReadContext, to_arrow_schema};
+        use crate::row::GenericRow;
+        use arrow::array::{Int32Array, RecordBatch, StringArray};
+
+        let path = Arc::new(PhysicalTablePath::of(Arc::new(table.table_path.clone())));
+        let schema = to_arrow_schema(table.get_row_type())?;
+        let expected = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![7, 9])),
+                Arc::new(StringArray::from(vec!["alpha", "beta"])),
+            ],
+        )?;
+        let context = ReadContext::new(schema, Arc::new(table.get_row_type().clone()), false);
+        let mut batch = ArrowLogWriteBatch::new(1, path.clone(), 1, config, 0, prebuilt)?;
+        if prebuilt {
+            let record =
+                WriteRecord::for_append_record_batch(table.clone(), path, 1, expected.clone());
+            assert!(batch.try_append(&record)?.is_some());
+        } else {
+            for (id, name) in [(7, "alpha"), (9, "beta")] {
+                let mut row = GenericRow::new(2);
+                row.set_field(0, id);
+                row.set_field(1, name);
+                let record = WriteRecord::for_append(table.clone(), path.clone(), 1, &row);
+                assert!(batch.try_append(&record)?.is_some());
+            }
+        }
+
+        batch.set_writer_state(42, 1);
+        batch.close();
+        let original = batch.build()?;
+        let first = LogRecordBatch::new(original.clone());
+        first.ensure_valid()?;
+        assert_eq!(first.record_batch(&context)?, expected);
+
+        batch.set_writer_state(42, 0);
+        batch.set_writer_state(99, 0);
+        assert_eq!(batch.estimated_size_in_bytes(), original.len());
+        let bytes = batch.build()?;
+        assert_eq!((first.writer_id(), first.batch_sequence()), (42, 1));
+        assert_eq!(
+            &bytes[RECORDS_COUNT_OFFSET..],
+            &original[RECORDS_COUNT_OFFSET..]
+        );
+
+        let retry = LogRecordBatch::new(bytes.clone());
+        retry.ensure_valid()?;
+        assert_eq!(retry.magic(), magic);
+        assert_eq!((retry.writer_id(), retry.batch_sequence()), (99, 0));
+        assert_eq!(retry.record_count(), 2);
+        assert_eq!(retry.record_batch(&context)?, expected);
+
+        batch.set_writer_state(99, 0);
+        assert_eq!(batch.build()?.as_ptr(), bytes.as_ptr());
+
+        batch.set_writer_state(100, 0);
+        let reset = LogRecordBatch::new(batch.build()?);
+        reset.ensure_valid()?;
+        assert_eq!((reset.writer_id(), reset.batch_sequence()), (100, 0));
+        assert_eq!(reset.record_batch(&context)?, expected);
+        Ok(())
     }
 }

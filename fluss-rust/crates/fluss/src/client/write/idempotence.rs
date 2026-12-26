@@ -20,7 +20,7 @@ use crate::record::{NO_BATCH_SEQUENCE, NO_WRITER_ID};
 use crate::rpc::FlussError;
 use log::debug;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 struct InFlightBatch {
@@ -33,7 +33,6 @@ struct BucketEntry {
     next_sequence: i32,
     last_acked_sequence: i32,
     in_flight: Vec<InFlightBatch>,
-    reset_batch_ids: HashSet<i64>,
 }
 
 impl BucketEntry {
@@ -43,8 +42,14 @@ impl BucketEntry {
             next_sequence: 0,
             last_acked_sequence: -1,
             in_flight: Vec::new(),
-            reset_batch_ids: HashSet::new(),
         }
+    }
+
+    fn sequence_for_batch(&self, batch_id: i64) -> Option<i32> {
+        self.in_flight
+            .iter()
+            .find(|batch| batch.batch_id == batch_id)
+            .map(|batch| batch.batch_sequence)
     }
 }
 
@@ -150,9 +155,7 @@ impl IdempotenceManager {
             // Find by batch_id to handle the case where the in-flight entry's sequence
             // was adjusted by a prior handle_failed_batch call.
             if let Some(pos) = entry.in_flight.iter().position(|b| b.batch_id == batch_id) {
-                let adjusted_seq = entry.in_flight[pos].batch_sequence;
-                entry.in_flight.remove(pos);
-                entry.reset_batch_ids.remove(&batch_id);
+                let adjusted_seq = entry.in_flight.remove(pos).batch_sequence;
                 if adjusted_seq > entry.last_acked_sequence {
                     entry.last_acked_sequence = adjusted_seq;
                 }
@@ -210,12 +213,7 @@ impl IdempotenceManager {
                 .in_flight
                 .iter()
                 .position(|b| b.batch_id == batch_id)
-                .map(|pos| {
-                    let seq = entry.in_flight[pos].batch_sequence;
-                    entry.in_flight.remove(pos);
-                    seq
-                });
-            entry.reset_batch_ids.remove(&batch_id);
+                .map(|pos| entry.in_flight.remove(pos).batch_sequence);
             if adjust_sequences {
                 if let Some(failed_seq) = failed_sequence {
                     // Decrement sequences of in-flight batches that have higher sequences
@@ -228,7 +226,6 @@ impl IdempotenceManager {
                                 b.batch_id,
                                 b.batch_sequence
                             );
-                            entry.reset_batch_ids.insert(b.batch_id);
                         }
                     }
                     // Roll back next_sequence
@@ -295,23 +292,38 @@ impl IdempotenceManager {
             .is_some_and(|b| b.batch_id == batch_id)
     }
 
-    /// Returns the current (possibly adjusted) in-flight sequence for a batch.
-    /// Used by `re_enqueue` to sync the WriteBatch's sequence with the adjusted
-    /// InFlightBatch sequence.
-    ///
-    /// Does NOT clear `reset_batch_ids` — the reset marker must survive
-    /// re-enqueue so that `can_retry_for_error` can still see it on subsequent
-    /// retries. It is cleared only on terminal events: `handle_completed_batch`
-    /// or `handle_failed_batch`. This matches Java where `reopened` persists
-    /// across retries and is only cleared in `close()` (resource cleanup).
-    pub fn get_adjusted_sequence(&self, bucket: &TableBucket, batch_id: i64) -> Option<i32> {
+    /// Finds the insertion index after the last queued predecessor in this bucket's in-flight order.
+    /// Compares stable batch IDs under one lock so stale cached sequences or queued batches from
+    /// an earlier table or partition instance cannot place a later retry ahead of its predecessor.
+    pub(super) fn retry_position(
+        &self,
+        bucket: &TableBucket,
+        batch_id: i64,
+        queued_ids: impl Iterator<Item = i64>,
+    ) -> usize {
         let entries = self.bucket_entries.lock();
-        let entry = entries.get(bucket)?;
-        entry
-            .in_flight
-            .iter()
-            .find(|b| b.batch_id == batch_id)
-            .map(|b| b.batch_sequence)
+        let Some(entry) = entries.get(bucket) else {
+            return 0;
+        };
+        let Some(index) = entry.in_flight.iter().position(|b| b.batch_id == batch_id) else {
+            return 0;
+        };
+        let predecessors = &entry.in_flight[..index];
+        queued_ids.enumerate().fold(0, |pos, (i, id)| {
+            if predecessors.iter().any(|b| b.batch_id == id) {
+                i + 1
+            } else {
+                pos
+            }
+        })
+    }
+
+    /// Returns the current sequence, including any adjustments made while the retry was queued.
+    pub(super) fn in_flight_sequence(&self, bucket: &TableBucket, batch_id: i64) -> Option<i32> {
+        self.bucket_entries
+            .lock()
+            .get(bucket)?
+            .sequence_for_batch(batch_id)
     }
 
     /// Returns the last acknowledged sequence, or -1 if no batch has been acknowledged.
@@ -348,7 +360,7 @@ impl IdempotenceManager {
     pub fn can_retry_for_error(
         &self,
         bucket: &TableBucket,
-        batch_sequence: i32,
+        sent_sequence: i32,
         batch_id: i64,
         last_acked_sequence_at_send: i32,
         error: FlussError,
@@ -358,18 +370,24 @@ impl IdempotenceManager {
         }
         let entries = self.bucket_entries.lock();
         let entry = entries.get(bucket);
-        let is_reset = entry.is_some_and(|e| e.reset_batch_ids.contains(&batch_id));
+        // An adjustment makes only the response to the old sequence stale.
+        // The next drain copies the current sequence into the batch before resending it.
+        let sequence_changed = entry
+            .and_then(|entry| entry.sequence_for_batch(batch_id))
+            .is_some_and(|sequence| sequence != sent_sequence);
 
         if error == FlussError::OutOfOrderSequenceException {
             // Inline is_next_sequence logic to avoid double-locking
             let last_acked_sequence = entry.map_or(-1, |e| e.last_acked_sequence);
-            let is_next = last_acked_sequence + 1 == batch_sequence;
+            let is_next = last_acked_sequence + 1 == sent_sequence;
             // A predecessor acknowledged since this attempt was sent makes the error stale.
             // Without that progress, an unadjusted next batch must still fail and reset.
-            return is_reset || !is_next || last_acked_sequence > last_acked_sequence_at_send;
+            return sequence_changed
+                || !is_next
+                || last_acked_sequence > last_acked_sequence_at_send;
         }
         if error == FlussError::UnknownWriterIdException {
-            return is_reset;
+            return sequence_changed;
         }
         false
     }
@@ -485,22 +503,23 @@ mod tests {
     }
 
     #[test]
-    fn test_can_retry_after_sequence_reset() {
-        let error = FlussError::OutOfOrderSequenceException;
-        // OOS: batch whose seq was adjusted to match last_acked+1 is still retriable
-        let (mgr, b0) = setup_three_in_flight();
-        mgr.handle_completed_batch(&b0, 100, 42); // last_acked=0
-        mgr.handle_failed_batch(&b0, 101, 42, None, true); // batch_id=102 adjusted to seq=1
+    fn sequence_adjustment_only_allows_retry_of_the_old_attempt() {
+        let (mgr, bucket) = setup_three_in_flight();
+        mgr.handle_completed_batch(&bucket, 100, 42);
+        mgr.handle_failed_batch(&bucket, 101, 42, None, true);
+        let retry_sequence = mgr.in_flight_sequence(&bucket, 102).unwrap();
+        assert_eq!(retry_sequence, 1);
 
-        // seq=1 == last_acked(0)+1, but batch was reset → retriable
-        assert!(mgr.can_retry_for_error(&b0, 1, 102, 0, error));
-
-        // UnknownWriterId: non-reset → NOT retriable, reset → retriable
-        let error = FlussError::UnknownWriterIdException;
-        let (mgr, b0) = setup_three_in_flight();
-        assert!(!mgr.can_retry_for_error(&b0, 0, 100, -1, error));
-        mgr.handle_failed_batch(&b0, 101, 42, None, true); // batch_id=102 is reset
-        assert!(mgr.can_retry_for_error(&b0, 1, 102, -1, error));
+        for error in [
+            FlussError::OutOfOrderSequenceException,
+            FlussError::UnknownWriterIdException,
+        ] {
+            assert!(mgr.can_retry_for_error(&bucket, 2, 102, 0, error));
+            assert!(
+                !mgr.can_retry_for_error(&bucket, retry_sequence, 102, 0, error),
+                "a repeated {error:?} with no new adjustment or ACK must reset the writer"
+            );
+        }
     }
 
     #[test]
@@ -597,53 +616,55 @@ mod tests {
     }
 
     #[test]
-    fn test_reset_batch_ids_cleaned_on_complete() {
+    fn completed_batch_has_no_pending_sequence_adjustment() {
         let (mgr, b0) = setup_three_in_flight();
-
-        // Fail batch_id=100 → batch_id=101 and 102 marked as reset
+        let error = FlussError::UnknownWriterIdException;
         mgr.handle_failed_batch(&b0, 100, 42, None, true);
-        {
-            let entries = mgr.bucket_entries.lock();
-            let entry = entries.get(&b0).unwrap();
-            assert!(entry.reset_batch_ids.contains(&101));
-            assert!(entry.reset_batch_ids.contains(&102));
-        }
+        assert!(mgr.can_retry_for_error(&b0, 1, 101, -1, error));
 
-        // Complete batch_id=101 → cleaned from reset set
         mgr.handle_completed_batch(&b0, 101, 42);
-        {
-            let entries = mgr.bucket_entries.lock();
-            let entry = entries.get(&b0).unwrap();
-            assert!(!entry.reset_batch_ids.contains(&101));
-            assert!(entry.reset_batch_ids.contains(&102)); // still there
-        }
+        assert!(!mgr.can_retry_for_error(&b0, 1, 101, -1, error));
+        assert!(mgr.can_retry_for_error(&b0, 2, 102, -1, error));
     }
 
     #[test]
-    fn test_get_adjusted_sequence() {
+    fn test_in_flight_sequence() {
         let (mgr, b0) = setup_three_in_flight();
 
-        // No entry for unknown bucket
-        assert_eq!(mgr.get_adjusted_sequence(&test_bucket(9), 100), None);
+        assert_eq!(mgr.in_flight_sequence(&test_bucket(9), 100), None);
+        assert_eq!(mgr.in_flight_sequence(&b0, 101), Some(1));
+        assert_eq!(mgr.in_flight_sequence(&b0, 999), None);
 
-        // Before adjustment: returns original sequences
-        assert_eq!(mgr.get_adjusted_sequence(&b0, 101), Some(1));
-        assert_eq!(mgr.get_adjusted_sequence(&b0, 999), None);
-
-        // After adjustment: returns adjusted sequences
         mgr.handle_failed_batch(&b0, 100, 42, None, true);
-        assert_eq!(mgr.get_adjusted_sequence(&b0, 100), None); // removed
-        assert_eq!(mgr.get_adjusted_sequence(&b0, 101), Some(0)); // was 1
-        assert_eq!(mgr.get_adjusted_sequence(&b0, 102), Some(1)); // was 2
+        assert_eq!(mgr.in_flight_sequence(&b0, 100), None);
+        assert_eq!(mgr.in_flight_sequence(&b0, 101), Some(0));
+        assert_eq!(mgr.in_flight_sequence(&b0, 102), Some(1));
+    }
 
-        // Reset flag survives get_adjusted_sequence (unlike the old take_ variant).
-        // This matches Java where `reopened` persists across retries.
-        {
-            let entries = mgr.bucket_entries.lock();
-            let entry = entries.get(&b0).unwrap();
-            assert!(entry.reset_batch_ids.contains(&101));
-            assert!(entry.reset_batch_ids.contains(&102));
+    #[test]
+    fn retry_position_follows_in_flight_order_even_when_ids_are_out_of_order() {
+        let mgr = IdempotenceManager::new(true, 5);
+        mgr.set_writer_id(42);
+        let bucket = test_bucket(0);
+        let [first, second, third, fresh, dropped] = [30, 10, 20, 40, 50];
+        let position = |id, queued: &[i64]| mgr.retry_position(&bucket, id, queued.iter().copied());
+        assert_eq!(position(first, &[fresh]), 0);
+
+        for id in [first, second, third] {
+            let sequence = mgr.next_sequence_and_increment(&bucket);
+            mgr.add_in_flight_batch(&bucket, sequence, id);
         }
+        assert_eq!(position(999, &[first, second]), 0);
+        assert_eq!(position(first, &[second, third, fresh]), 0);
+        assert_eq!(position(second, &[first, third, fresh]), 1);
+        assert_eq!(position(third, &[first, second, fresh]), 2);
+        assert_eq!(position(second, &[dropped, first, fresh]), 2);
+        assert_eq!(position(third, &[dropped, first, second, fresh]), 3);
+
+        mgr.handle_failed_batch(&bucket, first, 42, None, true);
+        assert_eq!(position(third, &[second, fresh]), 1);
+        assert_eq!(position(third, &[dropped, second, fresh]), 2);
+        assert_eq!(position(second, &[third, fresh]), 0);
     }
 
     // --- Scenario tests ---
