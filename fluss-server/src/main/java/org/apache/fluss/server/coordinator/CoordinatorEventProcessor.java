@@ -71,6 +71,7 @@ import org.apache.fluss.rpc.messages.RebalanceResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagByRackResponse;
 import org.apache.fluss.rpc.messages.RemoveServerTagResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.coordinator.bulkload.BulkLoadManager;
 import org.apache.fluss.server.coordinator.event.AbortBulkLoadEvent;
 import org.apache.fluss.server.coordinator.event.AccessContextEvent;
@@ -1796,6 +1797,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     // or recreate a replica that has already been deleted or migrated away.
                     continue;
                 }
+                if (notifyLeaderAndIsrResultForBucket.getError().error()
+                                == Errors.INVALID_UPDATE_VERSION_EXCEPTION
+                        && sent != null
+                        && !coordinatorContext.isBulkLoadPublicationPending(tableBucket)
+                        && resendNewerPersistedLeaderAndIsr(tableBucket, sent)) {
+                    continue;
+                }
                 offlineReplicas.add(new TableBucketReplica(tableBucket, serverId));
             } else if (current != null && current.leader() == serverId) {
                 coordinatorContext.clearPendingLeaderActivation(tableBucket);
@@ -1819,6 +1827,29 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                     notifyLeaderAndIsrResponseReceivedEvent.getRequestContext(
                             notifyLeaderAndIsrResultForBucket.getTableBucket()));
         }
+    }
+
+    /**
+     * Resends the LeaderAndIsr persisted in ZooKeeper if it is newer than the rejected request. The
+     * cached one may carry a bucket epoch whose ZooKeeper write failed.
+     */
+    private boolean resendNewerPersistedLeaderAndIsr(
+            TableBucket tableBucket, NotifyLeaderAndIsrRequestContext rejected) {
+        LeaderAndIsr persisted;
+        try {
+            persisted = zooKeeperClient.getLeaderAndIsr(tableBucket).orElse(null);
+        } catch (Exception e) {
+            LOG.warn("Failed to read LeaderAndIsr for {}.", tableBucket, e);
+            return false;
+        }
+        if (persisted == null
+                || persisted.leader() == LeaderAndIsr.NO_LEADER
+                || rejected.getBucketEpoch() >= persisted.bucketEpoch()) {
+            return false;
+        }
+        sendCurrentLeaderAndIsrRequest(
+                tableBucket, coordinatorContext.getAssignment(tableBucket), persisted);
+        return true;
     }
 
     private void onReplicaBecomeOffline(Set<TableBucketReplica> offlineReplicas) {
