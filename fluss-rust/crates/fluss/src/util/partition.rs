@@ -31,6 +31,61 @@ fn hex_string(bytes: &[u8]) -> String {
     hex
 }
 
+/// Formats a finite float like `Float.toString`/`Double.toString` and escapes
+/// the decimal point as `_` for partition names.
+///
+/// Java uses plain decimal notation for `1e-3 <= |value| < 1e7` and scientific
+/// notation with an uppercase `E` otherwise, always keeping at least one digit
+/// after the decimal point.
+fn format_like_java<T: std::fmt::LowerExp>(value: T) -> String {
+    let scientific = format!("{value:e}");
+    let (negative, scientific) = match scientific.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, scientific.as_str()),
+    };
+    let (mantissa, exponent) = scientific
+        .split_once('e')
+        .expect("scientific formatting contains an exponent");
+    let exponent: i32 = exponent
+        .parse()
+        .expect("scientific formatting contains a valid exponent");
+    let digits: String = mantissa.chars().filter(|&c| c != '.').collect();
+
+    let formatted = if (-3..=6).contains(&exponent) {
+        if exponent >= 0 {
+            let integer_len = exponent as usize + 1;
+            if digits.len() <= integer_len {
+                let mut value = digits;
+                value.extend(std::iter::repeat_n('0', integer_len - value.len()));
+                value.push_str(".0");
+                value
+            } else {
+                format!("{}.{}", &digits[..integer_len], &digits[integer_len..])
+            }
+        } else {
+            format!("0.{}{}", "0".repeat((-exponent - 1) as usize), digits)
+        }
+    } else {
+        let mut value = String::with_capacity(digits.len() + 8);
+        value.push(digits.as_bytes()[0] as char);
+        value.push('.');
+        if digits.len() > 1 {
+            value.push_str(&digits[1..]);
+        } else {
+            value.push('0');
+        }
+        write!(value, "E{exponent}").unwrap();
+        value
+    };
+
+    let formatted = formatted.replace('.', "_");
+    if negative {
+        format!("-{formatted}")
+    } else {
+        formatted
+    }
+}
+
 fn reformat_float(value: f32) -> String {
     if value.is_nan() {
         "NaN".to_string()
@@ -41,7 +96,7 @@ fn reformat_float(value: f32) -> String {
             "-Inf".to_string()
         }
     } else {
-        value.to_string().replace('.', "_")
+        format_like_java(value)
     }
 }
 
@@ -55,7 +110,7 @@ fn reformat_double(value: f64) -> String {
             "-Inf".to_string()
         }
     } else {
-        value.to_string().replace('.', "_")
+        format_like_java(value)
     }
 }
 
@@ -487,6 +542,60 @@ mod tests {
                 .expect("datum conversion to partition string failed"),
             "-Inf"
         );
+    }
+
+    #[test]
+    fn test_float_partition_names_match_java() {
+        for (value, expected) in [
+            (0.0, "0_0"),
+            (-0.0, "-0_0"),
+            (1.0, "1_0"),
+            (-1.0, "-1_0"),
+            (1.5, "1_5"),
+            (5.73, "5_73"),
+            (1_000_000.0, "1000000_0"),
+            (9_999_999.0, "9999999_0"),
+            (1e7, "1_0E7"),
+            (1.25e7, "1_25E7"),
+            (1e-3, "0_001"),
+            (1e-4, "1_0E-4"),
+            (1e20, "1_0E20"),
+            (f32::MAX, "3_4028235E38"),
+        ] {
+            let datum = Datum::Float32(value.into());
+            assert_eq!(
+                convert_value_of_type(&datum, &DataType::Float(FloatType::new())).unwrap(),
+                expected,
+                "value={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_double_partition_names_match_java() {
+        for (value, expected) in [
+            (0.0, "0_0"),
+            (-0.0, "-0_0"),
+            (1.0, "1_0"),
+            (-1.0, "-1_0"),
+            (1.5, "1_5"),
+            (5.73737, "5_73737"),
+            (1_000_000.0, "1000000_0"),
+            (9_999_999.0, "9999999_0"),
+            (1e7, "1_0E7"),
+            (1.25e7, "1_25E7"),
+            (1e-3, "0_001"),
+            (1e-4, "1_0E-4"),
+            (1e20, "1_0E20"),
+            (f64::MAX, "1_7976931348623157E308"),
+        ] {
+            let datum = Datum::Float64(value.into());
+            assert_eq!(
+                convert_value_of_type(&datum, &DataType::Double(DoubleType::new())).unwrap(),
+                expected,
+                "value={value:?}"
+            );
+        }
     }
 
     #[test]
