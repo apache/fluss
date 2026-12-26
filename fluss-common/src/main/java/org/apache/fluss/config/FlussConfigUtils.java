@@ -50,6 +50,15 @@ public class FlussConfigUtils {
         ALTERABLE_TABLE_OPTIONS =
                 Arrays.asList(
                         ConfigOptions.TABLE_KV_ROCKSDB_MANAGED_MEMORY_MAX_BUDGET_PER_REPLICA.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_SIZE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPRESSION_TYPE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_ENABLED.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE.key(),
+                        ConfigOptions.TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL.key(),
                         ConfigOptions.TABLE_KAFKA_ENABLED.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_TYPE.key(),
                         ConfigOptions.TABLE_KAFKA_CONVERT_VALUE_LAYOUT.key(),

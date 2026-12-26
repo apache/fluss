@@ -2406,6 +2406,82 @@ public class ConfigOptions {
                             .withDescription(
                                     "Overrides the server budget for each primary-key replica opening or holding a local RocksDB instance. Reset restores the server budget.");
 
+    public static final ConfigOption<Boolean> TABLE_KV_ROCKSDB_BLOB_ENABLED =
+            key("table.kv.rocksdb.blob.enabled")
+                    .booleanType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.enabled' for this primary-key table. "
+                                    + "When enabled, values larger than or equal to the configured min-size are stored in separate '.blob' files. "
+                                    + "Takes effect when opening a RocksDB instance (e.g., on leader failover or TabletServer restart). "
+                                    + "Snapshots containing '.blob' files require clients using 'fluss-rocksdbjni' and are not readable by legacy FRocksDB 6.20.3 readers. "
+                                    + "Reset restores the server default.");
+
+    public static final ConfigOption<MemorySize> TABLE_KV_ROCKSDB_BLOB_MIN_SIZE =
+            key("table.kv.rocksdb.blob.min-size")
+                    .memoryType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.min-size' for this primary-key table. "
+                                    + "Values smaller than this threshold stay inlined in SST files; 0b stores all values in blob files. "
+                                    + "Reset restores the server default.");
+
+    public static final ConfigOption<MemorySize> TABLE_KV_ROCKSDB_BLOB_FILE_SIZE =
+            key("table.kv.rocksdb.blob.file-size")
+                    .memoryType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.file-size' for this primary-key table. "
+                                    + "Must be positive. Reset restores the server default.");
+
+    public static final ConfigOption<KvCompressionType> TABLE_KV_ROCKSDB_BLOB_COMPRESSION_TYPE =
+            key("table.kv.rocksdb.blob.compression-type")
+                    .enumType(KvCompressionType.class)
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.compression-type' for this primary-key table. "
+                                    + "Optional values include NO, SNAPPY, LZ4, ZSTD. Reset restores the server default.");
+
+    public static final ConfigOption<Boolean> TABLE_KV_ROCKSDB_BLOB_GC_ENABLED =
+            key("table.kv.rocksdb.blob.gc.enabled")
+                    .booleanType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.gc.enabled' for this primary-key table. "
+                                    + "Reset restores the server default.");
+
+    public static final ConfigOption<Double> TABLE_KV_ROCKSDB_BLOB_GC_AGE_CUTOFF =
+            key("table.kv.rocksdb.blob.gc.age-cutoff")
+                    .doubleType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.gc.age-cutoff' for this primary-key table. "
+                                    + "Must be a finite value in [0.0, 1.0]. Reset restores the server default.");
+
+    public static final ConfigOption<Double> TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD =
+            key("table.kv.rocksdb.blob.gc.force-threshold")
+                    .doubleType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.gc.force-threshold' for this primary-key table. "
+                                    + "Must be a finite value in [0.0, 1.0]. Reset restores the server default.");
+
+    public static final ConfigOption<MemorySize> TABLE_KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE =
+            key("table.kv.rocksdb.blob.compaction-readahead-size")
+                    .memoryType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.compaction-readahead-size' for this primary-key table. "
+                                    + "A value of 0b disables blob compaction readahead. Reset restores the server default.");
+
+    public static final ConfigOption<Integer> TABLE_KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL =
+            key("table.kv.rocksdb.blob.file-starting-level")
+                    .intType()
+                    .noDefaultValue()
+                    .withDescription(
+                            "Overrides 'kv.rocksdb.blob.file-starting-level' for this primary-key table. "
+                                    + "Must be non-negative (0 starts blob separation at memtable flush). Reset restores the server default.");
+
     public static final ConfigOption<Boolean> TABLE_KV_STANDBY_REPLICA_ENABLED =
             key("table.kv.standby-replica.enabled")
                     .booleanType()
@@ -3247,6 +3323,91 @@ public class ConfigOptions {
                     .withDescription(
                             "Pins the top-level blocks of partitioned indexes and filters in the block cache. "
                                     + "Managed RocksDB memory always pins these blocks regardless of this option.");
+
+    public static final ConfigOption<Boolean> KV_ROCKSDB_BLOB_ENABLED =
+            key("kv.rocksdb.blob.enabled")
+                    .booleanType()
+                    .defaultValue(false)
+                    .withDescription(
+                            "Whether to enable RocksDB integrated BlobDB (KV separation) for primary-key tables. "
+                                    + "When enabled, values larger than or equal to 'kv.rocksdb.blob.min-size' are stored in separate '.blob' files "
+                                    + "instead of inline in LSM SST files, reducing compaction write amplification for large-value workloads. "
+                                    + "Existing SST and blob files remain readable when this option is toggled. "
+                                    + "Takes effect when opening a RocksDB instance. "
+                                    + "Note: Snapshots containing '.blob' files require clients using 'fluss-rocksdbjni' and are not readable by legacy FRocksDB 6.20.3 readers. "
+                                    + "The default value is `false`.");
+
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_BLOB_MIN_SIZE =
+            key("kv.rocksdb.blob.min-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("4kb"))
+                    .withDescription(
+                            "The minimum value size to store in separate RocksDB '.blob' files when BlobDB is enabled. "
+                                    + "Values smaller than this threshold remain inlined in SST files. "
+                                    + "Setting to `0b` stores all values in blob files. "
+                                    + "The default value is `4KB`.");
+
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_BLOB_FILE_SIZE =
+            key("kv.rocksdb.blob.file-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.parse("256mb"))
+                    .withDescription(
+                            "The target size limit for each RocksDB '.blob' file when BlobDB is enabled. "
+                                    + "Must be positive. The default value is `256MB`.");
+
+    public static final ConfigOption<KvCompressionType> KV_ROCKSDB_BLOB_COMPRESSION_TYPE =
+            key("kv.rocksdb.blob.compression-type")
+                    .enumType(KvCompressionType.class)
+                    .defaultValue(KvCompressionType.LZ4)
+                    .withDescription(
+                            "The compression algorithm used for RocksDB '.blob' files when BlobDB is enabled. "
+                                    + "The optional values include NO, SNAPPY, LZ4, ZSTD. "
+                                    + "The default value is `LZ4`.");
+
+    public static final ConfigOption<Boolean> KV_ROCKSDB_BLOB_GC_ENABLED =
+            key("kv.rocksdb.blob.gc.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Whether to enable background garbage collection for RocksDB '.blob' files during compaction "
+                                    + "when BlobDB is enabled. The default value is `true`.");
+
+    public static final ConfigOption<Double> KV_ROCKSDB_BLOB_GC_AGE_CUTOFF =
+            key("kv.rocksdb.blob.gc.age-cutoff")
+                    .doubleType()
+                    .defaultValue(0.25)
+                    .withDescription(
+                            "The age cutoff ratio in [0.0, 1.0] for RocksDB BlobDB garbage collection. "
+                                    + "The oldest fraction of blob files up to this cutoff are eligible for garbage collection during compaction. "
+                                    + "The default value is `0.25`.");
+
+    public static final ConfigOption<Double> KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD =
+            key("kv.rocksdb.blob.gc.force-threshold")
+                    .doubleType()
+                    .defaultValue(1.0)
+                    .withDescription(
+                            "The garbage ratio threshold in [0.0, 1.0] above which eligible blob files are forced to be "
+                                    + "garbage-collected during compaction. Setting a lower value (e.g., `0.5`) reclaims space more aggressively "
+                                    + "for update-heavy workloads; `1.0` disables forced garbage collection. "
+                                    + "The default value is `1.0`.");
+
+    public static final ConfigOption<MemorySize> KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE =
+            key("kv.rocksdb.blob.compaction-readahead-size")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(2))
+                    .withDescription(
+                            "The amount of data to prefetch when reading RocksDB '.blob' files during compaction and blob garbage collection. "
+                                    + "A value of `0b` disables blob compaction readahead. "
+                                    + "The default value is `2MB`.");
+
+    public static final ConfigOption<Integer> KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL =
+            key("kv.rocksdb.blob.file-starting-level")
+                    .intType()
+                    .defaultValue(0)
+                    .withDescription(
+                            "The lowest LSM level at which RocksDB separates large values into '.blob' files when BlobDB is enabled. "
+                                    + "Must be non-negative; `0` enables blob file creation starting at memtable flush (L0). "
+                                    + "The default value is `0`.");
 
     // ------------------------------------------------------------------------
     //  ConfigOptions for Kv recovering

@@ -374,10 +374,12 @@ public final class Replica {
     public long logicalStorageKvSize() {
         if (isLeader() && isKvTable()) {
             if (isHistoricalPartition()) {
-                // Historical KV tablets do not create snapshots, so use live SST files to account
-                // for their local state instead.
+                // Historical KV tablets do not create snapshots, so use live SST and blob files
+                // to account for their local state instead.
                 KvTablet currentKvTablet = kvTablet;
-                return currentKvTablet == null ? 0L : currentKvTablet.liveSstFilesSize();
+                return currentKvTablet == null
+                        ? 0L
+                        : currentKvTablet.liveSstFilesSize() + currentKvTablet.liveBlobFilesSize();
             }
             checkNotNull(kvSnapshotManager, "kvSnapshotManager is null");
             return kvSnapshotManager.getSnapshotSize();

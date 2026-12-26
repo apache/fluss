@@ -289,7 +289,7 @@ final class BulkLoadBucketWriterImpl implements BulkLoadBucketWriter {
         try (DirectoryStream<Path> files = Files.newDirectoryStream(checkpointPath)) {
             for (Path file : files) {
                 String localName = file.getFileName().toString();
-                boolean shared = localName.endsWith(".sst");
+                boolean shared = localName.endsWith(".sst") || localName.endsWith(".blob");
                 FsPath remoteFile =
                         new FsPath(
                                 shared ? sharedDirectory : snapshotDirectory,

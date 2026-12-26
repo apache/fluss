@@ -17,6 +17,9 @@
 
 package org.apache.fluss.server.kv.snapshot;
 
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.local.LocalFileSystem;
 import org.apache.fluss.metrics.Counter;
@@ -24,6 +27,7 @@ import org.apache.fluss.metrics.ThreadSafeSimpleCounter;
 import org.apache.fluss.server.kv.rocksdb.RocksDBExtension;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
+import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.kv.snapshot.RocksIncrementalSnapshot.NativeRocksDBSnapshotResources;
 import org.apache.fluss.server.testutils.KvTestUtils;
 import org.apache.fluss.server.utils.ResourceGuard;
@@ -31,6 +35,7 @@ import org.apache.fluss.server.utils.TestProcessBuilder;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FlussPaths;
 
+import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -40,14 +45,19 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.server.testutils.KvTestUtils.checkSnapshotIncrementWithNewlyFiles;
@@ -177,6 +187,228 @@ class RocksIncrementalSnapshotTest {
                 assertThat(rocksDBKv.get("key3".getBytes())).isEqualTo("val3".getBytes());
             }
         }
+    }
+
+    @Test
+    void testIncrementalSnapshotWithBlobDB(
+            @TempDir Path dbDir, @TempDir Path snapshotBaseDir, @TempDir Path snapshotDownDir)
+            throws Exception {
+        Configuration blobConf = new Configuration();
+        blobConf.set(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED, true);
+        blobConf.set(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE, MemorySize.parse("1kb"));
+        blobConf.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE, MemorySize.parse("64kb"));
+        blobConf.set(
+                ConfigOptions.KV_ROCKSDB_BLOB_COMPRESSION_TYPE, ConfigOptions.KvCompressionType.NO);
+        blobConf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_ENABLED, true);
+        blobConf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF, 1.0);
+        blobConf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD, 0.25);
+
+        FsPath testingTabletDir = FsPath.fromLocalFile(snapshotBaseDir.toFile());
+        FsPath snapshotShareDir = FlussPaths.remoteKvSharedDir(testingTabletDir);
+
+        RocksDBResourceContainer container =
+                new RocksDBResourceContainer(blobConf, dbDir.toFile(), true);
+        try (RocksDBKv blobKv =
+                        new RocksDBKvBuilder(
+                                        dbDir.toFile(), container, container.getColumnOptions())
+                                .build();
+                CloseableRegistry closeableRegistry = new CloseableRegistry();
+                SharedKvFileRegistry sharedRegistry = new SharedKvFileRegistry();
+                RocksIncrementalSnapshot incrementalSnapshot =
+                        new RocksIncrementalSnapshot(
+                                new HashMap<>(),
+                                blobKv.getDb(),
+                                blobKv.getResourceGuard(),
+                                new KvSnapshotDataUploader(dataTransferThreadPool),
+                                dbDir.toFile(),
+                                -1L,
+                                remoteKvCopyBytes)) {
+            RocksDB rocksDB = blobKv.getDb();
+
+            // Write initial large values (>= 1KB) and a small value (< 1KB)
+            Map<String, byte[]> expectedSnapshot1 = new HashMap<>();
+            for (int i = 0; i < 6; i++) {
+                String k = "blob-key-" + i;
+                byte[] v = filledBytes(20 * 1024, (byte) ('A' + i));
+                rocksDB.put(k.getBytes(StandardCharsets.UTF_8), v);
+                expectedSnapshot1.put(k, v);
+            }
+            byte[] smallVal = "small-inline-val".getBytes(StandardCharsets.UTF_8);
+            rocksDB.put("small-key".getBytes(StandardCharsets.UTF_8), smallVal);
+            expectedSnapshot1.put("small-key", smallVal);
+            try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
+                rocksDB.flush(flushOptions);
+            }
+
+            // Snapshot 1: .blob files must be uploaded as shared files, never private
+            SnapshotLocation loc1 =
+                    new SnapshotLocation(
+                            LocalFileSystem.getSharedInstance(),
+                            FlussPaths.remoteKvSnapshotDir(testingTabletDir, 1L),
+                            snapshotShareDir,
+                            1024);
+            KvSnapshotHandle handle1 = snapshot(1L, incrementalSnapshot, loc1, closeableRegistry);
+            sharedRegistry.registerAll(handle1, 1L);
+            incrementalSnapshot.notifySnapshotComplete(1L);
+
+            List<KvFileHandleAndLocalPath> snap1Blobs =
+                    handle1.getSharedKvFileHandles().stream()
+                            .filter(
+                                    h ->
+                                            h.getLocalPath()
+                                                    .endsWith(
+                                                            RocksIncrementalSnapshot
+                                                                    .BLOB_FILE_SUFFIX))
+                            .collect(Collectors.toList());
+            assertThat(snap1Blobs).isNotEmpty();
+            assertThat(snap1Blobs)
+                    .allSatisfy(
+                            h ->
+                                    assertThat(h.getKvFileHandle())
+                                            .isNotInstanceOf(PlaceholderKvFileHandler.class));
+            assertThat(handle1.getPrivateFileHandles())
+                    .noneMatch(
+                            h ->
+                                    h.getLocalPath()
+                                            .endsWith(RocksIncrementalSnapshot.BLOB_FILE_SUFFIX));
+
+            // Write additional large values and overwrite one key -> new blob file(s) created
+            Map<String, byte[]> expectedSnapshot2 = new HashMap<>(expectedSnapshot1);
+            byte[] updatedVal0 = filledBytes(20 * 1024, (byte) 'Z');
+            rocksDB.put("blob-key-0".getBytes(StandardCharsets.UTF_8), updatedVal0);
+            expectedSnapshot2.put("blob-key-0", updatedVal0);
+            for (int i = 6; i < 10; i++) {
+                String k = "blob-key-" + i;
+                byte[] v = filledBytes(20 * 1024, (byte) ('a' + i));
+                rocksDB.put(k.getBytes(StandardCharsets.UTF_8), v);
+                expectedSnapshot2.put(k, v);
+            }
+            try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
+                rocksDB.flush(flushOptions);
+            }
+
+            // Snapshot 2: existing .blob files from snapshot 1 are reused as placeholders
+            SnapshotLocation loc2 =
+                    new SnapshotLocation(
+                            LocalFileSystem.getSharedInstance(),
+                            FlussPaths.remoteKvSnapshotDir(testingTabletDir, 2L),
+                            snapshotShareDir,
+                            1024);
+            KvSnapshotHandle handle2 = snapshot(2L, incrementalSnapshot, loc2, closeableRegistry);
+            sharedRegistry.registerAll(handle2, 2L);
+            incrementalSnapshot.notifySnapshotComplete(2L);
+
+            Set<String> snap1BlobNames =
+                    snap1Blobs.stream()
+                            .map(KvFileHandleAndLocalPath::getLocalPath)
+                            .collect(Collectors.toSet());
+            List<KvFileHandleAndLocalPath> snap2Blobs =
+                    handle2.getSharedKvFileHandles().stream()
+                            .filter(
+                                    h ->
+                                            h.getLocalPath()
+                                                    .endsWith(
+                                                            RocksIncrementalSnapshot
+                                                                    .BLOB_FILE_SUFFIX))
+                            .collect(Collectors.toList());
+            assertThat(snap2Blobs)
+                    .anySatisfy(
+                            h -> {
+                                assertThat(snap1BlobNames).contains(h.getLocalPath());
+                                assertThat(h.getKvFileHandle())
+                                        .isInstanceOf(PlaceholderKvFileHandler.class);
+                            });
+            assertThat(snap2Blobs)
+                    .anySatisfy(
+                            h -> {
+                                assertThat(snap1BlobNames).doesNotContain(h.getLocalPath());
+                                assertThat(h.getKvFileHandle())
+                                        .isNotInstanceOf(PlaceholderKvFileHandler.class);
+                            });
+
+            // Restore snapshot 1 and snapshot 2 into fresh directories and verify all data
+            Path restore1 = snapshotDownDir.resolve("blob-restore-1");
+            try (RocksDBKv restored = KvTestUtils.buildFromSnapshotHandle(handle1, restore1)) {
+                for (Map.Entry<String, byte[]> entry : expectedSnapshot1.entrySet()) {
+                    assertThat(restored.get(entry.getKey().getBytes(StandardCharsets.UTF_8)))
+                            .isEqualTo(entry.getValue());
+                }
+                assertThat(restored.get("blob-key-6".getBytes(StandardCharsets.UTF_8))).isNull();
+            }
+
+            Path restore2 = snapshotDownDir.resolve("blob-restore-2");
+            try (RocksDBKv restored = KvTestUtils.buildFromSnapshotHandle(handle2, restore2)) {
+                for (Map.Entry<String, byte[]> entry : expectedSnapshot2.entrySet()) {
+                    assertThat(restored.get(entry.getKey().getBytes(StandardCharsets.UTF_8)))
+                            .isEqualTo(entry.getValue());
+                }
+            }
+
+            // Overwrite & delete keys from snapshot 1 and force compaction so Blob GC removes old
+            // blob files; snapshot 3 should drop obsolete blob references and sharedRegistry should
+            // clean up unreferenced remote .blob files when snapshots 1 and 2 expire.
+            Map<String, byte[]> expectedSnapshot3 = new HashMap<>(expectedSnapshot2);
+            for (int i = 0; i < 6; i++) {
+                String k = "blob-key-" + i;
+                rocksDB.delete(k.getBytes(StandardCharsets.UTF_8));
+                expectedSnapshot3.remove(k);
+            }
+            try (FlushOptions flushOptions = new FlushOptions().setWaitForFlush(true)) {
+                rocksDB.flush(flushOptions);
+            }
+            rocksDB.compactRange();
+
+            SnapshotLocation loc3 =
+                    new SnapshotLocation(
+                            LocalFileSystem.getSharedInstance(),
+                            FlussPaths.remoteKvSnapshotDir(testingTabletDir, 3L),
+                            snapshotShareDir,
+                            1024);
+            KvSnapshotHandle handle3 = snapshot(3L, incrementalSnapshot, loc3, closeableRegistry);
+            sharedRegistry.registerAll(handle3, 3L);
+            incrementalSnapshot.notifySnapshotComplete(3L);
+
+            Set<String> snap3BlobNames =
+                    handle3.getSharedKvFileHandles().stream()
+                            .map(KvFileHandleAndLocalPath::getLocalPath)
+                            .filter(
+                                    name ->
+                                            name.endsWith(
+                                                    RocksIncrementalSnapshot.BLOB_FILE_SUFFIX))
+                            .collect(Collectors.toSet());
+            List<KvFileHandleAndLocalPath> retiredSnap1Blobs =
+                    snap1Blobs.stream()
+                            .filter(h -> !snap3BlobNames.contains(h.getLocalPath()))
+                            .collect(Collectors.toList());
+            assertThat(retiredSnap1Blobs).isNotEmpty();
+
+            // Expire snapshots < 3; retired .blob files must be removed from shared storage
+            sharedRegistry.unregisterUnusedKvFile(3L);
+            for (KvFileHandleAndLocalPath retired : retiredSnap1Blobs) {
+                Path remoteFile =
+                        Paths.get(new FsPath(retired.getKvFileHandle().getFilePath()).getPath());
+                assertThat(Files.exists(remoteFile)).isFalse();
+            }
+
+            // Snapshot 3 still restores cleanly after retiring old .blob files
+            Path restore3 = snapshotDownDir.resolve("blob-restore-3");
+            try (RocksDBKv restored = KvTestUtils.buildFromSnapshotHandle(handle3, restore3)) {
+                for (Map.Entry<String, byte[]> entry : expectedSnapshot3.entrySet()) {
+                    assertThat(restored.get(entry.getKey().getBytes(StandardCharsets.UTF_8)))
+                            .isEqualTo(entry.getValue());
+                }
+                for (int i = 0; i < 6; i++) {
+                    assertThat(restored.get(("blob-key-" + i).getBytes(StandardCharsets.UTF_8)))
+                            .isNull();
+                }
+            }
+        }
+    }
+
+    private static byte[] filledBytes(int length, byte fill) {
+        byte[] bytes = new byte[length];
+        Arrays.fill(bytes, fill);
+        return bytes;
     }
 
     @Test

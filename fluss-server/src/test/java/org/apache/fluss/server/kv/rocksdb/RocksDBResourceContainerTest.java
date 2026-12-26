@@ -21,6 +21,7 @@ import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.server.exception.KvBuildingException;
 import org.apache.fluss.server.kv.KvManager;
 
@@ -631,6 +632,124 @@ class RocksDBResourceContainerTest {
         assertThat(blockCache.isOwningHandle()).isTrue();
         container.close();
         assertThat(blockCache.isOwningHandle()).isFalse();
+    }
+
+    @Test
+    void testBlobDBConfigurationDefaultsAndOverrides() throws Exception {
+        // Disabled by default
+        try (RocksDBResourceContainer defaultContainer = new RocksDBResourceContainer()) {
+            ColumnFamilyOptions columnOptions = defaultContainer.getColumnOptions();
+            assertThat(columnOptions.enableBlobFiles()).isFalse();
+        }
+
+        // Enabled with custom cluster options
+        Configuration clusterConf = new Configuration();
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED, true);
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE, MemorySize.parse("8kb"));
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE, MemorySize.parse("128mb"));
+        clusterConf.set(
+                ConfigOptions.KV_ROCKSDB_BLOB_COMPRESSION_TYPE,
+                ConfigOptions.KvCompressionType.ZSTD);
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_ENABLED, false);
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF, 0.5);
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD, 0.75);
+        clusterConf.set(
+                ConfigOptions.KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE, MemorySize.parse("4mb"));
+        clusterConf.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL, 1);
+
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer(clusterConf, null)) {
+            ColumnFamilyOptions columnOptions = container.getColumnOptions();
+            assertThat(columnOptions.enableBlobFiles()).isTrue();
+            assertThat(columnOptions.minBlobSize()).isEqualTo(8 * SizeUnit.KB);
+            assertThat(columnOptions.blobFileSize()).isEqualTo(128 * SizeUnit.MB);
+            assertThat(columnOptions.blobCompressionType())
+                    .isEqualTo(CompressionType.ZSTD_COMPRESSION);
+            assertThat(columnOptions.enableBlobGarbageCollection()).isFalse();
+            assertThat(columnOptions.blobGarbageCollectionAgeCutoff()).isEqualTo(0.5);
+            assertThat(columnOptions.blobGarbageCollectionForceThreshold()).isEqualTo(0.75);
+            assertThat(columnOptions.blobCompactionReadaheadSize()).isEqualTo(4 * SizeUnit.MB);
+            assertThat(columnOptions.blobFileStartingLevel()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testBlobDBConfigurationValidation() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE, MemorySize.ZERO);
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE.key());
+        conf.removeConfig(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE);
+
+        for (double invalid : new double[] {-0.01, 1.01, Double.NaN, Double.POSITIVE_INFINITY}) {
+            conf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF, invalid);
+            assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF.key());
+            conf.removeConfig(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF);
+
+            conf.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD, invalid);
+            assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD.key());
+            conf.removeConfig(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD);
+        }
+
+        conf.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL, -1);
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL.key());
+    }
+
+    @Test
+    void testMergeTableBlobConfigOverridesClusterDefaults() throws Exception {
+        Configuration serverConf = new Configuration();
+        serverConf.set(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED, false);
+        serverConf.set(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE, MemorySize.parse("4kb"));
+        serverConf.set(
+                ConfigOptions.KV_ROCKSDB_BLOB_COMPRESSION_TYPE,
+                ConfigOptions.KvCompressionType.LZ4);
+
+        // No table overrides -> returns exact same serverConf instance
+        TableConfig emptyTableConfig = new TableConfig(new Configuration());
+        assertThat(RocksDBResourceContainer.mergeTableBlobConfig(serverConf, emptyTableConfig))
+                .isSameAs(serverConf);
+
+        // Table enables BlobDB and overrides min-size & force-threshold while inheriting others
+        Configuration tableProps = new Configuration();
+        tableProps.set(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED, true);
+        tableProps.set(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_MIN_SIZE, MemorySize.parse("16kb"));
+        tableProps.set(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD, 0.5);
+        Configuration merged =
+                RocksDBResourceContainer.mergeTableBlobConfig(
+                        serverConf, new TableConfig(tableProps));
+
+        // Server config must remain unmutated
+        assertThat(serverConf.get(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED)).isFalse();
+        assertThat(serverConf.get(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE))
+                .isEqualTo(MemorySize.parse("4kb"));
+
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer(merged, null)) {
+            ColumnFamilyOptions cf = container.getColumnOptions();
+            assertThat(cf.enableBlobFiles()).isTrue();
+            assertThat(cf.minBlobSize()).isEqualTo(16 * SizeUnit.KB);
+            assertThat(cf.blobCompressionType()).isEqualTo(CompressionType.LZ4_COMPRESSION);
+            assertThat(cf.enableBlobGarbageCollection()).isTrue();
+            assertThat(cf.blobGarbageCollectionAgeCutoff()).isEqualTo(0.25);
+            assertThat(cf.blobGarbageCollectionForceThreshold()).isEqualTo(0.5);
+        }
+
+        // Table can also disable BlobDB when cluster default is enabled
+        serverConf.set(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED, true);
+        Configuration disableProps = new Configuration();
+        disableProps.set(ConfigOptions.TABLE_KV_ROCKSDB_BLOB_ENABLED, false);
+        Configuration disabledMerged =
+                RocksDBResourceContainer.mergeTableBlobConfig(
+                        serverConf, new TableConfig(disableProps));
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(disabledMerged, null)) {
+            assertThat(container.getColumnOptions().enableBlobFiles()).isFalse();
+        }
     }
 
     private RocksDBKv buildRocksDBKvWithSharedCache(File directory, Cache sharedCache)

@@ -22,6 +22,7 @@ import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.ReadableConfig;
+import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
@@ -230,6 +231,58 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return container;
     }
 
+    /**
+     * Merges table-level RocksDB BlobDB overrides on top of the server configuration. Returns
+     * {@code serverConf} directly when the table specifies no BlobDB overrides.
+     */
+    public static Configuration mergeTableBlobConfig(
+            Configuration serverConf, TableConfig tableConfig) {
+        if (!tableConfig.getRocksDBBlobEnabled().isPresent()
+                && !tableConfig.getRocksDBBlobMinSize().isPresent()
+                && !tableConfig.getRocksDBBlobFileSize().isPresent()
+                && !tableConfig.getRocksDBBlobCompressionType().isPresent()
+                && !tableConfig.getRocksDBBlobGcEnabled().isPresent()
+                && !tableConfig.getRocksDBBlobGcAgeCutoff().isPresent()
+                && !tableConfig.getRocksDBBlobGcForceThreshold().isPresent()
+                && !tableConfig.getRocksDBBlobCompactionReadaheadSize().isPresent()
+                && !tableConfig.getRocksDBBlobFileStartingLevel().isPresent()) {
+            return serverConf;
+        }
+        Configuration merged = new Configuration(serverConf);
+        tableConfig
+                .getRocksDBBlobEnabled()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED, v));
+        tableConfig
+                .getRocksDBBlobMinSize()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE, v));
+        tableConfig
+                .getRocksDBBlobFileSize()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE, v));
+        tableConfig
+                .getRocksDBBlobCompressionType()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_COMPRESSION_TYPE, v));
+        tableConfig
+                .getRocksDBBlobGcEnabled()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_ENABLED, v));
+        tableConfig
+                .getRocksDBBlobGcAgeCutoff()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF, v));
+        tableConfig
+                .getRocksDBBlobGcForceThreshold()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD, v));
+        tableConfig
+                .getRocksDBBlobCompactionReadaheadSize()
+                .ifPresent(
+                        v ->
+                                merged.set(
+                                        ConfigOptions.KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE,
+                                        v));
+        tableConfig
+                .getRocksDBBlobFileStartingLevel()
+                .ifPresent(v -> merged.set(ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL, v));
+        return merged;
+    }
+
     /** Validates metadata options before allocating RocksDB resources. */
     public static void validateConfiguration(ReadableConfig configuration) {
         boolean managedMemoryEnabled =
@@ -260,6 +313,40 @@ public class RocksDBResourceContainer implements AutoCloseable {
                     "%s must be positive when partitioning is enabled.",
                     ConfigOptions.KV_METADATA_BLOCK_SIZE.key());
         }
+        checkArgument(
+                configuration.get(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE).getBytes() >= 0,
+                "%s must be non-negative.",
+                ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE.key());
+        checkArgument(
+                configuration.get(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE).getBytes() > 0,
+                "%s must be positive.",
+                ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE.key());
+        double blobGcAgeCutoff = configuration.get(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF);
+        checkArgument(
+                Double.isFinite(blobGcAgeCutoff)
+                        && blobGcAgeCutoff >= 0.0
+                        && blobGcAgeCutoff <= 1.0,
+                "%s must be finite and in [0.0, 1.0].",
+                ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF.key());
+        double blobGcForceThreshold =
+                configuration.get(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD);
+        checkArgument(
+                Double.isFinite(blobGcForceThreshold)
+                        && blobGcForceThreshold >= 0.0
+                        && blobGcForceThreshold <= 1.0,
+                "%s must be finite and in [0.0, 1.0].",
+                ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD.key());
+        checkArgument(
+                configuration
+                                .get(ConfigOptions.KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE)
+                                .getBytes()
+                        >= 0,
+                "%s must be non-negative.",
+                ConfigOptions.KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE.key());
+        checkArgument(
+                configuration.get(ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL) >= 0,
+                "%s must be non-negative.",
+                ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL.key());
     }
 
     /** Returns whether RocksDB pins metadata for eligible L0 SST files. */
@@ -463,6 +550,29 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
         currentOptions.setMinWriteBufferNumberToMerge(
                 internalGetOption(ConfigOptions.KV_MIN_WRITE_BUFFER_NUMBER_TO_MERGE));
+
+        boolean enableBlobFiles = internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_ENABLED);
+        currentOptions.setEnableBlobFiles(enableBlobFiles);
+        if (enableBlobFiles) {
+            currentOptions.setMinBlobSize(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_MIN_SIZE).getBytes());
+            currentOptions.setBlobFileSize(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_FILE_SIZE).getBytes());
+            currentOptions.setBlobCompressionType(
+                    toRocksDbCompressionType(
+                            internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_COMPRESSION_TYPE)));
+            currentOptions.setEnableBlobGarbageCollection(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_GC_ENABLED));
+            currentOptions.setBlobGarbageCollectionAgeCutoff(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_GC_AGE_CUTOFF));
+            currentOptions.setBlobGarbageCollectionForceThreshold(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_GC_FORCE_THRESHOLD));
+            currentOptions.setBlobCompactionReadaheadSize(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_COMPACTION_READAHEAD_SIZE)
+                            .getBytes());
+            currentOptions.setBlobFileStartingLevel(
+                    internalGetOption(ConfigOptions.KV_ROCKSDB_BLOB_FILE_STARTING_LEVEL));
+        }
 
         TableFormatConfig tableFormatConfig = currentOptions.tableFormatConfig();
 

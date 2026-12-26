@@ -60,6 +60,17 @@ public class RocksIncrementalSnapshot implements AutoCloseable {
     /** File suffix of sstable files. */
     public static final String SST_FILE_SUFFIX = ".sst";
 
+    /** File suffix of RocksDB BlobDB files. */
+    public static final String BLOB_FILE_SUFFIX = ".blob";
+
+    /**
+     * Returns whether the given RocksDB checkpoint file is immutable and should be shared across
+     * incremental snapshots.
+     */
+    static boolean isSharedRocksDBFile(String fileName) {
+        return fileName.endsWith(SST_FILE_SUFFIX) || fileName.endsWith(BLOB_FILE_SUFFIX);
+    }
+
     /** RocksDB instance from the backend. */
     @Nonnull protected RocksDB db;
 
@@ -307,7 +318,7 @@ public class RocksIncrementalSnapshot implements AutoCloseable {
                 List<Path> miscFilePaths) {
             for (Path filePath : files) {
                 final String fileName = filePath.getFileName().toString();
-                if (fileName.endsWith(SST_FILE_SUFFIX)) {
+                if (isSharedRocksDBFile(fileName)) {
                     Optional<KvFileHandle> uploaded = previousSnapshot.getUploaded(fileName);
                     if (uploaded.isPresent()) {
                         sstFiles.add(KvFileHandleAndLocalPath.of(uploaded.get(), fileName));
