@@ -17,19 +17,18 @@
  * under the License.
  */
 
+#include <arrow/c/bridge.h>
+
+#include <exception>
+#include <type_traits>
+
 #include "ffi_converter.hpp"
 #include "fluss.hpp"
 #include "lib.rs.h"
 #include "rust/cxx.h"
 #include "type_lowering.hpp"
-#include <arrow/c/bridge.h>
-#include <exception>
 
 namespace fluss {
-
-static PartitionInfo to_partition_info(const ffi::FfiPartitionInfo& pi) {
-    return PartitionInfo{pi.partition_id, std::string(pi.partition_name), pi.bucket_count};
-}
 
 Admin::Admin() noexcept = default;
 
@@ -80,6 +79,15 @@ Result Admin::DropTable(const TablePath& table_path, bool ignore_if_not_exists) 
 }
 
 Result Admin::GetTableInfo(const TablePath& table_path, TableInfo& out) {
+    TableInfoWithRemoteDataDir info;
+    auto result = GetTableInfo(table_path, info);
+    if (result.Ok()) {
+        out = std::move(info);
+    }
+    return result;
+}
+
+Result Admin::GetTableInfo(const TablePath& table_path, TableInfoWithRemoteDataDir& out) {
     if (!Available()) {
         return utils::make_client_error("Admin not available");
     }
@@ -167,55 +175,61 @@ Result Admin::ListPartitionOffsets(const TablePath& table_path, const std::strin
     return DoListOffsets(table_path, bucket_ids, offset_spec, out, &partition_name);
 }
 
-Result Admin::ListPartitionInfos(const TablePath& table_path, std::vector<PartitionInfo>& out) {
-    if (!Available()) {
+template <typename Info>
+static Result list_partition_infos(
+    ffi::Admin* admin, const TablePath& table_path,
+    const std::unordered_map<std::string, std::string>* partition_spec, std::vector<Info>& out) {
+    if (admin == nullptr) {
         return utils::make_client_error("Admin not available");
     }
 
     auto ffi_path = utils::to_ffi_table_path(table_path);
-    auto ffi_result = admin_->list_partition_infos(ffi_path);
-
-    auto result = utils::from_ffi_result(ffi_result.result);
+    auto response = [&] {
+        if (partition_spec == nullptr) {
+            return admin->list_partition_infos(ffi_path);
+        }
+        rust::Vec<ffi::FfiPartitionKeyValue> spec;
+        for (const auto& [key, value] : *partition_spec) {
+            spec.push_back({rust::String(key), rust::String(value)});
+        }
+        return admin->list_partition_infos_with_spec(ffi_path, std::move(spec));
+    }();
+    auto result = utils::from_ffi_result(response.result);
     if (result.Ok()) {
         out.clear();
-        out.reserve(ffi_result.partition_infos.size());
-        for (const auto& pi : ffi_result.partition_infos) {
-            out.push_back(to_partition_info(pi));
+        out.reserve(response.partition_infos.size());
+        for (const auto& pi : response.partition_infos) {
+            PartitionInfo info{pi.partition_id, std::string(pi.partition_name), pi.bucket_count};
+            if constexpr (std::is_same_v<Info, PartitionInfoWithRemoteDataDir>) {
+                out.push_back(
+                    {std::move(info), utils::from_ffi_optional_string(pi.remote_data_dir)});
+            } else {
+                out.push_back(std::move(info));
+            }
         }
     }
-
     return result;
+}
+
+Result Admin::ListPartitionInfos(const TablePath& table_path, std::vector<PartitionInfo>& out) {
+    return list_partition_infos(admin_, table_path, nullptr, out);
 }
 
 Result Admin::ListPartitionInfos(const TablePath& table_path,
                                  const std::unordered_map<std::string, std::string>& partition_spec,
                                  std::vector<PartitionInfo>& out) {
-    if (!Available()) {
-        return utils::make_client_error("Admin not available");
-    }
+    return list_partition_infos(admin_, table_path, &partition_spec, out);
+}
 
-    auto ffi_path = utils::to_ffi_table_path(table_path);
+Result Admin::ListPartitionInfos(const TablePath& table_path,
+                                 std::vector<PartitionInfoWithRemoteDataDir>& out) {
+    return list_partition_infos(admin_, table_path, nullptr, out);
+}
 
-    rust::Vec<ffi::FfiPartitionKeyValue> rust_spec;
-    for (const auto& [key, value] : partition_spec) {
-        ffi::FfiPartitionKeyValue kv;
-        kv.key = rust::String(key);
-        kv.value = rust::String(value);
-        rust_spec.push_back(std::move(kv));
-    }
-
-    auto ffi_result = admin_->list_partition_infos_with_spec(ffi_path, std::move(rust_spec));
-
-    auto result = utils::from_ffi_result(ffi_result.result);
-    if (result.Ok()) {
-        out.clear();
-        out.reserve(ffi_result.partition_infos.size());
-        for (const auto& pi : ffi_result.partition_infos) {
-            out.push_back(to_partition_info(pi));
-        }
-    }
-
-    return result;
+Result Admin::ListPartitionInfos(const TablePath& table_path,
+                                 const std::unordered_map<std::string, std::string>& partition_spec,
+                                 std::vector<PartitionInfoWithRemoteDataDir>& out) {
+    return list_partition_infos(admin_, table_path, &partition_spec, out);
 }
 
 Result Admin::CreatePartition(const TablePath& table_path,

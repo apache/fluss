@@ -33,6 +33,15 @@ bazel build //...
 `ci.sh` defaults to optimized builds via `-c opt` (override with `BAZEL_BUILD_FLAGS` if needed).
 See [ci.sh](ci.sh) for the CI build sequence.
 
+## Remote data directories
+
+`table.GetTableInfoWithRemoteDataDir().remote_data_dir` returns the directory
+assigned to the table. For Admin queries, use `TableInfoWithRemoteDataDir` as
+the output of `GetTableInfo`, or `std::vector<PartitionInfoWithRemoteDataDir>`
+as the output of `ListPartitionInfos` (with or without a partition filter).
+Read each partition's own `remote_data_dir`: it can differ from the table's.
+If the server does not report a directory, the field is `std::nullopt`.
+
 ## Log filter pushdown
 
 `TableScan::Filter()` pushes a predicate to Arrow log scans for server-side

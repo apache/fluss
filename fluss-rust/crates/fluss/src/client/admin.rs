@@ -318,7 +318,7 @@ impl FlussAdmin {
             created_time,
             modified_time,
             bucket_count_epoch,
-            ..
+            remote_data_dir,
         } = response;
         let table_descriptor = parse_table_descriptor(&table_json)?;
         Ok(TableInfo::of(
@@ -329,7 +329,8 @@ impl FlussAdmin {
             created_time,
             modified_time,
         )
-        .with_bucket_count_epoch(bucket_count_epoch.unwrap_or(0)))
+        .with_bucket_count_epoch(bucket_count_epoch.unwrap_or(0))
+        .with_remote_data_dir(remote_data_dir))
     }
 
     /// List all tables in the given database
