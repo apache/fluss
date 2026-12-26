@@ -50,9 +50,11 @@ import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.ProjectionPushdownCache;
 import org.apache.fluss.row.BinaryRow;
+import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.entity.PutIndexResultForBucket;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
+import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.coordinator.LakeCatalogDynamicLoader;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.entity.NotifyKvSnapshotOffsetData;
@@ -81,6 +83,7 @@ import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.testutils.DataTestUtils;
+import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.ByteArraySlice;
@@ -135,6 +138,8 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
 import static org.apache.fluss.record.TestData.DATA2;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
+import static org.apache.fluss.record.TestData.DATA3_KEY_TYPE;
+import static org.apache.fluss.record.TestData.DATA3_SCHEMA_PK_AUTO_INC;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
@@ -1668,6 +1673,55 @@ final class ReplicaTest extends ReplicaTestBase {
         verifyGetKeyValues(kvTablet, expectedKeyValues);
     }
 
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3, 4})
+    void testAutoIncrementIdsRemainUniqueAfterSnapshotRecovery(
+            int lastKeyBeforeRecovery, @TempDir File snapshotDir) throws Exception {
+        TablePath path = new TestTableNames().tablePath("test_db", "auto_inc_recovery");
+        long tableId =
+                registerTableInZkClient(
+                        path,
+                        DATA3_SCHEMA_PK_AUTO_INC,
+                        150005L,
+                        Collections.singletonList("a"),
+                        Collections.singletonMap(
+                                ConfigOptions.TABLE_AUTO_INCREMENT_CACHE_SIZE.key(), "2"));
+        TableBucket bucket = new TableBucket(tableId, 0);
+        TestSnapshotContext context = new TestSnapshotContext(snapshotDir.getPath());
+        TableInfo tableInfo = TabletManagerBase.getTableInfo(zkClient, path);
+        Replica replica = makeReplica(PhysicalTablePath.of(path), bucket, true, context, tableInfo);
+        makeLeaderReplica(replica, path, bucket, INITIAL_LEADER_EPOCH);
+
+        // The snapshot has one unused ID in the first segment [1, 2].
+        putAutoIncrementKey(replica, 1);
+        context.scheduledExecutorService.triggerAllNonPeriodicTasks();
+        CompletedSnapshot snapshot =
+                context.testKvSnapshotStore.waitUntilSnapshotComplete(bucket, 0);
+        assertThat(snapshot.getLogOffset()).isEqualTo(1);
+
+        // Replay up to the end of the first segment, partway through the next, or its end.
+        for (int key = 2; key <= lastKeyBeforeRecovery; key++) {
+            putAutoIncrementKey(replica, key);
+        }
+        waitUntil(
+                () -> replica.getLogHighWatermark() == lastKeyBeforeRecovery,
+                Duration.ofSeconds(10),
+                "Waiting for WAL writes to commit");
+        makeLeaderReplica(replica, path, bucket, INITIAL_LEADER_EPOCH + 1);
+
+        // Write past the next segment boundary to expose any overlap with the counter.
+        for (int key = lastKeyBeforeRecovery + 1; key <= 7; key++) {
+            putAutoIncrementKey(replica, key);
+        }
+        ValueDecoder decoder =
+                new ValueDecoder(
+                        replica.getSchemaGetter(), tableInfo.getTableConfig().getKvFormat());
+        assertThat(replica.getKvTablet().limitScan(7))
+                .extracting(value -> decoder.decodeValue(value.toByteArray()).row.getLong(2))
+                .as("Auto-increment IDs after snapshot recovery")
+                .containsExactlyInAnyOrder(1L, 2L, 3L, 4L, 5L, 6L, 7L);
+    }
+
     @Test
     void testRestore(@TempDir Path snapshotKvTabletDirPath) throws Exception {
         TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
@@ -1958,6 +2012,13 @@ final class ReplicaTest extends ReplicaTestBase {
                 values,
                 LogFormat.ARROW,
                 DEFAULT_COMPRESSION);
+    }
+
+    private void putAutoIncrementKey(Replica replica, int key) throws Exception {
+        putRecordsToLeader(
+                replica,
+                genKvRecordBatch(DEFAULT_SCHEMA_ID, DATA3_KEY_TYPE, new Object[] {key}),
+                new int[] {0});
     }
 
     private LogAppendInfo putRecordsToLeader(
