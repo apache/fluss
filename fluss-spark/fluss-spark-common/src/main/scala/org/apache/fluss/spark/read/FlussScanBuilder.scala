@@ -23,8 +23,9 @@ import org.apache.fluss.predicate.{Predicate => FlussPredicate}
 import org.apache.fluss.spark.read.lake.FlussLakeUtils
 import org.apache.fluss.spark.utils.{SparkPartitionPredicate, SparkPredicateConverter}
 
+import org.apache.spark.sql.connector.expressions.aggregate.{Aggregation, CountStar}
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownLimit, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
+import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownAggregates, SupportsPushDownLimit, SupportsPushDownRequiredColumns, SupportsPushDownV2Filters}
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
@@ -129,6 +130,35 @@ trait FlussSupportsPushDownV2Filters extends FlussSupportsPushDownPartitionFilte
   }
 }
 
+/** Answers a global `COUNT(*)` from the table row count instead of scanning the table. */
+trait FlussSupportsPushDownAggregates
+  extends FlussSupportsPushDownV2Filters
+  with SupportsPushDownAggregates {
+
+  def options: CaseInsensitiveStringMap
+
+  private var pushedRowCount: Option[Long] = None
+
+  override def pushAggregation(aggregation: Aggregation): Boolean = {
+    val isGlobalCountStar = aggregation.groupByExpressions().isEmpty &&
+      (aggregation.aggregateExpressions() match {
+        case Array(_: CountStar) => true
+        case _ => false
+      })
+    // The row count covers the whole table, so it cannot answer a count under a pushed predicate.
+    if (isGlobalCountStar && partitionPredicate.isEmpty && pushedPredicate.isEmpty) {
+      pushedRowCount = FlussTableStats.exactRowCount(tableInfo, options, flussConfig)
+    }
+    pushedRowCount.isDefined
+  }
+
+  /** Builds the scan that reads the table, used unless a `COUNT(*)` was pushed down. */
+  protected def buildTableScan(): Scan
+
+  override def build(): Scan =
+    pushedRowCount.map(FlussCountScan(tablePath, _)).getOrElse(buildTableScan())
+}
+
 /**
  * Fluss Append (log-table) Scan Builder. The concrete [[AppendPlanner]] is materialized in
  * [[build]] once pushdown/prune state is settled. The planner probes the readable lake snapshot
@@ -138,11 +168,11 @@ trait FlussSupportsPushDownV2Filters extends FlussSupportsPushDownPartitionFilte
 class FlussAppendScanBuilder(
     val tablePath: TablePath,
     val tableInfo: TableInfo,
-    options: CaseInsensitiveStringMap,
+    val options: CaseInsensitiveStringMap,
     val flussConfig: FlussConfiguration)
-  extends FlussSupportsPushDownV2Filters {
+  extends FlussSupportsPushDownAggregates {
 
-  override def build(): Scan = {
+  override protected def buildTableScan(): Scan = {
     val projection = FlussScanBuilder.projectionOf(tableInfo, requiredSchema)
     val planner = new AppendPlanner(
       tablePath,
@@ -174,11 +204,11 @@ class FlussAppendScanBuilder(
 class FlussUpsertScanBuilder(
     val tablePath: TablePath,
     val tableInfo: TableInfo,
-    options: CaseInsensitiveStringMap,
+    val options: CaseInsensitiveStringMap,
     val flussConfig: FlussConfiguration)
-  extends FlussSupportsPushDownV2Filters {
+  extends FlussSupportsPushDownAggregates {
 
-  override def build(): Scan = {
+  override protected def buildTableScan(): Scan = {
     val projection = FlussScanBuilder.projectionOf(tableInfo, requiredSchema)
     val planner = new UpsertPlanner(
       tablePath,
