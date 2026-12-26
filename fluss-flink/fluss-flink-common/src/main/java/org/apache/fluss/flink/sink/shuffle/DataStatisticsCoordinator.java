@@ -51,7 +51,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * <p>NOTE: This class is inspired from Iceberg project.
  */
 @Internal
-class DataStatisticsCoordinator implements OperatorCoordinator {
+class DataStatisticsCoordinator<K> implements OperatorCoordinator {
     private static final Logger LOG = LoggerFactory.getLogger(DataStatisticsCoordinator.class);
 
     private final String operatorName;
@@ -59,12 +59,15 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
     private final ExecutorService coordinatorExecutor;
     private final SubtaskGateways subtaskGateways;
     private final CoordinatorExecutorThreadFactory coordinatorThreadFactory;
-    private final TypeSerializer<DataStatistics> statisticsSerializer;
+    private final TypeSerializer<DataStatistics<K>> statisticsSerializer;
 
     private transient boolean started;
-    private transient AggregatedStatisticsTracker aggregatedStatisticsTracker;
+    private transient AggregatedStatisticsTracker<K> aggregatedStatisticsTracker;
 
-    DataStatisticsCoordinator(String operatorName, OperatorCoordinator.Context context) {
+    DataStatisticsCoordinator(
+            String operatorName,
+            OperatorCoordinator.Context context,
+            TypeSerializer<K> keySerializer) {
         this.operatorName = operatorName;
         this.context = context;
         this.coordinatorThreadFactory =
@@ -73,7 +76,7 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
                         context.getUserCodeClassloader());
         this.coordinatorExecutor = Executors.newSingleThreadExecutor(coordinatorThreadFactory);
         this.subtaskGateways = new SubtaskGateways(operatorName, context.currentParallelism());
-        this.statisticsSerializer = new DataStatisticsSerializer();
+        this.statisticsSerializer = new DataStatisticsSerializer<>(keySerializer);
     }
 
     @Override
@@ -81,9 +84,10 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
         LOG.debug("Starting data statistics coordinator: {}.", operatorName);
         this.started = true;
 
-        // statistics are restored already in resetToCheckpoint() before start() called
+        // Routing statistics are transient and rebuilt from new reports after recovery.
         this.aggregatedStatisticsTracker =
-                new AggregatedStatisticsTracker(operatorName, context.currentParallelism());
+                new AggregatedStatisticsTracker<>(
+                        operatorName, context.currentParallelism(), statisticsSerializer);
     }
 
     @Override
@@ -120,6 +124,13 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
 
     @Override
     public void notifyCheckpointComplete(long checkpointId) {}
+
+    @Override
+    public void notifyCheckpointAborted(long checkpointId) {
+        runInCoordinatorThread(
+                () -> aggregatedStatisticsTracker.abortCheckpoint(checkpointId),
+                "discarding statistics for aborted checkpoint " + checkpointId);
+    }
 
     @Override
     public void resetToCheckpoint(long checkpointId, byte[] checkpointData) {
@@ -221,7 +232,7 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
     }
 
     private void handleDataStatisticRequest(int subtask, StatisticsEvent event) {
-        DataStatistics maybeCompletedStatistics =
+        DataStatistics<K> maybeCompletedStatistics =
                 aggregatedStatisticsTracker.updateAndCheckCompletion(subtask, event);
         if (maybeCompletedStatistics != null) {
             if (maybeCompletedStatistics.isEmpty()) {
@@ -237,20 +248,16 @@ class DataStatisticsCoordinator implements OperatorCoordinator {
         }
     }
 
-    private void sendGlobalStatisticsToSubtasks(DataStatistics statistics, long checkpointId) {
+    private void sendGlobalStatisticsToSubtasks(DataStatistics<K> statistics, long checkpointId) {
         LOG.info(
-                "Broadcast latest global statistics from checkpoint {} to all subtasks with statistics {}",
+                "Broadcast latest global statistics from checkpoint {} with {} distinct keys",
                 checkpointId,
-                statistics);
-        // applyImmediately is set to false so that operator subtasks can
-        // apply the change at checkpoint boundary
+                statistics.result().size());
         StatisticsEvent statisticsEvent =
                 StatisticsEvent.createStatisticsEvent(
                         checkpointId, statistics, statisticsSerializer);
         for (int i = 0; i < context.currentParallelism(); ++i) {
-            // Ignore future return value for potential error (e.g. subtask down).
-            // Upon restart, subtasks send request to coordinator to refresh statistics
-            // if there is any difference
+            // A subtask that misses an update can use the next complete set of statistics.
             final int subtaskIndex = i;
             subtaskGateways
                     .getSubtaskGateway(subtaskIndex)

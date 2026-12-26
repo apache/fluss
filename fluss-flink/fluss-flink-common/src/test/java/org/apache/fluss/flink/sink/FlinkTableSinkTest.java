@@ -19,6 +19,7 @@ package org.apache.fluss.flink.sink;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.flink.sink.shuffle.DistributionMode;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -163,6 +164,8 @@ class FlinkTableSinkTest {
                 1, // numBucket
                 new ArrayList<>(),
                 DistributionMode.BUCKET,
+                StatisticsColumnsConfig.disabled(),
+                null, // rangeDistributionColumns
                 null, // producerId
                 enableRetract,
                 Arrays.asList(sequenceGroups));

@@ -23,35 +23,35 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
-/** Data statistics for a partition name and its frequency. */
+/** Traffic weights collected for shuffle keys. */
 @Internal
-public class DataStatistics {
+public class DataStatistics<K> {
 
-    private final Map<String, Long> partitionFrequency;
+    private final Map<K, Long> keyWeights;
 
     public DataStatistics() {
-        this.partitionFrequency = new HashMap<>();
+        this.keyWeights = new HashMap<>();
     }
 
-    DataStatistics(Map<String, Long> partitionFrequency) {
-        this.partitionFrequency = partitionFrequency;
+    DataStatistics(Map<K, Long> keyWeights) {
+        this.keyWeights = keyWeights;
     }
 
     public boolean isEmpty() {
-        return partitionFrequency.isEmpty();
+        return keyWeights.isEmpty();
     }
 
-    public void add(String partition, long value) {
-        partitionFrequency.merge(partition, value, Long::sum);
+    public void add(K key, long weight) {
+        keyWeights.merge(key, weight, Long::sum);
     }
 
-    public Map<String, Long> result() {
-        return partitionFrequency;
+    public Map<K, Long> result() {
+        return keyWeights;
     }
 
     @Override
     public String toString() {
-        return "DataStatistics{" + "partitionFrequency=" + partitionFrequency + '}';
+        return "DataStatistics{keyCount=" + keyWeights.size() + '}';
     }
 
     @Override
@@ -59,12 +59,12 @@ public class DataStatistics {
         if (!(o instanceof DataStatistics)) {
             return false;
         }
-        DataStatistics that = (DataStatistics) o;
-        return Objects.equals(partitionFrequency, that.partitionFrequency);
+        DataStatistics<?> that = (DataStatistics<?>) o;
+        return Objects.equals(keyWeights, that.keyWeights);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hashCode(partitionFrequency);
+        return Objects.hashCode(keyWeights);
     }
 }

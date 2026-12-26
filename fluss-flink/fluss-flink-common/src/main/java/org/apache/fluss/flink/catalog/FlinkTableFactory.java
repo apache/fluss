@@ -22,6 +22,7 @@ import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.StatisticsColumnsConfig;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.catalog.ParsedTableName.TableType;
@@ -268,6 +269,10 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                         tableOptions.get(FlinkConnectorOptions.BUCKET_NUMBER),
                         getBucketKeys(tableOptions),
                         distributionMode,
+                        distributionMode == DistributionMode.ADAPTIVE_RANGE
+                                ? toFlussTableConfig(tableOptions).getStatisticsColumns()
+                                : StatisticsColumnsConfig.disabled(),
+                        tableOptions.get(FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS),
                         tableOptions
                                 .getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID)
                                 .orElse(null),
@@ -327,6 +332,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.SINK_ENABLE_RETRACT,
                                 FlinkConnectorOptions.SINK_BUCKET_SHUFFLE,
                                 FlinkConnectorOptions.SINK_DISTRIBUTION_MODE,
+                                FlinkConnectorOptions.SINK_RANGE_DISTRIBUTION_COLUMNS,
                                 FlinkConnectorOptions.SINK_PRODUCER_ID,
                                 LookupOptions.MAX_RETRIES,
                                 LookupOptions.CACHE_TYPE,
