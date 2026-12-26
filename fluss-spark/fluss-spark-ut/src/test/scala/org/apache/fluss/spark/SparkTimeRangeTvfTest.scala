@@ -147,6 +147,9 @@ class SparkTimeRangeTvfTest extends FlussSparkTestBase {
 
       writer.upsert(row(6L, 16L, 106, "a6", P1)).get()
       writer.flush()
+      // Deleting the same key again leaves partition P2 with an empty final log batch.
+      writer.delete(deleteKey(2L, P2)).get()
+      writer.flush()
       val t6 = boundary()
       val t7 = boundary()
 
