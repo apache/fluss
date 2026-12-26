@@ -21,7 +21,10 @@ import org.apache.fluss.client.admin.ListOffsetsResult;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.admin.RegisterResult;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.flink.sink.state.WriterState;
 import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -33,6 +36,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -94,9 +99,10 @@ public class RecoveryOffsetManagerTest {
     }
 
     private static RecoveryOffsetManager createManager(
-            RecoveryTestAdmin admin, int subtaskIndex, int parallelism, TableInfo tableInfo) {
+            RecoveryTestAdmin admin, int subtask, int parallelism, TableInfo info) {
+        long timeout = ConfigOptions.CLIENT_REQUEST_TIMEOUT.defaultValue().toMillis();
         return new RecoveryOffsetManager(
-                admin, PRODUCER_ID, subtaskIndex, parallelism, 10L, 5000L, TABLE_PATH, tableInfo);
+                admin, PRODUCER_ID, subtask, parallelism, 10L, 5000L, timeout, TABLE_PATH, info);
     }
 
     private static PartitionInfo createPartitionInfo(long partitionId, String partitionName) {
@@ -561,6 +567,44 @@ public class RecoveryOffsetManagerTest {
 
     // ==================== Partitioned Table Tests ====================
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPartitionDroppedDuringOffsetLookup(boolean checkpoint) throws Exception {
+        TableBucket live = new TableBucket(TABLE_ID, 2L, 0);
+        Map<TableBucket, Long> baseline = new HashMap<>();
+        baseline.put(new TableBucket(TABLE_ID, 1L, 0), 50L);
+        baseline.put(live, 100L);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(Collections.singletonMap(live, 150L));
+        admin.setPartitions(
+                Arrays.asList(createPartitionInfo(1L, "p1"), createPartitionInfo(2L, "p2")));
+        admin.dropPartitionFailure =
+                checkpoint
+                        ? new UnknownTableOrBucketException("p1")
+                        : new PartitionNotExistException("p1");
+        admin.setInitialOffsetsForRegistration(baseline);
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, true));
+        WriterState state = WriterState.complete(TABLE_ID, baseline);
+        RecoveryOffsetManager.RecoveryDecision decision =
+                manager.determineRecoveryStrategy(
+                        checkpoint ? Collections.singletonList(state) : null);
+        assertThat(decision.getRecoveryOffsets()).isEqualTo(Collections.singletonMap(live, 100L));
+        assertThat(decision.getUndoOffsets()).containsOnlyKeys(live);
+    }
+
+    @Test
+    void testMissingPartitionErrorForLivePartitionFailsRecovery() {
+        Map<TableBucket, Long> baseline =
+                Collections.singletonMap(new TableBucket(TABLE_ID, 1L, 0), 50L);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(baseline);
+        admin.setPartitions(Collections.singletonList(createPartitionInfo(1L, "p1")));
+        admin.setListOffsetsFailure(new PartitionNotExistException("p1"));
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, true));
+        WriterState state = WriterState.complete(TABLE_ID, baseline);
+        assertThatThrownBy(
+                        () -> manager.determineRecoveryStrategy(Collections.singletonList(state)))
+                .hasRootCauseInstanceOf(PartitionNotExistException.class);
+    }
+
     @Test
     void testPartitionedRecoveryRetainsOffsetsForLivePartitions() throws Exception {
         // Setup: partitioned table with 2 partitions
@@ -831,9 +875,7 @@ public class RecoveryOffsetManagerTest {
                         createPartitionInfoWithBucketCount(newPartitionId, "new", newBucketCount)));
         // Table-level bucket count is 4 (post-ALTER). Old partition must be enumerated at 2.
         TableInfo tableInfo = createTableInfo(4, true);
-        RecoveryOffsetManager manager =
-                new RecoveryOffsetManager(
-                        admin, PRODUCER_ID, 0, 1, 10L, 5000L, TABLE_PATH, tableInfo);
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, tableInfo);
 
         Map<TableBucket, Long> chkOffsets = new HashMap<>();
         for (Map.Entry<TableBucket, Long> e : currentOffsets.entrySet()) {
@@ -888,9 +930,7 @@ public class RecoveryOffsetManagerTest {
                         createPartitionInfoWithBucketCount(newPartitionId, "new", newBucketCount)));
         admin.setInitialOffsetsForRegistration(currentOffsets);
         TableInfo tableInfo = createTableInfo(4, true);
-        RecoveryOffsetManager manager =
-                new RecoveryOffsetManager(
-                        admin, PRODUCER_ID, 0, 1, 10L, 5000L, TABLE_PATH, tableInfo);
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, tableInfo);
 
         // null recoveredState triggers producer-offset recovery on Task0, which internally calls
         // fetchAllBucketOffsets to build the registration map.
@@ -931,6 +971,7 @@ public class RecoveryOffsetManagerTest {
      * </ul>
      */
     private static class RecoveryTestAdmin extends TestAdminAdapter {
+        private RuntimeException dropPartitionFailure;
         private final Map<TableBucket, Long> currentOffsets;
         private List<PartitionInfo> partitions = new ArrayList<>();
 
@@ -1001,6 +1042,11 @@ public class RecoveryOffsetManagerTest {
                 OffsetSpec offsetSpec) {
             if (listOffsetsFailure != null) {
                 return createFailedListOffsetsResult(buckets, listOffsetsFailure);
+            }
+            if (dropPartitionFailure != null && partitionName.equals("p1")) {
+                partitions = new ArrayList<>(partitions);
+                partitions.removeIf(info -> info.getPartitionName().equals(partitionName));
+                return createFailedListOffsetsResult(buckets, dropPartitionFailure);
             }
             Long partitionId = findPartitionId(partitionName);
             return createListOffsetsResult(partitionId, buckets);

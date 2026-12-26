@@ -21,6 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.adapter.RuntimeContextAdapter;
 import org.apache.fluss.flink.sink.state.WriterState;
@@ -328,6 +329,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
                         parallelism,
                         producerOffsetsPollIntervalMs,
                         maxPollTimeoutMs,
+                        flussConfig.get(ConfigOptions.CLIENT_REQUEST_TIMEOUT).toMillis(),
                         tablePath,
                         tableInfo);
 
@@ -353,7 +355,7 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
 
             // Recovery writes are durable before their offsets become the next checkpoint baseline.
             // Idle buckets must not keep depending on history that was already compensated.
-            recoveryOffsets.putAll(performUndoRecovery(undoOffsets));
+            recoveryOffsets.putAll(performUndoRecovery(undoOffsets, offsetManager));
         } else {
             LOG.info("No undo recovery needed for subtask {}", subtaskIndex);
         }
@@ -379,7 +381,9 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
      */
     private void initializeFlussConnection() {
         if (connection == null) {
-            connection = ConnectionFactory.createConnection(flussConfig);
+            Configuration recoveryConfig = new Configuration(flussConfig);
+            recoveryConfig.set(ConfigOptions.CLIENT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED, false);
+            connection = ConnectionFactory.createConnection(recoveryConfig);
             LOG.debug("Created Fluss connection for table {}", tablePath);
         }
     }
@@ -394,9 +398,11 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
      * inverse operations to restore the bucket state.
      *
      * @param undoOffsets the bucket undo offsets containing checkpoint offset and log end offset
+     * @param offsetManager supplies fresh partition IDs during recovery
      * @throws Exception if recovery fails
      */
-    private Map<TableBucket, Long> performUndoRecovery(Map<TableBucket, UndoOffsets> undoOffsets)
+    private Map<TableBucket, Long> performUndoRecovery(
+            Map<TableBucket, UndoOffsets> undoOffsets, RecoveryOffsetManager offsetManager)
             throws Exception {
         LOG.info(
                 "Performing undo recovery for {} buckets on subtask {}/{}",
@@ -409,7 +415,10 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         // so no additional listOffset call is needed
         UndoRecoveryManager recoveryManager =
                 new UndoRecoveryManager(
-                        table, targetColumnIndexes, Paths.get(flussConfig.get(CLIENT_IO_TMP_DIR)));
+                        table,
+                        targetColumnIndexes,
+                        Paths.get(flussConfig.get(CLIENT_IO_TMP_DIR)),
+                        offsetManager::fetchLivePartitionIds);
         Map<TableBucket, Long> recoveredOffsets =
                 recoveryManager.performUndoRecovery(undoOffsets, subtaskIndex, parallelism);
 

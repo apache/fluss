@@ -22,12 +22,17 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.LogScannerImpl;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.ByteArrayWrapper;
 import org.apache.fluss.utils.ExceptionUtils;
+import org.apache.fluss.utils.function.ThrowingSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import javax.annotation.Nullable;
 
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -38,8 +43,11 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeoutException;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_IO_TMP_DIR;
 
@@ -82,25 +90,28 @@ public class UndoRecoveryExecutor {
 
     // Configurable timeout parameter
     private final long maxTotalWaitTimeMs;
+    @Nullable private final ThrowingSupplier<Set<Long>, Exception> livePartitionIdsSupplier;
 
-    public UndoRecoveryExecutor(
-            LogScanner scanner, UpsertWriter writer, UndoComputer undoComputer) {
-        this(scanner, writer, undoComputer, DEFAULT_MAX_TOTAL_WAIT_TIME_MS);
-    }
-
-    /**
-     * Creates an executor with custom timeout configuration (for testing).
-     *
-     * @param scanner the log scanner
-     * @param writer the upsert writer
-     * @param undoComputer the undo computer
-     * @param maxTotalWaitTimeMs maximum total wait time before failing
-     */
-    public UndoRecoveryExecutor(
+    UndoRecoveryExecutor(
             LogScanner scanner,
             UpsertWriter writer,
             UndoComputer undoComputer,
-            long maxTotalWaitTimeMs) {
+            @Nullable ThrowingSupplier<Set<Long>, Exception> livePartitionIdsSupplier) {
+        this(
+                scanner,
+                writer,
+                undoComputer,
+                DEFAULT_MAX_TOTAL_WAIT_TIME_MS,
+                livePartitionIdsSupplier);
+    }
+
+    UndoRecoveryExecutor(
+            LogScanner scanner,
+            UpsertWriter writer,
+            UndoComputer undoComputer,
+            long maxTotalWaitTimeMs,
+            @Nullable ThrowingSupplier<Set<Long>, Exception> livePartitionIdsSupplier) {
+        this.livePartitionIdsSupplier = livePartitionIdsSupplier;
         this.scanner = scanner;
         this.writer = writer;
         this.undoComputer = undoComputer;
@@ -134,14 +145,15 @@ public class UndoRecoveryExecutor {
 
         LOG.debug("Executing undo recovery for {} bucket(s)", toRecover.size());
 
-        WriteResults writeResults = new WriteResults(recoveredOffsets);
+        RecoveryState state = new RecoveryState(recoveredOffsets);
         try (UndoRecoveryDeduplicationStore deduplicationStore =
                 new UndoRecoveryDeduplicationStore(temporaryRoot)) {
-            readChangelogAndExecute(toRecover, deduplicationStore, writeResults);
-            writeResults.checkAsyncException();
+            readChangelogAndExecute(toRecover, deduplicationStore, state);
+            state.checkAsyncException();
             writer.flush();
-            writeResults.awaitCallbacks();
-            writeResults.checkAsyncException();
+            state.awaitCallbacks();
+            state.checkAsyncException();
+            recoveredOffsets.keySet().removeIf(state::isDeleted);
         }
 
         return recoveredOffsets;
@@ -178,21 +190,34 @@ public class UndoRecoveryExecutor {
     private void readChangelogAndExecute(
             List<BucketRecoveryContext> contexts,
             UndoRecoveryDeduplicationStore deduplicationStore,
-            WriteResults writeResults)
+            RecoveryState state)
             throws Exception {
         long startTimeMs = System.currentTimeMillis();
         long lastProgressLogTime = System.currentTimeMillis();
         Map<TableBucket, BucketRecoveryContext> active = new LinkedHashMap<>();
         for (BucketRecoveryContext context : contexts) {
-            subscribe(context);
-            active.put(context.getBucket(), context);
+            TableBucket bucket = context.getBucket();
+            if (state.isDeleted(bucket)) {
+                continue;
+            }
+            try {
+                subscribe(context);
+            } catch (Exception failure) {
+                if (bucket.getPartitionId() == null || !isPartitionNotExist(failure)) {
+                    throw failure;
+                }
+                state.markDeleted(bucket.getPartitionId());
+                continue;
+            }
+            active.put(bucket, context);
         }
+        unsubscribeDeletedBuckets(active, state);
 
         while (!active.isEmpty()) {
             if (Thread.interrupted()) {
                 throw new InterruptedException("Undo recovery scan interrupted");
             }
-            writeResults.checkAsyncException();
+            state.checkAsyncException();
             ScanRecords records;
             if (scanner instanceof LogScannerImpl) {
                 // Reserve keys only within this poll. Persistent deduplication is updated after
@@ -205,6 +230,7 @@ public class UndoRecoveryExecutor {
                                         (bucket, record) -> {
                                             BucketRecoveryContext context = active.get(bucket);
                                             if (context == null
+                                                    || state.isDeleted(bucket)
                                                     || record.logOffset()
                                                             >= context.getLogEndOffset()) {
                                                 return false;
@@ -218,12 +244,14 @@ public class UndoRecoveryExecutor {
             } else {
                 records = scanner.poll(Duration.ofMillis(POLL_TIMEOUT_MS));
             }
-            writeResults.checkAsyncException();
+            state.checkAsyncException();
 
             if (!records.hasProgress()) {
+                checkDeletedPartitions(active.keySet(), contexts, state);
+                unsubscribeDeletedBuckets(active, state);
                 // Check if we've exceeded the maximum total wait time
                 long elapsedMs = System.currentTimeMillis() - startTimeMs;
-                if (elapsedMs >= maxTotalWaitTimeMs) {
+                if (elapsedMs >= maxTotalWaitTimeMs && !active.isEmpty()) {
                     throw new RuntimeException(
                             String.format(
                                     "Undo recovery timed out: unable to read all changelog records after "
@@ -242,17 +270,18 @@ public class UndoRecoveryExecutor {
                 BucketRecoveryContext ctx = activeIterator.next();
                 List<ScanRecord> bucketRecords = records.records(ctx.getBucket());
                 if (!bucketRecords.isEmpty()) {
-                    processRecords(ctx, bucketRecords, deduplicationStore, writeResults);
+                    processRecords(ctx, bucketRecords, deduplicationStore, state);
                 }
                 Long consumedUpToOffset = records.consumedUpToOffset(ctx.getBucket());
                 if (consumedUpToOffset != null) {
                     ctx.updateScanPosition(consumedUpToOffset);
                 }
-                if (ctx.isComplete()) {
+                if (ctx.isComplete() || state.isDeleted(ctx.getBucket())) {
                     unsubscribeBucket(ctx.getBucket());
                     activeIterator.remove();
                 }
             }
+            unsubscribeDeletedBuckets(active, state);
 
             // Log progress periodically (at the end of each loop iteration)
             long now = System.currentTimeMillis();
@@ -280,6 +309,49 @@ public class UndoRecoveryExecutor {
         }
     }
 
+    private void unsubscribeDeletedBuckets(
+            Map<TableBucket, BucketRecoveryContext> active, RecoveryState state) {
+        if (!state.hasDeletedPartitions()) {
+            return;
+        }
+        Iterator<TableBucket> subscribed = active.keySet().iterator();
+        while (subscribed.hasNext()) {
+            TableBucket bucket = subscribed.next();
+            if (state.isDeleted(bucket)) {
+                unsubscribeBucket(bucket);
+                subscribed.remove();
+            }
+        }
+    }
+
+    private void checkDeletedPartitions(
+            Set<TableBucket> active, List<BucketRecoveryContext> contexts, RecoveryState state)
+            throws Exception {
+        if (livePartitionIdsSupplier == null
+                || active.stream().noneMatch(bucket -> bucket.getPartitionId() != null)) {
+            return;
+        }
+        Set<Long> live;
+        try {
+            live = livePartitionIdsSupplier.get();
+        } catch (Exception failure) {
+            if (ExceptionUtils.findThrowable(failure, RetriableException.class).isPresent()
+                    || ExceptionUtils.findThrowable(failure, TimeoutException.class).isPresent()) {
+                LOG.warn(
+                        "Failed to list live partitions during undo recovery; retrying on the next empty poll",
+                        failure);
+                return;
+            }
+            throw failure;
+        }
+        for (BucketRecoveryContext context : contexts) {
+            Long partitionId = context.getBucket().getPartitionId();
+            if (partitionId != null && !live.contains(partitionId)) {
+                state.markDeleted(partitionId);
+            }
+        }
+    }
+
     private void unsubscribeBucket(TableBucket bucket) {
         if (bucket.getPartitionId() != null) {
             scanner.unsubscribe(bucket.getPartitionId(), bucket.getBucket());
@@ -292,31 +364,63 @@ public class UndoRecoveryExecutor {
             BucketRecoveryContext ctx,
             List<ScanRecord> records,
             UndoRecoveryDeduplicationStore deduplicationStore,
-            WriteResults writeResults)
+            RecoveryState state)
             throws Exception {
         TableBucket bucket = ctx.getBucket();
         for (ScanRecord record : records) {
-            writeResults.checkAsyncException();
+            state.checkAsyncException();
+            if (state.isDeleted(bucket)) {
+                return;
+            }
             if (record.logOffset() >= ctx.getLogEndOffset()) {
                 continue;
             }
-            CompletableFuture<Long> future = undoComputer.processRecord(record, deduplicationStore);
+            CompletableFuture<Long> future;
+            try {
+                future = undoComputer.processRecord(record, deduplicationStore);
+            } catch (Exception e) {
+                if (bucket.getPartitionId() != null && isPartitionNotExist(e)) {
+                    state.markDeleted(bucket.getPartitionId());
+                    return;
+                }
+                throw e;
+            }
             if (future != null) {
                 ctx.recordUndoOperation();
-                writeResults.track(bucket, future);
+                state.track(bucket, future);
             }
             ctx.recordProcessed();
         }
     }
 
+    private static boolean isPartitionNotExist(Throwable failure) {
+        return ExceptionUtils.findThrowable(failure, PartitionNotExistException.class).isPresent();
+    }
+
     /** Tracks callback completion independently of the client's flush bookkeeping. */
-    private static final class WriteResults {
+    private static final class RecoveryState {
+        private final Set<Long> deletedPartitions = ConcurrentHashMap.newKeySet();
         private final Map<TableBucket, Long> recoveredOffsets;
         private long pendingCallbacks;
         private volatile Throwable asyncWriterException;
 
-        private WriteResults(Map<TableBucket, Long> recoveredOffsets) {
+        private RecoveryState(Map<TableBucket, Long> recoveredOffsets) {
             this.recoveredOffsets = recoveredOffsets;
+        }
+
+        private boolean hasDeletedPartitions() {
+            return !deletedPartitions.isEmpty();
+        }
+
+        private boolean isDeleted(TableBucket bucket) {
+            return bucket.getPartitionId() != null
+                    && deletedPartitions.contains(bucket.getPartitionId());
+        }
+
+        private void markDeleted(long partitionId) {
+            if (deletedPartitions.add(partitionId)) {
+                LOG.info("Skipping deleted partition {} during undo recovery", partitionId);
+            }
         }
 
         private void track(TableBucket bucket, CompletableFuture<Long> future) {
@@ -329,6 +433,8 @@ public class UndoRecoveryExecutor {
         private synchronized void complete(TableBucket bucket, Long offset, Throwable failure) {
             if (failure == null) {
                 recoveredOffsets.merge(bucket, offset, Math::max);
+            } else if (bucket.getPartitionId() != null && isPartitionNotExist(failure)) {
+                markDeleted(bucket.getPartitionId());
             } else if (asyncWriterException == null) {
                 asyncWriterException = ExceptionUtils.stripCompletionException(failure);
             }
