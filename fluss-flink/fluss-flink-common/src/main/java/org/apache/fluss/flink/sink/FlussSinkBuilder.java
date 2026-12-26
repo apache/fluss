@@ -82,7 +82,7 @@ public class FlussSinkBuilder<InputT> {
     // Optional list of columns for partial update. When set, upsert will only update these columns.
     // The primary key columns must be fully specified in this list.
     private List<String> partialUpdateColumns;
-    // Optional producer ID for undo recovery. If not set, defaults to the Flink job ID.
+    // Optional producer ID for undo recovery. The default is scoped to the job and target table.
     private String producerId;
 
     /** Set the bootstrap server for the sink. */
@@ -144,11 +144,12 @@ public class FlussSinkBuilder<InputT> {
     }
 
     /**
-     * Set the producer ID for undo recovery. If not set, defaults to the Flink job ID.
+     * Set the producer ID for undo recovery. If not set, the ID is derived from the Flink job ID
+     * and the Fluss target table ID.
      *
      * <p>This option is useful for testing or when you need to maintain the same producer ID across
-     * different job submissions. The producer ID is used to track producer offsets for undo
-     * recovery during checkpoint restoration.
+     * different job submissions. Use distinct IDs for different targets. The producer ID is used to
+     * recover offsets when no Flink checkpoint state is available.
      *
      * @param producerId the producer ID to use
      * @return this builder
