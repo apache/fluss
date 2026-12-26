@@ -53,9 +53,11 @@ import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static org.apache.fluss.lake.paimon.tiering.PaimonLakeTieringFactory.FLUSS_LAKE_TIERING_COMMIT_USER;
 import static org.apache.fluss.lake.paimon.utils.PaimonConversions.toPaimon;
@@ -413,9 +415,7 @@ public class PaimonLakeCommitter
                                                     .orElse(null)));
 
             Map<String, String> dynamicOptions = new HashMap<>();
-            dynamicOptions.put(
-                    CoreOptions.COMMIT_CALLBACKS.key(),
-                    PaimonLakeCommitter.PaimonCommitCallback.class.getName());
+            dynamicOptions.put(CoreOptions.COMMIT_CALLBACKS.key(), mergeCommitCallbacks(table));
             dynamicOptions.put(
                     CoreOptions.COMMIT_USER_PREFIX.key(), FLUSS_LAKE_TIERING_COMMIT_USER);
 
@@ -438,6 +438,27 @@ public class PaimonLakeCommitter
         } catch (Exception e) {
             throw new IOException("Failed to get table " + tablePath + " in Paimon.", e);
         }
+    }
+
+    /**
+     * Merges the commit callbacks configured on the Paimon table with the internal {@link
+     * PaimonCommitCallback} that records the committed snapshot id for Fluss. Configured callbacks
+     * are kept so that table level {@code commit.callbacks} are not silently dropped by tiering;
+     * their parameters, configured by {@code commit.callback.<class>.param}, are untouched by the
+     * dynamic options and therefore keep working.
+     */
+    private static String mergeCommitCallbacks(FileStoreTable table) {
+        String configuredCallbacks =
+                table.options().getOrDefault(CoreOptions.COMMIT_CALLBACKS.key(), "");
+        // use an ordered set so a callback configured more than once is only loaded once
+        Set<String> callbacks = new LinkedHashSet<>();
+        for (String callback : configuredCallbacks.split(",")) {
+            if (!callback.trim().isEmpty()) {
+                callbacks.add(callback.trim());
+            }
+        }
+        callbacks.add(PaimonCommitCallback.class.getName());
+        return String.join(",", callbacks);
     }
 
     private static boolean isFlussLakeTieringCommitUser(String commitUser) {
