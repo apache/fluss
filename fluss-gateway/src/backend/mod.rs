@@ -157,8 +157,8 @@ pub trait FlussBackend: Send + Sync + 'static {
     /// The configured clusters, in lexical order.
     fn clusters(&self) -> Vec<ClusterId>;
 
-    /// Whether `id` names a configured cluster.
-    fn has_cluster(&self, id: &str) -> bool;
+    /// Borrows the configured ID for a request, if the cluster is known.
+    fn resolve_cluster(&self, id: &str) -> Option<&ClusterId>;
 
     async fn list_databases(&self, ctx: &RequestContext) -> GatewayResult<Vec<String>>;
 

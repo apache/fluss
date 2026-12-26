@@ -106,9 +106,7 @@ pub const METRIC_DEFINITIONS: &[MetricDefinition] = &[
         "REST request duration.",
         &["cluster", "method", "operation"],
     ),
-    // Connection families, reported per configured cluster by the backend runtime. The per-user
-    // act-as pool of the user identity mode reports into the same families when it arrives: they count the
-    // Fluss connections the gateway holds for a cluster, whoever they are opened for.
+    // Count connections per cluster to keep user identities out of metric labels.
     metric(
         "fluss_gateway_connections_active",
         MetricKind::Gauge,
@@ -263,6 +261,7 @@ pub fn metrics_handle() -> Option<PrometheusHandle> {
 
 /// Records one Fluss connection opened for a configured cluster.
 pub fn connection_created(cluster: &str) {
+    active_connections(cluster).increment(1.0);
     metrics::counter!(
         "fluss_gateway_connections_created_total",
         "cluster" => cluster.to_string()
@@ -274,6 +273,7 @@ pub fn connection_created(cluster: &str) {
 ///
 /// `reason` comes from a fixed vocabulary, never from an error message, so the label stays bounded.
 pub fn connection_closed(cluster: &str, reason: &'static str) {
+    active_connections(cluster).decrement(1.0);
     metrics::counter!(
         "fluss_gateway_connections_closed_total",
         "cluster" => cluster.to_string(),
@@ -282,13 +282,11 @@ pub fn connection_closed(cluster: &str, reason: &'static str) {
     .increment(1);
 }
 
-/// Sets how many Fluss connections the gateway currently holds for a configured cluster.
-pub fn connections_active(cluster: &str, active: usize) {
+fn active_connections(cluster: &str) -> metrics::Gauge {
     metrics::gauge!(
         "fluss_gateway_connections_active",
         "cluster" => cluster.to_string()
     )
-    .set(active as f64);
 }
 
 /// Records rows submitted to a configured cluster, including indeterminate completions.

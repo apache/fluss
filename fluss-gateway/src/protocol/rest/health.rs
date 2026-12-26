@@ -26,12 +26,13 @@ use crate::protocol::rest::{RestState, error_response, json_response, request_id
 use axum::extract::{Request, State};
 use axum::response::Response;
 use serde::Serialize;
+use std::sync::Arc;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 /// Health routes merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<RestState> {
+pub fn routes() -> OpenApiRouter<Arc<RestState>> {
     OpenApiRouter::new()
         .routes(routes!(health))
         .routes(routes!(ready))
@@ -57,7 +58,7 @@ pub struct HealthResponse {
         (status = 405, description = "Wrong method for this route", body = ErrorEnvelope),
     )
 )]
-pub(crate) async fn health(State(state): State<RestState>) -> Response {
+pub(crate) async fn health(State(state): State<Arc<RestState>>) -> Response {
     // The response type is the documented schema, so the payload cannot drift from the contract.
     json_response(&HealthResponse {
         status: "ok",
@@ -90,7 +91,7 @@ pub struct ReadyResponse {
         (status = 503, description = "The gateway is starting or shutting down", body = ErrorEnvelope),
     )
 )]
-pub(crate) async fn ready(State(state): State<RestState>, request: Request) -> Response {
+pub(crate) async fn ready(State(state): State<Arc<RestState>>, request: Request) -> Response {
     match state.readiness.ensure_accepting() {
         Ok(()) => json_response(&ReadyResponse { status: "ready" })
             .expect("the ready response is serializable"),
@@ -186,9 +187,9 @@ mod tests {
     #[tokio::test]
     async fn ready_reflects_acceptance_across_the_lifecycle() {
         let state = test_support::test_state();
-
-        let app = crate::protocol::rest::build_router(state.clone(), &test_support::test_options());
-        let response = get(app, "/ready").await;
+        let readiness = state.readiness.clone();
+        let app = crate::protocol::rest::build_router(state, &test_support::test_options());
+        let response = get(app.clone(), "/ready").await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         let json = body_json(response).await;
         assert_eq!(json["error"]["code"], "unavailable");
@@ -200,14 +201,12 @@ mod tests {
             "the envelope names the state: {json}"
         );
 
-        state.readiness.set_serving();
-        let app = crate::protocol::rest::build_router(state.clone(), &test_support::test_options());
-        let response = get(app, "/ready").await;
+        readiness.set_serving();
+        let response = get(app.clone(), "/ready").await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(body_json(response).await["status"], "ready");
 
-        state.readiness.begin_quiescing();
-        let app = crate::protocol::rest::build_router(state, &test_support::test_options());
+        readiness.begin_quiescing();
         let response = get(app, "/ready").await;
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(body_json(response).await["error"]["code"], "unavailable");

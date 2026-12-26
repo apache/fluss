@@ -1,4 +1,21 @@
 components:
+  responses:
+    AccessDenied:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+      description: Permission denied by the Gateway or Fluss
+    AuthenticationFailed:
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorEnvelope'
+      description: Authentication failed
+      headers:
+        WWW-Authenticate:
+          schema:
+            type: string
   schemas:
     AlterTableBody:
       additionalProperties: false
@@ -1072,6 +1089,11 @@ components:
       required:
       - id
       type: object
+  securitySchemes:
+    basicAuth:
+      description: Optional username in trust mode. Passwords are ignored.
+      scheme: basic
+      type: http
 info:
   description: Stateless REST gateway for Apache Fluss
   license:
@@ -1103,6 +1125,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Wrong method for this route
+      security: []
       summary: Returns process liveness and uptime without a backend RPC.
       tags:
       - health
@@ -1139,6 +1162,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: The gateway is starting or shutting down
+      security: []
       summary: Readiness for load balancers and readiness probes.
       tags:
       - health
@@ -1164,6 +1188,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: This operation accepts no query parameters
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
         '405':
           content:
             application/json:
@@ -1228,6 +1254,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Invalid page parameter or page token
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1306,6 +1336,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Malformed body or invalid definition
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1388,6 +1422,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Unsupported query parameter
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1482,6 +1520,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Invalid page parameter or page token
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1568,6 +1610,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Malformed body or invalid definition
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1656,6 +1702,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Unsupported query parameter
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1735,6 +1785,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Unsupported query parameter
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1816,6 +1870,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Malformed body or invalid change
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1916,6 +1974,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Invalid page parameter or page token
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2006,6 +2068,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Malformed body, or a spec that does not match the partition keys
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2100,6 +2166,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Unsupported query parameter, or a name that does not match the partition keys
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2187,6 +2257,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: Malformed request, or preflight rejected the whole batch
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
+        '403':
+          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2256,6 +2330,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
           description: This operation accepts no query parameters
+        '401':
+          $ref: '#/components/responses/AuthenticationFailed'
         '405':
           content:
             application/json:
@@ -2283,6 +2359,8 @@ paths:
       summary: Serves the generated OpenAPI 3.1 document as JSON.
       tags:
       - metadata
-security: []
+security:
+- {}
+- basicAuth: []
 servers:
 - url: /

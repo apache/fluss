@@ -23,12 +23,14 @@
 //! schemas are the live wire types from [`crate::error`], and the `ErrorCode` vocabulary is generated from
 //! the taxonomy, so the contract cannot drift from the implementation either.
 
+use super::auth::HttpAuthState;
 use crate::error::{ErrorCode, ErrorEnvelope};
 use crate::protocol::rest::datatype::{ColumnDataType, WireDataType, WireRowField};
 use crate::protocol::rest::{RestState, json_response};
 use axum::extract::State;
 use axum::response::Response;
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema, openapi::OpenApiBuilder};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -39,14 +41,20 @@ use utoipa_axum::routes;
 struct SharedSchemas;
 
 /// OpenAPI routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<RestState> {
+pub fn routes() -> OpenApiRouter<Arc<RestState>> {
     OpenApiRouter::with_openapi(SharedSchemas::openapi()).routes(routes!(serve))
 }
 
 /// Applies gateway metadata and schema constraints to the router-generated document.
 ///
 /// Called once by [`crate::protocol::rest::build_router`].
-pub(crate) fn finalize(api: utoipa::openapi::OpenApi) -> Value {
+pub(super) fn finalize(
+    mut api: utoipa::openapi::OpenApi,
+    open: utoipa::openapi::OpenApi,
+    auth: &HttpAuthState,
+) -> Value {
+    let open_paths: Vec<_> = open.paths.paths.keys().cloned().collect();
+    api.merge(open);
     let api = OpenApiBuilder::from(api)
         .info(
             utoipa::openapi::InfoBuilder::new()
@@ -66,11 +74,63 @@ pub(crate) fn finalize(api: utoipa::openapi::OpenApi) -> Value {
         .servers(Some([utoipa::openapi::ServerBuilder::new()
             .url("/")
             .build()]))
-        // An explicit empty root security array: honest for this PR — no authentication exists yet. The
-        // authentication capability adds securitySchemes and per-operation requirements.
-        .security(Some(Vec::new()))
         .build();
     let mut document = serde_json::to_value(api).expect("generated OpenAPI is serializable");
+    let trust = auth.is_trust();
+    let scheme = auth.scheme.as_str();
+    let name = if scheme == "basic" {
+        "basicAuth"
+    } else {
+        "httpAuth"
+    };
+    document["components"]["securitySchemes"][name] = json!({"type": "http", "scheme": scheme});
+    document["security"] = if trust {
+        document["components"]["securitySchemes"]["basicAuth"]["description"] =
+            json!("Optional username in trust mode. Passwords are ignored.");
+        json!([{}, {"basicAuth": []}])
+    } else {
+        json!([{(name): []}])
+    };
+    let body =
+        json!({"application/json": {"schema": {"$ref": "#/components/schemas/ErrorEnvelope"}}});
+    document["components"]["responses"]["AuthenticationFailed"] = json!({
+        "description": "Authentication failed",
+        "headers": {"WWW-Authenticate": {"schema": {"type": "string"}}},
+        "content": body,
+    });
+    document["components"]["responses"]["AccessDenied"] = json!({
+        "description": "Permission denied by the Gateway or Fluss",
+        "content": body,
+    });
+    for (path, item) in document["paths"].as_object_mut().expect("paths") {
+        let item = item.as_object_mut().expect("path item");
+        let open = open_paths.contains(path);
+        for operation in item.values_mut() {
+            if operation.get("responses").is_none() {
+                continue;
+            }
+            if open {
+                operation["security"] = json!([]);
+                continue;
+            }
+            let responses = &mut operation["responses"];
+            responses["401"] = json!({"$ref": "#/components/responses/AuthenticationFailed"});
+            if !trust || path.contains("{cluster}") {
+                responses["403"] = json!({"$ref": "#/components/responses/AccessDenied"});
+            }
+            if !trust {
+                for (code, description) in [
+                    ("429", "Authentication capacity exhausted"),
+                    ("500", "Authentication failed internally"),
+                    ("503", "Authenticator unavailable"),
+                ] {
+                    if responses.get(code).is_none() {
+                        responses[code] = json!({"description": description, "content": body});
+                    }
+                }
+            }
+        }
+    }
     // utoipa does not propagate deny_unknown_fields to internally tagged enum variants.
     for name in [ColumnDataType::name(), WireDataType::name()] {
         for variant in document["components"]["schemas"][name.as_ref()]["oneOf"]
@@ -98,7 +158,7 @@ pub(crate) fn finalize(api: utoipa::openapi::OpenApi) -> Value {
         (status = 504, description = "Request deadline exceeded", body = ErrorEnvelope),
     )
 )]
-pub(crate) async fn serve(State(state): State<RestState>) -> Response {
+pub(crate) async fn serve(State(state): State<Arc<RestState>>) -> Response {
     let document = state
         .openapi
         .get()
@@ -182,13 +242,16 @@ mod tests {
                 .is_empty(),
             "a relative root server is declared"
         );
-        assert!(
-            document["security"]
-                .as_array()
-                .expect("security array")
-                .is_empty(),
-            "root security is explicitly empty until authentication lands"
+        assert_eq!(document["security"], json!([{}, {"basicAuth": []}]));
+        assert_eq!(
+            document["components"]["securitySchemes"]["basicAuth"]["scheme"],
+            "basic"
         );
+        for probe in ["/health", "/ready"] {
+            let get = &document["paths"][probe]["get"];
+            assert_eq!(get["security"], json!([]));
+            assert!(get["responses"].get("401").is_none());
+        }
         assert_eq!(
             document["paths"]["/v1/openapi.json"]["get"]["operationId"],
             "getOpenApi"
@@ -318,16 +381,14 @@ mod tests {
                 let Some(operation) = item.get(method) else {
                     continue;
                 };
-                for status in ["400", "404", "413", "429", "500", "501", "503", "504"] {
+                for status in [
+                    "400", "401", "403", "404", "413", "429", "500", "501", "503", "504",
+                ] {
                     assert!(
                         operation["responses"].get(status).is_some(),
                         "{method} {path} must declare {status}"
                     );
                 }
-                assert!(
-                    operation["responses"].get("403").is_none(),
-                    "{method} {path} must not declare caller authorization failures"
-                );
             }
         }
 

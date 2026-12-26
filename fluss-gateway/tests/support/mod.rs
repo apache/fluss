@@ -23,19 +23,19 @@
 // Each test binary uses a different subset of these helpers.
 #![allow(dead_code)]
 
-use fluss_gateway::config::GatewayConfig;
-use fluss_gateway::lifecycle::RunningGateway;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use reqwest::Method;
+use reqwest::header::{AUTHORIZATION, HeaderMap};
 use serde_json::Value;
 use std::io::Write;
 use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 /// A thin REST client bound to one gateway base URL.
-///
-/// The gateway has no authentication yet, so every request is sent bare.
 pub struct Api {
     client: reqwest::Client,
     base: String,
+    headers: HeaderMap,
 }
 
 impl Api {
@@ -44,7 +44,27 @@ impl Api {
         Self {
             client: reqwest::Client::new(),
             base: base_url.into(),
+            headers: HeaderMap::new(),
         }
+    }
+
+    pub fn basic_auth(&self, username: &str, password: &str) -> Self {
+        self.auth("Basic", &STANDARD.encode(format!("{username}:{password}")))
+    }
+
+    pub fn auth(&self, scheme: &str, credentials: &str) -> Self {
+        let value = format!("{scheme} {credentials}").parse().unwrap();
+        Self {
+            client: self.client.clone(),
+            base: self.base.clone(),
+            headers: HeaderMap::from_iter([(AUTHORIZATION, value)]),
+        }
+    }
+
+    pub fn request(&self, method: Method, path: &str) -> reqwest::RequestBuilder {
+        self.client
+            .request(method, self.url(path))
+            .headers(self.headers.clone())
     }
 
     /// Resolves one absolute request URL against the configured base URL.
@@ -54,8 +74,7 @@ impl Api {
 
     /// Sends a GET request and returns the raw response.
     pub async fn get(&self, path: &str) -> reqwest::Response {
-        self.client
-            .get(self.url(path))
+        self.request(Method::GET, path)
             .send()
             .await
             .expect("GET request")
@@ -69,14 +88,13 @@ impl Api {
     }
 
     pub async fn post(&self, path: &str, body: &Value) -> (u16, Option<String>, Value) {
-        self.send(self.client.post(self.url(path)).json(body), path)
+        self.send(self.request(Method::POST, path).json(body), path)
             .await
     }
 
     /// Sends an already-encoded JSON body and returns the raw response.
     pub async fn post_json_text(&self, path: &str, body: &str) -> reqwest::Response {
-        self.client
-            .post(self.url(path))
+        self.request(Method::POST, path)
             .header("content-type", "application/json")
             .body(body.to_string())
             .send()
@@ -97,12 +115,12 @@ impl Api {
     }
 
     pub async fn patch(&self, path: &str, body: &Value) -> (u16, Option<String>, Value) {
-        self.send(self.client.patch(self.url(path)).json(body), path)
+        self.send(self.request(Method::PATCH, path).json(body), path)
             .await
     }
 
     pub async fn delete(&self, path: &str) -> u16 {
-        self.send(self.client.delete(self.url(path)), path).await.0
+        self.send(self.request(Method::DELETE, path), path).await.0
     }
 
     pub async fn post_created(&self, path: &str, body: &Value) -> (String, Value) {
@@ -144,36 +162,6 @@ impl Api {
     }
 }
 
-/// Starts an in-process gateway over `lifecycle::start` with an ephemeral port and no metrics listener.
-pub async fn start_gateway() -> RunningGateway {
-    start(false).await
-}
-
-/// Starts an in-process gateway with the Prometheus listener bound to an ephemeral port.
-pub async fn start_gateway_with_metrics() -> RunningGateway {
-    let mut config = gateway_config(true);
-    config.server.gateway_id = Some("gateway-production".to_string());
-    config.server.instance_id = Some("gateway-1".to_string());
-    config.server.host = Some("192.0.2.10".to_string());
-    fluss_gateway::lifecycle::start(config)
-        .await
-        .expect("gateway starts")
-}
-
-async fn start(metrics: bool) -> RunningGateway {
-    fluss_gateway::lifecycle::start(gateway_config(metrics))
-        .await
-        .expect("gateway starts")
-}
-
-fn gateway_config(metrics: bool) -> GatewayConfig {
-    let mut config = GatewayConfig::default();
-    config.server.rest.bind_address = "127.0.0.1:0".parse().expect("valid");
-    config.server.metrics.enabled = metrics;
-    config.server.metrics.bind_address = "127.0.0.1:0".parse().expect("valid");
-    config
-}
-
 /// A command that runs the compiled gateway executable, so the suites exercise CLI parsing, configuration
 /// loading, logging setup, and the production lifecycle exactly as an operator would.
 pub fn binary() -> Command {
@@ -200,11 +188,11 @@ pub async fn await_http_ok(url: &str, deadline: Duration) -> bool {
 }
 
 /// Writes a `gateway.yaml` that serves REST on `port` with the metrics listener off.
-pub fn write_config(dir: &tempfile::TempDir, port: u16) -> std::path::PathBuf {
+pub fn write_config(dir: &tempfile::TempDir, port: u16, settings: &str) -> std::path::PathBuf {
     let path = dir.path().join("gateway.yaml");
     let mut file = std::fs::File::create(&path).expect("config file");
     writeln!(file, "gateway.rest.listen: 127.0.0.1:{port}").expect("write");
-    writeln!(file, "gateway.metrics.enabled: false").expect("write");
+    writeln!(file, "gateway.metrics.enabled: false\n{settings}").expect("write");
     path
 }
 

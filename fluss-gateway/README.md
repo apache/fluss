@@ -24,9 +24,9 @@ Fluss tables and performing DDL operations, while keeping no session, cursor,
 or replay state: any instance can serve any request behind a plain load
 balancer.
 
-The gateway is an executable, not a library on crates.io, and it is its own
-Cargo workspace so its dependencies never touch the `fluss-rust` workspace's
-lock file or its generated dependency inventories.
+The gateway ships as an executable. Its library target supports custom distributions.
+It has its own Cargo workspace so its dependencies stay out of the `fluss-rust`
+lock file and dependency inventories.
 
 For the 1.0 preview scope and known limitations, see the
 [Fluss Gateway documentation](../website/docs/gateway/index.md).
@@ -46,20 +46,90 @@ currently supports:
   `POST /v1/clusters/{cluster}/databases/{database}/tables/{table}/records`,
   with per-entry outcomes.
 
-The backend runtime owns one shared service connection per configured cluster. A
-connection is opened lazily on the first request that needs it, shared by every
-request to that cluster, released after the configured
-`connection.idle-timeout`, and drained during shutdown. Concurrent cold requests
-serialize behind one connection attempt. Cancelling that request cancels its
-attempt and lets the next waiter retry; bootstrap timeout and retry behavior
-remain owned by `fluss-rust`.
-Connections use Fluss's default plaintext protocol unless
-`connection.security.protocol: sasl` selects the configured service account. A
-broken transport is left to the native client, which reconnects the affected
-server on its own.
-`connection.identity-mode: user` is refused at startup until Fluss supports
-act-as. Lookup and prefix-lookup APIs, HTTP caller authentication, and user
-identity propagation remain follow-up work.
+The Gateway supports HTTP Basic authentication and SASL/PLAIN impersonation.
+It opens connections lazily and shares them per cluster in `service` mode or
+per cluster and verified user in `user` mode. See the
+[security guide](../website/docs/gateway/index.md#security) for configuration.
+
+## Custom HTTP authenticators
+
+The community binary ships with `trust` and `password`. To build a custom
+distribution, add `fluss-gateway` as a path dependency and implement
+[`HttpAuthenticator`](src/protocol/rest/http_auth.rs) with `#[async_trait::async_trait]`
+and a unique `name()`. Register the constructor directly.
+
+```rust
+let gateway = GatewayBuilder::new().register_authenticator(ExampleAuthenticator::new)?;
+```
+
+In the [complete example](examples/custom_authenticator.rs), `name()` returns
+`"example"` and `new()` loads a single Bearer token for local testing. Run it
+from this directory with a disposable test token.
+
+```bash
+EXAMPLE_BEARER_TOKEN=local-test-token \
+FLUSS_GATEWAY__SECURITY__AUTHENTICATION=example \
+cargo run --example custom_authenticator
+```
+
+In another terminal, check cluster discovery without a running Fluss cluster.
+The first request should return HTTP 401 and the second HTTP 200.
+
+```bash
+curl -i http://127.0.0.1:8080/v1/clusters
+curl -i -H 'Authorization: Bearer local-test-token' http://127.0.0.1:8080/v1/clusters
+```
+
+Select the name returned by `name()` with `gateway.security.authentication` in
+`gateway.yaml` or the environment override above. Registration alone leaves
+the default `trust` mode in effect. Omit `gateway.security.password.credentials`
+for custom authenticators. Only the selected factory runs, once before the
+listeners bind. Load plugin settings in the factory using a separate environment
+prefix, as the Gateway rejects unknown `FLUSS_GATEWAY__*` variables.
+
+The Gateway shares the authenticator across requests. Its `authenticate`
+method receives the HTTP method, URI, headers and direct peer address through
+`HttpAuthContext`. The body stays with the handler. Use a scheme that can
+authenticate the caller from request metadata alone.
+
+| `HttpAuthContext` helper | Result on success |
+| --- | --- |
+| `basic_credentials()` | `PasswordCredentials` with a non-empty username and password |
+| `bearer_token()` | A `Secret` containing the token without the Bearer prefix |
+| `credentials(scheme)` | The credential string after the requested authorization scheme |
+
+The helpers only parse credentials. Your authenticator must verify them.
+Return `GatewayPrincipal::verified(name)` when the caller
+and the Fluss user have the same name. For an external identity, return
+`GatewayPrincipal::mapped(caller, fluss_user)` using a trusted mapping. The
+DEBUG access log records the original caller and, when different, the mapped
+user, even if later validation or concurrency checks reject the request.
+Never put credentials in either field. In `user` mode, callers mapped to the
+same Fluss user share a connection and Fluss permissions. Enforce any
+caller-specific restrictions on each request before returning the principal.
+
+Use `Unauthenticated` for invalid credentials and `Unavailable` for outages.
+The Gateway reads `challenge()` once at startup and uses the scheme in both
+the HTTP 401 `WWW-Authenticate` header and OpenAPI.
+
+Bound concurrency and timeouts for remote calls. Blocking work must keep its
+permit until it finishes even if the request is cancelled.
+
+### Routing and concurrency
+
+Each endpoint module registers its own routes. [`build_router`](src/protocol/rest/mod.rs)
+applies header authentication to all application routes, including
+`/v1/openapi.json` and `/v1/clusters`. The REST listener leaves `/health`
+and `/ready` public. Implicit `HEAD` requests use the same authentication as
+`GET`. Unsupported methods skip authentication and return HTTP 405.
+An oversized `Content-Length` can trigger HTTP 413 before authentication.
+
+Authentication runs before the write and metadata concurrency checks.
+Each slot covers the upload and handler execution. DDL shares slots with
+metadata reads. Discovery uses neither group. A full group returns HTTP 429
+with `Retry-After` without reading the body. Handlers check the cluster and
+media type after acquiring a slot. The byte limit and deadline also apply
+to chunked uploads.
 
 ## Distribution and container
 
@@ -102,12 +172,11 @@ just image        # build the Gateway container image
 just image-smoke  # run container health and shutdown smoke tests
 ```
 
-The E2E test requires Docker. It builds and invokes the `fluss-test-cluster`
-helper from the `fluss-rust` workspace, creates catalog objects in a real Fluss
-cluster, then verifies the cluster, database, and table REST APIs through both
-its plaintext and SASL endpoints. Set `FLUSS_IMAGE` and `FLUSS_VERSION` to
-select the Fluss image; CI builds and uses `fluss:dev` from the same source
-revision.
+The E2E test requires Docker and a Fluss image with SASL/PLAIN impersonation.
+It builds the `fluss-test-cluster` helper from `fluss-rust` and checks plaintext
+and SASL connections, including writes by users with different ACLs. Set
+`FLUSS_IMAGE` and `FLUSS_VERSION` to select the image. CI builds and uses
+`fluss:dev` from the same source revision.
 
 Plaintext is the default and must not carry service credentials. To use
 SASL/PLAIN, configure all three options explicitly:
