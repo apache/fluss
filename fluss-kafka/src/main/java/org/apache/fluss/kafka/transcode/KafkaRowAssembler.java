@@ -63,9 +63,7 @@ public final class KafkaRowAssembler {
         GenericRow row = new GenericRow(topicSchema.rowType().getFieldCount());
         setProjectedFields(row, topicSchema.valueProjection(), value.valueFields());
         if (topicSchema.rescuePosition() >= 0) {
-            row.setField(
-                    topicSchema.rescuePosition(),
-                    value.rescue() == null ? null : BinaryString.fromString(value.rescue()));
+            row.setField(topicSchema.rescuePosition(), value.rescue());
         }
         if (topicSchema.keyPosition() >= 0) {
             int position = topicSchema.keyPosition();

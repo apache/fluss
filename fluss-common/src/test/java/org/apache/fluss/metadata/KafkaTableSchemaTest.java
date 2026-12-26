@@ -124,6 +124,8 @@ class KafkaTableSchemaTest {
             assertThat(resolved.keyPosition() >= 0).isEqualTo((mask & 1) != 0);
             assertThat(resolved.headersPosition() >= 0).isEqualTo((mask & 2) != 0);
             assertThat(resolved.rescuePosition() >= 0).isEqualTo((mask & 4) != 0);
+            assertThat(resolved.rescueType())
+                    .isEqualTo((mask & 4) != 0 ? DataTypes.STRING() : null);
             assertThat(resolved.metadataPosition() >= 0).isEqualTo((mask & 8) != 0);
             assertThat(table.getProperties())
                     .doesNotContainKeys(
@@ -139,7 +141,7 @@ class KafkaTableSchemaTest {
                         .schema(
                                 Schema.newBuilder()
                                         .column("id", DataTypes.BIGINT())
-                                        .column("_kafka_rescue", DataTypes.STRING())
+                                        .column("_kafka_rescue", DataTypes.VARIANT())
                                         .column("_kafka_metadata", metadataType())
                                         .column("payload", nested)
                                         .column("_kafka_key", DataTypes.BYTES())
@@ -157,6 +159,7 @@ class KafkaTableSchemaTest {
         assertThat(resolved.valueProjection().positions()).containsExactly(0, 3, 6);
         assertThat(resolved.valueProjection().dataTypeAt(1)).isEqualTo(nested);
         assertThat(resolved.rescuePosition()).isEqualTo(1);
+        assertThat(resolved.rescueType()).isEqualTo(DataTypes.VARIANT());
         assertThat(resolved.metadataPosition()).isEqualTo(2);
         assertThat(table.getProperties()).containsOnlyKeys("table.kafka.enabled");
     }
@@ -185,7 +188,15 @@ class KafkaTableSchemaTest {
         assertThat(resolved.valueProjection().positions()).containsExactly(2);
         assertThat(resolved.valueProjection().dataTypeAt(0)).isEqualTo(row);
         assertThat(resolved.rescuePosition()).isZero();
+        assertThat(resolved.rescueType()).isEqualTo(DataTypes.STRING());
         assertThat(resolved.metadataPosition()).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"flat", "nested"})
+    void testVariantIsNotAJsonBusinessType(String layout) {
+        assertInvalid(
+                jsonTable(layout, DataTypes.VARIANT()), "does not support Fluss type VARIANT");
     }
 
     @ParameterizedTest
@@ -398,12 +409,18 @@ class KafkaTableSchemaTest {
                         DataTypes.MAP(DataTypes.STRING(), DataTypes.STRING()))) {
             assertInvalid(withSystem("_kafka_headers", invalid), "_kafka_headers must be MAP");
         }
-        assertInvalid(withSystem("_kafka_rescue", DataTypes.INT()), "_kafka_rescue must be STRING");
-        assertInvalid(withSystem("_kafka_rescue", DataTypes.STRING().copy(false)), "_kafka_rescue");
+        assertInvalid(
+                withSystem("_kafka_rescue", DataTypes.INT()),
+                "_kafka_rescue must be STRING or VARIANT, but was INT.");
     }
 
     @Test
     void testSystemFieldsRequireNullableTypes() {
+        for (DataType type : Arrays.asList(DataTypes.STRING(), DataTypes.VARIANT())) {
+            assertInvalid(
+                    withSystem("_kafka_rescue", type.copy(false)),
+                    "Kafka requires nullable fields, but '_kafka_rescue' is NOT NULL.");
+        }
         assertInvalid(withSystem("_kafka_key", DataTypes.BYTES().copy(false)), "_kafka_key");
         assertInvalid(
                 withSystem(

@@ -26,6 +26,7 @@ import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalArray;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.DeserializationFeature;
@@ -33,12 +34,18 @@ import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.node.TextNode;
 import org.apache.fluss.types.DataField;
+import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+
+import javax.annotation.Nullable;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -46,10 +53,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
-import java.util.Map;
+import java.util.stream.Stream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 /** Tests field-level rescue through the schema-aware decoder factory. */
 class JsonKafkaRescueTest {
@@ -67,10 +75,19 @@ class JsonKafkaRescueTest {
                     DataTypes.FIELD("attributes", DataTypes.MAP(DataTypes.STRING(), ITEM_TYPE)),
                     DataTypes.FIELD("ratio", DataTypes.FLOAT()));
 
+    private static Stream<Arguments> layoutsAndRescueTypes() {
+        return Stream.of(
+                arguments(false, DataTypes.STRING()),
+                arguments(false, DataTypes.VARIANT()),
+                arguments(true, DataTypes.STRING()),
+                arguments(true, DataTypes.VARIANT()));
+    }
+
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testRescuesUnknownAndInvalidFieldsAcrossNestedContainers(boolean nested) throws Exception {
-        KafkaFieldDecoder decoder = decoder(nested, true);
+    @MethodSource("layoutsAndRescueTypes")
+    void testRescuesUnknownAndInvalidFieldsAcrossNestedContainers(
+            boolean nested, DataType rescueType) throws Exception {
+        KafkaFieldDecoder decoder = decoder(nested, rescueType);
         String extra = "{\"text\":\"\\uD83D\\uDE00\",\"number\":12345678901234567890.123456789}";
         KafkaDecodedValue decoded =
                 decoder.decode(
@@ -100,15 +117,26 @@ class JsonKafkaRescueTest {
         assertThat(row.isNullAt(4)).isTrue();
         ObjectMapper mapper =
                 new ObjectMapper().enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
-        assertThat(mapper.readValue(decoded.rescue(), Map.class))
-                .isEqualTo(
-                        mapper.readValue(
-                                "{\"_kafka_key\":42,\"_kafka_rescue\":{\"origin\":true},\"extra\":"
-                                        + extra
-                                        + ",\"id\":\"bad\",\"details\":{\"known\":\"bad\",\"extra\":[1,null]},"
-                                        + "\"items\":[null,null,{\"known\":\"bad\",\"extra\":true},\"wrong shape\"],"
-                                        + "\"attributes\":{\"k\":{\"known\":\"bad\",\"extra\":null}},\"ratio\":1e40}",
-                                Map.class));
+        String expected =
+                "{\"_kafka_key\":42,\"_kafka_rescue\":{\"origin\":true},\"extra\":"
+                        + extra
+                        + ",\"id\":\"bad\",\"details\":{\"known\":\"bad\",\"extra\":[1,null]},"
+                        + "\"items\":[null,null,{\"known\":\"bad\",\"extra\":true},\"wrong shape\"],"
+                        + "\"attributes\":{\"k\":{\"known\":\"bad\",\"extra\":null}},\"ratio\":1e40}";
+        Object rescued = decoded.rescue();
+        String json;
+        if (rescueType.equals(DataTypes.VARIANT())) {
+            assertThat(rescued).isInstanceOf(Variant.class);
+            Variant variant = (Variant) rescued;
+            assertThat(variant.getFieldByName("extra").getFieldByName("number").getDecimal())
+                    .isEqualByComparingTo("12345678901234567890.123456789");
+            assertThat(variant.getFieldByName("ratio").getDouble()).isEqualTo(1e40);
+            json = variant.toJson();
+        } else {
+            assertThat(rescued).isInstanceOf(BinaryString.class);
+            json = rescued.toString();
+        }
+        assertThat(mapper.readTree(json)).isEqualTo(mapper.readTree(expected));
         assertThat(decoder.decode(bytes("{\"id\":9}")).rescue()).isNull();
         assertThat(decoder.decode(null).valueFields()).containsOnlyNulls();
         assertThat(decoder.decode(null).rescue()).isNull();
@@ -116,24 +144,52 @@ class JsonKafkaRescueTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testUnpairedSurrogateEscapesFollowDefaultEncoding(boolean nested) throws Exception {
+    void testStringRescueFollowsDefaultEncoding(boolean nested) {
+        KafkaFieldDecoder decoder = decoder(nested, DataTypes.STRING());
         KafkaDecodedValue decoded =
-                decoder(nested, true)
-                        .decode(
-                                bytes(
-                                        "{\"details\":{\"label\":\"\\uD800\"},\"extra\":\"\\uDC00\"}"));
+                decoder.decode(
+                        bytes("{\"details\":{\"label\":\"\\uD800\"},\"extra\":\"\\uDC00\"}"));
         Object[] values = decoded.valueFields();
         GenericRow row = nested ? (GenericRow) values[0] : GenericRow.of(values);
         assertThat(row.getRow(1, 2).getString(1).toString()).isEqualTo("?");
-        ObjectMapper mapper = new ObjectMapper();
-        assertThat(mapper.readTree(decoded.rescue()))
-                .isEqualTo(mapper.readTree("{\"extra\":\"\\uDC00\"}"));
+        assertThat(decoded.rescue()).isEqualTo(BinaryString.fromString("{\"extra\":\"?\"}"));
+        // Jackson materializes this exponent as a non-finite double and quotes it in JSON.
+        assertThat(decoder.decode(bytes("{\"extra\":1e400}")).rescue())
+                .isEqualTo(BinaryString.fromString("{\"extra\":\"Infinity\"}"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testVariantRescueReportsEncodingErrors(boolean nested) {
+        KafkaFieldDecoder decoder = decoder(nested, DataTypes.VARIANT());
+        assertVariantFailure(decoder, "{\"extra\":\"\\uDC00\"}", "Unpaired surrogate");
+        assertVariantFailure(decoder, "{\"\\uD800\":1}", "Unpaired surrogate");
+        assertVariantFailure(decoder, "{\"extra\":1e400}", "outside the Variant numeric range");
+    }
+
+    @Test
+    void testVariantRescueReportsComponentLimit() {
+        char[] text = new char[Variant.MAX_COMPONENT_SIZE / 3];
+        Arrays.fill(text, '雪');
+        assertVariantFailure(
+                decoder(false, DataTypes.VARIANT()),
+                "{\"extra\":\"" + new String(text) + "\"}",
+                "16 MiB");
+    }
+
+    private static void assertVariantFailure(
+            KafkaFieldDecoder decoder, String json, String reason) {
+        assertThatThrownBy(() -> decoder.decode(bytes(json)))
+                .isInstanceOf(KafkaRecordEncodingException.class)
+                .hasMessageStartingWith("Failed to encode rescued JSON fields into VARIANT: ")
+                .hasMessageContaining(reason)
+                .hasCauseInstanceOf(IllegalArgumentException.class);
     }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testRescueRequiresTheFixedSystemColumn(boolean nested) {
-        KafkaFieldDecoder decoder = decoder(nested, false);
+        KafkaFieldDecoder decoder = decoder(nested, null);
         assertThat(decoder.decode(bytes("{\"id\":7}")).valueFields())
                 .hasSize(nested ? 1 : VALUE_TYPE.getFieldCount());
         assertThatThrownBy(() -> decoder.decode(bytes("{\"id\":7,\"extra\":1}")))
@@ -143,8 +199,8 @@ class JsonKafkaRescueTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testStrictConversionsAndInvalidJsonAreStillRejected(boolean nested) {
-        KafkaFieldDecoder strictDecoder = decoder(nested, false);
+    void testStrictConversionsAreStillRejected(boolean nested) {
+        KafkaFieldDecoder strictDecoder = decoder(nested, null);
         String[][] invalidFields = {
             {"\"id\":\"bad\"", "$[\"id\"]"},
             {"\"details\":{\"known\":\"bad\"}", "$[\"details\"][\"known\"]"},
@@ -156,7 +212,12 @@ class JsonKafkaRescueTest {
                     .isInstanceOf(KafkaRecordEncodingException.class)
                     .hasMessageContaining(field[1]);
         }
-        KafkaFieldDecoder decoder = decoder(nested, true);
+    }
+
+    @ParameterizedTest
+    @MethodSource("layoutsAndRescueTypes")
+    void testInvalidJsonIsStillRejected(boolean nested, DataType rescueType) {
+        KafkaFieldDecoder decoder = decoder(nested, rescueType);
         for (String json :
                 Arrays.asList(
                         "{\"extra\":[",
@@ -218,10 +279,10 @@ class JsonKafkaRescueTest {
         assertThat(rescued).isEmpty();
     }
 
-    private static KafkaFieldDecoder decoder(boolean nested, boolean rescue) {
+    private static KafkaFieldDecoder decoder(boolean nested, @Nullable DataType rescueType) {
         Schema.Builder schema = Schema.newBuilder();
-        if (rescue) {
-            schema.column(KafkaTableSchema.RESCUE_COLUMN, DataTypes.STRING());
+        if (rescueType != null) {
+            schema.column(KafkaTableSchema.RESCUE_COLUMN, rescueType);
         }
         if (nested) {
             schema.column(KafkaTableSchema.VALUE_COLUMN, VALUE_TYPE);

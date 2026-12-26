@@ -165,10 +165,19 @@ class KafkaTableMappingITCase {
         assertUnchanged(path, before);
     }
 
+    private static Stream<Arguments> layoutsAndRescueTypes() {
+        return Stream.of(
+                arguments("flat", DataTypes.STRING()),
+                arguments("flat", DataTypes.VARIANT()),
+                arguments("nested", DataTypes.STRING()),
+                arguments("nested", DataTypes.VARIANT()));
+    }
+
     @ParameterizedTest
-    @ValueSource(strings = {"flat", "nested"})
-    void testJsonComplexSchemaRoundtripAndEnable(String layout) throws Exception {
-        TablePath path = TablePath.of("ddl_json", layout + "_complex");
+    @MethodSource("layoutsAndRescueTypes")
+    void testJsonComplexSchemaRoundtripAndEnable(String layout, DataType rescueType)
+            throws Exception {
+        TablePath path = TablePath.of("ddl_json", layout + "_complex_" + rescueType);
         DataType type =
                 DataTypes.ARRAY(
                         DataTypes.MAP(
@@ -188,12 +197,15 @@ class KafkaTableMappingITCase {
         Map<String, String> expected = new HashMap<>(kafkaProperties(descriptor));
         expected.put("table.kafka.enabled", "true");
         assertThat(kafkaProperties(actual)).isEqualTo(expected);
-        addColumn(path, "_kafka_rescue", DataTypes.STRING());
+        addColumn(path, "_kafka_rescue", rescueType);
         assertThat(info(path).getSchemaId()).isGreaterThan(before.getSchemaId());
-        assertThat(stored(path).getSchema().getRowType().getTypeAt(0))
+        TableDescriptor altered = stored(path);
+        assertThat(altered.getSchema().getRowType().getTypeAt(0))
                 .isEqualTo(descriptor.getSchema().getRowType().getTypeAt(0));
-        assertThat(KafkaTableSchema.resolve(stored(path)).rescuePosition()).isEqualTo(1);
-        assertThat(kafkaProperties(stored(path))).isEqualTo(expected);
+        KafkaTableSchema resolved = KafkaTableSchema.resolve(altered);
+        assertThat(resolved.rescuePosition()).isEqualTo(1);
+        assertThat(resolved.rescueType()).isEqualTo(rescueType);
+        assertThat(kafkaProperties(altered)).isEqualTo(expected);
     }
 
     @Test

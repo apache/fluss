@@ -24,6 +24,7 @@ import org.apache.fluss.kafka.format.KafkaFieldDecoder;
 import org.apache.fluss.kafka.transcode.KafkaRecordEncodingException;
 import org.apache.fluss.metadata.KafkaFieldProjection;
 import org.apache.fluss.metadata.KafkaTableSchema;
+import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonParser;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.JsonToken;
@@ -33,7 +34,10 @@ import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.util.ByteBufferBackedInputStream;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.JsonToVariant;
 
 import javax.annotation.Nullable;
 import javax.annotation.concurrent.ThreadSafe;
@@ -54,7 +58,8 @@ import java.util.Set;
 /**
  * Decodes a strict UTF-8 JSON object according to the projected Fluss fields.
  *
- * <p>Unpaired surrogate escapes follow Jackson parsing and Fluss's default string encoding.
+ * <p>Unpaired surrogate escapes follow Fluss's default string encoding for STRING values. VARIANT
+ * rescue rejects unpaired surrogates in field names and values.
  *
  * <p>Jackson's node tree preserves ordinary decimal precision but normalizes signed zero. Extreme
  * exponents may be rejected or lose numeric fidelity during parsing, including in rescued JSON.
@@ -69,13 +74,16 @@ public final class JsonKafkaFieldDecoder implements KafkaFieldDecoder {
 
     private final KafkaFieldProjection projection;
     private final boolean rescueEnabled;
+    private final boolean rescueAsVariant;
     private final boolean nested;
     private final Set<String> projectedFields = new HashSet<>();
     private final JsonToFlussConverter[] converters;
 
     /** Creates a decoder from the schema validated by the shared Kafka table contract. */
     public JsonKafkaFieldDecoder(KafkaTableSchema schema) {
-        rescueEnabled = schema.rescuePosition() >= 0;
+        DataType rescueType = schema.rescueType();
+        rescueEnabled = rescueType != null;
+        rescueAsVariant = rescueType != null && rescueType.getTypeRoot() == DataTypeRoot.VARIANT;
         nested = schema.valueConversionLayout() == KafkaValueConversionLayout.NESTED;
         if (nested) {
             RowType nestedType = (RowType) schema.valueProjection().dataTypeAt(0);
@@ -143,14 +151,28 @@ public final class JsonKafkaFieldDecoder implements KafkaFieldDecoder {
             }
             return new KafkaDecodedValue(
                     nested ? new Object[] {GenericRow.of(values)} : values,
-                    rescuedFields == null || rescuedFields.isEmpty()
-                            ? null
-                            : rescuedFields.toString());
+                    encodeRescue(rescuedFields));
         } catch (KafkaRecordEncodingException e) {
             throw e;
         } catch (IOException | RuntimeException e) {
             throw new KafkaRecordEncodingException(
                     "Kafka record value is not valid strict UTF-8 JSON.", e);
+        }
+    }
+
+    @Nullable
+    private Object encodeRescue(@Nullable ObjectNode rescuedFields) {
+        if (rescuedFields == null || rescuedFields.isEmpty()) {
+            return null;
+        }
+        if (!rescueAsVariant) {
+            return BinaryString.fromString(rescuedFields.toString());
+        }
+        try {
+            return JsonToVariant.fromJsonNode(rescuedFields);
+        } catch (IllegalArgumentException e) {
+            throw new KafkaRecordEncodingException(
+                    "Failed to encode rescued JSON fields into VARIANT: " + e.getMessage(), e);
         }
     }
 
