@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -29,6 +30,7 @@ import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -73,7 +75,7 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests partition registration against concurrent table and database deletion. */
+/** Tests schema publication, table identity and partition registration. */
 class MetadataManagerTest {
 
     @RegisterExtension
@@ -146,6 +148,38 @@ class MetadataManagerTest {
         assertThat(metadataManager.getTableRegistration(path).customProperties)
                 .containsEntry(legacyKey, "dt")
                 .containsEntry("owner", "new-owner");
+    }
+
+    @Test
+    void testSchemaIdMustFitInRecordBatches() throws Exception {
+        zookeeperClient.registerSchema(
+                TABLE_PATH, TABLE_DESCRIPTOR.getSchema(), Short.MAX_VALUE - 1);
+        alterSchema(
+                TableChange.addColumn(
+                        "value", DataTypes.INT(), null, TableChange.ColumnPosition.last()));
+        assertThat(metadataManager.getLatestSchema(TABLE_PATH).getSchemaId())
+                .isEqualTo(Short.MAX_VALUE);
+        assertThatThrownBy(() -> alterSchema(TableChange.renameColumn("value", "amount")))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("maximum schema ID");
+        assertThat(zookeeperClient.getSchemaById(TABLE_PATH, Short.MAX_VALUE + 1)).isEmpty();
+    }
+
+    @Test
+    void testNoOpAndUnsupportedChangesDoNotReachLakeCatalog() {
+        // The cluster has no lake catalog. Any attempt to synchronize would fail.
+        metadataManager.dropTable(TABLE_PATH, false);
+        TableDescriptor lakeTable =
+                TableDescriptor.builder(TABLE_DESCRIPTOR)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .build();
+        metadataManager.createTable(TABLE_PATH, remoteDataDir, lakeTable, null, false);
+        assertThatThrownBy(() -> alterSchema(TableChange.renameColumn("id", "other")))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(
+                        "Lake tables currently support only top-level ADD COLUMN LAST");
+        alterSchema(TableChange.renameColumn("id", "id"));
+        assertThat(metadataManager.getLatestSchema(TABLE_PATH).getSchemaId()).isEqualTo(1);
     }
 
     @Test
@@ -485,6 +519,11 @@ class MetadataManagerTest {
         assertThat(zookeeperClient.getPartitions(TABLE_PATH)).isEmpty();
         assertThat(zookeeperClient.databaseExists(TABLE_PATH.getDatabaseName()))
                 .isEqualTo(!dropDatabase);
+    }
+
+    private void alterSchema(TableChange change) {
+        metadataManager.alterTableSchema(
+                TABLE_PATH, Collections.singletonList(change), false, null);
     }
 
     private long createTable() {
