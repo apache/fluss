@@ -42,7 +42,7 @@ SELECT snapshot_id, total_record_count FROM my_table$lake$snapshots;
 ```
 
 :::note
-The Fluss catalog does not expose Hudi-only tables through the `$lake` suffix yet. Use Hudi's native catalog or another Hudi-compatible engine for Hudi-only reads.
+The Fluss catalog does not expose Hudi-only and Delta Lake-only tables through the `$lake` suffix yet. Use Hudi's native catalog or another Hudi-compatible engine for Hudi-only reads, and any Delta Lake reader with the table path for Delta Lake-only reads.
 :::
 
 Lake-only queries are useful when:
@@ -116,3 +116,4 @@ External engines can access the tiered lake data directly through native lake fo
 - [Paimon - Reading with other Engines](datalake-formats/paimon.md#reading-with-other-engines)
 - [Iceberg - Reading with other Engines](datalake-formats/iceberg.md#reading-with-other-engines)
 - [Hudi - Read Hudi Tables Directly](datalake-formats/hudi.md#read-hudi-tables-directly)
+- [Delta Lake - Read Delta Tables Directly](datalake-formats/delta.md#read-delta-tables-directly)
