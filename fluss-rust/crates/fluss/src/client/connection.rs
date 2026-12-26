@@ -88,13 +88,18 @@ impl FlussConnection {
         if arg.security_ssl_enabled {
             // Reading the certificate files and the system trust store blocks.
             let tls_arg = arg.clone();
-            let tls = tokio::task::spawn_blocking(move || crate::rpc::tls_client_config(&tls_arg))
-                .await
-                .map_err(|e| Error::UnexpectedError {
-                    message: "Failed to build the TLS settings".to_string(),
-                    source: Some(Box::new(e)),
-                })??;
-            connections = connections.with_tls(tls);
+            let (tls, files) =
+                tokio::task::spawn_blocking(move || crate::rpc::tls_client_config(&tls_arg))
+                    .await
+                    .map_err(|e| Error::UnexpectedError {
+                        message: "Failed to build the TLS settings".to_string(),
+                        source: Some(Box::new(e)),
+                    })??;
+            connections = connections.with_tls(tls).with_tls_reload(
+                arg.clone(),
+                files,
+                Duration::from_millis(arg.security_ssl_reload_interval_ms),
+            );
         }
         if arg.is_sasl_enabled() {
             connections = connections.with_sasl_and_authorization_id(

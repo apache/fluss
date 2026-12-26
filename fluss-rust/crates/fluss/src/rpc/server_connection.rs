@@ -16,6 +16,7 @@
 // under the License.
 
 use crate::cluster::{ServerNode, ServerType};
+use crate::config::Config;
 use crate::error::Error;
 use crate::metrics::{
     CLIENT_BYTES_RECEIVED_TOTAL, CLIENT_BYTES_SENT_TOTAL, CLIENT_REQUEST_LATENCY_MS,
@@ -33,7 +34,9 @@ use crate::rpc::message::{
     ApiVersionsRequest, AuthenticateRequest, REQUEST_HEADER_LENGTH, ReadType, RequestBody,
     RequestHeader, ResponseFrame, ResponseHeader, WriteType,
 };
+use crate::rpc::tls::{TlsFiles, reload_if_changed};
 use crate::rpc::transport::Transport;
+use arc_swap::ArcSwap;
 use futures::future::BoxFuture;
 use log::warn;
 use parking_lot::{Mutex, RwLock};
@@ -120,15 +123,18 @@ fn tls_error(error: &RpcError) -> Option<&rustls::Error> {
     io_error.get_ref()?.downcast_ref::<rustls::Error>()
 }
 
-/// Reports a TLS protocol error during connection setup as a non-retriable
-/// `AuthenticateException`, like a rejected SASL password. A new connection does not fix a
-/// certificate the server or client rejects.
-fn tls_error_to_authentication_failure(error: Error, url: &str) -> Error {
-    let tls = match &error {
+fn connection_tls_error(error: &Error) -> Option<&rustls::Error> {
+    match error {
         Error::RpcError { source, .. } => tls_error(source),
         _ => None,
-    };
-    let Some(tls) = tls else {
+    }
+}
+
+/// Reports a TLS protocol error during connection setup as a non-retriable
+/// `AuthenticateException`, like a rejected SASL password. A later connection can succeed once the
+/// reload task has loaded renewed files.
+fn tls_error_to_authentication_failure(error: Error, url: &str) -> Error {
+    let Some(tls) = connection_tls_error(&error) else {
         return error;
     };
     let hint = match tls {
@@ -345,6 +351,87 @@ async fn evict_idle_connections_until_dropped(
     }
 }
 
+/// The minimum time between two checks of the TLS files caused by failed handshakes.
+const TLS_RELOAD_MIN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Checks the TLS files every `interval`, unless it is zero. A `failed_handshake` causes an
+/// additional check, at most once every [`TLS_RELOAD_MIN_INTERVAL`].
+async fn reload_tls_until_dropped(
+    tls: Weak<ArcSwap<ClientConfig>>,
+    config: Config,
+    files: TlsFiles,
+    interval: Duration,
+    failed_handshake: Arc<Notify>,
+) {
+    let config = Arc::new(config);
+    let paths = [
+        &config.security_ssl_ca_path,
+        &config.security_ssl_certificate_path,
+        &config.security_ssl_key_path,
+    ]
+    .into_iter()
+    .flatten()
+    .map(|path| format!("'{path}'"))
+    .collect::<Vec<_>>()
+    .join(", ");
+    let mut files = Arc::new(files);
+    let mut last_error = None;
+    let mut next_triggered_check = Instant::now();
+    loop {
+        let handshake_failed = async {
+            tokio::time::sleep_until(next_triggered_check).await;
+            failed_handshake.notified().await;
+        };
+        tokio::select! {
+            () = tokio::time::sleep(interval), if !interval.is_zero() => {}
+            () = handshake_failed => {
+                next_triggered_check = Instant::now() + TLS_RELOAD_MIN_INTERVAL;
+            }
+        }
+        let Some(tls) = tls.upgrade() else {
+            return;
+        };
+        reload_tls_once(&tls, &config, &paths, &mut files, &mut last_error).await;
+    }
+}
+
+/// Reads the TLS files once. When their contents differ from `files`, publishes the settings
+/// built from them to `tls` and updates `files`. `paths` names the files in log messages.
+async fn reload_tls_once(
+    tls: &ArcSwap<ClientConfig>,
+    config: &Arc<Config>,
+    paths: &str,
+    files: &mut Arc<TlsFiles>,
+    last_error: &mut Option<String>,
+) {
+    let (reload_config, previous) = (Arc::clone(config), Arc::clone(files));
+    let reloaded =
+        tokio::task::spawn_blocking(move || reload_if_changed(&reload_config, &previous))
+            .await
+            .map_err(|e| format!("the reload task failed: {e}"))
+            .and_then(|result| result.map_err(|e| e.to_string()));
+    match reloaded {
+        Ok(None) => *last_error = None,
+        Ok(Some((new_tls, new_files))) => {
+            *last_error = None;
+            tls.store(new_tls);
+            *files = Arc::new(new_files);
+            log::info!("Reloaded the TLS files {paths}. New connections use them.");
+        }
+        Err(error) => {
+            if last_error.as_ref() == Some(&error) {
+                log::debug!("Failed again to reload the TLS files {paths}: {error}");
+            } else {
+                log::warn!(
+                    "Failed to reload the TLS files {paths}. New connections keep using the \
+                     certificates loaded before. Cause: {error}"
+                );
+            }
+            *last_error = Some(error);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RpcClient {
     cache: Arc<RwLock<ConnectionCache>>,
@@ -354,7 +441,12 @@ pub struct RpcClient {
     /// Closes idle connections, started once a connection is made.
     idle_eviction_task: OnceLock<JoinHandle<()>>,
     max_message_size: usize,
-    tls: Option<Arc<ClientConfig>>,
+    /// Read once per connection attempt, so that a reload reaches only new connections.
+    tls: Option<Arc<ArcSwap<ClientConfig>>>,
+    tls_reload_task: Option<JoinHandle<()>>,
+    /// Wakes the reload task: the server may already use a certificate that only the new files
+    /// trust, or reject the client certificate loaded before.
+    tls_handshake_failed: Arc<Notify>,
     authentication: Option<Authentication>,
 }
 
@@ -368,6 +460,8 @@ impl RpcClient {
             idle_eviction_task: OnceLock::new(),
             max_message_size: usize::MAX,
             tls: None,
+            tls_reload_task: None,
+            tls_handshake_failed: Default::default(),
             authentication: None,
         }
     }
@@ -410,7 +504,32 @@ impl RpcClient {
 
     /// Connects over TLS with these settings.
     pub(crate) fn with_tls(mut self, tls: Arc<ClientConfig>) -> Self {
-        self.tls = Some(tls);
+        self.tls = Some(Arc::new(ArcSwap::new(tls)));
+        self
+    }
+
+    /// Checks the files of `config` every `interval` and after a failed handshake, and connects
+    /// new connections with the TLS settings built from them once their contents differ from
+    /// `files`. Open connections keep the settings of their handshake. It does nothing when no
+    /// file is configured, or when [`with_tls`](Self::with_tls) was not called. The caller must
+    /// run it inside a tokio runtime.
+    pub(crate) fn with_tls_reload(
+        mut self,
+        config: Config,
+        files: TlsFiles,
+        interval: Duration,
+    ) -> Self {
+        if let Some(tls) = &self.tls {
+            if !files.is_empty() {
+                self.tls_reload_task = Some(tokio::spawn(reload_tls_until_dropped(
+                    Arc::downgrade(tls),
+                    config,
+                    files,
+                    interval,
+                    Arc::clone(&self.tls_handshake_failed),
+                )));
+            }
+        }
         self
     }
 
@@ -536,7 +655,7 @@ impl RpcClient {
                             message: format!("Invalid TLS server name '{host}': {e}"),
                         }
                     })?;
-                    Some((tls, name))
+                    Some((tls.load_full(), name))
                 }
                 None => None,
             };
@@ -573,9 +692,14 @@ impl RpcClient {
             Ok(connection)
         };
         let connecting = async {
-            connecting
-                .await
-                .map_err(|e| tls_error_to_authentication_failure(e, &url))
+            connecting.await.map_err(|e| {
+                if connection_tls_error(&e)
+                    .is_some_and(|tls| !matches!(tls, rustls::Error::InvalidMessage(_)))
+                {
+                    self.tls_handshake_failed.notify_one();
+                }
+                tls_error_to_authentication_failure(e, &url)
+            })
         };
         match self.timeout {
             Some(timeout) => tokio::time::timeout(timeout, connecting)
@@ -670,6 +794,9 @@ impl Drop for RpcClient {
     fn drop(&mut self) {
         if let Some(idle_eviction_task) = self.idle_eviction_task.get() {
             idle_eviction_task.abort();
+        }
+        if let Some(tls_reload_task) = &self.tls_reload_task {
+            tls_reload_task.abort();
         }
     }
 }
@@ -2738,11 +2865,11 @@ mod tests {
 
     mod tls {
         use super::*;
-        use crate::config::Config;
         use crate::proto::AuthenticateRequest as ProtoAuthenticateRequest;
         use fluss_test_cluster::certs::TestCertificates;
         use prost::Message;
         use std::path::{Path, PathBuf};
+        use tokio::io::AsyncBufReadExt;
         use tokio_rustls::TlsAcceptor;
         use tokio_rustls::rustls::crypto::ring;
         use tokio_rustls::rustls::pki_types::pem::PemObject;
@@ -2830,7 +2957,7 @@ mod tests {
         fn client(config: &Config) -> RpcClient {
             let client = RpcClient::new()
                 .with_timeout(Duration::from_secs(10))
-                .with_tls(crate::rpc::tls_client_config(config).unwrap());
+                .with_tls(crate::rpc::tls_client_config(config).unwrap().0);
             if config.is_mtls_enabled() {
                 client.with_mutual_tls()
             } else if config.is_sasl_enabled() {
@@ -3084,15 +3211,19 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let certificates = TestCertificates::generate(dir.path());
             // A plaintext Fluss server answers with a frame that is not a TLS record.
-            let (result, ()) = connect_tls(&tls_config(&certificates), "localhost", async |l| {
-                let (mut stream, _) = l.accept().await.unwrap();
+            let listener = bind().await;
+            let node = tls_node("localhost", &listener);
+            let client = client(&tls_config(&certificates));
+            let (result, ()) = tokio::join!(client.get_connection(&node), async {
+                let (mut stream, _) = listener.accept().await.unwrap();
                 let mut hello = [0u8; 5];
                 stream.read_exact(&mut hello).await.unwrap();
                 stream.write_i32(5).await.unwrap();
                 stream.write_all(&[1, 0, 0, 0, 0]).await.unwrap();
-            })
-            .await;
+            });
             assert_authentication_failure(result, "security.ssl.enabled.listeners");
+            let requested_check = client.tls_handshake_failed.notified().now_or_never();
+            assert!(requested_check.is_none());
         }
 
         #[tokio::test]
@@ -3121,6 +3252,232 @@ mod tests {
             .await;
             let error = result.expect_err("the connection must fail");
             assert!(error.is_retriable(), "{error}");
+        }
+
+        /// A client whose reload task checks the files of `config` every `interval`.
+        fn reloading_client(config: &Config, interval: Duration) -> RpcClient {
+            let (tls, files) = crate::rpc::tls_client_config(config).unwrap();
+            RpcClient::new()
+                .with_timeout(Duration::from_secs(10))
+                .with_tls(tls)
+                .with_tls_reload(config.clone(), files, interval)
+        }
+
+        fn serve_connections(listener: TcpListener, acceptor: TlsAcceptor) -> JoinHandle<()> {
+            tokio::spawn(async move {
+                loop {
+                    let (stream, _) = listener.accept().await.unwrap();
+                    let acceptor = acceptor.clone();
+                    tokio::spawn(async move {
+                        let Ok(stream) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let mut stream = BufStream::new(stream);
+                        answer_api_versions(&mut stream, &ServerType::TabletServer, || {}).await;
+                        while stream.fill_buf().await.is_ok_and(|b| !b.is_empty()) {
+                            let (_, request_id, _) = read_request(&mut stream).await;
+                            let response = crate::proto::AuthenticateResponse { challenge: None };
+                            write_response(&mut stream, request_id, response).await;
+                        }
+                    });
+                }
+            })
+        }
+
+        async fn connect_until(
+            client: &RpcClient,
+            node: &ServerNode,
+            succeeds: bool,
+        ) -> Result<ServerConnection, Error> {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    client.disconnect_endpoint(node);
+                    let result = client.get_connection(node).await;
+                    if result.is_ok() == succeeds {
+                        return result;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the reload task did not pick up the changed file")
+        }
+
+        #[tokio::test]
+        async fn new_connections_use_the_changed_ca_file() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let ca = dir.path().join("reloaded-ca.pem");
+            std::fs::copy(certificates.ca(), &ca).unwrap();
+            let config = Config {
+                security_ssl_ca_path: path(&ca),
+                ..tls_config(&certificates)
+            };
+            let listener = bind().await;
+            let node = tls_node("localhost", &listener);
+            let server = serve_connections(listener, Server::new(&certificates).acceptor());
+            let client = reloading_client(&config, Duration::from_millis(20));
+            let open = client.get_connection(&node).await.unwrap();
+
+            std::fs::copy(certificates.other_ca(), &ca).unwrap();
+            let error = connect_until(&client, &node, false).await.unwrap_err();
+            assert!(error.to_string().contains("UnknownIssuer"), "{error}");
+            open.request(AuthenticateRequest::new_mtls()).await.unwrap();
+
+            std::fs::copy(certificates.ca(), &ca).unwrap();
+            connect_until(&client, &node, true).await.unwrap();
+            server.abort();
+        }
+
+        #[tokio::test]
+        async fn new_connections_use_the_renewed_client_certificate() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let certificate = dir.path().join("renewed.crt");
+            let key = dir.path().join("renewed.key");
+            for versions in [TLS12, TLS13] {
+                std::fs::copy(certificates.expired_certificate(), &certificate).unwrap();
+                std::fs::copy(certificates.expired_key(), &key).unwrap();
+                let config = Config {
+                    security_ssl_certificate_path: path(&certificate),
+                    security_ssl_key_path: path(&key),
+                    ..mtls_config(&certificates)
+                };
+                let acceptor = Server {
+                    client_ca: Some(certificates.ca()),
+                    versions,
+                    ..Server::new(&certificates)
+                }
+                .acceptor();
+                let listener = bind().await;
+                let node = tls_node("localhost", &listener);
+                let server = serve_connections(listener, acceptor);
+                let client = reloading_client(&config, Duration::from_secs(600));
+
+                // The renewed files are in place, but the client still uses the expired
+                // certificate. Only the rejected handshake can cause a check within the interval.
+                std::fs::copy(certificates.client_certificate(), &certificate).unwrap();
+                std::fs::copy(certificates.client_key(), &key).unwrap();
+                assert_authentication_failure(
+                    client.get_connection(&node).await,
+                    "received fatal alert: CertificateExpired",
+                );
+                connect_until(&client, &node, true).await.unwrap();
+                server.abort();
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_handshake_checks_the_files_before_the_interval() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let ca = dir.path().join("reloaded-ca.pem");
+            std::fs::copy(certificates.other_ca(), &ca).unwrap();
+            let config = Config {
+                security_ssl_ca_path: path(&ca),
+                ..tls_config(&certificates)
+            };
+            let listener = bind().await;
+            let node = tls_node("localhost", &listener);
+            let server = serve_connections(listener, Server::new(&certificates).acceptor());
+            let client = reloading_client(&config, Duration::from_secs(600));
+
+            // The new CA file is in place, but the client still uses the one it started with.
+            std::fs::copy(certificates.ca(), &ca).unwrap();
+            assert_authentication_failure(client.get_connection(&node).await, "UnknownIssuer");
+            connect_until(&client, &node, true).await.unwrap();
+            server.abort();
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn failed_handshakes_check_the_files_at_most_once_per_minimum_interval() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let ca = dir.path().join("reloaded-ca.pem");
+            let config = Config {
+                security_ssl_ca_path: path(&ca),
+                ..tls_config(&certificates)
+            };
+            // Zero disables only the periodic check.
+            for interval in [Duration::from_secs(600), Duration::ZERO] {
+                std::fs::copy(certificates.ca(), &ca).unwrap();
+                let client = reloading_client(&config, interval);
+                assert!(client.tls_reload_task.is_some());
+                let tls = client.tls.as_ref().unwrap();
+                let start = Instant::now();
+                let reloaded_after = async |new_ca: PathBuf| {
+                    let before = tls.load_full();
+                    std::fs::copy(new_ca, &ca).unwrap();
+                    client.tls_handshake_failed.notify_one();
+                    while Arc::ptr_eq(&before, &tls.load_full()) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    start.elapsed()
+                };
+
+                let first = reloaded_after(certificates.other_ca()).await;
+                assert!(first < Duration::from_secs(1), "{first:?}");
+                // The second failure waits for the minimum interval, but is not lost.
+                let second = reloaded_after(certificates.ca()).await;
+                assert!(second >= TLS_RELOAD_MIN_INTERVAL, "{second:?}");
+                assert!(
+                    second < TLS_RELOAD_MIN_INTERVAL + Duration::from_secs(1),
+                    "{second:?}"
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn failed_reload_keeps_the_current_certificates() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let ca = dir.path().join("reloaded-ca.pem");
+            std::fs::copy(certificates.ca(), &ca).unwrap();
+            let config = Arc::new(Config {
+                security_ssl_ca_path: path(&ca),
+                ..tls_config(&certificates)
+            });
+            let (initial, files) = crate::rpc::tls_client_config(&config).unwrap();
+            let tls = ArcSwap::new(Arc::clone(&initial));
+            let mut files = Arc::new(files);
+            let mut last_error = None;
+
+            std::fs::write(&ca, "not a certificate").unwrap();
+            // The second check fails the same way, which the task logs at debug level only.
+            for _ in 0..2 {
+                reload_tls_once(&tls, &config, "", &mut files, &mut last_error).await;
+                assert!(Arc::ptr_eq(&initial, &tls.load_full()));
+                let error = last_error.as_deref().expect("an invalid CA file must fail");
+                assert!(error.contains("holds no certificate"), "{error}");
+            }
+
+            std::fs::copy(certificates.other_ca(), &ca).unwrap();
+            reload_tls_once(&tls, &config, "", &mut files, &mut last_error).await;
+            let reloaded = tls.load_full();
+            assert!(!Arc::ptr_eq(&initial, &reloaded));
+            assert_eq!(last_error, None);
+
+            // Unchanged files publish nothing.
+            reload_tls_once(&tls, &config, "", &mut files, &mut last_error).await;
+            assert!(Arc::ptr_eq(&reloaded, &tls.load_full()));
+        }
+
+        #[tokio::test]
+        async fn reload_task_stops_with_client() {
+            let dir = tempfile::tempdir().unwrap();
+            let certificates = TestCertificates::generate(dir.path());
+            let config = tls_config(&certificates);
+            let client = reloading_client(&config, Duration::from_secs(600));
+            let task = client.tls_reload_task.as_ref().unwrap().abort_handle();
+            assert!(!task.is_finished());
+            drop(client);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !task.is_finished() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("dropping the client must stop the reload task");
         }
     }
 }
