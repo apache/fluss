@@ -170,6 +170,25 @@ SELECT * FROM orders;
 +----------+------------+----------+-------------+-----------+
 ```
 
+### Correcting values with Flink SQL
+
+Flink rejects an `UPDATE` during planning if its `SET` clause assigns any sequence or protected column.
+The entire statement fails, even if it also assigns ungrouped columns. You can still update ungrouped
+non-key columns and refer to grouped columns in `WHERE`.
+
+To correct a group, use a partial-column `INSERT INTO` with the primary key and **all** columns in that
+group. Supply an equal or newer sequence. If the stored sequence is `NULL`, supply a non-null value.
+For example, to correct the payment status above without changing the shipping details, reuse `pay_time = 200`:
+
+```sql
+INSERT INTO orders (order_id, pay_status, pay_time) VALUES (1, 'paid', 200);
+```
+
+A lower sequence cannot overwrite an erroneously high one. If your table allows `DELETE` and the delete
+removes the entire row, save the full row, delete it, then reinsert the corrected row with all its columns.
+Coordinate with other writers because the delete and insert are separate operations. A delete that retains
+the stored sequence does not allow a lower sequence to take effect.
+
 ### Composite Sequence Columns
 
 Naming more than one sequence column declares a composite sequence key. The columns are compared in the declared
