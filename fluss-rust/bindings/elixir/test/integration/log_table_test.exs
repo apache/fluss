@@ -353,6 +353,34 @@ defmodule Fluss.Integration.LogTableTest do
 
       cleanup_table(admin, table_name)
     end
+
+    test "rejects offsets saved before the table was recreated", %{conn: conn, admin: admin} do
+      table_name = "ex_test_recreated_table_#{:rand.uniform(100_000)}"
+      cleanup_table(admin, table_name)
+      descriptor = Fluss.TableDescriptor.new!(id_name_schema(), bucket_count: 1)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      table = Fluss.Table.get!(conn, @database, table_name)
+      writer = Fluss.AppendWriter.new!(table)
+      {:ok, _} = Fluss.AppendWriter.append(writer, [1, "old"])
+      :ok = Fluss.AppendWriter.flush(writer)
+      scanner = Fluss.LogScanner.new!(table)
+      :ok = Fluss.LogScanner.subscribe(scanner, 0, Fluss.earliest_offset())
+      scan_records = poll_scan_records(scanner, 1)
+      saved = Enum.reduce(scan_records, %{}, &Map.merge(&2, &1.next_offsets))
+
+      :ok = Fluss.Admin.drop_table(admin, @database, table_name)
+      :ok = Fluss.Admin.create_table(admin, @database, table_name, descriptor)
+
+      scanner = conn |> Fluss.Table.get!(@database, table_name) |> Fluss.LogScanner.new!()
+
+      assert {:error, %Fluss.Error{code: :client_error, message: message}} =
+               Fluss.LogScanner.subscribe_buckets(scanner, saved)
+
+      assert message =~ "the offsets are for table id"
+
+      cleanup_table(admin, table_name)
+    end
   end
 
   describe "poll" do
@@ -443,6 +471,11 @@ defmodule Fluss.Integration.LogTableTest do
 
       :ok =
         Fluss.LogScanner.subscribe_partition_buckets(Fluss.LogScanner.new!(table), next_offsets)
+
+      other_table = Map.new(next_offsets, fn {b, o} -> {%{b | table_id: b.table_id + 1}, o} end)
+
+      assert {:error, %Fluss.Error{code: :client_error}} =
+               Fluss.LogScanner.subscribe_partition_buckets(scanner, other_table)
 
       ids_by_partition =
         for s <- scan_records,

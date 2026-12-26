@@ -25,7 +25,7 @@ use fluss::error::Error;
 use fluss::metadata::{Column, TableBucket};
 use fluss::record::{ChangeType, ScanRecords};
 use rustler::env::OwnedEnv;
-use rustler::{Encoder, Env, LocalPid, Monitor, NifStruct, ResourceArc, Term};
+use rustler::{Atom, Encoder, Env, LocalPid, Monitor, NifStruct, ResourceArc, Term};
 use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -36,6 +36,7 @@ use tokio::task::AbortHandle;
 pub struct LogScannerResource {
     pub inner: LogScanner,
     pub columns: Vec<Column>,
+    table_id: i64,
     /// Set while a poll runs; core's scanner is single-consumer.
     polling: AtomicBool,
     running_poll: Mutex<Option<RunningPoll>>,
@@ -112,16 +113,33 @@ fn log_scanner_new(
     table: ResourceArc<TableResource>,
 ) -> Result<ResourceArc<LogScannerResource>, rustler::Error> {
     let _guard = RUNTIME.enter();
-    let (inner, columns) = table.with_table(|t| {
+    let (inner, columns, table_id) = table.with_table(|t| {
         let inner = t.new_scan().create_log_scanner().map_err(to_nif_err)?;
-        Ok((inner, t.get_table_info().schema.columns().to_vec()))
+        let info = t.get_table_info();
+        Ok((inner, info.schema.columns().to_vec(), info.table_id))
     })?;
     Ok(ResourceArc::new(LogScannerResource {
         inner,
         columns,
+        table_id,
         polling: AtomicBool::new(false),
         running_poll: Mutex::new(None),
     }))
+}
+
+/// Checks the table ids of `Fluss.TableBucket` keys against the scanner's table.
+#[rustler::nif]
+fn log_scanner_check_table_ids(
+    scanner: ResourceArc<LogScannerResource>,
+    table_ids: Vec<i64>,
+) -> Result<Atom, rustler::Error> {
+    match table_ids.iter().find(|id| **id != scanner.table_id) {
+        Some(id) => Err(client_err(format!(
+            "the offsets are for table id {id}, but the scanner's table id is {}",
+            scanner.table_id
+        ))),
+        None => Ok(atoms::ok()),
+    }
 }
 
 #[rustler::nif]
