@@ -2754,9 +2754,13 @@ public class ConfigOptions {
             key("table.kafka.enabled")
                     .booleanType()
                     .defaultValue(false)
-                    .withDescription(
-                            "Whether to expose this table as a Kafka topic. Requires a non-partitioned "
-                                    + "log table using the Arrow log format.");
+                    .withDescription("Whether to expose this Arrow log table as a Kafka topic.");
+
+    /** Partition mappings use {@code table.kafka.partition.<column>.value}. */
+    public static final String TABLE_KAFKA_PARTITION_PREFIX = "table.kafka.partition.";
+
+    /** Suffix of the per-column Kafka partition mapping property. */
+    public static final String TABLE_KAFKA_PARTITION_VALUE_SUFFIX = ".value";
 
     public static final ConfigOption<KafkaValueConversionType> TABLE_KAFKA_CONVERT_VALUE_TYPE =
             key("table.kafka.convert.value.type")
@@ -3533,6 +3537,30 @@ public class ConfigOptions {
                                     + "access other databases. When Kafka is enabled, the coordinator creates "
                                     + "the configured database if missing, including 'fluss'. With Kafka disabled, "
                                     + "native initialization creates 'fluss' only when the cluster has no databases.");
+
+    /** Maximum number of destination buckets per Kafka partition batch. */
+    public static final ConfigOption<Integer> KAFKA_PARTITIONED_WRITE_MAX_TARGETS =
+            key("kafka.partitioned-write.max-targets")
+                    .intType()
+                    .defaultValue(256)
+                    .withDescription("Maximum physical buckets per Kafka partition batch.");
+
+    /** Maximum combined WAL payload size per Kafka partition batch. */
+    public static final ConfigOption<MemorySize> KAFKA_PARTITIONED_WRITE_MAX_OUTPUT_BYTES =
+            key("kafka.partitioned-write.max-output-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(32))
+                    .withDescription(
+                            "Maximum encoded WAL bytes per Kafka partition batch. Each destination "
+                                    + "must fit in the remaining budget in whole server buffer pages.");
+
+    /** Maximum combined frame size of the forwarding RPCs in flight. */
+    public static final ConfigOption<MemorySize> KAFKA_PARTITIONED_WRITE_MAX_INFLIGHT_BYTES =
+            key("kafka.partitioned-write.max-inflight-bytes")
+                    .memoryType()
+                    .defaultValue(MemorySize.ofMebiBytes(128))
+                    .withDescription(
+                            "Maximum bytes in concurrent Kafka forwarding RPCs per TabletServer.");
 
     /**
      * Compaction style for Fluss's kv, which is same to rocksdb's, but help use avoid including

@@ -60,7 +60,8 @@ public class KafkaServerTestBase extends ReplicaTestBase {
                 scannerManager,
                 testCoordinatorGateway,
                 "INTERNAL",
-                ConsumerOffsetTableConfig.from(conf));
+                ConsumerOffsetTableConfig.from(conf),
+                rpcClient);
     }
 
     @AfterEach

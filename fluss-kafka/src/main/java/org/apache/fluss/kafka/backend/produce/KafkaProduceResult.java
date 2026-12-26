@@ -98,7 +98,7 @@ public final class KafkaProduceResult {
             return error;
         }
 
-        /** Returns the first appended offset, or {@code -1} on failure. */
+        /** Returns the first appended offset, or {@code -1} for unknown offsets or failures. */
         public long baseOffset() {
             return baseOffset;
         }
