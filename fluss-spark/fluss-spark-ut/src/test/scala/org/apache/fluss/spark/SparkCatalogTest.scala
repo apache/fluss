@@ -40,7 +40,8 @@ class SparkCatalogTest extends FlussSparkTestBase {
     // Always a default database 'fluss'.
     checkAnswer(sql("SHOW DATABASES"), Row(DEFAULT_DATABASE) :: Nil)
 
-    sql("CREATE DATABASE testdb COMMENT 'created by spark'")
+    sql(
+      "CREATE DATABASE testdb COMMENT 'created by spark' WITH DBPROPERTIES ('tier' = 'cold', 'region' = 'eu')")
     checkAnswer(sql("SHOW DATABASES"), Row(DEFAULT_DATABASE) :: Row("testdb") :: Nil)
 
     checkAnswer(
@@ -49,6 +50,18 @@ class SparkCatalogTest extends FlussSparkTestBase {
         "Comment",
         "created by spark") :: Nil
     )
+
+    sql("ALTER DATABASE testdb SET DBPROPERTIES ('tier' = 'hot', 'team' = 'analytics')")
+    val properties = admin.getDatabaseInfo("testdb").get().getDatabaseDescriptor.getCustomProperties
+    assertThat(properties)
+      .containsEntry("tier", "hot")
+      .containsEntry("team", "analytics")
+      .containsEntry("region", "eu")
+
+    val error = intercept[UnsupportedOperationException] {
+      sql("ALTER DATABASE testdb SET LOCATION 'file:/fluss-namespace'").collect()
+    }
+    assertThat(error).hasMessage("Only setting custom database properties is supported in Fluss.")
 
     sql("DROP DATABASE testdb")
     checkAnswer(sql("SHOW DATABASES"), Row(DEFAULT_DATABASE) :: Nil)
