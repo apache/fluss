@@ -32,6 +32,7 @@ public class KvRecordReadContext implements KvRecordBatch.ReadContext {
     private final KvFormat kvFormat;
     private final SchemaGetter schemaGetter;
     private final Map<Integer, RowDecoder> rowDecoderCache;
+    private Map<Integer, RowDecoder> deleteRowDecoderCache;
 
     private KvRecordReadContext(KvFormat kvFormat, SchemaGetter schemaGetter) {
         this.kvFormat = kvFormat;
@@ -57,6 +58,27 @@ public class KvRecordReadContext implements KvRecordBatch.ReadContext {
                     Schema schema = schemaGetter.getSchema((short) schemaId);
                     return RowDecoder.create(
                             kvFormat, schema.getRowType().getChildren().toArray(new DataType[0]));
+                });
+    }
+
+    @Override
+    public RowDecoder getDeleteRowDecoder(int schemaId) {
+        if (kvFormat != KvFormat.COMPACTED) {
+            return getRowDecoder(schemaId);
+        }
+        if (deleteRowDecoderCache == null) {
+            deleteRowDecoderCache = new HashMap<>();
+        }
+        return deleteRowDecoderCache.computeIfAbsent(
+                schemaId,
+                id -> {
+                    Schema schema = schemaGetter.getSchema((short) schemaId);
+                    DataType[] fieldTypes =
+                            schema.getRowType().getChildren().toArray(new DataType[0]);
+                    for (int i = 0; i < fieldTypes.length; i++) {
+                        fieldTypes[i] = fieldTypes[i].copy(true);
+                    }
+                    return RowDecoder.create(kvFormat, fieldTypes);
                 });
     }
 }

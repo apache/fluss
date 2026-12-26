@@ -206,8 +206,9 @@ When targeting sequence groups, `DELETE` compares sequence columns just like an 
   sequence values to block older writes from resurrecting the cleared columns. Rejected groups and ungrouped
   columns stay unchanged (use a partial delete targeting only ungrouped columns to clear them unconditionally).
   A delete for a missing key or with no accepted sequence group
-  emits no changelog and leaves state and TTL unchanged. Clearing a `NOT NULL` column raises
-  `InvalidKvMutationException`; make the column nullable or enable whole-row removal.
+  emits no changelog and leaves state and TTL unchanged. `CREATE TABLE` rejects `NOT NULL` protected columns
+  when `table.delete.behavior` is `allow` (the default) and `remove-record-on-delete` is not enabled for the group.
+  Make the column nullable, enable `remove-record-on-delete`, or set `table.delete.behavior` to `ignore` or `disable`.
 - **Whole-row removal**: Set `'fields.<sequence-columns>.sequence-group.remove-record-on-delete' = 'true'` on a
   declared group to physically remove the entire row whenever that group accepts a delete, even if another group
   rejects it. Physical deletion leaves no tombstone or stored sequence, so a later out-of-order write can recreate
@@ -270,6 +271,9 @@ custom properties. Sequence groups cannot be added, changed, or removed with `AL
 `ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. A partial update
 must target all sequence and protected columns of each group or none of them.
 
+- Fluss ignores a delete for a missing key and stores neither a tombstone nor a sequence value.
+  A later out-of-order write with an older sequence can therefore insert the row.
+
 When `table.datalake.enabled` is `true`, Fluss applies sequence groups on the write path before
 emitting the changelog. The lake table receives the merged results without a separate sequence group
 configuration. `ENABLE FLUSS ON LAKE TABLE` does not yet support adopting existing Paimon tables
@@ -297,8 +301,7 @@ Upgrade all TabletServers and the CoordinatorServer before declaring sequence gr
 must not serve tables with sequence groups, including after a rollback.
 
 Newer clients reject creating tables with sequence groups against an older CoordinatorServer rather than
-silently dropping group metadata (`CREATE_TABLE` v2 for sequence groups; v3 when
-`fields.<sequence-columns>.sequence-group.remove-record-on-delete` is `true`). Conditional deletes reuse
+silently dropping group metadata. All sequence groups require `CREATE_TABLE` v2. Conditional deletes reuse
 the per-record mutation types in `PUT_KV` v4 but require upgraded TabletServers. Older v4 TabletServers
 reject conditional deletes with `InvalidKvMutationException`. Upgrade writers as well: older clients
 send unconditional deletes without sequence values.

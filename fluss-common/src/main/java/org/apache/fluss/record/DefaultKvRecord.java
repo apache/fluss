@@ -258,7 +258,10 @@ public class DefaultKvRecord implements KvRecord {
                 keyOffset,
                 keyLength,
                 mutationType,
-                readContext.getRowDecoder(schemaId));
+                mutationType == MutationType.DELETE
+                                && totalSize > (keyOffset - position) + keyLength
+                        ? readContext.getDeleteRowDecoder(schemaId)
+                        : readContext.getRowDecoder(schemaId));
     }
 
     /** Calculate the size of the kv record write to batch, including {@link #LENGTH_LENGTH}. */

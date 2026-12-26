@@ -1106,29 +1106,17 @@ class TableManagerITCase {
 
     // Test methods for table creation restrictions
 
-    @ParameterizedTest
-    @ValueSource(ints = {1, 3})
-    void testCreateTableMinimumVersion(int version) throws Exception {
+    @Test
+    void testIndexedTableRequiresCreateTableV1() throws Exception {
         AdminGateway adminGateway = getAdminGateway();
-        TablePath path = tableNames.tablePath("fluss", "orders_v" + version);
+        TablePath path = tableNames.tablePath("fluss", "indexed_orders");
         CoordinatorService service =
                 FLUSS_CLUSTER_EXTENSION.getCoordinatorServer().getCoordinatorService();
-        TableDescriptor descriptor = indexedTable(1);
-        if (version == 3) {
-            Schema schema =
-                    Schema.newBuilder()
-                            .column("id", DataTypes.INT())
-                            .column("ts", DataTypes.INT())
-                            .column("v", DataTypes.INT())
-                            .primaryKey("id")
-                            .sequenceGroup(Arrays.asList("ts"), Arrays.asList("v"), true)
-                            .build();
-            descriptor = TableDescriptor.builder().schema(schema).distributedBy(1).build();
-        }
-        CreateTableRequest request = newCreateTableRequest(path, descriptor, false);
+        TableDescriptor indexed = indexedTable(1);
+        CreateTableRequest request = newCreateTableRequest(path, indexed, false);
         service.setCurrentSession(
                 new Session(
-                        (short) (version - 1),
+                        (short) 0,
                         "CLIENT",
                         false,
                         InetAddress.getLoopbackAddress(),
@@ -1136,7 +1124,7 @@ class TableManagerITCase {
         try {
             assertThatThrownBy(() -> service.createTable(request))
                     .isInstanceOf(UnsupportedVersionException.class)
-                    .hasMessageContaining("CREATE_TABLE version " + version + " or newer");
+                    .hasMessageContaining("CREATE_TABLE version 1 or newer");
         } finally {
             service.setCurrentSession(null);
         }

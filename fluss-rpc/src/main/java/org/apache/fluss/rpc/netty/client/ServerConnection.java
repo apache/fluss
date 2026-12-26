@@ -488,18 +488,6 @@ final class ServerConnection {
                                 + version
                                 + '.');
             }
-            if (version < ApiKeys.CREATE_TABLE_REMOVE_RECORD_ON_DELETE_MIN_VERSION
-                    && schema.getSequenceGroups().stream()
-                            .anyMatch(Schema.SequenceGroup::isRemoveRecordOnDelete)) {
-                throw new UnsupportedVersionException(
-                        "Whole-record deletion by sequence groups requires CREATE_TABLE version "
-                                + ApiKeys.CREATE_TABLE_REMOVE_RECORD_ON_DELETE_MIN_VERSION
-                                + " or newer, but server "
-                                + node
-                                + " negotiated version "
-                                + version
-                                + '.');
-            }
         }
 
         if ((apiKey == ApiKeys.FETCH_LOG

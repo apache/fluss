@@ -58,13 +58,13 @@ public class FirstRowRowMerger implements RowMerger {
     }
 
     @Override
-    public boolean supportsConditionalDelete() {
-        return false;
+    public BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow) {
+        throw RowMerger.unsupportedConditionalDelete();
     }
 
     @Nullable
     @Override
-    public BinaryValue delete(BinaryValue oldRow, @Nullable BinaryValue deleteRow) {
+    public BinaryValue delete(BinaryValue oldRow) {
         throw new UnsupportedOperationException(
                 "DELETE is not supported for the first_row merge engine.");
     }

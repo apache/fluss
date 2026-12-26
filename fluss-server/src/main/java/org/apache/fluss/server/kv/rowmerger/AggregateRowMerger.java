@@ -124,13 +124,12 @@ public class AggregateRowMerger implements RowMerger {
     }
 
     @Override
-    public boolean supportsConditionalDelete() {
-        return false;
+    public BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow) {
+        throw RowMerger.unsupportedConditionalDelete();
     }
 
     @Override
-    public BinaryValue delete(BinaryValue oldValue, @Nullable BinaryValue deleteRow) {
-        RowMerger.requireUnconditionalDelete(deleteRow);
+    public BinaryValue delete(BinaryValue oldValue) {
         // Remove the entire row (returns null to indicate deletion)
         return null;
     }
@@ -404,13 +403,12 @@ public class AggregateRowMerger implements RowMerger {
         }
 
         @Override
-        public boolean supportsConditionalDelete() {
-            return false;
+        public BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow) {
+            throw RowMerger.unsupportedConditionalDelete();
         }
 
         @Override
-        public BinaryValue delete(BinaryValue oldValue, @Nullable BinaryValue deleteRow) {
-            RowMerger.requireUnconditionalDelete(deleteRow);
+        public BinaryValue delete(BinaryValue oldValue) {
             // Fast path: if oldValue uses the same schema as target, use simple logic
             if (oldValue.schemaId == targetSchemaId) {
                 BitSet targetPosBitSet = getOrComputeTargetPosBitSet(targetSchemaId);

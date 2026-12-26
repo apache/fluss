@@ -77,14 +77,13 @@ public class DefaultRowMerger implements RowMerger {
     }
 
     @Override
-    public boolean supportsConditionalDelete() {
-        return false;
+    public BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow) {
+        throw RowMerger.unsupportedConditionalDelete();
     }
 
     @Nullable
     @Override
-    public BinaryValue delete(BinaryValue oldRow, @Nullable BinaryValue deleteRow) {
-        RowMerger.requireUnconditionalDelete(deleteRow);
+    public BinaryValue delete(BinaryValue oldRow) {
         // returns null to indicate the row is deleted
         return null;
     }
@@ -146,15 +145,16 @@ public class DefaultRowMerger implements RowMerger {
             throw RowMerger.unsupportedRetract();
         }
 
+        @Nullable
         @Override
-        public boolean supportsConditionalDelete() {
-            return partialUpdater.hasSequenceGroups();
+        public BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow) {
+            return partialUpdater.conditionalDeleteRow(oldRow, deleteRow);
         }
 
         @Nullable
         @Override
-        public BinaryValue delete(BinaryValue oldRow, @Nullable BinaryValue deleteRow) {
-            return partialUpdater.deleteRow(oldRow, deleteRow);
+        public BinaryValue delete(BinaryValue oldRow) {
+            return partialUpdater.deleteRow(oldRow);
         }
 
         @Override

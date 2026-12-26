@@ -159,11 +159,12 @@ public class PartialUpdater {
         }
 
         BinaryRow oldRow = oldValue == null ? null : oldValue.row;
-        BitSet targets = resolveTargets(oldRow, incomingValue.row, false);
-        if (targets == requestedColumns) {
+        BitSet targets = filterRejectedGroups(oldRow, incomingValue.row);
+        if (targets == null) {
             if (fullRow) {
                 return incomingValue;
             }
+            targets = requestedColumns;
         } else if (targets.equals(primaryKeyCols)) {
             // An explicit PK-only write can still insert a row. Only filtering can cancel it.
             return oldValue;
@@ -181,22 +182,17 @@ public class PartialUpdater {
         return new BinaryValue(targetSchemaId, rowEncoder.finishRow());
     }
 
-    /** Returns the accepted columns, or null for whole-record deletion. */
+    /** Returns the remaining targets, or null if no group rejected the update. */
     @Nullable
-    private BitSet resolveTargets(
-            @Nullable InternalRow oldRow, InternalRow incomingRow, boolean delete) {
-        BitSet base = delete ? sequenceGroupCols : requestedColumns;
-        BitSet targets = base;
+    private BitSet filterRejectedGroups(@Nullable InternalRow oldRow, InternalRow incomingRow) {
+        BitSet targets = null;
         for (ResolvedSequenceGroup group : sequenceGroups) {
             if (group.acceptsIncoming(oldRow, incomingRow)) {
-                if (delete && group.removeRecordOnDelete) {
-                    return null;
-                }
                 continue;
             }
-            if (targets == base) {
+            if (targets == null) {
                 filteredTargets.clear();
-                filteredTargets.or(base);
+                filteredTargets.or(requestedColumns);
                 targets = filteredTargets;
             }
             targets.andNot(group.members);
@@ -204,38 +200,71 @@ public class PartialUpdater {
         return targets;
     }
 
-    /** Returns whether this updater applies sequence groups. */
-    public boolean hasSequenceGroups() {
+    /** Deletes the requested columns regardless of which groups accepted the last update. */
+    public @Nullable BinaryValue deleteRow(BinaryValue value) {
+        if (fullRow || isFieldsNull(value.row, requestedColumns)) {
+            return null;
+        } else {
+            rowEncoder.startNewRow();
+            // write each field
+            for (int i = 0; i < fieldDataTypes.length; i++) {
+                // neither in target columns not primary key columns,
+                // write null value,
+                if (!primaryKeyCols.get(i) && requestedColumns.get(i)) {
+                    rowEncoder.encodeField(i, null);
+                } else {
+                    // use the old row value, the old row may be old schema with fewer fields,
+                    // in this case, the missing fields will be set to null
+                    if (value.row.getFieldCount() < i + 1) {
+                        rowEncoder.encodeField(i, null);
+                    } else {
+                        rowEncoder.encodeField(i, flussFieldGetters[i].getFieldOrNull(value.row));
+                    }
+                }
+            }
+            return new BinaryValue(targetSchemaId, rowEncoder.finishRow());
+        }
+    }
+
+    private boolean hasSequenceGroups() {
         return sequenceGroups.length > 0;
     }
 
     /** Clears accepted targets, retaining incoming sequences to block stale writes. */
-    public @Nullable BinaryValue deleteRow(
-            BinaryValue oldValue, @Nullable BinaryValue deleteValue) {
-        BitSet targets = requestedColumns;
-        if (deleteValue == null) {
-            if (fullRow || isFieldsNull(oldValue.row, requestedColumns)) {
-                return null;
-            }
-        } else {
-            if (!hasSequenceGroups()) {
-                throw new InvalidKvMutationException(
-                        "Conditional deletes require sequence groups in the default merge engine.");
-            }
-            validateDeleteSequences(deleteValue.row);
-            targets = resolveTargets(oldValue.row, deleteValue.row, true);
-            if (targets == null) {
-                return null;
-            }
-            if (targets.isEmpty()) {
-                return oldValue;
-            }
+    public @Nullable BinaryValue conditionalDeleteRow(
+            @Nullable BinaryValue oldValue, BinaryValue deleteValue) {
+        if (!hasSequenceGroups()) {
+            throw new InvalidKvMutationException(
+                    "Conditional deletes require sequence groups in the default merge engine.");
         }
+        if (oldValue == null) {
+            return null;
+        }
+        validateDeleteSequences(deleteValue.row);
+        BitSet targets = sequenceGroupCols;
+        for (ResolvedSequenceGroup group : sequenceGroups) {
+            if (group.acceptsIncoming(oldValue.row, deleteValue.row)) {
+                if (group.removeRecordOnDelete) {
+                    return null;
+                }
+                continue;
+            }
+            if (targets == sequenceGroupCols) {
+                filteredTargets.clear();
+                filteredTargets.or(sequenceGroupCols);
+                targets = filteredTargets;
+            }
+            targets.andNot(group.members);
+        }
+        if (targets.isEmpty()) {
+            return oldValue;
+        }
+
         rowEncoder.startNewRow();
         for (int i = 0; i < fieldDataTypes.length; i++) {
             InternalRow source = oldValue.row;
-            if (targets.get(i) && !primaryKeyCols.get(i)) {
-                source = deleteValue != null && sequenceCols.get(i) ? deleteValue.row : null;
+            if (targets.get(i)) {
+                source = sequenceCols.get(i) ? deleteValue.row : null;
                 if (source == null && !fieldDataTypes[i].isNullable()) {
                     throw new InvalidKvMutationException(
                             String.format(
