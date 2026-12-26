@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.table.scanner.batch;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.ConfigOptions;
@@ -191,22 +192,24 @@ public class LimitBatchScanner implements BatchScanner {
                 scanRows.add(maybeProject(row));
             }
         } else {
-            LogRecordReadContext readContext =
+            // Rows are deep-copied by maybeProject, so the context can be closed after parsing.
+            try (LogRecordReadContext readContext =
                     LogRecordReadContext.createReadContext(
                             tableInfo,
                             false,
                             LogRecordReadContext.SchemaResolution.TARGET,
                             null,
                             schemaGetter,
-                            chunkedFactory);
-            LogRecords records = MemoryLogRecords.pointToByteBuffer(recordsBuffer);
-            for (LogRecordBatch logRecordBatch : records.batches()) {
-                // A batch of log record maybe little more than limit, thus we need slice the
-                // last limit number.
-                try (CloseableIterator<LogRecord> logRecordIterator =
-                        logRecordBatch.records(readContext)) {
-                    while (logRecordIterator.hasNext()) {
-                        scanRows.add(maybeProject(logRecordIterator.next().getRow()));
+                            chunkedFactory)) {
+                LogRecords records = MemoryLogRecords.pointToByteBuffer(recordsBuffer);
+                for (LogRecordBatch logRecordBatch : records.batches()) {
+                    // A batch of log record maybe little more than limit, thus we need slice the
+                    // last limit number.
+                    try (CloseableIterator<LogRecord> logRecordIterator =
+                            logRecordBatch.records(readContext)) {
+                        while (logRecordIterator.hasNext()) {
+                            scanRows.add(maybeProject(logRecordIterator.next().getRow()));
+                        }
                     }
                 }
             }
@@ -232,6 +235,11 @@ public class LimitBatchScanner implements BatchScanner {
         } else {
             return newRow;
         }
+    }
+
+    @VisibleForTesting
+    long getArrowAllocatedBytes() {
+        return chunkedFactory.getDirectMemoryAllocatedBytes();
     }
 
     @Override
