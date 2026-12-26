@@ -216,6 +216,14 @@ class VariantCastsTest {
                         DataTypes.DECIMAL(4, 2),
                         Decimal.fromBigDecimal(new BigDecimal("12.34"), 4, 2)),
                 Arguments.of("\"123.45\"", DataTypes.DECIMAL(4, 2), null),
+                Arguments.of("\"99.995\"", DataTypes.DECIMAL(4, 2), null),
+                Arguments.of("\"0.005\"", DataTypes.DECIMAL(4, 2), decimal("0.01")),
+                Arguments.of("\"0.0009\"", DataTypes.DECIMAL(4, 2), decimal("0.00")),
+                Arguments.of("\"1e1\"", DataTypes.DECIMAL(4, 2), decimal("10.00")),
+                // Extreme exponents must not be expanded.
+                Arguments.of("\"1e99999999\"", DataTypes.DECIMAL(4, 2), null),
+                Arguments.of("\"-1e-99999999\"", DataTypes.DECIMAL(4, 2), decimal("0.00")),
+                Arguments.of("\"0e99999999\"", DataTypes.DECIMAL(4, 2), decimal("0.00")),
                 Arguments.of("42", DataTypes.STRING(), "42"),
                 Arguments.of("\"汉字\"", DataTypes.BYTES(), "汉字".getBytes(StandardCharsets.UTF_8)),
                 Arguments.of("\"1970-01-02\"", DataTypes.DATE(), 1),
@@ -234,6 +242,10 @@ class VariantCastsTest {
                         "\"1970-01-01 00:00:00.123456\"",
                         DataTypes.TIMESTAMP_LTZ(3),
                         TimestampLtz.fromEpochMillis(123)));
+    }
+
+    private static Decimal decimal(String value) {
+        return Decimal.fromBigDecimal(new BigDecimal(value), 4, 2);
     }
 
     static Stream<Arguments> nativeCasts() {
