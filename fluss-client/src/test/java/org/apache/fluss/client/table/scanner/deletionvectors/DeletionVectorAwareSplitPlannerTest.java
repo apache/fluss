@@ -23,7 +23,6 @@ import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.utils.TestingRpcClient;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.DeletionVectorsTooLargeException;
 import org.apache.fluss.lake.source.LakeSplit;
@@ -48,13 +47,19 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Queue;
+import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 
+import static org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorTestUtils.lakeSplit;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** Tests for {@link DeletionVectorSplitPlanner}. */
-class DeletionVectorSplitPlannerTest {
+/** Tests for {@link DeletionVectorAwareSplitPlanner}. */
+class DeletionVectorAwareSplitPlannerTest {
 
     private static final TablePath TABLE_PATH = TablePath.of("db", "t");
     private static final Map<Long, String> NO_PARTITIONS = Collections.emptyMap();
@@ -69,9 +74,9 @@ class DeletionVectorSplitPlannerTest {
         TableBucket bucket0 = new TableBucket(1L, 0);
         TableBucket bucket1 = new TableBucket(1L, 1);
         TableBucket bucket2 = new TableBucket(1L, 2);
-        lakeSource.add(4L, 0, "old-0").add(4L, 1, "old-1");
-        lakeSource.add(5L, 0, "new-0a").add(5L, 0, "new-0b").add(5L, 1, "new-1");
-        lakeSource.add(5L, 2, "new-2");
+        lakeSource.add(4L, lakeSplit(0, "old-0")).add(4L, lakeSplit(1, "old-1"));
+        lakeSource.add(5L, lakeSplit(0, "new-0a")).add(5L, lakeSplit(0, "new-0b", "new-0c"));
+        lakeSource.add(5L, lakeSplit(1, "new-1")).add(5L, lakeSplit(2, "new-2"));
         // the lake source's filters skip the file "pruned"
         Map<String, byte[]> lakeDeletionVectors = new HashMap<>();
         lakeDeletionVectors.put("new-0b", DV_1);
@@ -84,12 +89,12 @@ class DeletionVectorSplitPlannerTest {
 
         assertThat(plan(bucket0, bucket1, bucket2))
                 .containsExactly(
-                        "0 new-0a null",
-                        "0 new-0b [1]",
+                        "0 [new-0a] {}",
+                        "0 [new-0b, new-0c] {new-0b=[1]}",
+                        "2 [new-2] {}",
+                        "1 [old-1] {}",
                         "0 log 10-20 [2]",
-                        "1 old-1 null",
-                        "1 log 7-9 null",
-                        "2 new-2 null");
+                        "1 log 7-9 null");
         assertThat(lakeSource.plannedSnapshots).containsExactly(5L, 4L);
         assertThat(admin.requests).containsExactly(bucket0, bucket1, bucket2);
     }
@@ -99,21 +104,22 @@ class DeletionVectorSplitPlannerTest {
         TableBucket bucket0 = new TableBucket(1L, 0);
         TableBucket bucket1 = new TableBucket(1L, 1);
         TableBucket bucket2 = new TableBucket(1L, 2);
-        lakeSource.add(5L, 1, "f");
         admin.respond(bucket0, new DeletionVectors(-1L, 0, 6, DV_1, Collections.emptyMap()));
         admin.respond(bucket1, new DeletionVectors(5L, 0, 4, null, Collections.emptyMap()));
         admin.respond(bucket2, new DeletionVectors(-1L, 0, 0, null, Collections.emptyMap()));
 
         assertThat(plan(bucket0, bucket1, bucket2))
                 .containsExactly("0 log 0-6 [1]", "1 log 0-4 null");
-        assertThat(lakeSource.plannedSnapshots).isEmpty();
+        assertThat(lakeSource.plannedSnapshots).containsExactly(5L);
     }
 
     @Test
     void testPlanPartitionedTable() throws Exception {
         TableBucket bucketOfP1 = new TableBucket(1L, 11L, 0);
         TableBucket bucketOfP2 = new TableBucket(1L, 12L, 0);
-        lakeSource.add(5L, 0, "f1", "a", "1").add(5L, 0, "f2", "a", "2").add(5L, 0, "f3", "b", "1");
+        lakeSource.add(5L, lakeSplit(0, Arrays.asList("a", "1"), "f1"));
+        lakeSource.add(5L, lakeSplit(0, Arrays.asList("a", "2"), "f2"));
+        lakeSource.add(5L, lakeSplit(0, Arrays.asList("b", "1"), "f3"));
         for (TableBucket bucket : Arrays.asList(bucketOfP1, bucketOfP2)) {
             admin.respond(bucket, new DeletionVectors(5L, 3, 3, null, Collections.emptyMap()));
         }
@@ -121,13 +127,12 @@ class DeletionVectorSplitPlannerTest {
         partitionNames.put(11L, "a$1");
         partitionNames.put(12L, "a$2");
 
-        List<DeletionVectorSplit> splits =
-                planner(Duration.ZERO, 100)
-                        .plan(Arrays.asList(bucketOfP1, bucketOfP2), partitionNames);
+        List<DeletionVectorAwareSplit> splits =
+                planner(Duration.ZERO).plan(Arrays.asList(bucketOfP1, bucketOfP2), partitionNames);
         assertThat(splits)
-                .extracting(DeletionVectorSplit::getTableBucket)
+                .extracting(DeletionVectorAwareSplit::getTableBucket)
                 .containsExactly(bucketOfP1, bucketOfP2);
-        assertThat(describe(splits)).containsExactly("0 f1 null", "0 f2 null");
+        assertThat(describe(splits)).containsExactly("0 [f1] {}", "0 [f2] {}");
     }
 
     @Test
@@ -140,11 +145,34 @@ class DeletionVectorSplitPlannerTest {
         admin.respond(bucket1, empty);
 
         assertThat(
-                        planner(Duration.ofMinutes(1), 100)
+                        planner(Duration.ofMinutes(1))
                                 .plan(Arrays.asList(bucket0, bucket1), NO_PARTITIONS))
                 .isEmpty();
         // only the bucket whose leader was not ready is retried
         assertThat(admin.requests).containsExactly(bucket0, bucket1, bucket0);
+    }
+
+    @Test
+    void testLimitConcurrentRequests() throws Exception {
+        List<TableBucket> buckets = new ArrayList<>();
+        List<CompletableFuture<DeletionVectors>> responses = new ArrayList<>();
+        for (int i = 0; i < 20; i++) {
+            buckets.add(new TableBucket(1L, i));
+            responses.add(new CompletableFuture<>());
+            admin.addResponse(buckets.get(i), responses.get(i));
+        }
+        DeletionVectorAwareSplitPlanner planner = planner(Duration.ofMinutes(1));
+        FutureTask<List<DeletionVectorAwareSplit>> plan =
+                new FutureTask<>(() -> planner.plan(buckets, NO_PARTITIONS));
+        new Thread(plan).start();
+        DeletionVectors noDeletes = new DeletionVectors(-1L, 0, 0, null, Collections.emptyMap());
+        waitForRequests(8);
+        // a response makes room for the next request
+        responses.get(3).complete(noDeletes);
+        waitForRequests(9);
+        responses.forEach(response -> response.complete(noDeletes));
+        assertThat(plan.get(1, TimeUnit.MINUTES)).isEmpty();
+        assertThat(admin.requests).containsExactlyElementsOf(buckets);
     }
 
     @Test
@@ -153,16 +181,33 @@ class DeletionVectorSplitPlannerTest {
         admin.fail(bucket, new DeletionVectorsNotReadyException("not ready"));
         assertThatThrownBy(() -> plan(bucket))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("Failed to fetch the deletion vectors of bucket " + bucket)
+                .hasMessageContaining("Failed to fetch the deletion vectors of table " + TABLE_PATH)
                 .hasCauseInstanceOf(DeletionVectorsNotReadyException.class);
+    }
 
-        admin.requests.clear();
-        admin.fail(bucket, new DeletionVectorsTooLargeException("too large"));
+    @Test
+    void testFailBeforeOtherLeadersRespond() {
+        TableBucket bucket0 = new TableBucket(1L, 0);
+        TableBucket bucket1 = new TableBucket(1L, 1);
+        admin.addResponse(bucket0, new CompletableFuture<>());
+        admin.fail(bucket1, new DeletionVectorsTooLargeException("too large"));
         assertThatThrownBy(
                         () ->
-                                planner(Duration.ofMinutes(1), 100)
-                                        .plan(Collections.singletonList(bucket), NO_PARTITIONS))
+                                planner(Duration.ofMinutes(1))
+                                        .plan(Arrays.asList(bucket0, bucket1), NO_PARTITIONS))
                 .isInstanceOf(IOException.class)
+                .hasCauseInstanceOf(DeletionVectorsTooLargeException.class);
+    }
+
+    @Test
+    void testStopRequestsAfterFailure() {
+        List<TableBucket> buckets = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            TableBucket bucket = new TableBucket(1L, i);
+            buckets.add(bucket);
+            admin.fail(bucket, new DeletionVectorsTooLargeException("too large"));
+        }
+        assertThatThrownBy(() -> planner(Duration.ofMinutes(1)).plan(buckets, NO_PARTITIONS))
                 .hasCauseInstanceOf(DeletionVectorsTooLargeException.class);
         assertThat(admin.requests).hasSize(1);
     }
@@ -170,41 +215,16 @@ class DeletionVectorSplitPlannerTest {
     @Test
     void testLeaderDoesNotRespond() {
         TableBucket bucket = new TableBucket(1L, 0);
+        admin.fail(bucket, new DeletionVectorsNotReadyException("not ready"));
         admin.addResponse(bucket, new CompletableFuture<>());
-        assertThatThrownBy(() -> plan(bucket))
+        // the retry gets only the time that is left
+        assertThatThrownBy(
+                        () ->
+                                planner(Duration.ofSeconds(1))
+                                        .plan(Collections.singletonList(bucket), NO_PARTITIONS))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("The leader of bucket " + bucket + " did not answer");
-    }
-
-    @Test
-    void testLimitDeletionVectorsOfRead() throws Exception {
-        TableBucket bucket0 = new TableBucket(1L, 0);
-        TableBucket bucket1 = new TableBucket(1L, 1);
-        DeletionVectors twoBytes =
-                new DeletionVectors(5L, 1, 1, DV_1, Collections.singletonMap("f", DV_2));
-        for (int i = 0; i < 2; i++) {
-            admin.respond(bucket0, twoBytes);
-            admin.respond(bucket1, twoBytes);
-        }
-        List<TableBucket> buckets = Arrays.asList(bucket0, bucket1);
-        assertThat(planner(Duration.ZERO, 4).plan(buckets, NO_PARTITIONS)).isEmpty();
-        assertThatThrownBy(() -> planner(Duration.ZERO, 3).plan(buckets, NO_PARTITIONS))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("take more than 3 bytes");
-    }
-
-    @Test
-    void testStopFetchingAboveLimit() {
-        List<TableBucket> buckets = new ArrayList<>();
-        for (int i = 0; i < 100; i++) {
-            TableBucket bucket = new TableBucket(1L, i);
-            buckets.add(bucket);
-            admin.respond(bucket, new DeletionVectors(5L, 1, 2, DV_1, Collections.emptyMap()));
-        }
-        assertThatThrownBy(() -> planner(Duration.ZERO, 3).plan(buckets, NO_PARTITIONS))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("take more than 3 bytes");
-        assertThat(admin.requests).hasSizeLessThan(buckets.size());
+                .hasMessageContaining("The leader of bucket " + bucket + " did not respond")
+                .hasMessageNotContaining("within 1000 ms");
     }
 
     @Test
@@ -214,32 +234,38 @@ class DeletionVectorSplitPlannerTest {
         admin.respond(bucket, new DeletionVectors(5L, 3, 3, null, Collections.emptyMap()));
         assertThatThrownBy(() -> plan(bucket))
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("must read one data file");
+                .hasMessageContaining("has no data file names");
+    }
+
+    private void waitForRequests(int count) {
+        waitUntil(
+                () -> admin.requests.size() == count,
+                Duration.ofMinutes(1),
+                "Expected " + count + " requests");
     }
 
     private List<String> plan(TableBucket... buckets) throws Exception {
-        return describe(planner(Duration.ZERO, 100).plan(Arrays.asList(buckets), NO_PARTITIONS));
+        return describe(planner(Duration.ZERO).plan(Arrays.asList(buckets), NO_PARTITIONS));
     }
 
-    private DeletionVectorSplitPlanner planner(Duration retryTimeout, long maxBytes) {
-        return new DeletionVectorSplitPlanner(
-                admin, TABLE_PATH, lakeSource, retryTimeout, new MemorySize(maxBytes));
+    private DeletionVectorAwareSplitPlanner planner(Duration retryTimeout) {
+        return new DeletionVectorAwareSplitPlanner(admin, TABLE_PATH, lakeSource, retryTimeout);
     }
 
-    private static List<String> describe(List<DeletionVectorSplit> splits) {
+    private static List<String> describe(List<DeletionVectorAwareSplit> splits) {
         List<String> descriptions = new ArrayList<>();
-        for (DeletionVectorSplit split : splits) {
+        for (DeletionVectorAwareSplit split : splits) {
             int bucket = split.getTableBucket().getBucket();
-            if (split instanceof DeletionVectorLakeSplit) {
-                DeletionVectorLakeSplit lakeSplit = (DeletionVectorLakeSplit) split;
+            if (split instanceof DeletionVectorAwareLakeSplit) {
+                DeletionVectorAwareLakeSplit lakeSplit = (DeletionVectorAwareLakeSplit) split;
                 descriptions.add(
                         String.format(
                                 "%d %s %s",
                                 bucket,
-                                lakeSplit.getLakeSplit().fileNames().get(0),
-                                Arrays.toString(lakeSplit.getDeletionVector())));
+                                lakeSplit.getLakeSplit().fileNames(),
+                                describe(lakeSplit.getDeletionVectors())));
             } else {
-                DeletionVectorLogSplit logSplit = (DeletionVectorLogSplit) split;
+                DeletionVectorAwareLogSplit logSplit = (DeletionVectorAwareLogSplit) split;
                 descriptions.add(
                         String.format(
                                 "%d log %d-%d %s",
@@ -252,12 +278,18 @@ class DeletionVectorSplitPlannerTest {
         return descriptions;
     }
 
+    private static Map<String, String> describe(Map<String, byte[]> deletionVectors) {
+        Map<String, String> descriptions = new TreeMap<>();
+        deletionVectors.forEach((file, vector) -> descriptions.put(file, Arrays.toString(vector)));
+        return descriptions;
+    }
+
     /** An admin that returns each bucket's responses in turn and records the requests. */
     private static final class TestingDeletionVectorsAdmin extends FlussAdmin {
 
         private final Map<TableBucket, Queue<CompletableFuture<DeletionVectors>>> responses =
                 new HashMap<>();
-        private final List<TableBucket> requests = new ArrayList<>();
+        private final List<TableBucket> requests = new CopyOnWriteArrayList<>();
 
         private TestingDeletionVectorsAdmin() {
             this(new TestingRpcClient((node, api) -> new CompletableFuture<>()));
@@ -294,18 +326,6 @@ class DeletionVectorSplitPlannerTest {
 
         private final Map<Long, List<LakeSplit>> splits = new HashMap<>();
         private final List<Long> plannedSnapshots = new ArrayList<>();
-
-        private SnapshotLakeSource add(
-                long snapshotId, int bucket, String fileName, String... partition) {
-            return add(
-                    snapshotId,
-                    new TestingLakeSplit(bucket, Arrays.asList(partition)) {
-                        @Override
-                        public List<String> fileNames() {
-                            return Collections.singletonList(fileName);
-                        }
-                    });
-        }
 
         private SnapshotLakeSource add(long snapshotId, LakeSplit split) {
             splits.computeIfAbsent(snapshotId, k -> new ArrayList<>()).add(split);

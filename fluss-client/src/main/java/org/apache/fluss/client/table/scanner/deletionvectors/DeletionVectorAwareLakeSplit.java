@@ -18,17 +18,35 @@
 package org.apache.fluss.client.table.scanner.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TableBucket;
 
-import java.io.Serializable;
+import java.util.Map;
 
-/**
- * A split of a union read of a table with deletion vectors: a data file of a bucket in the lake, or
- * the bucket's log. It carries its deletion vector, so a retried read returns the same rows.
- */
+/** Data files of a bucket in the lake, with the positions of their deleted rows. */
 @Internal
-public interface DeletionVectorSplit extends Serializable {
+public final class DeletionVectorAwareLakeSplit extends DeletionVectorAwareSplit {
 
-    /** Returns the bucket the split belongs to. */
-    TableBucket getTableBucket();
+    private static final long serialVersionUID = 1L;
+
+    private final LakeSplit lakeSplit;
+    private final Map<String, byte[]> deletionVectors;
+
+    public DeletionVectorAwareLakeSplit(
+            TableBucket tableBucket, LakeSplit lakeSplit, Map<String, byte[]> deletionVectors) {
+        super(tableBucket);
+        this.lakeSplit = lakeSplit;
+        this.deletionVectors = deletionVectors;
+    }
+
+    public LakeSplit getLakeSplit() {
+        return lakeSplit;
+    }
+
+    /**
+     * Returns the serialized deletion vectors by data file name. Files without deletes have none.
+     */
+    public Map<String, byte[]> getDeletionVectors() {
+        return deletionVectors;
+    }
 }

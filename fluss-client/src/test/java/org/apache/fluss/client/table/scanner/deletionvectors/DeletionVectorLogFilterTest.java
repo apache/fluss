@@ -32,33 +32,33 @@ class DeletionVectorLogFilterTest {
     private static final TableBucket BUCKET = new TableBucket(1L, 0);
 
     @Test
-    void testShouldKeepSkipsMaskedVersionsAndUpdateBefore() throws Exception {
+    void testMarkedAsDeleted() throws Exception {
         // k1 at 0 and k2 at 1, k1 updated at 2/3, k2 deleted at 4, k3 at 5
         DeletionVectorLogFilter filter = filter(0L, 1L);
-        assertThat(filter.shouldKeep(0, ChangeType.INSERT)).isFalse();
-        assertThat(filter.shouldKeep(1, ChangeType.INSERT)).isFalse();
-        assertThat(filter.shouldKeep(2, ChangeType.UPDATE_BEFORE)).isFalse();
-        assertThat(filter.shouldKeep(3, ChangeType.UPDATE_AFTER)).isTrue();
-        assertThat(filter.shouldKeep(4, ChangeType.DELETE)).isTrue();
-        assertThat(filter.shouldKeep(5, ChangeType.INSERT)).isTrue();
+        assertThat(filter.isMarkedAsDeleted(0, ChangeType.INSERT)).isTrue();
+        assertThat(filter.isMarkedAsDeleted(1, ChangeType.INSERT)).isTrue();
+        assertThat(filter.isMarkedAsDeleted(2, ChangeType.UPDATE_BEFORE)).isFalse();
+        assertThat(filter.isMarkedAsDeleted(3, ChangeType.UPDATE_AFTER)).isFalse();
+        assertThat(filter.isMarkedAsDeleted(4, ChangeType.DELETE)).isFalse();
+        assertThat(filter.isMarkedAsDeleted(5, ChangeType.INSERT)).isFalse();
         filter.validateMaskCoverage();
     }
 
     @Test
-    void testShouldKeepRejectsMaskedUpdateBeforeOrDelete() {
-        assertThatThrownBy(() -> filter(0L).shouldKeep(0, ChangeType.UPDATE_BEFORE))
+    void testRejectMaskedUpdateBeforeOrDelete() {
+        assertThatThrownBy(() -> filter(0L).isMarkedAsDeleted(0, ChangeType.UPDATE_BEFORE))
                 .isInstanceOf(DeletionVectorsMismatchException.class)
                 .hasMessageContaining("-U");
-        assertThatThrownBy(() -> filter(0L).shouldKeep(0, ChangeType.DELETE))
+        assertThatThrownBy(() -> filter(0L).isMarkedAsDeleted(0, ChangeType.DELETE))
                 .isInstanceOf(DeletionVectorsMismatchException.class)
                 .hasMessageContaining("-D");
     }
 
     @Test
-    void testShouldKeepRejectsOffsetReadTwice() throws Exception {
+    void testRejectOffsetReadTwice() throws Exception {
         DeletionVectorLogFilter filter = filter();
-        assertThat(filter.shouldKeep(3, ChangeType.INSERT)).isTrue();
-        assertThatThrownBy(() -> filter.shouldKeep(3, ChangeType.INSERT))
+        assertThat(filter.isMarkedAsDeleted(3, ChangeType.INSERT)).isFalse();
+        assertThatThrownBy(() -> filter.isMarkedAsDeleted(3, ChangeType.INSERT))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("read offset 3 after offset 3");
     }
@@ -66,8 +66,8 @@ class DeletionVectorLogFilterTest {
     @Test
     void testValidateMaskCoverageRejectsMaskedOffsetNotRead() throws Exception {
         DeletionVectorLogFilter filter = filter(0L, 7L);
-        assertThat(filter.shouldKeep(0, ChangeType.INSERT)).isFalse();
-        assertThat(filter.shouldKeep(1, ChangeType.INSERT)).isTrue();
+        assertThat(filter.isMarkedAsDeleted(0, ChangeType.INSERT)).isTrue();
+        assertThat(filter.isMarkedAsDeleted(1, ChangeType.INSERT)).isFalse();
         assertThatThrownBy(filter::validateMaskCoverage)
                 .isInstanceOf(DeletionVectorsMismatchException.class)
                 .hasMessageContaining("masks 2 offsets, but the split read 1 of them");

@@ -18,7 +18,6 @@
 
 package org.apache.fluss.lake.iceberg.source;
 
-import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.iceberg.utils.IcebergUtils;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.RowWithPosResult;
@@ -26,6 +25,7 @@ import org.apache.fluss.lake.source.SupportsRowPositions;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.GenericRecord;
 import org.apache.fluss.record.LogRecord;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.ProjectedRow;
 import org.apache.fluss.utils.CloseableIterator;
 
@@ -83,9 +83,7 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         IcebergGenericReader reader =
                 new IcebergGenericReader(tableScan.project(new Schema(cols)), true);
         return new IcebergRowWithPosIterator(
-                reader.open(fileScanTask),
-                posIndex,
-                new FsPath(fileScanTask.file().location()).getName());
+                reader.open(fileScanTask), posIndex, IcebergSplit.getFileName(fileScanTask));
     }
 
     private TableScan applyProject(TableScan tableScan, int[][] projects) {
@@ -101,28 +99,23 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         return tableScan.project(new Schema(cols));
     }
 
-    /** Iterator for iceberg record as fluss record. */
-    public static class IcebergRecordAsFlussRecordIterator implements CloseableIterator<LogRecord> {
+    /** Base iterator that converts iceberg records to fluss rows of their first fields. */
+    private abstract static class IcebergRecordIterator<T> implements CloseableIterator<T> {
 
         private final org.apache.iceberg.io.CloseableIterator<Record> icebergRecordIterator;
 
         private final ProjectedRow projectedRow;
         private final IcebergRecordAsFlussRow icebergRecordAsFlussRow;
 
-        public IcebergRecordAsFlussRecordIterator(
-                CloseableIterable<Record> icebergRecordIterator, Types.StructType struct) {
-            this.icebergRecordIterator = icebergRecordIterator.iterator();
-
-            // A legacy table read without projection still exposes its three trailing system
-            // columns; trim them so only the business columns are emitted. A clean table (or any
-            // projected read) has no system columns to trim.
-            int businessFieldCount =
-                    IcebergUtils.isLegacyTable(new Schema(struct.fields()))
-                            ? struct.fields().size() - LEGACY_SYSTEM_COLUMNS.size()
-                            : struct.fields().size();
-            projectedRow = ProjectedRow.from(IntStream.range(0, businessFieldCount).toArray());
-            icebergRecordAsFlussRow = new IcebergRecordAsFlussRow();
+        private IcebergRecordIterator(
+                CloseableIterable<Record> icebergRecords, int businessFieldCount) {
+            this.icebergRecordIterator = icebergRecords.iterator();
+            this.projectedRow = ProjectedRow.from(IntStream.range(0, businessFieldCount).toArray());
+            this.icebergRecordAsFlussRow = new IcebergRecordAsFlussRow();
         }
+
+        /** Wraps the row converted from the iceberg record. */
+        abstract T wrap(Record icebergRecord, InternalRow row);
 
         @Override
         public void close() {
@@ -139,63 +132,62 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
         }
 
         @Override
-        public LogRecord next() {
+        public T next() {
             Record icebergRecord = icebergRecordIterator.next();
-            // The lake table does not carry a per-record log offset / timestamp (a clean table has
-            // no system columns, and for a legacy table we no longer read them), so a sentinel -1
-            // is
-            // emitted, consistent with the Paimon reader and the LakeRecordRecordEmitter contract.
-            return new GenericRecord(
-                    NO_SYSTEM_COLUMN_VALUE,
-                    NO_SYSTEM_COLUMN_VALUE,
-                    ChangeType.INSERT,
+            return wrap(
+                    icebergRecord,
                     projectedRow.replaceRow(
                             icebergRecordAsFlussRow.replaceIcebergRecord(icebergRecord)));
         }
     }
 
-    /** Iterator for the rows of an iceberg data file with their positions in it. */
-    private static class IcebergRowWithPosIterator implements CloseableIterator<RowWithPosResult> {
+    /** Iterator for iceberg record as fluss record. */
+    public static class IcebergRecordAsFlussRecordIterator
+            extends IcebergRecordIterator<LogRecord> {
 
-        private final org.apache.iceberg.io.CloseableIterator<Record> icebergRecordIterator;
+        public IcebergRecordAsFlussRecordIterator(
+                CloseableIterable<Record> icebergRecordIterator, Types.StructType struct) {
+            super(icebergRecordIterator, businessFieldCount(struct));
+        }
+
+        // A legacy table read without projection still exposes its three trailing system
+        // columns; trim them so only the business columns are emitted. A clean table (or any
+        // projected read) has no system columns to trim.
+        private static int businessFieldCount(Types.StructType struct) {
+            return IcebergUtils.isLegacyTable(new Schema(struct.fields()))
+                    ? struct.fields().size() - LEGACY_SYSTEM_COLUMNS.size()
+                    : struct.fields().size();
+        }
+
+        @Override
+        LogRecord wrap(Record icebergRecord, InternalRow row) {
+            // The lake table does not carry a per-record log offset / timestamp (a clean table has
+            // no system columns, and for a legacy table we no longer read them), so a sentinel -1
+            // is
+            // emitted, consistent with the Paimon reader and the LakeRecordRecordEmitter contract.
+            return new GenericRecord(
+                    NO_SYSTEM_COLUMN_VALUE, NO_SYSTEM_COLUMN_VALUE, ChangeType.INSERT, row);
+        }
+    }
+
+    /** Iterator for the rows of an iceberg data file with their positions in it. */
+    private static class IcebergRowWithPosIterator extends IcebergRecordIterator<RowWithPosResult> {
+
         // the position is the last column of the iceberg record, trimmed from the row
         private final int posIndex;
         private final String fileName;
-        private final ProjectedRow projectedRow;
-        private final IcebergRecordAsFlussRow icebergRecordAsFlussRow =
-                new IcebergRecordAsFlussRow();
         private final RowWithPosResult result = new RowWithPosResult();
 
         private IcebergRowWithPosIterator(
                 CloseableIterable<Record> icebergRecords, int posIndex, String fileName) {
-            this.icebergRecordIterator = icebergRecords.iterator();
+            super(icebergRecords, posIndex);
             this.posIndex = posIndex;
             this.fileName = fileName;
-            this.projectedRow = ProjectedRow.from(IntStream.range(0, posIndex).toArray());
         }
 
         @Override
-        public boolean hasNext() {
-            return icebergRecordIterator.hasNext();
-        }
-
-        @Override
-        public RowWithPosResult next() {
-            Record icebergRecord = icebergRecordIterator.next();
-            return result.set(
-                    projectedRow.replaceRow(
-                            icebergRecordAsFlussRow.replaceIcebergRecord(icebergRecord)),
-                    icebergRecord.get(posIndex, Long.class),
-                    fileName);
-        }
-
-        @Override
-        public void close() {
-            try {
-                icebergRecordIterator.close();
-            } catch (Exception e) {
-                throw new RuntimeException("Fail to close iterator.", e);
-            }
+        RowWithPosResult wrap(Record icebergRecord, InternalRow row) {
+            return result.set(row, icebergRecord.get(posIndex, Long.class), fileName);
         }
     }
 }

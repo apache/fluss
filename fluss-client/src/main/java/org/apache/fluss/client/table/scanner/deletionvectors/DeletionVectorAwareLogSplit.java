@@ -18,38 +18,41 @@
 package org.apache.fluss.client.table.scanner.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
 
-/** A data file of a bucket in the lake, with the positions of its rows to skip. */
+/** The log of a bucket after its lake snapshot, with the offsets of its deleted rows. */
 @Internal
-public final class DeletionVectorLakeSplit implements DeletionVectorSplit {
+public final class DeletionVectorAwareLogSplit extends DeletionVectorAwareSplit {
 
     private static final long serialVersionUID = 1L;
 
-    private final TableBucket tableBucket;
-    private final LakeSplit lakeSplit;
+    private final long startOffset;
+    private final long endOffset;
     @Nullable private final byte[] deletionVector;
 
-    public DeletionVectorLakeSplit(
-            TableBucket tableBucket, LakeSplit lakeSplit, @Nullable byte[] deletionVector) {
-        this.tableBucket = tableBucket;
-        this.lakeSplit = lakeSplit;
+    public DeletionVectorAwareLogSplit(
+            TableBucket tableBucket,
+            long startOffset,
+            long endOffset,
+            @Nullable byte[] deletionVector) {
+        super(tableBucket);
+        this.startOffset = startOffset;
+        this.endOffset = endOffset;
         this.deletionVector = deletionVector;
     }
 
-    @Override
-    public TableBucket getTableBucket() {
-        return tableBucket;
+    public long getStartOffset() {
+        return startOffset;
     }
 
-    public LakeSplit getLakeSplit() {
-        return lakeSplit;
+    /** Returns the log offset the split ends at, exclusive. */
+    public long getEndOffset() {
+        return endOffset;
     }
 
-    /** Returns the serialized deletion vector of the data file, or null to skip no row. */
+    /** Returns the serialized log deletion vector, or null if no row of the split is deleted. */
     @Nullable
     public byte[] getDeletionVector() {
         return deletionVector;

@@ -53,11 +53,16 @@ public class IcebergSplit implements LakeSplit {
 
     @Override
     public List<String> fileNames() {
-        return Collections.singletonList(new FsPath(fileScanTask.file().location()).getName());
+        return Collections.singletonList(getFileName(fileScanTask));
     }
 
     public FileScanTask fileScanTask() {
         return fileScanTask;
+    }
+
+    /** Returns the name of the data file the task reads, its last path segment. */
+    static String getFileName(FileScanTask fileScanTask) {
+        return new FsPath(fileScanTask.file().location()).getName();
     }
 
     @Override

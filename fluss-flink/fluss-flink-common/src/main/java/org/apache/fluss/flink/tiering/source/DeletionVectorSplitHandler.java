@@ -26,6 +26,7 @@ import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorsMism
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.function.SupplierWithException;
@@ -175,7 +176,9 @@ final class DeletionVectorSplitHandler {
      * @throws DeletionVectorsMismatchException if the log deletion vector masks a -U or a -D
      */
     boolean shouldWrite(ScanRecord record) throws DeletionVectorsMismatchException {
-        return checkNotNull(logFilter).shouldKeep(record.logOffset(), record.getChangeType());
+        ChangeType changeType = record.getChangeType();
+        return !checkNotNull(logFilter).isMarkedAsDeleted(record.logOffset(), changeType)
+                && changeType != ChangeType.UPDATE_BEFORE;
     }
 
     /**
@@ -185,7 +188,7 @@ final class DeletionVectorSplitHandler {
             throws IOException {
         for (Map.Entry<String, byte[]> entry : checkNotNull(lakeDeletionVectors).entrySet()) {
             PrimitiveIterator.OfLong positions =
-                    DeletionVectorUtils.getPositions(
+                    DeletionVectorUtils.getDeletedRowPositions(
                             split.getTableBucket(), entry.getKey(), entry.getValue());
             lakeWriterSupplier.get().writePositionDeletes(entry.getKey(), positions);
         }

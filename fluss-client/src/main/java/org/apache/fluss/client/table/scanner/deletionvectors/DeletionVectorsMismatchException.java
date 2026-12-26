@@ -22,8 +22,8 @@ import org.apache.fluss.annotation.Internal;
 import java.io.IOException;
 
 /**
- * Thrown when the deletion vectors a bucket's leader returned don't match the split. The split
- * fails; tiering then tiers the table again.
+ * Thrown when the deletion vectors a bucket's leader returned don't match the split, which then
+ * fails.
  */
 @Internal
 public final class DeletionVectorsMismatchException extends IOException {
@@ -32,5 +32,9 @@ public final class DeletionVectorsMismatchException extends IOException {
 
     public DeletionVectorsMismatchException(String message) {
         super(message);
+    }
+
+    public DeletionVectorsMismatchException(String message, Throwable cause) {
+        super(message, cause);
     }
 }

@@ -20,47 +20,25 @@ package org.apache.fluss.client.table.scanner.deletionvectors;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.TableBucket;
 
-import javax.annotation.Nullable;
+import java.io.Serializable;
 
-/** The log of a bucket after its lake snapshot, with the offsets of the versions to skip. */
+/**
+ * A split of a union read of a table with deletion vectors: data files of a bucket in the lake, or
+ * the bucket's log. It carries its deletion vectors, so a retried read returns the same rows.
+ */
 @Internal
-public final class DeletionVectorLogSplit implements DeletionVectorSplit {
+public abstract class DeletionVectorAwareSplit implements Serializable {
 
     private static final long serialVersionUID = 1L;
 
     private final TableBucket tableBucket;
-    private final long startOffset;
-    private final long endOffset;
-    @Nullable private final byte[] deletionVector;
 
-    public DeletionVectorLogSplit(
-            TableBucket tableBucket,
-            long startOffset,
-            long endOffset,
-            @Nullable byte[] deletionVector) {
+    DeletionVectorAwareSplit(TableBucket tableBucket) {
         this.tableBucket = tableBucket;
-        this.startOffset = startOffset;
-        this.endOffset = endOffset;
-        this.deletionVector = deletionVector;
     }
 
-    @Override
+    /** Returns the bucket the split belongs to. */
     public TableBucket getTableBucket() {
         return tableBucket;
-    }
-
-    public long getStartOffset() {
-        return startOffset;
-    }
-
-    /** Returns the log offset the split ends at, exclusive. */
-    public long getEndOffset() {
-        return endOffset;
-    }
-
-    /** Returns the serialized log deletion vector, or null to skip no version. */
-    @Nullable
-    public byte[] getDeletionVector() {
-        return deletionVector;
     }
 }

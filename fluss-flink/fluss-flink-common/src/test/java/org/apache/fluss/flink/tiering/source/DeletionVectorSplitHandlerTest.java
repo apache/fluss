@@ -77,6 +77,15 @@ class DeletionVectorSplitHandlerTest {
     }
 
     @Test
+    void testWriteDeleteButNotUpdateBefore() throws Exception {
+        DeletionVectorSplitHandler handler =
+                loadedHandler(split(5, 10), deletionVectors(5, 10, null, Collections.emptyMap()));
+        assertThat(handler.shouldWrite(record(5, ChangeType.UPDATE_BEFORE))).isFalse();
+        assertThat(handler.shouldWrite(record(6, ChangeType.UPDATE_AFTER))).isTrue();
+        assertThat(handler.shouldWrite(record(7, ChangeType.DELETE))).isTrue();
+    }
+
+    @Test
     void testDeletionVectorsEndingAtSplitStart() throws Exception {
         DeletionVectorSplitHandler handler =
                 loadedHandler(split(5, 10), deletionVectors(5, 5, null, Collections.emptyMap()));
@@ -120,7 +129,7 @@ class DeletionVectorSplitHandlerTest {
                                 5, 10, null, Collections.singletonMap("f1", new byte[] {1})));
         assertThatThrownBy(() -> handler.writePositionDeletes(() -> null))
                 .isInstanceOf(DeletionVectorsMismatchException.class)
-                .hasMessageContaining("deletion vector of f1 is not a bitmap");
+                .hasMessageContaining("deletion vector of data file f1");
     }
 
     @Test
@@ -215,7 +224,11 @@ class DeletionVectorSplitHandlerTest {
     }
 
     private static ScanRecord insert(long offset) {
-        return new ScanRecord(offset, 0L, ChangeType.INSERT, row(1, "a"));
+        return record(offset, ChangeType.INSERT);
+    }
+
+    private static ScanRecord record(long offset, ChangeType changeType) {
+        return new ScanRecord(offset, 0L, changeType, row(1, "a"));
     }
 
     private static DeletionVectors deletionVectors(

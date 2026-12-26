@@ -72,9 +72,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
-import java.util.stream.Collectors;
 
 import static org.apache.iceberg.types.Types.NestedField.optional;
 import static org.apache.iceberg.types.Types.NestedField.required;
@@ -192,42 +190,51 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
         Schema schema =
                 new Schema(
                         required(1, "id", Types.IntegerType.get()),
-                        optional(2, "name", Types.StringType.get()));
+                        optional(2, "amount", Types.IntegerType.get()));
         createTable(tablePath, schema, PartitionSpec.builderFor(schema).bucket("id", 1).build());
         Table table = getTable(tablePath);
         List<Record> records = new ArrayList<>();
         for (int i = 0; i < 4; i++) {
-            records.add(createIcebergRecord(schema, i, "name_" + i));
+            records.add(createIcebergRecord(schema, 10 + i, 100 + i));
         }
         writeRecord(table, records, null, 0);
 
         LakeSource<IcebergSplit> lakeSource =
                 lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
-        RowType rowType = RowType.of(new IntType(), new StringType());
-        assertThat(readWithPos(table, lakeSource, rowType))
-                .containsExactly("0: 0,name_0", "1: 1,name_1", "2: 2,name_2", "3: 3,name_3");
+        IcebergSplit split = planSplit(table, lakeSource);
+        assertThat(readWithPos(lakeSource, split))
+                .containsExactly(
+                        Row.of(0L, 10, 100),
+                        Row.of(1L, 11, 101),
+                        Row.of(2L, 12, 102),
+                        Row.of(3L, 13, 103));
 
         // the deletes in the lake leave gaps in the positions
         table.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
-        deletePosition(table, 1);
-        assertThat(readWithPos(table, lakeSource, rowType))
-                .containsExactly("0: 0,name_0", "2: 2,name_2", "3: 3,name_3");
+        deletePosition(table, split.fileScanTask().file(), 1);
+        IcebergSplit splitWithDelete = planSplit(table, lakeSource);
+        assertThat(readWithPos(lakeSource, splitWithDelete))
+                .containsExactly(Row.of(0L, 10, 100), Row.of(2L, 12, 102), Row.of(3L, 13, 103));
         lakeSource.withProject(new int[][] {{1}});
-        assertThat(readWithPos(table, lakeSource, RowType.of(new StringType())))
-                .containsExactly("0: name_0", "2: name_2", "3: name_3");
+        assertThat(readWithPos(lakeSource, splitWithDelete))
+                .containsExactly(Row.of(0L, 100), Row.of(2L, 102), Row.of(3L, 103));
         lakeSource.withProject(new int[][] {{1}, {0}});
-        assertThat(readWithPos(table, lakeSource, RowType.of(new StringType(), new IntType())))
-                .containsExactly("0: name_0,0", "2: name_2,2", "3: name_3,3");
+        assertThat(readWithPos(lakeSource, splitWithDelete))
+                .containsExactly(Row.of(0L, 100, 10), Row.of(2L, 102, 12), Row.of(3L, 103, 13));
     }
 
-    private static List<String> readWithPos(
-            Table table, LakeSource<IcebergSplit> lakeSource, RowType rowType) throws Exception {
-        InternalRow.FieldGetter[] fieldGetters = InternalRow.createFieldGetters(rowType);
-        List<String> rows = new ArrayList<>();
+    private static IcebergSplit planSplit(Table table, LakeSource<IcebergSplit> lakeSource)
+            throws Exception {
         long snapshotId = table.currentSnapshot().snapshotId();
         List<IcebergSplit> splits = lakeSource.createPlanner(() -> snapshotId).plan();
         assertThat(splits).hasSize(1);
-        IcebergSplit split = splits.get(0);
+        return splits.get(0);
+    }
+
+    /** Reads rows of a position followed by the projected INT columns. */
+    private static List<Row> readWithPos(LakeSource<IcebergSplit> lakeSource, IcebergSplit split)
+            throws Exception {
+        List<Row> rows = new ArrayList<>();
         RecordReader reader = lakeSource.createRecordReader(() -> split);
         try (CloseableIterator<RowWithPosResult> iterator =
                 ((SupportsRowPositions) reader).readWithPos()) {
@@ -236,19 +243,19 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
                 assertThat(split.fileNames()).containsExactly(result.getFileName());
                 assertThat(split.fileScanTask().file().location())
                         .endsWith("/" + result.getFileName());
-                assertThat(result.getRow().getFieldCount()).isEqualTo(fieldGetters.length);
-                String fields =
-                        Arrays.stream(fieldGetters)
-                                .map(getter -> getter.getFieldOrNull(result.getRow()).toString())
-                                .collect(Collectors.joining(","));
-                rows.add(result.getPos() + ": " + fields);
+                Row row = new Row(1 + result.getRow().getFieldCount());
+                row.setField(0, result.getPos());
+                for (int i = 1; i < row.getArity(); i++) {
+                    row.setField(i, result.getRow().getInt(i - 1));
+                }
+                rows.add(row);
             }
         }
         return rows;
     }
 
-    private static void deletePosition(Table table, long position) throws Exception {
-        DataFile dataFile = table.newScan().planFiles().iterator().next().file();
+    private static void deletePosition(Table table, DataFile dataFile, long position)
+            throws Exception {
         PositionDeleteWriter<Record> writer =
                 Parquet.writeDeletes(
                                 table.io().newOutputFile(table.location() + "/data/pos.parquet"))

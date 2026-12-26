@@ -18,40 +18,31 @@
 package org.apache.fluss.client.table.scanner.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.batch.BatchScanner;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
-import org.apache.fluss.exception.PartitionNotExistException;
-import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.utils.CloseableIterator;
-import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.IOUtils;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.io.InterruptedIOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.ExecutionException;
 
 /**
- * Reads the rows of a {@link DeletionVectorLogSplit}, the versions its deletion vector does not
- * hold. It fails if the log expired or the partition was dropped.
+ * Reads the rows of a {@link DeletionVectorAwareLogSplit} that its deletion vector does not hold.
+ * It fails if the log expired.
  */
 @Internal
-public final class DeletionVectorLogSplitScanner implements BatchScanner {
+public final class DeletionVectorAwareLogSplitScanner implements BatchScanner {
 
-    private final Admin admin;
-    private final TablePath tablePath;
     private final TableBucket tableBucket;
     private final long endOffset;
     private final DeletionVectorLogFilter logFilter;
@@ -59,11 +50,9 @@ public final class DeletionVectorLogSplitScanner implements BatchScanner {
 
     private boolean logScanFinished;
 
-    public DeletionVectorLogSplitScanner(
-            Admin admin, Table table, DeletionVectorLogSplit split, @Nullable int[] projectedFields)
+    public DeletionVectorAwareLogSplitScanner(
+            Table table, DeletionVectorAwareLogSplit split, @Nullable int[] projectedFields)
             throws IOException {
-        this.admin = admin;
-        this.tablePath = table.getTableInfo().getTablePath();
         this.tableBucket = split.getTableBucket();
         this.endOffset = split.getEndOffset();
         this.logFilter =
@@ -93,7 +82,7 @@ public final class DeletionVectorLogSplitScanner implements BatchScanner {
         }
         ScanRecords scanRecords = logScanner.poll(timeout);
         if (!scanRecords.hasProgress()) {
-            checkPartitionExists();
+            return CloseableIterator.emptyIterator();
         }
         List<InternalRow> rows = new ArrayList<>();
         for (ScanRecord scanRecord : scanRecords.records(tableBucket)) {
@@ -101,7 +90,8 @@ public final class DeletionVectorLogSplitScanner implements BatchScanner {
                 break;
             }
             ChangeType changeType = scanRecord.getChangeType();
-            if (logFilter.shouldKeep(scanRecord.logOffset(), changeType)
+            if (!logFilter.isMarkedAsDeleted(scanRecord.logOffset(), changeType)
+                    && changeType != ChangeType.UPDATE_BEFORE
                     && changeType != ChangeType.DELETE) {
                 rows.add(scanRecord.getRow());
             }
@@ -112,32 +102,6 @@ public final class DeletionVectorLogSplitScanner implements BatchScanner {
             logScanFinished = true;
         }
         return CloseableIterator.wrap(rows.iterator());
-    }
-
-    /** Fails if the partition was dropped, as the log scanner would wait for its log forever. */
-    private void checkPartitionExists() throws IOException {
-        Long partitionId = tableBucket.getPartitionId();
-        if (partitionId == null) {
-            return;
-        }
-        List<PartitionInfo> partitions;
-        try {
-            partitions = admin.listPartitionInfos(tablePath).get();
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new InterruptedIOException("Interrupted while listing the partitions.");
-        } catch (ExecutionException e) {
-            throw new IOException(
-                    "Failed to list the partitions of table " + tablePath,
-                    ExceptionUtils.stripExecutionException(e));
-        }
-        if (partitions.stream().noneMatch(info -> info.getPartitionId() == partitionId)) {
-            throw new PartitionNotExistException(
-                    String.format(
-                            "The partition of bucket %s of table %s was dropped while its log was"
-                                    + " read. Run the read again.",
-                            tableBucket, tablePath));
-        }
     }
 
     @Override

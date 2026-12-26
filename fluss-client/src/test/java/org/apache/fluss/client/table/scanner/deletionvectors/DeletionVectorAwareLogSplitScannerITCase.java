@@ -21,7 +21,6 @@ import org.apache.fluss.client.admin.ClientToServerITCaseBase;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.exception.FetchException;
-import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -42,8 +41,8 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-/** IT case for {@link DeletionVectorLogSplitScanner}. */
-class DeletionVectorLogSplitScannerITCase extends ClientToServerITCaseBase {
+/** IT case for {@link DeletionVectorAwareLogSplitScanner}. */
+class DeletionVectorAwareLogSplitScannerITCase extends ClientToServerITCaseBase {
 
     private static final Schema SCHEMA =
             Schema.newBuilder()
@@ -78,24 +77,28 @@ class DeletionVectorLogSplitScannerITCase extends ClientToServerITCaseBase {
             writer.flush();
 
             int[] nameAndId = {1, 0};
-            assertThat(read(table, new DeletionVectorLogSplit(bucket, 0, 7, bitmap(0, 1)), null))
+            assertThat(
+                            read(
+                                    table,
+                                    new DeletionVectorAwareLogSplit(bucket, 0, 7, bitmap(0, 1)),
+                                    null))
                     .containsExactly("1 a2", "3 c", "4 d");
             assertThat(
                             read(
                                     table,
-                                    new DeletionVectorLogSplit(bucket, 0, 6, bitmap(0, 1)),
+                                    new DeletionVectorAwareLogSplit(bucket, 0, 6, bitmap(0, 1)),
                                     nameAndId))
                     .containsExactly("1 a2", "3 c");
             // the change that supersedes 1 is past the end
-            assertThat(read(table, new DeletionVectorLogSplit(bucket, 1, 4, null), nameAndId))
+            assertThat(read(table, new DeletionVectorAwareLogSplit(bucket, 1, 4, null), nameAndId))
                     .containsExactly("2 b", "1 a2");
             // the range ends inside a batch
-            assertThat(read(table, new DeletionVectorLogSplit(bucket, 0, 1, null), nameAndId))
+            assertThat(read(table, new DeletionVectorAwareLogSplit(bucket, 0, 1, null), nameAndId))
                     .containsExactly("1 a");
 
             // a range that starts before the log, as if a part of it expired
-            DeletionVectorLogSplit expired =
-                    new DeletionVectorLogSplit(bucket, Long.MIN_VALUE, 1, null);
+            DeletionVectorAwareLogSplit expired =
+                    new DeletionVectorAwareLogSplit(bucket, Long.MIN_VALUE, 1, null);
             assertThatThrownBy(() -> read(table, expired, null))
                     .rootCause()
                     .isInstanceOf(FetchException.class)
@@ -104,8 +107,8 @@ class DeletionVectorLogSplitScannerITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testFailWhenPartitionIsDropped() throws Exception {
-        TablePath tablePath = tableNames.tablePath("test_db", "test_dropped_partition");
+    void testReadPartition() throws Exception {
+        TablePath tablePath = tableNames.tablePath("test_db", "test_read_partition");
         long tableId =
                 createTable(
                         tablePath,
@@ -122,24 +125,17 @@ class DeletionVectorLogSplitScannerITCase extends ClientToServerITCaseBase {
             UpsertWriter writer = table.newUpsert().createWriter();
             writer.upsert(row(1, "a", "p1"));
             writer.flush();
-            DeletionVectorLogSplit split = new DeletionVectorLogSplit(bucket, 0, 2, null);
-            assertThat(read(table, new DeletionVectorLogSplit(bucket, 0, 1, null), null))
+            assertThat(read(table, new DeletionVectorAwareLogSplit(bucket, 0, 1, null), null))
                     .containsExactly("1 a");
-
-            admin.dropPartition(tablePath, newPartitionSpec("dt", "p1"), false).get();
-            assertThatThrownBy(() -> read(table, split, null))
-                    .rootCause()
-                    .isInstanceOf(PartitionNotExistException.class)
-                    .hasMessageContaining("was dropped while its log was read");
         }
     }
 
-    private List<String> read(
-            Table table, DeletionVectorLogSplit split, @Nullable int[] projectedFields)
+    private static List<String> read(
+            Table table, DeletionVectorAwareLogSplit split, @Nullable int[] projectedFields)
             throws Exception {
         List<String> rows = new ArrayList<>();
         int id = projectedFields == null ? 0 : 1;
-        collectRows(new DeletionVectorLogSplitScanner(admin, table, split, projectedFields))
+        collectRows(new DeletionVectorAwareLogSplitScanner(table, split, projectedFields))
                 .forEach(row -> rows.add(row.getInt(id) + " " + row.getString(1 - id)));
         return rows;
     }
