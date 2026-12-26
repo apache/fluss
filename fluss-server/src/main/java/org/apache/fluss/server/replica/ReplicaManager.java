@@ -111,6 +111,7 @@ import org.apache.fluss.server.log.LogReadInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
 import org.apache.fluss.server.metadata.ClusterMetadata;
+import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.UserMetrics;
@@ -134,6 +135,7 @@ import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.lake.LakeTableSnapshot;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.utils.ByteArraySlice;
+import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
@@ -165,6 +167,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -214,6 +217,8 @@ public class ReplicaManager implements ServerReconfigurable {
     private final ExecutorService ioExecutor;
     private final ProjectionPushdownCache projectionsCache = new ProjectionPushdownCache();
     private final Lock replicaStateChangeLock = new ReentrantLock();
+    private final CopyOnWriteArrayList<ReplicaLeadershipListener> leadershipListeners =
+            new CopyOnWriteArrayList<>();
 
     /**
      * delayed write operation manager is used to manage the delayed write operation, which is
@@ -614,10 +619,17 @@ public class ReplicaManager implements ServerReconfigurable {
         return remoteLogManager.getRemoteLogSize();
     }
 
-    /**
-     * Receive a request to make these replicas to become leader or follower, if the replica doesn't
-     * exist, we will create it.
-     */
+    /** Registers a listener once for local {@code sys.consumer_offsets} replica transitions. */
+    public void registerReplicaLeadershipListener(ReplicaLeadershipListener listener) {
+        leadershipListeners.addIfAbsent(checkNotNull(listener));
+    }
+
+    /** Removes the listener from subsequent replica transitions. */
+    public void unregisterReplicaLeadershipListener(ReplicaLeadershipListener listener) {
+        leadershipListeners.remove(listener);
+    }
+
+    /** Creates missing replicas and applies the requested leader and follower transitions. */
     public void becomeLeaderOrFollower(
             int requestCoordinatorEpoch,
             List<NotifyLeaderAndIsrData> notifyLeaderAndIsrDataList,
@@ -1388,13 +1400,10 @@ public class ReplicaManager implements ServerReconfigurable {
         inLock(
                 replicaStateChangeLock,
                 () -> {
-                    // check or apply coordinator epoch.
                     validateAndApplyCoordinatorEpoch(requestCoordinatorEpoch, "stopReplicas");
 
-                    // store the deleted table id and the table dir path to delete the table dir
-                    // after delete all the buckets of this table.
+                    // Remove parent directories only after all their buckets have been deleted.
                     Map<Long, Path> deletedTableIds = new HashMap<>();
-                    // the same to partition id and partition dir path
                     Map<Long, Path> deletedPartitionIds = new HashMap<>();
 
                     for (StopReplicaData data : stopReplicaDataList) {
@@ -1456,6 +1465,8 @@ public class ReplicaManager implements ServerReconfigurable {
                                                     data.isDeleteRemote(),
                                                     deletedTableIds,
                                                     deletedPartitionIds));
+                                    notifyLeadershipListeners(
+                                            replica, listener -> listener.onStopReplica(tb));
                                     if (deletingHistoricalPartition) {
                                         deletedHistoricalPartitionTableIds.add(tb.getTableId());
                                     }
@@ -1578,14 +1589,27 @@ public class ReplicaManager implements ServerReconfigurable {
         lakeBucketOffset.getMaxTimestamp().ifPresent(logTablet::updateLakeMaxTimestamp);
     }
 
-    /**
-     * Make the current server to become leader for a given set of replicas by:
-     *
-     * <pre>
-     *     1. Stop fetchers for these replicas
-     *     2. Make these replicas to the leader
-     * </pre>
-     */
+    @GuardedBy("replicaStateChangeLock")
+    private void notifyLeadershipListeners(
+            Replica replica, Consumer<ReplicaLeadershipListener> notification) {
+        if (leadershipListeners.isEmpty()
+                || !SystemTables.CONSUMER_OFFSETS.equals(replica.getTableInfo().getTablePath())) {
+            return;
+        }
+        for (ReplicaLeadershipListener listener : leadershipListeners) {
+            try {
+                notification.accept(listener);
+            } catch (Throwable failure) {
+                ExceptionUtils.rethrowIfFatalErrorOrOOM(failure);
+                LOG.warn(
+                        "Failed to notify leadership listener {} for bucket {}.",
+                        listener,
+                        replica.getTableBucket(),
+                        failure);
+            }
+        }
+    }
+
     private void makeLeaders(
             List<NotifyLeaderAndIsrData> replicasToBeLeader,
             Map<TableBucket, NotifyLeaderAndIsrResultForBucket> result) {
@@ -1602,7 +1626,6 @@ public class ReplicaManager implements ServerReconfigurable {
             TableBucket tb = data.getTableBucket();
             try {
                 Replica replica = getReplicaOrException(tb);
-                // register replica to remote log manager first.
                 remoteLogManager.registerReplica(replica);
 
                 // Load the latest lake progress before leader activation. Historical KV recovery
@@ -1613,10 +1636,11 @@ public class ReplicaManager implements ServerReconfigurable {
                 }
                 // An import always advances the leader epoch. Observe that publication before
                 // reading its recovery snapshot on this ZooKeeper session.
+                boolean activate = replica.requiresLeaderActivation(data.getLeaderEpoch());
                 if (replica.isKvTable()
                         && !replica.isHistoricalPartition()
                         && data.getLeaderEpoch() > LeaderAndIsr.INITIAL_LEADER_EPOCH
-                        && replica.requiresLeaderActivation(data.getLeaderEpoch())
+                        && activate
                         && !zkClient.getLeaderAndIsr(tb)
                                 .filter(role -> role.leaderEpoch() >= data.getLeaderEpoch())
                                 .isPresent()) {
@@ -1627,12 +1651,15 @@ public class ReplicaManager implements ServerReconfigurable {
                                     + tb);
                 }
                 Map<String, IndexTableInfo> indexes = Collections.emptyMap();
-                if (replica.hasIndexes()
-                        && replica.requiresLeaderActivation(data.getLeaderEpoch())) {
+                if (replica.hasIndexes() && activate) {
                     indexes = activationTables.getOrLoadIndexes(replica.getTableInfo());
                 }
                 replica.makeLeader(data, indexes);
-                // start the remote log tiering tasks for leaders
+                if (activate) {
+                    notifyLeadershipListeners(
+                            replica,
+                            listener -> listener.onBecomeLeader(tb, data.getLeaderEpoch()));
+                }
                 remoteLogManager.startLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
             } catch (Exception e) {
@@ -1679,15 +1706,8 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     /**
-     * Make the current server to become follower for a given set of replicas by:
-     *
-     * <pre>
-     *      1. Mark the replicas as followers so that no more data can be added from the producer clients.
-     *      2. Stop fetchers for these replicas so that no more data can be added by the replica fetcher threads.
-     *      3. Truncate the log and checkpoint offsets for these replicas.
-     *      4. Clear the delayed produce in the purgatory.
-     *      5. If the server is not shutting down,add the fetcher to the new leaders.
-     * </pre>
+     * Demotes replicas before stopping their fetchers so new client writes are fenced. Only
+     * replicas entering a new leader epoch need to restart fetching.
      */
     private void makeFollowers(
             List<NotifyLeaderAndIsrData> replicasToBeFollower,
@@ -1702,9 +1722,11 @@ public class ReplicaManager implements ServerReconfigurable {
                 Replica replica = getReplicaOrException(data.getTableBucket());
                 if (replica.makeFollower(data)) {
                     replicasBecomeFollower.add(replica);
+                    notifyLeadershipListeners(
+                            replica,
+                            listener -> listener.onBecomeFollower(tb, data.getLeaderEpoch()));
                     scannerManager.closeScannersForBucket(tb);
                 }
-                // stop the remote log tiering tasks for followers
                 remoteLogManager.stopLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));
             } catch (Exception e) {
@@ -1734,7 +1756,6 @@ public class ReplicaManager implements ServerReconfigurable {
         // https://github.com/apache/fluss/issues/673
         truncateToHighWatermark(replicasBecomeFollower);
 
-        // add fetcher for those follower replicas.
         addFetcherForReplicas(replicasBecomeFollower, result);
     }
 
@@ -2517,17 +2538,8 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     /**
-     * Stop the replica for the given table bucket.
-     *
-     * @param tb the table bucket
-     * @param deleteLocal whether to delete the local data, this will be true not only the table or
-     *     partition of the table bucket already deleted or the replica is migrated to another
-     *     server by rebalance
-     * @param deleteRemote whether to delete the remote data, like remote log and kv snapshot, this
-     *     means the table or partition of the table bucket already deleted
-     * @param deletedTableIds the table ids that are deleted
-     * @param deletedPartitionIds the partition ids that are deleted
-     * @return the result of stop replica
+     * Stops a replica and collects parent directories for cleanup. Migration can delete local data,
+     * while deleting remote logs and KV snapshots requires a table or partition drop.
      */
     private StopReplicaResultForBucket stopReplica(
             TableBucket tb,
