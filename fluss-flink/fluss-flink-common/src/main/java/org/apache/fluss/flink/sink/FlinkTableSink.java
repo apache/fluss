@@ -97,6 +97,7 @@ public class FlinkTableSink
     private final List<Schema.SequenceGroup> sequenceGroups;
 
     private boolean appliedUpdates = false;
+    private boolean appliedDeletes = false;
     @Nullable private GenericRow deleteRow;
 
     /** Creates a sink with field retraction enabled when configured. */
@@ -176,9 +177,10 @@ public class FlinkTableSink
     @Override
     public SinkRuntimeProvider getSinkRuntimeProvider(Context context) {
         int[] targetColumnIndexes = null;
-        // skip applying partial-updates for UPDATE command as the Context#targetColumns
+        // skip applying partial-updates for UPDATE and DELETE commands as the Context#targetColumns
         // is not correct, see FLINK-36736
         if (!appliedUpdates
+                && !appliedDeletes
                 && context.getTargetColumns().isPresent()
                 // when no columns specified in insert into, the length of target columns
                 // is 0, when no column specified, it's not partial update
@@ -324,6 +326,7 @@ public class FlinkTableSink
                         enableRetract,
                         sequenceGroups);
         sink.appliedUpdates = appliedUpdates;
+        sink.appliedDeletes = appliedDeletes;
         sink.deleteRow = deleteRow;
         return sink;
     }
@@ -392,6 +395,7 @@ public class FlinkTableSink
     public RowLevelDeleteInfo applyRowLevelDelete(
             @Nullable RowLevelModificationScanContext rowLevelModificationScanContext) {
         validateDeletable();
+        appliedDeletes = true;
         return new RowLevelDeleteInfo() {};
     }
 
