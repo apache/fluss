@@ -317,7 +317,7 @@ When using SET to modify [Storage Options](./options.md#storage-options), the Fl
 
 **Supported Options to modify**
 - All [Read Options](./options.md#read-options), [Write Options](./options.md#write-options), [Lookup Options](./options.md#lookup-options) and [Other Options](./options.md#other-options) except `bootstrap.servers`.
-- `bucket.num`: Set the target number of buckets. For partitioned tables, the new value applies to newly created partitions; existing partitions retain their original bucket count. Not supported on non-partitioned tables, tables using the aggregation merge engine, or tables with the historical partition enabled, and among lake-enabled tables only Paimon is supported. See [Rescaling Bucket Count for Future Partitions](../table-design/data-distribution/bucketing.md#rescaling-bucket-count-for-future-partitions) for the full semantics, examples, and operational guidance.
+- `bucket.num`: Set the target number of buckets. For partitioned tables, the new value becomes the default for new partitions. Existing partitions keep their original bucket count. Not supported on non-partitioned tables, tables using the aggregation merge engine, or tables with the historical partition enabled, and among lake-enabled tables only Paimon is supported. See [Rescaling Bucket Count for Future Partitions](../table-design/data-distribution/bucketing.md#rescaling-bucket-count-for-future-partitions) for the full semantics, examples, and operational guidance.
 - The following [Storage Options](./options.md#storage-options):
   - `table.kv.rocksdb.managed-memory.max-budget-per-replica`: Set a positive managed RocksDB memory budget per KV replica for a primary-key table (rejected on log tables). See [Capacity and table overrides](../maintenance/configuration.md#capacity-and-table-overrides).
   - `table.datalake.enabled`: Enable or disable lakehouse storage for the table.
@@ -374,11 +374,7 @@ ALTER TABLE my_pk_table RESET ('table.kv.rocksdb.managed-memory.max-budget-per-r
 
 ## Add Partition
 
-Fluss supports manually adding partitions to an existing partitioned table through the Fluss Catalog. If the specified partition 
-does not exist, Fluss will create the partition. If the specified partition already exists, Fluss will ignore the request 
-or throw an exception.
-
-To add partitions, run:
+Use `ALTER TABLE ... ADD PARTITION` to create one or more partitions. By default, each new partition inherits the table's current bucket count.
 
 ```sql title="Flink SQL"
 -- Add a partition to a single field partitioned table
@@ -387,6 +383,33 @@ ALTER TABLE my_part_pk_table ADD PARTITION (dt = '2025-03-05');
 -- Add a partition to a multi-field partitioned table
 ALTER TABLE my_multi_fields_part_log_table ADD PARTITION (dt = '2025-03-05', nation = 'US');
 ```
+
+To set the bucket count for an individual partition, add `WITH ('bucket.num' = '...')` after its partition spec. The count stays fixed for the lifetime of the partition.
+
+```sql title="Flink SQL"
+CREATE TABLE my_db.orders (
+    region STRING,
+    order_id BIGINT,
+    amount INT
+) PARTITIONED BY (region)
+WITH ('bucket.num' = '8');
+
+ALTER TABLE my_db.orders ADD
+    PARTITION (region = 'r1') WITH ('bucket.num' = '32')
+    PARTITION (region = 'r2') WITH ('bucket.num' = '16')
+    PARTITION (region = 'r3') WITH ('bucket.num' = '4')
+    PARTITION (region = 'r4');
+
+SHOW CREATE TABLE my_db.orders;
+CALL sys.list_partition_infos('my_db', 'orders');
+```
+
+`SHOW CREATE TABLE` still shows the table default of 8. The procedure reports 32, 16, 4 and 8 buckets for the four partitions, respectively.
+
+- The only supported partition property is `bucket.num`. Specify an integer from 1 through `max.bucket.num` (4096 by default). See [Bucketing](../table-design/data-distribution/bucketing.md#semantics) for table restrictions and upgrade requirements.
+- Creating a partition requires `WRITE` on the table. Specifying a bucket count also requires `ALTER`, even for the default value.
+- Use `ADD IF NOT EXISTS PARTITION` to leave an existing partition unchanged. Fluss still checks permissions and validates the requested count. Without `IF NOT EXISTS`, a duplicate fails.
+- Flink creates each partition separately. If a later creation fails, earlier partitions remain.
 
 For more details, refer to the [Flink ALTER TABLE(ADD)](https://nightlies.apache.org/flink/flink-docs-release-1.20/docs/dev/table/sql/alter/#add) documentation.
 

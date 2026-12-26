@@ -57,8 +57,8 @@ public class FlinkConnectorOptions {
                     .noDefaultValue()
                     .withDescription(
                             "The target number of buckets for a Fluss table. "
-                                    + "For partitioned tables, this value applies to newly created "
-                                    + "partitions; existing partitions retain their original bucket count.");
+                                    + "New partitions inherit this value unless ADD PARTITION specifies "
+                                    + "a different bucket count. Existing partitions retain their original bucket count.");
 
     public static final ConfigOption<String> BUCKET_KEY =
             ConfigOptions.key("bucket.key")
@@ -337,9 +337,9 @@ public class FlinkConnectorOptions {
                                     + "Uses BUCKET mode for Primary Key Tables and Log table with bucket key to maximize throughput, "
                                     + "and NONE for Log Tables without bucket key.\n"
                                     + "- NONE: Uses Flink's default shuffle strategy, which is typically FORWARD when the sink parallelism matches the upstream parallelism, or REBALANCE when parallelisms differ.\n"
-                                    + "- BUCKET: Shuffle data by bucket ID before writing to sink. "
-                                    + "This groups data with the same bucket ID to be processed by the same task, "
-                                    + "which improves client processing efficiency and reduces resource consumption. "
+                                    + "- BUCKET: Shuffle records using the table bucket count in the job plan. "
+                                    + "Writers use each partition's actual bucket count. If it differs from the planned "
+                                    + "count, multiple writers may write to the same physical bucket. "
                                     + "This mode is particularly recommended for Primary Key tables as it can significantly "
                                     + "improve throughput. For Log Tables, bucket shuffle only takes effect when the '"
                                     + BUCKET_KEY.key()

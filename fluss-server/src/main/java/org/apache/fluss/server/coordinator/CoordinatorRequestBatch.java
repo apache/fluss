@@ -224,7 +224,7 @@ public class CoordinatorRequestBatch {
             List<Integer> bucketReplicas,
             LeaderAndIsr leaderAndIsr) {
         Integer bucketCount = getBucketCount(tableBucket);
-        Long bucketCountEpoch = getBucketCountEpoch(tableBucket.getTableId());
+        Long bucketCountEpoch = getBucketCountEpoch(tableBucket.getTableId(), bucketCount);
 
         tabletServers.stream()
                 .filter(s -> s >= 0 && !coordinatorContext.shuttingDownTabletServers().contains(s))
@@ -277,9 +277,19 @@ public class CoordinatorRequestBatch {
         return tableInfo == null ? null : tableInfo.getNumBuckets();
     }
 
-    private @Nullable Long getBucketCountEpoch(long tableId) {
+    private @Nullable Long getBucketCountEpoch(long tableId, @Nullable Integer bucketCount) {
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
-        return tableInfo == null ? null : tableInfo.getBucketCountEpoch();
+        if (tableInfo == null) {
+            return null;
+        }
+        // The partition event can arrive before the table update. A different count proves
+        // the epoch has advanced, so the new leader must already reject legacy routing.
+        if (tableInfo.getBucketCountEpoch() == 0
+                && bucketCount != null
+                && bucketCount != tableInfo.getNumBuckets()) {
+            return 1L;
+        }
+        return tableInfo.getBucketCountEpoch();
     }
 
     public void addStopReplicaRequestForTabletServers(

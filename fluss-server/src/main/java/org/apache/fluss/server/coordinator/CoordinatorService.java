@@ -36,6 +36,7 @@ import org.apache.fluss.exception.InvalidCoordinatorException;
 import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.LakeTableAlreadyExistException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
@@ -1422,69 +1423,115 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
     @Override
     public CompletableFuture<CreatePartitionResponse> createPartition(
             CreatePartitionRequest request) {
+        if (request.hasBucketCount()
+                && currentApiVersion() < ApiKeys.CREATE_PARTITION_BUCKET_COUNT_MIN_VERSION) {
+            throw new UnsupportedVersionException(
+                    "An explicit bucket count requires CREATE_PARTITION version "
+                            + ApiKeys.CREATE_PARTITION_BUCKET_COUNT_MIN_VERSION
+                            + " or newer.");
+        }
         TablePath tablePath = toTablePath(request.getTablePath());
         authorizeTable(OperationType.WRITE, tablePath);
+        if (request.hasBucketCount()) {
+            authorizeTable(OperationType.ALTER, tablePath);
+        }
 
-        CreatePartitionResponse response = new CreatePartitionResponse();
-        // The table metadata (including bucket.num) is read fresh here, and the partition's
-        // registration persists its assignment and bucket count atomically in one ZK transaction
-        TableInfo tableInfo = metadataManager.getTable(tablePath);
+        int coordinatorVersion =
+                request.hasBucketCount()
+                        ? coordinatorZkVersionSupplier.get()
+                        : ZooKeeperClient.UNKNOWN_VERSION;
+        ZooKeeperClient.VersionedData<TableRegistration> table =
+                metadataManager.getTableRegistrationWithVersion(tablePath);
+        long tableId = table.data().tableId;
+        for (int attempt = 1; ; attempt++) {
+            try {
+                createPartitionOnce(request, tablePath, table, coordinatorVersion);
+                return CompletableFuture.completedFuture(new CreatePartitionResponse());
+            } catch (InvalidUpdateVersionException conflict) {
+                // A concurrent ALTER may change the default or enable an incompatible lake.
+                // Check for a dropped or replaced table even when no attempts remain.
+                table = metadataManager.getTableRegistrationWithVersion(tablePath);
+                MetadataManager.checkTableGeneration(tablePath, tableId, table.data().tableId);
+                if (attempt >= MetadataManager.MAX_ALTER_TABLE_RETRIES) {
+                    throw new FlussRuntimeException(
+                            "Failed to create partition on "
+                                    + tablePath
+                                    + " due to concurrent metadata changes. Please retry.",
+                            conflict);
+                }
+            }
+        }
+    }
+
+    private void createPartitionOnce(
+            CreatePartitionRequest request,
+            TablePath tablePath,
+            ZooKeeperClient.VersionedData<TableRegistration> table,
+            int coordinatorVersion) {
+        TableInfo tableInfo =
+                table.data().toTableInfo(tablePath, metadataManager.getLatestSchema(tablePath));
         if (!tableInfo.isPartitioned()) {
             throw new TableNotPartitionedException(
                     "Only partitioned table support create partition.");
         }
-
-        // first, validate the partition spec, and get resolved partition spec.
-        PartitionSpec partitionSpec = getPartitionSpec(request.getPartitionSpec());
-        validatePartitionSpec(tablePath, tableInfo.getPartitionKeys(), partitionSpec, true);
-
-        // second, check whether the partition is out-of-date.
+        PartitionSpec spec = getPartitionSpec(request.getPartitionSpec());
+        validatePartitionSpec(tablePath, tableInfo.getPartitionKeys(), spec, true);
         validateAutoPartitionTime(
-                partitionSpec,
+                spec,
                 tableInfo.getPartitionKeys(),
                 tableInfo.getTableConfig().getAutoPartitionStrategy());
 
-        ResolvedPartitionSpec partitionToCreate =
-                ResolvedPartitionSpec.fromPartitionSpec(
-                        tableInfo.getPartitionKeys(), partitionSpec);
+        ResolvedPartitionSpec partition =
+                ResolvedPartitionSpec.fromPartitionSpec(tableInfo.getPartitionKeys(), spec);
+        int bucketCount =
+                request.hasBucketCount() ? request.getBucketCount() : tableInfo.getNumBuckets();
+        if (request.hasBucketCount()) {
+            metadataManager.validatePartitionBucketCount(
+                    tablePath, partition.getPartitionName(), bucketCount);
+        }
         boolean ignoreIfExists = request.isIgnoreIfNotExists();
-        if (ignoreIfExists && metadataManager.partitionExists(tableInfo, partitionToCreate)) {
-            return CompletableFuture.completedFuture(response);
-        }
-
-        try {
-            validatePartitionValueTypes(tableInfo, partitionToCreate);
-        } catch (InvalidPartitionException e) {
-            if (!ignoreIfExists && metadataManager.partitionExists(tableInfo, partitionToCreate)) {
-                throw MetadataManager.partitionAlreadyExists(tablePath, partitionToCreate);
+        if (metadataManager.partitionExists(tableInfo, partition)) {
+            if (ignoreIfExists) {
+                return;
             }
-            throw e;
+            throw MetadataManager.partitionAlreadyExists(tablePath, partition);
+        }
+        validatePartitionValueTypes(tableInfo, partition);
+
+        boolean differentFromDefault = bucketCount != tableInfo.getNumBuckets();
+        if (differentFromDefault) {
+            MetadataManager.validateDifferentPartitionBucketCount(tableInfo);
         }
 
-        long newKvLeaderReplicaCount = tableInfo.hasPrimaryKey() ? tableInfo.getNumBuckets() : 0;
-        replicaCapacityController.checkCanCreateKvLeaderReplicas(newKvLeaderReplicaCount);
-
-        // third, generate the PartitionAssignment.
+        replicaCapacityController.checkCanCreateKvLeaderReplicas(
+                tableInfo.hasPrimaryKey() ? bucketCount : 0);
         int replicaFactor = tableInfo.getTableConfig().getReplicationFactor();
-        TabletServerInfo[] servers = metadataCache.getLiveServers();
-        Map<Integer, BucketAssignment> bucketAssignments =
-                generateAssignment(tableInfo.getNumBuckets(), replicaFactor, servers)
-                        .getBucketAssignments();
-        PartitionAssignment partitionAssignment =
-                new PartitionAssignment(tableInfo.getTableId(), bucketAssignments);
-
-        // select remote data dir for partition
+        PartitionAssignment assignment =
+                new PartitionAssignment(
+                        tableInfo.getTableId(),
+                        generateAssignment(
+                                        bucketCount, replicaFactor, metadataCache.getLiveServers())
+                                .getBucketAssignments());
         String remoteDataDir = remoteDirDynamicLoader.getRemoteDirSelector().nextDataDir();
-
-        metadataManager.createPartition(
-                tablePath,
-                tableInfo.getTableId(),
-                remoteDataDir,
-                partitionAssignment,
-                partitionToCreate,
-                ignoreIfExists,
-                tableInfo.getNumBuckets());
-        return CompletableFuture.completedFuture(response);
+        if (differentFromDefault && tableInfo.getBucketCountEpoch() == 0) {
+            metadataManager.createPartitionAndPromoteBucketCountEpoch(
+                    tablePath,
+                    table.zkVersion(),
+                    coordinatorVersion,
+                    remoteDataDir,
+                    assignment,
+                    partition,
+                    ignoreIfExists);
+        } else {
+            metadataManager.createPartition(
+                    tablePath,
+                    tableInfo.getTableId(),
+                    remoteDataDir,
+                    assignment,
+                    partition,
+                    ignoreIfExists,
+                    bucketCount);
+        }
     }
 
     @Override

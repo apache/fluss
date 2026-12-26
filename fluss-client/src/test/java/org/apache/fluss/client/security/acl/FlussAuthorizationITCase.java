@@ -44,6 +44,7 @@ import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -342,6 +343,51 @@ public class FlussAuthorizationITCase {
         assertThat(guestAdmin.dropAcls(Collections.singletonList(AclBindingFilter.ANY)).all().get())
                 .containsExactlyInAnyOrderElementsOf(allAclBinds);
         assertThat(rootAdmin.listAcls(AclBindingFilter.ANY).get()).isEmpty();
+    }
+
+    @Test
+    void testCreatePartitionWithExplicitBucketCountRequiresWriteAndAlter() throws Exception {
+        TablePath path = tableNames.tablePath(TestData.PARTITION_TABLE_PATH);
+        rootAdmin
+                .createTable(
+                        path,
+                        TableDescriptor.builder()
+                                .schema(DATA1_SCHEMA)
+                                .distributedBy(3)
+                                .partitionedBy("b")
+                                .build(),
+                        false)
+                .get();
+        PartitionSpec first = new PartitionSpec(Collections.singletonMap("b", "first"));
+        PartitionSpec second = new PartitionSpec(Collections.singletonMap("b", "second"));
+        assertThatThrownBy(() -> guestAdmin.createPartition(path, first, 3, false).get())
+                .cause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining("WRITE");
+
+        grantTablePermission(path, OperationType.WRITE);
+        guestAdmin.createPartition(path, first, false).get();
+        assertThatThrownBy(() -> guestAdmin.createPartition(path, first, 3, true).get())
+                .cause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining("ALTER");
+        assertThatThrownBy(() -> guestAdmin.createPartition(path, second, 4, false).get())
+                .cause()
+                .isInstanceOf(AuthorizationException.class)
+                .hasMessageContaining("ALTER");
+
+        grantTablePermission(path, OperationType.ALTER);
+        guestAdmin.createPartition(path, first, 3, true).get();
+        guestAdmin.createPartition(path, second, 4, false).get();
+    }
+
+    private void grantTablePermission(TablePath path, OperationType operation) throws Exception {
+        AclBinding binding =
+                new AclBinding(
+                        Resource.table(path),
+                        new AccessControlEntry(
+                                guestPrincipal, WILD_CARD_HOST, operation, PermissionType.ALLOW));
+        rootAdmin.createAcls(Collections.singletonList(binding)).all().get();
     }
 
     @Test

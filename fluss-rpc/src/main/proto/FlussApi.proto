@@ -715,6 +715,7 @@ message CreatePartitionRequest {
   required PbTablePath table_path = 1;
   required PbPartitionSpec partition_spec = 2;
   required bool ignore_if_not_exists = 3;
+  optional int32 bucket_count = 4;
 }
 
 message CreatePartitionResponse {}

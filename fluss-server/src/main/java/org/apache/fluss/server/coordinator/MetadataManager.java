@@ -25,6 +25,8 @@ import org.apache.fluss.exception.DatabaseNotExistException;
 import org.apache.fluss.exception.FlussRuntimeException;
 import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidPartitionException;
+import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.LakeTableAlreadyExistException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
@@ -107,7 +109,7 @@ public class MetadataManager {
      * Max internal retries for the side-effect-free ALTER read-modify-write when a CAS/epoch
      * conflict (BadVersionException) indicates a concurrent metadata change.
      */
-    private static final int MAX_ALTER_TABLE_RETRIES = 3;
+    static final int MAX_ALTER_TABLE_RETRIES = 3;
 
     private final ZooKeeperClient zookeeperClient;
     private final int maxPartitionNum;
@@ -778,29 +780,12 @@ public class MetadataManager {
                                     + "Non-partitioned table rescale is not yet supported.",
                             tablePath));
         }
-        // A rescaled table routes late writes of retired partitions through the historical
-        // partition, whose own fixed layout can diverge from post-rescale partitions; supporting
-        // the combination is left to future work.
-        if (tableInfo.getTableConfig().isHistoricalPartitionEnabled()) {
+        String restriction = bucketLayoutRestriction(tableInfo);
+        if (restriction != null) {
             throw new InvalidAlterTableException(
                     String.format(
-                            "Cannot alter 'bucket.num' on table %s with historical partition "
-                                    + "enabled. Altering 'bucket.num' on such tables is not "
-                                    + "supported yet.",
-                            tablePath));
-        }
-        // The aggregation merge engine restores from checkpoints via undo recovery, which
-        // relies on the Flink sink's bucket shuffle keeping "one bucket, one writer". A
-        // rescaled table shards records with a stale table-level count and breaks sink
-        // recovery; supporting the combination is left to future work.
-        if (tableInfo.getTableConfig().getMergeEngineType().orElse(null)
-                == MergeEngineType.AGGREGATION) {
-            throw new InvalidAlterTableException(
-                    String.format(
-                            "Cannot alter 'bucket.num' on table %s with merge engine "
-                                    + "'aggregation'. Altering 'bucket.num' on such tables is "
-                                    + "not supported yet.",
-                            tablePath));
+                            "Cannot alter 'bucket.num' on table %s with %s. Altering 'bucket.num' on such tables is not supported yet.",
+                            tablePath, restriction));
         }
         if (newBucketNum < 1) {
             throw new InvalidAlterTableException(
@@ -815,6 +800,41 @@ public class MetadataManager {
                             "Cannot alter 'bucket.num' to %d on table %s, "
                                     + "exceeding the maximum of %d buckets per partition.",
                             newBucketNum, tablePath, maxBucketNum));
+        }
+    }
+
+    @Nullable
+    private static String bucketLayoutRestriction(TableInfo tableInfo) {
+        // A rescaled table routes late writes of retired partitions through the historical
+        // partition, whose own fixed layout can diverge from post-rescale partitions; supporting
+        // the combination is left to future work.
+        if (tableInfo.getTableConfig().isHistoricalPartitionEnabled()) {
+            return "historical partition enabled";
+        }
+        // The aggregation merge engine restores from checkpoints via undo recovery, which
+        // relies on the Flink sink's bucket shuffle keeping "one bucket, one writer". A
+        // rescaled table shards records with a stale table-level count and breaks sink
+        // recovery; supporting the combination is left to future work.
+        if (tableInfo.getTableConfig().getMergeEngineType().orElse(null)
+                == MergeEngineType.AGGREGATION) {
+            return "merge engine 'aggregation'";
+        }
+        return null;
+    }
+
+    static void validateDifferentPartitionBucketCount(TableInfo tableInfo) {
+        String restriction = bucketLayoutRestriction(tableInfo);
+        if (restriction == null
+                && tableInfo.getTableConfig().isDataLakeEnabled()
+                && tableInfo.getTableConfig().getDataLakeFormat().orElse(null)
+                        != DataLakeFormat.PAIMON) {
+            restriction = "non-Paimon tiering enabled";
+        }
+        if (restriction != null) {
+            throw new InvalidRequestException(
+                    String.format(
+                            "Cannot create a partition with a different 'bucket.num' on table %s with %s.",
+                            tableInfo.getTablePath(), restriction));
         }
     }
 
@@ -1003,8 +1023,10 @@ public class MetadataManager {
                 // The table was created before cluster-level datalake was enabled.
                 // Backfill `table.datalake.format` before enabling datalake on the table
                 // so the updated table metadata stays consistent with the cluster setting.
-                if (!tableInfo.getTableConfig().getDataLakeFormat().isPresent()) {
-                    DataLakeFormat dataLakeFormat =
+                DataLakeFormat dataLakeFormat =
+                        tableInfo.getTableConfig().getDataLakeFormat().orElse(null);
+                if (dataLakeFormat == null) {
+                    dataLakeFormat =
                             lakeCatalogDynamicLoader.getLakeCatalogContainer().getDataLakeFormat();
                     if (dataLakeFormat == null) {
                         throw new InvalidAlterTableException(
@@ -1013,6 +1035,14 @@ public class MetadataManager {
                                         + " in data lake, because the Fluss cluster doesn't enable datalake tables.");
                     }
                     newDescriptor = newDescriptor.withDataLakeFormat(dataLakeFormat);
+                }
+                if (dataLakeFormat != DataLakeFormat.PAIMON
+                        && tableInfo.getBucketCountEpoch() > 0) {
+                    throw new InvalidAlterTableException(
+                            String.format(
+                                    "Cannot enable %s tiering on table %s after its bucket count epoch has advanced. "
+                                            + "Only Paimon supports different partition bucket counts.",
+                                    dataLakeFormat, tablePath));
                 }
             }
 
@@ -1029,8 +1059,8 @@ public class MetadataManager {
                 throw new InvalidAlterTableException(
                         String.format(
                                 "Cannot enable historical partition on table %s after "
-                                        + "'bucket.num' has been altered. Enabling it on a "
-                                        + "rescaled table is not supported yet.",
+                                        + "its bucket count epoch has advanced. Different partition "
+                                        + "bucket counts are not supported yet.",
                                 tablePath));
             }
 
@@ -1072,10 +1102,10 @@ public class MetadataManager {
     /**
      * Computes the bucket-count backfill for existing legacy partitions that do not persist their
      * own count. Before the first bucket rescale, every partition has the same layout as the table,
-     * so the pre-ALTER table count is authoritative and no per-partition assignment lookup is
+     * so the original table count is authoritative and no per-partition assignment lookup is
      * needed. Nothing is written here: the caller commits the returned registrations together with
-     * the table-level bucket.num update in a single ZK transaction, CAS-guarded by the versions
-     * captured here.
+     * the table-level epoch update in a single ZK transaction, CAS-guarded by the versions captured
+     * here.
      *
      * <p>Idempotent: partitions that already have a persisted bucket count are skipped. A missing
      * count after the epoch has advanced indicates inconsistent metadata and cannot be inferred
@@ -1415,7 +1445,7 @@ public class MetadataManager {
      * Reads the table registration together with the ZK version of its znode, for a subsequent
      * compare-and-set write. Throws {@link TableNotExistException} when the table does not exist.
      */
-    private ZooKeeperClient.VersionedData<TableRegistration> getTableRegistrationWithVersion(
+    ZooKeeperClient.VersionedData<TableRegistration> getTableRegistrationWithVersion(
             TablePath tablePath) {
         Optional<ZooKeeperClient.VersionedData<TableRegistration>> optionalTable;
         try {
@@ -1494,8 +1524,8 @@ public class MetadataManager {
     }
 
     /**
-     * Creates a partition. The {@code bucketCount} is the table-level count the partition is
-     * created under; it becomes the partition's own persisted bucket count from here on.
+     * Creates a partition. The {@code bucketCount} is the count the partition is created under; it
+     * becomes the partition's own persisted bucket count from here on.
      */
     public void createPartition(
             TablePath tablePath,
@@ -1530,16 +1560,56 @@ public class MetadataManager {
         // ignoreIfExists is true and the new table already has a partition with this name.
         checkTableGeneration(tablePath, tableId, getTableRegistration(tablePath).tableId);
 
+        if (skipExistingPartition(tablePath, partition, ignoreIfExists)) {
+            return;
+        }
+        checkPartitionLimit(tablePath);
         String partitionName = partition.getPartitionName();
-        Optional<PartitionRegistration> optionalPartitionRegistration =
-                getOptionalPartitionRegistration(tablePath, partitionName);
-        if (optionalPartitionRegistration.isPresent()) {
-            if (ignoreIfExists) {
-                return;
-            }
+        checkBucketLimit(
+                tablePath, partitionName, partitionAssignment.getBucketAssignments().size());
+
+        try {
+            long partitionId = zookeeperClient.getPartitionIdAndIncrement();
+            // register partition assignments and partition metadata to zk in transaction
+            zookeeperClient.registerPartitionAssignmentAndMetadata(
+                    partitionId,
+                    partitionName,
+                    partitionAssignment,
+                    remoteDataDir,
+                    tablePath,
+                    tableId,
+                    bucketCount);
+            LOG.info(
+                    "Register partition {} to zookeeper for table [{}].", partitionName, tablePath);
+        } catch (KeeperException.NodeExistsException nodeExistsException) {
+            handleExistingPartition(tablePath, partition, ignoreIfExists);
+        } catch (Exception e) {
+            throw new FlussRuntimeException(
+                    String.format(
+                            "Register partition to zookeeper failed to create partition %s for table [%s]",
+                            partitionName, tablePath),
+                    e);
+        }
+    }
+
+    private boolean skipExistingPartition(
+            TablePath tablePath, ResolvedPartitionSpec partition, boolean ignoreIfExists) {
+        if (!getOptionalPartitionRegistration(tablePath, partition.getPartitionName())
+                .isPresent()) {
+            return false;
+        }
+        handleExistingPartition(tablePath, partition, ignoreIfExists);
+        return true;
+    }
+
+    private static void handleExistingPartition(
+            TablePath tablePath, ResolvedPartitionSpec partition, boolean ignoreIfExists) {
+        if (!ignoreIfExists) {
             throw partitionAlreadyExists(tablePath, partition);
         }
+    }
 
+    private void checkPartitionLimit(TablePath tablePath) {
         try {
             int partitionNumber = zookeeperClient.getPartitionNumber(tablePath);
             if (partitionNumber + 1 > maxPartitionNum) {
@@ -1557,41 +1627,86 @@ public class MetadataManager {
                             tablePath),
                     e);
         }
+    }
 
-        int assignmentBucketCount = partitionAssignment.getBucketAssignments().size();
-        if (assignmentBucketCount > maxBucketNum) {
+    void validatePartitionBucketCount(TablePath tablePath, String partitionName, int bucketCount) {
+        if (bucketCount < 1) {
+            throw new InvalidRequestException(
+                    "Partition 'bucket.num' must be at least 1, got "
+                            + bucketCount
+                            + " for table "
+                            + tablePath);
+        }
+        checkBucketLimit(tablePath, partitionName, bucketCount);
+    }
+
+    private void checkBucketLimit(TablePath tablePath, String partitionName, int bucketCount) {
+        if (bucketCount > maxBucketNum) {
             throw new TooManyBucketsException(
                     String.format(
                             "Partition '%s' has %d buckets for table %s, exceeding the maximum of %d buckets per partition.",
-                            partition.getPartitionName(),
-                            assignmentBucketCount,
-                            tablePath,
-                            maxBucketNum));
+                            partitionName, bucketCount, tablePath, maxBucketNum));
         }
+    }
 
+    /** Commits the first non-default partition and the transition to versioned routing together. */
+    void createPartitionAndPromoteBucketCountEpoch(
+            TablePath tablePath,
+            int expectedTableVersion,
+            int coordinatorVersion,
+            String remoteDataDir,
+            PartitionAssignment assignment,
+            ResolvedPartitionSpec partition,
+            boolean ignoreIfExists) {
+        partitionRegistrationLock.lock();
         try {
-            long partitionId = zookeeperClient.getPartitionIdAndIncrement();
-            // register partition assignments and partition metadata to zk in transaction
-            zookeeperClient.registerPartitionAssignmentAndMetadata(
-                    partitionId,
-                    partitionName,
-                    partitionAssignment,
-                    remoteDataDir,
-                    tablePath,
-                    tableId,
-                    bucketCount);
-            LOG.info(
-                    "Register partition {} to zookeeper for table [{}].", partitionName, tablePath);
-        } catch (KeeperException.NodeExistsException nodeExistsException) {
-            if (!ignoreIfExists) {
-                throw partitionAlreadyExists(tablePath, partition);
+            ZooKeeperClient.VersionedData<TableRegistration> table =
+                    getTableRegistrationWithVersion(tablePath);
+            checkTableGeneration(tablePath, assignment.getTableId(), table.data().tableId);
+            if (table.zkVersion() != expectedTableVersion) {
+                throw new InvalidUpdateVersionException(
+                        "Table changed before creating partition on " + tablePath);
             }
+            if (skipExistingPartition(tablePath, partition, ignoreIfExists)) {
+                return;
+            }
+            checkPartitionLimit(tablePath);
+            Map<String, ZooKeeperClient.VersionedData<PartitionRegistration>> backfills =
+                    computePartitionBucketCountBackfill(tablePath, table.data().bucketCount, 0L);
+            PartitionRegistration registration =
+                    new PartitionRegistration(
+                            assignment.getTableId(),
+                            zookeeperClient.getPartitionIdAndIncrement(),
+                            remoteDataDir,
+                            assignment.getBucketAssignments().size());
+            try {
+                zookeeperClient.registerPartitionAndPromoteBucketCountEpoch(
+                        tablePath,
+                        table,
+                        backfills,
+                        partition.getPartitionName(),
+                        assignment,
+                        registration,
+                        coordinatorVersion);
+            } catch (PartitionAlreadyExistsException e) {
+                handleExistingPartition(tablePath, partition, ignoreIfExists);
+                return;
+            }
+            LOG.info(
+                    "Register partition {} to zookeeper for table [{}].",
+                    partition.getPartitionName(),
+                    tablePath);
+        } catch (RuntimeException e) {
+            throw e;
         } catch (Exception e) {
             throw new FlussRuntimeException(
-                    String.format(
-                            "Register partition to zookeeper failed to create partition %s for table [%s]",
-                            partitionName, tablePath),
+                    "Failed to register partition "
+                            + partition.getPartitionName()
+                            + " and promote the bucket count epoch for table "
+                            + tablePath,
                     e);
+        } finally {
+            partitionRegistrationLock.unlock();
         }
     }
 
@@ -1654,7 +1769,7 @@ public class MetadataManager {
         return partitioned && !schema.getIndexes().isEmpty();
     }
 
-    private static void checkTableGeneration(TablePath tablePath, long tableId, long registeredId) {
+    static void checkTableGeneration(TablePath tablePath, long tableId, long registeredId) {
         if (registeredId != tableId) {
             throw new TableNotExistException(
                     String.format("Table '%s' with id %s does not exist.", tablePath, tableId));

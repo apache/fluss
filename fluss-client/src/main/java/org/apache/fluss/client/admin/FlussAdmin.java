@@ -701,7 +701,19 @@ public class FlussAdmin implements Admin {
     public CompletableFuture<Void> createPartition(
             TablePath tablePath, PartitionSpec partitionSpec, boolean ignoreIfExists) {
         return gateway.createPartition(
-                        makeCreatePartitionRequest(tablePath, partitionSpec, ignoreIfExists))
+                        makeCreatePartitionRequest(tablePath, partitionSpec, null, ignoreIfExists))
+                .thenApply(r -> null);
+    }
+
+    @Override
+    public CompletableFuture<Void> createPartition(
+            TablePath tablePath,
+            PartitionSpec partitionSpec,
+            int bucketCount,
+            boolean ignoreIfExists) {
+        return gateway.createPartition(
+                        makeCreatePartitionRequest(
+                                tablePath, partitionSpec, bucketCount, ignoreIfExists))
                 .thenApply(r -> null);
     }
 

@@ -27,9 +27,12 @@ import org.apache.fluss.exception.BulkLoadConflictException;
 import org.apache.fluss.exception.CoordinatorEpochFencedException;
 import org.apache.fluss.exception.FencedLeaderEpochException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.InvalidUpdateVersionException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.PartitionAlreadyExistsException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.metadata.DatabaseSummary;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -1293,25 +1296,9 @@ public class ZooKeeperClient implements AutoCloseable {
             Map<String, VersionedData<PartitionRegistration>> partitionBackfills,
             int expectedCoordinatorEpochZkVersion)
             throws Exception {
-        List<CuratorOp> ops = new ArrayList<>(partitionBackfills.size() + 1);
-        for (Map.Entry<String, VersionedData<PartitionRegistration>> entry :
-                partitionBackfills.entrySet()) {
-            String partitionPath = PartitionZNode.path(tablePath, entry.getKey());
-            byte[] partitionData = PartitionZNode.encode(entry.getValue().data());
-            ops.add(
-                    zkClient.transactionOp()
-                            .setData()
-                            .withVersion(entry.getValue().zkVersion())
-                            .forPath(partitionPath, partitionData));
-        }
-        String tablePathStr = TableZNode.path(tablePath);
-        byte[] tableData = TableZNode.encode(tableRegistration);
-        ops.add(
-                zkClient.transactionOp()
-                        .setData()
-                        .withVersion(expectedTableZkVersion)
-                        .forPath(tablePathStr, tableData));
-
+        List<CuratorOp> ops =
+                tableUpdateOps(
+                        tablePath, tableRegistration, expectedTableZkVersion, partitionBackfills);
         List<CuratorOp> fencedOps =
                 wrapRequestsWithEpochCheck(ops, expectedCoordinatorEpochZkVersion);
         zkClient.transaction().forOperations(fencedOps);
@@ -1323,6 +1310,25 @@ public class ZooKeeperClient implements AutoCloseable {
                     tablePath,
                     expectedCoordinatorEpochZkVersion);
         }
+    }
+
+    private List<CuratorOp> tableUpdateOps(
+            TablePath tablePath,
+            TableRegistration table,
+            int tableVersion,
+            Map<String, VersionedData<PartitionRegistration>> backfills)
+            throws Exception {
+        List<CuratorOp> ops = new ArrayList<>(backfills.size() + 1);
+        for (Map.Entry<String, VersionedData<PartitionRegistration>> entry : backfills.entrySet()) {
+            VersionedData<PartitionRegistration> partition = entry.getValue();
+            ops.add(
+                    zkOp.updateOp(
+                            PartitionZNode.path(tablePath, entry.getKey()),
+                            PartitionZNode.encode(partition.data()),
+                            partition.zkVersion()));
+        }
+        ops.add(zkOp.updateOp(TableZNode.path(tablePath), TableZNode.encode(table), tableVersion));
+        return ops;
     }
 
     /** Get partition id and table id for each partition in a batch async way. */
@@ -1468,55 +1474,81 @@ public class ZooKeeperClient implements AutoCloseable {
             long tableId,
             int bucketCount)
             throws Exception {
-        // Merge "registerPartitionAssignment()" and "registerPartition()"
-        // into one transaction. This is to avoid the case that the partition assignment is
-        // registered
-        // but the partition metadata is not registered.
-
-        // Create parent dictionary in advance.
-        try {
-            String tabletServerPartitionParentPath = ZkData.PartitionIdsZNode.path();
-            zkClient.create()
-                    .creatingParentsIfNeeded()
-                    .withMode(CreateMode.PERSISTENT)
-                    .forPath(tabletServerPartitionParentPath);
-        } catch (KeeperException.NodeExistsException e) {
-            // ignore
-        }
-        try {
-            String metadataPartitionParentPath = PartitionsZNode.path(tablePath);
-            zkClient.create()
-                    .creatingParentsIfNeeded()
-                    .withMode(CreateMode.PERSISTENT)
-                    .forPath(metadataPartitionParentPath);
-        } catch (KeeperException.NodeExistsException e) {
-            // ignore
-        }
-
         List<CuratorOp> ops = new ArrayList<>(2);
-        String tabletServerPartitionPath = PartitionIdZNode.path(partitionId);
-        CuratorOp tabletServerPartitionNode =
-                zkClient.transactionOp()
-                        .create()
-                        .withMode(CreateMode.PERSISTENT)
-                        .forPath(
-                                tabletServerPartitionPath,
-                                PartitionIdZNode.encode(partitionAssignment));
-
-        String metadataPath = PartitionZNode.path(tablePath, partitionName);
-        CuratorOp metadataPartitionNode =
-                zkClient.transactionOp()
-                        .create()
-                        .withMode(CreateMode.PERSISTENT)
-                        .forPath(
-                                metadataPath,
-                                PartitionZNode.encode(
-                                        new PartitionRegistration(
-                                                tableId, partitionId, remoteDataDir, bucketCount)));
-
-        ops.add(tabletServerPartitionNode);
-        ops.add(metadataPartitionNode);
+        PartitionRegistration partition =
+                new PartitionRegistration(tableId, partitionId, remoteDataDir, bucketCount);
+        addPartitionOps(ops, tablePath, partitionName, partitionAssignment, partition);
         zkClient.transaction().forOperations(ops);
+    }
+
+    /** Atomically backfills legacy partitions, advances the epoch and creates the partition. */
+    public void registerPartitionAndPromoteBucketCountEpoch(
+            TablePath tablePath,
+            VersionedData<TableRegistration> table,
+            Map<String, VersionedData<PartitionRegistration>> backfills,
+            String partitionName,
+            PartitionAssignment assignment,
+            PartitionRegistration partition,
+            int coordinatorVersion)
+            throws Exception {
+        TableRegistration promoted = table.data().newBucketCount(table.data().bucketCount);
+        List<CuratorOp> ops = tableUpdateOps(tablePath, promoted, table.zkVersion(), backfills);
+        addPartitionOps(ops, tablePath, partitionName, assignment, partition);
+        List<CuratorOp> fenced = wrapRequestsWithEpochCheck(ops, coordinatorVersion);
+        try {
+            zkClient.transaction().forOperations(fenced);
+        } catch (KeeperException.BadVersionException | KeeperException.NoNodeException e) {
+            int firstUpdate = fenced.size() - ops.size();
+            if (firstUpdate > 0 && failedMultiOperation(e, 0)) {
+                throw new CoordinatorEpochFencedException(
+                        "Coordinator changed while creating partition on " + tablePath);
+            }
+            int tableUpdate = firstUpdate + backfills.size();
+            if (e.code() == KeeperException.Code.NONODE && failedMultiOperation(e, tableUpdate)) {
+                throw new TableNotExistException("Table " + tablePath + " does not exist.", e);
+            }
+            for (int i = firstUpdate; i <= tableUpdate; i++) {
+                if (failedMultiOperation(e, i)) {
+                    throw new InvalidUpdateVersionException(
+                            "Concurrent metadata change on " + tablePath, e);
+                }
+            }
+            throw e;
+        } catch (KeeperException.NodeExistsException e) {
+            if (failedMultiOperation(e, fenced.size() - 1)) {
+                throw new PartitionAlreadyExistsException(
+                        "Partition '" + partitionName + "' already exists for table " + tablePath);
+            }
+            throw e;
+        }
+    }
+
+    private void addPartitionOps(
+            List<CuratorOp> ops,
+            TablePath tablePath,
+            String partitionName,
+            PartitionAssignment assignment,
+            PartitionRegistration partition)
+            throws Exception {
+        ensurePartitionParent(ZkData.PartitionIdsZNode.path());
+        ensurePartitionParent(PartitionsZNode.path(tablePath));
+        ops.add(
+                zkOp.createOp(
+                        PartitionIdZNode.path(partition.getPartitionId()),
+                        PartitionIdZNode.encode(assignment),
+                        CreateMode.PERSISTENT));
+        ops.add(
+                zkOp.createOp(
+                        PartitionZNode.path(tablePath, partitionName),
+                        PartitionZNode.encode(partition),
+                        CreateMode.PERSISTENT));
+    }
+
+    private void ensurePartitionParent(String path) throws Exception {
+        try {
+            zkClient.create().creatingParentsIfNeeded().forPath(path);
+        } catch (KeeperException.NodeExistsException ignored) {
+        }
     }
 
     // --------------------------------------------------------------------------------------------

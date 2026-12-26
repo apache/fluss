@@ -46,6 +46,8 @@ import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
+import org.apache.fluss.rpc.messages.CreatePartitionRequest;
+import org.apache.fluss.rpc.messages.CreatePartitionResponse;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.CreateTableResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
@@ -700,7 +702,7 @@ public class ServerConnectionTest {
     }
 
     @Test
-    void testCreateTableVersionCompatibility() throws Exception {
+    void testCreateTableAndPartitionVersionCompatibility() throws Exception {
         try (ServerSocket coordinator = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
             coordinator.setSoTimeout(10000);
             ServerNode node =
@@ -740,6 +742,10 @@ public class ServerConnectionTest {
                             .setApiKey(ApiKeys.CREATE_TABLE.id)
                             .setMinVersion(0)
                             .setMaxVersion(0);
+                    versions.addApiVersion()
+                            .setApiKey(ApiKeys.CREATE_PARTITION.id)
+                            .setMinVersion(0)
+                            .setMaxVersion(0);
                     respondV0(socket, ApiKeys.API_VERSIONS, versions);
                     assertThat(respondV0(socket, ApiKeys.CREATE_TABLE, new CreateTableResponse()))
                             .isEqualTo(ordinary.toByteArray());
@@ -752,6 +758,37 @@ public class ServerConnectionTest {
                             .rootCause()
                             .isInstanceOf(UnsupportedVersionException.class)
                             .hasMessageContaining("requires CREATE_TABLE version 1 or newer")
+                            .hasMessageContaining("negotiated version 0");
+
+                    CreatePartitionRequest partition =
+                            new CreatePartitionRequest().setIgnoreIfNotExists(false);
+                    partition.setTablePath().setDatabaseName("db").setTableName("orders");
+                    partition
+                            .setPartitionSpec()
+                            .addPartitionKeyValue()
+                            .setKey("region")
+                            .setValue("r1");
+                    CompletableFuture<ApiMessage> created =
+                            admin.send(ApiKeys.CREATE_PARTITION, partition);
+                    assertThat(
+                                    respondV0(
+                                            socket,
+                                            ApiKeys.CREATE_PARTITION,
+                                            new CreatePartitionResponse()))
+                            .isEqualTo(partition.toByteArray());
+                    assertThat(created.get(10, TimeUnit.SECONDS))
+                            .isInstanceOf(CreatePartitionResponse.class);
+
+                    partition.setBucketCount(0);
+                    admin.validateVersionCompatibility(
+                            ApiKeys.CREATE_PARTITION, (short) 1, partition);
+                    assertThatThrownBy(
+                                    () ->
+                                            admin.send(ApiKeys.CREATE_PARTITION, partition)
+                                                    .get(10, TimeUnit.SECONDS))
+                            .rootCause()
+                            .isInstanceOf(UnsupportedVersionException.class)
+                            .hasMessageContaining("requires CREATE_PARTITION version 1 or newer")
                             .hasMessageContaining("negotiated version 0");
                     admin.close().get();
                     assertThat(socket.getInputStream().read()).isEqualTo(-1);

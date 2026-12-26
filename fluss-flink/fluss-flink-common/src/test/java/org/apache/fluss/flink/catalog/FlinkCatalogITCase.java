@@ -85,6 +85,7 @@ import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.as
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** IT case for {@link org.apache.fluss.flink.catalog.FlinkCatalog}. */
 abstract class FlinkCatalogITCase {
@@ -397,6 +398,49 @@ abstract class FlinkCatalogITCase {
                     .isInstanceOf(CatalogException.class)
                     .hasMessageContaining("fields.ts.sequence-group");
         }
+    }
+
+    @Test
+    @MultiVersionTest
+    void testCreatePartitionWithBucketCount() throws Exception {
+        String tableName = tableNames.tableName("orders");
+        TablePath tablePath = TablePath.of(DEFAULT_DB, tableName);
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + tableName
+                        + " (region STRING, order_id BIGINT, amount INT)"
+                        + " PARTITIONED BY (region) WITH ('bucket.num' = '8')");
+        String addPartition = "ALTER TABLE " + tableName + " ADD ";
+        tEnv.executeSql(
+                addPartition
+                        + "PARTITION (region = 'r1') WITH ('bucket.num' = '32') "
+                        + "PARTITION (region = 'r2') WITH ('bucket.num' = '16') "
+                        + "PARTITION (region = 'r3') WITH ('bucket.num' = '4') "
+                        + "PARTITION (region = 'r4')");
+
+        assertThat(collectRows("SHOW CREATE TABLE " + tableName).get(0).getField(0).toString())
+                .contains("'bucket.num' = '8'");
+        String listPartitions =
+                String.format("CALL sys.list_partition_infos('%s', '%s')", DEFAULT_DB, tableName);
+        assertThat(collectRows(listPartitions))
+                .extracting(row -> row.getField(1), row -> row.getField(2))
+                .containsExactlyInAnyOrder(
+                        tuple("r1", 32), tuple("r2", 16), tuple("r3", 4), tuple("r4", 8));
+
+        // Flink creates partitions individually. A later invalid property leaves earlier ones
+        // intact.
+        assertThatThrownBy(
+                        () ->
+                                tEnv.executeSql(
+                                        addPartition
+                                                + "PARTITION (region = 'r5') WITH ('bucket.num' = '8') "
+                                                + "PARTITION (region = 'r6') WITH ('bucket.num' = 'bad')"))
+                .hasRootCauseInstanceOf(NumberFormatException.class);
+        assertThat(catalog.admin.listPartitionInfos(tablePath).get())
+                .hasSize(5)
+                .extracting(PartitionInfo::getPartitionName, PartitionInfo::getBucketCount)
+                .contains(tuple("r5", 8));
+        assertThat(catalog.admin.getTableInfo(tablePath).get().getBucketCountEpoch()).isOne();
     }
 
     @Test

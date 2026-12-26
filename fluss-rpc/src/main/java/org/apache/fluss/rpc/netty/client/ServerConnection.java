@@ -34,6 +34,7 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.CreatePartitionRequest;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
@@ -488,6 +489,19 @@ final class ServerConnection {
                                 + version
                                 + '.');
             }
+        }
+
+        if (apiKey == ApiKeys.CREATE_PARTITION
+                && version < ApiKeys.CREATE_PARTITION_BUCKET_COUNT_MIN_VERSION
+                && ((CreatePartitionRequest) rawRequest).hasBucketCount()) {
+            throw new UnsupportedVersionException(
+                    "An explicit bucket count requires CREATE_PARTITION version "
+                            + ApiKeys.CREATE_PARTITION_BUCKET_COUNT_MIN_VERSION
+                            + " or newer, but server "
+                            + node
+                            + " negotiated version "
+                            + version
+                            + '.');
         }
 
         if ((apiKey == ApiKeys.FETCH_LOG

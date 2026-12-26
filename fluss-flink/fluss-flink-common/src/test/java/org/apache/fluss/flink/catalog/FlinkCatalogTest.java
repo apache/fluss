@@ -43,6 +43,7 @@ import org.apache.flink.table.catalog.CatalogBaseTable;
 import org.apache.flink.table.catalog.CatalogDatabase;
 import org.apache.flink.table.catalog.CatalogDatabaseImpl;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
+import org.apache.flink.table.catalog.CatalogPartitionImpl;
 import org.apache.flink.table.catalog.CatalogPartitionSpec;
 import org.apache.flink.table.catalog.CatalogTable;
 import org.apache.flink.table.catalog.Column;
@@ -1151,6 +1152,35 @@ class FlinkCatalogTest {
     }
 
     @Test
+    void testCreatePartitionProperties() {
+        CatalogPartitionSpec spec = new CatalogPartitionSpec(Collections.singletonMap("pt", "p1"));
+        Map<String, String> options = new HashMap<>();
+        options.put("buckets.num", "2");
+        assertThatThrownBy(
+                        () ->
+                                catalog.createPartition(
+                                        tableInDefaultDb,
+                                        spec,
+                                        new CatalogPartitionImpl(options, null),
+                                        true))
+                .isInstanceOf(CatalogException.class)
+                .hasMessageContaining("buckets.num");
+
+        options.put(BUCKET_NUMBER.key(), "4");
+        options.put(BUCKET_KEY.key(), "id");
+        assertThatThrownBy(
+                        () ->
+                                catalog.createPartition(
+                                        tableInDefaultDb,
+                                        spec,
+                                        new CatalogPartitionImpl(options, null),
+                                        true))
+                .isInstanceOf(CatalogException.class)
+                .hasMessageContaining("buckets.num")
+                .hasMessageContaining("bucket.key");
+    }
+
+    @Test
     void testCreatePartitions() throws Exception {
         ObjectPath nonPartitionedPath = new ObjectPath(DEFAULT_DB, "non_partitioned_table1");
         ResolvedSchema resolvedSchema = this.createSchema();
@@ -1226,7 +1256,7 @@ class FlinkCatalogTest {
                                         partitionedPath,
                                         new CatalogPartitionSpec(
                                                 Collections.singletonMap("first", "success")),
-                                        null,
+                                        new CatalogPartitionImpl(Collections.emptyMap(), null),
                                         false))
                 .isInstanceOf(PartitionAlreadyExistsException.class)
                 .hasMessage(
