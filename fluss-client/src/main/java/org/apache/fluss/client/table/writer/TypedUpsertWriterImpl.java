@@ -22,6 +22,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.SchemaUtil;
 
 import javax.annotation.Nullable;
 
@@ -37,12 +38,11 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
     private final UpsertWriter delegate;
     private final RowType tableSchema;
 
-    private final RowType deleteProjection;
-    @Nullable private final RowType targetProjection;
+    private final int[] deleteColumnIndexes;
+    @Nullable private final int[] targetColumnIndexes;
 
-    private final PojoToRowConverter<T> pojoToRowConverter;
     private final PojoToRowConverter<T> deleteConverter;
-    @Nullable private final PojoToRowConverter<T> targetConverter;
+    private final PojoToRowConverter<T> targetConverter;
 
     TypedUpsertWriterImpl(
             UpsertWriter delegate,
@@ -54,22 +54,22 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
 
         // Precompute projections
         BitSet deleteColumns =
-                ConditionalDeleteRowEncoder.resolveTargetedSequenceColumns(
-                        tableInfo.getSchema(), targetColumns);
+                SchemaUtil.resolveTargetedSequenceColumns(tableInfo.getSchema(), targetColumns);
         for (int pk : tableInfo.getSchema().getPrimaryKeyIndexes()) {
             deleteColumns.set(pk);
         }
-        this.deleteProjection = tableSchema.project(deleteColumns.stream().toArray());
-        this.targetProjection =
-                (targetColumns == null) ? null : this.tableSchema.project(targetColumns);
+        this.deleteColumnIndexes = deleteColumns.stream().toArray();
+        this.targetColumnIndexes = targetColumns;
 
         // Initialize reusable converters
-        this.pojoToRowConverter = PojoToRowConverter.of(pojoClass, tableSchema, tableSchema);
-        this.deleteConverter = PojoToRowConverter.of(pojoClass, tableSchema, deleteProjection);
+        this.deleteConverter =
+                PojoToRowConverter.of(
+                        pojoClass, tableSchema, tableSchema.project(deleteColumnIndexes));
         this.targetConverter =
-                (targetProjection == null)
-                        ? null
-                        : PojoToRowConverter.of(pojoClass, tableSchema, targetProjection);
+                PojoToRowConverter.of(
+                        pojoClass,
+                        tableSchema,
+                        targetColumns == null ? tableSchema : tableSchema.project(targetColumns));
     }
 
     @Override
@@ -103,29 +103,16 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
     }
 
     private InternalRow convertPojo(T pojo, boolean forDelete) {
-        final RowType projection;
-        final PojoToRowConverter<T> converter;
-        if (forDelete) {
-            projection = deleteProjection;
-            converter = deleteConverter;
-        } else if (targetProjection != null && targetConverter != null) {
-            projection = targetProjection;
-            converter = targetConverter;
-        } else {
-            projection = tableSchema;
-            converter = pojoToRowConverter;
-        }
-
+        int[] fieldIndexes = forDelete ? deleteColumnIndexes : targetColumnIndexes;
+        PojoToRowConverter<T> converter = forDelete ? deleteConverter : targetConverter;
         GenericRow projected = converter.toRow(pojo);
-        if (projection == tableSchema) {
+        if (fieldIndexes == null) {
             return projected;
         }
         // expand projected row to full row if needed
         GenericRow full = new GenericRow(tableSchema.getFieldCount());
-        for (int i = 0; i < projection.getFieldCount(); i++) {
-            String name = projection.getFieldNames().get(i);
-            int fullIdx = tableSchema.getFieldIndex(name);
-            full.setField(fullIdx, projected.getField(i));
+        for (int i = 0; i < fieldIndexes.length; i++) {
+            full.setField(fieldIndexes[i], projected.getField(i));
         }
         return full;
     }

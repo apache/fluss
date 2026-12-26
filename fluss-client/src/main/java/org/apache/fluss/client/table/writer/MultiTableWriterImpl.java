@@ -18,7 +18,6 @@
 package org.apache.fluss.client.table.writer;
 
 import org.apache.fluss.annotation.Internal;
-import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.table.getter.PartitionGetter;
@@ -38,6 +37,7 @@ import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
 import org.apache.fluss.row.encode.CompactedRowEncoder;
+import org.apache.fluss.row.encode.ConditionalDeleteRowEncoder;
 import org.apache.fluss.row.encode.IndexedRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
@@ -431,15 +431,14 @@ class MultiTableWriterImpl implements MultiTableWriter {
     }
 
     /** Encoding state for a primary-key (KV) table; only supports UPSERT / DELETE. */
-    @VisibleForTesting
-    static final class PrimaryTableWriteState extends TableWriteState {
+    private static final class PrimaryTableWriteState extends TableWriteState {
         final KeyEncoder primaryKeyEncoder;
         final KeyEncoder kvBucketKeyEncoder;
         final KvFormat kvFormat;
         final WriteFormat kvWriteFormat;
         final RowEncoder kvRowEncoder;
         @Nullable private final ConditionalDeleteRowEncoder conditionalDeleteRowEncoder;
-        private boolean emitMutationType;
+        private volatile boolean emitMutationType;
 
         PrimaryTableWriteState(TablePath tablePath, TableInfo tableInfo) {
             super(tablePath, tableInfo);

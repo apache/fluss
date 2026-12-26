@@ -882,9 +882,11 @@ public class TableDescriptorValidation {
                             "Sequence group is not supported for '%s' merge engine.",
                             mergeEngine.name().toLowerCase(Locale.ROOT)));
         }
+        // An unset delete behavior defaults to ALLOW for the default merge engine.
         if (deleteBehavior != null && deleteBehavior != DeleteBehavior.ALLOW) {
             return;
         }
+        String deleteBehaviorKey = ConfigOptions.TABLE_DELETE_BEHAVIOR.key();
         RowType rowType = schema.getRowType();
         for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
             if (group.isRemoveRecordOnDelete()) {
@@ -897,9 +899,7 @@ public class TableDescriptorValidation {
                                     "Protected column '%s' in a sequence group must be nullable when '%s' is 'allow' "
                                             + "and 'remove-record-on-delete' is not enabled; make the column nullable, "
                                             + "enable 'remove-record-on-delete', or set '%s' to 'ignore' or 'disable'.",
-                                    protectedCol,
-                                    ConfigOptions.TABLE_DELETE_BEHAVIOR.key(),
-                                    ConfigOptions.TABLE_DELETE_BEHAVIOR.key()));
+                                    protectedCol, deleteBehaviorKey, deleteBehaviorKey));
                 }
             }
         }

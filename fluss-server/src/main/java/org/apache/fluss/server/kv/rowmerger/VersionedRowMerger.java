@@ -79,7 +79,12 @@ public class VersionedRowMerger implements RowMerger {
     }
 
     @Override
-    public BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow) {
+    public boolean supportsConditionalDelete() {
+        return false;
+    }
+
+    @Override
+    public BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow) {
         throw RowMerger.unsupportedConditionalDelete();
     }
 

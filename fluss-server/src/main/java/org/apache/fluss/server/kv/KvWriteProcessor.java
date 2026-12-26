@@ -319,9 +319,9 @@ public final class KvWriteProcessor {
             byte[] primaryKey = BytesUtils.toArray(kvRecord.getKey());
             ByteArrayWrapper wrappedKey = new ByteArrayWrapper(primaryKey);
             if (kvRecord.getMutationType() == MutationType.DELETE) {
-                if (kvRecord.getRow() != null) {
-                    writeContext.rowMerger.conditionalDelete(
-                            null, new BinaryValue(kvRecords.schemaId(), kvRecord.getRow()));
+                if (kvRecord.getRow() != null
+                        && !writeContext.rowMerger.supportsConditionalDelete()) {
+                    throw RowMerger.unsupportedConditionalDelete();
                 }
                 if (shouldIgnoreDeletion(writeContext.rowMerger)) {
                     continue;
@@ -517,8 +517,8 @@ public final class KvWriteProcessor {
             ByteBuffer primaryKey,
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
-        if (deleteValue != null) {
-            currentMerger.conditionalDelete(null, deleteValue);
+        if (deleteValue != null && !currentMerger.supportsConditionalDelete()) {
+            throw RowMerger.unsupportedConditionalDelete();
         }
         if (shouldIgnoreDeletion(currentMerger)) {
             return logOffset;

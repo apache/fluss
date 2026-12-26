@@ -40,6 +40,12 @@ public interface RowMerger {
                 "RETRACT requires an aggregation merge engine in MergeMode.DEFAULT.");
     }
 
+    /** Returns the exception thrown when conditional delete is unsupported. */
+    static InvalidKvMutationException unsupportedConditionalDelete() {
+        return new InvalidKvMutationException(
+                "Conditional deletes require sequence groups in the default merge engine.");
+    }
+
     /**
      * Merge the old value with the new value.
      *
@@ -71,22 +77,19 @@ public interface RowMerger {
     @Nullable
     BinaryValue delete(BinaryValue oldRow);
 
+    /** Returns whether this merger supports conditional deletes carrying a row payload. */
+    boolean supportsConditionalDelete();
+
     /**
      * Conditionally deletes or clears fields from {@code oldRow} using {@code deleteRow}.
      *
-     * <p>Returns {@code oldRow} by identity for a no-op, {@code null} for removal (or when {@code
-     * oldRow} is {@code null}), or the updated row.
+     * <p>Returns {@code oldRow} by identity for a no-op, {@code null} for removal, or the updated
+     * row.
      *
      * @throws InvalidKvMutationException if this merger does not support conditional deletes
      */
     @Nullable
-    BinaryValue conditionalDelete(@Nullable BinaryValue oldRow, BinaryValue deleteRow);
-
-    /** Returns the exception thrown when conditional delete is unsupported. */
-    static InvalidKvMutationException unsupportedConditionalDelete() {
-        return new InvalidKvMutationException(
-                "Conditional deletes require sequence groups in the default merge engine.");
-    }
+    BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow);
 
     /**
      * The behavior of delete operations on primary key tables.

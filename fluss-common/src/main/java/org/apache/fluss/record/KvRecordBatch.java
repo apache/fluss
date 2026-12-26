@@ -130,9 +130,12 @@ public interface KvRecordBatch {
         RowDecoder getRowDecoder(int schemaId);
 
         /**
-         * Get the row decoder for conditional delete records of the given schema id, which may
-         * carry nulls in non-sequence NOT NULL columns.
+         * Gets the row decoder for conditional delete records of the given schema, which may carry
+         * nulls in non-sequence NOT NULL columns.
+         *
+         * @param schemaId the schema of the kv records
          */
+        @Internal
         RowDecoder getDeleteRowDecoder(int schemaId);
     }
 }

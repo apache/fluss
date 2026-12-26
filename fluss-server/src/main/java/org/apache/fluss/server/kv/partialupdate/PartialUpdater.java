@@ -226,19 +226,17 @@ public class PartialUpdater {
         }
     }
 
-    private boolean hasSequenceGroups() {
+    /** Returns whether this updater applies sequence groups. */
+    public boolean hasSequenceGroups() {
         return sequenceGroups.length > 0;
     }
 
     /** Clears accepted targets, retaining incoming sequences to block stale writes. */
     public @Nullable BinaryValue conditionalDeleteRow(
-            @Nullable BinaryValue oldValue, BinaryValue deleteValue) {
+            BinaryValue oldValue, BinaryValue deleteValue) {
         if (!hasSequenceGroups()) {
             throw new InvalidKvMutationException(
                     "Conditional deletes require sequence groups in the default merge engine.");
-        }
-        if (oldValue == null) {
-            return null;
         }
         validateDeleteSequences(deleteValue.row);
         BitSet targets = sequenceGroupCols;

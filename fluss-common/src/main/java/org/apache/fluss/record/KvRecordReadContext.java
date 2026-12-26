@@ -17,8 +17,8 @@
 
 package org.apache.fluss.record;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.KvFormat;
-import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.row.decode.RowDecoder;
 import org.apache.fluss.types.DataType;
@@ -53,14 +53,10 @@ public class KvRecordReadContext implements KvRecordBatch.ReadContext {
     @Override
     public RowDecoder getRowDecoder(int schemaId) {
         return rowDecoderCache.computeIfAbsent(
-                schemaId,
-                (id) -> {
-                    Schema schema = schemaGetter.getSchema((short) schemaId);
-                    return RowDecoder.create(
-                            kvFormat, schema.getRowType().getChildren().toArray(new DataType[0]));
-                });
+                schemaId, id -> RowDecoder.create(kvFormat, getFieldTypes(id)));
     }
 
+    @Internal
     @Override
     public RowDecoder getDeleteRowDecoder(int schemaId) {
         if (kvFormat != KvFormat.COMPACTED) {
@@ -72,13 +68,19 @@ public class KvRecordReadContext implements KvRecordBatch.ReadContext {
         return deleteRowDecoderCache.computeIfAbsent(
                 schemaId,
                 id -> {
-                    Schema schema = schemaGetter.getSchema((short) schemaId);
-                    DataType[] fieldTypes =
-                            schema.getRowType().getChildren().toArray(new DataType[0]);
+                    DataType[] fieldTypes = getFieldTypes(id);
                     for (int i = 0; i < fieldTypes.length; i++) {
                         fieldTypes[i] = fieldTypes[i].copy(true);
                     }
                     return RowDecoder.create(kvFormat, fieldTypes);
                 });
+    }
+
+    private DataType[] getFieldTypes(int schemaId) {
+        return schemaGetter
+                .getSchema((short) schemaId)
+                .getRowType()
+                .getChildren()
+                .toArray(new DataType[0]);
     }
 }

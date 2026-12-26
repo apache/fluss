@@ -31,6 +31,7 @@ import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.InternalRow.FieldGetter;
 import org.apache.fluss.row.compacted.CompactedRow;
+import org.apache.fluss.row.encode.ConditionalDeleteRowEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
@@ -104,10 +105,6 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                         .getMergeEngineType()
                         .filter(t -> t == MergeEngineType.AGGREGATION)
                         .isPresent();
-    }
-
-    private boolean isConditionalDeleteEnabled() {
-        return conditionalDeleteRowEncoder != null;
     }
 
     private static void sanityCheck(Schema schema, @Nullable int[] targetColumns) {
@@ -230,7 +227,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =
-                (isConditionalDeleteEnabled() || emitMutationType)
+                (conditionalDeleteRowEncoder != null || emitMutationType)
                         ? WriteRecord.forMutation(
                                 MutationType.DELETE,
                                 tableInfo,
@@ -251,7 +248,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
                                 writeFormat,
                                 targetColumns,
                                 mergeMode);
-        if (isConditionalDeleteEnabled()) {
+        if (conditionalDeleteRowEncoder != null) {
             emitMutationType = true;
         }
         return sendWithResult(record, DeleteResult::new);

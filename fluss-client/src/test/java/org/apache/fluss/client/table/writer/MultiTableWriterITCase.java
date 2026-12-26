@@ -31,7 +31,6 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.MultiTableLogScanner;
 import org.apache.fluss.client.table.scanner.log.MultiTableRecords;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
-import org.apache.fluss.client.write.WriteRecord;
 import org.apache.fluss.client.write.WriterClient;
 import org.apache.fluss.config.AutoPartitionTimeUnit;
 import org.apache.fluss.config.ConfigOptions;
@@ -42,9 +41,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
-import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.record.MutationType;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.testutils.TestTableNames;
@@ -290,39 +287,6 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
     }
 
     @Test
-    void testMutationTypeAfterConditionalDelete() {
-        TablePath path = TablePath.of("db", "orders");
-        Schema schema =
-                Schema.newBuilder()
-                        .column("id", DataTypes.INT())
-                        .column("ts", DataTypes.INT().copy(false))
-                        .column("v", DataTypes.INT())
-                        .primaryKey("id")
-                        .sequenceGroup("ts", "v")
-                        .build();
-        TableInfo info =
-                TableInfo.of(
-                        path,
-                        1L,
-                        1,
-                        TableDescriptor.builder().schema(schema).distributedBy(1).build(),
-                        "file://r",
-                        0L,
-                        0L);
-        MultiTableWriterImpl.PrimaryTableWriteState state =
-                new MultiTableWriterImpl.PrimaryTableWriteState(path, info);
-        assertThat(state.buildUpsertRecord(row(1, 10, 42)).hasMutationType()).isFalse();
-        assertThatThrownBy(() -> state.buildDeleteRecord(row(1, null, null)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("Sequence column 'ts'");
-        assertThat(state.buildUpsertRecord(row(1, 11, 42)).hasMutationType()).isFalse();
-        state.buildDeleteRecord(row(1, 12, null));
-        WriteRecord upsert = state.buildUpsertRecord(row(1, 13, 42));
-        assertThat(upsert.hasMutationType()).isTrue();
-        assertThat(upsert.getMutationType()).isEqualTo(MutationType.UPSERT);
-    }
-
-    @Test
     void testSequenceGroupConditionalDeletes() throws Exception {
         TablePath path = tableNames.tablePath("test_db", "mt_conditional_delete");
         Schema schema =
@@ -358,6 +322,10 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
             assertThatRow(lookupRow(lookup, row(1)))
                     .withSchema(schema.getRowType())
                     .isEqualTo(row(1, 11, null, 20, 7));
+            writer.write(MultiTableWriteRecord.forUpsert(path, row(1, 12, 43, 19, 8), sid)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(schema.getRowType())
+                    .isEqualTo(row(1, 12, 43, 20, 7));
             writer.write(MultiTableWriteRecord.forDelete(path, row(1, 9, null, 21, null), sid))
                     .get();
             assertThat(lookupRow(lookup, row(1))).isNull();

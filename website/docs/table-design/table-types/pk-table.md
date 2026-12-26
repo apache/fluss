@@ -271,8 +271,8 @@ custom properties. Sequence groups cannot be added, changed, or removed with `AL
 `ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. A partial update
 must target all sequence and protected columns of each group or none of them.
 
-- Fluss ignores a delete for a missing key and stores neither a tombstone nor a sequence value.
-  A later out-of-order write with an older sequence can therefore insert the row.
+Fluss ignores a delete for a missing key and stores neither a tombstone nor a sequence value.
+A later out-of-order write with an older sequence can therefore insert the row.
 
 When `table.datalake.enabled` is `true`, Fluss applies sequence groups on the write path before
 emitting the changelog. The lake table receives the merged results without a separate sequence group
