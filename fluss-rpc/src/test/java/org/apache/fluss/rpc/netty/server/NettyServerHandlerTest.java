@@ -66,7 +66,9 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.rpc.protocol.ResponseType;
+import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.security.auth.PlainTextAuthenticationPlugin;
+import org.apache.fluss.security.auth.ServerAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
@@ -186,6 +188,134 @@ final class NettyServerHandlerTest {
             request.releaseBuffer();
             assertThat(requestBuffer.refCnt()).isZero();
         } finally {
+            embeddedChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void testSendResponseOnClosedChannelDoesNotReleaseQueuedLazyRequestBuffer() throws Exception {
+        TestingRequestChannel channel = new TestingRequestChannel(100);
+        NettyServerHandler handler = newServerHandler(channel);
+        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        ByteBuf requestBuffer = encodeProduceLogRequest();
+
+        try {
+            ChannelHandlerContext context = embeddedChannel.pipeline().context(handler);
+            handler.channelRead(context, requestBuffer);
+
+            FlussRequest request = (FlussRequest) channel.pollRequest(0);
+            assertThat(request).isNotNull();
+            assertThat(requestBuffer.refCnt()).isOne();
+
+            // Simulate the connection closing while the request is still owned by RequestProcessor.
+            handler.exceptionCaught(context, new RuntimeException("close connection"));
+            request.complete(new ProduceLogResponse());
+            embeddedChannel.runPendingTasks();
+
+            // sendResponse must not release the buffer while RequestProcessor still owns it.
+            assertThat(requestBuffer.refCnt()).isOne();
+
+            request.releaseBuffer();
+            assertThat(requestBuffer.refCnt()).isZero();
+        } finally {
+            if (requestBuffer.refCnt() > 0) {
+                requestBuffer.release(requestBuffer.refCnt());
+            }
+            embeddedChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void testSendResponseOnCancelledRequestDoesNotReleaseBufferOrWriteResponse() throws Exception {
+        TestingRequestChannel channel = new TestingRequestChannel(100);
+        NettyServerHandler handler = newServerHandler(channel);
+        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        ByteBuf requestBuffer = encodeProduceLogRequest();
+
+        try {
+            ChannelHandlerContext context = embeddedChannel.pipeline().context(handler);
+            handler.channelRead(context, requestBuffer);
+
+            FlussRequest request = (FlussRequest) channel.pollRequest(0);
+            assertThat(request).isNotNull();
+            assertThat(requestBuffer.refCnt()).isOne();
+
+            request.cancel();
+            request.complete(new ProduceLogResponse());
+            embeddedChannel.runPendingTasks();
+
+            assertThat(requestBuffer.refCnt()).isOne();
+            assertThat((Object) embeddedChannel.readOutbound()).isNull();
+
+            request.releaseBuffer();
+            assertThat(requestBuffer.refCnt()).isZero();
+        } finally {
+            if (requestBuffer.refCnt() > 0) {
+                requestBuffer.release(requestBuffer.refCnt());
+            }
+            embeddedChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void testFlussRequestReleaseBufferIsIdempotent() throws Exception {
+        TestingRequestChannel channel = new TestingRequestChannel(100);
+        NettyServerHandler handler = newServerHandler(channel);
+        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        ByteBuf requestBuffer = encodeProduceLogRequest();
+
+        try {
+            handler.channelRead(embeddedChannel.pipeline().context(handler), requestBuffer);
+
+            FlussRequest request = (FlussRequest) channel.pollRequest(0);
+            assertThat(request).isNotNull();
+            assertThat(requestBuffer.refCnt()).isOne();
+
+            // Retain an extra reference to model the buffer being reused after the first release.
+            requestBuffer.retain();
+            assertThat(requestBuffer.refCnt()).isEqualTo(2);
+
+            request.releaseBuffer();
+            request.releaseBuffer();
+            assertThat(requestBuffer.refCnt()).isOne();
+
+            requestBuffer.release();
+            assertThat(requestBuffer.refCnt()).isZero();
+        } finally {
+            if (requestBuffer.refCnt() > 0) {
+                requestBuffer.release(requestBuffer.refCnt());
+            }
+            embeddedChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void testUnauthenticatedLazyRequestReleasesBuffer() throws Exception {
+        RecordingRequestChannel channel = new RecordingRequestChannel();
+        NettyServerHandler handler =
+                new NettyServerHandler(
+                        channel,
+                        new ApiManager(ServerType.TABLET_SERVER),
+                        "FLUSS",
+                        true,
+                        RequestsMetrics.createCoordinatorServerRequestMetrics(
+                                NOPMetricsGroup.newInstance()),
+                        new IncompleteServerAuthenticator());
+        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        ByteBuf requestBuffer = encodeProduceLogRequest();
+
+        try {
+            handler.channelRead(embeddedChannel.pipeline().context(handler), requestBuffer);
+            embeddedChannel.runPendingTasks();
+
+            assertThat(channel.getPutRequestInvocations()).isZero();
+            assertThat(channel.requestsCount()).isZero();
+            assertThat(requestBuffer.refCnt()).isZero();
+            assertResponse(embeddedChannel, ResponseType.ERROR_RESPONSE, 1);
+        } finally {
+            if (requestBuffer.refCnt() > 0) {
+                requestBuffer.release(requestBuffer.refCnt());
+            }
             embeddedChannel.finishAndReleaseAll();
         }
     }
@@ -929,6 +1059,29 @@ final class NettyServerHandlerTest {
                     throw t;
                 }
             }
+        }
+    }
+
+    private static final class IncompleteServerAuthenticator implements ServerAuthenticator {
+
+        @Override
+        public String protocol() {
+            return "TEST";
+        }
+
+        @Override
+        public byte[] evaluateResponse(byte[] token) {
+            return new byte[0];
+        }
+
+        @Override
+        public boolean isCompleted() {
+            return false;
+        }
+
+        @Override
+        public FlussPrincipal createPrincipal() {
+            return FlussPrincipal.ANONYMOUS;
         }
     }
 
