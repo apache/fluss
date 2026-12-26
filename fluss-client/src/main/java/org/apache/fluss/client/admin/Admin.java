@@ -707,6 +707,23 @@ public interface Admin extends AutoCloseable {
             TablePath tablePath, TableBucket tableBucket, @Nullable Long snapshotId);
 
     /**
+     * Lists offsets for the specified physical table or partition without resolving names to IDs.
+     *
+     * @param tablePath the table path used for leader discovery.
+     * @param tableId the physical table ID.
+     * @param partitionId the physical partition ID, or {@code null} for a non-partitioned table.
+     * @param buckets the buckets to fetch offsets for.
+     * @param offsetSpec the offset spec to fetch.
+     * @return the offset results for the requested buckets.
+     */
+    ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec);
+
+    /**
      * List offset for the specified buckets. This operation enables to find the beginning offset,
      * end offset as well as the offset matching a timestamp in buckets.
      *

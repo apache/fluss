@@ -29,6 +29,7 @@ import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.ExceptionUtils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -37,12 +38,15 @@ import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 /**
@@ -96,6 +100,9 @@ public class RecoveryOffsetManager {
 
     /** Cached partition info to avoid multiple RPC calls. */
     @Nullable private List<PartitionInfo> cachedPartitionInfos;
+
+    // Owned by the refresh worker. Missing V2 offsets are observed as zero.
+    private Map<TableBucket, Long> lastObservedOffsets = Collections.emptyMap();
 
     /** Recovery strategy types. */
     public enum RecoveryStrategy {
@@ -236,6 +243,8 @@ public class RecoveryOffsetManager {
                 recoveryOffsets);
 
         Set<TableBucket> allBuckets = getAllBuckets();
+        // The manager outlives initialization. Refreshes discover live partitions independently.
+        cachedPartitionInfos = null;
         Set<TableBucket> filteredBuckets = filterBucketsBySharding(allBuckets, partitionInfos);
 
         LOG.info(
@@ -552,17 +561,16 @@ public class RecoveryOffsetManager {
             shardingBucketCount = partitionInfo.getBucketCount();
         }
 
-        // Use shared logic to determine sharding strategy and compute channel
-        int channel;
-        if (ChannelComputer.shouldCombinePartitionInSharding(
-                isPartitioned, shardingBucketCount, parallelism)) {
-            // When shouldCombinePartitionInSharding is true, partitionName is guaranteed non-null
-            // because: 1) isPartitioned=true means bucket has partitionId
-            //          2) deleted partitions already returned false above
-            channel = ChannelComputer.select(partitionName, bucket.getBucket(), parallelism);
-        } else {
-            channel = ChannelComputer.select(bucket.getBucket(), parallelism);
-        }
+        return isAssignedToSubtask(partitionName, shardingBucketCount, bucket.getBucket());
+    }
+
+    private boolean isAssignedToSubtask(
+            @Nullable String partitionName, int shardingBucketCount, int bucketId) {
+        int channel =
+                ChannelComputer.shouldCombinePartitionInSharding(
+                                isPartitioned, shardingBucketCount, parallelism)
+                        ? ChannelComputer.select(partitionName, bucketId, parallelism)
+                        : ChannelComputer.select(bucketId, parallelism);
         return channel == subtaskIndex;
     }
 
@@ -598,10 +606,104 @@ public class RecoveryOffsetManager {
                 throw new IllegalStateException(
                         "Partition " + partitionId + " not found in partition info cache");
             }
-            fetchBucketOffsets(partitionInfo.getPartitionName(), entry.getValue(), offsets);
+            fetchBucketOffsets(partitionId, entry.getValue(), offsets);
         }
 
         return offsets;
+    }
+
+    /** Query unchanged baselines each interval, counting refreshes as observations, not writes. */
+    void refreshIdleOffsets(
+            Map<TableBucket, Long> recoveryOffsets, ProducerOffsetReporter reporter, long timeoutMs)
+            throws Exception {
+        Map<TableBucket, Long> observed = new HashMap<>();
+        List<PartitionInfo> partitions =
+                isPartitioned
+                        ? admin.listPartitionInfos(tablePath).get(timeoutMs, TimeUnit.MILLISECONDS)
+                        : Collections.singletonList(null);
+        for (PartitionInfo partition : partitions) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException();
+            }
+            String name = partition == null ? null : partition.getPartitionName();
+            int count = partition == null ? numBuckets : partition.getBucketCount();
+            Map<Integer, TableBucket> idle = new HashMap<>();
+            for (int id = 0; id < count; id++) {
+                if (!isAssignedToSubtask(name, count, id)) {
+                    continue;
+                }
+                TableBucket bucket =
+                        partition == null
+                                ? new TableBucket(tableId, id)
+                                : new TableBucket(tableId, partition.getPartitionId(), id);
+                Long current = recoveryOffsets.getOrDefault(bucket, 0L);
+                observed.put(bucket, current);
+                if (current.equals(lastObservedOffsets.get(bucket))) {
+                    idle.put(id, bucket);
+                }
+            }
+            if (!idle.isEmpty()) {
+                refreshPartition(partition, idle, observed, reporter, timeoutMs);
+            }
+        }
+        lastObservedOffsets = observed;
+    }
+
+    private void refreshPartition(
+            @Nullable PartitionInfo partition,
+            Map<Integer, TableBucket> idle,
+            Map<TableBucket, Long> observed,
+            ProducerOffsetReporter reporter,
+            long timeoutMs)
+            throws InterruptedException {
+        ListOffsetsResult result;
+        try {
+            result =
+                    listOffsets(
+                            partition == null ? null : partition.getPartitionId(), idle.keySet());
+        } catch (RuntimeException e) {
+            Optional<InterruptedException> interrupted =
+                    ExceptionUtils.findThrowable(e, InterruptedException.class);
+            if (interrupted.isPresent()) {
+                Thread.currentThread().interrupt();
+                throw interrupted.get();
+            }
+            LOG.warn(
+                    "Failed to refresh idle offsets for {}",
+                    partition == null
+                            ? tablePath
+                            : tablePath + " partition " + partition.getPartitionId(),
+                    e);
+            return;
+        }
+        long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs);
+        boolean loggedFailure = false;
+        for (TableBucket bucket : idle.values()) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new InterruptedException();
+            }
+            long highWatermark;
+            try {
+                int bucketId = bucket.getBucket();
+                CompletableFuture<Long> future = getBucketResult(result, bucketId);
+                highWatermark =
+                        validateOffset(
+                                future.get(deadline - System.nanoTime(), TimeUnit.NANOSECONDS),
+                                bucketId);
+            } catch (InterruptedException e) {
+                throw e;
+            } catch (Exception e) {
+                if (!loggedFailure) {
+                    LOG.warn("Failed to read idle offset for {} bucket {}", tablePath, bucket, e);
+                    loggedFailure = true;
+                }
+                continue;
+            }
+            if (highWatermark > observed.get(bucket)) {
+                reporter.reportOffset(bucket, highWatermark);
+                observed.put(bucket, highWatermark);
+            }
+        }
     }
 
     // ==================== Partition Info Cache ====================
@@ -632,28 +734,22 @@ public class RecoveryOffsetManager {
         if (isPartitioned) {
             for (PartitionInfo partition : getPartitionInfos()) {
                 fetchPartitionOffsets(
-                        partition.getPartitionName(),
-                        partition.getPartitionId(),
-                        partition.getBucketCount(),
-                        offsets);
+                        partition.getPartitionId(), partition.getBucketCount(), offsets);
             }
         } else {
-            fetchPartitionOffsets(null, null, numBuckets, offsets);
+            fetchPartitionOffsets(null, numBuckets, offsets);
         }
         return offsets;
     }
 
     private void fetchPartitionOffsets(
-            @Nullable String partitionName,
-            @Nullable Long partitionId,
-            int bucketCount,
-            Map<TableBucket, Long> offsets)
+            @Nullable Long partitionId, int bucketCount, Map<TableBucket, Long> offsets)
             throws Exception {
         List<Integer> bucketIds = new ArrayList<>(bucketCount);
         for (int i = 0; i < bucketCount; i++) {
             bucketIds.add(i);
         }
-        ListOffsetsResult result = listOffsets(partitionName, bucketIds);
+        ListOffsetsResult result = listOffsets(partitionId, bucketIds);
 
         for (int bucketId : bucketIds) {
             TableBucket bucket =
@@ -665,28 +761,28 @@ public class RecoveryOffsetManager {
     }
 
     private void fetchBucketOffsets(
-            @Nullable String partitionName,
-            List<TableBucket> buckets,
-            Map<TableBucket, Long> offsets)
+            @Nullable Long partitionId, List<TableBucket> buckets, Map<TableBucket, Long> offsets)
             throws Exception {
         List<Integer> bucketIds =
                 buckets.stream().map(TableBucket::getBucket).collect(Collectors.toList());
-        ListOffsetsResult result = listOffsets(partitionName, bucketIds);
+        ListOffsetsResult result = listOffsets(partitionId, bucketIds);
 
         for (TableBucket bucket : buckets) {
             offsets.put(bucket, getOffset(result, bucket.getBucket()));
         }
     }
 
-    private ListOffsetsResult listOffsets(@Nullable String partitionName, List<Integer> bucketIds)
-            throws Exception {
-        return partitionName != null
-                ? admin.listOffsets(
-                        tablePath, partitionName, bucketIds, new OffsetSpec.LatestSpec())
-                : admin.listOffsets(tablePath, bucketIds, new OffsetSpec.LatestSpec());
+    private ListOffsetsResult listOffsets(
+            @Nullable Long partitionId, Collection<Integer> bucketIds) {
+        return admin.listOffsets(
+                tablePath, tableId, partitionId, bucketIds, new OffsetSpec.LatestSpec());
     }
 
     private long getOffset(ListOffsetsResult result, int bucketId) throws Exception {
+        return validateOffset(getBucketResult(result, bucketId).get(), bucketId);
+    }
+
+    private static CompletableFuture<Long> getBucketResult(ListOffsetsResult result, int bucketId) {
         if (result == null) {
             throw new IllegalStateException("null latest offset result for bucket ID " + bucketId);
         }
@@ -694,7 +790,10 @@ public class RecoveryOffsetManager {
         if (bucketResult == null) {
             throw new IllegalStateException("missing latest offset for bucket ID " + bucketId);
         }
-        Long offset = bucketResult.get();
+        return bucketResult;
+    }
+
+    private static long validateOffset(@Nullable Long offset, int bucketId) {
         if (offset == null) {
             throw new IllegalStateException("null latest offset for bucket ID " + bucketId);
         }
