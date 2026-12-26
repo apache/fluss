@@ -12,7 +12,8 @@ To integrate Fluss with Lance, you must enable lakehouse storage and configure L
 
 ## Dependencies
 
-Apache Fluss publishes the Lance lake connector to Maven Central:
+The Lance lake connector requires Java 11 or later on the Fluss servers and the Flink cluster running the tiering job.
+Apache Fluss publishes the connector to Maven Central:
 
 | Artifact | Jar |
 |----------|-----|
@@ -53,6 +54,7 @@ datalake.lance.secret_access_key: <secret_access_key>
 
 When a table is created or altered with the option `'table.datalake.enabled' = 'true'`, Fluss will automatically create a corresponding Lance table with path `<warehouse_path>/<database_name>/<table_name>.lance`.
 The schema of the Lance table matches that of the Fluss table.
+New Lance tables use the default data file format of the SDK bundled with the connector. When appending to an existing table, Fluss writes new fragments using that table's data file format. Upgrading the connector does not migrate an existing table.
 
 ```sql title="Flink SQL"
 USE CATALOG fluss_catalog;
@@ -112,9 +114,13 @@ CREATE TABLE fluss_order_with_lake (
 
 For example, you can specify the property `max_row_per_file` to control the writing behavior when Fluss tiers data to Lance.
 
+## Upgrading from the Lance 0.33.0 SDK
+
+Wait for the current tiering round to commit and confirm that Fluss has recorded its lake snapshot. Stop the tiering job, replace the connector JAR on both Fluss and Flink, and restart the processes that load it before submitting the job again. A rolling upgrade that mixes old writers with a new committer (or vice versa) is not supported: the two versions cannot exchange in-flight fragment metadata.
+
 ## Reading with Lance ecosystem tools
 
-Since the data tiered to Lance from Fluss is stored as a standard Lance table, you can use any tool that supports Lance to read it. Below is an example using [pylance](https://pypi.org/project/pylance/):
+Data tiered from Fluss is stored as a standard Lance table. Use a reader that supports the table's data file format, such as [pylance](https://pypi.org/project/pylance/):
 
 ```python title="Lance Python"
 import lance

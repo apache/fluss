@@ -26,18 +26,19 @@ import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.types.RowType;
 
-import com.lancedb.lance.Fragment;
-import com.lancedb.lance.FragmentMetadata;
-import com.lancedb.lance.WriteParams;
 import org.apache.arrow.memory.BufferAllocator;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.types.pojo.Schema;
+import org.lance.Dataset;
+import org.lance.DatasetNotFoundException;
+import org.lance.Fragment;
+import org.lance.FragmentMetadata;
+import org.lance.WriteParams;
 
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Optional;
 
 /** Implementation of {@link LakeWriter} for Lance using batch processing. */
 public class LanceLakeWriter implements LakeWriter<LanceWriteResult> {
@@ -64,19 +65,23 @@ public class LanceLakeWriter implements LakeWriter<LanceWriteResult> {
 
         this.batchSize = LanceConfig.getBatchSize(config);
         this.datasetUri = config.getDatasetUri();
-        this.writeParams = LanceConfig.genWriteParamsFromConfig(config);
+        try (Dataset dataset = LanceDatasetAdapter.openDataset(config)) {
+            this.nonShadedSchema = dataset.getSchema();
+            // Unlike a dataset append, a standalone fragment write defaults to the SDK's file
+            // format. Read the target format from the same snapshot as the schema.
+            this.writeParams =
+                    LanceConfig.writeParamsBuilder(config)
+                            .withDataStorageVersion(dataset.getLanceFileFormatVersion())
+                            .build();
+        } catch (DatasetNotFoundException e) {
+            throw new IOException("Failed to open Lance dataset " + datasetUri, e);
+        }
         this.rowType = writerInitContext.tableInfo().getRowType();
         this.nonShadedAllocator = new RootAllocator();
         this.shadedAllocator =
                 new org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator();
         this.arrowWriter = new ShadedArrowBatchWriter(shadedAllocator, rowType);
         this.allFragments = new ArrayList<>();
-
-        Optional<Schema> schema = LanceDatasetAdapter.getSchema(config);
-        if (!schema.isPresent()) {
-            throw new IOException("Fail to get dataset " + datasetUri + " in Lance.");
-        }
-        this.nonShadedSchema = schema.get();
     }
 
     @Override
@@ -104,7 +109,12 @@ public class LanceLakeWriter implements LakeWriter<LanceWriteResult> {
                             arrowWriter.getShadedRoot(), nonShadedAllocator, nonShadedSchema);
 
             List<FragmentMetadata> fragments =
-                    Fragment.create(datasetUri, nonShadedAllocator, nonShadedRoot, writeParams);
+                    Fragment.write()
+                            .datasetUri(datasetUri)
+                            .allocator(nonShadedAllocator)
+                            .data(nonShadedRoot)
+                            .writeParams(writeParams)
+                            .execute();
 
             arrowWriter.reset();
             return fragments;
