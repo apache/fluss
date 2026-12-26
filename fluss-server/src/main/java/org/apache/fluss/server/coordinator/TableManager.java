@@ -196,6 +196,9 @@ public class TableManager {
         tableBucketStateMachine.handleStateChange(tableBuckets, BucketState.OfflineBucket);
         tableBucketStateMachine.handleStateChange(tableBuckets, BucketState.NonExistentBucket);
         onDeleteTableBucket(tableBuckets, coordinatorContext.getAllReplicasForTable(tableId));
+        if (isWaitingOnlyForOfflineServers(tableId)) {
+            lifecycleThrottler.onTableDropDeferred(tableId);
+        }
     }
 
     /** Invoked with partitions of a table to be deleted. */
@@ -206,6 +209,10 @@ public class TableManager {
         tableBucketStateMachine.handleStateChange(deleteBuckets, BucketState.NonExistentBucket);
         onDeleteTableBucket(
                 deleteBuckets, coordinatorContext.getAllReplicasForPartition(tableId, partitionId));
+        TablePartition tablePartition = new TablePartition(tableId, partitionId);
+        if (isWaitingOnlyForOfflineServers(tablePartition)) {
+            lifecycleThrottler.onPartitionDropDeferred(tablePartition);
+        }
     }
 
     /**
@@ -275,6 +282,31 @@ public class TableManager {
                     tabletServerId);
             replicaStateMachine.handleStateChanges(
                     replicas, ReplicaState.ReplicaDeletionIneligible);
+
+            // If marking these replicas ineligible leaves no active deletion RPCs for an in-flight
+            // table or partition drop, release the throttler slot immediately instead of blocking
+            // subsequent drops until the inflight timeout expires.
+            Set<Long> affectedTables = new HashSet<>();
+            Set<TablePartition> affectedPartitions = new HashSet<>();
+            for (TableBucketReplica replica : replicas) {
+                TableBucket bucket = replica.getTableBucket();
+                if (bucket.getPartitionId() == null) {
+                    affectedTables.add(bucket.getTableId());
+                } else {
+                    affectedPartitions.add(
+                            new TablePartition(bucket.getTableId(), bucket.getPartitionId()));
+                }
+            }
+            for (long tableId : affectedTables) {
+                if (isWaitingOnlyForOfflineServers(tableId)) {
+                    lifecycleThrottler.onTableDropDeferred(tableId);
+                }
+            }
+            for (TablePartition partition : affectedPartitions) {
+                if (isWaitingOnlyForOfflineServers(partition)) {
+                    lifecycleThrottler.onPartitionDropDeferred(partition);
+                }
+            }
         }
     }
 
@@ -327,6 +359,8 @@ public class TableManager {
                 }
                 completeDeleteTable(tableId);
                 LOG.info("Deletion of table with id {} successfully completed.", tableId);
+            } else if (isWaitingOnlyForOfflineServers(tableId)) {
+                lifecycleThrottler.onTableDropDeferred(tableId);
             } else if (isEligibleForDeletion(tableId)) {
                 lifecycleThrottler.submitTableDropForResume(tableId);
             }
@@ -345,6 +379,8 @@ public class TableManager {
                 completeDeletePartition(partition);
                 hasPartitionCompleted = true;
                 LOG.info("Deletion of partition {} successfully completed.", partition);
+            } else if (isWaitingOnlyForOfflineServers(partition)) {
+                lifecycleThrottler.onPartitionDropDeferred(partition);
             } else if (isEligibleForDeletion(partition)) {
                 long tableId = partition.getTableId();
                 long partitionId = partition.getPartitionId();
@@ -453,5 +489,41 @@ public class TableManager {
                         tablePartition, ReplicaState.ReplicaDeletionStarted)
                 && !coordinatorContext.isAnyReplicaInState(
                         tablePartition, ReplicaState.ReplicaDeletionIneligible);
+    }
+
+    /**
+     * Returns {@code true} when a table queued for deletion has no active or unstarted replica
+     * deletions left and is only waiting for offline tablet servers ({@code
+     * ReplicaDeletionIneligible}) to come back.
+     */
+    private boolean isWaitingOnlyForOfflineServers(long tableId) {
+        return coordinatorContext.isTableQueuedForDeletion(tableId)
+                && isWaitingOnlyForOfflineServers(
+                        coordinatorContext.getAllReplicasForTable(tableId));
+    }
+
+    /**
+     * Returns {@code true} when a partition queued for deletion has no active or unstarted replica
+     * deletions left and is only waiting for offline tablet servers ({@code
+     * ReplicaDeletionIneligible}) to come back.
+     */
+    private boolean isWaitingOnlyForOfflineServers(TablePartition tablePartition) {
+        return coordinatorContext.isPartitionQueuedForDeletion(tablePartition)
+                && isWaitingOnlyForOfflineServers(
+                        coordinatorContext.getAllReplicasForPartition(
+                                tablePartition.getTableId(), tablePartition.getPartitionId()));
+    }
+
+    private boolean isWaitingOnlyForOfflineServers(Set<TableBucketReplica> replicas) {
+        boolean hasIneligible = false;
+        for (TableBucketReplica replica : replicas) {
+            ReplicaState state = coordinatorContext.getReplicaState(replica);
+            if (state == ReplicaState.ReplicaDeletionIneligible) {
+                hasIneligible = true;
+            } else if (state != ReplicaState.ReplicaDeletionSuccessful) {
+                return false;
+            }
+        }
+        return hasIneligible;
     }
 }
