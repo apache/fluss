@@ -97,28 +97,33 @@ class RequestProcessorMetricsTest {
                         0, channel, new TestingTabletGatewayService(), handlers, clock);
         CompletableFuture<ApiMessage> pendingResponse = new CompletableFuture<>();
         CompletableFuture<ApiMessage> failedResponse = new CompletableFuture<>();
-        channel.putRequest(
+        RequestChannel.Connection connection = channel.newConnection(() -> {});
+        submit(
+                connection,
                 newRequest(
                         requestsMetrics,
                         ApiKeys.GET_METADATA,
                         new MetadataRequest(),
                         pendingResponse));
-        channel.putRequest(
+        submit(
+                connection,
                 newRequest(
                         requestsMetrics,
                         ApiKeys.PREFIX_LOOKUP,
                         new PrefixLookupRequest(),
                         failedResponse));
-        channel.putRequest(
+        submit(
+                connection,
                 newRequest(
                         requestsMetrics,
                         ApiKeys.LOOKUP,
                         new LookupRequest(),
                         new CompletableFuture<>()));
-        channel.putRequest(
+        submit(
+                connection,
                 new TestingKafkaRequest(
                         requestsMetrics.getMetrics(KAFKA_PRODUCE_REQUEST_NAME).get()));
-        processor.initiateShutdown();
+        channel.group.close();
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         try {
@@ -135,6 +140,11 @@ class RequestProcessorMetricsTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    private static void submit(RequestChannel.Connection connection, RpcRequest request) {
+        assertThat(connection.tryAcquireSlot()).isTrue();
+        assertThat(connection.enqueue(request)).isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
     }
 
     private static FlussRequest newRequest(

@@ -40,8 +40,6 @@ final class RequestProcessor implements Runnable {
     private final RequestHandler<?>[] requestHandlers;
     private final Clock clock;
 
-    private volatile boolean isRunning;
-
     public RequestProcessor(
             int processorId,
             RequestChannel requestChannel,
@@ -62,54 +60,53 @@ final class RequestProcessor implements Runnable {
         this.requestChannel = requestChannel;
         this.requestHandlers = requestHandlers;
         this.clock = clock;
-        this.isRunning = true;
     }
 
     @Override
     public void run() {
-        while (isRunning) {
+        while (true) {
             RpcRequest request = requestChannel.pollRequest(300);
-            if (request != null) {
-                if (request == ShutdownRequest.INSTANCE) {
-                    LOG.debug(
-                            "Request processor {} on server {} received shutdown command.",
-                            service.name(),
-                            processorId);
-                    completeShutdown();
-                } else {
-                    long startNanos = clock.nanoseconds();
-                    RequestsMetrics.Metrics metrics = request.getMetrics();
-                    LOG.debug(
-                            "Request processor {} on server {} processing request {}.",
-                            processorId,
-                            service.name(),
-                            request);
-                    try {
-                        processRequest(request);
-                    } catch (Throwable t) {
-                        LOG.error("Error while processing request.", t);
-                    } finally {
-                        // this releases the lazily parsed buffer (e.g. for produce request).
-                        // RpcGateway shouldn't hold the reference to the request/ByteBuf after
-                        // the invoking of RPC method, i.e. async execution shouldn't retain the
-                        // request/ByteBuf. The request/ByteBuf is released after the RPC method.
-                        try {
-                            request.releaseBuffer();
-                        } finally {
-                            long durationUs =
-                                    TimeUnit.NANOSECONDS.toMicros(clock.nanoseconds() - startNanos);
-                            if (metrics != null) {
-                                metrics.recordSyncProcessTimeUs(durationUs);
-                            }
-                        }
-                    }
+            if (request == null) {
+                continue;
+            }
+            if (request == ShutdownRequest.INSTANCE) {
+                shutdownComplete.complete(null);
+                return;
+            }
+            try {
+                handleRequest(request);
+            } finally {
+                requestChannel.requestFinished();
+            }
+        }
+    }
+
+    private void handleRequest(RpcRequest request) {
+        long startNanos = clock.nanoseconds();
+        RequestsMetrics.Metrics metrics = request.getMetrics();
+        LOG.debug(
+                "Request processor {} on server {} processing request {}.",
+                processorId,
+                service.name(),
+                request);
+        try {
+            dispatchToHandler(request);
+        } catch (Throwable t) {
+            LOG.error("Error while processing request.", t);
+        } finally {
+            // Lazy requests can retain the input only until the synchronous handler returns.
+            try {
+                request.releaseBuffer();
+            } finally {
+                if (metrics != null) {
+                    metrics.recordSyncProcessTimeUs(
+                            TimeUnit.NANOSECONDS.toMicros(clock.nanoseconds() - startNanos));
                 }
             }
         }
-        completeShutdown();
     }
 
-    private void processRequest(RpcRequest request) {
+    private void dispatchToHandler(RpcRequest request) {
         RequestType requestType = request.getRequestType();
         if (requestType.id >= requestHandlers.length) {
             LOG.error("Invalid request type {}", requestType);
@@ -124,20 +121,7 @@ final class RequestProcessor implements Runnable {
         handler.processRequest(request);
     }
 
-    public void initiateShutdown() {
-        try {
-            requestChannel.putShutdownRequest();
-        } catch (Exception e) {
-            LOG.warn("Failed to send shutdown request to request channel.", e);
-        }
-    }
-
     public CompletableFuture<Void> getShutdownFuture() {
         return shutdownComplete;
-    }
-
-    private void completeShutdown() {
-        shutdownComplete.complete(null);
-        isRunning = false;
     }
 }
