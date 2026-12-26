@@ -78,7 +78,8 @@ public class SortMergeReader {
         this.userKeyComparator = userKeyComparator;
         this.snapshotProjectedPkRow = ProjectedRow.from(pkIndexes);
         this.snapshotRecordIterator =
-                ConcatRecordIterator.wrap(snapshotRecordIterators, userKeyComparator, pkIndexes);
+                MergedSnapshotRecordIterator.wrap(
+                        snapshotRecordIterators, userKeyComparator, pkIndexes);
         this.changeLogIterator = changeLogIterator;
         this.projectedRow = projectedFields == null ? null : ProjectedRow.from(projectedFields);
     }
@@ -206,13 +207,14 @@ public class SortMergeReader {
         }
     }
 
-    /** A concat record iterator to concat multiple record iterator. */
-    private static class ConcatRecordIterator implements CloseableIterator<LogRecord> {
+    /** An iterator that merges sorted snapshot record streams by primary key. */
+    private static class MergedSnapshotRecordIterator implements CloseableIterator<LogRecord> {
         private final PriorityQueue<SingleElementHeadIterator<LogRecord>> priorityQueue;
         private final ProjectedRow snapshotProjectedPkRow1;
         private final ProjectedRow snapshotProjectedPkRow2;
+        private @Nullable SingleElementHeadIterator<LogRecord> currentIterator;
 
-        public ConcatRecordIterator(
+        public MergedSnapshotRecordIterator(
                 List<CloseableIterator<LogRecord>> iteratorList,
                 int[] pkIndexes,
                 Comparator<InternalRow> comparator) {
@@ -241,7 +243,7 @@ public class SortMergeReader {
             if (iteratorList.isEmpty()) {
                 return CloseableIterator.wrap(Collections.emptyIterator());
             }
-            return new ConcatRecordIterator(iteratorList, pkIndexes, comparator);
+            return new MergedSnapshotRecordIterator(iteratorList, pkIndexes, comparator);
         }
 
         private InternalRow getComparableRow(
@@ -251,6 +253,10 @@ public class SortMergeReader {
 
         @Override
         public void close() {
+            if (currentIterator != null) {
+                currentIterator.close();
+                currentIterator = null;
+            }
             while (!priorityQueue.isEmpty()) {
                 priorityQueue.poll().close();
             }
@@ -258,14 +264,17 @@ public class SortMergeReader {
 
         @Override
         public boolean hasNext() {
-            while (!priorityQueue.isEmpty()) {
-                CloseableIterator<LogRecord> iterator = priorityQueue.peek();
-                if (iterator.hasNext()) {
-                    return true;
+            // Advance on the next read because the stream may reuse its returned row.
+            if (currentIterator != null) {
+                if (currentIterator.hasNext()) {
+                    currentIterator.peek();
+                    priorityQueue.add(currentIterator);
+                } else {
+                    currentIterator.close();
                 }
-                priorityQueue.poll().close();
+                currentIterator = null;
             }
-            return false;
+            return !priorityQueue.isEmpty();
         }
 
         @Override
@@ -273,7 +282,8 @@ public class SortMergeReader {
             if (!hasNext()) {
                 throw new NoSuchElementException();
             }
-            return priorityQueue.peek().next();
+            currentIterator = priorityQueue.poll();
+            return currentIterator.next();
         }
     }
 }
