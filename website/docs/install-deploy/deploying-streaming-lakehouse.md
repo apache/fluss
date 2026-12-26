@@ -206,7 +206,7 @@ Add the following to `${FLINK_HOME}/lib`:
 </TabItem>
 </Tabs>
 
-If using S3, OSS, or HDFS as Fluss's [remote storage](../maintenance/tiered-storage/remote-storage.md), also add the corresponding [Fluss filesystem JAR](/downloads#filesystem-jars).
+If using S3, OSS, or HDFS as Fluss's [remote storage](../maintenance/tiered-storage/remote-storage.md), also add the corresponding [Fluss filesystem JAR](../maintenance/tiered-storage/filesystems/overview.md).
 
 ### Start the Service
 
