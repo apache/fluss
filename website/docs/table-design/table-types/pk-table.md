@@ -205,9 +205,9 @@ When targeting sequence groups, `DELETE` compares sequence columns just like an 
 - **Per-group clear (default)**: Each accepted group clears its protected columns to `NULL` and stores the incoming
   sequence values to block older writes from resurrecting the cleared columns. Rejected groups and ungrouped
   columns stay unchanged (use a partial delete targeting only ungrouped columns to clear them unconditionally).
-  A delete for a missing key or with no accepted sequence group
-  emits no changelog and leaves state and TTL unchanged. `CREATE TABLE` rejects `NOT NULL` protected columns
-  when `table.delete.behavior` is `allow` (the default) and `remove-record-on-delete` is not enabled for the group.
+  A delete for a missing key or with no accepted sequence group emits no changelog and leaves state and TTL unchanged.
+  `CREATE TABLE` rejects `NOT NULL` protected columns when `table.delete.behavior` is `allow` (the default)
+  and `remove-record-on-delete` is not enabled for the group.
   Make the column nullable, enable `remove-record-on-delete`, or set `table.delete.behavior` to `ignore` or `disable`.
 - **Whole-row removal**: Set `'fields.<sequence-columns>.sequence-group.remove-record-on-delete' = 'true'` on a
   declared group to physically remove the entire row whenever that group accepts a delete, even if another group
@@ -291,7 +291,9 @@ A table is rejected at creation when:
 - a primary key or auto-increment column is used as a sequence or protected column;
 - a sequence column is also a protected column;
 - all sequence columns in a group are nullable, but a protected column in that group is `NOT NULL`;
-- a column is listed more than once within a group or belongs to multiple groups.
+- a column is listed more than once within a group or belongs to multiple groups;
+- a protected column is `NOT NULL` when `table.delete.behavior` is `allow` (the default) and
+  `remove-record-on-delete` is not enabled.
 
 ### Upgrade and Compatibility
 

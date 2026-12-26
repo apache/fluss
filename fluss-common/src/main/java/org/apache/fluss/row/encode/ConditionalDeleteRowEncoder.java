@@ -27,11 +27,13 @@ import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.SchemaUtil;
 
 import javax.annotation.Nullable;
+import javax.annotation.concurrent.NotThreadSafe;
 
 import java.util.BitSet;
 
 /** Encodes only the targeted sequence columns of a conditional delete. */
 @Internal
+@NotThreadSafe
 public final class ConditionalDeleteRowEncoder {
     private final RowType rowType;
     private final RowEncoder rowEncoder;

@@ -158,6 +158,9 @@ public class DefaultRowMerger implements RowMerger {
         @Nullable
         @Override
         public BinaryValue conditionalDelete(BinaryValue oldRow, BinaryValue deleteRow) {
+            if (!partialUpdater.hasSequenceGroups()) {
+                throw RowMerger.unsupportedConditionalDelete();
+            }
             return partialUpdater.conditionalDeleteRow(oldRow, deleteRow);
         }
 

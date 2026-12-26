@@ -38,6 +38,8 @@ import java.util.ArrayList;
 import java.util.BitSet;
 import java.util.List;
 
+import static org.apache.fluss.utils.Preconditions.checkState;
+
 /** Merges partial rows and arbitrates sequence groups on partial or full writes. */
 @NotThreadSafe
 public class PartialUpdater {
@@ -234,10 +236,7 @@ public class PartialUpdater {
     /** Clears accepted targets, retaining incoming sequences to block stale writes. */
     public @Nullable BinaryValue conditionalDeleteRow(
             BinaryValue oldValue, BinaryValue deleteValue) {
-        if (!hasSequenceGroups()) {
-            throw new InvalidKvMutationException(
-                    "Conditional deletes require sequence groups in the default merge engine.");
-        }
+        checkState(hasSequenceGroups(), "Conditional deletes require sequence groups.");
         validateDeleteSequences(deleteValue.row);
         BitSet targets = sequenceGroupCols;
         for (ResolvedSequenceGroup group : sequenceGroups) {
