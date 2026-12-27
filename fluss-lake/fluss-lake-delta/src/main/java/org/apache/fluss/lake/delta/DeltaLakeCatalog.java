@@ -40,6 +40,7 @@ import io.delta.kernel.Transaction;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.ConcurrentWriteException;
 import io.delta.kernel.exceptions.KernelException;
 import io.delta.kernel.exceptions.TableNotFoundException;
 import io.delta.kernel.expressions.Column;
@@ -209,8 +210,12 @@ public class DeltaLakeCatalog implements LakeCatalog {
                             .withDataLayoutSpec(layout)
                             .withTableProperties(properties)
                             .build(engine);
+        } catch (TableAlreadyExistException e) {
+            // created by a concurrent create of the same table after load above
+            createTable(tablePath, tableDescriptor, context);
+            return;
         } catch (KernelException e) {
-            // e.g a valid Delta property Kernel doesn't know, such as delta.targetFileSzie
+            // e.g. a valid Delta property Kernel doesn't know, such as delta.targetFileSzie
             throw new InvalidTableException(
                     String.format(
                             "Delta Kernel can't create the Delta table for %s: %s",
@@ -226,7 +231,13 @@ public class DeltaLakeCatalog implements LakeCatalog {
                                     + "tiering to Delta Lake doesn't support.",
                             tablePath));
         }
-        transaction.commit(engine, CloseableIterable.emptyIterable());
+        try {
+            transaction.commit(engine, CloseableIterable.emptyIterable());
+        } catch (ConcurrentWriteException e) {
+            // e.g. two CREATE TABLE IF NOT EXISTS at the same time, check the table of the
+            // winner as an existing one
+            createTable(tablePath, tableDescriptor, context);
+        }
     }
 
     /**

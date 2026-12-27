@@ -37,6 +37,7 @@ import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.utils.CloseableIterable;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -44,9 +45,15 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.BUCKET_NUM;
 import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.creatingFlussTable;
@@ -334,6 +341,41 @@ class DeltaLakeCatalogTest {
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("column mapping");
         assertThat(new File(DeltaConfig.tablePath(configuration, tablePath))).doesNotExist();
+    }
+
+    @Test
+    void testConcurrentCreateTable() throws Exception {
+        // The checksummed local file system can read a log file before its .crc file is written
+        // }
+        configuration.setString("fs.file.impl", RawLocalFileSystem.class.getName());
+        configuration.setString("fs.file.impl.disable.cache", "true");
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TableDescriptor descriptor = logTableDescriptor(false);
+        int threads = 4;
+        ExecutorService executor = Executors.newFixedThreadPool(threads);
+        try {
+            for (int i = 0; i < threads; i++) {
+                TablePath tablePath = TablePath.of("fluss", "concurrent_state_" + i);
+                CyclicBarrier barrier = new CyclicBarrier(threads);
+                List<Future<?>> futures = new ArrayList<>();
+                for (int j = 0; j < threads; j++) {
+                    futures.add(
+                            executor.submit(
+                                    () -> {
+                                        barrier.await();
+                                        catalog.createTable(
+                                                tablePath, descriptor, creatingFlussTable());
+                                        return null;
+                                    }));
+                }
+                for (Future<?> future : futures) {
+                    // rethrows the failure of any createTable
+                    future.get();
+                }
+            }
+        } finally {
+            executor.shutdownNow();
+        }
     }
 
     @Test
