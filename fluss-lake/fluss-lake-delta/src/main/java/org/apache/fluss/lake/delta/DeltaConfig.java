@@ -32,6 +32,13 @@ import java.util.Map;
  * {@code warehouse} is required. All options are also passed to the Hadoop configuration of the
  * Delta Kernel engine, so file system options such as {@code fs.s3a.endpoint} can be set the same
  * way.
+ *
+ * <p>On S3, Delta Kernel commits through {@code S3SingleDriverLogStore} by default, which keeps
+ * writers of a table mutually exclusive only within one JVM. The coordinator ({@code ALTER TABLE}),
+ * the tiering job and other engines run in different JVMs, so a commit of the same version can
+ * silently replace another one. Set {@code io.delta.kernel.logStore.<scheme>.impl} to a log store
+ * that is safe across JVMs, such as {@code io.delta.storage.S3DynamoDBLogStore}, for every writer
+ * of the table.
  */
 public class DeltaConfig {
 
