@@ -44,6 +44,7 @@ import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.ChunkedAllocationManager;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.OutOfMemoryException;
 import org.apache.fluss.testutils.InternalRowAssert;
+import org.apache.fluss.testutils.common.ClassLoaderUtils;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.FlussPaths;
@@ -63,6 +64,8 @@ import org.junit.jupiter.params.provider.ValueSource;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.net.URL;
+import java.net.URLClassLoader;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -72,6 +75,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
+import java.util.concurrent.Callable;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -375,6 +379,18 @@ public class DefaultCompletedFetchTest {
                             assertThat(e.getOffset()).isEqualTo(0L);
                             assertThat(e.getNextOffset()).hasValue(10L);
                         });
+    }
+
+    /** Applications usually have no unshaded Arrow, because it is a provided dependency. */
+    @Test
+    void testDecodeFailureWithoutUnshadedArrow() throws Exception {
+        try (URLClassLoader classLoader =
+                new UnshadedArrowFreeClassLoader(ClassLoaderUtils.getClasspathURLs())) {
+            Class<?> decodeFailure =
+                    Class.forName(IsolatedDecodeFailure.class.getName(), true, classLoader);
+            assertThat(decodeFailure.getClassLoader()).isSameAs(classLoader);
+            ((Callable<?>) decodeFailure.getConstructor().newInstance()).call();
+        }
     }
 
     @ParameterizedTest
@@ -951,5 +967,36 @@ public class DefaultCompletedFetchTest {
                                 .getBytesView()
                                 .getByteBuf());
         return MemoryLogRecords.pointToByteBuffer(buffer);
+    }
+
+    /** Runs a decode failure test in the class loader that loaded this class. */
+    public static final class IsolatedDecodeFailure implements Callable<Void> {
+
+        @Override
+        public Void call() throws Exception {
+            DefaultCompletedFetchTest test = new DefaultCompletedFetchTest();
+            test.beforeEach();
+            try {
+                test.testDecodeFailureAfterPartOfTheBatchWasReturned();
+            } finally {
+                test.closeFetches();
+            }
+            return null;
+        }
+    }
+
+    private static final class UnshadedArrowFreeClassLoader extends URLClassLoader {
+
+        private UnshadedArrowFreeClassLoader(URL[] urls) {
+            super(urls, null);
+        }
+
+        @Override
+        protected Class<?> loadClass(String name, boolean resolve) throws ClassNotFoundException {
+            if (name.startsWith("org.apache.arrow.")) {
+                throw new ClassNotFoundException(name);
+            }
+            return super.loadClass(name, resolve);
+        }
     }
 }

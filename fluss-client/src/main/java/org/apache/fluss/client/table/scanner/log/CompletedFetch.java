@@ -499,14 +499,18 @@ public abstract class CompletedFetch {
         if ((cause.getClass() == FlussRuntimeException.class
                         && cause.getCause() instanceof IOException)
                 || findThrowable(cause, OutOfMemoryException.class).isPresent()
-                || findThrowable(cause, org.apache.arrow.memory.OutOfMemoryException.class)
-                        .isPresent()) {
+                || findThrowable(cause, CompletedFetch::isUnshadedArrowOutOfMemory).isPresent()) {
             return asFetchException(cause);
         }
         return logDecodeException(
                 cause,
                 failureOffset(batch),
                 verifiedNextOffset(batch, checkBatchCrc ? Boolean.TRUE : null));
+    }
+
+    private static boolean isUnshadedArrowOutOfMemory(Throwable t) {
+        // Compare by name because unshaded Arrow is a provided dependency and can be absent.
+        return "org.apache.arrow.memory.OutOfMemoryException".equals(t.getClass().getName());
     }
 
     private long failureOffset(LogRecordBatch batch) {
