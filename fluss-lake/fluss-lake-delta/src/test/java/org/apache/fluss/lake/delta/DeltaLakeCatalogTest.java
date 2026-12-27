@@ -181,6 +181,21 @@ class DeltaLakeCatalogTest {
                                         new TestingLakeCatalogContext()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining(ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key());
+
+        TableDescriptor unknownDeltaProperty =
+                TableDescriptor.builder()
+                        .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                        .distributedBy(1)
+                        .customProperty("delta.targetFileSize", "128mb")
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "unknown_delta_property"),
+                                        unknownDeltaProperty,
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("delta.targetFileSize");
     }
 
     @Test

@@ -40,6 +40,7 @@ import io.delta.kernel.Transaction;
 import io.delta.kernel.data.FilteredColumnarBatch;
 import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.KernelException;
 import io.delta.kernel.exceptions.TableNotFoundException;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.transaction.DataLayoutSpec;
@@ -174,11 +175,21 @@ public class DeltaLakeCatalog implements LakeCatalog {
                                 partitionKeys.stream()
                                         .map(Column::new)
                                         .collect(Collectors.toList()));
-        Transaction transaction =
-                TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
-                        .withDataLayoutSpec(layout)
-                        .withTableProperties(tableProperties(tableDescriptor))
-                        .build(engine);
+        Transaction transaction;
+        try {
+            transaction =
+                    TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
+                            .withDataLayoutSpec(layout)
+                            .withTableProperties(tableProperties(tableDescriptor))
+                            .build(engine);
+        } catch (KernelException e) {
+            // e.g a valid Delta property Kernel doesn't know, such as delta.targetFileSzie
+            throw new InvalidTableException(
+                    String.format(
+                            "Delta Kernel can't create the Delta table for %s: %s",
+                            tablePath, e.getMessage()),
+                    e);
+        }
         // Column mapping, also enabled implicitly by e.g. delta.enableIcebergCompatV2, annotates
         // the schema. Delta Kernel can't write to such a table, so tiering would always fail.
         if (!transaction.getSchema(engine).equals(schema)) {
