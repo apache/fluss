@@ -42,6 +42,7 @@ import io.delta.kernel.data.Row;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.exceptions.ConcurrentWriteException;
 import io.delta.kernel.exceptions.KernelException;
+import io.delta.kernel.exceptions.TableAlreadyExistsException;
 import io.delta.kernel.exceptions.TableNotFoundException;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.transaction.DataLayoutSpec;
@@ -210,7 +211,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
                             .withDataLayoutSpec(layout)
                             .withTableProperties(properties)
                             .build(engine);
-        } catch (TableAlreadyExistException e) {
+        } catch (TableAlreadyExistsException e) {
             // created by a concurrent create of the same table after load above
             createTable(tablePath, tableDescriptor, context);
             return;
