@@ -269,6 +269,8 @@ inline ffi::FfiConfig to_ffi_config(const Configuration& config) {
     ffi_config.lookup_max_retries = config.lookup_max_retries;
     ffi_config.lookup_retry_backoff_ms = config.lookup_retry_backoff_ms;
     ffi_config.lookup_retry_max_backoff_ms = config.lookup_retry_max_backoff_ms;
+    ffi_config.filesystem_security_token_renewal_backoff_ms =
+        config.filesystem_security_token_renewal_backoff_ms;
     return ffi_config;
 }
 

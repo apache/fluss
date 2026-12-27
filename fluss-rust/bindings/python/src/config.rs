@@ -100,6 +100,14 @@ impl Config {
                                 ))
                             })?;
                     }
+                    "filesystem.security-token.renewal-backoff-ms" => {
+                        config.filesystem_security_token_renewal_backoff_ms =
+                            value.parse::<u64>().map_err(|e| {
+                                FlussError::new_err(format!(
+                                    "Invalid value '{value}' for '{key}': {e}"
+                                ))
+                            })?;
+                    }
                     "scanner.remote-log.read-concurrency" => {
                         config.scanner_remote_log_read_concurrency =
                             value.parse::<usize>().map_err(|e| {
@@ -404,6 +412,17 @@ impl Config {
     #[setter]
     fn set_remote_file_download_thread_num(&mut self, num: usize) {
         self.inner.remote_file_download_thread_num = num;
+    }
+
+    /// Retry delay in milliseconds after a failed filesystem token renewal.
+    #[getter]
+    fn filesystem_security_token_renewal_backoff_ms(&self) -> u64 {
+        self.inner.filesystem_security_token_renewal_backoff_ms
+    }
+
+    #[setter]
+    fn set_filesystem_security_token_renewal_backoff_ms(&mut self, backoff: u64) {
+        self.inner.filesystem_security_token_renewal_backoff_ms = backoff;
     }
 
     /// Get the scanner remote log read concurrency
