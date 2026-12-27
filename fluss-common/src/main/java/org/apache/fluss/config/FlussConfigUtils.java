@@ -165,6 +165,7 @@ public class FlussConfigUtils {
                             "Configuration %s must be set.", ConfigOptions.TABLET_SERVER_ID.key()));
         }
         validMinValue(ConfigOptions.TABLET_SERVER_ID, serverId.get(), 0);
+        validMinValue(conf, ConfigOptions.KV_DELETION_VECTORS_MAX_CONCURRENT_REBUILDS, 1);
     }
 
     public static void validateRemoteDataDirs(Configuration conf) {

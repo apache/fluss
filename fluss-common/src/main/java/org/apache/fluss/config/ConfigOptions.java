@@ -2728,7 +2728,7 @@ public class ConfigOptions {
                                     + "The supported modes are `FULL` (default) and `WAL`. "
                                     + "The `FULL` mode produces both UPDATE_BEFORE and UPDATE_AFTER records for update operations, capturing complete information about updates and allowing tracking of previous values. "
                                     + "The `WAL` mode does not produce UPDATE_BEFORE records. Only INSERT, UPDATE_AFTER (and DELETE if allowed) records are emitted. "
-                                    + "When WAL mode is enabled, the default merge engine is used (no merge engine configured), updates are full row updates (not partial update), and the table has neither auto-increment columns nor sequence groups, an optimization is applied to skip looking up old values, "
+                                    + "When WAL mode is enabled, the default merge engine is used (no merge engine configured), updates are full row updates (not partial update), and the table has no auto-increment columns, sequence groups or deletion vectors, an optimization is applied to skip looking up old values, "
                                     + "and in this case INSERT operations are converted to UPDATE_AFTER events. "
                                     + "This mode reduces storage and transmission costs but loses the ability to track previous values. "
                                     + "This option only affects primary key tables.");
@@ -2854,6 +2854,14 @@ public class ConfigOptions {
                     .withDescription(
                             "The number of threads that the server uses to asynchronously flush primary-key table writes to RocksDB. "
                                     + "The default value is 10.");
+
+    public static final ConfigOption<Integer> KV_DELETION_VECTORS_MAX_CONCURRENT_REBUILDS =
+            key("kv.deletion-vectors.max-concurrent-rebuilds")
+                    .intType()
+                    .defaultValue(4)
+                    .withDescription(
+                            "The maximum number of buckets whose deletion vectors a tablet server rebuilds at the same time "
+                                    + "after it became their leader. The default value is 4.");
 
     /**
      * @deprecated This option is deprecated. Please use {@link ConfigOptions#SERVER_IO_POOL_SIZE}

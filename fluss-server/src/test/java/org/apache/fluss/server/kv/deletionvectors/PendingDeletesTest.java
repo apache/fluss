@@ -155,24 +155,6 @@ class PendingDeletesTest {
         assertThat(pendingDeletes.logDeletionVector().toArray()).isEmpty();
     }
 
-    @Test
-    void testResetAllowsBuildingThePendingDeletesAgain() throws Exception {
-        update("a", 12, 10);
-        update("b", 13, 11);
-        List<KvEntry> flushed = flush(14);
-        pendingDeletes.write(flushed);
-        applyNextBatch(pendingDeletes, 14);
-
-        pendingDeletes.reset();
-        assertThat(stored()).isEmpty();
-        assertThat(pendingDeletes.logDeletionVector().toArray()).isEmpty();
-
-        pendingDeletes.write(flushed);
-        applyNextBatch(pendingDeletes, 14);
-        assertThat(stored()).containsExactly("a@12 supersedes 10", "b@13 supersedes 11");
-        assertThat(pendingDeletes.logDeletionVector().toArray()).containsExactly(10L, 11L);
-    }
-
     /** A close waits for a running read, and calls after the close fail. */
     @Test
     void testCloseWaitsForARunningReadAndRejectsLaterCalls() throws Exception {

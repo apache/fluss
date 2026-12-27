@@ -22,6 +22,7 @@ import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.IOUtils;
@@ -274,6 +275,14 @@ public class LakeTable {
         @Nullable
         public LakeIndexRegistration getIndexRegistration() {
             return indexRegistration;
+        }
+
+        /** Returns the registered position index delta of a table with deletion vectors. */
+        public RegisteredIndexDelta toRegisteredIndexDelta() {
+            return new RegisteredIndexDelta(
+                    checkNotNull(indexRegistration).getBaseSnapshotId(),
+                    snapshotId,
+                    indexRegistration.getManifest());
         }
 
         /**

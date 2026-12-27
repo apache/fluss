@@ -18,11 +18,18 @@
 package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.lake.deletionvectors.FilePos;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.rocksdb.RocksIteratorWrapper;
+import org.apache.fluss.server.utils.ResourceGuard;
 
 import io.github.fluss_contrib.rocksdb.Cache;
+import io.github.fluss_contrib.rocksdb.EnvOptions;
 import io.github.fluss_contrib.rocksdb.IngestExternalFileOptions;
+import io.github.fluss_contrib.rocksdb.Options;
+import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
+import io.github.fluss_contrib.rocksdb.SstFileWriter;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
 
@@ -32,6 +39,8 @@ import javax.annotation.concurrent.NotThreadSafe;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -42,14 +51,24 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * The local copy of a bucket's position index, which maps each key to the data file and row
- * position of its row in a lake snapshot. Ingesting the index delta of the next snapshot moves it
- * to that snapshot.
+ * position of its row in a lake snapshot. Ingesting the index deltas after that snapshot moves it
+ * to a later one.
  */
 @NotThreadSafe
 final class PositionIndex implements Closeable {
 
+    // bounds the history the coordinator keeps for a bucket that rarely changes
+    private static final int MAX_DELTAS_BETWEEN_CHECKPOINTS = 50;
+
     private final RocksDBInstance rocksDB;
     private final Map<Long, String> dataFileNamesById = new HashMap<>();
+    // a close waits for a running checkpoint
+    private final ResourceGuard guard = new ResourceGuard();
+
+    // of the last checkpoint, 0 if there is none
+    private long checkpointBytes;
+    private int deltasSinceCheckpoint;
+    private long deltaBytesSinceCheckpoint;
 
     private PositionIndex(RocksDBInstance rocksDB) {
         this.rocksDB = rocksDB;
@@ -62,19 +81,69 @@ final class PositionIndex implements Closeable {
         return new PositionIndex(RocksDBInstance.openEmpty(dir, blockCache, writeBufferManager));
     }
 
-    void ingest(LocalBucketDelta delta) throws IOException {
-        if (!delta.getLocalSsts().isEmpty()) {
+    /**
+     * Ingests {@code deltas} in order, after {@code checkpoint} if it is not null. A failure
+     * changes nothing.
+     */
+    void ingest(@Nullable LocalBucketCheckpoint checkpoint, List<LocalBucketDelta> deltas)
+            throws IOException {
+        List<String> localSsts = new ArrayList<>();
+        if (checkpoint != null) {
+            localSsts.addAll(checkpoint.getLocalSstPaths());
+        }
+        // before the ingestion moves the files
+        long ingestedCheckpointBytes = sizeOf(localSsts);
+        deltas.forEach(delta -> localSsts.addAll(delta.getLocalSsts()));
+        long ingestedDeltaBytes = sizeOf(localSsts) - ingestedCheckpointBytes;
+        if (!localSsts.isEmpty()) {
+            // one atomic call, in which the later SSTs win
             try (IngestExternalFileOptions options =
                     new IngestExternalFileOptions().setMoveFiles(true)) {
-                rocksDB.db().ingestExternalFile(rocksDB.cfHandle(), delta.getLocalSsts(), options);
+                rocksDB.db().ingestExternalFile(rocksDB.cfHandle(), localSsts, options);
             } catch (RocksDBException e) {
-                throw new IOException("Failed to ingest an index delta", e);
+                throw new IOException("Failed to ingest index deltas", e);
             }
         }
-        if (!delta.getRemovedFiles().isEmpty()) {
-            dataFileNamesById.values().removeAll(new HashSet<>(delta.getRemovedFiles()));
+        if (checkpoint != null) {
+            dataFileNamesById.clear();
+            dataFileNamesById.putAll(checkpoint.getDataFileNamesById());
+            checkpointBytes = ingestedCheckpointBytes;
+            deltasSinceCheckpoint = 0;
+            deltaBytesSinceCheckpoint = 0;
         }
-        dataFileNamesById.putAll(delta.getAddedFiles());
+        for (LocalBucketDelta delta : deltas) {
+            if (!delta.getRemovedFiles().isEmpty()) {
+                dataFileNamesById.values().removeAll(new HashSet<>(delta.getRemovedFiles()));
+            }
+            dataFileNamesById.putAll(delta.getAddedFiles());
+        }
+        deltasSinceCheckpoint += deltas.size();
+        deltaBytesSinceCheckpoint += ingestedDeltaBytes;
+    }
+
+    private static long sizeOf(List<String> files) {
+        return files.stream().mapToLong(file -> new File(file).length()).sum();
+    }
+
+    /**
+     * Returns whether the deltas since the last checkpoint are as large as it, or too many. This
+     * bounds what a new leader loads.
+     */
+    boolean needsCheckpoint() {
+        return deltasSinceCheckpoint >= MAX_DELTAS_BETWEEN_CHECKPOINTS
+                || (deltaBytesSinceCheckpoint > 0 && deltaBytesSinceCheckpoint >= checkpointBytes);
+    }
+
+    /** Starts a checkpoint of the index as it is now, which later deltas don't change. */
+    CheckpointWriter newCheckpointWriter() throws IOException {
+        return new CheckpointWriter();
+    }
+
+    /** Counts only the deltas after the checkpoint of {@code writer} from now on. */
+    void completeCheckpoint(CheckpointWriter writer) {
+        checkpointBytes = writer.sstBytes;
+        deltasSinceCheckpoint -= writer.deltas;
+        deltaBytesSinceCheckpoint -= writer.deltaBytes;
     }
 
     /**
@@ -108,6 +177,63 @@ final class PositionIndex implements Closeable {
 
     @Override
     public void close() {
+        guard.close();
         rocksDB.close();
+    }
+
+    /** Writes the index as it was when this writer was created. */
+    final class CheckpointWriter implements Closeable {
+        private final ResourceGuard.Lease lease;
+        private final ReadOptions readOptions;
+        private final RocksIteratorWrapper iterator;
+        final Map<Long, String> dataFileNamesById;
+        private final int deltas;
+        private final long deltaBytes;
+        private long sstBytes;
+
+        private CheckpointWriter() throws IOException {
+            // before the native resources, as it fails if the index is closing
+            lease = guard.acquireResource();
+            // must not evict the KV tablet's blocks from the cache they share
+            readOptions = new ReadOptions().setFillCache(false);
+            iterator =
+                    new RocksIteratorWrapper(
+                            rocksDB.db().newIterator(rocksDB.cfHandle(), readOptions));
+            dataFileNamesById = new HashMap<>(PositionIndex.this.dataFileNamesById);
+            deltas = deltasSinceCheckpoint;
+            deltaBytes = deltaBytesSinceCheckpoint;
+        }
+
+        /** Writes the index to an SST in {@code dir}, or returns null if it is empty. */
+        @Nullable
+        File writeSst(File dir) throws IOException {
+            iterator.seekToFirst();
+            if (!iterator.isValid()) {
+                return null;
+            }
+            Files.createDirectories(dir.toPath());
+            File sst = new File(dir, "index.sst");
+            try (EnvOptions envOptions = new EnvOptions();
+                    Options options = new Options();
+                    SstFileWriter writer = new SstFileWriter(envOptions, options)) {
+                writer.open(sst.getPath());
+                for (; iterator.isValid(); iterator.next()) {
+                    checkState(!guard.isClosed(), "The position index is closing.");
+                    writer.put(iterator.key(), iterator.value());
+                }
+                writer.finish();
+            } catch (RocksDBException e) {
+                throw new IOException("Failed to write the index SST " + sst, e);
+            }
+            sstBytes = sst.length();
+            return sst;
+        }
+
+        @Override
+        public void close() {
+            iterator.close();
+            readOptions.close();
+            lease.close();
+        }
     }
 }

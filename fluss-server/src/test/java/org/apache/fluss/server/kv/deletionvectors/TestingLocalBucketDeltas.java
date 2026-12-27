@@ -17,29 +17,42 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
+import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
 import org.apache.fluss.lake.deletionvectors.index.TestingRegisteredIndexDeltas;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.server.zk.data.lake.LakeTable;
+import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
+import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.SortedMap;
 
-/** Writes, registers and downloads the index deltas of one bucket. */
+import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
+
+/** Registers lake snapshots with index deltas of one bucket, and downloads the deltas. */
 final class TestingLocalBucketDeltas {
 
     private final TableBucket bucket;
     private final File dir;
     private final PositionIndexStore store;
     private final TestingRegisteredIndexDeltas registeredDeltas;
+    private final List<LakeSnapshotMetadata> registeredSnapshots = new ArrayList<>();
 
     TestingLocalBucketDeltas(TableBucket bucket, File dir) {
         this.bucket = bucket;
@@ -48,14 +61,89 @@ final class TestingLocalBucketDeltas {
         this.registeredDeltas = new TestingRegisteredIndexDeltas(store);
     }
 
+    PositionIndexStore store() {
+        return store;
+    }
+
+    /** Returns the table's registered lake snapshots. */
+    Optional<LakeTable> lakeTable() {
+        return registeredSnapshots.isEmpty()
+                ? Optional.empty()
+                : Optional.of(new LakeTable(new ArrayList<>(registeredSnapshots)));
+    }
+
+    /** Hides the latest registered lake snapshot, as an outdated read would. */
+    void hideLatestSnapshot() {
+        registeredSnapshots.remove(registeredSnapshots.size() - 1);
+    }
+
+    /** Drops the oldest registered lake snapshot. */
+    void dropOldestSnapshot() {
+        registeredSnapshots.remove(0);
+    }
+
     /**
-     * Returns the delta of the next snapshot.
+     * Drops the registered lake snapshots before the latest one with a checkpoint, and deletes
+     * their deltas. Returns how many there were.
+     */
+    int dropSnapshotsBeforeTheLatestCheckpoint() throws IOException {
+        for (int i = registeredSnapshots.size() - 1; i > 0; i--) {
+            if (hasCheckpoint(registeredSnapshots.get(i))) {
+                List<LakeSnapshotMetadata> dropped = registeredSnapshots.subList(0, i);
+                for (LakeSnapshotMetadata snapshot : dropped) {
+                    store.deleteDelta(snapshot.toRegisteredIndexDelta().getManifest());
+                }
+                dropped.clear();
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /** Writes a checkpoint at the latest registered lake snapshot. */
+    void writeCheckpoint(File localIndexSst, Map<Long, String> dataFileNamesById)
+            throws IOException {
+        store.writeCheckpoint(
+                latestSnapshot().toRegisteredIndexDelta(),
+                bucket,
+                localIndexSst,
+                dataFileNamesById);
+    }
+
+    /** Downloads the checkpoint at the latest registered lake snapshot. */
+    LocalBucketCheckpoint readCheckpoint() throws IOException {
+        return store.readCheckpoint(
+                store.getCheckpoint(bucket, latestSnapshot().toRegisteredIndexDelta()),
+                new File(dir, "downloads"));
+    }
+
+    LakeSnapshotMetadata latestSnapshot() {
+        return registeredSnapshots.get(registeredSnapshots.size() - 1);
+    }
+
+    boolean hasCheckpoint(LakeSnapshotMetadata snapshot) throws IOException {
+        return store.getCheckpoint(bucket, snapshot.toRegisteredIndexDelta()) != null;
+    }
+
+    /** Registers the next snapshot, and returns the bucket's part of its delta. */
+    LocalBucketDelta next(
+            SortedMap<String, FilePos> rows, List<String> addedFiles, List<String> removedFiles)
+            throws IOException {
+        return store.downloadBucket(
+                register(rows, addedFiles, removedFiles, 0), bucket, new File(dir, "downloads"));
+    }
+
+    /**
+     * Registers the next snapshot.
      *
      * @param rows the new positions of keys, or null for deleted keys. The file id of a position is
      *     the index of its data file in {@code addedFiles}
      */
-    LocalBucketDelta next(
-            SortedMap<String, FilePos> rows, List<String> addedFiles, List<String> removedFiles)
+    RegisteredIndexDelta register(
+            SortedMap<String, FilePos> rows,
+            List<String> addedFiles,
+            List<String> removedFiles,
+            long readableOffset)
             throws IOException {
         try (StagedBucketWriter writer =
                 store.stageBucket(bucket, registeredDeltas.lastSnapshotId())) {
@@ -71,10 +159,20 @@ final class TestingLocalBucketDeltas {
                 writer.addFile(i, addedFiles.get(i));
             }
             removedFiles.forEach(writer::removeFile);
-            return store.downloadBucket(
-                    registeredDeltas.append(registeredDeltas.writeDelta(writer.finish())),
-                    bucket,
-                    new File(dir, "downloads"));
+            LakeIndexRegistration registration = registeredDeltas.writeDelta(writer.finish());
+            RegisteredIndexDelta delta = registeredDeltas.append(registration);
+            FsPath offsets = new FsPath(new File(dir, delta.getSnapshotId() + ".offsets").toURI());
+            writeBytes(
+                    offsets,
+                    new TableBucketOffsets(
+                                    bucket.getTableId(),
+                                    Collections.singletonMap(bucket, readableOffset))
+                            .toJsonBytes(),
+                    FileSystem.WriteMode.OVERWRITE);
+            registeredSnapshots.add(
+                    new LakeSnapshotMetadata(
+                            delta.getSnapshotId(), offsets, offsets, registration));
+            return delta;
         }
     }
 }

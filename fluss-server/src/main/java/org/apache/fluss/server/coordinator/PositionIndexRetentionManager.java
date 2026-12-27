@@ -18,7 +18,6 @@
 
 package org.apache.fluss.server.coordinator;
 
-import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
@@ -187,7 +186,7 @@ final class PositionIndexRetentionManager {
             for (int i = history.size() - 1; i > EXTRA_DELTAS_TO_KEEP; i--) {
                 // Check known paths newest first to find the latest readable checkpoint
                 // without listing the bucket's checkpoint directory.
-                if (store.getCheckpoint(bucket, registeredDelta(history.get(i))) != null) {
+                if (store.getCheckpoint(bucket, history.get(i).toRegisteredIndexDelta()) != null) {
                     latestCheckpoint = i;
                     break;
                 }
@@ -212,19 +211,13 @@ final class PositionIndexRetentionManager {
         return ids;
     }
 
-    private static RegisteredIndexDelta registeredDelta(LakeSnapshotMetadata record) {
-        LakeIndexRegistration index = record.getIndexRegistration();
-        return new RegisteredIndexDelta(
-                index.getBaseSnapshotId(), record.getSnapshotId(), index.getManifest());
-    }
-
     private static void deleteFilesForDroppedSnapshots(
             PositionIndexStore store, SnapshotRetention result) {
         result.discardUnusedOffsets();
         Set<String> retained = new HashSet<>();
         result.kept.forEach(record -> retained.add(record.getIndexRegistration().getManifest()));
         for (LakeSnapshotMetadata record : result.dropped) {
-            RegisteredIndexDelta delta = registeredDelta(record);
+            RegisteredIndexDelta delta = record.toRegisteredIndexDelta();
             if (retained.contains(delta.getManifest())) {
                 continue;
             }

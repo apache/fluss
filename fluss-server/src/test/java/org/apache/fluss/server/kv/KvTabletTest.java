@@ -1733,12 +1733,13 @@ class KvTabletTest {
         long endOffset = logTablet.localLogEndOffset();
 
         // Verify inserts produce +U (optimization in WAL mode with default merge engine and full
-        // row update)
+        // row update), or +I with deletion vectors, which look up the previous version
+        ChangeType insert = deletionVectors ? ChangeType.INSERT : ChangeType.UPDATE_AFTER;
         LogRecords actualLogRecords = readLogRecords();
         MemoryLogRecords expectedLogs =
                 logRecords(
                         0L,
-                        Arrays.asList(ChangeType.UPDATE_AFTER, ChangeType.UPDATE_AFTER),
+                        Arrays.asList(insert, insert),
                         Arrays.asList(new Object[] {1, "v11"}, new Object[] {2, "v21"}));
         checkEqual(actualLogRecords, Collections.singletonList(expectedLogs));
 

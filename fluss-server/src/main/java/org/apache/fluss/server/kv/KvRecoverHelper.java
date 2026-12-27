@@ -40,6 +40,7 @@ import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
+import org.apache.fluss.server.kv.deletionvectors.PendingDeletesRebuilder.ChangeConsumer;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.log.FetchIsolation;
@@ -59,6 +60,7 @@ import java.util.List;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** A helper for recovering Kv from log. */
 public class KvRecoverHelper {
@@ -148,8 +150,6 @@ public class KvRecoverHelper {
                                 schema, autoIncRange, kvTablet.getAutoIncrementCacheSize())
                         : new NoOpAutoIncIDRangeUpdater();
 
-        long localLogStartOffset = logTablet.localLogStartOffset();
-
         // Read to high watermark. If the recover point offset is before localLogStartOffset,
         // remote log records are fetched first, then local log records are read — both share
         // the same KvBatchWriter and LogRecordReadContext.
@@ -172,7 +172,6 @@ public class KvRecoverHelper {
             nextLogOffset =
                     readLogRecordsAndApply(
                             nextLogOffset,
-                            localLogStartOffset,
                             rowCountUpdater,
                             autoIncIdRangeUpdater,
                             FetchIsolation.HIGH_WATERMARK,
@@ -183,10 +182,7 @@ public class KvRecoverHelper {
         if (deletionVectorManager != null) {
             // the previous leader can have acknowledged changes above this high watermark
             deletionVectorManager.setReadBarrierOffset(logTablet.localLogEndOffset());
-            if (nextLogOffset > 0) {
-                // the changes before it wrote no pending deletes
-                deletionVectorManager.markNeedsRebuild();
-            }
+            deletionVectorManager.markNeedsRebuild(nextLogOffset);
         }
         // read to log end offset
         ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordApplier =
@@ -199,7 +195,6 @@ public class KvRecoverHelper {
                                 resumeRecord.logOffset);
         readLogRecordsAndApply(
                 nextLogOffset,
-                localLogStartOffset,
                 // records in pre-write-buffer shouldn't affect the row count, the high-watermark
                 // of pre-write-buffer records will update the row-count async
                 new NoOpRowCountUpdater(),
@@ -231,61 +226,124 @@ public class KvRecoverHelper {
         }
     }
 
+    /** Reads the changes from the recover point to {@code endOffset} without recovering the KV. */
+    public void readChanges(long endOffset, ChangeConsumer consumer) throws Exception {
+        initSchema(schemaGetter.getLatestSchemaInfo().getSchemaId());
+        try (LogRecordReadContext readContext = createLogRecordReadContext()) {
+            long readEndOffset =
+                    readBatches(
+                            recoverPointOffset,
+                            endOffset,
+                            FetchIsolation.HIGH_WATERMARK,
+                            batch -> readChanges(batch, readContext, endOffset, consumer));
+            checkState(
+                    readEndOffset >= endOffset,
+                    "The log of %s ends at offset %s, before %s.",
+                    logTablet.getTableBucket(),
+                    readEndOffset,
+                    endOffset);
+        }
+    }
+
+    private void readChanges(
+            LogRecordBatch batch,
+            LogRecordReadContext readContext,
+            long endOffset,
+            ChangeConsumer consumer)
+            throws Exception {
+        try (CloseableIterator<LogRecord> records = batch.records(readContext)) {
+            while (records.hasNext()) {
+                LogRecord record = records.next();
+                long offset = record.logOffset();
+                // the batch can reach beyond the range
+                if (offset < recoverPointOffset
+                        || offset >= endOffset
+                        || record.getChangeType() == ChangeType.UPDATE_BEFORE) {
+                    continue;
+                }
+                consumer.accept(
+                        record.getChangeType(), keyEncoder.encodeKey(record.getRow()), offset);
+            }
+        }
+    }
+
     private long readLogRecordsAndApply(
             long startFetchOffset,
-            long localLogStartOffset,
             RowCountUpdater rowCountUpdater,
             AutoIncIDRangeUpdater autoIncIdRangeUpdater,
             FetchIsolation fetchIsolation,
             ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordConsumer)
             throws Exception {
         try (LogRecordReadContext readContext = createLogRecordReadContext()) {
-            long nextFetchOffset = startFetchOffset;
-            while (true) {
-                final Iterable<LogRecordBatch> batches;
-                if (nextFetchOffset < localLogStartOffset) {
-                    batches = remoteLogFetcher.fetch(nextFetchOffset, localLogStartOffset);
-                } else {
-                    LogRecords logRecords =
-                            logTablet
-                                    .read(
-                                            nextFetchOffset,
-                                            maxFetchLogSizeInRecoverKv,
-                                            fetchIsolation,
-                                            true,
-                                            null,
-                                            null)
-                                    .getRecords();
-                    if (logRecords == MemoryLogRecords.EMPTY) {
-                        break;
-                    }
-                    batches = logRecords.batches();
-                }
-
-                for (LogRecordBatch logRecordBatch : batches) {
-                    nextFetchOffset =
-                            applyLogRecordBatch(
-                                    logRecordBatch,
-                                    readContext,
-                                    rowCountUpdater,
-                                    autoIncIdRangeUpdater,
-                                    resumeRecordConsumer);
-                    if (fetchIsolation == FetchIsolation.LOG_END) {
-                        kvTablet.getKvPreWriteBuffer().markWalBatchEnd(nextFetchOffset);
-                    }
-                }
-            }
-            return nextFetchOffset;
+            return readBatches(
+                    startFetchOffset,
+                    Long.MAX_VALUE,
+                    fetchIsolation,
+                    logRecordBatch -> {
+                        applyLogRecordBatch(
+                                logRecordBatch,
+                                readContext,
+                                rowCountUpdater,
+                                autoIncIdRangeUpdater,
+                                resumeRecordConsumer);
+                        if (fetchIsolation == FetchIsolation.LOG_END) {
+                            kvTablet.getKvPreWriteBuffer()
+                                    .markWalBatchEnd(logRecordBatch.nextLogOffset());
+                        }
+                    });
         }
+    }
+
+    /**
+     * Reads the batches from {@code startOffset} up to {@code endOffset} or the end of the log,
+     * from the remote log where the local log no longer has them.
+     *
+     * @return the next log offset after the last batch
+     */
+    private long readBatches(
+            long startOffset,
+            long endOffset,
+            FetchIsolation fetchIsolation,
+            ThrowingConsumer<LogRecordBatch, Exception> batchConsumer)
+            throws Exception {
+        long nextFetchOffset = startOffset;
+        while (nextFetchOffset < endOffset) {
+            long localLogStartOffset = logTablet.localLogStartOffset();
+            final Iterable<LogRecordBatch> batches;
+            if (nextFetchOffset < localLogStartOffset) {
+                batches =
+                        remoteLogFetcher.fetch(
+                                nextFetchOffset, Math.min(localLogStartOffset, endOffset));
+            } else {
+                LogRecords logRecords =
+                        logTablet
+                                .read(
+                                        nextFetchOffset,
+                                        maxFetchLogSizeInRecoverKv,
+                                        fetchIsolation,
+                                        true,
+                                        null,
+                                        null)
+                                .getRecords();
+                if (logRecords == MemoryLogRecords.EMPTY) {
+                    break;
+                }
+                batches = logRecords.batches();
+            }
+
+            for (LogRecordBatch logRecordBatch : batches) {
+                batchConsumer.accept(logRecordBatch);
+                nextFetchOffset = logRecordBatch.nextLogOffset();
+            }
+        }
+        return nextFetchOffset;
     }
 
     /**
      * Apply a single log record batch: iterate through each record, update row count and auto-inc
      * id, encode key/value, and call the consumer.
-     *
-     * @return the next log offset after this batch
      */
-    private long applyLogRecordBatch(
+    private void applyLogRecordBatch(
             LogRecordBatch logRecordBatch,
             LogRecordReadContext readContext,
             RowCountUpdater rowCountUpdater,
@@ -355,7 +413,6 @@ public class KvRecoverHelper {
                 }
             }
         }
-        return logRecordBatch.nextLogOffset();
     }
 
     private LogRecordReadContext createLogRecordReadContext() {

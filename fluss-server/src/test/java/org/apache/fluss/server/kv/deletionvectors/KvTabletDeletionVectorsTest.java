@@ -41,6 +41,7 @@ import org.apache.fluss.record.KvRecordTestUtils.MutationRecordEntry;
 import org.apache.fluss.record.MutationType;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.decode.RowDecoder;
+import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.kv.KvManager;
@@ -48,6 +49,7 @@ import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.TestingSequenceGeneratorFactory;
+import org.apache.fluss.server.kv.deletionvectors.PendingDeletes.PendingDelete;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
 import org.apache.fluss.server.kv.scan.ScannerContext;
 import org.apache.fluss.server.log.LogTablet;
@@ -91,6 +93,7 @@ import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorsTestUtils.applyNextBatch;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
+import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -137,7 +140,7 @@ class KvTabletDeletionVectorsTest {
         // key to the offset of its live version
         Map<Integer, Long> versions = new TreeMap<>();
         // the pending deletes the model predicts, in log order
-        List<String> expected = new ArrayList<>();
+        List<PendingDelete> expected = new ArrayList<>();
         TreeSet<Long> superseded = new TreeSet<>();
         for (int step = 0; step < 300; step++) {
             List<KvRecord> batch = new ArrayList<>();
@@ -160,8 +163,7 @@ class KvTabletDeletionVectorsTest {
                 // a -D, or the +U of an update, after its -U unless only the after image is logged
                 long changeOffset = delete || image == ChangelogImage.WAL ? offset : offset + 1;
                 offset = changeOffset + 1;
-                expected.add(
-                        DeletionVectorsTestUtils.describe(name(key(k)), changeOffset, previous));
+                expected.add(new PendingDelete(changeOffset, previous, key(k)));
                 superseded.add(previous);
                 if (delete) {
                     versions.remove(k);
@@ -173,15 +175,24 @@ class KvTabletDeletionVectorsTest {
             // a batch that changes nothing still takes one offset
             assertThat(log.localLogEndOffset()).isEqualTo(Math.max(offset, batchStart + 1));
             if (random.nextInt(10) < 4) {
-                assertThat(flushedPendingDeletes()).isEqualTo(expected);
+                assertThat(flushedPendingDeletes()).isEqualTo(describe(expected, 0));
             }
         }
 
-        assertThat(flushedPendingDeletes()).isEqualTo(expected);
+        assertThat(flushedPendingDeletes()).isEqualTo(describe(expected, 0));
         // every superseded version is in the log, so no key is in the lake
         assertThat(applyNextBatch(pendingDeletes, log.localLogEndOffset())).isEmpty();
         assertThat(pendingDeletes.logDeletionVector().toArray())
                 .containsExactly(superseded.stream().mapToLong(Long::longValue).toArray());
+
+        // a new leader rebuilds the same from the log
+        assertThat(rebuildPendingDeletes(0)).isEqualTo(describe(expected, 0));
+        // at least one of these offsets is inside a batch
+        long middle = log.localLogEndOffset() / 2;
+        for (long startOffset = middle; startOffset < middle + 5; startOffset++) {
+            assertThat(rebuildPendingDeletes(startOffset))
+                    .isEqualTo(describe(expected, startOffset));
+        }
 
         for (int k = 0; k < KEYS; k++) {
             byte[] raw = kv.getRocksDBKv().get(key(k));
@@ -461,24 +472,62 @@ class KvTabletDeletionVectorsTest {
         open(tableConf, DATA1_SCHEMA_PK, kvDir);
         put(upsert(1, "v1"));
         kv.close();
-        DeletionVectorManager.open(log.getTableBucket(), kvDir, null, null, () -> 0, null).close();
+        DeletionVectorManager.open(log.getTableBucket(), kvDir, null, null, () -> 0, null, null)
+                .close();
     }
 
     /** Opens a KV tablet on another server's empty directory, and recovers it from the log. */
     private void openNewLeader() throws Exception {
         open(tableConf(ChangelogImage.FULL), DATA1_SCHEMA_PK, new File(tempDir, "new-leader"));
-        new KvRecoverHelper(
-                        kv,
-                        log,
-                        0,
-                        null,
-                        null,
-                        Integer.MAX_VALUE,
-                        DATA1_TABLE_INFO_PK,
-                        new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, SCHEMA_ID)),
-                        null, // the whole log is local
-                        false)
-                .recover();
+        newRecoverHelper(0).recover();
+    }
+
+    private KvRecoverHelper newRecoverHelper(long recoverPointOffset) {
+        return new KvRecoverHelper(
+                kv,
+                log,
+                recoverPointOffset,
+                null,
+                null,
+                Integer.MAX_VALUE,
+                DATA1_TABLE_INFO_PK,
+                new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, SCHEMA_ID)),
+                null, // the whole log is local
+                false);
+    }
+
+    /** Returns the pending deletes of the committed changes from {@code startOffset} on. */
+    private List<String> rebuildPendingDeletes(long startOffset) throws Exception {
+        try (PendingDeletesStore store =
+                PendingDeletesStore.open(new File(tempDir, "rebuilt"), null, null)) {
+            new PendingDeletesRebuilder(store)
+                    .rebuild(
+                            (start, end, dir, consumer) ->
+                                    newRecoverHelper(start).readChanges(end, consumer),
+                            startOffset,
+                            log.getHighWatermark(),
+                            new File(tempDir, "rebuild"));
+            return DeletionVectorsTestUtils.stored(
+                    store, KvTabletDeletionVectorsTest::nameOfEncodedKey);
+        }
+    }
+
+    /**
+     * Describes the pending deletes from {@code startOffset} on, as a rebuild from there writes
+     * them. It only knows that earlier versions are before {@code startOffset}.
+     */
+    private static List<String> describe(List<PendingDelete> pendingDeletes, long startOffset) {
+        List<String> described = new ArrayList<>();
+        for (PendingDelete pendingDelete : pendingDeletes) {
+            if (pendingDelete.offset >= startOffset) {
+                described.add(
+                        DeletionVectorsTestUtils.describe(
+                                name(pendingDelete.key),
+                                pendingDelete.offset,
+                                Math.max(pendingDelete.supersededVersionOffset, startOffset - 1)));
+            }
+        }
+        return described;
     }
 
     private void put(KvRecord... changes) throws Exception {
@@ -597,6 +646,22 @@ class KvTabletDeletionVectorsTest {
 
     private static byte[] key(int k) {
         return String.format("k%03d", k).getBytes(StandardCharsets.UTF_8);
+    }
+
+    /** Returns the name of a key that the table's encoder wrote, unlike {@link #key}. */
+    private static String nameOfEncodedKey(byte[] encodedKey) {
+        KeyEncoder keyEncoder =
+                KeyEncoder.ofPrimaryKeyEncoder(
+                        DATA1_TABLE_INFO_PK.getRowType(),
+                        DATA1_TABLE_INFO_PK.getPhysicalPrimaryKeys(),
+                        DATA1_TABLE_INFO_PK.getTableConfig(),
+                        DATA1_TABLE_INFO_PK.isDefaultBucketKey());
+        for (int k = 0; k < KEYS; k++) {
+            if (Arrays.equals(keyEncoder.encodeKey(row(k, "")), encodedKey)) {
+                return name(key(k));
+            }
+        }
+        throw new IllegalArgumentException("Unknown key " + Arrays.toString(encodedKey));
     }
 
     private static String name(byte[] key) {

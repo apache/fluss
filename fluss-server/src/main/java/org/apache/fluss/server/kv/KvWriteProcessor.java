@@ -573,11 +573,22 @@ public final class KvWriteProcessor {
             @Nullable HistoricalValueLookup historicalValueLookup)
             throws Exception {
         if (canSkipOldValueLookup(currentMerger, autoIncrementUpdater)) {
-            PreviousValue previousVersion =
-                    deletionVectors
-                            ? new PreviousValue(
-                                    null, stateAccessor.lookupVersionOffset(key, valueLayout))
-                            : null;
+            PreviousValue previousVersion = null;
+            if (deletionVectors) {
+                long versionOffset = stateAccessor.lookupVersionOffset(key, valueLayout);
+                if (versionOffset == KvPreWriteBuffer.NO_SUPERSEDED_VERSION) {
+                    // logged as an insert, so that a rebuild doesn't look for a superseded version
+                    return applyInsert(
+                            key,
+                            currentValue,
+                            walBuilder,
+                            latestSchemaRow,
+                            logOffset,
+                            autoIncrementUpdater,
+                            stateAccessor);
+                }
+                previousVersion = new PreviousValue(null, versionOffset);
+            }
             return applyUpdate(
                     key,
                     previousVersion,

@@ -82,6 +82,16 @@ final class PendingDeletesStore implements Closeable {
      *     written
      */
     void write(List<PendingDeletes.PendingDelete> pendingDeletes) throws IOException {
+        write(pendingDeletes, noSlowdownWriteOptions);
+    }
+
+    /** Writes rebuilt pending deletes in one batch. It waits if RocksDB delays or stalls it. */
+    void writeRebuilt(List<PendingDeletes.PendingDelete> pendingDeletes) throws IOException {
+        write(pendingDeletes, writeOptions);
+    }
+
+    private void write(List<PendingDeletes.PendingDelete> pendingDeletes, WriteOptions writeOptions)
+            throws IOException {
         if (pendingDeletes.isEmpty()) {
             return;
         }
@@ -90,7 +100,7 @@ final class PendingDeletesStore implements Closeable {
             for (PendingDeletes.PendingDelete pendingDelete : pendingDeletes) {
                 batch.put(cfHandle, key(pendingDelete.offset), value(pendingDelete));
             }
-            db.write(noSlowdownWriteOptions, batch);
+            db.write(writeOptions, batch);
         } catch (RocksDBException e) {
             if (RocksDBWriteBatchWrapper.isNoSlowdownRejection(e)) {
                 throw new StorageBackpressureException(
@@ -110,10 +120,6 @@ final class PendingDeletesStore implements Closeable {
         } catch (RocksDBException e) {
             throw new IOException("Failed to remove pending deletes", e);
         }
-    }
-
-    void reset() throws IOException {
-        deleteBelow(Long.MAX_VALUE);
     }
 
     /** Receives pending deletes in offset order; {@code key} is positioned at the key. */

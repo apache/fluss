@@ -147,13 +147,6 @@ final class PendingDeletes {
         }
     }
 
-    /** Clears the pending deletes, so they can be built again from the log. */
-    void reset() throws IOException {
-        logDeletionVector.clear();
-        nextOffsetToApply = readableOffset;
-        store.reset();
-    }
-
     long readableOffset() {
         return readableOffset;
     }

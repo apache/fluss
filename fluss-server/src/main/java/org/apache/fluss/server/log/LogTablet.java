@@ -122,6 +122,7 @@ public final class LogTablet {
 
     private final AtomicBoolean rollExpiredActiveSegmentEnabled;
     private final boolean remoteLogEnabled;
+    private final boolean deletionVectorsEnabled;
 
     @GuardedBy("lock")
     private volatile LogOffsetMetadata highWatermarkMetadata;
@@ -179,6 +180,7 @@ public final class LogTablet {
                 conf.get(ConfigOptions.REMOTE_LOG_TASK_INTERVAL_DURATION).toMillis() > 0L;
         applyTableConfig(tableConfig);
         this.logFormat = tableConfig.getLogFormat();
+        this.deletionVectorsEnabled = tableConfig.isDeletionVectorsEnabled();
 
         this.scheduler = scheduler;
         this.clock = clock;
@@ -900,11 +902,15 @@ public final class LogTablet {
      * according to the local log TTL.
      *
      * <p>When remote log tiering is enabled, segment deletion is bounded by the highest offset
-     * copied to remote storage. Otherwise, segment deletion is bounded by the high watermark.
-     * Active-segment rolling does not require previous uploads.
+     * copied to remote storage. Otherwise, segment deletion is bounded by the high watermark, and
+     * with deletion vectors also by the lake progress, as a new leader rebuilds them from the log
+     * after it. Active-segment rolling does not require previous uploads.
      */
     public void deleteExpiredSegments() {
         long cleanupToOffset = remoteLogEnabled ? highestCopiedEndOffset : getHighWatermark();
+        if (!remoteLogEnabled && deletionVectorsEnabled) {
+            cleanupToOffset = Math.min(cleanupToOffset, lakeLogEndOffset);
+        }
         cleanupSegments(cleanupToOffset, this::cleanupExpiredSegments);
     }
 
