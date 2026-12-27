@@ -18,8 +18,10 @@
 package org.apache.fluss.spark
 
 import org.apache.fluss.client.initializer.{BucketOffsetsRetrieverImpl, OffsetsInitializer}
+import org.apache.fluss.client.table.writer.UpsertWriter
 import org.apache.fluss.config.{ConfigOptions, Configuration}
 import org.apache.fluss.metadata.{TableBucket, TableBucketSnapshot, TablePath}
+import org.apache.fluss.row.GenericRow
 import org.apache.fluss.spark.read.{FlussMetrics, FlussScan, FlussUpsertInputPartition, FlussUpsertScan}
 
 import org.apache.spark.sql.{DataFrame, Row}
@@ -137,6 +139,51 @@ class SparkPrimaryKeyTableReadTest extends FlussSparkTestBase {
           Row(800L, 23L, "addr3") ::
           Nil
       )
+    }
+  }
+
+  test("full scan excludes a snapshot row updated and then deleted") {
+    withOrdersSnapshot {
+      (tableName, writer) =>
+        writer.upsert(GenericRow.of(Int.box(1), Int.box(11))).get()
+        writer.delete(GenericRow.of(Int.box(1), null)).get()
+        writer.flush()
+
+        checkAnswer(sql(s"SELECT id, amount FROM $tableName"), Row(2, 20) :: Nil)
+    }
+  }
+
+  test("full scan returns only the new value for a key reinserted in a later log batch") {
+    withOrdersSnapshot {
+      (tableName, writer) =>
+        writer.delete(GenericRow.of(Int.box(1), null)).get()
+        writer.delete(GenericRow.of(Int.box(2), null)).get()
+        writer.flush()
+
+        writer.upsert(GenericRow.of(Int.box(1), Int.box(12))).get()
+        writer.flush()
+
+        checkAnswer(sql(s"SELECT id, amount FROM $tableName"), Row(1, 12) :: Nil)
+    }
+  }
+
+  private def withOrdersSnapshot(body: (String, UpsertWriter) => Unit): Unit = {
+    val tableName = scopedTableName("orders")
+    withTable(tableName) {
+      val tablePath = createTablePath(tableName)
+      sql(s"""
+             |CREATE TABLE $tableName (id INT, amount INT)
+             |TBLPROPERTIES ('primary.key' = 'id', 'bucket.num' = '1')
+             |""".stripMargin)
+      sql(s"INSERT INTO $tableName VALUES (1, 10), (2, 20)")
+      flussServer.triggerAndWaitSnapshot(tablePath)
+
+      val table = loadFlussTable(tablePath)
+      try {
+        body(tableName, table.newUpsert().createWriter())
+      } finally {
+        table.close()
+      }
     }
   }
 
