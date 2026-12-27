@@ -28,6 +28,7 @@ use fluss::row::GenericRow;
 use fluss::rpc::message::OffsetSpec;
 use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn row(id: i32, name: &str, age: Option<i32>, evolved: bool, partitioned: bool) -> GenericRow<'_> {
@@ -210,10 +211,8 @@ async fn persisted_snapshot_current_view_and_schema() {
                 .property("table.kv.ttl", "1 d")
                 .partitioned_by(vec!["region"]);
         }
-        admin
-            .create_table(&path, &descriptor.build().unwrap(), false)
-            .await
-            .unwrap();
+        let descriptor = descriptor.build().unwrap();
+        admin.create_table(&path, &descriptor, false).await.unwrap();
         let table = connection.get_table(&path).await.unwrap();
         if format == "INDEXED" {
             let bucket = TableBucket::new(table.get_table_info().table_id, 0);
@@ -323,6 +322,7 @@ async fn persisted_snapshot_current_view_and_schema() {
             ack.await.expect("upsert ack");
         }
 
+        let routing = connection.get_metadata().get_cluster();
         let mut reader = fixed_table
             .create_kv_snapshot_reader_with_lease_duration(
                 bucket.clone(),
@@ -372,6 +372,10 @@ async fn persisted_snapshot_current_view_and_schema() {
                 (1, ("updated".into(), Some(7))),
                 (3, ("unchanged".into(), None)),
             ])
+        );
+        assert!(
+            Arc::ptr_eq(&routing, &connection.get_metadata().get_cluster()),
+            "reading a snapshot must not refresh the routing of all buckets"
         );
         assert_eq!(std::fs::read_dir(&downloads).unwrap().count(), 0);
         // Lifecycle and download failures are independent of the persisted value layout.
@@ -482,7 +486,27 @@ async fn persisted_snapshot_current_view_and_schema() {
             }
             assert_eq!(actual, BTreeMap::from([(1, Some(7)), (3, None)]));
         }
+
+        let mut reader = fixed_table
+            .create_kv_snapshot_reader(bucket.clone(), snapshot_id)
+            .await
+            .unwrap();
         admin.drop_kv_snapshot_lease(&lease_id).await.unwrap();
+        admin.drop_table(&path, false).await.unwrap();
+        admin.create_table(&path, &descriptor, false).await.unwrap();
+        // The new table also has the older schema ID.
+        let older_schema = KvSnapshotReaderOptions {
+            target_schema_id: Some(table.get_table_info().get_schema_id()),
+            lease_mode: KvSnapshotLeaseMode::CallerManaged,
+            ..Default::default()
+        };
+        let opened = fixed_table
+            .create_kv_snapshot_reader_with_options(bucket, snapshot_id, older_schema)
+            .await;
+        for error in [reader.next_batch(10).await.err(), opened.err()] {
+            let error = error.expect("used a schema of the new table").to_string();
+            assert!(error.contains("Table was replaced"), "{error}");
+        }
         admin.drop_table(&path, false).await.unwrap();
     }
     connection.close(Duration::from_secs(5)).await.unwrap();

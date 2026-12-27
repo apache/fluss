@@ -220,6 +220,43 @@ async fn kv_snapshot_boundaries_plan_and_import_without_lake() {
 }
 
 #[tokio::test]
+async fn unreadable_formats_are_refused_even_without_data() {
+    let connection = Arc::new(support::get_shared_cluster().get_fluss_connection().await);
+    let admin = connection.get_admin().unwrap();
+    for (index, (option, format, readable)) in [
+        ("table.log.format", "arrow", true),
+        ("table.log.format", "COMPACTED", false),
+        ("table.kv.format", "compacted", true),
+        ("table.kv.format", "INDEXED", false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = TablePath::new("fluss", format!("prepare_formats_{index}"));
+        let schema = Schema::builder()
+            .column("id", DataTypes::int())
+            .primary_key(vec!["id"])
+            .unwrap();
+        let descriptor = TableDescriptor::builder()
+            .schema(schema.build().unwrap())
+            .property(option, format)
+            // Buckets that aren't in the lake yet are read from KV snapshots.
+            .property("table.datalake.enabled", "true")
+            .build()
+            .unwrap();
+        support::create_table(&admin, &path, &descriptor).await;
+        let table = FlussLakeTable::new(connection.clone(), &path);
+        let result = table.capture_read_context().await;
+        if readable {
+            result.unwrap();
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(&format!("{option}={format}")), "{error}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn partition_filter_preserves_scope_and_resolved_bucket_counts() {
     let cluster = support::get_shared_cluster();
     let connection = Arc::new(cluster.get_fluss_connection().await);
@@ -314,6 +351,24 @@ async fn partition_filter_preserves_scope_and_resolved_bucket_counts() {
     assert_eq!(selected.log_ranges()[0].bucket_count(), 1);
     assert_eq!(selected.log_ranges()[0].stop_offset(), 1);
     assert_eq!(selected.partition_scope(), Some(&filter));
+
+    let all_regions = || table.new_scan();
+    let region = |name: &str| all_regions().with_filter(col("region").eq(name));
+    for (scans, ranges, lake_only) in [
+        (vec![region("US"), region("US")], 1, false),
+        (vec![region("US"), region("EU")], 3, false),
+        (vec![region("US"), all_regions()], 3, false),
+        (
+            vec![region("US"), region("EU").with_lake_only(true)],
+            3,
+            false,
+        ),
+        (vec![region("US").with_lake_only(true)], 0, true),
+    ] {
+        let shared = table.capture_read_context_for(&scans).await.unwrap();
+        assert_eq!(shared.log_ranges().len(), ranges, "{scans:?}");
+        assert_eq!(shared.is_lake_only(), lake_only, "{scans:?}");
+    }
     admin
         .drop_partition(
             &path,

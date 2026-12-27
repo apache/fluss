@@ -22,7 +22,7 @@ use crate::planner::{plan_union_read, plan_with_context};
 use crate::{
     FlussLakeError, FlussLakeReadContext, FlussLakeReadPlan, FlussLakeReader, LakeSource, Result,
 };
-use fluss::client::FlussConnection;
+use fluss::client::{FlussAdmin, FlussConnection};
 use fluss::metadata::{RowType, SchemaInfo, TableInfo, TablePath};
 use fluss::predicate::{BoundPredicate, Predicate};
 use fluss::protocol::PbUnionReadContext;
@@ -109,6 +109,29 @@ impl FlussLakeTable {
         self.capture(Some(scope)).await
     }
 
+    /// Captures one boundary for several scans of this table, such as its uses in one query.
+    ///
+    /// It covers the partitions that at least one of the scans can match. If all scans are
+    /// lake-only, it has no log ranges.
+    pub async fn capture_read_context_for(
+        &self,
+        scans: &[FlussLakeScan],
+    ) -> Result<FlussLakeReadContext> {
+        let (admin, table_info) = self.load().await?;
+        let scopes = scans.iter().map(|scan| {
+            let bound = scan.bind(table_info.row_type())?;
+            Ok(partition_scope(&table_info, &bound))
+        });
+        // A scan without a scope can match all partitions.
+        let scopes = scopes.collect::<Result<Option<Vec<_>>>>()?;
+        let scope = scopes.and_then(|scopes| scopes.into_iter().reduce(Predicate::or));
+        if scans.iter().all(|scan| scan.lake_only) {
+            crate::boundary::freeze_lake_read_context(&admin, &table_info, scope.as_ref()).await
+        } else {
+            crate::boundary::freeze_read_context(&admin, &table_info, scope.as_ref()).await
+        }
+    }
+
     /// Resolves an engine-transmitted boundary without capturing new offsets or snapshots.
     /// A newer live schema is allowed: the schema named in the boundary is loaded.
     /// A table drop/recreate or incompatible source mapping fails the import. This
@@ -159,6 +182,11 @@ impl FlussLakeTable {
     }
 
     async fn capture(&self, scope: Option<&Predicate>) -> Result<FlussLakeReadContext> {
+        let (admin, table_info) = self.load().await?;
+        crate::boundary::freeze_read_context(&admin, &table_info, scope).await
+    }
+
+    async fn load(&self) -> Result<(Arc<FlussAdmin>, TableInfo)> {
         let admin = self
             .connection
             .get_admin()
@@ -168,7 +196,7 @@ impl FlussLakeTable {
             .await
             .map_err(|error| planning_client_error("get table metadata", error))?;
         validate_readable_table(&table_info)?;
-        crate::boundary::freeze_read_context(&admin, &table_info, scope).await
+        Ok((admin, table_info))
     }
 }
 
@@ -333,12 +361,7 @@ impl FlussLakeScan {
             .map_err(|error| planning_client_error("get table metadata", error))?;
         validate_readable_table(&table_info)?;
         let bound = self.bind(table_info.row_type())?;
-        let scope = crate::pruning::PartitionPruner::new(
-            table_info.row_type(),
-            &table_info.partition_keys,
-            &bound.filter,
-        )
-        .partition_scope();
+        let scope = partition_scope(&table_info, &bound);
         let context = if self.lake_only {
             crate::boundary::freeze_lake_read_context(&admin, &table_info, scope.as_ref()).await?
         } else {
@@ -524,6 +547,15 @@ pub(crate) fn resolve_lake_table_path(table_info: &TableInfo) -> Result<TablePat
     Ok(TablePath::new(database, table))
 }
 
+fn partition_scope(table_info: &TableInfo, bound: &BoundScan) -> Option<Predicate> {
+    crate::pruning::PartitionPruner::new(
+        table_info.row_type(),
+        &table_info.partition_keys,
+        &bound.filter,
+    )
+    .partition_scope()
+}
+
 pub(crate) fn validate_readable_table(table_info: &TableInfo) -> Result<()> {
     validate_supported_table(table_info)?;
     match table_info.table_config.is_datalake_enabled() {
@@ -565,6 +597,25 @@ pub(crate) fn validate_pk_union_merge_engine(table_info: &TableInfo) -> Result<(
         return Err(FlussLakeError::UnsupportedMergeEngine(format!(
             "UnionRead with table.merge-engine={engine} requires a FULL changelog"
         )));
+    }
+    Ok(())
+}
+
+/// Refuses formats that the log or KV snapshot readers don't support. Without this check, a table
+/// could be read until it has its first snapshot, or only while the snapshot has all its changes.
+pub(crate) fn validate_formats(info: &TableInfo) -> Result<()> {
+    let validate = |option: &str, readable: &str| match info.properties.get(option) {
+        Some(format) if !format.eq_ignore_ascii_case(readable) => {
+            Err(FlussLakeError::PlanningFailed(format!(
+                "table {} has {option}={format}, but only {readable} can be read",
+                info.table_path
+            )))
+        }
+        _ => Ok(()),
+    };
+    validate("table.log.format", "ARROW")?;
+    if info.has_primary_key() {
+        validate("table.kv.format", "COMPACTED")?;
     }
     Ok(())
 }

@@ -40,7 +40,7 @@ let scoped = table.capture_read_context_with_partition_scope(&col("region").ge("
 
 The explicit scope is a core `Predicate` over partition columns. Conditions are evaluated against partition values before offset queries. Safe STRING equalities also narrow the Admin listing; ranges and disjunctions are evaluated locally. The predicate must be exactly encodable by the existing Fluss predicate protocol. Unsupported expressions fail before capture rather than being rounded or silently dropped. The planner extracts safe string equalities from the query filter before capturing boundaries; the full predicate remains for exact evaluation.
 
-Lake planning must apply the same scope, including to lake-only expired partitions. An empty log-range list does not imply an empty lake selection. Scans sharing a scoped context must stay within it; use table-wide capture when sharing across different selections.
+Lake planning must apply the same scope, including to lake-only expired partitions. An empty log-range list does not imply an empty lake selection. Scans sharing a scoped context must stay within it; use table-wide capture or `capture_read_context_for(&scans)`, which covers the partitions of all given scans, when sharing across different selections.
 
 Capture rechecks partition IDs after offset queries and excludes confirmed removed or replaced partitions. Lookup failures are suppressed only when the original ID is confirmed absent. A failed recheck does not prove deletion. Capture also rechecks the table identity. This fixes the observed bucket set without claiming atomicity across metadata calls.
 
@@ -85,7 +85,7 @@ Without a baseline, retained PK changes cannot recover keys whose last update ha
 
 Call `validate_available()` for required ranges after safe pruning. It detects a baseline seam already below the captured retention boundary; execution must also detect later retention or truncation. Missing required data fails the attempt rather than advancing offsets or substituting a newer snapshot. Engines discard partial results before retrying; a fresh context may observe different data and is not guaranteed to recover missing history.
 
-KV capture queries metadata only and does not require the `kv-snapshot` feature or RocksDB. The context holds no lease. With the `fluss-lake/kv-snapshot` feature, the worker opens the specified COMPACTED KV snapshot using the core reader and checks its log seam before merging the bounded tail. If the snapshot has expired, the attempt fails. Engines that need to protect queued tasks must hold a core snapshot lease until download completes. Snapshot leases do not protect the log tail.
+KV capture queries metadata only and does not require the `kv-snapshot` feature or RocksDB. The context holds no lease. With the `fluss-lake/kv-snapshot` feature, the worker opens the specified COMPACTED KV snapshot using the core reader and checks its log seam before merging the bounded tail. If the snapshot has expired, the attempt fails. Engines whose tasks wait for each other should call `FlussLakeReader::lease_kv_snapshots` after planning. Engines that read the tasks more than once in a query use a `fork` of that reader for each read. Snapshot leases do not protect the log tail.
 
 ## Follow-ups
 

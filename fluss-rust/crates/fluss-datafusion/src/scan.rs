@@ -17,9 +17,11 @@
 //! Physical plan of a Fluss table scan.
 
 use crate::external;
+use crate::memory::PoolBudget;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Statistics, stats::Precision};
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::Expr;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
@@ -32,14 +34,15 @@ use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties,
 };
 use fluss::metadata::TablePath;
-use fluss_lake::{FlussLakeReadPlan, FlussLakeReadSplit, FlussLakeReader};
+use fluss_lake::{FlussLakeError, FlussLakeReadPlan, FlussLakeReadSplit, FlussLakeReader};
 use futures::TryStreamExt;
 use std::cmp::Reverse;
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
-/// Reads the splits of a planned scan.
-#[derive(Debug)]
+/// Reads the splits of a planned scan. Running it again reads the same rows, or fails if Fluss no
+/// longer keeps them.
+#[derive(Clone, Debug)]
 pub(crate) struct FlussScanExec {
     table_path: TablePath,
     filters: Vec<Expr>,
@@ -57,9 +60,11 @@ impl FlussScanExec {
         plan: &FlussLakeReadPlan,
         target_partitions: usize,
     ) -> Self {
-        let partitions = assign_splits(plan.splits(), target_partitions, |split| {
-            split.estimated_rows().unwrap_or_default()
-        });
+        let partitions = assign_splits(
+            plan.splits(),
+            target_partitions,
+            FlussLakeReadSplit::estimated_rows,
+        );
         // Not declared as hash partitioned by the bucket key: DataFusion would join the buckets
         // with rows placed by its own hash function.
         let properties = PlanProperties::new(
@@ -82,8 +87,12 @@ impl FlussScanExec {
 fn assign_splits<T: Clone>(
     splits: &[T],
     target_partitions: usize,
-    rows: impl Fn(&T) -> usize,
+    estimated_rows: impl Fn(&T) -> Option<usize>,
 ) -> Vec<Vec<T>> {
+    let known: Vec<_> = splits.iter().filter_map(&estimated_rows).collect();
+    let average = known.iter().sum::<usize>() / known.len().max(1);
+    // KV snapshots have no row count. Zero rows would put all of them into one partition.
+    let rows = |split: &T| estimated_rows(split).unwrap_or(average).max(1);
     let mut splits = splits.to_vec();
     splits.sort_by_key(|split| Reverse(rows(split)));
     let mut partitions = vec![(0, Vec::new()); target_partitions.min(splits.len()).max(1)];
@@ -153,12 +162,33 @@ impl ExecutionPlan for FlussScanExec {
         self.replace_children(children, options)
     }
 
-    fn execute(&self, partition: usize, _: Arc<TaskContext>) -> Result<SendableRecordBatchStream> {
+    /// Recursive queries call this before every step. Each step needs its own share of the lease,
+    /// because a read gives it up at the end.
+    fn reset_state(self: Arc<Self>) -> Result<Arc<dyn ExecutionPlan>> {
+        let mut scan = Arc::unwrap_or_clone(self);
+        scan.reader = scan.reader.fork();
+        Ok(Arc::new(scan))
+    }
+
+    fn execute(
+        &self,
+        partition: usize,
+        context: Arc<TaskContext>,
+    ) -> Result<SendableRecordBatchStream> {
+        let reservation = MemoryConsumer::new(format!("{}[{partition}]", self.name()))
+            .register(context.memory_pool());
         let batches = self
             .reader
+            .clone()
+            .with_memory_budget(Arc::new(PoolBudget(reservation)))
             .read_splits(&self.partitions[partition])
             .map_err(external)?
-            .map_err(external);
+            .map_err(|error| match error {
+                FlussLakeError::MemoryLimitExceeded(message) => {
+                    DataFusionError::ResourcesExhausted(message)
+                }
+                error => external(error),
+            });
         Ok(Box::pin(RecordBatchStreamAdapter::new(
             self.schema(),
             batches,
@@ -194,10 +224,21 @@ mod tests {
 
     #[test]
     fn splits_are_balanced_by_rows() {
-        let assign = |splits: &[usize], target| assign_splits(splits, target, |rows| *rows);
+        let assign = |splits: &[usize], target| assign_splits(splits, target, |rows| Some(*rows));
         assert_eq!(assign(&[2, 90, 3, 100], 2), [vec![100], vec![90, 3, 2]]);
         assert_eq!(assign(&[1, 2], 8), [vec![2], vec![1]]);
         // DataFusion needs a partition to run even if there is nothing to read.
         assert_eq!(assign(&[], 8), [[0_usize; 0]]);
+    }
+
+    #[test]
+    fn splits_without_a_row_count_are_spread() {
+        let assign = |splits: &[Option<usize>]| assign_splits(splits, 2, |rows| *rows);
+        assert_eq!(assign(&[None; 4]), [[None; 2]; 2]);
+        // They count as the average of 20 rows.
+        assert_eq!(
+            assign(&[Some(30), None, Some(10), None]),
+            [vec![Some(30), Some(10)], vec![None, None]]
+        );
     }
 }

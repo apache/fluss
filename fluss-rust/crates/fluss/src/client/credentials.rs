@@ -107,7 +107,7 @@ fn convert_hadoop_key_to_opendal(hadoop_key: &str) -> Option<(String, bool)> {
     match hadoop_key {
         // S3 specific configurations
         "fs.s3a.endpoint" => Some(("endpoint".to_string(), false)),
-        "fs.s3a.endpoint.region" => Some(("region".to_string(), false)),
+        "fs.s3a.region" => Some(("region".to_string(), false)),
         "fs.s3a.path.style.access" => Some(("enable_virtual_host_style".to_string(), true)),
         "fs.s3a.connection.ssl.enabled" => None,
         // OSS specific configurations
@@ -143,7 +143,9 @@ fn build_remote_fs_props(
     );
 
     if let Some(token) = &credentials.security_token {
+        // OpenDAL calls it `security_token` for OSS and `session_token` for S3.
         props.insert("security_token".to_string(), token.clone());
+        props.insert("session_token".to_string(), token.clone());
     }
 
     for (key, value) in addition_infos {
@@ -591,5 +593,32 @@ mod tests {
             props.get("enable_virtual_host_style"),
             Some(&"false".to_string())
         );
+    }
+
+    #[cfg(feature = "storage-s3")]
+    #[test]
+    fn build_remote_fs_props_sets_s3_config() {
+        use opendal::Configurator;
+
+        let credentials = Credentials {
+            access_key_id: "ak".to_string(),
+            access_key_secret: "sk".to_string(),
+            security_token: Some("token".to_string()),
+        };
+        let addition_infos = HashMap::from([
+            ("fs.s3a.region".to_string(), "eu-west-1".to_string()),
+            ("fs.s3a.endpoint".to_string(), "http://s3:9000".to_string()),
+            ("fs.s3a.path.style.access".to_string(), "false".to_string()),
+        ]);
+
+        let props = build_remote_fs_props(&credentials, &addition_infos);
+        // OpenDAL ignores names it doesn't know, so check the config instead of the names.
+        let config = opendal::services::S3Config::from_iter(props).unwrap();
+        assert_eq!(config.access_key_id.as_deref(), Some("ak"));
+        assert_eq!(config.secret_access_key.as_deref(), Some("sk"));
+        assert_eq!(config.session_token.as_deref(), Some("token"));
+        assert_eq!(config.region.as_deref(), Some("eu-west-1"));
+        assert_eq!(config.endpoint.as_deref(), Some("http://s3:9000"));
+        assert!(config.enable_virtual_host_style);
     }
 }

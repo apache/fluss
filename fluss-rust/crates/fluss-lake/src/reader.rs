@@ -19,6 +19,7 @@
 
 use crate::executor::{ReadResources, execute_split};
 use crate::{FlussLakeError, FlussLakeReadSplit, FlussLakeScan, RecordBatchStream, Result};
+use fluss::metadata::TableBucket;
 use futures::StreamExt;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -62,6 +63,75 @@ impl FlussLakeReader {
     pub fn with_memory_budget(mut self, budget: Arc<dyn fluss::client::ReadMemoryBudget>) -> Self {
         self.memory_budget = Some(budget);
         self
+    }
+
+    /// A reader that can read the tasks once more in the same query. Unlike a clone, it has its
+    /// own share of the leases that this reader holds.
+    pub fn fork(&self) -> Self {
+        Self {
+            resources: Arc::new(self.resources.fork()),
+            ..self.clone()
+        }
+    }
+
+    /// Keeps the KV snapshots of these tasks on the server until the tasks are read or the reader
+    /// is dropped. Without this, a snapshot can expire while its task waits for others. The first
+    /// stream of a task takes over its lease. Use a [`Self::fork`] for each read if the tasks are
+    /// read more than once.
+    pub async fn lease_kv_snapshots(&self, splits: &[FlussLakeReadSplit]) -> Result<()> {
+        self.lease(splits.iter().filter_map(|split| {
+            let task = split.descriptor();
+            Some((task.table_bucket().clone(), task.kv_snapshot_id()?))
+        }))
+        .await
+    }
+
+    pub(crate) async fn lease(
+        &self,
+        snapshots: impl Iterator<Item = (TableBucket, i64)> + Send,
+    ) -> Result<()> {
+        #[cfg(feature = "kv-snapshot")]
+        {
+            use crate::error::execution_client_error;
+            use fluss::metadata::{KvSnapshotLeaseForBucket, KvSnapshotLeaseForTable};
+            let buckets: Vec<_> = snapshots.collect();
+            if !buckets.is_empty() {
+                let entries = buckets
+                    .iter()
+                    .map(|(b, id)| KvSnapshotLeaseForBucket {
+                        partition_id: b.partition_id(),
+                        bucket_id: b.bucket_id(),
+                        snapshot_id: *id,
+                    })
+                    .collect();
+                let admin = self
+                    .scan
+                    .connection()
+                    .get_admin()
+                    .map_err(|e| execution_client_error("open lease admin", e))?;
+                let guard = Arc::new(
+                    fluss::client::KvSnapshotReadLease::acquire(
+                        admin,
+                        KvSnapshotLeaseForTable {
+                            table_id: buckets[0].0.table_id(),
+                            bucket_snapshots: entries,
+                        },
+                    )
+                    .await
+                    .map_err(|e| execution_client_error("protect queued KV snapshots", e))?,
+                );
+                self.resources
+                    .queued_kv
+                    .lock()
+                    .unwrap()
+                    .extend(buckets.into_iter().map(|(b, _)| (b, guard.clone())));
+            }
+        }
+        #[cfg(not(feature = "kv-snapshot"))]
+        if snapshots.count() > 0 {
+            return Err(crate::executor::kv_snapshot_feature_missing());
+        }
+        Ok(())
     }
 
     /// Read a frozen local task, which may be cloned from a plan.

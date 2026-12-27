@@ -42,6 +42,7 @@ pub(crate) async fn freeze_read_context(
     table_info: &TableInfo,
     partition_scope: Option<&Predicate>,
 ) -> Result<FlussLakeReadContext> {
+    crate::table::validate_formats(table_info)?;
     let scope = PartitionScope::bind(
         partition_scope,
         table_info.row_type(),

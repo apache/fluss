@@ -1325,7 +1325,7 @@ impl TableConfig {
             .get("table.kv.format")
             .map(String::as_str)
             .unwrap_or(DEFAULT_KV_FORMAT);
-        kv_format.parse().map_err(Into::into)
+        KvFormat::parse(kv_format)
     }
 
     /// Returns the KV-format version of the table, defaulting to `1` when the
@@ -1890,6 +1890,16 @@ mod tests {
         )]));
 
         assert!(config.get_merge_engine_type().is_err());
+    }
+
+    #[test]
+    fn table_config_ignores_the_case_of_formats() {
+        let config = TableConfig::from_properties(HashMap::from([
+            ("table.kv.format".to_string(), "compacted".to_string()),
+            ("table.log.format".to_string(), "arrow".to_string()),
+        ]));
+        assert_eq!(config.get_kv_format().unwrap(), KvFormat::COMPACTED);
+        assert_eq!(config.get_log_format().unwrap(), LogFormat::ARROW);
     }
 
     #[test]

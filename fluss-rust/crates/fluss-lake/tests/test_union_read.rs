@@ -706,6 +706,13 @@ async fn pk_lake_and_sparse_tail_filter_the_reconciled_rows() {
         .expect("PK read did not finish after consuming the final empty batch")
         .unwrap();
     assert_eq!(sorted_ids(&batches), [3, 4]);
+
+    // A lake-only scan can share the boundary and ignores the changes after the seam.
+    let scan = scan.with_lake_only(true);
+    let plan = scan.plan_with_context(&context).await.unwrap();
+    let rows = scan.new_reader().read_splits(plan.splits()).unwrap();
+    let batches = rows.try_collect::<Vec<_>>().await.unwrap();
+    assert_eq!(sorted_ids(&batches), [1, 2, 4]);
     admin.drop_table(&path, false).await.unwrap();
 }
 

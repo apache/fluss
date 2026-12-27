@@ -306,7 +306,7 @@ impl FlussAdmin {
         Ok(info)
     }
 
-    async fn fetch_table_info(&self, table_path: &TablePath) -> Result<TableInfo> {
+    pub(crate) async fn fetch_table_info(&self, table_path: &TablePath) -> Result<TableInfo> {
         let response = self
             .tablet_gateway
             .request(GetTableRequest::new(table_path))
