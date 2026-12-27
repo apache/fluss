@@ -451,8 +451,10 @@ public class FlussSourceBuilder<OUT> {
                         : tableInfo.getRowType();
 
         // union read (lake historical + Fluss) only applies to full startup mode, like the SQL
-        // connector; other startup modes read Fluss only.
-        boolean lakeEnabled = tableInfo.getTableConfig().isDataLakeEnabled();
+        // connector; other startup modes and streaming reads with deletion vectors read Fluss only.
+        boolean lakeEnabled =
+                tableInfo.getTableConfig().isDataLakeEnabled()
+                        && (isBatch || !tableInfo.getTableConfig().isDeletionVectorsEnabled());
         boolean fullStartup = offsetsInitializer instanceof SnapshotOffsetsInitializer;
 
         // Explicit stopping offsets support:

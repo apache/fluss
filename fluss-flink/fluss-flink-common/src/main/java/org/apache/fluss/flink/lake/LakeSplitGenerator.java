@@ -20,7 +20,10 @@ package org.apache.fluss.flink.lake;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
 import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplitPlanner;
 import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
@@ -34,6 +37,7 @@ import org.apache.fluss.utils.ExceptionUtils;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -82,6 +86,9 @@ public class LakeSplitGenerator {
      * Return A list of hybrid lake snapshot {@link LakeSnapshotSplit}, {@link
      * LakeSnapshotAndFlussLogSplit} and the corresponding Fluss {@link LogSplit} based on the lake
      * snapshot. Return null if no lake snapshot exists.
+     *
+     * <p>For a table with deletion vectors, return {@link DeletionVectorAwareSourceSplit}s, and
+     * {@link LakeSnapshotSplit}s for the partitions that are only in the lake.
      */
     @Nullable
     public List<SourceSplitBase> generateHybridLakeFlussSplits() throws Exception {
@@ -96,15 +103,14 @@ public class LakeSplitGenerator {
             throw exception;
         }
 
+        if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
+            return generateDeletionVectorAwareSplits(lakeSnapshotInfo);
+        }
+
         boolean isLogTable = !tableInfo.hasPrimaryKey();
         boolean isPartitioned = tableInfo.isPartitioned();
 
-        Map<String, Map<Integer, List<LakeSplit>>> lakeSplits =
-                groupLakeSplits(
-                        lakeSource
-                                .createPlanner(
-                                        (LakeSource.PlannerContext) lakeSnapshotInfo::getSnapshotId)
-                                .plan());
+        Map<String, Map<Integer, List<LakeSplit>>> lakeSplits = planLakeSplits(lakeSnapshotInfo);
 
         Map<TableBucket, Long> tableBucketsOffset = lakeSnapshotInfo.getTableBucketsOffset();
         if (isPartitioned) {
@@ -118,6 +124,55 @@ public class LakeSplitGenerator {
             return generateNoPartitionedTableSplit(
                     nonPartitionLakeSplits, isLogTable, tableBucketsOffset);
         }
+    }
+
+    private List<SourceSplitBase> generateDeletionVectorAwareSplits(LakeSnapshot lakeSnapshot)
+            throws IOException, InterruptedException {
+        List<SourceSplitBase> splits = new ArrayList<>();
+        List<TableBucket> tableBuckets = new ArrayList<>();
+        Map<Long, String> partitionNames = new HashMap<>();
+        if (tableInfo.isPartitioned()) {
+            Map<String, Map<Integer, List<LakeSplit>>> lakeSplits = planLakeSplits(lakeSnapshot);
+            for (PartitionInfo partition : listPartitionSupplier.get()) {
+                lakeSplits.remove(partition.getPartitionName());
+                partitionNames.put(partition.getPartitionId(), partition.getPartitionName());
+                tableBuckets.addAll(
+                        getTableBuckets(partition.getPartitionId(), partition.getBucketCount()));
+            }
+            // the rest are only in the lake, so no leader has deletion vectors for them
+            long lakeSplitPartitionId = -1L;
+            for (Map.Entry<String, Map<Integer, List<LakeSplit>>> entry : lakeSplits.entrySet()) {
+                splits.addAll(
+                        toLakeSnapshotSplits(
+                                entry.getValue(), entry.getKey(), lakeSplitPartitionId--));
+            }
+        } else {
+            tableBuckets.addAll(getTableBuckets(null, bucketCount));
+        }
+
+        DeletionVectorAwareSplitPlanner planner =
+                new DeletionVectorAwareSplitPlanner(
+                        flussAdmin, tableInfo.getTablePath(), lakeSource);
+        int splitIndex = 0;
+        for (DeletionVectorAwareSplit split : planner.plan(tableBuckets, partitionNames)) {
+            String partitionName = partitionNames.get(split.getTableBucket().getPartitionId());
+            splits.add(new DeletionVectorAwareSourceSplit(split, partitionName, splitIndex++, 0));
+        }
+        return splits;
+    }
+
+    private List<TableBucket> getTableBuckets(@Nullable Long partitionId, int bucketCount) {
+        return IntStream.range(0, bucketCount)
+                .mapToObj(bucket -> new TableBucket(tableInfo.getTableId(), partitionId, bucket))
+                .collect(Collectors.toList());
+    }
+
+    private Map<String, Map<Integer, List<LakeSplit>>> planLakeSplits(LakeSnapshot lakeSnapshot)
+            throws IOException {
+        return groupLakeSplits(
+                lakeSource
+                        .createPlanner((LakeSource.PlannerContext) lakeSnapshot::getSnapshotId)
+                        .plan());
     }
 
     private Map<String, Map<Integer, List<LakeSplit>>> groupLakeSplits(List<LakeSplit> lakeSplits) {

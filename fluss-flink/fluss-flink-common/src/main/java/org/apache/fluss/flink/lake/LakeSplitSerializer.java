@@ -17,6 +17,10 @@
 
 package org.apache.fluss.flink.lake;
 
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLakeSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplit;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.source.split.LogSplit;
@@ -33,8 +37,11 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
+import static org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit.DELETION_VECTOR_AWARE_SPLIT_KIND;
 import static org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit.LAKE_SNAPSHOT_FLUSS_LOG_SPLIT_KIND;
 import static org.apache.fluss.flink.lake.split.LakeSnapshotSplit.LAKE_SNAPSHOT_SPLIT_KIND;
 
@@ -57,9 +64,7 @@ public class LakeSplitSerializer {
         if (split instanceof LakeSnapshotSplit) {
             LakeSnapshotSplit lakeSplit = (LakeSnapshotSplit) split;
             out.writeInt(lakeSplit.getSplitIndex());
-            byte[] serializeBytes = sourceSplitSerializer.serialize(lakeSplit.getLakeSplit());
-            out.writeInt(serializeBytes.length);
-            out.write(serializeBytes);
+            writeBytes(out, sourceSplitSerializer.serialize(lakeSplit.getLakeSplit()));
             out.writeLong(lakeSplit.getRecordsToSkip());
         } else if (split instanceof LakeSnapshotAndFlussLogSplit) {
             // writing file store source split
@@ -73,9 +78,7 @@ public class LakeSplitSerializer {
                 out.writeBoolean(true);
                 out.writeInt(lakeSplits.size());
                 for (LakeSplit lakeSplit : lakeSplits) {
-                    byte[] serializeBytes = sourceSplitSerializer.serialize(lakeSplit);
-                    out.writeInt(serializeBytes.length);
-                    out.write(serializeBytes);
+                    writeBytes(out, sourceSplitSerializer.serialize(lakeSplit));
                 }
             }
             // writing starting/stopping offset
@@ -87,6 +90,11 @@ public class LakeSplitSerializer {
             out.writeLong(lakeSnapshotAndFlussLogSplit.getRecordsToSkip());
             out.writeInt(lakeSnapshotAndFlussLogSplit.getCurrentLakeSplitIndex());
             out.writeBoolean(lakeSnapshotAndFlussLogSplit.isLakeSplitFinished());
+        } else if (split instanceof DeletionVectorAwareSourceSplit) {
+            DeletionVectorAwareSourceSplit sourceSplit = (DeletionVectorAwareSourceSplit) split;
+            out.writeInt(sourceSplit.getSplitIndex());
+            out.writeLong(sourceSplit.getRecordsToSkip());
+            serializeDeletionVectorAwareSplit(out, sourceSplit.getSplit());
         } else {
             throw new UnsupportedOperationException(
                     "Unsupported split type: " + split.getClass().getName());
@@ -114,9 +122,7 @@ public class LakeSplitSerializer {
         int version = input.readInt();
         if (splitKind == LAKE_SNAPSHOT_SPLIT_KIND) {
             int splitIndex = input.readInt();
-            byte[] serializeBytes = new byte[input.readInt()];
-            input.readFully(serializeBytes);
-            LakeSplit lakeSplit = sourceSplitSerializer.deserialize(version, serializeBytes);
+            LakeSplit lakeSplit = sourceSplitSerializer.deserialize(version, readBytes(input));
             long recordsToSkip = readRecordsToSkip ? input.readLong() : 0;
             return new LakeSnapshotSplit(
                     tableBucket, partition, lakeSplit, splitIndex, recordsToSkip);
@@ -126,9 +132,7 @@ public class LakeSplitSerializer {
                 int lakeSplitSize = input.readInt();
                 lakeSplits = new ArrayList<>(lakeSplitSize);
                 for (int i = 0; i < lakeSplitSize; i++) {
-                    byte[] serializeBytes = new byte[input.readInt()];
-                    input.readFully(serializeBytes);
-                    lakeSplits.add(sourceSplitSerializer.deserialize(version, serializeBytes));
+                    lakeSplits.add(sourceSplitSerializer.deserialize(version, readBytes(input)));
                 }
             }
             long startingOffset = input.readLong();
@@ -145,8 +149,71 @@ public class LakeSplitSerializer {
                     recordsToSkip,
                     splitIndex,
                     isLakeSplitFinished);
+        } else if (splitKind == DELETION_VECTOR_AWARE_SPLIT_KIND) {
+            int splitIndex = input.readInt();
+            long recordsToSkip = input.readLong();
+            return new DeletionVectorAwareSourceSplit(
+                    deserializeDeletionVectorAwareSplit(version, tableBucket, input),
+                    partition,
+                    splitIndex,
+                    recordsToSkip);
         } else {
             throw new UnsupportedOperationException("Unsupported split kind: " + splitKind);
         }
+    }
+
+    private void serializeDeletionVectorAwareSplit(
+            DataOutputSerializer out, DeletionVectorAwareSplit split) throws IOException {
+        if (split instanceof DeletionVectorAwareLakeSplit) {
+            out.writeBoolean(true);
+            DeletionVectorAwareLakeSplit lakeSplit = (DeletionVectorAwareLakeSplit) split;
+            writeBytes(out, sourceSplitSerializer.serialize(lakeSplit.getLakeSplit()));
+            Map<String, byte[]> deletionVectors = lakeSplit.getDeletionVectors();
+            out.writeInt(deletionVectors.size());
+            for (Map.Entry<String, byte[]> deletionVector : deletionVectors.entrySet()) {
+                out.writeUTF(deletionVector.getKey());
+                writeBytes(out, deletionVector.getValue());
+            }
+        } else {
+            out.writeBoolean(false);
+            DeletionVectorAwareLogSplit logSplit = (DeletionVectorAwareLogSplit) split;
+            out.writeLong(logSplit.getStartOffset());
+            out.writeLong(logSplit.getEndOffset());
+            byte[] deletionVector = logSplit.getDeletionVector();
+            out.writeBoolean(deletionVector != null);
+            if (deletionVector != null) {
+                writeBytes(out, deletionVector);
+            }
+        }
+    }
+
+    private DeletionVectorAwareSplit deserializeDeletionVectorAwareSplit(
+            int lakeSplitVersion, TableBucket tableBucket, DataInputDeserializer input)
+            throws IOException {
+        if (input.readBoolean()) {
+            LakeSplit lakeSplit =
+                    sourceSplitSerializer.deserialize(lakeSplitVersion, readBytes(input));
+            int deletionVectorCount = input.readInt();
+            Map<String, byte[]> deletionVectors = new HashMap<>();
+            for (int i = 0; i < deletionVectorCount; i++) {
+                deletionVectors.put(input.readUTF(), readBytes(input));
+            }
+            return new DeletionVectorAwareLakeSplit(tableBucket, lakeSplit, deletionVectors);
+        }
+        long startOffset = input.readLong();
+        long endOffset = input.readLong();
+        byte[] deletionVector = input.readBoolean() ? readBytes(input) : null;
+        return new DeletionVectorAwareLogSplit(tableBucket, startOffset, endOffset, deletionVector);
+    }
+
+    private static void writeBytes(DataOutputSerializer out, byte[] bytes) throws IOException {
+        out.writeInt(bytes.length);
+        out.write(bytes);
+    }
+
+    private static byte[] readBytes(DataInputDeserializer input) throws IOException {
+        byte[] bytes = new byte[input.readInt()];
+        input.readFully(bytes);
+        return bytes;
     }
 }

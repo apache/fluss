@@ -24,12 +24,12 @@ import java.io.DataOutputStream;
 import java.io.IOException;
 
 /** Test utilities for deletion vectors. */
-class DeletionVectorTestUtils {
+public class DeletionVectorTestUtils {
 
     private DeletionVectorTestUtils() {}
 
     /** Returns a serialized bitmap of the values. */
-    static byte[] bitmap(long... values) throws IOException {
+    public static byte[] bitmap(long... values) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         Roaring64Bitmap.bitmapOf(values).serialize(new DataOutputStream(out));
         return out.toByteArray();

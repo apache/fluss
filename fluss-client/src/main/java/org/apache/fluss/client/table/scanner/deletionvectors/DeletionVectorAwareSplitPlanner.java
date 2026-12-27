@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.scanner.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.exception.RetriableException;
@@ -63,6 +64,8 @@ public final class DeletionVectorAwareSplitPlanner {
 
     private static final int MAX_CONCURRENT_REQUESTS = 8;
 
+    private static final Duration DEFAULT_FETCH_TIMEOUT = Duration.ofMinutes(2);
+
     private final Admin admin;
     private final TablePath tablePath;
     private final LakeSource<LakeSplit> lakeSource;
@@ -73,10 +76,20 @@ public final class DeletionVectorAwareSplitPlanner {
      * Creates a planner.
      *
      * @param lakeSource the lake source of the table, with the filters of the read already applied
+     */
+    public DeletionVectorAwareSplitPlanner(
+            Admin admin, TablePath tablePath, LakeSource<LakeSplit> lakeSource) {
+        this(admin, tablePath, lakeSource, DEFAULT_FETCH_TIMEOUT);
+    }
+
+    /**
+     * Creates a planner with a fetch timeout.
+     *
      * @param fetchTimeout how long to fetch the deletion vectors, including the retries of buckets
      *     whose leader is not ready or has moved
      */
-    public DeletionVectorAwareSplitPlanner(
+    @VisibleForTesting
+    DeletionVectorAwareSplitPlanner(
             Admin admin,
             TablePath tablePath,
             LakeSource<LakeSplit> lakeSource,

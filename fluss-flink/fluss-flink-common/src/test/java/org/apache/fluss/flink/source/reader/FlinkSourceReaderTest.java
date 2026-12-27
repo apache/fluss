@@ -20,6 +20,7 @@ package org.apache.fluss.flink.source.reader;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
 import org.apache.fluss.client.table.scanner.log.OffsetCommitCallback;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
@@ -27,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.lake.state.LakeSnapshotAndFlussLogSplitState;
@@ -71,6 +73,7 @@ import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.synchronization.FutureCompletingBlockingQueue;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderContext;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderOutput;
+import org.apache.flink.core.io.InputStatus;
 import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.testutils.MetricListener;
 import org.apache.flink.runtime.metrics.MetricNames;
@@ -94,6 +97,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.flink.tiering.source.DeletionVectorTestUtils.bitmap;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -602,6 +606,68 @@ class FlinkSourceReaderTest extends FlinkTestBase {
             assertThat(restoredCheckpointSplit.getRecordsToSkip()).isEqualTo(1L);
             assertThat(restoredCheckpointSplit.getCurrentLakeSplitIndex()).isZero();
         }
+    }
+
+    @Test
+    void testResumeDeletionVectorAwareSplit() throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "resume_deletion_vector_aware");
+        TableDescriptor tableDescriptor =
+                TableDescriptor.builder()
+                        .schema(DEFAULT_PK_TABLE_SCHEMA)
+                        .distributedBy(1, "id")
+                        .build();
+        long tableId = createTable(tablePath, tableDescriptor);
+        upsert(tablePath, row(1, "old"));
+        upsert(tablePath, row(2, "live"));
+        long endOffset = upsert(tablePath, row(1, "new")).getLogEndOffset();
+        // the update of key 1 deletes the row at offset 0
+        SourceSplitBase split =
+                new DeletionVectorAwareSourceSplit(
+                        new DeletionVectorAwareLogSplit(
+                                new TableBucket(tableId, 0), 0L, endOffset, bitmap(0L)),
+                        null,
+                        0,
+                        0);
+
+        List<SourceSplitBase> checkpoint;
+        try (TestingFlinkSourceReader<RowData> reader = createLakeReader(tablePath)) {
+            reader.addSplits(Collections.singletonList(split));
+            TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        reader.pollNext(output);
+                        assertThat(output.getEmittedRecords()).hasSize(1);
+                    });
+            checkpoint = reader.snapshotState(1L);
+            assertThat(readNamesToEnd(reader, output)).containsExactly("live", "new");
+        }
+        try (TestingFlinkSourceReader<RowData> restoredReader = createLakeReader(tablePath)) {
+            restoredReader.addSplits(checkpoint);
+            assertThat(readNamesToEnd(restoredReader, new TestingReaderOutput<>()))
+                    .containsExactly("new");
+        }
+    }
+
+    private TestingFlinkSourceReader<RowData> createLakeReader(TablePath tablePath)
+            throws Exception {
+        return createReader(
+                clientConf,
+                tablePath,
+                DEFAULT_PK_TABLE_SCHEMA.getRowType(),
+                new TestingReaderContext(),
+                new TestingLakeSource());
+    }
+
+    private static List<String> readNamesToEnd(
+            FlinkSourceReader<RowData> reader, TestingReaderOutput<RowData> output) {
+        reader.notifyNoMoreSplits();
+        retry(
+                Duration.ofMinutes(1),
+                () -> assertThat(reader.pollNext(output)).isEqualTo(InputStatus.END_OF_INPUT));
+        return output.getEmittedRecords().stream()
+                .map(row -> row.getString(1).toString())
+                .collect(Collectors.toList());
     }
 
     @Test
