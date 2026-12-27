@@ -184,7 +184,7 @@ public class KvRecoverHelper {
         DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
         if (deletionVectorManager != null) {
             // the previous leader can have acknowledged changes above this high watermark
-            deletionVectorManager.advancePublishedEndOffset(logTablet.localLogEndOffset());
+            deletionVectorManager.setReadBarrierOffset(logTablet.localLogEndOffset());
             if (nextLogOffset > 0) {
                 // the changes before it wrote no pending deletes
                 deletionVectorManager.markNeedsRebuild();

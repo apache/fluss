@@ -235,6 +235,8 @@ class KvTabletDeletionVectorsTest {
                 .hasMessageContaining("reads must reach 3");
 
         log.updateHighWatermark(3);
+        // a retried write is committed, but not covered yet
+        assertThat(manager.canAcknowledge(3)).isFalse();
         flushAndWait(kv, 3);
         applyNextBatch(manager.pendingDeletes(), 3);
         assertThat(manager.getDeletionVectors(null).getLogDeletionVector().toArray())

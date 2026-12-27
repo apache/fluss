@@ -87,8 +87,13 @@ public final class DeletionVectorManager implements Closeable {
     @GuardedBy("this")
     private long lakeSnapshotId = -1;
 
-    // the furthest end offset made available to readers, set with the lock only
+    // the furthest end offset the deletion vectors have reached
+    @GuardedBy("this")
     private volatile long publishedEndOffset;
+
+    // the end of the log when this leader took over, which reads must reach
+    @GuardedBy("this")
+    private long readBarrierOffset;
 
     private volatile Runnable batchAppliedListener = () -> {};
 
@@ -201,7 +206,7 @@ public final class DeletionVectorManager implements Closeable {
                                 .or(rows));
         // last, since it moves on to the next batch
         pendingDeletes.apply(batch);
-        advancePublishedEndOffset(pendingDeletes.nextOffsetToApply());
+        publishedEndOffset = Math.max(publishedEndOffset, pendingDeletes.nextOffsetToApply());
     }
 
     /** Moves to the next lake snapshot and builds the deletion vectors again for it. */
@@ -218,9 +223,9 @@ public final class DeletionVectorManager implements Closeable {
         requestApplyCommittedDeletes();
     }
 
-    /** Refuses reads until they cover the changes before {@code endOffset}. */
-    public synchronized void advancePublishedEndOffset(long endOffset) {
-        publishedEndOffset = Math.max(publishedEndOffset, endOffset);
+    /** Refuses reads until they cover the changes before {@code readBarrierOffset}. */
+    public synchronized void setReadBarrierOffset(long readBarrierOffset) {
+        this.readBarrierOffset = readBarrierOffset;
     }
 
     /** Returns whether an acks=all write that ends at {@code requiredOffset} is in every read. */
@@ -268,12 +273,13 @@ public final class DeletionVectorManager implements Closeable {
                             tableBucket, lakeSnapshotId, requestedSnapshotId));
         }
         long appliedEndOffset = pendingDeletes.nextOffsetToApply();
-        if (appliedEndOffset < publishedEndOffset) {
+        long requiredEndOffset = Math.max(readBarrierOffset, publishedEndOffset);
+        if (appliedEndOffset < requiredEndOffset) {
             throw new DeletionVectorsNotReadyException(
                     String.format(
                             "The deletion vectors of bucket %s on lake snapshot %s are at offset %s,"
                                     + " but reads must reach %s.",
-                            tableBucket, lakeSnapshotId, appliedEndOffset, publishedEndOffset));
+                            tableBucket, lakeSnapshotId, appliedEndOffset, requiredEndOffset));
         }
         Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
         lakeDeletionVectors.forEach(

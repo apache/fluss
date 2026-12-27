@@ -34,6 +34,7 @@ import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.replica.delay.DelayedWrite.DelayedBucketStatus;
 import org.apache.fluss.server.replica.delay.DelayedWrite.DelayedWriteMetadata;
 import org.apache.fluss.server.zk.data.LeaderAndIsr;
+import org.apache.fluss.utils.types.Tuple2;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -53,6 +54,7 @@ import static org.apache.fluss.record.TestData.DATA1;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA_1_WITH_KEY_AND_VALUE;
+import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
@@ -141,6 +143,20 @@ final class DelayedWriteTest extends ReplicaTestBase {
         }
         assertThat(result.get(5, TimeUnit.SECONDS).get(0).getErrorCode())
                 .isEqualTo(Errors.NONE.code());
+
+        long logEndOffset = replica.getLocalLogEndOffset();
+        // everything is committed already, so a retry of the write only waits for the new leader
+        makeKvTableAsLeader(bucket, path, INITIAL_LEADER_EPOCH + 1, false);
+        waitUntil(
+                () -> replica.checkWriteAcknowledged(logEndOffset, -1).f0,
+                Duration.ofSeconds(10),
+                "new leader acknowledges a retried write");
+
+        // drops the KV, but the replica still counts as the leader
+        replica.delete();
+        assertThat(replica.isLeader()).isTrue();
+        assertThat(replica.checkWriteAcknowledged(logEndOffset, -1))
+                .isEqualTo(Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER));
     }
 
     @Test

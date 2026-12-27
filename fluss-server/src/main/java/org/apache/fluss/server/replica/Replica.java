@@ -446,12 +446,17 @@ public final class Replica {
             if (replicaAck.f1 != Errors.NONE || !replicaAck.f0) {
                 return replicaAck;
             }
-            KvTablet currentKv = kvTablet;
-            DeletionVectorManager deletionVectorManager =
-                    currentKv == null ? null : currentKv.getDeletionVectorManager();
-            if (deletionVectorManager != null
-                    && !deletionVectorManager.canAcknowledge(requiredOffset)) {
-                return Tuple2.of(false, Errors.NONE);
+            if (isKvTable()) {
+                KvTablet currentKv = kvTablet;
+                if (currentKv == null) {
+                    // dropped since the leader check
+                    return Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
+                }
+                DeletionVectorManager deletionVectorManager = currentKv.getDeletionVectorManager();
+                if (deletionVectorManager != null
+                        && !deletionVectorManager.canAcknowledge(requiredOffset)) {
+                    return Tuple2.of(false, Errors.NONE);
+                }
             }
         }
         if (kvWatermarks == null) {
@@ -1209,19 +1214,21 @@ public final class Replica {
                 autoIncIDRange = null;
             }
 
-            DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
-            if (deletionVectorManager != null) {
-                deletionVectorManager.setBatchAppliedListener(
-                        () ->
-                                delayedWriteManager.checkAndCompleteAsync(
-                                        new DelayedTableBucketKey(tableBucket)));
-            }
             kvWatermarks.publishRecoveryBoundary(restoreStartOffset);
             if (isHistoricalPartition()) {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
             recoverKvTablet(recoveryTableInfo, restoreStartOffset, rowCount, autoIncIDRange);
+            DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
+            if (deletionVectorManager != null) {
+                deletionVectorManager.setBatchAppliedListener(
+                        () ->
+                                delayedWriteManager.checkAndCompleteAsync(
+                                        new DelayedTableBucketKey(tableBucket)));
+                // a retried write is acknowledged even if the high watermark never advances again
+                deletionVectorManager.requestApplyCommittedDeletes();
+            }
         } catch (Exception e) {
             throw new KvStorageException(
                     String.format(
