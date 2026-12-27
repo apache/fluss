@@ -45,6 +45,8 @@ import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.utils.Preconditions.checkState;
+
 /**
  * Manages recovery offset determination for undo recovery in aggregation tables.
  *
@@ -432,6 +434,14 @@ public class RecoveryOffsetManager {
             registerCurrentOffsets();
         }
         ProducerOffsetsResult result = pollForOffsets();
+        checkState(
+                result.getTableOffsets().isEmpty() || result.getTableOffsets().containsKey(tableId),
+                "Producer ID '%s' has offsets for tables %s but not target table %s (ID %s). "
+                        + "Use a distinct sink.producer-id for each target table.",
+                producerId,
+                result.getTableOffsets().keySet(),
+                tablePath,
+                tableId);
         Map<TableBucket, Long> offsets = result.getTableOffsets().get(tableId);
         return offsets != null ? offsets : new HashMap<>();
     }

@@ -31,6 +31,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.RowType;
 
+import org.apache.flink.api.common.JobID;
 import org.apache.flink.api.common.state.ListState;
 import org.apache.flink.api.common.state.ListStateDescriptor;
 import org.apache.flink.runtime.state.StateInitializationContext;
@@ -312,9 +313,9 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
         resolvedProducerId =
                 configuredProducerId != null
                         ? configuredProducerId
-                        : RuntimeContextAdapter.getJobId(runtimeContext)
-                                + "-"
-                                + tableInfo.getTableId();
+                        : defaultProducerId(
+                                RuntimeContextAdapter.getJobId(runtimeContext),
+                                tableInfo.getTableId());
         LOG.info(
                 "Initializing UndoRecoveryOperator for table {} (subtask {}/{}, producerId={})",
                 tablePath,
@@ -371,6 +372,10 @@ public class UndoRecoveryOperator<IN> extends AbstractStreamOperator<IN>
                 "UndoRecoveryOperator initialized for subtask {} with {} bucket offsets",
                 subtaskIndex,
                 bucketOffsets.size());
+    }
+
+    static String defaultProducerId(JobID jobId, long tableId) {
+        return jobId + "-" + tableId;
     }
 
     /**

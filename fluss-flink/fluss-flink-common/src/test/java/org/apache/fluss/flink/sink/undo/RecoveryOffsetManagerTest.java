@@ -33,6 +33,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -350,6 +352,95 @@ public class RecoveryOffsetManagerTest {
         assertThat(decision.getRecoveryOffsets())
                 .as("the complete producer baseline must survive even when no Undo is needed")
                 .containsExactlyInAnyOrderEntriesOf(currentOffsets);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1})
+    void testProducerOffsetsForAnotherTableFailBeforeUndo(int subtaskIndex) {
+        Map<TableBucket, Long> currentOffsets =
+                Collections.singletonMap(new TableBucket(TABLE_ID, 0), 20L);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(currentOffsets);
+        admin.setPreRegisteredOffsets(
+                Collections.singletonMap(new TableBucket(TABLE_ID + 1, 0), 10L));
+        RecoveryOffsetManager manager =
+                createManager(admin, subtaskIndex, 2, createTableInfo(1, false));
+
+        assertThatThrownBy(() -> manager.determineRecoveryStrategy(null))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining(PRODUCER_ID)
+                .hasMessageContaining(TABLE_PATH.toString())
+                .hasMessageContaining("ID " + TABLE_ID)
+                .hasMessageContaining("distinct sink.producer-id");
+        assertThat(admin.wasRegisterCalled()).isEqualTo(subtaskIndex == 0);
+    }
+
+    @Test
+    void testProducerSnapshotContainingMultipleTablesRetainsCurrentTable() throws Exception {
+        TableBucket bucket = new TableBucket(TABLE_ID, 0);
+        Map<TableBucket, Long> currentOffsets = Collections.singletonMap(bucket, 20L);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(currentOffsets);
+        Map<TableBucket, Long> producerOffsets = new HashMap<>();
+        producerOffsets.put(bucket, 10L);
+        producerOffsets.put(new TableBucket(TABLE_ID + 1, 0), 15L);
+        admin.setPreRegisteredOffsets(producerOffsets);
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, false));
+
+        RecoveryOffsetManager.RecoveryDecision decision = manager.determineRecoveryStrategy(null);
+
+        assertThat(decision.getRecoveryOffsets())
+                .containsExactlyEntriesOf(Collections.singletonMap(bucket, 10L));
+        assertThat(decision.getUndoOffsets()).containsOnlyKeys(bucket);
+        assertThat(decision.getUndoOffsets().get(bucket).getCheckpointOffset()).isEqualTo(10L);
+    }
+
+    @Test
+    void testEmptyPartitionedProducerSnapshotIsAllowed() throws Exception {
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(Collections.emptyMap());
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, true));
+
+        RecoveryOffsetManager.RecoveryDecision decision = manager.determineRecoveryStrategy(null);
+
+        assertThat(decision.getStrategy())
+                .isEqualTo(RecoveryOffsetManager.RecoveryStrategy.FRESH_START);
+        assertThat(decision.getRecoveryOffsets()).isEmpty();
+        assertThat(decision.needsUndoRecovery()).isFalse();
+    }
+
+    @Test
+    void testEmptyProducerSnapshotUsesZeroForNewPartition() throws Exception {
+        TableBucket bucket = new TableBucket(TABLE_ID, 1L, 0);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(Collections.singletonMap(bucket, 20L));
+        admin.setPartitions(Collections.singletonList(createPartitionInfo(1L, "p1")));
+        admin.setPreRegisteredOffsets(Collections.emptyMap());
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, true));
+
+        RecoveryOffsetManager.RecoveryDecision decision = manager.determineRecoveryStrategy(null);
+
+        assertThat(decision.getRecoveryOffsets()).isEmpty();
+        assertThat(decision.getUndoOffsets()).containsOnlyKeys(bucket);
+        assertThat(decision.getUndoOffsets().get(bucket).getCheckpointOffset()).isZero();
+        assertThat(decision.getUndoOffsets().get(bucket).getLogEndOffset()).isEqualTo(20L);
+    }
+
+    @Test
+    void testCheckpointRecoveryDoesNotReadCollidingProducerOffsets() throws Exception {
+        TableBucket bucket = new TableBucket(TABLE_ID, 0);
+        RecoveryTestAdmin admin = new RecoveryTestAdmin(Collections.singletonMap(bucket, 20L));
+        admin.setPreRegisteredOffsets(
+                Collections.singletonMap(new TableBucket(TABLE_ID + 1, 0), 10L));
+        RecoveryOffsetManager manager = createManager(admin, 0, 1, createTableInfo(1, false));
+
+        RecoveryOffsetManager.RecoveryDecision decision =
+                manager.determineRecoveryStrategy(
+                        Collections.singletonList(
+                                WriterState.complete(
+                                        TABLE_ID, Collections.singletonMap(bucket, 15L))));
+
+        assertThat(decision.getRecoveryOffsets())
+                .containsExactlyEntriesOf(Collections.singletonMap(bucket, 15L));
+        assertThat(decision.getStrategy())
+                .isEqualTo(RecoveryOffsetManager.RecoveryStrategy.CHECKPOINT_RECOVERY);
+        assertThat(admin.wasRegisterCalled()).isFalse();
     }
 
     @Test
@@ -1056,6 +1147,9 @@ public class RecoveryOffsetManagerTest {
         public CompletableFuture<RegisterResult> registerProducerOffsets(
                 String producerId, Map<TableBucket, Long> offsets) {
             this.registerCalled = true;
+            if (preRegisteredOffsets != null) {
+                return CompletableFuture.completedFuture(RegisterResult.ALREADY_EXISTS);
+            }
             // Simulate atomic registration: use initialOffsetsForRegistration if set
             if (initialOffsetsForRegistration != null) {
                 this.registeredOffsets = new HashMap<>(initialOffsetsForRegistration);
@@ -1067,7 +1161,7 @@ public class RecoveryOffsetManagerTest {
 
         @Override
         public CompletableFuture<ProducerOffsetsResult> getProducerOffsets(String producerId) {
-            // Return pre-registered offsets if set (simulates non-Task0 polling)
+            // Return an existing snapshot if set; registration must not overwrite it.
             // Otherwise return offsets registered by this admin
             Map<TableBucket, Long> offsets =
                     preRegisteredOffsets != null ? preRegisteredOffsets : registeredOffsets;
@@ -1075,7 +1169,10 @@ public class RecoveryOffsetManagerTest {
                 offsets = new HashMap<>();
             }
             Map<Long, Map<TableBucket, Long>> byTable = new HashMap<>();
-            byTable.put(TABLE_ID, offsets);
+            offsets.forEach(
+                    (bucket, offset) ->
+                            byTable.computeIfAbsent(bucket.getTableId(), ignored -> new HashMap<>())
+                                    .put(bucket, offset));
             long farFutureExpiration = System.currentTimeMillis() + 3600_000L;
             return CompletableFuture.completedFuture(
                     new ProducerOffsetsResult(producerId, byTable, farFutureExpiration));
