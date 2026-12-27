@@ -42,11 +42,10 @@ use arrow_schema::extension::{EXTENSION_TYPE_METADATA_KEY, EXTENSION_TYPE_NAME_K
 use arrow_schema::{DataType as ArrowDataType, Field};
 use byteorder::WriteBytesExt;
 use byteorder::{ByteOrder, LittleEndian};
-use crc32c::crc32c;
 use std::{
     cell::Cell,
     collections::HashMap,
-    io::{Cursor, Write},
+    io::Cursor,
     sync::{Arc, OnceLock},
 };
 
@@ -95,6 +94,10 @@ pub(crate) struct MemoryLogRecordsArrowBuilder {
     statistics: Option<(RowType, Vec<usize>)>,
     /// Per-schema estimate of the serialized statistics size.
     estimated_statistics_size: usize,
+    /// Finishing the Arrow column builders consumes their rows. Retries must reuse these bytes.
+    built_records: Option<Bytes>,
+    /// Coalesce writer state changes until the next send.
+    header_dirty: bool,
 }
 
 /// Table-level configuration for building Arrow log batches, shared by
@@ -363,6 +366,8 @@ impl MemoryLogRecordsArrowBuilder {
             estimated_compression_ratio,
             statistics,
             estimated_statistics_size,
+            built_records: None,
+            header_dirty: false,
         })
     }
 
@@ -375,6 +380,12 @@ impl MemoryLogRecordsArrowBuilder {
     }
 
     pub fn append(&mut self, record: &WriteRecord) -> Result<bool> {
+        if self.is_closed {
+            return Err(Error::UnexpectedError {
+                message: "Cannot append to a closed Arrow log batch".to_string(),
+                source: None,
+            });
+        }
         match &record.record() {
             Record::Log(log_write_record) => match log_write_record {
                 LogWriteRecord::InternalRow(row) => {
@@ -441,18 +452,34 @@ impl MemoryLogRecordsArrowBuilder {
         self.is_closed
     }
 
+    /// Stop appends at drain time. The sender builds the batch when preparing
+    /// the request so it can report encoding failures to the pending writes.
     pub fn close(&mut self) {
         self.is_closed = true;
     }
 
+    #[cfg(test)]
     pub fn build(&mut self) -> Result<Vec<u8>> {
-        // The header and CRC offsets below assume the V0/V1 layout without V2's leader epoch.
+        Ok(self.build_bytes()?.to_vec())
+    }
+
+    /// Seals the batch on the first build. Later builds only update the writer
+    /// state and CRC if a retry needs a different header.
+    pub fn build_bytes(&mut self) -> Result<Bytes> {
+        if let Some(bytes) = &mut self.built_records {
+            if self.header_dirty {
+                rewrite_log_batch_writer_state(bytes, self.writer_id, self.batch_sequence)?;
+                self.header_dirty = false;
+            }
+            return Ok(bytes.clone());
+        }
+
+        // Client writers emit V0 or V1. V2 adds a server-side leader epoch.
         debug_assert!(self.magic < LOG_MAGIC_VALUE_V2);
 
         // Capture uncompressed body size before serialization for compression ratio update.
         let uncompressed_body_size = self.arrow_record_batch_builder.estimated_size_in_bytes();
 
-        // serialize arrow batch
         let mut arrow_batch_bytes = vec![];
         let table_schema = self.arrow_record_batch_builder.schema();
         let compression_type = self.arrow_compression_info.get_compression_type();
@@ -464,12 +491,11 @@ impl MemoryLogRecordsArrowBuilder {
             write_option?,
         )?;
 
-        // get header len
-        let header = writer.get_ref().len();
+        // Fluss readers resolve the schema by ID, so omit the IPC schema message.
+        let schema_len = writer.get_ref().len();
         let record_batch = self.arrow_record_batch_builder.build_arrow_record_batch()?;
         writer.write(record_batch.as_ref())?;
-        // get real arrow batch bytes (metadata + body, potentially compressed)
-        let real_arrow_batch_bytes = &arrow_batch_bytes[header..];
+        let ipc_payload = &arrow_batch_bytes[schema_len..];
 
         // Update compression ratio estimator with actual ratio.
         // The serialized bytes include metadata + compressed body. Subtract
@@ -477,9 +503,7 @@ impl MemoryLogRecordsArrowBuilder {
         if uncompressed_body_size > 0
             && self.arrow_compression_info.compression_type != ArrowCompressionType::None
         {
-            let compressed_body_size = real_arrow_batch_bytes
-                .len()
-                .saturating_sub(self.ipc_overhead);
+            let compressed_body_size = ipc_payload.len().saturating_sub(self.ipc_overhead);
             let actual_ratio = compressed_body_size as f32 / uncompressed_body_size as f32;
             self.compression_ratio_estimator
                 .update_estimation(actual_ratio);
@@ -503,26 +527,19 @@ impl MemoryLogRecordsArrowBuilder {
             None => Vec::new(),
         };
 
-        // now, write batch header, statistics and arrow batch
         let header_size = self.header_size();
         let mut batch_bytes =
-            vec![0u8; header_size + statistics_bytes.len() + real_arrow_batch_bytes.len()];
-        // write batch header
-        self.write_batch_header(&mut batch_bytes[..], statistics_bytes.len())?;
+            Vec::with_capacity(header_size + statistics_bytes.len() + ipc_payload.len());
+        batch_bytes.resize(header_size, 0);
+        batch_bytes.extend_from_slice(&statistics_bytes);
+        batch_bytes.extend_from_slice(ipc_payload);
+        self.write_batch_header(&mut batch_bytes, statistics_bytes.len())?;
+        write_batch_crc(&mut batch_bytes);
 
-        // write statistics and arrow batch bytes
-        let mut cursor = Cursor::new(&mut batch_bytes[..]);
-        cursor.set_position(header_size as u64);
-        cursor.write_all(&statistics_bytes)?;
-        cursor.write_all(real_arrow_batch_bytes)?;
-
-        let calcute_crc_bytes = &cursor.get_ref()[SCHEMA_ID_OFFSET..];
-        // then update crc
-        let crc = crc32c(calcute_crc_bytes);
-        cursor.set_position(CRC_OFFSET as u64);
-        cursor.write_u32::<LittleEndian>(crc)?;
-
-        Ok(batch_bytes.to_vec())
+        let bytes = Bytes::from(batch_bytes);
+        self.built_records = Some(bytes.clone());
+        self.is_closed = true;
+        Ok(bytes)
     }
 
     fn write_batch_header(&self, buffer: &mut [u8], statistics_length: usize) -> Result<()> {
@@ -540,14 +557,22 @@ impl MemoryLogRecordsArrowBuilder {
         )
     }
 
-    pub fn set_writer_state(&mut self, writer_id: i64, batch_base_sequence: i32) {
+    pub fn set_writer_state(&mut self, writer_id: i64, batch_sequence: i32) {
+        if self.built_records.is_some()
+            && (self.writer_id != writer_id || self.batch_sequence != batch_sequence)
+        {
+            self.header_dirty = true;
+        }
         self.writer_id = writer_id;
-        self.batch_sequence = batch_base_sequence;
+        self.batch_sequence = batch_sequence;
     }
 
-    /// Estimated bytes written: header, statistics estimate (V1), Arrow IPC
-    /// metadata and estimated compressed body.
+    /// Returns the exact serialized size once built, even if a header update is pending.
+    /// Before then, estimates the statistics and compressed body alongside the header and IPC metadata.
     pub fn estimated_size_in_bytes(&self) -> usize {
+        if let Some(ref bytes) = self.built_records {
+            return bytes.len();
+        }
         let body = self.arrow_record_batch_builder.estimated_size_in_bytes();
         let estimated_body = self.estimated_compressed_size(body);
         self.header_size() + self.estimated_statistics_size + self.ipc_overhead + estimated_body
@@ -3682,7 +3707,7 @@ mod tests {
         Ok(())
     }
 
-    /// An `(id INT, name STRING)` builder collecting statistics for `mapping`.
+    /// An uncompressed builder collecting statistics for `mapping`.
     fn builder_with_statistics(
         row_type: &RowType,
         mapping: Option<Vec<usize>>,
@@ -3782,6 +3807,29 @@ mod tests {
     }
 
     #[test]
+    fn builder_rejects_append_after_close_or_build() -> Result<()> {
+        let path = TablePath::new("db".to_string(), "tbl".to_string());
+        let table = Arc::new(build_table_info(path.clone(), 1, 1));
+        let physical_path = Arc::new(PhysicalTablePath::of(Arc::new(path)));
+        let row = GenericRow::from_data(vec![1_i32]);
+        let record = WriteRecord::for_append(table.clone(), physical_path, 1, &row);
+
+        for close_first in [false, true] {
+            let mut builder = builder_with_statistics(table.get_row_type(), None, false);
+            assert!(builder.append(&record)?);
+            if close_first {
+                builder.close();
+                assert!(builder.append(&record).is_err());
+            }
+            let bytes = builder.build_bytes()?;
+            assert!(builder.is_closed());
+            assert!(builder.append(&record).is_err());
+            assert_eq!(builder.build_bytes()?, bytes);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn empty_statistics_mapping_writes_a_v1_batch_with_no_statistics() -> Result<()> {
         // A table can enable statistics while no column supports them.
         let row_type = RowType::new(vec![
@@ -3874,8 +3922,7 @@ mod tests {
         .expect("write header");
         bytes[RECORD_BATCH_HEADER_SIZE..].copy_from_slice(payload);
 
-        let crc = crc32c(&bytes[SCHEMA_ID_OFFSET..]);
-        bytes[CRC_OFFSET..CRC_OFFSET + CRC_LENGTH].copy_from_slice(&crc.to_le_bytes());
+        write_batch_crc(&mut bytes);
         bytes
     }
 

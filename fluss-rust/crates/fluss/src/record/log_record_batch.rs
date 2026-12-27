@@ -18,7 +18,7 @@
 //! Fluss' log record batch wire format, mirroring Java's
 //! `LogRecordBatchFormat` / `DefaultLogRecordBatch`.
 //!
-//! A batch on the wire is `[header][statistics (V1 only)][change types][records
+//! A batch on the wire is `[header][statistics (V1+)][change types][records
 //! data]`, where the records data is an Arrow IPC payload that is encoded and
 //! decoded in [`super::arrow`]. The versions here (`LOG_MAGIC_VALUE_*`) are
 //! versions of this Fluss framing and are unrelated to the Arrow IPC format
@@ -29,7 +29,7 @@ use crate::record::arrow::{ArrowLogRecordIterator, IpcData, ReadContext};
 use crate::record::{ChangeType, ScanRecord};
 use arrow::array::RecordBatch;
 use byteorder::{ByteOrder, LittleEndian};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use crc32c::crc32c;
 use parking_lot::Mutex;
 use std::fs::File;
@@ -139,6 +139,55 @@ fn header_field_shift(magic: u8) -> usize {
 fn read_schema_id(header: &[u8]) -> i16 {
     let offset = SCHEMA_ID_OFFSET + header_field_shift(header[MAGIC_OFFSET]);
     LittleEndian::read_i16(&header[offset..])
+}
+
+fn checked_header_size(data: &[u8]) -> Result<usize> {
+    if data.len() <= MAGIC_OFFSET {
+        return Err(Error::UnexpectedError {
+            message: format!(
+                "Corrupt log record batch: data length {} does not reach the magic byte",
+                data.len()
+            ),
+            source: None,
+        });
+    }
+    let magic = data[MAGIC_OFFSET];
+    let header_size = record_batch_header_size(magic)?;
+    if data.len() < header_size {
+        return Err(Error::UnexpectedError {
+            message: format!(
+                "Corrupt log record batch: data length {} is less than the V{magic} header size {header_size}",
+                data.len()
+            ),
+            source: None,
+        });
+    }
+    Ok(header_size)
+}
+
+/// CRC32C covers everything from the schema ID through the end of the batch.
+pub(super) fn write_batch_crc(data: &mut [u8]) {
+    let shift = header_field_shift(data[MAGIC_OFFSET]);
+    let crc = crc32c(&data[SCHEMA_ID_OFFSET + shift..]);
+    LittleEndian::write_u32(&mut data[CRC_OFFSET + shift..], crc);
+}
+
+/// Updates a serialized batch for a retry, preserving the statistics and Arrow payload.
+pub(super) fn rewrite_log_batch_writer_state(
+    bytes: &mut Bytes,
+    writer_id: i64,
+    batch_sequence: i32,
+) -> Result<()> {
+    checked_header_size(bytes)?;
+    let shift = header_field_shift(bytes[MAGIC_OFFSET]);
+
+    // BytesMut reuses the allocation unless an earlier request still shares it.
+    let mut buffer = BytesMut::from(std::mem::take(bytes));
+    LittleEndian::write_i64(&mut buffer[WRITE_CLIENT_ID_OFFSET + shift..], writer_id);
+    LittleEndian::write_i32(&mut buffer[BATCH_SEQUENCE_OFFSET + shift..], batch_sequence);
+    write_batch_crc(&mut buffer);
+    *bytes = buffer.freeze();
+    Ok(())
 }
 
 /// Safely convert batch size from i32 to usize with validation.
@@ -662,27 +711,7 @@ impl LogRecordBatch {
     /// magic's fixed header, so the fixed-offset accessors cannot slice past
     /// the buffer. Mirrors the guard in Java's `DefaultLogRecordBatch`.
     pub(crate) fn ensure_header_complete(&self) -> Result<usize> {
-        if self.data.len() <= MAGIC_OFFSET {
-            return Err(Error::UnexpectedError {
-                message: format!(
-                    "Corrupt log record batch: data length {} does not reach the magic byte",
-                    self.data.len()
-                ),
-                source: None,
-            });
-        }
-        let magic = self.magic();
-        let header_size = record_batch_header_size(magic)?;
-        if self.data.len() < header_size {
-            return Err(Error::UnexpectedError {
-                message: format!(
-                    "Corrupt log record batch: data length {} is less than the V{magic} header size {header_size}",
-                    self.data.len()
-                ),
-                source: None,
-            });
-        }
-        Ok(header_size)
+        checked_header_size(&self.data)
     }
 
     fn compute_checksum(&self) -> u32 {
@@ -1693,5 +1722,61 @@ mod tests {
             assert_eq!(ids, expected, "values for {n} records");
         }
         Ok(())
+    }
+
+    #[test]
+    fn rewrite_log_batch_writer_state_updates_header_and_crc() -> Result<()> {
+        let (row_type, v0) = build_append_only_batch(&[(1, "a"), (2, "b")]);
+        let context = ReadContext::new(to_arrow_schema(&row_type)?, Arc::new(row_type), false);
+        let v1 = splice_statistics_section(&v0, &[0xCD; 11]);
+        let v2 = splice_leader_epoch(&v1, 7);
+
+        for (raw, magic, epoch) in [
+            (v0, LOG_MAGIC_VALUE_V0, NO_LEADER_EPOCH),
+            (v1, LOG_MAGIC_VALUE_V1, NO_LEADER_EPOCH),
+            (v2, LOG_MAGIC_VALUE_V2, 7),
+        ] {
+            let original = Bytes::from(raw);
+            let mut bytes = original.clone();
+            rewrite_log_batch_writer_state(&mut bytes, 99, 5)?;
+            let batch = LogRecordBatch::new(bytes.clone());
+            batch.ensure_valid()?;
+            assert_eq!(batch.magic(), magic);
+            assert_eq!(batch.leader_epoch(), epoch);
+            assert_eq!((batch.writer_id(), batch.batch_sequence()), (99, 5));
+            let ids: Vec<_> = batch
+                .records(&context)?
+                .map(|record| record.row().get_int(0).unwrap())
+                .collect();
+            assert_eq!(ids, [1, 2]);
+            drop(batch);
+
+            let ptr = bytes.as_ptr();
+            rewrite_log_batch_writer_state(&mut bytes, NO_WRITER_ID, NO_BATCH_SEQUENCE)?;
+            assert_eq!(bytes.as_ptr(), ptr);
+            assert_eq!(bytes, original);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rewrite_log_batch_writer_state_rejects_invalid_headers() {
+        let check_rejected = |data: Vec<u8>| {
+            let mut bytes = Bytes::copy_from_slice(&data);
+            assert!(rewrite_log_batch_writer_state(&mut bytes, 1, 0).is_err());
+            assert_eq!(bytes, data);
+        };
+
+        check_rejected(vec![0; MAGIC_OFFSET]);
+        for (magic, length) in [
+            (LOG_MAGIC_VALUE_V0, RECORD_BATCH_HEADER_SIZE - 1),
+            (LOG_MAGIC_VALUE_V1, V1_RECORD_BATCH_HEADER_SIZE - 1),
+            (LOG_MAGIC_VALUE_V2, V2_RECORD_BATCH_HEADER_SIZE - 1),
+            (99, V2_RECORD_BATCH_HEADER_SIZE),
+        ] {
+            let mut data = vec![0; length];
+            data[MAGIC_OFFSET] = magic;
+            check_rejected(data);
+        }
     }
 }
