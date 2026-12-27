@@ -38,7 +38,8 @@ import java.util.Map;
  * the tiering job and other engines run in different JVMs, so a commit of the same version can
  * silently replace another one. Set {@code io.delta.kernel.logStore.<scheme>.impl} to a log store
  * that is safe across JVMs, such as {@code io.delta.storage.S3DynamoDBLogStore}, for every writer
- * of the table.
+ * of the table. Setting only the option fails: {@code S3DynamoDBLogStore} isn't in the plugin jar,
+ * it comes with {@code delta-storage-s3-dynamodb} and needs the AWS SDK v1.
  */
 public class DeltaConfig {
 

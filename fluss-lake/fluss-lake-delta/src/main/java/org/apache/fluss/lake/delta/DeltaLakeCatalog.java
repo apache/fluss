@@ -50,6 +50,8 @@ import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.Collections;
@@ -74,13 +76,16 @@ public class DeltaLakeCatalog implements LakeCatalog {
 
     private static final String FEATURE_PROPERTY_PREFIX = "delta.feature.";
 
+    /** The only value of a {@code delta.feature.*} property that Kernel accepts. */
+    private static final String FEATURE_SUPPORTED = "supported";
+
     /**
      * Table properties of every created Delta table. Domain metadata keeps the Fluss offsets of
      * each tiering commit, see {@link DeltaConfig#FLUSS_DOMAIN}.
      */
     static final Map<String, String> DEFAULT_TABLE_PROPERTIES =
             Collections.singletonMap(
-                    FEATURE_PROPERTY_PREFIX + DOMAIN_METADATA_FEATURE, "supported");
+                    FEATURE_PROPERTY_PREFIX + DOMAIN_METADATA_FEATURE, FEATURE_SUPPORTED);
 
     private static final String DELTA_PROPERTY_PREFIX = "delta.";
 
@@ -119,6 +124,15 @@ public class DeltaLakeCatalog implements LakeCatalog {
         }
         RowType rowType = tableDescriptor.getSchema().getRowType();
         List<String> partitionKeys = tableDescriptor.getPartitionKeys();
+        // Data files don't contain the partition columns, and Kernel can't write a Parquet file
+        // without columns.
+        if (partitionKeys.containsAll(rowType.getFieldNames())) {
+            throw new InvalidTableException(
+                    String.format(
+                            "Tiering to Delta Lake needs a column that isn't a partition key, but "
+                                    + "all columns of table %s are partition keys.",
+                            tablePath));
+        }
         for (String partitionKey : partitionKeys) {
             DataTypeRoot root =
                     rowType.getTypeAt(rowType.getFieldIndex(partitionKey)).getTypeRoot();
@@ -136,108 +150,14 @@ public class DeltaLakeCatalog implements LakeCatalog {
             throw new InvalidTableException(e.getMessage());
         }
 
-        String path = DeltaConfig.tablePath(options, tablePath);
-        Map<String, String> properties = tableProperties(tableDescriptor);
         Engine engine = DeltaConfig.createEngine(options);
         try {
-            Snapshot existing = TableManager.loadSnapshot(path).build(engine);
-            // The table may be left by a previous attempt to create the same Fluss table.
-            if (!existing.getSchema().equals(schema)
-                    || !existing.getPartitionColumnNames().equals(partitionKeys)) {
-                throw new TableAlreadyExistException(
-                        String.format(
-                                "Delta table %s already exists with schema %s and partition "
-                                        + "columns %s, which don't match the Fluss table %s.",
-                                path,
-                                existing.getSchema(),
-                                existing.getPartitionColumnNames(),
-                                tablePath));
-            }
-            // delta.* properties can't be altered later, so they must match already. Kernel moves
-            // delta.feature.* properties into the protocol and normalizes the case of other keys.
-            Set<String> features = existing.getProtocol().getWriterFeatures();
-            Map<String, String> existingProperties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
-            existingProperties.putAll(existing.getTableProperties());
-            for (Map.Entry<String, String> property : properties.entrySet()) {
-                String key = property.getKey();
-                if (key.startsWith(FEATURE_PROPERTY_PREFIX)) {
-                    String feature = key.substring(FEATURE_PROPERTY_PREFIX.length());
-                    if (!features.contains(feature)) {
-                        throw new TableAlreadyExistException(
-                                String.format(
-                                        "Delta table %s already exists without the %s table "
-                                                + "feature, which the Fluss table %s requires.",
-                                        path, feature, tablePath));
-                    }
-                } else if (key.startsWith(DELTA_PROPERTY_PREFIX)
-                        && !property.getValue().equals(existingProperties.get(key))) {
-                    throw new TableAlreadyExistException(
-                            String.format(
-                                    "Delta table %s already exists with %s=%s, which doesn't "
-                                            + "match %s of the Fluss table %s.",
-                                    path,
-                                    key,
-                                    existingProperties.get(key),
-                                    property.getValue(),
-                                    tablePath));
-                }
-            }
-
-            // Without a registered snapshot, data in the Delta table isn't from this Fluss table,
-            // e.g. rows tiered by a dropped table of the same name.
-            if ((context.isCreatingFlussTable() || !context.getCurrentLakeSnapshotId().isPresent())
-                    && !isEmpty(existing, engine)) {
-                throw new TableAlreadyExistException(
-                        String.format(
-                                "Delta table %s already exists and is not empty. Drop the Delta table or use another name for the Fluss table %s.",
-                                path, tablePath));
-            }
-            return;
-        } catch (TableNotFoundException e) {
-            // expected, create the table below
-        }
-
-        DataLayoutSpec layout =
-                partitionKeys.isEmpty()
-                        ? DataLayoutSpec.noDataLayout()
-                        : DataLayoutSpec.partitioned(
-                                partitionKeys.stream()
-                                        .map(Column::new)
-                                        .collect(Collectors.toList()));
-        Transaction transaction;
-        try {
-            transaction =
-                    TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
-                            .withDataLayoutSpec(layout)
-                            .withTableProperties(properties)
-                            .build(engine);
-        } catch (TableAlreadyExistsException e) {
-            // created by a concurrent create of the same table after load above
-            createTable(tablePath, tableDescriptor, context);
-            return;
-        } catch (KernelException e) {
-            // e.g. a valid Delta property Kernel doesn't know, such as delta.targetFileSize
-            throw new InvalidTableException(
-                    String.format(
-                            "Delta Kernel can't create the Delta table for %s: %s",
-                            tablePath, e.getMessage()),
-                    e);
-        }
-        // Column mapping, also enabled implicitly by e.g. delta.enableIcebergCompatV2, annotates
-        // the schema. Delta Kernel can't write to such a table, so tiering would always fail.
-        if (!transaction.getSchema(engine).equals(schema)) {
-            throw new InvalidTableException(
-                    String.format(
-                            "The delta.* properties of table %s enable column mapping, which "
-                                    + "tiering to Delta Lake doesn't support.",
-                            tablePath));
-        }
-        try {
-            transaction.commit(engine, CloseableIterable.emptyIterable());
-        } catch (ConcurrentWriteException e) {
-            // e.g. two CREATE TABLE IF NOT EXISTS at the same time, check the table of the
-            // winner as an existing one
-            createTable(tablePath, tableDescriptor, context);
+            buildCreateTransaction(tablePath, tableDescriptor, schema, engine)
+                    .commit(engine, CloseableIterable.emptyIterable());
+        } catch (TableAlreadyExistsException | ConcurrentWriteException e) {
+            // The Delta table is left by an earlier attempt to create the same Fluss table, or a
+            // concurrent CREATE TABLE IF NOT EXISTS has just created it.
+            validateExistingTable(tablePath, tableDescriptor, schema, engine, context);
         }
     }
 
@@ -278,9 +198,8 @@ public class DeltaLakeCatalog implements LakeCatalog {
         } catch (TableNotFoundException e) {
             throw new TableNotExistException("Delta table " + path + " does not exist.", e);
         }
-        Map<String, String> deltaProperties = snapshot.getTableProperties();
         for (TableChange change : tableChanges) {
-            checkDeltaPropertyUnchanged(change, deltaProperties);
+            checkDeltaPropertyUnchanged(change, snapshot);
         }
 
         // Fold the changes in order so that the last change of a key wins and a key never ends
@@ -314,6 +233,112 @@ public class DeltaLakeCatalog implements LakeCatalog {
                 .commit(engine, CloseableIterable.emptyIterable());
     }
 
+    /**
+     * Builds the transaction that creates the Delta table. Kernel checks the table and its
+     * properties here, so its errors are reported as an invalid table. Errors of the commit are
+     * not, they can also come from the storage.
+     */
+    private Transaction buildCreateTransaction(
+            TablePath tablePath,
+            TableDescriptor tableDescriptor,
+            StructType schema,
+            Engine engine) {
+        String path = DeltaConfig.tablePath(options, tablePath);
+        List<String> partitionKeys = tableDescriptor.getPartitionKeys();
+        DataLayoutSpec layout =
+                partitionKeys.isEmpty()
+                        ? DataLayoutSpec.noDataLayout()
+                        : DataLayoutSpec.partitioned(
+                                partitionKeys.stream()
+                                        .map(Column::new)
+                                        .collect(Collectors.toList()));
+        Transaction transaction;
+        try {
+            transaction =
+                    TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
+                            .withDataLayoutSpec(layout)
+                            .withTableProperties(tableProperties(tableDescriptor))
+                            .build(engine);
+        } catch (TableAlreadyExistsException e) {
+            // also a KernelException, but handled by createTable
+            throw e;
+        } catch (KernelException | IllegalArgumentException e) {
+            // e.g. a valid Delta property Kernel doesn't know, such as delta.targetFileSize, or a
+            // value it can't parse, such as delta.checkpointInterval=abc
+            throw new InvalidTableException(
+                    String.format(
+                            "Delta Kernel can't create the Delta table for %s: %s",
+                            tablePath, e.getMessage()),
+                    e);
+        }
+        // Column mapping, also enabled implicitly by e.g. delta.enableIcebergCompatV2, annotates
+        // the schema. Delta Kernel can't write to such a table, so tiering would always fail.
+        if (!transaction.getSchema(engine).equals(schema)) {
+            throw new InvalidTableException(
+                    String.format(
+                            "The delta.* properties of table %s enable column mapping, which "
+                                    + "tiering to Delta Lake doesn't support.",
+                            tablePath));
+        }
+        return transaction;
+    }
+
+    /**
+     * Checks that the Fluss table can use the existing Delta table: the schema, the partition
+     * columns and the {@code delta.*} properties match, and all data is from this Fluss table.
+     */
+    private void validateExistingTable(
+            TablePath tablePath,
+            TableDescriptor tableDescriptor,
+            StructType schema,
+            Engine engine,
+            Context context) {
+        String path = DeltaConfig.tablePath(options, tablePath);
+        Snapshot existing = TableManager.loadSnapshot(path).build(engine);
+        if (!existing.getSchema().equals(schema)
+                || !existing.getPartitionColumnNames().equals(tableDescriptor.getPartitionKeys())) {
+            throw new TableAlreadyExistException(
+                    String.format(
+                            "Delta table %s already exists with schema %s and partition "
+                                    + "columns %s, which don't match the Fluss table %s.",
+                            path,
+                            existing.getSchema(),
+                            existing.getPartitionColumnNames(),
+                            tablePath));
+        }
+        // delta.* properties can't be altered later, so they must match already
+        for (Map.Entry<String, String> property : tableProperties(tableDescriptor).entrySet()) {
+            String key = property.getKey();
+            if (!key.startsWith(DELTA_PROPERTY_PREFIX)) {
+                continue;
+            }
+            String existingValue = getDeltaProperty(existing, key);
+            if (!property.getValue().equals(existingValue)) {
+                throw new TableAlreadyExistException(
+                        String.format(
+                                "Delta table %s already exists %s, but the Fluss table %s needs "
+                                        + "%s=%s.",
+                                path,
+                                existingValue == null
+                                        ? "without " + key
+                                        : "with " + key + "=" + existingValue,
+                                tablePath,
+                                key,
+                                property.getValue()));
+            }
+        }
+        // Without a registered snapshot, data in the Delta table isn't from this Fluss table, e.g.
+        // rows tiered by a dropped table of the same name.
+        if ((context.isCreatingFlussTable() || !context.getCurrentLakeSnapshotId().isPresent())
+                && !isEmpty(existing, engine)) {
+            throw new TableAlreadyExistException(
+                    String.format(
+                            "Delta table %s already exists and is not empty. Drop the Delta table "
+                                    + "or use another name for the Fluss table %s.",
+                            path, tablePath));
+        }
+    }
+
     private static boolean enablesAutoCompaction(TableChange change) {
         if (!(change instanceof TableChange.SetOption)) {
             return false;
@@ -330,8 +355,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
      * but never reach the Delta table. A change that matches the Delta table is accepted, because
      * enabling datalake replays the properties that {@link #createTable} has just applied.
      */
-    private static void checkDeltaPropertyUnchanged(
-            TableChange change, Map<String, String> deltaProperties) {
+    private static void checkDeltaPropertyUnchanged(TableChange change, Snapshot snapshot) {
         String key;
         String value;
         if (change instanceof TableChange.SetOption) {
@@ -342,11 +366,30 @@ public class DeltaLakeCatalog implements LakeCatalog {
             value = null;
         }
         if (key.startsWith(DELTA_PROPERTY_PREFIX)
-                && !Objects.equals(value, deltaProperties.get(key))) {
+                && !Objects.equals(value, getDeltaProperty(snapshot, key))) {
             throw new InvalidAlterTableException(
                     String.format(
                             "Altering the Delta table property '%s' is not supported yet.", key));
         }
+    }
+
+    /**
+     * Returns the value of a {@code delta.*} property of the Delta table, or null if the table
+     * doesn't have it. Kernel moves {@code delta.feature.*} properties into the protocol, and
+     * ignores the case of the feature names and of the other keys.
+     */
+    @Nullable
+    private static String getDeltaProperty(Snapshot snapshot, String key) {
+        if (key.startsWith(FEATURE_PROPERTY_PREFIX)) {
+            String feature = key.substring(FEATURE_PROPERTY_PREFIX.length());
+            return snapshot.getProtocol().getWriterFeatures().stream()
+                            .anyMatch(feature::equalsIgnoreCase)
+                    ? FEATURE_SUPPORTED
+                    : null;
+        }
+        Map<String, String> properties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        properties.putAll(snapshot.getTableProperties());
+        return properties.get(key);
     }
 
     /**

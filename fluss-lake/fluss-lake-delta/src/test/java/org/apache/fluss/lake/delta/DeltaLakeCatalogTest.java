@@ -160,6 +160,25 @@ class DeltaLakeCatalogTest {
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("doesn't support partition key 'p' of type BYTES");
 
+        TableDescriptor onlyPartitionKeys =
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("p1", DataTypes.STRING())
+                                        .column("p2", DataTypes.STRING())
+                                        .build())
+                        .partitionedBy("p1", "p2")
+                        .distributedBy(1)
+                        .build();
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "only_partition_keys"),
+                                        onlyPartitionKeys,
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("all columns");
+
         TableDescriptor timeColumn =
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("t", DataTypes.TIME()).build())
@@ -203,6 +222,16 @@ class DeltaLakeCatalogTest {
                                         new TestingLakeCatalogContext()))
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining("delta.targetFileSize");
+
+        // Kernel knows the property but can't parse the value
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        TablePath.of("fluss", "invalid_delta_property"),
+                                        deltaPropertyDescriptor("delta.checkpointInterval", "abc"),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("abc");
     }
 
     @Test
@@ -262,6 +291,13 @@ class DeltaLakeCatalogTest {
                                         new TestingLakeCatalogContext()))
                 .isInstanceOf(TableAlreadyExistException.class)
                 .hasMessageContaining("deletionVectors");
+
+        // Kernel ignores the case of feature names too, so a retry finds the same feature
+        TablePath featurePath = TablePath.of("fluss", "feature_name_case");
+        TableDescriptor feature =
+                deltaPropertyDescriptor("delta.feature.deletionvectors", "supported");
+        catalog.createTable(featurePath, feature, new TestingLakeCatalogContext());
+        catalog.createTable(featurePath, feature, new TestingLakeCatalogContext());
     }
 
     @Test
@@ -443,12 +479,14 @@ class DeltaLakeCatalogTest {
         TablePath tablePath = TablePath.of("fluss", "alter_delta_properties");
         String retentionKey = "delta.logRetentionDuration";
         String retention = "interval 7 days";
+        String featureKey = "delta.feature.deletionVectors";
         catalog.createTable(
                 tablePath,
                 TableDescriptor.builder()
                         .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
                         .distributedBy(1)
                         .customProperty(retentionKey, retention)
+                        .customProperty(featureKey, "supported")
                         .build(),
                 new TestingLakeCatalogContext());
 
@@ -458,7 +496,11 @@ class DeltaLakeCatalogTest {
                 tablePath,
                 Arrays.asList(
                         TableChange.set(retentionKey, retention),
-                        TableChange.reset("delta.checkpointInterval")),
+                        TableChange.set("delta.logretentionduration", retention),
+                        TableChange.set(featureKey, "supported"),
+                        TableChange.set("delta.feature.deletionvectors", "supported"),
+                        TableChange.reset("delta.checkpointInterval"),
+                        TableChange.reset("delta.feature.rowTracking")),
                 new TestingLakeCatalogContext());
         assertThat(
                         TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
@@ -470,7 +512,10 @@ class DeltaLakeCatalogTest {
                 Arrays.asList(
                         TableChange.set(retentionKey, "interval 8 days"),
                         TableChange.reset(retentionKey),
-                        TableChange.set("delta.checkpointInterval", "5"))) {
+                        TableChange.reset("delta.logretentionduration"),
+                        TableChange.set("delta.checkpointInterval", "5"),
+                        TableChange.reset(featureKey),
+                        TableChange.set("delta.feature.rowTracking", "supported"))) {
             assertThatThrownBy(
                             () ->
                                     catalog.alterTable(
