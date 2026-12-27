@@ -224,6 +224,40 @@ class DeltaLakeCatalogTest {
     }
 
     @Test
+    void testCreateTableOnExistingTableWithOtherDeltaProperties() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "other_delta_properties");
+        catalog.createTable(
+                tablePath,
+                deltaPropertyDescriptor("delta.logRetentionDuration", "interval 7 days"),
+                new TestingLakeCatalogContext());
+
+        // Kernel normalizes the case of delta.* keys
+        catalog.createTable(
+                tablePath,
+                deltaPropertyDescriptor("delta.logretentionduration", "interval 7 days"),
+                new TestingLakeCatalogContext());
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath,
+                                        deltaPropertyDescriptor(
+                                                "delta.logRetentionDuration", "interval 30 days"),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("delta.logRetentionDuration=interval 7 days");
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath,
+                                        deltaPropertyDescriptor(
+                                                "delta.feature.deletionVectors", "supported"),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("deletionVectors");
+    }
+
+    @Test
     void testCreateFlussTableReusesEmptyTable() throws Exception {
         DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
         TablePath tablePath = TablePath.of("fluss", "create_retry");
@@ -452,5 +486,13 @@ class DeltaLakeCatalogTest {
                                 .getTableProperties())
                 .containsEntry(
                         "fluss." + ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "false");
+    }
+
+    private static TableDescriptor deltaPropertyDescriptor(String key, String value) {
+        return TableDescriptor.builder()
+                .schema(Schema.newBuilder().column("a", DataTypes.INT()).build())
+                .distributedBy(1)
+                .customProperty(key, value)
+                .build();
     }
 }

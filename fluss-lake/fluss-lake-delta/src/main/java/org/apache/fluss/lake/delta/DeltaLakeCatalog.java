@@ -57,6 +57,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.stream.Collectors;
 
 /**
@@ -69,12 +70,15 @@ public class DeltaLakeCatalog implements LakeCatalog {
 
     private static final String DOMAIN_METADATA_FEATURE = "domainMetadata";
 
+    private static final String FEATURE_PROPERTY_PREFIX = "delta.feature.";
+
     /**
      * Table properties of every created Delta table. Domain metadata keeps the Fluss offsets of
      * each tiering commit, see {@link DeltaConfig#FLUSS_DOMAIN}.
      */
     static final Map<String, String> DEFAULT_TABLE_PROPERTIES =
-            Collections.singletonMap("delta.feature." + DOMAIN_METADATA_FEATURE, "supported");
+            Collections.singletonMap(
+                    FEATURE_PROPERTY_PREFIX + DOMAIN_METADATA_FEATURE, "supported");
 
     private static final String DELTA_PROPERTY_PREFIX = "delta.";
 
@@ -131,6 +135,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
         }
 
         String path = DeltaConfig.tablePath(options, tablePath);
+        Map<String, String> properties = tableProperties(tableDescriptor);
         Engine engine = DeltaConfig.createEngine(options);
         try {
             Snapshot existing = TableManager.loadSnapshot(path).build(engine);
@@ -146,12 +151,34 @@ public class DeltaLakeCatalog implements LakeCatalog {
                                 existing.getPartitionColumnNames(),
                                 tablePath));
             }
-            if (!existing.getProtocol().getWriterFeatures().contains(DOMAIN_METADATA_FEATURE)) {
-                throw new TableAlreadyExistException(
-                        String.format(
-                                "Delta table %s already exists without the %s table feature, "
-                                        + "which tiering the Fluss table %s requires.",
-                                path, DOMAIN_METADATA_FEATURE, tablePath));
+            // delta.* properties can't be altered later, so they must match already. Kernel moves
+            // delta.feature.* properties into the protocol and normalizes the case of other keys.
+            Set<String> features = existing.getProtocol().getWriterFeatures();
+            Map<String, String> existingProperties = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+            existingProperties.putAll(existing.getTableProperties());
+            for (Map.Entry<String, String> property : properties.entrySet()) {
+                String key = property.getKey();
+                if (key.startsWith(FEATURE_PROPERTY_PREFIX)) {
+                    String feature = key.substring(FEATURE_PROPERTY_PREFIX.length());
+                    if (!features.contains(feature)) {
+                        throw new TableAlreadyExistException(
+                                String.format(
+                                        "Delta table %s already exists without the %s table "
+                                                + "feature, which the Fluss table %s requires.",
+                                        path, feature, tablePath));
+                    }
+                } else if (key.startsWith(DELTA_PROPERTY_PREFIX)
+                        && !property.getValue().equals(existingProperties.get(key))) {
+                    throw new TableAlreadyExistException(
+                            String.format(
+                                    "Delta table %s already exists with %s=%s, which doesn't "
+                                            + "match %s of the Fluss table %s.",
+                                    path,
+                                    key,
+                                    existingProperties.get(key),
+                                    property.getValue(),
+                                    tablePath));
+                }
             }
 
             // Without a registered snapshot, data in the Delta table isn't from this Fluss table,
@@ -180,7 +207,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
             transaction =
                     TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
                             .withDataLayoutSpec(layout)
-                            .withTableProperties(tableProperties(tableDescriptor))
+                            .withTableProperties(properties)
                             .build(engine);
         } catch (KernelException e) {
             // e.g a valid Delta property Kernel doesn't know, such as delta.targetFileSzie
