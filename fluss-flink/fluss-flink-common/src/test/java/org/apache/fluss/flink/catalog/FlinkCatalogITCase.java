@@ -385,17 +385,26 @@ abstract class FlinkCatalogITCase {
                     .hasMessageContaining("secondary-index.idx.");
         }
 
+        String name = tableNames.tableName("delete_policy");
+        String key = "fields.ts.sequence-group.remove-record-on-delete";
+        String columns = " (id INT NOT NULL PRIMARY KEY NOT ENFORCED, ts BIGINT, b INT)";
+        String options = " WITH ('fields.ts.sequence-group' = 'b', '" + key + "' = 'true')";
+        tEnv.executeSql("CREATE TABLE " + name + columns + options);
+        try (CloseableIterator<Row> rows = tEnv.executeSql("SHOW CREATE TABLE " + name).collect()) {
+            assertThat(rows.next().getField(0).toString())
+                    .contains("'fields.ts.sequence-group' = 'b'", "'" + key + "' = 'true'");
+        }
         for (String change :
                 Arrays.asList(
                         "set ('fields.ts.sequence-group' = 'b')",
-                        "reset ('fields.ts.sequence-group')")) {
-            assertThatThrownBy(
-                            () ->
-                                    tEnv.executeSql(
-                                            "alter table test_alter_table_append_only " + change))
+                        "reset ('fields.ts.sequence-group')",
+                        "set ('" + key + "' = 'false')",
+                        "reset ('" + key + "')")) {
+            String target = change.contains(key) ? name : "test_alter_table_append_only";
+            assertThatThrownBy(() -> tEnv.executeSql("alter table " + target + " " + change))
                     .rootCause()
                     .isInstanceOf(CatalogException.class)
-                    .hasMessageContaining("fields.ts.sequence-group");
+                    .hasMessageContaining(change.contains(key) ? key : "fields.ts.sequence-group");
         }
     }
 

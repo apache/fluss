@@ -21,6 +21,7 @@ import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.JsonNode;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
@@ -217,7 +218,7 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
     }
 
     @Test
-    void testSequenceGroupsRoundTrip() {
+    void testSequenceGroupsRoundTrip() throws Exception {
         String[] protectedColumns = {"c", "b"};
         Schema schema =
                 Schema.newBuilder()
@@ -227,10 +228,17 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                         .column("y", DataTypes.INT())
                         .column("v", DataTypes.INT())
                         .sequenceGroup("ts", protectedColumns)
-                        .sequenceGroup(Arrays.asList("y", "x"), Collections.singletonList("v"))
+                        .sequenceGroup(
+                                Arrays.asList("y", "x"), Collections.singletonList("v"), true)
                         .build();
         protectedColumns[0] = "changed";
-        Schema restored = Schema.fromJsonBytes(schema.toJsonBytes());
+        byte[] json = schema.toJsonBytes();
+        JsonNode groups =
+                JsonSerdeUtils.OBJECT_MAPPER_INSTANCE.readTree(json).get("sequence_groups");
+        assertThat(groups.get(0).has("remove_record_on_delete")).isFalse();
+        assertThat(groups.get(1).path("remove_record_on_delete").booleanValue()).isTrue();
+
+        Schema restored = Schema.fromJsonBytes(json);
         assertThat(restored).isEqualTo(schema);
         assertThat(restored.getSequenceGroups().get(0).getProtectedColumnNames())
                 .containsExactly("c", "b");
@@ -245,6 +253,8 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                 "{} | sequence_groups",
                 "[null] | sequence_groups",
                 "[{}] | sequence_column_names",
+                "[{\"remove_record_on_delete\":\"true\"}] | remove_record_on_delete",
+                "[{\"remove_record_on_delete\":null}] | remove_record_on_delete",
                 "[{\"sequence_column_names\":null}] | sequence_column_names",
                 "[{\"sequence_column_names\":1}] | sequence_column_names",
                 "[{\"sequence_column_names\":[1]}] | sequence_column_names",

@@ -88,8 +88,8 @@ public final class WriteRecord {
     /**
      * Creates a KV write record carrying an explicit {@link MutationType}.
      *
-     * <p>{@link MutationType#DELETE} requires a {@code null} row; {@link MutationType#UPSERT} and
-     * {@link MutationType#RETRACT} require a non-null row.
+     * <p>{@link MutationType#DELETE} carries a row only for conditional deletes; {@link
+     * MutationType#UPSERT} and {@link MutationType#RETRACT} require a non-null row.
      */
     public static WriteRecord forMutation(
             MutationType mutationType,
@@ -102,9 +102,7 @@ public final class WriteRecord {
             @Nullable int[] targetColumns,
             MergeMode mergeMode) {
         checkNotNull(mutationType, "mutationType must not be null");
-        if (mutationType == MutationType.DELETE) {
-            checkArgument(row == null, "DELETE record must not carry a row value");
-        } else {
+        if (mutationType != MutationType.DELETE) {
             checkNotNull(row, "row must not be null");
         }
         return createKvRecord(

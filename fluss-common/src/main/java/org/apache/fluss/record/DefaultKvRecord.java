@@ -59,7 +59,8 @@ import java.nio.ByteBuffer;
  *   <li>Row => {@link BinaryRow}
  * </ul>
  *
- * <p>When the row is null, no bytes remain after Key.
+ * <p>For an unconditional delete no bytes remain after Key. A conditional delete carries a row and
+ * requires an explicit mutation type.
  *
  * @since 0.1
  */
@@ -257,7 +258,10 @@ public class DefaultKvRecord implements KvRecord {
                 keyOffset,
                 keyLength,
                 mutationType,
-                readContext.getRowDecoder(schemaId));
+                mutationType == MutationType.DELETE
+                                && totalSize > (keyOffset - position) + keyLength
+                        ? readContext.getDeleteRowDecoder(schemaId)
+                        : readContext.getRowDecoder(schemaId));
     }
 
     /** Calculate the size of the kv record write to batch, including {@link #LENGTH_LENGTH}. */

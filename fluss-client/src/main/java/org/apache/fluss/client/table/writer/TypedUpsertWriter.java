@@ -51,6 +51,7 @@ public interface TypedUpsertWriter<T> extends TableWriter {
 
     /**
      * Delete a certain record from the Fluss table. The input must contain the primary key fields.
+     * Tables with sequence groups also evaluate the targeted sequence fields from the record.
      *
      * @param record the record to delete.
      * @return A {@link CompletableFuture} that always delete result when complete normally.

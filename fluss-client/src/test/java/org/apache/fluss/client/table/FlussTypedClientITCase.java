@@ -36,6 +36,7 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -59,6 +60,7 @@ import java.util.Objects;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.InternalRowAssert.assertThatRow;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** End-to-end tests for writing and scanning POJOs via client API. */
 public class FlussTypedClientITCase extends ClientToServerITCaseBase {
@@ -75,6 +77,51 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
         public ContributionPojo(Integer id, Long total) {
             this.id = id;
             this.total = total;
+        }
+    }
+
+    @Test
+    void testTypedDeleteRetainsSequence() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_sequence_delete");
+        Schema.Builder builder = Schema.newBuilder().fromSchema(allTypesPkSchema());
+        Schema schema = builder.sequenceGroup("big", "intv").build();
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<AllTypesPojo> writer =
+                    table.newUpsert().createTypedWriter(AllTypesPojo.class);
+            AllTypesPojo record = newAllTypesPojo(1);
+            writer.upsert(record).get();
+            record.big++;
+            writer.delete(record).get();
+            InternalRow result = lookupRow(table.newLookup().createLookuper(), row(1));
+            assertThat(result.getLong(schema.getRowType().getFieldIndex("big")))
+                    .isEqualTo(record.big);
+            assertThat(result.isNullAt(schema.getRowType().getFieldIndex("intv"))).isTrue();
+        }
+    }
+
+    @Test
+    void testTypedDeleteSkipsProtectedChar() throws Exception {
+        TablePath path = tableNames.tablePath("pojo_db", "typed_char_delete");
+        Schema schema =
+                Schema.newBuilder()
+                        .column("id", DataTypes.INT())
+                        .column("region", DataTypes.STRING())
+                        .column("payload", DataTypes.CHAR(1))
+                        .primaryKey("id")
+                        .sequenceGroup("region", "payload")
+                        .build();
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+        try (Table table = conn.getTable(path)) {
+            TypedUpsertWriter<PartitionedPojo> writer =
+                    table.newUpsert().createTypedWriter(PartitionedPojo.class);
+            writer.upsert(new PartitionedPojo(1, "a", "x")).get();
+            PartitionedPojo record = new PartitionedPojo(1, "b", "");
+            assertThatThrownBy(() -> writer.upsert(record))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Field payload expects exactly one character");
+            writer.delete(record).get();
+            assertThat(lookupRow(table.newLookup().createLookuper(), row(1)).isNullAt(2)).isTrue();
         }
     }
 

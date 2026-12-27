@@ -341,6 +341,11 @@ public class FlinkTableSink
     @Override
     public boolean applyDeleteFilters(List<ResolvedExpression> filters) {
         validateDeletable();
+        if (!sequenceGroups.isEmpty()) {
+            // Sequence-group conditional deletes require stored sequence values, so fall back to
+            // row-level delete instead of pushing down a PK-only delete row with null sequences.
+            return false;
+        }
         if (filters.size() != primaryKeyIndexes.length) {
             // only supports delete on primary key
             return false;

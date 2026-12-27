@@ -895,20 +895,37 @@ class KvTabletMergeModeTest {
     // ==================== Mutation Type Validation Tests ====================
 
     @ParameterizedTest
-    @EnumSource(MutationType.class)
-    void testMutationTypeRejectsInvalidRowPresence(MutationType mutation) throws Exception {
+    @EnumSource(
+            value = MutationType.class,
+            names = {"UPSERT", "RETRACT"})
+    void testMutationTypeRejectsMissingRow(MutationType mutation) throws Exception {
         initTablets(RETRACT_SAFE_SCHEMA);
-        Object[] row = mutation == MutationType.DELETE ? new Object[] {1, 10L, "value"} : null;
         KvRecordBatch batch =
                 kvRecordBatchFactory.ofRecordsWithMutationType(
                         Collections.singletonList(
                                 MutationRecordEntry.of(
                                         mutation,
-                                        RETRACT_KV_RECORD_FACTORY.ofRecord("k1".getBytes(), row))));
+                                        RETRACT_KV_RECORD_FACTORY.ofRecord(
+                                                "k1".getBytes(), null))));
         assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
                 .isInstanceOf(InvalidKvMutationException.class)
                 .hasMessageContaining(mutation.name())
                 .hasMessageContaining("row value");
+    }
+
+    @Test
+    void testRejectConditionalDeleteWithoutSequenceGroupsForMissingKey() throws Exception {
+        KvRecordBatch batch =
+                kvRecordBatchFactory.ofRecordsWithMutationType(
+                        Collections.singletonList(
+                                MutationRecordEntry.of(
+                                        MutationType.DELETE,
+                                        kvRecordFactory.ofRecord(
+                                                "k1".getBytes(),
+                                                new Object[] {1, 100L, 10, "a"}))));
+        assertThatThrownBy(() -> kvTablet.putAsLeader(batch, null, MergeMode.DEFAULT))
+                .isInstanceOf(InvalidKvMutationException.class)
+                .hasMessageContaining("Conditional deletes require sequence groups");
     }
 
     @Test

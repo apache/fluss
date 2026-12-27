@@ -19,6 +19,7 @@ package org.apache.fluss.utils;
 
 import org.apache.fluss.exception.SchemaChangeException;
 import org.apache.fluss.metadata.Schema;
+import org.apache.fluss.types.RowType;
 
 import javax.annotation.Nullable;
 
@@ -33,6 +34,36 @@ import static org.apache.fluss.row.ProjectedRow.UNEXIST_MAPPING;
 
 /** Schema util. */
 public class SchemaUtil {
+
+    /**
+     * Returns sequence column indexes for the targeted groups, or all groups for a null projection.
+     * Each group must be targeted in full or omitted.
+     */
+    public static BitSet resolveTargetedSequenceColumns(
+            Schema schema, @Nullable int[] targetColumns) {
+        RowType rowType = schema.getRowType();
+        BitSet sequences = new BitSet();
+        for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
+            List<String> names = group.getSequenceColumnNames();
+            if (targetColumns != null) {
+                int first = rowType.getFieldIndex(names.get(0));
+                boolean targeted = false;
+                for (int target : targetColumns) {
+                    if (target == first) {
+                        targeted = true;
+                        break;
+                    }
+                }
+                if (!targeted) {
+                    continue;
+                }
+            }
+            for (String name : names) {
+                sequences.set(rowType.getFieldIndex(name));
+            }
+        }
+        return sequences;
+    }
 
     /**
      * Returns the first group split by the target columns, or null if each group is whole or

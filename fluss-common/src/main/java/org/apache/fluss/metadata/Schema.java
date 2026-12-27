@@ -602,7 +602,25 @@ public final class Schema implements Serializable {
          */
         @PublicEvolving
         public Builder sequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
-            sequenceGroups.add(new SequenceGroup(sequenceColumns, protectedColumns));
+            return sequenceGroup(sequenceColumns, protectedColumns, false);
+        }
+
+        /**
+         * Adds a group that can optionally remove the entire record on an accepted delete.
+         *
+         * @param sequenceColumns the columns ordering the group, in comparison order
+         * @param protectedColumns the columns held under that order
+         * @param removeRecordOnDelete whether an accepted delete removes the entire record
+         * @return this builder
+         * @since 1.1
+         */
+        @PublicEvolving
+        public Builder sequenceGroup(
+                List<String> sequenceColumns,
+                List<String> protectedColumns,
+                boolean removeRecordOnDelete) {
+            sequenceGroups.add(
+                    new SequenceGroup(sequenceColumns, protectedColumns, removeRecordOnDelete));
             return this;
         }
 
@@ -790,9 +808,26 @@ public final class Schema implements Serializable {
         private static final long serialVersionUID = 1L;
         private final List<String> sequenceColumnNames;
         private final List<String> protectedColumnNames;
+        private final boolean removeRecordOnDelete;
 
         /** Creates a group ordered by the given sequence columns. */
         public SequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
+            this(sequenceColumns, protectedColumns, false);
+        }
+
+        /**
+         * Creates a group with the specified whole-record deletion policy.
+         *
+         * @param sequenceColumns the columns ordering the group, in comparison order
+         * @param protectedColumns the columns held under that order
+         * @param removeRecordOnDelete whether an accepted delete removes the entire record
+         * @since 1.1
+         */
+        public SequenceGroup(
+                List<String> sequenceColumns,
+                List<String> protectedColumns,
+                boolean removeRecordOnDelete) {
+            this.removeRecordOnDelete = removeRecordOnDelete;
             checkNotNull(sequenceColumns, "Sequence columns must not be null.");
             checkNotNull(protectedColumns, "Protected columns must not be null.");
             checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
@@ -822,6 +857,15 @@ public final class Schema implements Serializable {
             return protectedColumnNames;
         }
 
+        /**
+         * Whether an accepted conditional delete removes the entire record.
+         *
+         * @since 1.1
+         */
+        public boolean isRemoveRecordOnDelete() {
+            return removeRecordOnDelete;
+        }
+
         @Override
         public boolean equals(Object o) {
             if (this == o) {
@@ -831,13 +875,14 @@ public final class Schema implements Serializable {
                 return false;
             }
             SequenceGroup that = (SequenceGroup) o;
-            return Objects.equals(sequenceColumnNames, that.sequenceColumnNames)
+            return removeRecordOnDelete == that.removeRecordOnDelete
+                    && Objects.equals(sequenceColumnNames, that.sequenceColumnNames)
                     && Objects.equals(protectedColumnNames, that.protectedColumnNames);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(sequenceColumnNames, protectedColumnNames);
+            return Objects.hash(sequenceColumnNames, protectedColumnNames, removeRecordOnDelete);
         }
 
         @Override
@@ -847,6 +892,8 @@ public final class Schema implements Serializable {
                     + sequenceColumnNames
                     + ", protectedColumnNames="
                     + protectedColumnNames
+                    + ", removeRecordOnDelete="
+                    + removeRecordOnDelete
                     + '}';
         }
     }

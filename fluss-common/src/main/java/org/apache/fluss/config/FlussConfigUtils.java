@@ -38,6 +38,8 @@ public class FlussConfigUtils {
     public static final Map<String, ConfigOption<?>> CLIENT_OPTIONS;
     public static final String SEQUENCE_GROUP_OPTION_PREFIX = "fields.";
     public static final String SEQUENCE_GROUP_OPTION_SUFFIX = ".sequence-group";
+    public static final String SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX =
+            ".sequence-group.remove-record-on-delete";
     public static final String TABLE_PREFIX = "table.";
     public static final String CLIENT_PREFIX = "client.";
     public static final String CLIENT_SECURITY_PREFIX = "client.security.";
@@ -72,13 +74,16 @@ public class FlussConfigUtils {
                         ConfigOptions.TABLE_KV_STANDBY_REPLICA_ENABLED.key());
     }
 
-    /** Returns whether the option declares a sequence group. */
+    /** Returns whether the option configures a sequence group. */
     public static boolean isSequenceGroupOption(String key) {
-        return key.length()
-                        >= SEQUENCE_GROUP_OPTION_PREFIX.length()
-                                + SEQUENCE_GROUP_OPTION_SUFFIX.length()
-                && key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX)
-                && key.endsWith(SEQUENCE_GROUP_OPTION_SUFFIX);
+        return key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX)
+                && (matchesSequenceGroupSuffix(key, SEQUENCE_GROUP_OPTION_SUFFIX)
+                        || matchesSequenceGroupSuffix(key, SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX));
+    }
+
+    private static boolean matchesSequenceGroupSuffix(String key, String suffix) {
+        return key.length() >= SEQUENCE_GROUP_OPTION_PREFIX.length() + suffix.length()
+                && key.endsWith(suffix);
     }
 
     public static boolean isTableStorageConfig(String key) {

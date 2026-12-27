@@ -84,6 +84,8 @@ SELECT * FROM T;
 ## Sequence Groups
 
 For both full-row and partial-column writes, the default merge engine compares each sequence group independently.
-A group with an older incoming sequence keeps its stored values while other groups can still advance. See
-[Sequence Groups](../table-types/pk-table.md#sequence-groups)
-for the declaration syntax, NULL behavior, and validation rules.
+A group with an older incoming sequence keeps its stored values while other groups can still advance.
+On delete, each accepted group clears its protected columns and retains the incoming sequence by default, or
+removes the entire row when `fields.<sequence-columns>.sequence-group.remove-record-on-delete` is set to `true`.
+See [Sequence Groups](../table-types/pk-table.md#sequence-groups) and
+[Delete Behavior](../table-types/pk-table.md#delete-behavior) for syntax, options, and validation rules.

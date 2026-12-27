@@ -41,6 +41,7 @@ import org.apache.flink.core.execution.JobClient;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.api.EnvironmentSettings;
 import org.apache.flink.table.api.ExplainDetail;
+import org.apache.flink.table.api.Schema;
 import org.apache.flink.table.api.TableEnvironment;
 import org.apache.flink.table.api.TableResult;
 import org.apache.flink.table.api.ValidationException;
@@ -2527,6 +2528,47 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
      * version. The Flink 2.3-specific subclass overrides it to actually flip the option off.
      */
     protected void disableSinkRequireOnConflict() {}
+
+    @Test
+    void testSequenceGroupCdcDeletes() throws Exception {
+        disableSinkRequireOnConflict();
+        String table = tableNames.tableName("group_deletes");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + table
+                        + " (id INT NOT NULL PRIMARY KEY NOT ENFORCED, pay INT, pay_ts INT, ship INT, ship_ts INT) WITH ("
+                        + "'fields.pay_ts.sequence-group' = 'pay',"
+                        + "'fields.ship_ts.sequence-group' = 'ship',"
+                        + "'fields.ship_ts.sequence-group.remove-record-on-delete' = 'true')");
+        List<Row> changes =
+                Arrays.asList(
+                        Row.of(1, 11, 10, 12, 20),
+                        Row.ofKind(RowKind.DELETE, 1, 11, 9, 12, 19),
+                        Row.of(2, 21, 10, 22, 20),
+                        Row.ofKind(RowKind.DELETE, 2, 21, 15, 22, 19),
+                        Row.of(2, 23, 14, 24, 19),
+                        Row.of(3, 31, 10, 32, 20),
+                        Row.ofKind(RowKind.DELETE, 3, 31, 9, 32, 20),
+                        Row.of(4, 41, 10, 42, 20),
+                        Row.ofKind(RowKind.UPDATE_BEFORE, 4, 41, 10, 42, 20),
+                        Row.ofKind(RowKind.UPDATE_AFTER, 4, 43, 11, 44, 19));
+        Schema schema = Schema.newBuilder().primaryKey("f0").build();
+        tEnv.fromChangelogStream(env.fromCollection(changes), schema).executeInsert(table).await();
+        try (CloseableIterator<Row> rows =
+                tBatchEnv.executeSql("SELECT * FROM " + table).collect()) {
+            assertThat(rows)
+                    .toIterable()
+                    .containsExactlyInAnyOrder(
+                            Row.of(1, 11, 10, 12, 20),
+                            Row.of(2, null, 15, 22, 20),
+                            Row.of(4, 43, 11, 42, 20));
+        }
+        tBatchEnv.executeSql("DELETE FROM " + table + " WHERE id = 1").await();
+        try (CloseableIterator<Row> rows =
+                tBatchEnv.executeSql("SELECT * FROM " + table + " WHERE id = 1").collect()) {
+            assertThat(rows).toIterable().isEmpty();
+        }
+    }
 
     @Test
     void testSequenceGroupFullAndPartialWrites() throws Exception {

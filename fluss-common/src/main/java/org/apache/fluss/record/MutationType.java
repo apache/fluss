@@ -31,7 +31,7 @@ public enum MutationType {
     /** Upserts the row associated with the key. Row must not be null. */
     UPSERT((byte) 0),
 
-    /** Deletes the record associated with the key. Row must be null. */
+    /** Deletes unconditionally for a null row, or conditionally using the supplied sequences. */
     DELETE((byte) 1),
 
     /** Retracts the contribution carried by the row. Row must not be null. */

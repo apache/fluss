@@ -783,7 +783,8 @@ public class TableDescriptorValidation {
         if (mergeEngine != MergeEngineType.AGGREGATION) {
             validateNoAggregationFunctions(schema);
         }
-        validateSequenceGroups(mergeEngine, schema);
+        validateSequenceGroups(
+                mergeEngine, tableConf.get(ConfigOptions.TABLE_DELETE_BEHAVIOR), schema);
         if (mergeEngine != null) {
             if (!hasPrimaryKey) {
                 throw new InvalidConfigException(
@@ -867,14 +868,40 @@ public class TableDescriptorValidation {
         }
     }
 
-    /** Validates that sequence groups use the default merge engine. */
+    /** Validates the merge engine and delete behavior for sequence groups. */
     private static void validateSequenceGroups(
-            @Nullable MergeEngineType mergeEngine, Schema schema) {
-        if (mergeEngine != null && !schema.getSequenceGroups().isEmpty()) {
+            @Nullable MergeEngineType mergeEngine,
+            @Nullable DeleteBehavior deleteBehavior,
+            Schema schema) {
+        if (schema.getSequenceGroups().isEmpty()) {
+            return;
+        }
+        if (mergeEngine != null) {
             throw new InvalidConfigException(
                     String.format(
                             "Sequence group is not supported for '%s' merge engine.",
                             mergeEngine.name().toLowerCase(Locale.ROOT)));
+        }
+        // An unset delete behavior defaults to ALLOW for the default merge engine.
+        if (deleteBehavior != null && deleteBehavior != DeleteBehavior.ALLOW) {
+            return;
+        }
+        String deleteBehaviorKey = ConfigOptions.TABLE_DELETE_BEHAVIOR.key();
+        RowType rowType = schema.getRowType();
+        for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
+            if (group.isRemoveRecordOnDelete()) {
+                continue;
+            }
+            for (String protectedCol : group.getProtectedColumnNames()) {
+                if (!rowType.getTypeAt(rowType.getFieldIndex(protectedCol)).isNullable()) {
+                    throw new InvalidConfigException(
+                            String.format(
+                                    "Protected column '%s' in a sequence group must be nullable when '%s' is 'allow' "
+                                            + "and 'remove-record-on-delete' is not enabled; make the column nullable, "
+                                            + "enable 'remove-record-on-delete', or set '%s' to 'ignore' or 'disable'.",
+                                    protectedCol, deleteBehaviorKey, deleteBehaviorKey));
+                }
+            }
         }
     }
 
