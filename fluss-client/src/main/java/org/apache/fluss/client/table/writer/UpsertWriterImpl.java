@@ -56,6 +56,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     private final WriteFormat writeFormat;
     private final RowEncoder rowEncoder;
     private final FieldGetter[] fieldGetters;
+    private final NullMapKeyChecker nullMapKeyChecker;
 
     /** The merge mode for this writer. This controls how the server handles data merging. */
     private final MergeMode mergeMode;
@@ -89,6 +90,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         this.writeFormat = WriteFormat.fromKvFormat(this.kvFormat);
         this.rowEncoder = RowEncoder.create(kvFormat, rowType);
         this.fieldGetters = InternalRow.createFieldGetters(rowType);
+        this.nullMapKeyChecker = new NullMapKeyChecker(rowType, partialUpdateColumns);
 
         this.tableInfo = tableInfo;
         this.mergeMode = mergeMode;
@@ -180,6 +182,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
     @Override
     public CompletableFuture<UpsertResult> upsert(InternalRow row) {
         checkFieldCount(row);
+        nullMapKeyChecker.check(row);
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         BinaryRow encodedRow = encodeRow(row);
@@ -256,6 +259,7 @@ class UpsertWriterImpl extends AbstractTableWriter implements UpsertWriter {
         }
         checkIdempotenceEnabledForRetract(writerClient);
         checkFieldCount(row);
+        nullMapKeyChecker.check(row);
         byte[] key = primaryKeyEncoder.encodeKey(row);
         byte[] bucketKey = bucketCalculator.encodeKey(row, key);
         WriteRecord record =

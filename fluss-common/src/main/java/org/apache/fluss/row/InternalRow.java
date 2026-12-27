@@ -384,7 +384,7 @@ public interface InternalRow extends DataGetters {
      *       render with fewer bytes when read from an indexed row. BYTES is not affected.
      *   <li>ARRAY, MAP and ROW are rendered as JSON: arrays as {@code [1,"a"]}, maps as {@code
      *       {"one":1}} with keys converted to their string representation (map key types are
-     *       declared non-nullable, but writers do not enforce it, so a null key is rendered as the
+     *       declared non-nullable, but stored rows can break it, so a null key is rendered as the
      *       string {@code "null"}), rows as {@code {"id":1}} with the row's field names. Distinct
      *       keys whose string representations collide — e.g. timestamps differing beyond the
      *       declared precision, or fixed-length BINARY/CHAR values differing only in trailing pad
