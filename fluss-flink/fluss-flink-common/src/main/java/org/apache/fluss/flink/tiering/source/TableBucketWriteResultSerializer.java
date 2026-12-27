@@ -19,8 +19,11 @@ package org.apache.fluss.flink.tiering.source;
 
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringSplit;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.StagedBucketDeltaJsonSerde;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.core.memory.DataInputDeserializer;
@@ -39,7 +42,8 @@ import java.io.IOException;
  *   <li><b>Version 2 (Current):</b> Persists the version of the lake write result serializer before
  *       the write result bytes and passes it to the lake serializer on deserialization, so that
  *       lake formats can evolve their write result format independently. Also persists the split's
- *       base lake snapshot ID and any failure reason.
+ *       base lake snapshot ID, any failure reason, and the optional target lake snapshot ID and
+ *       staged position index delta.
  * </ul>
  */
 public class TableBucketWriteResultSerializer<WriteResult>
@@ -118,6 +122,21 @@ public class TableBucketWriteResultSerializer<WriteResult>
             out.writeUTF(failureReason);
         }
         out.writeLong(tableBucketWriteResult.baseLakeSnapshotId());
+        Long targetLakeSnapshotId = tableBucketWriteResult.targetLakeSnapshotId();
+        out.writeBoolean(targetLakeSnapshotId != null);
+        if (targetLakeSnapshotId != null) {
+            out.writeLong(targetLakeSnapshotId);
+            StagedBucketDelta delta = tableBucketWriteResult.positionIndexDelta();
+            if (delta == null) {
+                out.writeInt(0);
+            } else {
+                byte[] bytes =
+                        JsonSerdeUtils.writeValueAsBytes(
+                                delta, StagedBucketDeltaJsonSerde.INSTANCE);
+                out.writeInt(bytes.length);
+                out.write(bytes);
+            }
+        }
 
         final byte[] result = out.getCopyOfBuffer();
         out.clear();
@@ -167,9 +186,27 @@ public class TableBucketWriteResultSerializer<WriteResult>
         long maxTimestamp = in.readLong();
         // deserialize number of write results
         int numberOfWriteResults = in.readInt();
-        String failureReason = version >= VERSION_2 && in.readBoolean() ? in.readUTF() : null;
-        long baseLakeSnapshotId =
-                version >= VERSION_2 ? in.readLong() : TieringSplit.NO_LAKE_SNAPSHOT_ID;
+
+        String failureReason = null;
+        long baseLakeSnapshotId = TieringSplit.NO_LAKE_SNAPSHOT_ID;
+        Long targetLakeSnapshotId = null;
+        StagedBucketDelta delta = null;
+        if (version >= VERSION_2) {
+            if (in.readBoolean()) {
+                failureReason = in.readUTF();
+            }
+            baseLakeSnapshotId = in.readLong();
+            if (in.readBoolean()) {
+                targetLakeSnapshotId = in.readLong();
+                int length = in.readInt();
+                if (length > 0) {
+                    byte[] bytes = new byte[length];
+                    in.readFully(bytes);
+                    delta = JsonSerdeUtils.readValue(bytes, StagedBucketDeltaJsonSerde.INSTANCE);
+                }
+            }
+        }
+
         return new TableBucketWriteResult<>(
                 tablePath,
                 tableBucket,
@@ -179,6 +216,8 @@ public class TableBucketWriteResultSerializer<WriteResult>
                 maxTimestamp,
                 numberOfWriteResults,
                 failureReason,
-                baseLakeSnapshotId);
+                baseLakeSnapshotId,
+                targetLakeSnapshotId,
+                delta);
     }
 }

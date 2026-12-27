@@ -17,6 +17,7 @@
 
 package org.apache.fluss.flink.tiering.source.split;
 
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
 import org.apache.fluss.metadata.TableBucket;
@@ -27,6 +28,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
+import java.util.Collections;
 
 import static org.apache.fluss.client.tiering.TieringSplit.NO_LAKE_SNAPSHOT_ID;
 import static org.apache.fluss.client.tiering.TieringSplit.UNKNOWN_SPLIT_INDEX;
@@ -100,6 +102,28 @@ class TieringSplitSerializerTest {
                 serializer.deserialize(serializer.getVersion(), serialized);
         TieringLogSplit deserializedSplit = deserializedFlinkSplit.unwrap().asTieringLogSplit();
         assertThat(deserializedSplit).isEqualTo(tieringSplit);
+    }
+
+    @Test
+    void testLakeFileChangeSplitSerde() throws Exception {
+        assertThat(serializer.getVersion()).isZero();
+        LakeFileChangeSplit split =
+                new LakeFileChangeSplit(
+                        partitionedTablePath,
+                        partitionedTableBucket,
+                        "1024",
+                        4,
+                        2,
+                        2000,
+                        15,
+                        17,
+                        Collections.singletonList(new byte[100000]),
+                        Collections.singletonList("old.parquet"));
+        byte[] serialized = serializer.serialize(new FlinkTieringSplit(split));
+        LakeFileChangeSplit restored =
+                (LakeFileChangeSplit)
+                        serializer.deserialize(serializer.getVersion(), serialized).unwrap();
+        assertThat(restored).usingRecursiveComparison().isEqualTo(split);
     }
 
     @Test

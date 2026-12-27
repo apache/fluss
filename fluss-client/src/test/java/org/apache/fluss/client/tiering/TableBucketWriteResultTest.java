@@ -17,6 +17,8 @@
 
 package org.apache.fluss.client.tiering;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.writer.StagedBucketProvider;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -24,6 +26,7 @@ import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -42,6 +45,39 @@ class TableBucketWriteResultTest {
                     0,
                     100L,
                     42L);
+
+    @Test
+    void testPositionIndexDeltaFromLakeWriteAndFileChange() {
+        StagedBucketDelta delta =
+                new StagedBucketDelta(
+                        SPLIT.getTableBucket(),
+                        SPLIT.getBaseLakeSnapshotId(),
+                        1,
+                        1,
+                        Collections.emptyList(),
+                        Collections.emptyMap(),
+                        Collections.singletonList("old.parquet"));
+        StagedBucketProvider lakeWrite = () -> delta;
+        TableBucketWriteResult<StagedBucketProvider> write =
+                TableBucketWriteResult.completed(SPLIT, lakeWrite, 10, -1);
+        assertThat(write.writeResult()).isSameAs(lakeWrite);
+        assertThat(write.positionIndexDelta()).isSameAs(delta);
+
+        LakeFileChangeSplit split =
+                LakeFileChangeSplit.forBucket(
+                        SPLIT.getTablePath(),
+                        SPLIT.getTableBucket(),
+                        SPLIT.getPartitionName(),
+                        SPLIT.getBaseLakeSnapshotId(),
+                        43L,
+                        Collections.emptyList(),
+                        delta.getRemovedFiles());
+        TableBucketWriteResult<StagedBucketProvider> rewrite =
+                TableBucketWriteResult.completed(split, delta);
+        assertThat(rewrite.writeResult()).isNull();
+        assertThat(rewrite.positionIndexDelta()).isSameAs(delta);
+        assertThat(TableBucketWriteResult.empty(split).positionIndexDelta()).isNull();
+    }
 
     @Test
     void testResultsWithoutDataKeepBaseLakeSnapshot() {

@@ -15,12 +15,14 @@
  * limitations under the License.
  */
 
-package org.apache.fluss.lake.iceberg.tiering.writer;
+package org.apache.fluss.lake.deletionvectors.index;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
 import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
+import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.shaded.guava32.com.google.common.primitives.UnsignedBytes;
 import org.apache.fluss.utils.FileUtils;
@@ -48,7 +50,9 @@ import java.util.PriorityQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** External sort of one bucket's index entries. Data rows never enter this buffer. */
-final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeable {
+@Internal
+public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeable {
+    private static final long DEFAULT_BUFFER_BYTES = 128L << 20;
     private static final int MERGE_FAN_IN = 32;
     // Entry, array header, alignment, list references and sort scratch space.
     private static final int ENTRY_OVERHEAD = 80;
@@ -70,7 +74,8 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
     private long reserved;
     private long reservedForOtherBuffers;
 
-    PositionIndexBuffer(WriterMemoryPool pool, File tmpDir) {
+    /** Creates a spillable position index for a single bucket. */
+    public PositionIndexBuffer(WriterMemoryPool pool, File tmpDir) {
         this(pool, tmpDir, new AtomicInteger());
     }
 
@@ -81,23 +86,44 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
         pool.register(this);
     }
 
+    /** Returns the local spill directory for a writer. */
+    public static File tempDirectory(WriterInitContext context) {
+        String[] dirs = context.ioTmpDirs();
+        return new File(
+                dirs == null || dirs.length == 0 ? System.getProperty("java.io.tmpdir") : dirs[0]);
+    }
+
+    /** Returns the shared memory pool or a bounded pool for a standalone writer. */
+    public static WriterMemoryPool memoryPool(WriterInitContext context) {
+        WriterMemoryPool pool = context.writerMemoryPool();
+        return pool == null ? new WriterMemoryPool(DEFAULT_BUFFER_BYTES) : pool;
+    }
+
     /** Reserves part of this buffer's budget for a second writer sharing the same file IDs. */
-    PositionIndexBuffer split(long bytes) throws IOException {
+    public PositionIndexBuffer split(long bytes) throws IOException {
         pool.reserve(this, bytes);
         reservedForOtherBuffers += bytes;
         return new PositionIndexBuffer(new WriterMemoryPool(bytes), tmpDir, nextFileId);
     }
 
-    void addRow(byte[] key, long offset, GenericRecordAppendOnlyWriter writer) throws IOException {
+    /** Allocates the local file ID used by this bucket's staged positions. */
+    public int addFile(String name) {
+        int id = nextFileId.getAndIncrement();
+        fileNames.put(id, name);
+        return id;
+    }
+
+    /** Records the next row's position before the write can roll over to a new file. */
+    public void addRow(byte[] key, long offset, RowPositionProvider writer) throws IOException {
         long position = writer.currentRows();
         if (position == 0) {
-            currentFileId = nextFileId.getAndIncrement();
-            fileNames.put(currentFileId, new FsPath(writer.currentPath().toString()).getName());
+            currentFileId = addFile(new FsPath(writer.currentPath().toString()).getName());
         }
         add(key, offset, currentFileId, position);
     }
 
-    void add(byte[] key, long offset, int fileId, long position) throws IOException {
+    /** Adds a row position or a tombstone to the sort. */
+    public void add(byte[] key, long offset, int fileId, long position) throws IOException {
         long bytes = ENTRY_OVERHEAD + (long) key.length;
         pool.reserve(this, bytes);
         reserved += bytes;
@@ -130,7 +156,8 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
         }
     }
 
-    void writeTo(StagedBucketWriter writer) throws IOException {
+    /** Emits the sorted entries and their file names. */
+    public void writeTo(StagedBucketWriter writer) throws IOException {
         fileNames.forEach(writer::addFile);
         if (nextRunId == 0) {
             writeIndex(sortedInMemoryEntries(), writer);
@@ -145,7 +172,7 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
     }
 
     /** Takes the other buffer's entries and sorted runs for a single duplicate key check. */
-    void mergeFrom(PositionIndexBuffer other) throws IOException {
+    public void mergeFrom(PositionIndexBuffer other) throws IOException {
         fileNames.putAll(other.fileNames);
         entries.addAll(other.entries);
         other.entries.clear();
@@ -237,6 +264,16 @@ final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, Closeab
             FileUtils.deleteDirectoryQuietly(spillDir.toFile());
             spillDir = null;
         }
+    }
+
+    /** Supplies the file and position of the next row to be written. */
+    public interface RowPositionProvider {
+
+        /** Returns the path of the file that will receive the next row. */
+        CharSequence currentPath();
+
+        /** Returns the number of rows already written to the current file. */
+        long currentRows();
     }
 
     @FunctionalInterface

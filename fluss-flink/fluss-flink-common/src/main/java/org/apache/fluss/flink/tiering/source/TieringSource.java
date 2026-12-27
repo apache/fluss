@@ -28,6 +28,7 @@ import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.tiering.source.split.TieringSplitSerializer;
 import org.apache.fluss.flink.tiering.source.state.TieringSourceEnumeratorState;
 import org.apache.fluss.flink.tiering.source.state.TieringSourceEnumeratorStateSerializer;
+import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.shaded.guava32.com.google.common.hash.HashFunction;
 import org.apache.fluss.shaded.guava32.com.google.common.hash.Hasher;
@@ -44,6 +45,7 @@ import org.apache.flink.connector.base.source.reader.synchronization.FutureCompl
 import org.apache.flink.core.io.SimpleVersionedSerializer;
 import org.apache.flink.runtime.jobgraph.OperatorID;
 import org.apache.flink.streaming.api.graph.StreamGraphHasherV2;
+import org.apache.flink.util.function.SerializableSupplier;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -75,6 +77,7 @@ public class TieringSource<WriteResult>
     private final Configuration flussConf;
     private final Configuration lakeTieringConfig;
     private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
+    private final SerializableSupplier<LakeStorage> lakeStorage;
     private final long pollTieringTableIntervalMs;
     private final List<TieringReaderMetricsRegistrar> readerMetricsRegistrars;
 
@@ -82,6 +85,7 @@ public class TieringSource<WriteResult>
         this.flussConf = builder.flussConf;
         this.lakeTieringConfig = builder.lakeTieringConfig;
         this.lakeTieringFactory = builder.lakeTieringFactory;
+        this.lakeStorage = builder.lakeStorage;
         this.pollTieringTableIntervalMs = builder.pollTieringTableIntervalMs;
         this.readerMetricsRegistrars = new ArrayList<>(builder.readerMetricsRegistrars);
     }
@@ -99,6 +103,7 @@ public class TieringSource<WriteResult>
                 lakeTieringConfig,
                 splitEnumeratorContext,
                 lakeTieringFactory,
+                lakeStorage.get(),
                 pollTieringTableIntervalMs);
     }
 
@@ -112,6 +117,7 @@ public class TieringSource<WriteResult>
                 lakeTieringConfig,
                 splitEnumeratorContext,
                 lakeTieringFactory,
+                lakeStorage.get(),
                 pollTieringTableIntervalMs);
     }
 
@@ -145,6 +151,7 @@ public class TieringSource<WriteResult>
                 sourceReaderContext,
                 connection,
                 lakeTieringFactory,
+                lakeStorage.get(),
                 tieringMetrics,
                 DEFAULT_POLL_TIMEOUT,
                 getLakeTieringIoTmpDirs(lakeTieringConfig, sourceReaderContext.getConfiguration()));
@@ -166,6 +173,7 @@ public class TieringSource<WriteResult>
         private final LakeTieringFactory<WriteResult, ?> lakeTieringFactory;
         private final List<TieringReaderMetricsRegistrar> readerMetricsRegistrars =
                 new ArrayList<>();
+        private SerializableSupplier<LakeStorage> lakeStorage = () -> null;
         private long pollTieringTableIntervalMs =
                 POLL_TIERING_TABLE_INTERVAL.defaultValue().toMillis();
 
@@ -176,6 +184,12 @@ public class TieringSource<WriteResult>
             this.flussConf = flussConf;
             this.lakeTieringConfig = lakeTieringConfig;
             this.lakeTieringFactory = lakeTieringFactory;
+        }
+
+        /** Supplies the storage for reading compacted lake files in the task JVM. */
+        public Builder<WriteResult> withLakeStorage(SerializableSupplier<LakeStorage> lakeStorage) {
+            this.lakeStorage = lakeStorage;
+            return this;
         }
 
         public Builder<WriteResult> withPollTieringTableIntervalMs(long pollTieringTableInterval) {

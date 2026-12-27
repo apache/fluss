@@ -18,6 +18,7 @@
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexBuffer;
 import org.apache.fluss.lake.iceberg.maintenance.RewriteDataFileResult;
 import org.apache.fluss.lake.iceberg.source.IcebergRecordAsFlussRow;
 import org.apache.fluss.lake.writer.WriterInitContext;

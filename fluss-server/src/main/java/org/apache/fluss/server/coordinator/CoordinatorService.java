@@ -37,6 +37,7 @@ import org.apache.fluss.exception.InvalidDatabaseException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.LakeTableAlreadyExistException;
+import org.apache.fluss.exception.LakeTableSnapshotNotExistException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NonPrimaryKeyTableException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
@@ -142,6 +143,8 @@ import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsRequest;
 import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsResponse;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsResponse;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsRequest;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressResponse;
 import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
@@ -1585,6 +1588,46 @@ public final class CoordinatorService extends RpcServiceBase implements Coordina
                     }
                 },
                 ioExecutor);
+    }
+
+    @Override
+    public CompletableFuture<ListPositionIndexDeltaManifestsResponse>
+            listPositionIndexDeltaManifests(ListPositionIndexDeltaManifestsRequest request) {
+        long tableId = request.getTableId();
+        authorizeTable(OperationType.DESCRIBE, tableId);
+        Long snapshotId = request.hasSnapshotId() ? request.getSnapshotId() : null;
+        CompletableFuture<ListPositionIndexDeltaManifestsResponse> result =
+                new CompletableFuture<>();
+        ioExecutor.execute(
+                () ->
+                        completeFromCallable(
+                                result,
+                                () -> listPositionIndexDeltaManifests(tableId, snapshotId)));
+        return result;
+    }
+
+    private ListPositionIndexDeltaManifestsResponse listPositionIndexDeltaManifests(
+            long tableId, @Nullable Long snapshotId) throws Exception {
+        ListPositionIndexDeltaManifestsResponse response =
+                new ListPositionIndexDeltaManifestsResponse();
+        List<LakeTable.LakeSnapshotMetadata> snapshots =
+                zkClient.getLakeTable(tableId)
+                        .map(LakeTable::getLakeSnapshotMetadatas)
+                        .orElse(Collections.emptyList());
+        for (LakeTable.LakeSnapshotMetadata snapshot : snapshots) {
+            if ((snapshotId == null || snapshot.getSnapshotId() == snapshotId)
+                    && snapshot.getIndexRegistration() != null) {
+                response.addManifestPath(snapshot.getIndexRegistration().getManifest());
+            }
+        }
+        if (snapshotId != null && response.getManifestPathsCount() == 0) {
+            throw new LakeTableSnapshotNotExistException(
+                    "No position index delta registered for lake snapshot "
+                            + snapshotId
+                            + " of table "
+                            + tableId);
+        }
+        return response;
     }
 
     @Override

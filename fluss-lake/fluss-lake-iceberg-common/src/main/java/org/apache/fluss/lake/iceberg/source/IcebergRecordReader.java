@@ -18,6 +18,7 @@
 
 package org.apache.fluss.lake.iceberg.source;
 
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.lake.iceberg.utils.IcebergUtils;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.RowWithPosResult;
@@ -77,6 +78,12 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
 
     @Override
     public CloseableIterator<RowWithPosResult> readWithPos() throws IOException {
+        // Projection indices refer to the columns in the planned scan. A reorder can silently
+        // substitute a non-key column for the primary key.
+        if (!fileScanTask.schema().sameSchema(tableScan.table().schema())) {
+            throw new InvalidTableException(
+                    "Iceberg schema changed after planning " + fileScanTask.file().location());
+        }
         List<Types.NestedField> cols = new ArrayList<>(tableScan.schema().columns());
         int posIndex = cols.size();
         cols.add(MetadataColumns.ROW_POSITION);

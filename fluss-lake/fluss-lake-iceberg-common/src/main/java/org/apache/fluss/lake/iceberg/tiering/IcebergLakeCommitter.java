@@ -353,8 +353,13 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 throw new IOException(
                         "Missing position index delta manifest path for snapshot " + id);
             }
-        } else if (!DataOperations.REPLACE.equals(snapshot.operation())
-                && changesFiles(snapshot, icebergTable.io())) {
+        } else if (DataOperations.REPLACE.equals(snapshot.operation())) {
+            FileIO io = icebergTable.io();
+            if (snapshot.addedDataFiles(io).iterator().hasNext()
+                    && !snapshot.removedDataFiles(io).iterator().hasNext()) {
+                throw stopped(base, current, "rewrite only added data files at snapshot " + id);
+            }
+        } else if (changesFiles(snapshot, icebergTable.io())) {
             throw stopped(base, current, "another engine changed rows at snapshot " + id);
         }
     }

@@ -56,7 +56,6 @@ import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitsAssignment;
 import org.apache.flink.api.connector.source.mocks.MockSplitEnumeratorContext;
-import org.apache.flink.api.java.tuple.Tuple3;
 import org.apache.flink.util.FlinkRuntimeException;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
@@ -292,6 +291,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                             tieringConfig,
                             context,
                             new TestingLakeTieringFactory(),
+                            null,
                             500);
 
             enumerator.start();
@@ -647,7 +647,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                         new FlussMockSplitEnumeratorContext<>(numSubtasks);
                 TieringSourceEnumerator enumerator =
                         new TieringSourceEnumerator(
-                                flussConf, tieringConfig, context, factory, 500)) {
+                                flussConf, tieringConfig, context, factory, null, 500)) {
             enumerator.start();
             assertThat(context.getSplitsAssignmentSequence()).isEmpty();
 
@@ -667,7 +667,8 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             assertThat(actualSnapshotAssignment).isEmpty();
 
             tieringConfig.set(ConfigOptions.LAKE_TIERING_PARTITION_MARK_DONE_ENABLED, true);
-            enumerator.generateAndAssignSplits(Tuple3.of(tableId, 1L, tablePath), null);
+            enumerator.generateAndAssignSplits(
+                    new TieringSourceEnumerator.TieringTable(tableId, 1L, tablePath), null);
             List<FlinkTieringSplit> maintenanceSplits = new ArrayList<>();
             context.getSplitsAssignmentSequence()
                     .forEach(a -> a.assignment().values().forEach(maintenanceSplits::addAll));

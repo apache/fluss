@@ -120,6 +120,7 @@ class TieringSourceReaderTest extends FlinkTestBase {
                             readerContext,
                             connection,
                             new TestingLakeTieringFactory(),
+                            null,
                             new TieringMetrics(readerContext.metricGroup()),
                             Duration.ofMillis(500),
                             new String[0])) {

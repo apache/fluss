@@ -17,8 +17,10 @@
 
 package org.apache.fluss.flink.tiering.committer;
 
+import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.tiering.FlussTableLakeSnapshotCommitter;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
+import org.apache.fluss.client.tiering.TieringCommitResult;
 import org.apache.fluss.client.tiering.TieringCommitter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
@@ -58,7 +60,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -133,10 +135,8 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
 
         commitBucket(1, 2);
         assertThat(maxFileId()).isOne();
-        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId())
-                .isEqualTo(2);
-        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
-                .containsEntry(bucket, 2L);
+        assertThat(latestSnapshot().getSnapshotId()).isEqualTo(2);
+        assertThat(readableOffsets()).containsEntry(bucket, 2L);
         assertIdleLeaderNotified(2);
 
         // Only the other bucket advances in snapshot 3. Fluss retains both offsets.
@@ -144,14 +144,61 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         TableBucketWriteResult<TestingWriteResult> progress =
                 new TableBucketWriteResult<>(
                         defaultTablePath, otherBucket, null, null, 4, -1, 1, null, 2L);
-        commit(Collections.singletonList(progress));
+        assertThat(commit(progress).hasProcessedLakeFileChanges()).isFalse();
         assertThat(lake.context.tieredLogEndOffsets())
                 .isEqualTo(Collections.singletonMap(otherBucket, 4L));
-        Map<TableBucket, Long> tiered =
-                admin.getLatestLakeSnapshot(defaultTablePath).get().getTableBucketsOffset();
+        Map<TableBucket, Long> tiered = latestSnapshot().getTableBucketsOffset();
         assertThat(tiered).containsEntry(bucket, 2L).containsEntry(otherBucket, 4L);
-        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
-                .isEqualTo(tiered);
+        assertThat(readableOffsets()).isEqualTo(tiered);
+    }
+
+    @Test
+    void testFileRewriteKeepsOffsets() throws Exception {
+        commitBucket(EMPTY_LAKE, 7);
+        long originalFileId = maxFileId();
+        Map<TableBucket, Long> offsets = latestSnapshot().getTableBucketsOffset();
+
+        registerRewrite();
+
+        assertThat(lake.latest).isNull();
+        LakeSnapshot after = latestSnapshot();
+        assertThat(after.getSnapshotId()).isEqualTo(10);
+        assertThat(after.getTableBucketsOffset()).isEqualTo(offsets);
+        assertThat(readableOffsets()).isEqualTo(offsets);
+        assertIdleLeaderNotified(10);
+
+        // The next write must use the registered manifest even though the rewrite has none.
+        commitBucket(10, 8);
+        assertThat(maxFileId()).isEqualTo(originalFileId + 2);
+    }
+
+    @Test
+    void testRetryFailedRewriteRegistration() throws Exception {
+        commitBucket(EMPTY_LAKE, 7);
+        String originalManifest = committedManifest();
+        snapshots.failNextRegistration = true;
+        assertThatThrownBy(this::registerRewrite).hasMessageContaining("Failed to register");
+        assertThat(latestSnapshot().getSnapshotId()).isOne();
+
+        registerRewrite();
+        assertThat(latestSnapshot().getSnapshotId()).isEqualTo(10);
+        assertThat(admin.getPositionIndexDeltaManifestPath(tableId, 1).get())
+                .isEqualTo(originalManifest);
+        assertThatThrownBy(() -> admin.getPositionIndexDeltaManifestPath(tableId, 2).get())
+                .cause()
+                .isInstanceOf(LakeTableSnapshotNotExistException.class);
+    }
+
+    @Test
+    void testLostRewriteRegistrationResponse() throws Exception {
+        commitBucket(EMPTY_LAKE, 7);
+        snapshots.loseNextRegistrationResponse = true;
+        assertThatThrownBy(this::registerRewrite)
+                .hasMessageContaining("Lost registration response");
+
+        // Registration succeeded, so the next round can write against the rewrite.
+        commitBucket(10, 8);
+        assertThat(maxFileId()).isEqualTo(2);
     }
 
     @Test
@@ -191,7 +238,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
 
     private void verifySnapshotRecovery() throws Exception {
         assertThat(lake.latest.getLakeSnapshotId()).isOne();
-        assertThatThrownBy(() -> admin.getLatestLakeSnapshot(defaultTablePath).get())
+        assertThatThrownBy(this::latestSnapshot)
                 .cause()
                 .isInstanceOf(LakeTableSnapshotNotExistException.class);
         assertThat(lake.getAbortedCommittables()).isEmpty();
@@ -203,14 +250,12 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
                 .hasMessageContaining("previousSnapshotId=null, recoveredSnapshotId=1");
         assertThat(lake.latest.getLakeSnapshotId()).isOne();
         assertThat(lake.getAbortedCommittables()).hasSize(1);
-        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId()).isOne();
-        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
-                .containsEntry(bucket, 1L);
+        assertThat(latestSnapshot().getSnapshotId()).isOne();
+        assertThat(readableOffsets()).containsEntry(bucket, 1L);
 
         commitBucket(1, 2);
         assertThat(maxFileId()).isOne();
-        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId())
-                .isEqualTo(2);
+        assertThat(latestSnapshot().getSnapshotId()).isEqualTo(2);
         assertIdleLeaderNotified(2);
     }
 
@@ -219,20 +264,18 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         commitBucket(EMPTY_LAKE, 10);
         lake.loseNextResponse = true;
         assertThatThrownBy(() -> commitBucket(1, 20)).hasMessage("Lost commit response");
-        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId()).isOne();
+        assertThat(latestSnapshot().getSnapshotId()).isOne();
 
         // The retry still reads snapshot 1, which has already expired in the lake.
         TableBucketWriteResult<TestingWriteResult> failed =
                 new TableBucketWriteResult<>(
                         defaultTablePath, bucket, null, null, -1, -1, 1, "expired base", 1L);
-        assertThatThrownBy(() -> commit(Collections.singletonList(failed)))
+        assertThatThrownBy(() -> commit(failed))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("expired base");
 
-        assertThat(admin.getLatestLakeSnapshot(defaultTablePath).get().getSnapshotId())
-                .isEqualTo(2);
-        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
-                .containsEntry(bucket, 20L);
+        assertThat(latestSnapshot().getSnapshotId()).isEqualTo(2);
+        assertThat(readableOffsets()).containsEntry(bucket, 20L);
         assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
         assertCommitFilesExist(true);
     }
@@ -247,12 +290,11 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
 
         // Another service registers snapshot 2 before this result reaches the committer.
         commitBucket(1, 20);
-        assertThatThrownBy(() -> commit(Collections.singletonList(delayed)))
+        assertThatThrownBy(() -> commit(delayed))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("planned on snapshot 1");
         assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
-        assertThat(admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset())
-                .containsEntry(bucket, 20L);
+        assertThat(readableOffsets()).containsEntry(bucket, 20L);
     }
 
     @Test
@@ -266,15 +308,16 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
             TableBucketWriteResult<TestingWriteResult> stale =
                     new TableBucketWriteResult<>(
                             defaultTablePath, bucket, null, result, 3, 0, 1, null, 2L);
-            assertThatThrownBy(() -> commit(Collections.singletonList(stale)))
-                    .hasMessageContaining("staged on snapshot 1");
+            assertThatThrownBy(() -> commit(stale)).hasMessageContaining("staged on snapshot 1");
         }
         assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
     }
 
     @Test
     void testMissingPositionIndexManifest() throws Exception {
-        commitBucket(EMPTY_LAKE, 1);
+        snapshots.failNextRegistration = true;
+        assertThatThrownBy(() -> commitBucket(EMPTY_LAKE, 1))
+                .hasMessageContaining("Failed to register");
         lake.latest
                 .getSnapshotProperties()
                 .remove(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY);
@@ -316,7 +359,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
                         "split failed",
                         EMPTY_LAKE);
 
-        assertThatThrownBy(() -> commit(Arrays.asList(success, failed)))
+        assertThatThrownBy(() -> commit(success, failed))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("split failed");
         assertThat(lake.context).isNull();
@@ -339,20 +382,49 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
                             1,
                             null,
                             baseSnapshotId);
-            commit(Collections.singletonList(writeResult));
+            commit(writeResult);
         }
     }
 
-    private void commit(List<TableBucketWriteResult<TestingWriteResult>> results) throws Exception {
-        committer.commitWriteResults(tableId, defaultTablePath, results);
+    private void registerRewrite() throws Exception {
+        // Snapshot 10 was created by another engine and carries no Fluss properties.
+        lake.latest = null;
+        try (StagedBucketWriter writer = store.stageBucket(bucket, 1)) {
+            writer.removeFile("file-7");
+            writer.addFile(0, "replacement");
+            StagedBucketDelta delta = writer.finish();
+            TableBucketWriteResult<TestingWriteResult> rewrite =
+                    new TableBucketWriteResult<>(
+                            defaultTablePath, bucket, null, null, -1, -1, 1, null, 1, 10L, delta);
+            TieringCommitResult<TestingCommittable> result = commit(rewrite);
+            assertThat(result.hasProcessedLakeFileChanges()).isTrue();
+            assertThat(result.getTargetLakeSnapshotId()).isEqualTo(10L);
+            assertThat(result.getCommittable()).isNull();
+        }
+    }
+
+    @SafeVarargs
+    private final TieringCommitResult<TestingCommittable> commit(
+            TableBucketWriteResult<TestingWriteResult>... results) throws Exception {
+        return committer.commitWriteResults(tableId, defaultTablePath, Arrays.asList(results));
+    }
+
+    private LakeSnapshot latestSnapshot() throws Exception {
+        return admin.getLatestLakeSnapshot(defaultTablePath).get();
+    }
+
+    private Map<TableBucket, Long> readableOffsets() throws Exception {
+        return admin.getReadableLakeSnapshot(defaultTablePath).get().getTableBucketsOffset();
+    }
+
+    private String committedManifest() {
+        return lake.context
+                .snapshotProperties()
+                .get(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY);
     }
 
     private long maxFileId() throws IOException {
-        String manifest =
-                lake.context
-                        .snapshotProperties()
-                        .get(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY);
-        return store.readDeltaManifest(manifest).getMaxFileId();
+        return store.readDeltaManifest(committedManifest()).getMaxFileId();
     }
 
     private void assertCommitFilesExist(boolean expected) throws IOException {
@@ -382,6 +454,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
 
     private static final class TestingSnapshotCommitter extends FlussTableLakeSnapshotCommitter {
         private boolean failNextRegistration;
+        private boolean loseNextRegistrationResponse;
 
         private TestingSnapshotCommitter(Configuration conf) {
             super(conf);
@@ -411,10 +484,15 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
                     logEndOffsets,
                     timestamps,
                     earliestSnapshotIdToKeep);
+            if (loseNextRegistrationResponse) {
+                loseNextRegistrationResponse = false;
+                throw new IOException("Lost registration response");
+            }
         }
     }
 
     private static final class DvLakeCommitter extends TestingLakeCommitter {
+        private final Map<Long, Map<String, String>> snapshotProperties = new HashMap<>();
         private CommitContext context;
         private CommittedLakeSnapshot latest;
         @Nullable private TableNoLongerTierableException tieringFailure;
@@ -431,6 +509,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
             latest =
                     new CommittedLakeSnapshot(
                             result.getCommittedSnapshotId(), context.snapshotProperties());
+            snapshotProperties.put(latest.getLakeSnapshotId(), latest.getSnapshotProperties());
             if (loseNextResponse) {
                 loseNextResponse = false;
                 throw new IOException("Lost commit response");
@@ -440,8 +519,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
 
         @Override
         public Map<String, String> getSnapshotProperties(long snapshotId) {
-            assertThat(snapshotId).isEqualTo(latest.getLakeSnapshotId());
-            return latest.getSnapshotProperties();
+            return snapshotProperties.getOrDefault(snapshotId, Collections.emptyMap());
         }
 
         @Override

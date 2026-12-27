@@ -21,13 +21,48 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.InstantiationUtils;
 
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import static org.assertj.core.api.Assertions.assertThat;
+import java.util.ArrayList;
+import java.util.List;
 
-/** Tests Java serialization and copying of engine-agnostic tiering splits. */
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+/** Tests engine-agnostic tiering splits. */
 class TieringSplitTest {
+
+    @Test
+    void testLakeFileChangeSplitPreservesFileLists() {
+        List<byte[]> added = new ArrayList<>();
+        byte[] task = {1, 2};
+        added.add(task);
+        List<String> removed = new ArrayList<>();
+        removed.add("old.parquet");
+        LakeFileChangeSplit split =
+                new LakeFileChangeSplit(
+                        TablePath.of("db", "table"),
+                        new TableBucket(1L, 0),
+                        null,
+                        1,
+                        0,
+                        1000L,
+                        7L,
+                        8L,
+                        added,
+                        removed);
+
+        added.clear();
+        removed.clear();
+        assertThat(split.getAddedFileSplits()).containsExactly(task);
+        assertThat(split.getRemovedFileNames()).containsExactly("old.parquet");
+        assertThatThrownBy(() -> split.getAddedFileSplits().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> split.getRemovedFileNames().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {true, false})

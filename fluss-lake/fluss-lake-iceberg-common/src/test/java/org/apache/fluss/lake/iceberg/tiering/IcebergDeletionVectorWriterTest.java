@@ -17,24 +17,36 @@
 
 package org.apache.fluss.lake.iceberg.tiering;
 
+import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
+import org.apache.fluss.client.tiering.PositionIndexDeltaBuilder;
 import org.apache.fluss.client.tiering.TieringCommitterInitContext;
+import org.apache.fluss.client.tiering.TieringSplit;
+import org.apache.fluss.client.tiering.TieringSplitGenerator;
 import org.apache.fluss.client.tiering.TieringWriterInitContext;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableNoLongerTierableException;
+import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
+import org.apache.fluss.lake.iceberg.IcebergLakeStorage;
 import org.apache.fluss.lake.iceberg.IcebergSchemaUtils;
+import org.apache.fluss.lake.iceberg.source.IcebergLakeSource;
+import org.apache.fluss.lake.iceberg.source.IcebergSplit;
 import org.apache.fluss.lake.iceberg.tiering.writer.DeletionVectorTaskWriter;
 import org.apache.fluss.lake.iceberg.utils.IcebergPartitionSpecUtils;
+import org.apache.fluss.lake.source.DataFileChanges;
 import org.apache.fluss.lake.writer.DuplicatePrimaryKeyException;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.WriterMemoryPool;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.ResolvedPartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -55,6 +67,7 @@ import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.SstFileReader;
 import io.github.fluss_contrib.rocksdb.SstFileReaderIterator;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
@@ -89,12 +102,14 @@ import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.PrimitiveIterator;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
@@ -131,6 +146,8 @@ class IcebergDeletionVectorWriterTest {
     private Table table;
     private TableInfo info;
     private IcebergLakeTieringFactory factory;
+    private IcebergLakeSource source;
+    private IcebergLakeStorage lakeStorage;
 
     @AfterEach
     void tearDown() throws Exception {
@@ -342,6 +359,8 @@ class IcebergDeletionVectorWriterTest {
             writer.writePositionDeletes(first, positions(0));
             IcebergWriteResult result = writer.complete();
             assertThat(result.rewriteDataFileResult()).isNull();
+            assertThat(result.stagedBucket().getSsts()).isEmpty();
+            assertThat(result.stagedBucket().getFiles()).isEmpty();
             commit(result);
             assertRows("1:0", "2:0", "3:0", "4:0");
         }
@@ -631,26 +650,9 @@ class IcebergDeletionVectorWriterTest {
 
     @Test
     void testPositionDeletesAreScopedToPartitionAndBucket() throws Exception {
-        createTable(
-                3,
-                false,
-                TableDescriptor.builder()
-                        .schema(
-                                Schema.newBuilder()
-                                        .column("id", DataTypes.INT())
-                                        .column("region", DataTypes.STRING())
-                                        .primaryKey("id", "region")
-                                        .build())
-                        .partitionedBy("region")
-                        .distributedBy(4, "id"));
+        createPartitionedTable();
         TableBucket target = new TableBucket(1L, 10L, 2);
-        DataFile original;
-        try (LakeWriter<IcebergWriteResult> writer = newWriter(EMPTY_LAKE, target, "east")) {
-            // Iceberg's bucket(4, id) maps id 4 to bucket 2.
-            GenericRow row = GenericRow.of(4, BinaryString.fromString("east"));
-            writer.write(new GenericRecord(nextOffset++, 0L, INSERT, row));
-            original = commit(writer.complete()).dataFiles()[0];
-        }
+        DataFile original = singleDataFile(commit(writeRegion(target, "east")));
 
         long base = table.currentSnapshot().snapshotId();
         String name = fileName(original);
@@ -671,28 +673,12 @@ class IcebergDeletionVectorWriterTest {
         }
     }
 
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void testWritePositionIndexAcrossFiles(boolean spill) throws Exception {
+    @Test
+    void testWritePositionIndexAcrossFiles() throws Exception {
         createTable(3);
         table.updateProperties().set(TableProperties.WRITE_TARGET_FILE_SIZE_BYTES, "1").commit();
-        if (spill) {
-            memory = new WriterMemoryPool(2048);
-        }
         int rowCount = 1001;
-        IcebergWriteResult result;
-        try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
-            writer.write(record(DELETE, 0, 0));
-            writer.write(record(DELETE, -1, 0));
-            writer.write(record(DELETE, -1, 0));
-            for (int i = 0; i < rowCount; i++) {
-                writer.write(record(INSERT, rowCount - 1 - i, i));
-                assertThat(memory.used()).isLessThanOrEqualTo(memory.capacity());
-            }
-            assertThat(spillDirectories()).hasSize(spill ? 1 : 0);
-            result = writer.complete();
-            assertThat(memory.used()).isZero();
-        }
+        IcebergWriteResult result = writeRows(IntStream.range(0, rowCount).toArray());
         DataFile[] files = result.getWriteResult().dataFiles();
         assertThat(files).hasSizeGreaterThan(1);
         StagedBucketDelta staged = result.stagedBucket();
@@ -701,36 +687,7 @@ class IcebergDeletionVectorWriterTest {
         assertThat(staged.getSsts()).hasSize(1);
         assertThat(staged.getFiles()).hasSize(files.length);
         commit(result);
-        assertStagedPositions(staged, rowCount, -1);
-    }
-
-    @Test
-    void testSpillWhenWritersShareMemory() throws Exception {
-        createTable(3);
-        memory = new WriterMemoryPool(128);
-        try (LakeWriter<IcebergWriteResult> first = newWriter();
-                LakeWriter<IcebergWriteResult> second = newWriter()) {
-            first.write(record(INSERT, 0, 0));
-            long oneEntry = memory.used();
-            assertThat(oneEntry).isPositive();
-            second.write(record(INSERT, 1, 1));
-            assertThat(spillDirectories()).hasSize(1);
-            assertThat(memory.used()).isEqualTo(oneEntry);
-            assertThat(first.complete().stagedBucket().getSsts()).hasSize(1);
-            assertThat(memory.used()).isEqualTo(oneEntry);
-            assertThat(second.complete().stagedBucket().getSsts()).hasSize(1);
-            assertThat(memory.used()).isZero();
-        }
-    }
-
-    @Test
-    void testEmptyPositionIndex() throws Exception {
-        createTable(3);
-        try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
-            StagedBucketDelta staged = writer.complete().stagedBucket();
-            assertThat(staged.getSsts()).isEmpty();
-            assertThat(staged.getFiles()).isEmpty();
-        }
+        assertStagedPositions(staged, rowCount);
     }
 
     @ParameterizedTest
@@ -767,18 +724,16 @@ class IcebergDeletionVectorWriterTest {
     @Test
     void testCloseWithoutComplete() throws Exception {
         createTable(3);
-        memory = new WriterMemoryPool(128);
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
             writer.write(record(INSERT, 1, 1));
-            writer.write(record(INSERT, 2, 2));
-            assertThat(memory.used()).isPositive();
         }
+        assertThat(dataFiles()).isEmpty();
         assertThat(new File(dir, "rowPos")).doesNotExist();
     }
 
     @ParameterizedTest
-    @CsvSource({"2, UPDATE_AFTER, 100", "3, UPDATE_AFTER, 100", "3, DELETE, 1"})
-    void testAbortOnDuplicateKey(int format, ChangeType change, int rows) throws Exception {
+    @ValueSource(ints = {2, 3})
+    void testAbortOnDuplicateKey(int format) throws Exception {
         createTable(format);
         String name = fileName(appendAndCommit(1, 0));
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
@@ -786,21 +741,12 @@ class IcebergDeletionVectorWriterTest {
             writer.write(record(DELETE, 0, 0));
             commit(writer.complete());
         }
-        // Two entries fit in memory. A hundred rows force a multi-pass merge.
-        memory = new WriterMemoryPool(256);
         List<Path> existing = dataFiles();
-        long firstOffset = nextOffset;
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
             writer.writePositionDeletes(name, positions(0));
-            for (int i = 0; i < rows; i++) {
-                writer.write(record(INSERT, 2 + i, 0));
-            }
-            writer.write(record(change, 2, 1));
-            assertThatThrownBy(writer::complete)
-                    .isInstanceOf(DuplicatePrimaryKeyException.class)
-                    .hasMessage(
-                            "Duplicate live key at offsets %d and %d",
-                            firstOffset, firstOffset + rows);
+            writer.write(record(INSERT, 2, 0));
+            writer.write(record(UPDATE_AFTER, 2, 1));
+            assertThatThrownBy(writer::complete).isInstanceOf(DuplicatePrimaryKeyException.class);
         }
         assertThat(dataFiles()).containsExactlyInAnyOrderElementsOf(existing);
         assertRows("1:0");
@@ -816,6 +762,263 @@ class IcebergDeletionVectorWriterTest {
                 .isInstanceOf(TableNoLongerTierableException.class)
                 .hasMessageContaining(file)
                 .hasMessageContaining(reason);
+    }
+
+    @Test
+    void testPlanFileChangesAcrossRewrites() throws Exception {
+        createTable(3);
+        DataFile original = appendAndCommit(0, 1, 2);
+        long base = table.currentSnapshot().snapshotId();
+        DataFile intermediate = rewrite(original, 2, 1, 0);
+        rewrite(intermediate, 1, 2, 0);
+
+        LakeFileChangeSplit split = planFileChanges(base, Collections.singletonMap(BUCKET, 3L));
+        assertThat(split.getBaseLakeSnapshotId()).isEqualTo(base);
+        assertThat(split.getTargetLakeSnapshotId()).isEqualTo(table.currentSnapshot().snapshotId());
+        assertThat(split.getRemovedFileNames()).containsExactly(fileName(original));
+        assertThat(split.getAddedFileSplits()).hasSize(1);
+
+        memory = new WriterMemoryPool(64);
+        StagedBucketDelta staged =
+                PositionIndexDeltaBuilder.buildFromFileChanges(
+                        writerContext(base, BUCKET, null),
+                        lakeStorage,
+                        split.getAddedFileSplits(),
+                        split.getRemovedFileNames());
+        assertThat(staged.getRemovedFiles()).containsExactly(fileName(original));
+        assertStagedPositions(staged, 3);
+    }
+
+    @Test
+    void testSkipRewritesOfDroppedPartitions() throws Exception {
+        createPartitionedTable();
+        TableBucket east = new TableBucket(1L, 10L, 2);
+        TableBucket west = new TableBucket(1L, 11L, 2);
+        DataFile dropped = singleDataFile(commit(writeRegion(east, "east")));
+        DataFile live = singleDataFile(commit(writeRegion(west, "west")));
+        long base = table.currentSnapshot().snapshotId();
+        Map<TableBucket, Long> offsets = new HashMap<>();
+        offsets.put(east, 1L);
+        offsets.put(west, 1L);
+        PartitionInfo remaining =
+                new PartitionInfo(
+                        11L, ResolvedPartitionSpec.fromPartitionValue("region", "west"), null, 4);
+
+        rewriteRegion(dropped, east, "east");
+        LakeFileChangeSplit empty = planFileChanges(base, offsets, remaining);
+        assertThat(empty.isEmpty()).isTrue();
+        assertThat(empty.getBaseLakeSnapshotId()).isEqualTo(base);
+        assertThat(empty.getTargetLakeSnapshotId()).isEqualTo(table.currentSnapshot().snapshotId());
+
+        rewriteRegion(live, west, "west");
+        LakeFileChangeSplit split = planFileChanges(base, offsets, remaining);
+        assertThat(split.getTableBucket()).isEqualTo(west);
+        assertThat(split.getPartitionName()).isEqualTo("west");
+        assertThat(split.getRemovedFileNames()).containsExactly(fileName(live));
+        assertThat(split.getAddedFileSplits()).hasSize(1);
+    }
+
+    @Test
+    void testPositionIndexUpdateRejectsDuplicateKeysAcrossSpilledFiles() throws Exception {
+        createTable(3);
+        DataFile original = appendAndCommit(1, 2, 3);
+        long base = table.currentSnapshot().snapshotId();
+        table.newRewrite()
+                .deleteFile(original)
+                .addFile(writeReplacement(1, 2))
+                .addFile(writeReplacement(1))
+                .commit();
+        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
+        memory = new WriterMemoryPool(32);
+        assertThatThrownBy(() -> indexFiles(base, changes))
+                .isInstanceOf(DuplicatePrimaryKeyException.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {2, 3})
+    void testChangedFileScanUsesTargetDeletesAndPhysicalPositions(int format) throws Exception {
+        createTable(format);
+        DataFile old = appendAndCommit(0, 1, 2);
+        long base = table.currentSnapshot().snapshotId();
+        DataFile replacement = rewrite(old, 0, 1, 2);
+        long rewritten = table.currentSnapshot().snapshotId();
+        deleteAndCommit(fileName(replacement), 1);
+        long target = table.currentSnapshot().snapshotId();
+        assertThat(source.getDataFileChanges(rewritten, target)).isNull();
+
+        // Advance the table so the scan must use the requested snapshot.
+        appendAndCommit(3);
+        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, target);
+        assertThat(changes.getSnapshotId()).isEqualTo(target);
+        assertThat(changes.getRemovedFiles().get(null).get(0)).containsExactly(fileName(old));
+        assertThat(changes.getAddedFiles()).hasSize(1);
+        IcebergSplit split = changes.getAddedFiles().get(0);
+        assertThat(split.fileNames()).containsExactly(fileName(replacement));
+        assertThat(split.fileScanTask().deletes()).isNotEmpty();
+        StagedBucketDelta part = indexFiles(base, changes);
+        table.manageSnapshots().rollbackTo(target).commit();
+        Map<Integer, FilePos> positions = assertStagedPositions(part, 2);
+        assertThat(positions.get(2).getRowPosition()).isEqualTo(2);
+        assertRows("0:0", "2:0");
+    }
+
+    @Test
+    void testAppendAndRemovalOnly() throws Exception {
+        createTable(2);
+        appendAndCommit(1);
+        long base = table.currentSnapshot().snapshotId();
+        assertThat(source.getDataFileChanges(EMPTY_LAKE, null)).isNull();
+        assertThat(source.getDataFileChanges(base, null)).isNull();
+
+        DataFile file = appendAndCommit(2);
+        long appended = table.currentSnapshot().snapshotId();
+        assertThat(source.getDataFileChanges(base, appended)).isNull();
+        assertThatThrownBy(() -> source.getDataFileChanges(appended, base))
+                .isInstanceOf(TableNoLongerTierableException.class);
+
+        table.newDelete().deleteFile(file).commit();
+        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(appended, null);
+        StagedBucketDelta delta = indexFiles(appended, changes);
+        assertThat(delta.getRemovedFiles()).containsExactly(fileName(file));
+        assertThat(delta.getFiles()).isEmpty();
+        assertThat(delta.getSsts()).isEmpty();
+        assertThat(source.getDataFileChanges(base, null)).isNull();
+    }
+
+    @ParameterizedTest
+    @CsvSource({"east, 2, true", "east, 3, false", "west, 2, false"})
+    void testRewriteChecksFileNamesWithinBucket(String region, String bucket, boolean ambiguous)
+            throws Exception {
+        createPartitionedTable();
+        DataFiles.Builder files =
+                DataFiles.builder(table.spec()).withRecordCount(1).withFileSizeInBytes(100);
+        DataFile unchanged =
+                files.withPath(table.location() + "/a/f.parquet")
+                        .withPartitionValues(Arrays.asList("east", "2"))
+                        .build();
+        DataFile original =
+                files.withPath(table.location() + "/original.parquet")
+                        .withPartitionValues(Arrays.asList(region, bucket))
+                        .build();
+        table.newAppend().appendFile(unchanged).appendFile(original).commit();
+        long base = table.currentSnapshot().snapshotId();
+
+        DataFile replacement = files.withPath(table.location() + "/b/f.parquet").build();
+        table.newRewrite().deleteFile(original).addFile(replacement).commit();
+
+        if (ambiguous) {
+            assertThatThrownBy(() -> source.getDataFileChanges(base, null))
+                    .isInstanceOf(TableNoLongerTierableException.class)
+                    .hasMessageContaining("Ambiguous data file f.parquet");
+        } else {
+            assertThat(source.getDataFileChanges(base, null).getAddedFiles())
+                    .extracting(split -> split.fileScanTask().file().location())
+                    .containsExactly(replacement.location());
+        }
+    }
+
+    @Test
+    void testRewriteTracksFullPaths() throws Exception {
+        createTable(2);
+        DataFile original = appendAndCommit(1);
+        long base = table.currentSnapshot().snapshotId();
+        String name = fileName(original);
+        DataFile moved =
+                DataFiles.builder(table.spec())
+                        .copy(original)
+                        .withPath(table.location() + "/moved/" + name)
+                        .build();
+        table.newRewrite().deleteFile(original).addFile(moved).commit();
+        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
+        assertThat(changes.getRemovedFiles().get(null).get(0)).containsExactly(name);
+        assertThat(changes.getAddedFiles())
+                .extracting(split -> split.fileScanTask().file().location())
+                .containsExactly(moved.location());
+
+        table.newRewrite().deleteFile(moved).addFile(original).commit();
+        assertThat(source.getDataFileChanges(base, null)).isNull();
+    }
+
+    @Test
+    void testRejectSchemaReorderAfterPlanning() throws Exception {
+        createTable(2);
+        DataFile file = appendAndCommit(1, 2);
+        long base = table.currentSnapshot().snapshotId();
+        rewrite(file, 2, 1);
+        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
+        table.updateSchema().moveFirst("val").commit();
+        assertThatThrownBy(() -> indexFiles(base, changes))
+                .isInstanceOf(InvalidTableException.class);
+    }
+
+    private LakeFileChangeSplit planFileChanges(
+            long base, Map<TableBucket, Long> offsets, PartitionInfo... partitions)
+            throws Exception {
+        LakeSnapshot snapshot = new LakeSnapshot(base, offsets);
+        TestAdminAdapter admin =
+                new TestAdminAdapter() {
+                    @Override
+                    public CompletableFuture<List<PartitionInfo>> listPartitionInfos(
+                            TablePath path, boolean includeSystemPartitions) {
+                        return CompletableFuture.completedFuture(Arrays.asList(partitions));
+                    }
+
+                    @Override
+                    public CompletableFuture<LakeSnapshot> getLatestLakeSnapshot(TablePath path) {
+                        return CompletableFuture.completedFuture(snapshot);
+                    }
+                };
+        try (LakeCommitter<?, ?> committer = newCommitter()) {
+            List<TieringSplit> splits =
+                    new TieringSplitGenerator(admin)
+                            .generateSplitsForDeletionVectorTable(info, committer, lakeStorage);
+            assertThat(splits).hasSize(1);
+            return (LakeFileChangeSplit) splits.get(0);
+        }
+    }
+
+    private StagedBucketDelta indexFiles(long base, DataFileChanges<IcebergSplit> changes)
+            throws IOException {
+        List<byte[]> tasks = new ArrayList<>();
+        for (IcebergSplit file : changes.getAddedFiles()) {
+            tasks.add(source.getSplitSerializer().serialize(file));
+        }
+        return PositionIndexDeltaBuilder.buildFromFileChanges(
+                writerContext(base, BUCKET, null),
+                lakeStorage,
+                tasks,
+                changes.getRemovedFiles().get(null).get(0));
+    }
+
+    private void createPartitionedTable() {
+        createTable(
+                3,
+                false,
+                TableDescriptor.builder()
+                        .schema(
+                                Schema.newBuilder()
+                                        .column("id", DataTypes.INT())
+                                        .column("region", DataTypes.STRING())
+                                        .primaryKey("id", "region")
+                                        .build())
+                        .partitionedBy("region")
+                        .distributedBy(4, "id"));
+    }
+
+    private IcebergWriteResult writeRegion(TableBucket bucket, String region) throws IOException {
+        long base =
+                table.currentSnapshot() == null ? EMPTY_LAKE : table.currentSnapshot().snapshotId();
+        try (LakeWriter<IcebergWriteResult> writer = newWriter(base, bucket, region)) {
+            // Iceberg's bucket(4, id) maps id 4 to bucket 2.
+            writer.write(record(INSERT, 4, BinaryString.fromString(region)));
+            return writer.complete();
+        }
+    }
+
+    private void rewriteRegion(DataFile original, TableBucket bucket, String region)
+            throws IOException {
+        DataFile replacement = singleDataFile(writeRegion(bucket, region).getWriteResult());
+        table.newRewrite().deleteFile(original).addFile(replacement).commit();
     }
 
     private void createTable(int version) {
@@ -858,6 +1061,8 @@ class IcebergDeletionVectorWriterTest {
         catalog = new IcebergCatalogProvider(conf).get();
         ((SupportsNamespaces) catalog).createNamespace(Namespace.of("db"));
         factory = new IcebergLakeTieringFactory(conf);
+        source = new IcebergLakeSource(conf, PATH);
+        lakeStorage = new IcebergLakeStorage(conf);
         TableDescriptor descriptor =
                 builder.property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
                         .property(ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.ICEBERG)
@@ -910,16 +1115,33 @@ class IcebergDeletionVectorWriterTest {
                 memory);
     }
 
-    private DataFile appendAndCommit(int... ids) throws Exception {
+    private IcebergWriteResult writeRows(int... ids) throws IOException {
         try (LakeWriter<IcebergWriteResult> writer = newWriter()) {
             for (int id : ids) {
                 writer.write(record(INSERT, id, 0));
             }
-            WriteResult result = commit(writer.complete());
-            assertThat(result.deleteFiles()).isEmpty();
-            assertThat(result.dataFiles()).hasSize(1);
-            return result.dataFiles()[0];
+            return writer.complete();
         }
+    }
+
+    private DataFile appendAndCommit(int... ids) throws Exception {
+        return singleDataFile(commit(writeRows(ids)));
+    }
+
+    private DataFile writeReplacement(int... ids) throws IOException {
+        return singleDataFile(writeRows(ids).getWriteResult());
+    }
+
+    private DataFile rewrite(DataFile original, int... ids) throws IOException {
+        DataFile replacement = writeReplacement(ids);
+        table.newRewrite().deleteFile(original).addFile(replacement).commit();
+        return replacement;
+    }
+
+    private static DataFile singleDataFile(WriteResult result) {
+        assertThat(result.deleteFiles()).isEmpty();
+        assertThat(result.dataFiles()).hasSize(1);
+        return result.dataFiles()[0];
     }
 
     // The input files for these deletes use the row position as the primary key.

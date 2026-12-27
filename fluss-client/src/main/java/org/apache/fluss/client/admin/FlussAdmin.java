@@ -113,6 +113,7 @@ import org.apache.fluss.rpc.messages.ListOffsetsRequest;
 import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsRequest;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
 import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
 import org.apache.fluss.rpc.messages.ListTablesRequest;
@@ -695,6 +696,17 @@ public class FlussAdmin implements Admin {
         }
         return gateway.listKvSnapshots(request)
                 .thenApply(ClientRpcMessageUtils::toActiveKvSnapshots);
+    }
+
+    @Override
+    public CompletableFuture<String> getPositionIndexDeltaManifestPath(
+            long tableId, long snapshotId) {
+        ListPositionIndexDeltaManifestsRequest request =
+                new ListPositionIndexDeltaManifestsRequest()
+                        .setTableId(tableId)
+                        .setSnapshotId(snapshotId);
+        return gateway.listPositionIndexDeltaManifests(request)
+                .thenApply(response -> response.getManifestPathAt(0));
     }
 
     @Override

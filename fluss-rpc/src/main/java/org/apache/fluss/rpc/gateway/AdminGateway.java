@@ -73,6 +73,8 @@ import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsRequest;
 import org.apache.fluss.rpc.messages.ListInProgressBulkLoadsResponse;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsResponse;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsRequest;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressResponse;
 import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
@@ -297,6 +299,11 @@ public interface AdminGateway extends AdminReadOnlyGateway {
      */
     @RPC(api = ApiKeys.LIST_KV_SNAPSHOTS)
     CompletableFuture<ListKvSnapshotsResponse> listKvSnapshots(ListKvSnapshotsRequest request);
+
+    /** Lists position index delta manifests for one lake snapshot or all retained snapshots. */
+    @RPC(api = ApiKeys.LIST_POSITION_INDEX_DELTA_MANIFESTS)
+    CompletableFuture<ListPositionIndexDeltaManifestsResponse> listPositionIndexDeltaManifests(
+            ListPositionIndexDeltaManifestsRequest request);
 
     /** Starts a bulk load or returns the retained transaction for the same ID. */
     @RPC(api = ApiKeys.BEGIN_BULK_LOAD)

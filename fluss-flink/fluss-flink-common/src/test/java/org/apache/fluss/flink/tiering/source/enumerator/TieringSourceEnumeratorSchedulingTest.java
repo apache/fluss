@@ -19,13 +19,22 @@ package org.apache.fluss.flink.tiering.source.enumerator;
 
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringSplitGenerator;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.flink.tiering.TestingLakeTieringFactory;
+import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
+import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
+import org.apache.fluss.flink.tiering.event.LakeFileChangesProcessedEvent;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
+import org.apache.fluss.lake.committer.LakeCommitter;
+import org.apache.fluss.lake.lakestorage.LakeStorage;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
@@ -183,6 +192,131 @@ class TieringSourceEnumeratorSchedulingTest {
                                                                     .getTableBucket()
                                                                     .getTableId())
                                             .containsExactly(2L));
+        }
+    }
+
+    @Test
+    void testDeletionVectorTableValidationFailure() throws Throwable {
+        TestingLakeTieringFactory factory =
+                new TestingLakeTieringFactory() {
+                    @Override
+                    public void validateTable(TableInfo tableInfo) throws IOException {
+                        throw new IOException("Incompatible partition spec");
+                    }
+                };
+        try (Fixture fixture = Fixture.forRewrite(factory)) {
+            fixture.addTable(1, true, true);
+            fixture.requestTable();
+            fixture.context.runNextOneTimeCallable();
+            assertThat(fixture.context.getSplitsAssignmentSequence()).isEmpty();
+
+            fixture.context.runPeriodicCallable(0);
+            LakeTieringHeartbeatRequest heartbeat = fixture.claims().get(1);
+            assertThat(heartbeat.getFinishedTablesList()).isEmpty();
+            assertThat(heartbeat.getFailedTablesList())
+                    .singleElement()
+                    .satisfies(reported -> assertThat(reported.getTableId()).isEqualTo(1));
+        }
+    }
+
+    @Test
+    void testDeletionVectorLogSplitsAreNeverForceFinished() throws Throwable {
+        TieringSplitGenerator generator =
+                new TieringSplitGenerator(new TestAdminAdapter()) {
+                    @Override
+                    public List<TieringSplit> generateSplitsForDeletionVectorTable(
+                            TableInfo table, LakeCommitter<?, ?> committer, LakeStorage storage) {
+                        return Collections.singletonList(splitFor(table));
+                    }
+                };
+        try (Fixture fixture =
+                new Fixture(1, new MetricListener(), generator, new TestingLakeTieringFactory())) {
+            fixture.addTable(1, false, true);
+            fixture.requestTable();
+            fixture.context.runNextOneTimeCallable();
+
+            assertThat(fixture.context.getSplitsAssignmentSequence()).hasSize(1);
+            assertThat(fixture.timer.getActiveNonPeriodicScheduledTask()).isEmpty();
+
+            fixture.enumerator.handleSourceEvent(0, new FinishedTieringEvent(1));
+            fixture.context.runNextOneTimeCallable();
+            assertThat(fixture.finishedTableReports())
+                    .singleElement()
+                    .satisfies(report -> assertThat(report.getForceFinishedTablesCount()).isZero());
+        }
+    }
+
+    @Test
+    void testLakeFileChangesReplanOnceWithoutReleasingTable() throws Throwable {
+        try (Fixture fixture = Fixture.forRewrite(new TestingLakeTieringFactory())) {
+            fixture.addTable(1, true, true);
+            fixture.requestTable();
+            fixture.context.runNextOneTimeCallable();
+            assertThat(fixture.context.getSplitsAssignmentSequence()).hasSize(1);
+            assertThat(fixture.timer.getActiveNonPeriodicScheduledTask()).isEmpty();
+
+            // A late event for the previous snapshot must not consume the pending assignment.
+            fixture.enumerator.handleSourceEvent(0, new LakeFileChangesProcessedEvent(1, 7));
+            assertThat(fixture.context.getOneTimeCallables()).isEmpty();
+
+            LakeFileChangesProcessedEvent processed = new LakeFileChangesProcessedEvent(1, 8);
+            fixture.enumerator.handleSourceEvent(0, processed);
+            fixture.enumerator.handleSourceEvent(0, processed);
+            assertThat(fixture.context.getOneTimeCallables()).hasSize(1);
+            fixture.context.runNextOneTimeCallable();
+            assertThat(fixture.claims()).hasSize(1);
+            fixture.context.runPeriodicCallable(0);
+            assertThat(fixture.finishedTableReports()).hasSize(1);
+        }
+    }
+
+    private static class RewriteSplitGenerator extends TieringSplitGenerator {
+        private boolean planned;
+
+        private RewriteSplitGenerator() {
+            super(new TestAdminAdapter());
+        }
+
+        @Override
+        public List<TieringSplit> generateSplitsForDeletionVectorTable(
+                TableInfo table, LakeCommitter<?, ?> committer, LakeStorage storage) {
+            if (planned) {
+                return Collections.emptyList();
+            }
+            planned = true;
+            return Collections.singletonList(
+                    new LakeFileChangeSplit(
+                            table.getTablePath(),
+                            new TableBucket(table.getTableId(), 0),
+                            null,
+                            1,
+                            0,
+                            1000,
+                            7,
+                            8,
+                            Collections.emptyList(),
+                            Collections.emptyList()));
+        }
+    }
+
+    @Test
+    void testFailedRoundDoesNotCarryTimeoutIntoRetry() throws Throwable {
+        try (Fixture fixture = new Fixture()) {
+            fixture.addTable(1, false);
+            fixture.requestTable();
+            fixture.timer.triggerNonPeriodicScheduledTasks();
+            fixture.context.runCoordinatorCalls();
+            fixture.enumerator.handleSourceEvent(0, new FailedTieringEvent(1, "commit failed"));
+            fixture.context.runNextOneTimeCallable();
+
+            fixture.addTable(1, false);
+            fixture.requestTable();
+            fixture.enumerator.handleSourceEvent(0, new FinishedTieringEvent(1));
+            fixture.context.runNextOneTimeCallable();
+
+            assertThat(fixture.finishedTableReports())
+                    .singleElement()
+                    .satisfies(report -> assertThat(report.getForceFinishedTablesCount()).isZero());
         }
     }
 
@@ -384,6 +518,14 @@ class TieringSourceEnumeratorSchedulingTest {
         }
 
         private Fixture(int parallelism, MetricListener metricListener) {
+            this(parallelism, metricListener, null, new TestingLakeTieringFactory());
+        }
+
+        private Fixture(
+                int parallelism,
+                MetricListener metricListener,
+                TieringSplitGenerator dvGenerator,
+                TestingLakeTieringFactory factory) {
             this.context = new TestingContext(parallelism, metricListener);
             when(gateway.lakeTieringHeartbeat(any()))
                     .thenAnswer(invocation -> respondToHeartbeat(invocation.getArgument(0)));
@@ -392,11 +534,16 @@ class TieringSourceEnumeratorSchedulingTest {
                             new Configuration(),
                             new Configuration(),
                             context,
-                            new TestingLakeTieringFactory(),
+                            factory,
+                            new TestingValuesLakeStorage(),
                             30_000L,
                             timer);
-            enumerator.start(gateway, admin, generator);
+            enumerator.start(gateway, admin, dvGenerator == null ? generator : dvGenerator);
             registerReader(0, 0);
+        }
+
+        private static Fixture forRewrite(TestingLakeTieringFactory factory) {
+            return new Fixture(1, new MetricListener(), new RewriteSplitGenerator(), factory);
         }
 
         private void registerReader(int subtaskId, int attemptNumber) {
@@ -431,10 +578,19 @@ class TieringSourceEnumeratorSchedulingTest {
         }
 
         private TableInfo addTable(long id, boolean empty) throws Exception {
+            return addTable(id, empty, false);
+        }
+
+        private TableInfo addTable(long id, boolean empty, boolean dv) throws Exception {
             TablePath path = TablePath.of("db", "table_" + id);
             TableDescriptor descriptor =
                     TableDescriptor.builder()
-                            .schema(Schema.newBuilder().column("id", DataTypes.INT()).build())
+                            .schema(
+                                    Schema.newBuilder()
+                                            .column("id", DataTypes.INT())
+                                            .primaryKey("id")
+                                            .build())
+                            .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, dv)
                             .distributedBy(1)
                             .build();
             TableInfo info = TableInfo.of(path, id, 0, descriptor, null, 0, 0);

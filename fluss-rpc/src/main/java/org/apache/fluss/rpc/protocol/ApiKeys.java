@@ -148,7 +148,8 @@ public enum ApiKeys {
     GET_BULK_LOAD_INFO(1081, 0, 0, PUBLIC),
     LIST_IN_PROGRESS_BULK_LOADS(1082, 0, 0, PUBLIC),
     PUT_INDEX(1083, 0, 0, PRIVATE),
-    GET_DELETION_VECTORS(1084, 0, 0, PRIVATE);
+    GET_DELETION_VECTORS(1084, 0, 0, PRIVATE),
+    LIST_POSITION_INDEX_DELTA_MANIFESTS(1085, 0, 0, PRIVATE);
 
     /** First PUT_KV version supporting batches with per-record mutation types. */
     public static final short PUT_KV_MUTATION_TYPE_VERSION = 4;

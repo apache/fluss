@@ -31,7 +31,7 @@ import org.apache.iceberg.Schema;
 import java.util.List;
 
 /** Validates that an Iceberg partition spec is compatible with Fluss lake tiering. */
-final class IcebergPartitionSpecValidator {
+public final class IcebergPartitionSpecValidator {
 
     private IcebergPartitionSpecValidator() {}
 
@@ -64,7 +64,8 @@ final class IcebergPartitionSpecValidator {
         }
     }
 
-    private static boolean compatibleWith(PartitionSpec currentSpec, PartitionSpec expectedSpec) {
+    /** Checks that both specs map rows to the same Fluss partition and bucket. */
+    public static boolean compatibleWith(PartitionSpec currentSpec, PartitionSpec expectedSpec) {
         List<PartitionField> currentFields = currentSpec.fields();
         List<PartitionField> expectedFields = expectedSpec.fields();
         if (currentFields.size() != expectedFields.size()) {
