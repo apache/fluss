@@ -1818,6 +1818,9 @@ struct Configuration {
     std::string security_sasl_username;
     // SASL password (required when security_protocol is "sasl")
     std::string security_sasl_password;
+    // SASL/PLAIN user to act as, which needs a server-side proxy grant.
+    // Empty (default) uses the authenticated user
+    std::string security_sasl_authorization_id;
     // Capacity of the send queue; new lookups wait when it is full.
     // Each bucket also holds up to this many lookups while waiting for a leader.
     // Additional lookups for that bucket fail immediately with a buffer exhaustion error

@@ -261,6 +261,7 @@ inline ffi::FfiConfig to_ffi_config(const Configuration& config) {
     ffi_config.security_sasl_mechanism = rust::String(config.security_sasl_mechanism);
     ffi_config.security_sasl_username = rust::String(config.security_sasl_username);
     ffi_config.security_sasl_password = rust::String(config.security_sasl_password);
+    ffi_config.security_sasl_authorization_id = rust::String(config.security_sasl_authorization_id);
     ffi_config.lookup_queue_size = config.lookup_queue_size;
     ffi_config.lookup_max_pending_operations = config.lookup_max_pending_operations;
     ffi_config.lookup_max_batch_size = config.lookup_max_batch_size;

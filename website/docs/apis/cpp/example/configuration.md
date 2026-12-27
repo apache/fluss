@@ -56,3 +56,23 @@ config.security_sasl_password = "admin-secret";
 fluss::Connection conn;
 fluss::Result result = fluss::Connection::Create(config, conn);
 ```
+
+A service can run requests as an end user, so that Fluss applies that user's ACLs, by
+setting the SASL/PLAIN authorization ID. The service still authenticates with its own
+username and password, and the server must grant it the target user in
+`security.sasl.listener.name.{listenerName}.plain.proxy-users`:
+
+```cpp
+fluss::Configuration config;
+config.bootstrap_servers = "127.0.0.1:9123";
+config.security_protocol = "sasl";
+config.security_sasl_mechanism = "PLAIN";
+config.security_sasl_username = "gateway";
+config.security_sasl_password = "gateway-secret";
+config.security_sasl_authorization_id = "alice";
+
+fluss::Connection conn;
+fluss::Result result = fluss::Connection::Create(config, conn);
+```
+
+When the authorization ID is empty, the authenticated user is used.

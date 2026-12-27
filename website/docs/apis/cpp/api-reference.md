@@ -56,6 +56,7 @@ Complete API reference for the Fluss C++ client.
 | `security_sasl_mechanism`             | `std::string` | `"PLAIN"`            | SASL mechanism (only `"PLAIN"` is supported)                                             |
 | `security_sasl_username`              | `std::string` | (empty)              | SASL username (required when protocol is `"sasl"`)                                       |
 | `security_sasl_password`              | `std::string` | (empty)              | SASL password (required when protocol is `"sasl"`)                                       |
+| `security_sasl_authorization_id`      | `std::string` | (empty)              | SASL/PLAIN user to act as; requires a server-side proxy grant. Empty uses the authenticated user |
 
 ## `Connection`
 
