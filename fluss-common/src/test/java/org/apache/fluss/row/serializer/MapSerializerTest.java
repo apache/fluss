@@ -30,10 +30,26 @@ import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.Collections;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link MapSerializer}. */
 public class MapSerializerTest {
+
+    @Test
+    public void testToBinaryMapRejectsNullKeys() {
+        MapSerializer serializer =
+                new MapSerializer(
+                        DataTypes.INT(), DataTypes.INT(), BinaryRow.BinaryRowFormat.INDEXED);
+        GenericMap map = new GenericMap(Collections.singletonMap(null, 1));
+
+        assertThatThrownBy(() -> serializer.toBinaryMap(map))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("MAP keys cannot be null");
+    }
+
 
     @Test
     public void testToBinaryMapWithCompactedFormat() {

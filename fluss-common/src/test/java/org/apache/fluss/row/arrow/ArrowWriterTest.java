@@ -20,6 +20,7 @@ package org.apache.fluss.row.arrow;
 import org.apache.fluss.memory.ManagedPagedOutputView;
 import org.apache.fluss.memory.TestingMemorySegmentPool;
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.GenericMap;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.BufferAllocator;
 import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
@@ -29,6 +30,7 @@ import org.apache.fluss.types.RowType;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.Collections;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.NO_COMPRESSION;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -43,6 +45,21 @@ class ArrowWriterTest {
                     DataTypes.FIELD(
                             "nested",
                             DataTypes.ROW(DataTypes.FIELD("payload", DataTypes.BYTES()))));
+
+    @Test
+    void testRejectsNullMapKeys() throws IOException {
+        RowType schema = DataTypes.ROW(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()));
+        GenericRow row = GenericRow.of(new GenericMap(Collections.singletonMap(null, 1)));
+
+        try (BufferAllocator allocator = new RootAllocator();
+                ArrowWriterPool pool = new ArrowWriterPool(allocator);
+                ArrowWriter writer =
+                        pool.getOrCreateWriter(1L, 1, BUFFER_SIZE, schema, NO_COMPRESSION)) {
+            assertThatThrownBy(() -> writer.writeRow(row))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("MAP keys cannot be null");
+        }
+    }
 
     @Test
     void testFlatSizeChecksMatchIpcWithoutSettingRowCount() throws IOException {

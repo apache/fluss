@@ -76,6 +76,12 @@ public class MapSerializer implements Serializable {
         InternalArray keyArray = from.keyArray();
         InternalArray valueArray = from.valueArray();
 
+        for (int i = 0; i < from.size(); i++) {
+            if (keyArray.isNullAt(i)) {
+                throw new IllegalArgumentException("MAP keys cannot be null");
+            }
+        }
+
         BinaryArray binaryKeyArray = keyArraySerializer.toBinaryArray(keyArray);
         BinaryArray binaryValueArray = valueArraySerializer.toBinaryArray(valueArray);
 
