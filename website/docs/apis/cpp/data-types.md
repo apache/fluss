@@ -24,7 +24,7 @@ sidebar_position: 3
 | `DataType::Decimal(p, s)`  | Decimal with precision and scale                               |
 | `DataType::Array(element)` | Array of the given element type (supports nesting)             |
 | `DataType::Map(key, value)`| Map of key/value types (either may itself be complex)          |
-| `DataType::Row({{name, type}, ...})` | Row (struct) of named fields (types may be complex) |
+| `DataType::Row({{name, type}, ...})` | Row (struct) of named fields (types may be complex); a field may add a description: `{name, type, description}` |
 
 `MAP` / `ROW` columns (and arrays nesting them) compose to any depth — see
 [Declaring MAP and ROW columns](#declaring-map-and-row-columns).
@@ -112,8 +112,19 @@ auto schema = fluss::Schema::NewBuilder()
 ```
 
 Column types are sent to the server exactly as declared: precision, scale,
-length, per-level nullability, and `ROW` field names all round-trip losslessly
-through `CreateTable` and `GetTableInfo`.
+length, per-level nullability, and `ROW` field names and descriptions all
+round-trip losslessly through `CreateTable` and `GetTableInfo`.
+
+To describe a `ROW` field, add a third value. Read it back with
+`field_description(i)`, which is empty for a field without a description:
+
+```cpp
+auto profile = fluss::DataType::Row({
+    {"seq",   fluss::DataType::Int(), "Sequence number"},
+    {"label", fluss::DataType::String()},
+});
+profile.field_description(0);  // "Sequence number"
+```
 
 :::note Arrow escape hatch
 If you already have an `arrow::Schema`, pass it directly with

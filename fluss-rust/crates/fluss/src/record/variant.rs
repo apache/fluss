@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use super::arrow::VARIANT_EXTENSION;
+use super::arrow::{COMMENT_KEY, VARIANT_EXTENSION};
 use crate::error::{Error, Result};
 use crate::row::variant::{Container, dictionary as parse_dictionary};
 use arrow::array::{
@@ -119,6 +119,8 @@ fn validate_physical(field: &Field) -> Result<()> {
     Ok(())
 }
 
+/// The field as Java embeds it: without the zone of TIMESTAMP_LTZ and without
+/// descriptions, and with its own name for list elements.
 fn wire_field(field: &Field) -> Field {
     let ty = match field.data_type() {
         DataType::Timestamp(unit, _) => DataType::Timestamp(*unit, None),
@@ -127,9 +129,11 @@ fn wire_field(field: &Field) -> Field {
         DataType::Struct(children) => {
             DataType::Struct(children.iter().map(|f| wire_field(f)).collect())
         }
-        _ => return field.clone(),
+        other => other.clone(),
     };
-    field.clone().with_data_type(ty)
+    let mut field = field.clone().with_data_type(ty);
+    field.metadata_mut().remove(COMMENT_KEY);
+    field
 }
 
 /// The embedded layout may expand top-level VARIANT columns only. Keep the logical

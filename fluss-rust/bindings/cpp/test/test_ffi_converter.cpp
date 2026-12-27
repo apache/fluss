@@ -274,6 +274,42 @@ TEST(FfiConverterTest, RowRoundTrip) {
     EXPECT_TRUE(back.data_type.field_type(1)->nullable());
 }
 
+TEST(FfiConverterTest, RowFieldDescriptionRoundTrip) {
+    auto described =
+        DataType::Row({{"seq", DataType::Int(), "sequence"}, {"label", DataType::String()}});
+    auto expect_described = [](const DataType* row) {
+        ASSERT_NE(row, nullptr);
+        ASSERT_EQ(row->field_count(), 2u);
+        EXPECT_EQ(row->field_description(0), "sequence");
+        EXPECT_EQ(row->field_description(1), "");
+    };
+
+    auto back =
+        RoundTrip(Column{"c",
+                         DataType::Row({{"inner", described.NotNull(), "nested row"},
+                                        {"items", DataType::Array(described)},
+                                        {"attrs", DataType::Map(DataType::String(), described)}}),
+                         ""});
+    ASSERT_EQ(back.data_type.field_count(), 3u);
+    EXPECT_EQ(back.data_type.field_description(0), "nested row");
+    EXPECT_FALSE(back.data_type.field_type(0)->nullable());
+    expect_described(back.data_type.field_type(0));
+    EXPECT_EQ(back.data_type.field_description(1), "");
+    expect_described(back.data_type.field_type(1)->element_type());
+    expect_described(back.data_type.field_type(2)->value_type());
+}
+
+TEST(FfiConverterTest, RowAcceptsVectorOfPairs) {
+    std::vector<std::pair<std::string, DataType>> fields;
+    fields.emplace_back("x", DataType::Int());
+    fields.emplace_back("y", DataType::String());
+    auto row = DataType::Row(fields);
+    ASSERT_EQ(row.field_count(), 2u);
+    EXPECT_EQ(row.field_name(1), "y");
+    EXPECT_EQ(row.field_type(1)->id(), TypeId::String);
+    EXPECT_EQ(row.field_description(1), "");
+}
+
 // array<map<string, row<amount: decimal(18,4), ts: timestamp(3)>>> — every kind
 // of nesting plus precision-bearing leaves, round-tripped exactly.
 TEST(FfiConverterTest, DeeplyNestedRoundTrip) {

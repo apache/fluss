@@ -177,6 +177,8 @@ mod ffi {
         scale: i32,
         // Field name when this node is a ROW field; empty otherwise.
         field_name: String,
+        // Description when this node is a ROW field that has one; empty otherwise.
+        description: String,
         // Immediate children: 0 scalar, 1 ARRAY, 2 MAP, N ROW fields.
         child_count: u32,
     }

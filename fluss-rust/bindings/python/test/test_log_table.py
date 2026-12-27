@@ -1591,6 +1591,57 @@ async def test_all_complex_datatypes(connection, admin):
     await admin.drop_table(table_path, ignore_if_not_exists=False)
 
 
+async def test_arrow_schema_preserves_comments(connection, admin):
+    """Comments of columns and of nested struct fields survive create and read back,
+    and a batch without them can still be written."""
+    table_path = fluss.TablePath("fluss", "py_test_arrow_schema_comments")
+    await admin.drop_table(table_path, ignore_if_not_exists=True)
+
+    def build_schema(with_comments):
+        def field(name, data_type, comment):
+            metadata = {"comment": comment} if with_comments else None
+            return pa.field(name, data_type, metadata=metadata)
+
+        row = pa.struct([field("seq", pa.int32(), "sequence"), ("label", pa.string())])
+        return pa.schema(
+            [
+                field("id", pa.int32(), "identifier"),
+                field("nested", row, "nested row"),
+                pa.field("events", pa.list_(row)),
+            ]
+        )
+
+    await admin.create_table(
+        table_path,
+        fluss.TableDescriptor(fluss.Schema(build_schema(True))),
+        ignore_if_exists=False,
+    )
+
+    table = await connection.get_table(table_path)
+    assert table.arrow_schema.equals(build_schema(True), check_metadata=True)
+
+    rows = [
+        {
+            "id": 1,
+            "nested": {"seq": 1, "label": "a"},
+            "events": [{"seq": 2, "label": "b"}],
+        }
+    ]
+    writer = table.new_append().create_writer()
+    writer.write_arrow_batch(
+        pa.RecordBatch.from_pylist(rows, schema=build_schema(False))
+    )
+    writer.append(rows[0])
+    await writer.flush()
+
+    scanner = await table.new_scan().create_log_scanner()
+    scanner.subscribe_buckets({0: fluss.EARLIEST_OFFSET})
+    records = await _poll_records(scanner, expected_count=2)
+    assert [record.row for record in records] == rows * 2
+
+    await admin.drop_table(table_path, ignore_if_not_exists=False)
+
+
 async def test_arrow_schema_matches_write_arrow_batch(connection, admin):
     """`table.arrow_schema` is the schema write_arrow_batch expects: a batch built
     from it round-trips, and one with other types is refused until it is cast."""

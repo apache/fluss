@@ -131,6 +131,43 @@ TEST_F(AdminTest, CreateTable) {
     ASSERT_FALSE(exists);
 }
 
+TEST_F(AdminTest, RowFieldDescriptionsRoundTrip) {
+    auto& adm = admin();
+
+    std::string db_name = "test_row_field_description_cpp_db";
+    ASSERT_OK(adm.CreateDatabase(db_name, fluss::DatabaseDescriptor{}, true));
+
+    fluss::TablePath table_path(db_name, "test_row_field_description_table");
+    auto schema = fluss::Schema::NewBuilder()
+                      .AddColumn("id", fluss::DataType::Int())
+                      .AddColumn("events",
+                                 fluss::DataType::Array(fluss::DataType::Row(
+                                     {{"seq", fluss::DataType::Int(), "sequence number"},
+                                      {"label", fluss::DataType::String()}})),
+                                 "event list")
+                      .Build();
+    auto table_descriptor = fluss::TableDescriptor::NewBuilder()
+                                .SetSchema(schema)
+                                .SetBucketCount(1)
+                                .SetProperty("table.replication.factor", "1")
+                                .Build();
+    ASSERT_OK(adm.CreateTable(table_path, table_descriptor, false));
+
+    fluss::TableInfo table_info;
+    ASSERT_OK(adm.GetTableInfo(table_path, table_info));
+    ASSERT_EQ(table_info.schema.columns.size(), 2u);
+    const auto& events = table_info.schema.columns[1];
+    EXPECT_EQ(events.comment, "event list");
+    const auto* row = events.data_type.element_type();
+    ASSERT_NE(row, nullptr);
+    ASSERT_EQ(row->field_count(), 2u);
+    EXPECT_EQ(row->field_description(0), "sequence number");
+    EXPECT_EQ(row->field_description(1), "");
+
+    ASSERT_OK(adm.DropTable(table_path, true));
+    ASSERT_OK(adm.DropDatabase(db_name, true, true));
+}
+
 TEST_F(AdminTest, CreateTableWithAutoIncrementColumn) {
     auto& adm = admin();
 
