@@ -215,7 +215,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
             createTable(tablePath, tableDescriptor, context);
             return;
         } catch (KernelException e) {
-            // e.g. a valid Delta property Kernel doesn't know, such as delta.targetFileSzie
+            // e.g. a valid Delta property Kernel doesn't know, such as delta.targetFileSize
             throw new InvalidTableException(
                     String.format(
                             "Delta Kernel can't create the Delta table for %s: %s",
