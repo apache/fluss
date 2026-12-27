@@ -346,7 +346,6 @@ class DeltaLakeCatalogTest {
     @Test
     void testConcurrentCreateTable() throws Exception {
         // The checksummed local file system can read a log file before its .crc file is written
-        // }
         configuration.setString("fs.file.impl", RawLocalFileSystem.class.getName());
         configuration.setString("fs.file.impl.disable.cache", "true");
         DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
