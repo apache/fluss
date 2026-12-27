@@ -87,9 +87,15 @@ public final class DeletionVectorManager implements Closeable {
     @GuardedBy("this")
     private long lakeSnapshotId = -1;
 
-    // the end offset that reads had before a snapshot switch, so they never go back
+    // the furthest end offset the deletion vectors have reached
     @GuardedBy("this")
-    private long publishedEndOffset;
+    private volatile long publishedEndOffset;
+
+    // the end of the log when this leader took over, which reads must reach
+    @GuardedBy("this")
+    private long readBarrierOffset;
+
+    private volatile Runnable batchAppliedListener = () -> {};
 
     @GuardedBy("this")
     private boolean needsRebuild;
@@ -166,6 +172,7 @@ public final class DeletionVectorManager implements Closeable {
     private void applyCommittedDeletes() {
         try {
             applyNextBatch();
+            batchAppliedListener.run();
         } catch (Throwable t) {
             LOG.warn("Failed to apply pending deletes of {}, retrying.", tableBucket, t);
             // still scheduled, so that new commits don't retry it earlier
@@ -199,6 +206,7 @@ public final class DeletionVectorManager implements Closeable {
                                 .or(rows));
         // last, since it moves on to the next batch
         pendingDeletes.apply(batch);
+        publishedEndOffset = Math.max(publishedEndOffset, pendingDeletes.nextOffsetToApply());
     }
 
     /** Moves to the next lake snapshot and builds the deletion vectors again for it. */
@@ -210,10 +218,24 @@ public final class DeletionVectorManager implements Closeable {
         }
         positionIndex.ingest(indexDelta);
         this.lakeSnapshotId = lakeSnapshotId;
-        publishedEndOffset = Math.max(publishedEndOffset, pendingDeletes.nextOffsetToApply());
         lakeDeletionVectors.clear();
         pendingDeletes.advanceReadableOffset(readableOffset);
         requestApplyCommittedDeletes();
+    }
+
+    /** Refuses reads until they cover the changes before {@code readBarrierOffset}. */
+    public synchronized void setReadBarrierOffset(long readBarrierOffset) {
+        this.readBarrierOffset = readBarrierOffset;
+    }
+
+    /** Returns whether an acks=all write that ends at {@code requiredOffset} is in every read. */
+    public boolean canAcknowledge(long requiredOffset) {
+        // without the lock, which a batch holds during its lookups
+        return publishedEndOffset >= requiredOffset;
+    }
+
+    public void setBatchAppliedListener(Runnable batchAppliedListener) {
+        this.batchAppliedListener = batchAppliedListener;
     }
 
     /**
@@ -251,12 +273,13 @@ public final class DeletionVectorManager implements Closeable {
                             tableBucket, lakeSnapshotId, requestedSnapshotId));
         }
         long appliedEndOffset = pendingDeletes.nextOffsetToApply();
-        if (appliedEndOffset < publishedEndOffset) {
+        long requiredEndOffset = Math.max(readBarrierOffset, publishedEndOffset);
+        if (appliedEndOffset < requiredEndOffset) {
             throw new DeletionVectorsNotReadyException(
                     String.format(
                             "The deletion vectors of bucket %s on lake snapshot %s are at offset %s,"
-                                    + " but were at %s before the snapshot switch.",
-                            tableBucket, lakeSnapshotId, appliedEndOffset, publishedEndOffset));
+                                    + " but reads must reach %s.",
+                            tableBucket, lakeSnapshotId, appliedEndOffset, requiredEndOffset));
         }
         Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
         lakeDeletionVectors.forEach(

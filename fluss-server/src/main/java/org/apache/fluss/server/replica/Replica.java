@@ -433,7 +433,10 @@ public final class Replica {
         return kvWatermarks != null && kvWatermarks.hasSyncIndex();
     }
 
-    /** Checks the requested replica acknowledgements and the synchronous index boundary. */
+    /**
+     * Checks the requested replica acknowledgements, the deletion vectors and the synchronous index
+     * boundary.
+     */
     public Tuple2<Boolean, Errors> checkWriteAcknowledged(long requiredOffset, int requiredAcks) {
         if (!isLeader()) {
             return Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
@@ -442,6 +445,18 @@ public final class Replica {
             Tuple2<Boolean, Errors> replicaAck = checkEnoughReplicasReachOffset(requiredOffset);
             if (replicaAck.f1 != Errors.NONE || !replicaAck.f0) {
                 return replicaAck;
+            }
+            if (isKvTable()) {
+                KvTablet currentKv = kvTablet;
+                if (currentKv == null) {
+                    // dropped since the leader check
+                    return Tuple2.of(false, Errors.NOT_LEADER_OR_FOLLOWER);
+                }
+                DeletionVectorManager deletionVectorManager = currentKv.getDeletionVectorManager();
+                if (deletionVectorManager != null
+                        && !deletionVectorManager.canAcknowledge(requiredOffset)) {
+                    return Tuple2.of(false, Errors.NONE);
+                }
             }
         }
         if (kvWatermarks == null) {
@@ -1205,6 +1220,15 @@ public final class Replica {
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
             recoverKvTablet(recoveryTableInfo, restoreStartOffset, rowCount, autoIncIDRange);
+            DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
+            if (deletionVectorManager != null) {
+                deletionVectorManager.setBatchAppliedListener(
+                        () ->
+                                delayedWriteManager.checkAndCompleteAsync(
+                                        new DelayedTableBucketKey(tableBucket)));
+                // a retried write is acknowledged even if the high watermark never advances again
+                deletionVectorManager.requestApplyCommittedDeletes();
+            }
         } catch (Exception e) {
             throw new KvStorageException(
                     String.format(
