@@ -27,6 +27,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.ExponentialBackoff;
+import org.apache.fluss.utils.TimeUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 import org.apache.fluss.utils.types.Tuple2;
 
@@ -44,6 +45,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.fluss.metadata.ResolvedPartitionSpec.PARTITION_SPEC_SEPARATOR;
@@ -64,25 +66,25 @@ public final class DeletionVectorAwareSplitPlanner {
     private final Admin admin;
     private final TablePath tablePath;
     private final LakeSource<LakeSplit> lakeSource;
-    private final Duration retryTimeout;
+    private final Duration fetchTimeout;
     private final ExponentialBackoff retryBackoff = new ExponentialBackoff(100, 2, 5000, 0.2);
 
     /**
      * Creates a planner.
      *
      * @param lakeSource the lake source of the table, with the filters of the read already applied
-     * @param retryTimeout how long to fetch the deletion vectors, including the retries of buckets
+     * @param fetchTimeout how long to fetch the deletion vectors, including the retries of buckets
      *     whose leader is not ready or has moved
      */
     public DeletionVectorAwareSplitPlanner(
             Admin admin,
             TablePath tablePath,
             LakeSource<LakeSplit> lakeSource,
-            Duration retryTimeout) {
+            Duration fetchTimeout) {
         this.admin = admin;
         this.tablePath = tablePath;
         this.lakeSource = lakeSource;
-        this.retryTimeout = retryTimeout;
+        this.fetchTimeout = fetchTimeout;
     }
 
     /**
@@ -195,56 +197,79 @@ public final class DeletionVectorAwareSplitPlanner {
      */
     private Map<TableBucket, DeletionVectors> fetchDeletionVectors(Collection<TableBucket> buckets)
             throws IOException, InterruptedException {
-        long deadlineNanos = System.nanoTime() + retryTimeout.toNanos();
+        long deadlineNanos = System.nanoTime() + fetchTimeout.toNanos();
         Map<TableBucket, DeletionVectors> fetched = new ConcurrentHashMap<>();
         Collection<TableBucket> remaining = buckets;
-        for (int attempt = 0; ; attempt++) {
-            Map<TableBucket, Throwable> toRetry = new ConcurrentHashMap<>();
-            Semaphore requestPermits = new Semaphore(MAX_CONCURRENT_REQUESTS);
-            AtomicBoolean failed = new AtomicBoolean();
-            List<CompletableFuture<Void>> requests = new ArrayList<>();
-            for (TableBucket bucket : remaining) {
-                requestPermits.acquire();
-                if (failed.get()) {
-                    break;
+        try {
+            for (int attempt = 0; ; attempt++) {
+                Map<TableBucket, Throwable> failures = fetchOnce(remaining, deadlineNanos, fetched);
+                if (failures.isEmpty()) {
+                    return fetched;
                 }
-                requests.add(
-                        fetchDeletionVectors(
-                                        bucket, remainingMillis(deadlineNanos), fetched, toRetry)
-                                .whenComplete(
-                                        (ignored, failure) -> {
-                                            if (failure != null) {
-                                                failed.set(true);
-                                            }
-                                            requestPermits.release();
-                                        }));
+                long backoffMillis = retryBackoff.backoff(attempt);
+                if (backoffMillis >= remainingMillis(deadlineNanos)) {
+                    throw timeoutFailure(
+                            fetched.size(), buckets.size(), failures.values().iterator().next());
+                }
+                Thread.sleep(backoffMillis);
+                remaining = failures.keySet();
             }
-            try {
-                FutureUtils.waitForAll(requests).get();
-            } catch (ExecutionException e) {
-                throw fetchFailure(ExceptionUtils.stripFutureException(e));
+        } catch (ExecutionException e) {
+            Throwable cause = ExceptionUtils.stripFutureException(e);
+            if (cause instanceof TimeoutException) {
+                throw timeoutFailure(fetched.size(), buckets.size(), cause);
             }
-            if (toRetry.isEmpty()) {
-                return fetched;
-            }
-            long backoffMillis = retryBackoff.backoff(attempt);
-            if (backoffMillis >= remainingMillis(deadlineNanos)) {
-                throw fetchFailure(toRetry.values().iterator().next());
-            }
-            Thread.sleep(backoffMillis);
-            remaining = toRetry.keySet();
+            throw new IOException(
+                    String.format(
+                            "Failed to fetch the deletion vectors of table %s: %s",
+                            tablePath, cause.getMessage()),
+                    cause);
         }
     }
 
     /**
+     * Requests the deletion vectors of each bucket once and puts them into {@code fetched}. Stops
+     * at the first failure that is not retriable.
+     *
+     * @return the retriable failures by bucket
+     */
+    private Map<TableBucket, Throwable> fetchOnce(
+            Collection<TableBucket> buckets,
+            long deadlineNanos,
+            Map<TableBucket, DeletionVectors> fetched)
+            throws ExecutionException, InterruptedException {
+        Map<TableBucket, Throwable> failures = new ConcurrentHashMap<>();
+        Semaphore requestPermits = new Semaphore(MAX_CONCURRENT_REQUESTS);
+        AtomicBoolean failed = new AtomicBoolean();
+        List<CompletableFuture<Void>> requests = new ArrayList<>();
+        for (TableBucket bucket : buckets) {
+            requestPermits.acquire();
+            if (failed.get()) {
+                break;
+            }
+            requests.add(
+                    fetchDeletionVectors(bucket, remainingMillis(deadlineNanos), fetched, failures)
+                            .whenComplete(
+                                    (ignored, failure) -> {
+                                        if (failure != null) {
+                                            failed.set(true);
+                                        }
+                                        requestPermits.release();
+                                    }));
+        }
+        FutureUtils.waitForAll(requests).get();
+        return failures;
+    }
+
+    /**
      * Fetches the deletion vectors of a bucket into {@code fetched}. A retriable failure goes into
-     * {@code toRetry}, any other fails the returned future.
+     * {@code failures}, any other fails the returned future.
      */
     private CompletableFuture<Void> fetchDeletionVectors(
             TableBucket bucket,
             long timeoutMillis,
             Map<TableBucket, DeletionVectors> fetched,
-            Map<TableBucket, Throwable> toRetry) {
+            Map<TableBucket, Throwable> failures) {
         CompletableFuture<DeletionVectors> future =
                 admin.getDeletionVectors(tablePath, bucket, null);
         // TODO: Remove this once #279 adds RPC request timeouts.
@@ -253,7 +278,7 @@ public final class DeletionVectorAwareSplitPlanner {
                 timeoutMillis,
                 TimeUnit.MILLISECONDS,
                 String.format(
-                        "The leader of bucket %s did not respond within %s ms.",
+                        "The leader of bucket %s did not respond within the remaining %s ms.",
                         bucket, timeoutMillis));
         return future.handle(
                 (deletionVectors, failure) -> {
@@ -265,16 +290,20 @@ public final class DeletionVectorAwareSplitPlanner {
                     if (!(cause instanceof RetriableException)) {
                         throw new CompletionException(cause);
                     }
-                    toRetry.put(bucket, cause);
+                    failures.put(bucket, cause);
                     return null;
                 });
     }
 
-    private IOException fetchFailure(Throwable cause) {
+    private IOException timeoutFailure(int fetchedBuckets, int totalBuckets, Throwable cause) {
         return new IOException(
                 String.format(
-                        "Failed to fetch the deletion vectors of table %s: %s",
-                        tablePath, cause.getMessage()),
+                        "Timed out after %s while fetching the deletion vectors of table %s."
+                                + " Successfully fetched %d out of %d buckets.",
+                        TimeUtils.formatWithHighestUnit(fetchTimeout),
+                        tablePath,
+                        fetchedBuckets,
+                        totalBuckets),
                 cause);
     }
 

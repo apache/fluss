@@ -45,6 +45,9 @@ import java.util.Map;
 @Internal
 public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
 
+    // shared by all data files without deletes, so it must not be modified
+    private static final Roaring64Bitmap EMPTY_BITMAP = new Roaring64Bitmap();
+
     private final LakeSource<LakeSplit> lakeSource;
     private final DeletionVectorAwareLakeSplit split;
 
@@ -63,12 +66,13 @@ public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
         if (rows == null) {
             Map<String, Roaring64Bitmap> deletedPositions = new HashMap<>();
             for (String fileName : split.getLakeSplit().fileNames()) {
+                byte[] deletionVector = split.getDeletionVectors().get(fileName);
                 deletedPositions.put(
                         fileName,
-                        DeletionVectorUtils.deserialize(
-                                split.getTableBucket(),
-                                fileName,
-                                split.getDeletionVectors().get(fileName)));
+                        deletionVector == null
+                                ? EMPTY_BITMAP
+                                : DeletionVectorUtils.deserialize(
+                                        split.getTableBucket(), fileName, deletionVector));
             }
             recordReader = lakeSource.createRecordReader(split::getLakeSplit);
             if (!(recordReader instanceof SupportsRowPositions)) {
@@ -97,7 +101,7 @@ public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
             implements CloseableIterator<InternalRow> {
 
         private final CloseableIterator<RowWithPosResult> rowsWithPos;
-        // by data file name, with an empty bitmap for a file without deletes
+        // by data file name, with EMPTY_BITMAP for a file without deletes
         private final Map<String, Roaring64Bitmap> deletedPositions;
 
         private LiveRowIterator(
@@ -120,7 +124,8 @@ public final class DeletionVectorAwareLakeSplitScanner implements BatchScanner {
                                             + " split does not read.",
                                     rowWithPos.getFileName()));
                 }
-                if (!deletedPositionsOfFile.contains(rowWithPos.getPos())) {
+                if (deletedPositionsOfFile == EMPTY_BITMAP
+                        || !deletedPositionsOfFile.contains(rowWithPos.getPos())) {
                     return rowWithPos.getRow();
                 }
             }

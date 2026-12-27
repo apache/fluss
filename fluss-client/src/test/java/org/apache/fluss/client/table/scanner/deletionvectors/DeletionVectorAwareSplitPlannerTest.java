@@ -176,12 +176,16 @@ class DeletionVectorAwareSplitPlannerTest {
     }
 
     @Test
-    void testFailToFetchDeletionVectors() {
-        TableBucket bucket = new TableBucket(1L, 0);
-        admin.fail(bucket, new DeletionVectorsNotReadyException("not ready"));
-        assertThatThrownBy(() -> plan(bucket))
+    void testLeaderIsNotReadyInTime() {
+        TableBucket bucket0 = new TableBucket(1L, 0);
+        TableBucket bucket1 = new TableBucket(1L, 1);
+        admin.fail(bucket0, new DeletionVectorsNotReadyException("not ready"));
+        admin.respond(bucket1, new DeletionVectors(-1L, 0, 0, null, Collections.emptyMap()));
+        assertThatThrownBy(() -> plan(bucket0, bucket1))
                 .isInstanceOf(IOException.class)
-                .hasMessageContaining("Failed to fetch the deletion vectors of table " + TABLE_PATH)
+                .hasMessage(
+                        "Timed out after 0 ms while fetching the deletion vectors of table db.t."
+                                + " Successfully fetched 1 out of 2 buckets.")
                 .hasCauseInstanceOf(DeletionVectorsNotReadyException.class);
     }
 
@@ -196,6 +200,7 @@ class DeletionVectorAwareSplitPlannerTest {
                                 planner(Duration.ofMinutes(1))
                                         .plan(Arrays.asList(bucket0, bucket1), NO_PARTITIONS))
                 .isInstanceOf(IOException.class)
+                .hasMessage("Failed to fetch the deletion vectors of table db.t: too large")
                 .hasCauseInstanceOf(DeletionVectorsTooLargeException.class);
     }
 
@@ -223,8 +228,10 @@ class DeletionVectorAwareSplitPlannerTest {
                                 planner(Duration.ofSeconds(1))
                                         .plan(Collections.singletonList(bucket), NO_PARTITIONS))
                 .isInstanceOf(IOException.class)
+                .hasMessageStartingWith("Timed out after 1 s")
+                .cause()
                 .hasMessageContaining("The leader of bucket " + bucket + " did not respond")
-                .hasMessageNotContaining("within 1000 ms");
+                .hasMessageNotContaining("1000 ms");
     }
 
     @Test
@@ -248,8 +255,8 @@ class DeletionVectorAwareSplitPlannerTest {
         return describe(planner(Duration.ZERO).plan(Arrays.asList(buckets), NO_PARTITIONS));
     }
 
-    private DeletionVectorAwareSplitPlanner planner(Duration retryTimeout) {
-        return new DeletionVectorAwareSplitPlanner(admin, TABLE_PATH, lakeSource, retryTimeout);
+    private DeletionVectorAwareSplitPlanner planner(Duration fetchTimeout) {
+        return new DeletionVectorAwareSplitPlanner(admin, TABLE_PATH, lakeSource, fetchTimeout);
     }
 
     private static List<String> describe(List<DeletionVectorAwareSplit> splits) {
