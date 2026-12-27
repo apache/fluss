@@ -225,6 +225,11 @@ jobs:
         env:
           RUST_LOG: DEBUG
           RUST_BACKTRACE: full
+      - name: Iceberg UnionRead integration tests
+        run: cargo test --locked -p fluss-lake --features integration_tests,iceberg --test test_iceberg_union_read
+        env:
+          RUST_LOG: DEBUG
+          RUST_BACKTRACE: full
       - name: UnionRead partition discovery without KV snapshots
         run: cargo test --locked -p fluss-lake --features integration_tests --test test_union_read discovery_
       - name: DataFusion integration tests

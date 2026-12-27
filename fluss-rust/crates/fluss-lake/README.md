@@ -18,7 +18,7 @@ limitations under the License.
 
 # Bounded UnionRead
 
-`fluss-lake` plans and executes bounded Append, PK and lake-only reads. Enable `paimon` for the default lake source or supply a custom `LakeSource`.
+`fluss-lake` plans and executes bounded Append, PK and lake-only reads. Enable `paimon` or `iceberg` for the default lake source of tables in that format, or supply a custom `LakeSource`.
 
 ```rust,no_run
 # use std::sync::Arc;
@@ -118,6 +118,18 @@ Paimon task payloads use Paimon's versioned SplitSerializer binary format. Task 
 Partition scope is passed to Paimon before planning. Paimon 0.5 does not expose a public bucket filter, so selected-bucket planning still scans the selected partitions' manifests and filters the resulting tasks by bucket.
 
 Fluss S3/OSS data requests use rustls and return the stored object bytes without HTTP decompression, independently of reqwest features enabled by Paimon. Paimon 0.5 still enables native TLS, so the combined build retains OpenSSL on Linux. OpenDAL's credential providers use a separate internal HTTP client; their TLS selection also requires an upstream fix.
+
+## Iceberg backend
+
+Enable the `iceberg` feature to plan and read pinned Iceberg snapshots of append-only tables through [iceberg-rust](https://github.com/apache/iceberg-rust). It supports REST catalogs and Parquet files on S3-compatible storage. Primary-key tables, other catalogs, server-side scan planning, encrypted files and other file formats are rejected.
+
+A plan reads exactly the snapshot of the context, with that snapshot's schema, whatever tiering commits meanwhile. A snapshot that has expired fails the query. Each data file is one task that any worker can read alone, and tasks of a table that Fluss created keep their Fluss partition and bucket. A file of a table without the Fluss bucket transform has no bucket, so a scan of selected buckets rejects it. Delete files that belong to the snapshot are applied.
+
+The catalog and storage options of the Fluss server come with the table, except for credentials. Pass those with `FlussLakeTable::with_catalog_properties`, for example `s3.access-key-id` and `s3.secret-access-key`, unless the catalog returns them in the configuration of the table. Prefix-scoped `storage-credentials` of a REST response are not used. The same map overrides options such as `uri` and `s3.endpoint` when the client reaches them at other addresses. Task payloads contain file locations but no credentials, and must come from a trusted planner.
+
+Filters prune partitions, buckets and files, and Fluss applies the exact filter to the rows that are read. Filters are not passed to the Parquet reader, because iceberg-rust 0.11 can drop matching rows inside a file, for example ones that match a string or timestamp filter ([#3617](https://github.com/apache/iceberg-rust/issues/3617), [#3618](https://github.com/apache/iceberg-rust/issues/3618)). Comparisons that Iceberg evaluates differently, such as those on floating point columns, do not prune.
+
+iceberg-rust 0.11 uses Arrow 58. Batches cross to the Arrow version of Fluss through the Arrow C Data Interface, which shares the buffers instead of copying them. Types that the two formats represent differently, such as `TINYINT`, `CHAR` and `BINARY`, are converted afterwards.
 
 ## Bounded execution
 

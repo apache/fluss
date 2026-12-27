@@ -183,7 +183,8 @@ pub trait LakeSource: Send + Sync {
     /// Lake format identifier matching the Fluss table configuration.
     fn format(&self) -> &str;
 
-    /// Plan every selected lake partition, including lake-only partitions.
+    /// Plan every selected lake partition, including lake-only partitions. The same
+    /// input must give the same tasks in the same order, or a bootstrap cannot resume.
     fn plan<'a>(&'a self, context: LakePlannerContext<'a>)
     -> BoxFuture<'a, Result<Vec<LakeSplit>>>;
 

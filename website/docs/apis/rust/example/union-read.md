@@ -9,7 +9,9 @@ the reader applies changes to the snapshot and returns the current rows.
 
 Use Rust 1.95 or later and the same source revision for both crates. Add the following
 to the [Git dependencies](../installation.md#git-or-path-dependency) for Paimon and KV
-snapshots. Omit `kv-snapshot` if no task reads a KV snapshot.
+snapshots. Omit `kv-snapshot` if no task reads a KV snapshot. Use the `iceberg` feature
+for append-only tables tiered to Iceberg; it reads from
+[REST catalogs and S3-compatible storage](https://github.com/apache/fluss/blob/main/fluss-rust/crates/fluss-lake/README.md#iceberg-backend).
 
 ```toml
 fluss-lake = { git = "https://github.com/apache/fluss.git", branch = "main", features = ["paimon", "kv-snapshot"] }

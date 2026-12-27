@@ -1,6 +1,9 @@
 crate	0BSD	Apache-2.0	Apache-2.0 WITH LLVM-exception	BSD-2-Clause	BSD-3-Clause	BSL-1.0	CC0-1.0	CDLA-Permissive-2.0	ISC	LGPL-2.1-or-later	MIT	MIT-0	MPL-2.0	Unicode-3.0	Unlicense	Zlib	bzip2-1.0.6	zlib-acknowledgement
 adler2@2.0.1	X	X									X							
 adler32@1.2.0																X		
+aead@0.5.2		X									X							
+aes@0.8.4		X									X							
+aes-gcm@0.10.3		X									X							
 ahash@0.8.12		X									X							
 aho-corasick@1.1.4											X				X			
 alloc-no-stdlib@2.0.4					X													
@@ -16,25 +19,39 @@ anyhow@1.0.102		X									X
 apache-avro@0.21.0		X																
 approx@0.5.1		X																
 arc-swap@1.9.3		X									X							
+array-init@2.1.0		X									X							
 arrow@59.3.3		X																
+arrow-arith@58.4.2		X																
 arrow-arith@59.3.3		X																
+arrow-array@58.4.2		X									X							
 arrow-array@59.3.3		X									X							
+arrow-buffer@58.4.2		X																
 arrow-buffer@59.3.3		X																
+arrow-cast@58.4.2		X																
 arrow-cast@59.3.3		X																
 arrow-csv@59.3.3		X																
+arrow-data@58.4.2		X																
 arrow-data@59.3.3		X																
+arrow-ipc@58.4.2		X																
 arrow-ipc@59.3.3		X																
 arrow-json@59.3.3		X																
+arrow-ord@58.4.2		X																
 arrow-ord@59.3.3		X																
 arrow-row@59.3.3		X																
+arrow-schema@58.4.2		X																
 arrow-schema@59.3.3		X																
+arrow-select@58.4.2		X																
 arrow-select@59.3.3		X																
+arrow-string@58.4.2		X																
 arrow-string@59.3.3		X																
+as-any@0.3.2		X									X							
 astral-tokio-tar@0.6.0		X									X							
 async-compression@0.4.52		X									X							
+async-lock@3.5.0		X									X							
 async-stream@0.3.6											X							
 async-stream-impl@0.3.6											X							
 async-trait@0.1.89		X									X							
+asyncband@0.6.7		X																
 asyncband@0.7.4		X																
 atoi@2.0.0											X							
 atomic-waker@1.1.2		X									X							
@@ -48,12 +65,14 @@ base64@0.21.7		X									X
 base64@0.22.1		X									X							
 base64@0.23.1		X									X							
 bigdecimal@0.4.10		X									X							
+bimap@0.6.3		X									X							
 bindgen@0.72.1					X													
 bitflags@2.11.0		X									X							
 bitpacking@0.9.3											X							
 bitvec@1.0.1											X							
 block-buffer@0.10.4		X									X							
 block-buffer@0.12.1		X									X							
+bnum@0.12.1		X									X							
 bollard@0.20.2		X																
 bollard-buildkit-proto@0.7.0		X																
 bollard-stubs@1.52.1-rc.29.1.3		X																
@@ -75,6 +94,7 @@ cexpr@0.6.0		X									X
 cfg-if@1.0.4		X									X							
 chrono@0.4.46		X									X							
 chrono-tz@0.10.4		X									X							
+cipher@0.4.4		X									X							
 clang-sys@1.9.1		X																
 clap@4.6.0		X									X							
 clap_builder@4.6.0		X									X							
@@ -109,11 +129,16 @@ crypto-common@0.1.7		X									X
 crypto-common@0.2.2		X									X							
 csv@1.4.0											X				X			
 csv-core@0.1.13											X				X			
+ctor@1.0.15		X									X							
+ctr@0.9.2		X									X							
 ctutils@0.4.8		X									X							
+darling@0.20.11											X							
 darling@0.23.0											X							
 darling@0.24.1											X							
+darling_core@0.20.11											X							
 darling_core@0.23.0											X							
 darling_core@0.24.1											X							
+darling_macro@0.20.11											X							
 darling_macro@0.23.0											X							
 darling_macro@0.24.1											X							
 dary_heap@0.3.9		X									X							
@@ -121,10 +146,14 @@ dashmap@6.2.1											X
 datasketches@0.2.0		X																
 delegate@0.13.5		X									X							
 deranged@0.5.8		X									X							
+derive_builder@0.20.2		X									X							
+derive_builder_core@0.20.2		X									X							
+derive_builder_macro@0.20.2		X									X							
 diff@0.1.13		X									X							
 digest@0.10.7		X									X							
 digest@0.11.3		X									X							
 displaydoc@0.2.5		X									X							
+dissimilar@1.0.11		X																
 dlv-list@0.5.2		X									X							
 docker_credential@1.3.2		X									X							
 downcast-rs@2.0.2		X									X							
@@ -135,8 +164,12 @@ equivalent@1.0.2		X									X
 erased-serde@0.4.10		X									X							
 errno@0.3.14		X									X							
 etcetera@0.11.0		X									X							
+event-listener@5.4.2		X									X							
+event-listener-strategy@0.5.4		X									X							
+expect-test@1.5.1		X									X							
 fallible-streaming-iterator@0.1.9		X									X							
 fastdivide@0.4.2											X							X
+fastnum@0.7.5		X									X							
 fastrand@2.4.0		X									X							
 ferroid@0.8.9		X									X							
 filetime@0.2.27		X									X							
@@ -167,6 +200,7 @@ generic-array@0.14.7											X
 getrandom@0.2.17		X									X							
 getrandom@0.3.4		X									X							
 getrandom@0.4.2		X									X							
+ghash@0.5.1		X									X							
 glob@0.3.4		X									X							
 gloo-timers@0.3.0		X									X							
 h2@0.4.13											X							
@@ -195,6 +229,10 @@ hyper-util@0.1.20											X
 hyperlocal@0.9.1											X							
 iana-time-zone@0.1.65		X									X							
 iana-time-zone-haiku@0.1.2		X									X							
+iceberg@0.11.0		X																
+iceberg-catalog-rest@0.11.0		X																
+iceberg-property-macro@0.11.0		X																
+iceberg-storage-opendal@0.11.0		X																
 icu_collections@2.2.0														X				
 icu_locale@2.2.0														X				
 icu_locale_core@2.2.0														X				
@@ -213,6 +251,8 @@ include-flate@0.3.5		X
 include-flate-codegen@0.3.5		X																
 include-flate-compress@0.3.5		X																
 indexmap@2.15.0		X									X							
+inout@0.1.4		X									X							
+integer-encoding@3.0.4											X							
 inventory@0.3.24		X									X							
 ipnet@2.12.0		X									X							
 iri-string@0.7.12		X									X							
@@ -252,7 +292,9 @@ libm@0.2.16											X
 libredox@0.1.15											X							
 librocksdb-sys@0.17.3+10.4.2		X			X						X							
 libz-sys@1.1.31		X									X							
+link-section@0.19.5		X									X							
 linked-hash-map@0.5.6		X									X							
+linktime-proc-macro@0.2.3		X									X							
 linux-raw-sys@0.12.1		X	X								X							
 litemap@0.8.2														X				
 lock_api@0.4.14		X									X							
@@ -277,7 +319,9 @@ minimal-lexical@0.2.1		X									X
 miniz_oxide@0.8.9		X									X					X		
 miniz_oxide@0.9.1		X									X					X		
 mio@1.2.0											X							
+moka@0.12.13		X									X							
 multiversion_no_op@1.0.0		X									X							
+murmur3@0.5.2		X									X							
 murmurhash32@0.3.1											X							
 nalgebra@0.33.3		X																
 nalgebra-macros@0.2.2		X																
@@ -296,18 +340,29 @@ num-traits@0.2.19		X									X
 once_cell@1.21.4		X									X							
 once_cell_polyfill@1.70.2		X									X							
 oneshot@0.1.13		X									X							
+opaque-debug@0.3.1		X									X							
 opendal@0.55.0		X																
+opendal@0.58.2		X																
+opendal-core@0.58.2		X																
 opendal-core@0.59.5		X																
+opendal-http-transport-reqwest@0.58.2		X																
 opendal-http-transport-reqwest@0.59.5		X																
+opendal-layer-concurrent-limit@0.58.2		X																
+opendal-layer-logging@0.58.2		X																
+opendal-layer-retry@0.58.2		X																
 opendal-layer-retry@0.59.5		X																
+opendal-layer-timeout@0.58.2		X																
 opendal-service-fs@0.59.5		X																
 opendal-service-oss@0.59.5		X																
+opendal-service-s3@0.58.2		X																
 opendal-service-s3@0.59.5		X																
 openssl@0.10.81		X																
 openssl-macros@0.1.1		X									X							
 openssl-probe@0.2.1		X									X							
 openssl-sys@0.9.117											X							
 orc-rust@0.9.0		X																
+ordered-float@3.9.2											X							
+ordered-float@4.6.0											X							
 ordered-float@5.3.0											X							
 ordered-multimap@0.7.3											X							
 ownedbytes@0.9.0											X							
@@ -315,8 +370,10 @@ paimon@0.5.0		X
 paimon-ftindex-core@0.2.0		X																
 paimon-mosaic-core@0.3.0		X																
 paimon-vindex-core@0.5.0		X																
+parking@2.2.1		X									X							
 parking_lot@0.12.5		X									X							
 parking_lot_core@0.9.12		X									X							
+parquet@58.4.2		X																
 parquet@59.3.3		X																
 parquet-variant@59.0.0		X																
 parquet-variant-json@59.0.0		X																
@@ -338,6 +395,7 @@ pin-project-internal@1.1.11		X									X
 pin-project-lite@0.2.17		X									X							
 pkg-config@0.3.32		X									X							
 plain@0.2.3		X									X							
+polyval@0.6.2		X									X							
 portable-atomic@1.13.1		X									X							
 portable-atomic-util@0.2.6		X									X							
 potential_utf@0.1.5														X				
@@ -356,6 +414,7 @@ prost-types@0.14.3		X
 quad-rand@0.2.3											X							
 quick-xml@0.37.5											X							
 quick-xml@0.38.4											X							
+quick-xml@0.41.0											X							
 quick-xml@0.42.0											X							
 quote@1.0.45		X									X							
 r-efi@5.3.0		X								X	X							
@@ -412,6 +471,7 @@ security-framework-sys@2.17.0		X									X
 semver@1.0.28		X									X							
 seq-macro@0.3.6		X									X							
 serde@1.0.228		X									X							
+serde-big-array@0.5.1		X									X							
 serde_bytes@0.11.19		X									X							
 serde_core@1.0.228		X									X							
 serde_derive@1.0.228		X									X							
@@ -456,6 +516,7 @@ sync_wrapper@1.0.2		X
 synstructure@0.13.2											X							
 system-configuration@0.7.0		X									X							
 system-configuration-sys@0.6.0		X									X							
+tagptr@0.2.0		X									X							
 tantivy@0.26.2											X							
 tantivy-bitpacker@0.10.0											X							
 tantivy-columnar@0.7.0											X							
@@ -473,6 +534,7 @@ thiserror@1.0.69		X									X
 thiserror@2.0.18		X									X							
 thiserror-impl@1.0.69		X									X							
 thiserror-impl@2.0.18		X									X							
+thrift@0.23.0		X																
 time@0.3.47		X									X							
 time-core@0.1.8		X									X							
 tiny-keccak@2.0.2							X											
@@ -495,7 +557,9 @@ tracing-core@0.1.36											X
 try-lock@0.2.5											X							
 twox-hash@2.1.5											X							
 typed-builder@0.19.1		X									X							
+typed-builder@0.20.1		X									X							
 typed-builder-macro@0.19.1		X									X							
+typed-builder-macro@0.20.1		X									X							
 typeid@1.0.3		X									X							
 typenum@1.19.0		X									X							
 typetag@0.2.23		X									X							
@@ -503,6 +567,7 @@ typetag-impl@0.2.23		X									X
 unicode-ident@1.0.24		X									X			X				
 unicode-segmentation@1.13.2		X									X							
 unicode-width@0.2.2		X									X							
+universal-hash@0.5.1		X									X							
 untrusted@0.9.0									X									
 ureq@3.3.0		X									X							
 ureq-proto@0.6.0		X									X							

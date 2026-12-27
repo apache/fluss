@@ -299,6 +299,13 @@ impl FlussLakeScan {
             }
             return Ok(source.clone());
         }
+        #[cfg(feature = "iceberg")]
+        if format == "iceberg" {
+            return Ok(Arc::new(crate::iceberg::IcebergLakeSource::new(
+                info,
+                &self.catalog_property_overrides,
+            )?));
+        }
         #[cfg(feature = "paimon")]
         if format == "paimon" {
             return Ok(Arc::new(crate::paimon::PaimonLakeSource::new(

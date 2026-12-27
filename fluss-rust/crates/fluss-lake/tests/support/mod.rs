@@ -35,11 +35,29 @@ static CLUSTER_PORT: LazyLock<u16> =
     LazyLock::new(|| 20_000 + (std::process::id() % 12_000) as u16);
 
 static SHARED_CLUSTER: LazyLock<FlussTestingCluster> = LazyLock::new(|| {
+    let cluster = start_cluster(HashMap::from([
+        ("datalake.enabled".to_string(), "true".to_string()),
+        ("datalake.format".to_string(), "paimon".to_string()),
+        (
+            "datalake.paimon.metastore".to_string(),
+            "filesystem".to_string(),
+        ),
+        (
+            "datalake.paimon.warehouse".to_string(),
+            "/tmp/union-read-warehouse".to_string(),
+        ),
+    ]));
+    stop_at_exit(cleanup_on_exit);
+    cluster
+});
+
+/// Starts the cluster of this test process with the given lake configuration.
+pub fn start_cluster(lake_conf: HashMap<String, String>) -> FlussTestingCluster {
     std::thread::spawn(|| {
         let runtime = tokio::runtime::Runtime::new()
             .expect("Failed to create UnionRead integration test runtime");
         runtime.block_on(async {
-            let cluster_conf = HashMap::from([
+            let mut cluster_conf = HashMap::from([
                 ("kv.snapshot.interval".to_string(), "1s".to_string()),
                 ("kv.snapshot.num-retained".to_string(), "8".to_string()),
                 ("log.retention.check-interval".to_string(), "1s".to_string()),
@@ -47,17 +65,8 @@ static SHARED_CLUSTER: LazyLock<FlussTestingCluster> = LazyLock::new(|| {
                     "remote.log.task-interval-duration".to_string(),
                     "0ms".to_string(),
                 ),
-                ("datalake.enabled".to_string(), "true".to_string()),
-                ("datalake.format".to_string(), "paimon".to_string()),
-                (
-                    "datalake.paimon.metastore".to_string(),
-                    "filesystem".to_string(),
-                ),
-                (
-                    "datalake.paimon.warehouse".to_string(),
-                    "/tmp/union-read-warehouse".to_string(),
-                ),
             ]);
+            cluster_conf.extend(lake_conf);
             let cluster = FlussTestingClusterBuilder::new_with_cluster_conf(
                 format!("rust-union-read-{}", std::process::id()),
                 &cluster_conf,
@@ -72,20 +81,21 @@ static SHARED_CLUSTER: LazyLock<FlussTestingCluster> = LazyLock::new(|| {
             .build()
             .await;
             wait_for_cluster_ready(&cluster).await;
-
-            unsafe {
-                unsafe extern "C" {
-                    fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
-                }
-                atexit(cleanup_on_exit);
-            }
-
             cluster
         })
     })
     .join()
     .expect("Failed to initialize UnionRead integration test cluster")
-});
+}
+
+pub fn stop_at_exit(callback: extern "C" fn()) {
+    unsafe {
+        unsafe extern "C" {
+            fn atexit(callback: extern "C" fn()) -> std::os::raw::c_int;
+        }
+        atexit(callback);
+    }
+}
 
 pub fn get_shared_cluster() -> Arc<FlussTestingCluster> {
     Arc::new(SHARED_CLUSTER.clone())

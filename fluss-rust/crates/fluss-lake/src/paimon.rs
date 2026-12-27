@@ -995,24 +995,26 @@ async fn read_snapshot_splits(
 
 // A Paimon ROW can have exactly the same Arrow storage as a VARIANT.
 // Check logical types before normalization loses that distinction.
-fn variant_types_match(lake: &paimon::spec::DataType, fluss: &DataType) -> bool {
+fn logical_types_match(lake: &paimon::spec::DataType, fluss: &DataType) -> bool {
     use paimon::spec::DataType as PaimonType;
 
     match (lake, fluss) {
         (PaimonType::Variant(_), DataType::Variant(_)) => true,
         (PaimonType::Variant(_), _) | (_, DataType::Variant(_)) => false,
+        // Normalization narrows integers for Iceberg, which has no smaller types.
+        (PaimonType::Int(_), DataType::TinyInt(_) | DataType::SmallInt(_)) => false,
         (PaimonType::Array(a), DataType::Array(b)) => {
-            variant_types_match(a.element_type(), b.get_element_type())
+            logical_types_match(a.element_type(), b.get_element_type())
         }
         (PaimonType::Map(a), DataType::Map(b)) => {
-            variant_types_match(a.key_type(), b.key_type())
-                && variant_types_match(a.value_type(), b.value_type())
+            logical_types_match(a.key_type(), b.key_type())
+                && logical_types_match(a.value_type(), b.value_type())
         }
         (PaimonType::Row(a), DataType::Row(b)) => a
             .fields()
             .iter()
             .zip(b.field_types())
-            .all(|(field, ty)| variant_types_match(field.data_type(), ty)),
+            .all(|(field, ty)| logical_types_match(field.data_type(), ty)),
         _ => true,
     }
 }
@@ -1021,7 +1023,7 @@ fn validate_additive_schema(row_type: &RowType, fields: &[paimon::spec::DataFiel
     lake_format::validate_additive_schema(
         row_type,
         fields.iter().map(|field| (field.name(), field.data_type())),
-        variant_types_match,
+        logical_types_match,
     )
 }
 
@@ -1332,6 +1334,20 @@ mod tests {
             Err(FlussLakeError::SchemaIncompatible(_))
         ));
         resolve(PaimonType::Variant(VariantType::new())).unwrap();
+    }
+
+    #[test]
+    fn a_wider_paimon_integer_is_not_narrowed() {
+        let row = RowType::new(vec![DataTypes::field("v", DataTypes::tinyint())]);
+        let resolve = |lake| {
+            let fields = [PaimonField::new(0, "v".into(), lake)];
+            resolve_projection(&row, &fields, fluss::record::to_arrow_schema(&row).unwrap())
+        };
+        resolve(PaimonType::TinyInt(paimon::spec::TinyIntType::new())).unwrap();
+        assert!(matches!(
+            resolve(PaimonType::Int(IntType::new())),
+            Err(FlussLakeError::SchemaIncompatible(_))
+        ));
     }
 
     #[test]
