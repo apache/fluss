@@ -132,6 +132,11 @@ Admin operations are available under FlussAdmin interface.
 
 Paimon reads require the `paimon` feature in `fluss-lake` or a C++ build with UnionRead enabled.
 
+The Rust client and its bindings do not support Hudi bucketing yet. If the `table.datalake.format`
+of a table is `hudi`, writes and lookups that need the bucket of a key return an unsupported
+operation error. This affects primary key tables and log tables with a bucket key. On a cluster with
+`datalake.format: hudi`, every new table gets this format.
+
 :::tip
 For more details, see [Lakestream](../streaming-lakehouse/overview.mdx).
 :::

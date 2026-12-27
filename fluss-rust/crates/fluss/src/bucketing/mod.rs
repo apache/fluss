@@ -16,7 +16,7 @@
 // under the License.
 
 use crate::error::Error::IllegalArgument;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::metadata::DataLakeFormat;
 use crate::util::murmur_hash;
 
@@ -36,8 +36,9 @@ impl dyn BucketingFunction {
         match lake_format {
             None => Box::new(FlussBucketingFunction),
             Some(DataLakeFormat::Paimon) => Box::new(PaimonBucketingFunction),
-            Some(DataLakeFormat::Lance) => Box::new(FlussBucketingFunction),
+            Some(DataLakeFormat::Lance | DataLakeFormat::Delta) => Box::new(FlussBucketingFunction),
             Some(DataLakeFormat::Iceberg) => Box::new(IcebergBucketingFunction),
+            Some(DataLakeFormat::Hudi) => Box::new(HudiBucketingFunction),
         }
     }
 }
@@ -100,6 +101,21 @@ impl BucketingFunction for IcebergBucketingFunction {
         };
 
         Ok((murmur_hash::hash_bytes(bucket_key) as i32 & i32::MAX) % num_buckets)
+    }
+}
+
+/// Hudi has its own bucketing, which is not ported yet. Any other function would route rows to
+/// buckets that do not match the lake.
+struct HudiBucketingFunction;
+impl BucketingFunction for HudiBucketingFunction {
+    fn bucketing(&self, _: &[u8], _: i32) -> Result<i32> {
+        Err(hudi_bucketing_unsupported())
+    }
+}
+
+pub(crate) fn hudi_bucketing_unsupported() -> Error {
+    Error::UnsupportedOperation {
+        message: "bucketing for the data lake format 'hudi' is not supported yet".to_string(),
     }
 }
 
@@ -432,6 +448,32 @@ mod tests {
         assert_eq!(
             expected, actual,
             "Expecting bucket to be {expected} but got {actual}"
+        );
+    }
+    #[test]
+    fn delta_uses_the_default_bucketing() {
+        let default = <dyn BucketingFunction>::of(None);
+        let delta = <dyn BucketingFunction>::of(Some(&DataLakeFormat::Delta));
+
+        for key in [
+            &b"\x00\x0a"[..],
+            b"\x00\x0a\x0a\x0a",
+            b"2bb87d68-baf9-4e64-90f9-f80910419fa6",
+        ] {
+            assert_eq!(
+                delta.bucketing(key, 16).unwrap(),
+                default.bucketing(key, 16).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn hudi_bucketing_is_rejected() {
+        let hudi = <dyn BucketingFunction>::of(Some(&DataLakeFormat::Hudi));
+
+        let error = hudi.bucketing(&[0, 0, 0, 10], 16).unwrap_err();
+        assert!(
+            matches!(error, Error::UnsupportedOperation { message } if message.contains("'hudi'"))
         );
     }
 }

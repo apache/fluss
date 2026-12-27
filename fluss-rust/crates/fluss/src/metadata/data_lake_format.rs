@@ -33,12 +33,18 @@ pub enum DataLakeFormat {
 
     #[strum(serialize = "iceberg")]
     Iceberg,
+
+    #[strum(serialize = "hudi")]
+    Hudi,
+
+    #[strum(serialize = "delta")]
+    Delta,
 }
 
 #[cfg(test)]
 mod tests {
     use crate::metadata::DataLakeFormat;
-    use crate::metadata::DataLakeFormat::{Iceberg, Lance, Paimon};
+    use crate::metadata::DataLakeFormat::{Delta, Hudi, Iceberg, Lance, Paimon};
 
     #[test]
     fn test_parse() {
@@ -50,6 +56,10 @@ mod tests {
             ("LANCE", Lance),
             ("iceberg", Iceberg),
             ("ICEBERG", Iceberg),
+            ("hudi", Hudi),
+            ("HUDI", Hudi),
+            ("delta", Delta),
+            ("DELTA", Delta),
         ];
 
         for (raw, expected) in cases {

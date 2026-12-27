@@ -20,6 +20,7 @@ mod compacted_row_encoder;
 mod iceberg_key_encoder;
 mod paimon_key_encoder;
 
+use crate::bucketing::hudi_bucketing_unsupported;
 use crate::error::{Error, Result};
 use crate::metadata::{DataLakeFormat, KvFormat, RowType};
 use crate::row::encode::compacted_key_encoder::CompactedKeyEncoder;
@@ -110,15 +111,15 @@ impl KeyEncoderFactory {
             Some(DataLakeFormat::Paimon) => {
                 Ok(Box::new(PaimonKeyEncoder::new(row_type, key_fields)?))
             }
-            Some(DataLakeFormat::Lance) => Ok(Box::new(CompactedKeyEncoder::create_key_encoder(
-                row_type, key_fields,
-            )?)),
             Some(DataLakeFormat::Iceberg) => {
                 Ok(Box::new(IcebergKeyEncoder::new(row_type, key_fields)?))
             }
-            None => Ok(Box::new(CompactedKeyEncoder::create_key_encoder(
-                row_type, key_fields,
-            )?)),
+            // The callers also compute the bucket from this key, so no other encoding can
+            // stand in for Hudi's.
+            Some(DataLakeFormat::Hudi) => Err(hudi_bucketing_unsupported()),
+            None | Some(DataLakeFormat::Lance | DataLakeFormat::Delta) => Ok(Box::new(
+                CompactedKeyEncoder::create_key_encoder(row_type, key_fields)?,
+            )),
         }
     }
 }
@@ -182,5 +183,67 @@ impl RowEncoderFactory {
             }
             KvFormat::COMPACTED => CompactedRowEncoder::new(row_type),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::DataTypes;
+    use crate::row::GenericRow;
+
+    fn row_type() -> RowType {
+        RowType::with_data_types_and_field_names(
+            vec![DataTypes::int(), DataTypes::string()],
+            vec!["id", "name"],
+        )
+    }
+
+    fn encode(encoder: Result<Box<dyn KeyEncoder>>) -> Bytes {
+        let row = GenericRow::from_data(vec![Datum::from(7), Datum::from("key")]);
+        encoder.unwrap().encode_key(&row).unwrap()
+    }
+
+    #[test]
+    fn delta_uses_the_default_key_encoding() {
+        let row_type = row_type();
+        let keys = ["id".to_string(), "name".to_string()];
+        let bucket_key = |format| {
+            encode(KeyEncoderFactory::of_bucket_key_encoder(
+                &row_type, &keys, &format,
+            ))
+        };
+
+        assert_eq!(bucket_key(Some(DataLakeFormat::Delta)), bucket_key(None));
+    }
+
+    #[test]
+    fn hudi_is_rejected_where_the_key_decides_the_bucket() {
+        let row_type = row_type();
+        let keys = ["id".to_string()];
+        let hudi = Some(DataLakeFormat::Hudi);
+        let primary_key = |kv_format_version, is_default_bucket_key| {
+            KeyEncoderFactory::of_primary_key_encoder(
+                &row_type,
+                &keys,
+                &hudi,
+                kv_format_version,
+                is_default_bucket_key,
+            )
+        };
+
+        for encoder in [
+            KeyEncoderFactory::of_bucket_key_encoder(&row_type, &keys, &hudi),
+            // The writer and the lookuper reuse this encoder for the bucket key.
+            primary_key(1, true),
+            primary_key(2, true),
+        ] {
+            assert!(matches!(
+                encoder.err(),
+                Some(Error::UnsupportedOperation { message }) if message.contains("'hudi'")
+            ));
+        }
+        // This key is only stored, as in Java.
+        assert!(primary_key(2, false).is_ok());
     }
 }
