@@ -17,7 +17,7 @@
 
 package org.apache.fluss.spark
 
-import org.apache.fluss.spark.procedure.{GetClusterConfigsProcedure, ProcedureBuilder, ResetClusterConfigsProcedure, SetClusterConfigsProcedure}
+import org.apache.fluss.spark.procedure.{AppendClusterConfigsProcedure, GetClusterConfigsProcedure, ProcedureBuilder, ResetClusterConfigsProcedure, SetClusterConfigsProcedure, SubtractClusterConfigsProcedure}
 
 import java.util.Locale
 
@@ -36,6 +36,8 @@ object SparkProcedures {
     Map(
       "get_cluster_configs" -> (() => GetClusterConfigsProcedure.builder()),
       "set_cluster_configs" -> (() => SetClusterConfigsProcedure.builder()),
+      "append_cluster_configs" -> (() => AppendClusterConfigsProcedure.builder()),
+      "subtract_cluster_configs" -> (() => SubtractClusterConfigsProcedure.builder()),
       "reset_cluster_configs" -> (() => ResetClusterConfigsProcedure.builder())
     )
   }
