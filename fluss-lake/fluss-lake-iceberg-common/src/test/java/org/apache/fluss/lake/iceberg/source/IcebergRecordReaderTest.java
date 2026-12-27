@@ -214,7 +214,7 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
 
         // the deletes in the lake leave gaps in the positions
         table.updateProperties().set(TableProperties.FORMAT_VERSION, "2").commit();
-        deletePosition(table, split.fileScanTask().file(), 1);
+        deletePosition(table, split.fileScanTasks().get(0).file(), 1);
         IcebergSplit splitWithDelete = planSplit(table, lakeSource);
         assertThat(readWithPos(lakeSource, splitWithDelete))
                 .containsExactly(Row.of(0L, 10, 100), Row.of(2L, 12, 102), Row.of(3L, 13, 103));
@@ -299,7 +299,7 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
             while (iterator.hasNext()) {
                 RowWithPosResult result = iterator.next();
                 assertThat(split.fileNames()).containsExactly(result.getFileName());
-                assertThat(split.fileScanTask().file().location())
+                assertThat(split.fileScanTasks().get(0).file().location())
                         .endsWith("/" + result.getFileName());
                 Row row = new Row(1 + result.getRow().getFieldCount());
                 row.setField(0, result.getPos());

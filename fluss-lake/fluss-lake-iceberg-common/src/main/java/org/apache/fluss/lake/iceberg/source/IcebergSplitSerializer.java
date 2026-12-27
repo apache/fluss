@@ -37,8 +37,10 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergJsonSerdeUtils.toJsonBy
  * <ul>
  *   <li><b>Version 1:</b> Initial version. Java serialization of {@link IcebergSplit}, which can
  *       only be read by the Iceberg version that wrote it, so newer Iceberg versions reject it.
- *   <li><b>Version 2 (Current):</b> A JSON document written by {@link IcebergSplitJsonSerde}, so
- *       that the split can be read across Iceberg versions.
+ *   <li><b>Version 2:</b> A JSON document written by {@link IcebergSplitJsonSerde}, so that the
+ *       split can be read across Iceberg versions.
+ *   <li><b>Version 3 (Current):</b> Stores a list of file scan tasks in {@code file_scan_tasks}
+ *       instead of a single {@code file_scan_task}.
  * </ul>
  *
  * <p>This serializer can deserialize splits of all previous versions, but always produces the
@@ -48,7 +50,8 @@ public class IcebergSplitSerializer implements SimpleVersionedSerializer<Iceberg
 
     private static final int VERSION_1 = 1;
     private static final int VERSION_2 = 2;
-    private static final int CURRENT_VERSION = VERSION_2;
+    private static final int VERSION_3 = 3;
+    private static final int CURRENT_VERSION = VERSION_3;
 
     @Override
     public int getVersion() {
@@ -66,12 +69,15 @@ public class IcebergSplitSerializer implements SimpleVersionedSerializer<Iceberg
             case VERSION_1:
                 return deserializeV1(serialized);
             case VERSION_2:
+                return fromJsonBytes(
+                        serialized, IcebergSplitJsonSerde.INSTANCE::deserializeV2, "IcebergSplit");
+            case VERSION_3:
                 return fromJsonBytes(serialized, IcebergSplitJsonSerde.INSTANCE, "IcebergSplit");
             default:
                 throw new IOException(
                         String.format(
-                                "Unsupported IcebergSplit serializer version %s, the supported versions are %s and %s.",
-                                version, VERSION_1, VERSION_2));
+                                "Unsupported IcebergSplit serializer version %s, the supported versions are %s, %s and %s.",
+                                version, VERSION_1, VERSION_2, VERSION_3));
         }
     }
 

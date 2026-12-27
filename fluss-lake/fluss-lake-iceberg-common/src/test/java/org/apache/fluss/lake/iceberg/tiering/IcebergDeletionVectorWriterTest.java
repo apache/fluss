@@ -861,7 +861,7 @@ class IcebergDeletionVectorWriterTest {
         assertThat(changes.getAddedFileSplits()).hasSize(1);
         IcebergSplit split = changes.getAddedFileSplits().get(0);
         assertThat(split.fileNames()).containsExactly(fileName(replacement));
-        assertThat(split.fileScanTask().deletes()).isNotEmpty();
+        assertThat(split.fileScanTasks().get(0).deletes()).isNotEmpty();
         StagedBucketDelta part = indexFiles(base, changes);
         table.manageSnapshots().rollbackTo(target).commit();
         Map<Integer, FilePos> positions = assertStagedPositions(part, 2);
@@ -919,7 +919,7 @@ class IcebergDeletionVectorWriterTest {
                     .hasMessageContaining("Ambiguous data file f.parquet");
         } else {
             assertThat(source.getDataFileChanges(base, null).getAddedFileSplits())
-                    .extracting(split -> split.fileScanTask().file().location())
+                    .extracting(split -> split.fileScanTasks().get(0).file().location())
                     .containsExactly(replacement.location());
         }
     }
@@ -939,7 +939,7 @@ class IcebergDeletionVectorWriterTest {
         DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
         assertThat(changes.getRemovedFiles().get(null).get(0)).containsExactly(name);
         assertThat(changes.getAddedFileSplits())
-                .extracting(split -> split.fileScanTask().file().location())
+                .extracting(split -> split.fileScanTasks().get(0).file().location())
                 .containsExactly(moved.location());
 
         table.newRewrite().deleteFile(moved).addFile(original).commit();

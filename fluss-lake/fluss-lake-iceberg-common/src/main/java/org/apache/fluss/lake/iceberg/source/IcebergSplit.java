@@ -23,20 +23,26 @@ import org.apache.fluss.lake.source.LakeSplit;
 
 import org.apache.iceberg.FileScanTask;
 
+import javax.annotation.Nullable;
+
 import java.util.Collections;
 import java.util.List;
+import java.util.stream.Collectors;
 
 /** Split for Iceberg table. */
 public class IcebergSplit implements LakeSplit {
 
     private static final long serialVersionUID = 1L;
 
-    private final FileScanTask fileScanTask;
+    private final List<FileScanTask> fileScanTasks;
+    // Retained only for Java deserialization of version 1 splits.
+    private final @Nullable FileScanTask fileScanTask;
     private final int bucket;
     private final List<String> partition;
 
-    public IcebergSplit(FileScanTask fileScanTask, int bucket, List<String> partition) {
-        this.fileScanTask = fileScanTask;
+    public IcebergSplit(List<FileScanTask> fileScanTasks, int bucket, List<String> partition) {
+        this.fileScanTasks = fileScanTasks;
+        this.fileScanTask = null;
         this.bucket = bucket;
         this.partition = partition;
     }
@@ -53,11 +59,18 @@ public class IcebergSplit implements LakeSplit {
 
     @Override
     public List<String> fileNames() {
-        return Collections.singletonList(getFileName(fileScanTask));
+        return fileScanTasks.stream().map(IcebergSplit::getFileName).collect(Collectors.toList());
     }
 
-    public FileScanTask fileScanTask() {
-        return fileScanTask;
+    public List<FileScanTask> fileScanTasks() {
+        return fileScanTasks;
+    }
+
+    private Object readResolve() {
+        if (fileScanTasks == null && fileScanTask != null) {
+            return new IcebergSplit(Collections.singletonList(fileScanTask), bucket, partition);
+        }
+        return this;
     }
 
     /** Returns the name of the data file the task reads, its last path segment. */
@@ -68,8 +81,8 @@ public class IcebergSplit implements LakeSplit {
     @Override
     public String toString() {
         return "IcebergSplit{"
-                + "task="
-                + fileScanTask
+                + "tasks="
+                + fileScanTasks
                 + ", bucket="
                 + bucket
                 + ", partition="

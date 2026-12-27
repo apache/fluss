@@ -31,6 +31,7 @@ import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.data.GenericRecord;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -146,14 +147,19 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
         LakeSource<IcebergSplit> lakeSource =
                 lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
         List<IcebergSplit> icebergSplits = lakeSource.createPlanner(snapshot::snapshotId).plan();
-        assertThat(icebergSplits.size()).isEqualTo(2);
-        // Log table is not bucket-aware
-        assertThat(icebergSplits.get(0).bucket()).isEqualTo(-1);
-        assertThat(icebergSplits.get(1).bucket()).isEqualTo(-1);
+        // Log table is not bucket-aware (bucket = -1)
         if (isPartitioned) {
+            assertThat(icebergSplits).hasSize(2);
+            assertThat(icebergSplits.get(0).bucket()).isEqualTo(-1);
+            assertThat(icebergSplits.get(1).bucket()).isEqualTo(-1);
             assertThat(icebergSplits.stream().map(IcebergSplit::partition))
                     .containsExactlyInAnyOrder(
                             Collections.singletonList("a"), Collections.singletonList("b"));
+        } else {
+            // Both small files share partition=[] and bucket=-1, so they are combined
+            assertThat(icebergSplits).hasSize(1);
+            assertThat(icebergSplits.get(0).bucket()).isEqualTo(-1);
+            assertThat(icebergSplits.get(0).fileScanTasks()).hasSize(2);
         }
     }
 
@@ -182,7 +188,7 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
         List<IcebergSplit> icebergSplits = lakeSource.createPlanner(snapshot::snapshotId).plan();
 
         assertThat(icebergSplits).hasSize(1);
-        assertThat(icebergSplits.get(0).fileScanTask().file().lowerBounds().keySet())
+        assertThat(icebergSplits.get(0).fileScanTasks().get(0).file().lowerBounds().keySet())
                 .containsOnly(1);
     }
 
@@ -216,18 +222,70 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
         // The condition on c1 still prunes files.
         Predicate filter = PredicateBuilder.and(builder.greaterThan(0, 10), builder.isNull(2));
         lakeSource.withFilters(Collections.singletonList(filter));
-        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(1);
+        assertThat(
+                        lakeSource.createPlanner(snapshot::snapshotId).plan().stream()
+                                .flatMap(split -> split.fileScanTasks().stream()))
+                .hasSize(1);
 
         // Also within an OR, if every side has a condition on c1.
         lakeSource.withFilters(
                 Collections.singletonList(PredicateBuilder.or(filter, builder.equal(0, 5))));
-        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(1);
+        assertThat(
+                        lakeSource.createPlanner(snapshot::snapshotId).plan().stream()
+                                .flatMap(split -> split.fileScanTasks().stream()))
+                .hasSize(1);
 
-        // Without one, that side may match in any file.
+        // Without one, that side may match in any file. Small files in the same bucket may be
+        // combined into one split, so check the number of planned file scan tasks.
         lakeSource.withFilters(
                 Collections.singletonList(
                         PredicateBuilder.or(builder.greaterThan(0, 10), builder.isNull(2))));
-        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(2);
+        assertThat(
+                        lakeSource.createPlanner(snapshot::snapshotId).plan().stream()
+                                .flatMap(split -> split.fileScanTasks().stream()))
+                .hasSize(2);
+    }
+
+    @Test
+    void testCombineSmallFilesWithinBucketAndSplitLargeFile() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "test_combine_and_split");
+        Schema schema =
+                new Schema(
+                        optional(1, "c1", Types.IntegerType.get()),
+                        optional(2, "c2", Types.StringType.get()));
+        PartitionSpec partitionSpec = PartitionSpec.builderFor(schema).bucket("c1", 2).build();
+        createTable(tablePath, schema, partitionSpec);
+
+        Table table = getTable(tablePath);
+        // Write two small files into bucket 0 and one small file into bucket 1
+        writeRecord(table, Collections.singletonList(createIcebergRecord(schema, 1, "a")), null, 0);
+        writeRecord(table, Collections.singletonList(createIcebergRecord(schema, 2, "b")), null, 0);
+        writeRecord(table, Collections.singletonList(createIcebergRecord(schema, 3, "c")), null, 1);
+        table.refresh();
+        Snapshot snapshot = table.currentSnapshot();
+
+        LakeSource<IcebergSplit> lakeSource =
+                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
+        List<IcebergSplit> combinedSplits = lakeSource.createPlanner(snapshot::snapshotId).plan();
+        // Bucket 0's two small files combine into 1 split; bucket 1 stays separate
+        assertThat(combinedSplits).hasSize(2);
+        IcebergSplit bucket0Split =
+                combinedSplits.stream()
+                        .filter(s -> s.bucket() == 0)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        IcebergSplit bucket1Split =
+                combinedSplits.stream()
+                        .filter(s -> s.bucket() == 1)
+                        .findFirst()
+                        .orElseThrow(AssertionError::new);
+        assertThat(bucket0Split.fileScanTasks()).hasSize(2);
+        assertThat(bucket1Split.fileScanTasks()).hasSize(1);
+
+        // Now set a tiny split size so each task is split into its own group
+        table.updateProperties().set(TableProperties.SPLIT_SIZE, "1").commit();
+        List<IcebergSplit> splitResults = lakeSource.createPlanner(snapshot::snapshotId).plan();
+        assertThat(splitResults).hasSizeGreaterThanOrEqualTo(3);
     }
 
     @Test
