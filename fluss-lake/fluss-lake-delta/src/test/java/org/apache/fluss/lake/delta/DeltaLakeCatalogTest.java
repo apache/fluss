@@ -31,8 +31,10 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.types.DataTypes;
 
+import io.delta.kernel.Operation;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
+import io.delta.kernel.Transaction;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.utils.CloseableIterable;
 import org.junit.jupiter.api.BeforeEach;
@@ -44,6 +46,7 @@ import org.junit.jupiter.params.provider.CsvSource;
 import java.io.File;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Optional;
 
 import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.BUCKET_NUM;
 import static org.apache.fluss.lake.delta.testutils.DeltaTestUtils.creatingFlussTable;
@@ -219,6 +222,44 @@ class DeltaLakeCatalogTest {
                                 .build(engine)
                                 .getVersion())
                 .isEqualTo(0L);
+    }
+
+    @Test
+    void testCreateTableNonEmptyTable() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "non_empty");
+        TableDescriptor descriptor = logTableDescriptor(false);
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+        // a tiering commit of a dropped table with the same name
+        Transaction transaction =
+                TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                        .build(engine)
+                        .buildUpdateTableTransaction("test", Operation.WRITE)
+                        .build(engine);
+        transaction.addDomainMetadata(DeltaConfig.FLUSS_DOMAIN, "{}");
+        transaction.commit(engine, CloseableIterable.emptyIterable());
+
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, creatingFlussTable()))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("not empty");
+        // turning on tiering before Fluss registered a snapshot fails as well
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath, descriptor, new TestingLakeCatalogContext()))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("not empty");
+
+        // turning tiering back on keeps the data Fluss registered before
+        catalog.createTable(
+                tablePath,
+                descriptor,
+                new TestingLakeCatalogContext() {
+                    @Override
+                    public Optional<Long> getCurrentLakeSnapshotId() {
+                        return Optional.of(1L);
+                    }
+                });
     }
 
     @ParameterizedTest

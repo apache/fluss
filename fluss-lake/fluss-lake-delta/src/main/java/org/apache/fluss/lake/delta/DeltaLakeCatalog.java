@@ -153,7 +153,10 @@ public class DeltaLakeCatalog implements LakeCatalog {
                                 path, DOMAIN_METADATA_FEATURE, tablePath));
             }
 
-            if (context.isCreatingFlussTable() && !isEmpty(existing, engine)) {
+            // Without a registered snapshot, data in the Delta table isn't from this Fluss table,
+            // e.g. rows tiered by a dropped table of the same name.
+            if ((context.isCreatingFlussTable() || !context.getCurrentLakeSnapshotId().isPresent())
+                    && !isEmpty(existing, engine)) {
                 throw new TableAlreadyExistException(
                         String.format(
                                 "Delta table %s already exists and is not empty. Drop the Delta table or use another name for the Fluss table %s.",
