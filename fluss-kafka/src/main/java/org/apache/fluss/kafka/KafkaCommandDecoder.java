@@ -64,7 +64,6 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCommandDecoder.class);
 
     private final RequestChannel.Connection connection;
-    protected volatile ChannelHandlerContext ctx;
     private boolean closed;
     private final String listenerName;
     private final KafkaSaslConnection saslConnection;
@@ -76,6 +75,7 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     private final ConcurrentLinkedDeque<KafkaRequest> inflightResponses =
             new ConcurrentLinkedDeque<>();
     protected final AtomicBoolean isActive = new AtomicBoolean(true);
+    protected volatile ChannelHandlerContext ctx;
     protected SocketAddress remoteAddress;
 
     /** Creates a decoder with listener metrics and optional SASL authentication. */
@@ -293,7 +293,6 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
         }
     }
 
-    /** Cancels pending responses and closes the transport immediately. */
     protected void close() {
         closeConnection();
         deactivate();
@@ -349,7 +348,7 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     }
 
     @Override
-    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         LOG.error("Exception caught on channel {}", remoteAddress, cause);
         close();
     }

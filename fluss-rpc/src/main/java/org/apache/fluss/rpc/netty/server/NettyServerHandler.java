@@ -68,12 +68,12 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     private static final Logger LOG = LoggerFactory.getLogger(NettyServerHandler.class);
 
     private final RequestChannel.Connection connection;
-    private volatile ChannelHandlerContext ctx;
     private boolean closed;
     private final ApiManager apiManager;
     private final boolean isInternal;
     private final String listenerName;
     private final RequestsMetrics requestsMetrics;
+    private volatile ChannelHandlerContext ctx;
     private SocketAddress remoteAddress;
 
     private final ServerAuthenticator authenticator;
@@ -133,8 +133,8 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     @Override
-    public void channelRead(ChannelHandlerContext ctx, Object message) {
-        ByteBuf buffer = (ByteBuf) message;
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        ByteBuf buffer = (ByteBuf) msg;
         if (closed) {
             buffer.release();
             return;
@@ -186,6 +186,12 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                     close();
                     return;
                 }
+                // Most request types are parsed entirely into objects at this point. For those we
+                // can
+                // release the underlying buffer.
+                // However, some (like produce) retain a reference to the buffer. For those requests
+                // we
+                // cannot release the buffer early, but only when request processing is done.
                 needRelease = !requestMessage.isLazilyParsed();
                 if (result == RequestChannel.EnqueueResult.ACCEPTED_AND_PAUSE
                         && ctx.channel().config().isAutoRead()) {
@@ -245,7 +251,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     @Override
-    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) throws Exception {
         // debug level to avoid too many logs if NLB(Network Load Balancer is mounted, see
         // more detail in #377
         // may revert to warn level if we found warn level is necessary

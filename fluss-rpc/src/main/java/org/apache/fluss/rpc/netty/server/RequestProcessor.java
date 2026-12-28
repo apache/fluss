@@ -70,6 +70,10 @@ final class RequestProcessor implements Runnable {
                 continue;
             }
             if (request == ShutdownRequest.INSTANCE) {
+                LOG.debug(
+                        "Request processor {} on server {} received shutdown command.",
+                        service.name(),
+                        processorId);
                 shutdownComplete.complete(null);
                 return;
             }
@@ -90,11 +94,14 @@ final class RequestProcessor implements Runnable {
                 service.name(),
                 request);
         try {
-            dispatchToHandler(request);
+            processRequest(request);
         } catch (Throwable t) {
             LOG.error("Error while processing request.", t);
         } finally {
-            // Lazy requests can retain the input only until the synchronous handler returns.
+            // this releases the lazily parsed buffer (e.g. for produce request).
+            // RpcGateway shouldn't hold the reference to the request/ByteBuf after
+            // the invoking of RPC method, i.e. async execution shouldn't retain the
+            // request/ByteBuf. The request/ByteBuf is released after the RPC method.
             try {
                 request.releaseBuffer();
             } finally {
@@ -106,7 +113,7 @@ final class RequestProcessor implements Runnable {
         }
     }
 
-    private void dispatchToHandler(RpcRequest request) {
+    private void processRequest(RpcRequest request) {
         RequestType requestType = request.getRequestType();
         if (requestType.id >= requestHandlers.length) {
             LOG.error("Invalid request type {}", requestType);
