@@ -23,6 +23,7 @@ import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.admin.ProducerOffsetsResult;
 import org.apache.fluss.client.lookup.Lookuper;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.flink.sink.serializer.RowDataSerializationSchema;
@@ -69,6 +70,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.flink.FlinkConnectorOptions.BOOTSTRAP_SERVERS;
@@ -85,8 +87,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * <h3>Checkpoint Failover Tests (use FailingCountingSource)</h3>
  *
  * <p>These tests simulate real job failures by injecting exceptions and relying on Flink's
- * automatic checkpoint-based recovery. All failover tests use the default producerId (Flink Job ID)
- * to match production usage:
+ * automatic checkpoint-based recovery. All failover tests use the default producer ID scoped to the
+ * Flink job and target table:
  *
  * <ul>
  *   <li><b>Checkpoint Failover Recovery</b>: {@link #testCheckpointFailoverRecovery()} - Tests
@@ -181,6 +183,77 @@ abstract class UndoRecoveryITCase {
 
     // ==================== Test Methods ====================
 
+    /** Tests that two sinks in one job preserve each target's preexisting aggregation data. */
+    @Test
+    @MultiVersionTest
+    void testMultiTableStatementSetPreservesExistingData() throws Exception {
+        TestTableNames names = new TestTableNames();
+        TablePath source = names.tablePath(DEFAULT_DB, "undo_multi_table_source");
+        TablePath first = names.tablePath(DEFAULT_DB, "undo_multi_table_first");
+        TablePath second = names.tablePath(DEFAULT_DB, "undo_multi_table_second");
+        StreamTableEnvironment tEnv = initTableEnvironment(null, false);
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + source.getTableName()
+                        + " (id BIGINT NOT NULL, sum_val BIGINT) "
+                        + "WITH ('bucket.num' = '1', 'scan.startup.mode' = 'earliest')");
+        tEnv.executeSql(createAggTableDDL(first.getTableName()));
+        tEnv.executeSql(createAggTableDDL(second.getTableName()));
+
+        for (TablePath tablePath : new TablePath[] {source, first, second}) {
+            FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tablePath);
+        }
+        for (TablePath target : new TablePath[] {first, second}) {
+            try (Connection seedConnection = ConnectionFactory.createConnection(clientConf);
+                    Table targetTable = seedConnection.getTable(target)) {
+                UpsertWriter writer = targetTable.newUpsert().createWriter();
+                CompletableFuture<?> write =
+                        writer.upsert(row(1L, target.equals(first) ? 10L : 20L));
+                writer.flush();
+                write.get(30, TimeUnit.SECONDS);
+            }
+        }
+        assertThat(lookupSum(first, 1L)).isEqualTo(10L);
+        assertThat(lookupSum(second, 1L)).isEqualTo(20L);
+
+        // The unbounded source and disabled checkpoints keep both producer snapshots alive until
+        // both sinks have initialized, regardless of which sink starts first.
+        JobClient job =
+                tEnv.createStatementSet()
+                        .addInsertSql(
+                                "INSERT INTO "
+                                        + first.getTableName()
+                                        + " SELECT id, sum_val FROM "
+                                        + source.getTableName())
+                        .addInsertSql(
+                                "INSERT INTO "
+                                        + second.getTableName()
+                                        + " SELECT id, sum_val FROM "
+                                        + source.getTableName())
+                        .execute()
+                        .getJobClient()
+                        .orElseThrow(() -> new IllegalStateException("JobClient not available"));
+        try (Table sourceTable = conn.getTable(source)) {
+            AppendWriter writer = sourceTable.newAppend().createWriter();
+            CompletableFuture<?> append = writer.append(row(2L, 7L));
+            writer.flush();
+            append.get(30, TimeUnit.SECONDS);
+            retry(
+                    DEFAULT_TIMEOUT,
+                    () -> {
+                        assertThat(lookupSum(first, 2L)).isEqualTo(7L);
+                        assertThat(lookupSum(second, 2L)).isEqualTo(7L);
+                    });
+            assertThat(lookupSum(first, 1L)).isEqualTo(10L);
+            assertThat(lookupSum(second, 1L)).isEqualTo(20L);
+        } finally {
+            if (!job.getJobStatus().get(30, TimeUnit.SECONDS).isTerminalState()) {
+                job.cancel().get(30, TimeUnit.SECONDS);
+            }
+            waitForJobTermination(job, DEFAULT_TIMEOUT);
+        }
+    }
+
     /**
      * Tests checkpoint-based failover recovery.
      *
@@ -211,7 +284,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 10;
         int recordsAfterFailure = 3;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource (default producerId scoped to job and target table)
         JobClient job =
                 startFailoverJob(
                         tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
@@ -254,7 +327,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 10;
         int recordsAfterFailure = 3;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource (default producerId scoped to job and target table)
         TableResult tableResult =
                 startFailoverSqlJob(
                         tablePath,
@@ -422,8 +495,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailurePerKey = 10;
         int recordsAfterFailurePerKey = 3;
 
-        // Start job with FailingCountingSource in multi-key mode (default producerId = Flink Job
-        // ID)
+        // Start job with FailingCountingSource in multi-key mode and the default producer ID.
         JobClient job =
                 startFailoverJob(
                         tablePath,
@@ -508,7 +580,7 @@ abstract class UndoRecoveryITCase {
         int recordsBeforeFailure = 2;
         int recordsAfterFailure = 5;
 
-        // Start job with FailingCountingSource (default producerId = Flink Job ID)
+        // Start job with FailingCountingSource (default producerId scoped to job and target table)
         JobClient job =
                 startFailoverJob(
                         tablePath, null, recordsBeforeFailure, recordsAfterFailure, 1, false);
@@ -888,7 +960,8 @@ abstract class UndoRecoveryITCase {
      * Unified method to start a bounded streaming job.
      *
      * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use default (Flink Job ID)
+     * @param producerId producer ID for undo recovery, or null to use default (Flink job and target
+     *     table)
      * @param savepointPath savepoint to restore from, or null
      * @param maxRecords max records to emit (per key if multiKey)
      * @param parallelism job parallelism
@@ -948,7 +1021,8 @@ abstract class UndoRecoveryITCase {
      * </ol>
      *
      * @param tablePath target table
-     * @param producerId producer ID for undo recovery, or null to use default (Flink Job ID)
+     * @param producerId producer ID for undo recovery, or null to use default (Flink job and target
+     *     table)
      * @param recordsBeforeFailure records to emit before triggering failure
      * @param recordsAfterFailure records to emit after recovery
      * @param parallelism job parallelism

@@ -301,9 +301,10 @@ public class FlinkConnectorOptions {
                     .stringType()
                     .noDefaultValue()
                     .withDescription(
-                            "The producer ID for undo recovery. If not set, defaults to the Flink job ID. "
-                                    + "This option is useful for testing or when you need to maintain the same producer ID "
-                                    + "across different job submissions.");
+                            "The producer ID for undo recovery. If not set, it is derived from the "
+                                    + "Flink job ID and the Fluss target table ID. Configure this option "
+                                    + "to reuse the same producer ID across job submissions for a table. "
+                                    + "Use different IDs for different target tables.");
 
     @Deprecated
     public static final ConfigOption<Boolean> SINK_BUCKET_SHUFFLE =
