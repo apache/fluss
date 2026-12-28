@@ -74,6 +74,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
@@ -413,7 +414,15 @@ class DeltaTieringTest {
 
         assertCreateFlussTableRejected(tablePath);
         new DeltaLakeCatalog(configuration)
-                .createTable(tablePath, logTableDescriptor(false), new TestingLakeCatalogContext());
+                .createTable(
+                        tablePath,
+                        logTableDescriptor(false),
+                        new TestingLakeCatalogContext() {
+                            @Override
+                            public Optional<Long> getCurrentLakeSnapshotId() {
+                                return Optional.of(1L);
+                            }
+                        });
     }
 
     @Test
