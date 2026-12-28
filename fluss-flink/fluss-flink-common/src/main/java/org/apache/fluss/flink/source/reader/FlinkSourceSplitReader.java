@@ -159,9 +159,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         this.projectedRowEquals =
                 org.apache.flink.configuration.Configuration.fromMap(flussConf.toMap())
                                         .get(SCAN_FILTER_UNCHANGED_ROW_ENABLED)
-                                && projectedFields != null
-                                && projectedFields.length
-                                        < table.getTableInfo().getRowType().getFieldCount()
+                                && table.getTableInfo().hasPrimaryKey()
                         ? ProjectedRowEquality.create(sourceOutputType)
                         : null;
 

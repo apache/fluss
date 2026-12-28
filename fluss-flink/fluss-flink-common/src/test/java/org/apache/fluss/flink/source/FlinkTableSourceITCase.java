@@ -534,6 +534,36 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
     }
 
     @ParameterizedTest
+    @ValueSource(strings = {"ARROW", "COMPACTED"})
+    void testSkipUnchangedUpdatesWhenReadingAllColumns(String logFormat) throws Exception {
+        String tableName = tableNames.tableName("full_row_updates");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + tableName
+                        + " (id STRING, day_id INT, cost DOUBLE, PRIMARY KEY (id, day_id) NOT ENFORCED)"
+                        + " WITH ('bucket.num' = '1', 'table.log.format' = '"
+                        + logFormat
+                        + "')");
+        writeRows(
+                conn,
+                TablePath.of(DEFAULT_DB, tableName),
+                Arrays.asList(row("a", 1, 10.5), row("a", 1, 10.5), row("a", 1, 12.0)),
+                false);
+
+        try (CloseableIterator<Row> rows =
+                tEnv.executeSql(
+                                "SELECT * FROM "
+                                        + tableName
+                                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                                        + "'scan.bounded.mode' = 'latest-offset', "
+                                        + "'scan.filter-unchanged-row.enabled' = 'true') */")
+                        .collect()) {
+            assertThat(collectBatchRows(rows))
+                    .containsExactly("+I[a, 1, 10.5]", "-U[a, 1, 10.5]", "+U[a, 1, 12.0]");
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void testProjectedUpdatesWithPushedDownWatermark(boolean skipUnchangedUpdates)
             throws Exception {

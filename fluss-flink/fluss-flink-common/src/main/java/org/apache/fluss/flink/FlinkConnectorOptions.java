@@ -268,8 +268,9 @@ public class FlinkConnectorOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Skip complete update pairs with equal projected values when scanning a subset of "
-                                    + "a primary-key table's columns. Skipped updates do not advance watermarks.");
+                            "Skip complete update pairs when all columns read from a primary-key table "
+                                    + "are unchanged, including when reading the full row. "
+                                    + "Skipped updates do not advance watermarks.");
 
     public static final ConfigOption<Integer> SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE =
             ConfigOptions.key("scan.split.assignment.batch-size")
