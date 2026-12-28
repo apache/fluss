@@ -744,7 +744,7 @@ public final class KvWriteProcessor {
                     throw new IllegalArgumentException(
                             "Primary Key Table with COMPACTED kv format doesn't support INDEXED cdc log format.");
                 }
-                return new IndexWalBuilder(schemaId, memorySegmentPool);
+                return new IndexWalBuilder(schemaId, rowType, memorySegmentPool);
             case COMPACTED:
                 return new CompactedWalBuilder(schemaId, rowType, memorySegmentPool);
             case ARROW:

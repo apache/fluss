@@ -25,10 +25,13 @@ import org.apache.fluss.record.MemoryLogRecordsIndexedBuilder;
 import org.apache.fluss.record.bytesview.BytesView;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.indexed.IndexedRow;
+import org.apache.fluss.row.serializer.RowSerializer;
+import org.apache.fluss.types.DataType;
+import org.apache.fluss.types.RowType;
 
 import java.io.IOException;
 
-import static org.apache.fluss.utils.Preconditions.checkArgument;
+import static org.apache.fluss.row.BinaryRow.BinaryRowFormat.INDEXED;
 
 /** A {@link WalBuilder} that builds a {@link MemoryLogRecords} with Indexed log format. */
 public class IndexWalBuilder implements WalBuilder {
@@ -36,8 +39,13 @@ public class IndexWalBuilder implements WalBuilder {
     private final MemoryLogRecordsIndexedBuilder recordsBuilder;
     private final MemorySegmentPool memorySegmentPool;
     private final ManagedPagedOutputView outputView;
+    private final RowSerializer rowSerializer;
 
-    public IndexWalBuilder(int schemaId, MemorySegmentPool memorySegmentPool) throws IOException {
+    /** Creates a builder that encodes padded rows using the latest WAL schema. */
+    public IndexWalBuilder(int schemaId, RowType rowType, MemorySegmentPool memorySegmentPool)
+            throws IOException {
+        this.rowSerializer =
+                new RowSerializer(rowType.getChildren().toArray(new DataType[0]), INDEXED);
         this.memorySegmentPool = memorySegmentPool;
         this.outputView = new ManagedPagedOutputView(memorySegmentPool);
         // unlimited write size as we don't know the WAL size in advance
@@ -48,10 +56,7 @@ public class IndexWalBuilder implements WalBuilder {
 
     @Override
     public void append(ChangeType changeType, InternalRow row) throws Exception {
-        checkArgument(
-                row instanceof IndexedRow,
-                "IndexWalBuilder requires the log row to be IndexedRow.");
-        recordsBuilder.append(changeType, (IndexedRow) row);
+        recordsBuilder.append(changeType, (IndexedRow) rowSerializer.toBinaryRow(row));
     }
 
     @Override
