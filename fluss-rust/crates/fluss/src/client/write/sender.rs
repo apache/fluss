@@ -23,7 +23,7 @@ use crate::client::write::batch::WriteBatch;
 use crate::client::{ReadyWriteBatch, RecordAccumulator};
 use crate::cluster::Cluster;
 use crate::error::Error::UnexpectedError;
-use crate::error::{Error, FlussError, Result};
+use crate::error::{ApiError, Error, FlussError, Result};
 use crate::metadata::{PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TablePath};
 use crate::metrics::WriterMetrics;
 use crate::proto::{
@@ -31,7 +31,7 @@ use crate::proto::{
 };
 use crate::record::{NO_BATCH_SEQUENCE, NO_WRITER_ID};
 use crate::rpc::message::{InitWriterRequest, ProduceLogRequest, PutKvRequest};
-use crate::rpc::{ServerConnection, to_table_path};
+use crate::rpc::{RequestFailure, ServerConnection, to_table_path};
 use crate::{BucketId, PartitionId, TableId};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
@@ -625,22 +625,28 @@ impl Sender {
             None => {
                 self.handle_batches_with_error(
                     batches,
-                    FlussError::LeaderNotAvailableException,
-                    format!("Destination node not found in metadata cache {destination}."),
+                    ApiError {
+                        code: FlussError::LeaderNotAvailableException.code(),
+                        message: format!(
+                            "Destination node not found in metadata cache {destination}."
+                        ),
+                    },
+                    false,
                 )
-                .await?;
+                .await;
                 return Ok(Vec::new());
             }
         };
         let connection = match self.metadata.get_connection(destination_node).await {
             Ok(connection) => connection,
             Err(e) => {
-                self.handle_batches_with_error(
+                self.handle_rpc_error(
                     batches,
-                    FlussError::NetworkException,
-                    format!("Failed to connect destination node {destination}: {e}"),
+                    &e,
+                    &format!("Failed to connect destination node {destination}"),
+                    false,
                 )
-                .await?;
+                .await;
                 return Ok(Vec::new());
             }
         };
@@ -697,7 +703,8 @@ impl Sender {
                     self.handle_batches_with_local_error(
                         table_batches,
                         format!("Failed to build write request: {e}"),
-                    )?;
+                        false,
+                    );
                     continue;
                 }
             };
@@ -800,35 +807,39 @@ impl Sender {
                             .record_send_latency_ms(send_start.elapsed().as_secs_f64() * 1000.0);
                         match response_result {
                             Ok(response) => {
-                                let table_buckets: Vec<_> =
-                                    records_by_bucket.keys().cloned().collect();
                                 self.handle_write_response(
                                     table_id,
-                                    &table_buckets,
                                     &mut records_by_bucket,
                                     response,
                                 )
-                                .await
+                                .await;
                             }
                             Err(e) => {
-                                self.handle_batches_with_error(
+                                self.handle_rpc_error(
                                     records_by_bucket.into_values().collect(),
-                                    FlussError::NetworkException,
-                                    format!("Failed to receive write response: {e}"),
+                                    &e,
+                                    "Failed to receive write response",
+                                    true,
                                 )
-                                .await
+                                .await;
                             }
                         }
+                        Ok(())
                     }) as SendFuture<'_>)),
-                    Err(e) => {
+                    Err(failure) => {
                         self.metrics
                             .record_send_latency_ms(send_start.elapsed().as_secs_f64() * 1000.0);
-                        self.handle_batches_with_error(
+                        let (error, may_have_been_sent) = match failure {
+                            RequestFailure::NotSent(e) => (e, false),
+                            RequestFailure::MaybeSent(e) => (e, true),
+                        };
+                        self.handle_rpc_error(
                             records_by_bucket.into_values().collect(),
-                            FlussError::NetworkException,
-                            format!("Failed to send write request: {e}"),
+                            &error,
+                            "Failed to send write request",
+                            may_have_been_sent,
                         )
-                        .await?;
+                        .await;
                         Ok(None)
                     }
                 }
@@ -840,17 +851,84 @@ impl Sender {
         }
     }
 
+    fn classify_rpc_error(error: &Error, fallback_prefix: &str) -> Option<ApiError> {
+        match error {
+            Error::FlussAPIError { api_error } => Some(api_error.clone()),
+            Error::UnsupportedVersion { message } => Some(ApiError {
+                code: FlussError::UnsupportedVersion.code(),
+                message: message.clone(),
+            }),
+            Error::RpcError { source, .. } if !source.is_transport_failure() => None,
+            Error::RpcError { .. }
+            | Error::IoUnexpectedError { .. }
+            | Error::InvalidServerType { .. } => Some(ApiError {
+                code: FlussError::NetworkException.code(),
+                message: format!("{fallback_prefix}: {error}"),
+            }),
+            Error::UnexpectedError {
+                source: Some(source),
+                ..
+            } if source.is::<tokio::sync::oneshot::error::RecvError>() => Some(ApiError {
+                code: FlussError::NetworkException.code(),
+                message: format!("{fallback_prefix}: {error}"),
+            }),
+            _ => None,
+        }
+    }
+
+    async fn handle_rpc_error(
+        &self,
+        batches: Vec<ReadyWriteBatch>,
+        error: &Error,
+        fallback_prefix: &str,
+        may_have_been_sent: bool,
+    ) {
+        match Self::classify_rpc_error(error, fallback_prefix) {
+            Some(api_error) => {
+                self.handle_batches_with_error(batches, api_error, may_have_been_sent)
+                    .await;
+            }
+            None => {
+                self.handle_batches_with_local_error(
+                    batches,
+                    format!("{fallback_prefix}: {error}"),
+                    may_have_been_sent,
+                );
+            }
+        }
+    }
+
+    // A leader change or missing replica can surface from DelayedWrite after the local append,
+    // so NotLeaderOrFollower and UnknownTableOrBucketException remain uncertain.
+    fn may_have_been_appended(error: FlussError, may_have_been_sent: bool) -> bool {
+        may_have_been_sent
+            && !matches!(
+                error,
+                FlussError::LeaderNotAvailableException
+                    | FlussError::NotEnoughReplicasException
+                    | FlussError::InvalidTargetColumn
+                    | FlussError::DeletionDisabledException
+                    | FlussError::SchemaNotExist
+                    | FlussError::CorruptMessage
+                    | FlussError::CorruptRecordException
+                    | FlussError::DiskWriteLocked
+                    | FlussError::StorageBackpressureException
+                    | FlussError::HistoricalPartitionThrottled
+                    | FlussError::OutOfOrderSequenceException
+                    | FlussError::InvalidBucketRouting
+                    | FlussError::UnsupportedVersion
+                    | FlussError::AuthorizationException
+                    | FlussError::AuthenticateException
+            )
+    }
+
     async fn handle_write_response<R: WriteResponse>(
         &self,
         table_id: TableId,
-        request_buckets: &[TableBucket],
         records_by_bucket: &mut HashMap<TableBucket, ReadyWriteBatch>,
         response: R,
-    ) -> Result<()> {
-        let mut invalid_metadata_tables: HashSet<TablePath> = HashSet::new();
-        let mut invalid_physical_table_paths: HashSet<Arc<PhysicalTablePath>> = HashSet::new();
-        let mut deferred_unknown_table_batches: Vec<ReadyWriteBatch> = Vec::new();
-        let mut pending_buckets: HashSet<TableBucket> = request_buckets.iter().cloned().collect();
+    ) {
+        let mut outcomes = WriteErrorOutcomes::default();
 
         for bucket_resp in response.buckets_resp() {
             let tb = TableBucket::new_with_partition(
@@ -858,55 +936,39 @@ impl Sender {
                 bucket_resp.partition_id(),
                 bucket_resp.bucket_id(),
             );
+            let Some(ready_batch) = records_by_bucket.remove(&tb) else {
+                warn!(
+                    "Ignoring unmatched write response entry for table bucket {tb} (error_code={:?})",
+                    bucket_resp.error_code()
+                );
+                continue;
+            };
             if let Some(pressure) = bucket_resp.pressure() {
                 self.accumulator.update_throttle(&tb, pressure);
             }
-            let Some(ready_batch) = records_by_bucket.remove(&tb) else {
-                panic!("Missing ready batch for table bucket {tb}");
-            };
-            pending_buckets.remove(&tb);
 
             match bucket_resp.error_code() {
                 Some(code) if code != FlussError::None.code() => {
-                    let error = FlussError::for_code(code);
-                    let message = bucket_resp
-                        .error_message()
-                        .cloned()
-                        .unwrap_or_else(|| error.message().to_string());
-                    if let Some(physical_table_path) = self.handle_write_batch_error(
-                        ready_batch,
-                        error,
-                        message,
-                        &mut deferred_unknown_table_batches,
-                    )? {
-                        invalid_metadata_tables
-                            .insert(physical_table_path.get_table_path().clone());
-                        invalid_physical_table_paths.insert(physical_table_path);
-                    }
+                    let api_error = ApiError::from_code(code, bucket_resp.error_message().cloned());
+                    self.handle_write_batch_error(ready_batch, api_error, true, &mut outcomes);
                 }
                 _ => self.complete_batch(ready_batch),
             }
         }
 
-        for bucket in pending_buckets {
-            if let Some(ready_batch) = records_by_bucket.remove(&bucket) {
-                if let Some(physical_table_path) = self.handle_write_batch_error(
-                    ready_batch,
-                    FlussError::UnknownServerError,
-                    format!("Missing response for table bucket {bucket}"),
-                    &mut deferred_unknown_table_batches,
-                )? {
-                    invalid_metadata_tables.insert(physical_table_path.get_table_path().clone());
-                    invalid_physical_table_paths.insert(physical_table_path);
-                }
-            }
+        for (bucket, ready_batch) in records_by_bucket.drain() {
+            self.handle_write_batch_error(
+                ready_batch,
+                ApiError {
+                    code: FlussError::UnknownServerError.code(),
+                    message: format!("Missing response for table bucket {bucket}"),
+                },
+                true,
+                &mut outcomes,
+            );
         }
 
-        self.update_metadata_if_needed(invalid_metadata_tables, invalid_physical_table_paths)
-            .await;
-        self.resolve_unknown_table_batches(deferred_unknown_table_batches)
-            .await;
-        Ok(())
+        self.invalidate_metadata_and_retry(outcomes).await;
     }
 
     // TODO: Java has a second overload `completeBatch(batch, bucket, logEndOffset)` used for
@@ -959,59 +1021,86 @@ impl Sender {
     async fn handle_batches_with_error(
         &self,
         batches: Vec<ReadyWriteBatch>,
-        error: FlussError,
-        message: String,
-    ) -> Result<()> {
-        let mut invalid_metadata_tables: HashSet<TablePath> = HashSet::new();
-        let mut invalid_physical_table_paths: HashSet<Arc<PhysicalTablePath>> = HashSet::new();
-        let mut deferred_unknown_table_batches: Vec<ReadyWriteBatch> = Vec::new();
-
+        api_error: ApiError,
+        may_have_been_sent: bool,
+    ) {
+        let mut outcomes = WriteErrorOutcomes::default();
         for batch in batches {
-            if let Some(physical_table_path) = self.handle_write_batch_error(
+            self.handle_write_batch_error(
                 batch,
-                error,
-                message.clone(),
-                &mut deferred_unknown_table_batches,
-            )? {
-                invalid_metadata_tables.insert(physical_table_path.get_table_path().clone());
-                invalid_physical_table_paths.insert(physical_table_path);
-            }
+                api_error.clone(),
+                may_have_been_sent,
+                &mut outcomes,
+            );
         }
-        self.update_metadata_if_needed(invalid_metadata_tables, invalid_physical_table_paths)
+        self.invalidate_metadata_and_retry(outcomes).await;
+    }
+
+    async fn invalidate_metadata_and_retry(&self, outcomes: WriteErrorOutcomes) {
+        self.publish_deferred_retries(
+            &outcomes.invalid_physical_table_paths,
+            outcomes.batches_to_retry,
+        );
+        self.update_metadata_if_needed(&outcomes.invalid_physical_table_paths)
             .await;
-        self.resolve_unknown_table_batches(deferred_unknown_table_batches)
+        self.resolve_unknown_table_batches(outcomes.deferred_unknown_table_batches)
             .await;
-        Ok(())
+    }
+
+    /// Drops stale cached leaders before publishing retries so the sender loop cannot
+    /// immediately resend a retry to the old leader while metadata refresh is pending.
+    fn publish_deferred_retries(
+        &self,
+        invalid_physical_table_paths: &HashSet<Arc<PhysicalTablePath>>,
+        batches_to_retry: Vec<ReadyWriteBatch>,
+    ) {
+        if !invalid_physical_table_paths.is_empty() {
+            let paths_to_invalidate: HashSet<PhysicalTablePath> = invalid_physical_table_paths
+                .iter()
+                .map(|path| path.as_ref().clone())
+                .collect();
+            self.metadata
+                .invalidate_physical_table_meta(&paths_to_invalidate);
+        }
+        for batch in batches_to_retry {
+            self.re_enqueue_checked_batch(batch);
+        }
     }
 
     fn handle_batches_with_local_error(
         &self,
         batches: Vec<ReadyWriteBatch>,
         message: String,
-    ) -> Result<()> {
+        may_have_been_sent: bool,
+    ) {
         for batch in batches {
-            // Local errors (e.g. build failure) — server never saw the batch,
-            // so it's always safe to adjust sequences.
+            // A local response decoding failure can follow a successful append.
+            let can_adjust = !may_have_been_sent && !batch.write_batch.has_uncertain_delivery();
             self.fail_batch(
                 batch,
                 broadcast::Error::Client {
                     message: message.clone(),
                 },
                 None,
-                true,
+                can_adjust,
             );
         }
-        Ok(())
     }
 
     fn handle_write_batch_error(
         &self,
-        ready_write_batch: ReadyWriteBatch,
-        error: FlussError,
-        message: String,
-        deferred_unknown_table_batches: &mut Vec<ReadyWriteBatch>,
-    ) -> Result<Option<Arc<PhysicalTablePath>>> {
+        mut ready_write_batch: ReadyWriteBatch,
+        api_error: ApiError,
+        may_have_been_sent: bool,
+        outcomes: &mut WriteErrorOutcomes,
+    ) {
+        let error = FlussError::for_code(api_error.code);
+        let message = api_error.message;
         let physical_table_path = Arc::clone(ready_write_batch.write_batch.physical_table_path());
+
+        if Self::may_have_been_appended(error, may_have_been_sent) {
+            ready_write_batch.write_batch.mark_uncertain_delivery();
+        }
 
         if error == FlussError::StorageBackpressureException {
             self.accumulator
@@ -1025,25 +1114,32 @@ impl Sender {
                 ready_write_batch.table_bucket.bucket_id()
             );
             self.complete_batch(ready_write_batch);
-            return Ok(None);
+            return;
         }
 
         if error == FlussError::OutOfOrderSequenceException
             && self.idempotence_manager.is_enabled()
-            && self.idempotence_manager.is_already_committed(
+            && self.idempotence_manager.has_covering_ack(
                 &ready_write_batch.table_bucket,
+                ready_write_batch.write_batch.writer_id(),
                 ready_write_batch.write_batch.batch_sequence(),
             )
         {
             warn!(
-                "Batch for {} on bucket {} with sequence {} received OutOfOrderSequenceException \
-                 but has already been committed. Treating as success due to lost response.",
-                physical_table_path.as_ref(),
-                ready_write_batch.table_bucket.bucket_id(),
+                "Received OutOfOrderSequenceException for {} (writer_id={}, sequence={}) \
+                 after a covering ACK. Treating the batch as successful.",
+                ready_write_batch.table_bucket,
+                ready_write_batch.write_batch.writer_id(),
                 ready_write_batch.write_batch.batch_sequence(),
             );
             self.complete_batch(ready_write_batch);
-            return Ok(None);
+            return;
+        }
+
+        if Self::is_invalid_metadata_error(error) {
+            outcomes
+                .invalid_physical_table_paths
+                .insert(physical_table_path.clone());
         }
 
         if self.can_retry(&ready_write_batch, error) {
@@ -1053,68 +1149,33 @@ impl Sender {
                 ready_write_batch.table_bucket.bucket_id()
             );
 
-            // If idempotence is enabled, only retry if the current writer ID still matches
-            // the batch's writer ID. If the writer ID was reset (e.g., by another bucket's
-            // error), fail the batch instead of retrying with stale state.
-            if self.idempotence_manager.is_enabled() {
-                let batch_writer_id = ready_write_batch.write_batch.writer_id();
-                if batch_writer_id != NO_WRITER_ID
-                    && self.idempotence_manager.writer_id() != batch_writer_id
-                {
-                    warn!(
-                        "Writer ID changed from {} to {} since batch was sent, failing instead of retrying",
-                        batch_writer_id,
-                        self.idempotence_manager.writer_id()
-                    );
-                    self.fail_batch(
-                        ready_write_batch,
-                        broadcast::Error::WriteFailed {
-                            code: FlussError::UnknownWriterIdException.code(),
-                            message: format!(
-                                "Attempted to retry sending a batch but the writer id has changed from {} to {}. This batch will be dropped.",
-                                batch_writer_id,
-                                self.idempotence_manager.writer_id()
-                            ),
-                        },
-                        Some(FlussError::UnknownWriterIdException),
-                        false,
-                    );
-                    return Ok(
-                        Self::is_invalid_metadata_error(error).then_some(physical_table_path)
-                    );
-                }
-            }
-
             if error == FlussError::UnknownTableOrBucketException {
                 // Table may be dropped, defer until the identity check runs.
-                deferred_unknown_table_batches.push(ready_write_batch);
+                outcomes
+                    .deferred_unknown_table_batches
+                    .push(ready_write_batch);
             } else {
-                self.re_enqueue_batch(ready_write_batch);
+                outcomes.batches_to_retry.push(ready_write_batch);
             }
-            return Ok(Self::is_invalid_metadata_error(error).then_some(physical_table_path));
+            return;
         }
 
         if error == FlussError::InvalidBucketRouting {
             self.accumulator.invalidate_routing(&physical_table_path);
         }
 
-        // Generic error path. handle_failed_batch will detect remaining
-        // OutOfOrderSequence (not already committed) / UnknownWriterId cases and
-        // reset all writer state internally (matching Java).
-        // For other errors, only adjust sequences if the batch didn't exhaust its retries.
-        // A batch rejected for its routing was never written, so its sequence is always reclaimed.
-        let can_adjust = error == FlussError::InvalidBucketRouting
-            || ready_write_batch.write_batch.attempts() < self.retries;
+        // Even on the last retry the server still expects this sequence if every attempt
+        // was rejected before append. Any uncertain attempt makes reuse unsafe.
+        let can_adjust = !ready_write_batch.write_batch.has_uncertain_delivery();
         self.fail_batch(
             ready_write_batch,
             broadcast::Error::WriteFailed {
-                code: error.code(),
+                code: api_error.code,
                 message,
             },
             Some(error),
             can_adjust,
         );
-        Ok(Self::is_invalid_metadata_error(error).then_some(physical_table_path))
     }
 
     /// Record per-batch writer throughput/queue metrics for a drained set of
@@ -1195,24 +1256,26 @@ impl Sender {
 
     async fn update_metadata_if_needed(
         &self,
-        table_paths: HashSet<TablePath>,
-        physical_table_path: HashSet<Arc<PhysicalTablePath>>,
+        invalid_physical_table_paths: &HashSet<Arc<PhysicalTablePath>>,
     ) {
-        if table_paths.is_empty() {
+        if invalid_physical_table_paths.is_empty() {
             return;
         }
-        let table_path_refs: HashSet<&TablePath> = table_paths.iter().collect();
+        let tables_to_refresh: HashSet<&TablePath> = invalid_physical_table_paths
+            .iter()
+            .map(|path| path.get_table_path())
+            .collect();
         let physical_table_path_refs: HashSet<&Arc<PhysicalTablePath>> =
-            physical_table_path.iter().collect();
+            invalid_physical_table_paths.iter().collect();
         if let Err(e) = self
             .metadata
-            .update_tables_metadata(&table_path_refs, &physical_table_path_refs, vec![])
+            .update_tables_metadata(&tables_to_refresh, &physical_table_path_refs, vec![])
             .await
         {
             if e.api_error() == Some(FlussError::PartitionNotExists) {
                 // Without leaders, the partitions are refreshed one by one, which finds the
                 // missing one.
-                let partitions = physical_table_path
+                let partitions = invalid_physical_table_paths
                     .iter()
                     .filter(|path| path.get_partition_name().is_some())
                     .map(|path| path.as_ref().clone())
@@ -1277,16 +1340,17 @@ impl Sender {
         }
     }
 
-    /// Re-enqueues a deferred batch, re-checking the writer id first. The
-    /// identity check awaits, so the writer state can have been reset in the
-    /// meantime and the caller's earlier check no longer holds.
+    /// Re-enqueues a deferred retry batch after re-checking its writer ID, since another bucket
+    /// in the same response or an awaited check may have reset writer state meanwhile.
     fn re_enqueue_checked_batch(&self, ready_write_batch: ReadyWriteBatch) {
         if self.idempotence_manager.is_enabled() {
             let batch_writer_id = ready_write_batch.write_batch.writer_id();
             let current_writer_id = self.idempotence_manager.writer_id();
             if batch_writer_id != NO_WRITER_ID && current_writer_id != batch_writer_id {
                 warn!(
-                    "Writer ID changed from {batch_writer_id} to {current_writer_id} while the table identity was checked, failing instead of retrying"
+                    "Writer ID changed from {batch_writer_id} to {current_writer_id} for {} (sequence={}), failing instead of retrying",
+                    ready_write_batch.table_bucket,
+                    ready_write_batch.write_batch.batch_sequence()
                 );
                 self.fail_batch(
                     ready_write_batch,
@@ -1556,6 +1620,13 @@ enum WriteRequest {
     PutKv(PutKvRequest),
 }
 
+#[derive(Default)]
+struct WriteErrorOutcomes {
+    invalid_physical_table_paths: HashSet<Arc<PhysicalTablePath>>,
+    batches_to_retry: Vec<ReadyWriteBatch>,
+    deferred_unknown_table_batches: Vec<ReadyWriteBatch>,
+}
+
 trait BucketResponse {
     fn bucket_id(&self) -> BucketId;
     fn error_code(&self) -> Option<i32>;
@@ -1654,6 +1725,7 @@ mod tests {
     use tokio::task::JoinHandle;
 
     mod partition_creation;
+    mod rpc_errors;
 
     fn disabled_idempotence() -> Arc<IdempotenceManager> {
         Arc::new(IdempotenceManager::new(false, 5))
@@ -1682,6 +1754,49 @@ mod tests {
         let mut drained = batches.remove(&1).expect("drained batches");
         let batch = drained.pop().expect("batch");
         Ok((batch, result_handle))
+    }
+
+    fn test_sender(
+        cluster: Arc<Cluster>,
+        idempotence: Arc<IdempotenceManager>,
+        retries: i32,
+    ) -> Sender {
+        let acks = if idempotence.is_enabled() { -1 } else { 1 };
+        let accumulator = Arc::new(RecordAccumulator::new(
+            Config::default(),
+            Arc::clone(&idempotence),
+        ));
+        Sender::new(
+            Arc::new(Metadata::new_for_test(cluster)),
+            accumulator,
+            1024 * 1024,
+            1000,
+            acks,
+            retries,
+            100,
+            1000,
+            idempotence,
+            Arc::new(crate::metrics::WriterMetrics::new()),
+        )
+    }
+
+    fn handle_batch_error_and_publish(
+        sender: &Sender,
+        batch: ReadyWriteBatch,
+        error: FlussError,
+        message: &str,
+    ) {
+        let mut outcomes = WriteErrorOutcomes::default();
+        sender.handle_write_batch_error(
+            batch,
+            ApiError::from_code(error.code(), Some(message.to_string())),
+            true,
+            &mut outcomes,
+        );
+        sender.publish_deferred_retries(
+            &outcomes.invalid_physical_table_paths,
+            outcomes.batches_to_retry,
+        );
     }
 
     #[tokio::test]
@@ -1741,12 +1856,7 @@ mod tests {
         sender.add_to_inflight_batches(&inflight);
         let batch = inflight.remove(&1).unwrap().pop().unwrap();
 
-        sender.handle_write_batch_error(
-            batch,
-            error,
-            error.message().to_string(),
-            &mut Vec::new(),
-        )?;
+        handle_batch_error_and_publish(&sender, batch, error, error.message());
 
         // Reach past the retry backoff to inspect the re-enqueued batch.
         accumulator.clear_retry_backoff();
@@ -1793,12 +1903,12 @@ mod tests {
         sender.add_to_inflight_batches(&inflight);
         let batch = inflight.remove(&1).unwrap().pop().unwrap();
 
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
             FlussError::NotEnoughReplicasException,
-            "not enough replicas".to_string(),
-            &mut Vec::new(),
-        )?;
+            "not enough replicas",
+        );
 
         let server = cluster.get_tablet_server(1).expect("server");
         let nodes = HashSet::from([server.clone()]);
@@ -1905,7 +2015,6 @@ mod tests {
         let tb = batch.table_bucket.clone();
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(tb.clone(), batch);
-        let request_buckets = vec![tb.clone()];
 
         let response = PutKvResponse {
             buckets_resp: vec![PbPutKvRespForBucket {
@@ -1919,13 +2028,8 @@ mod tests {
             }],
         };
         sender
-            .handle_write_response(
-                tb.table_id(),
-                &request_buckets,
-                &mut records_by_bucket,
-                response,
-            )
-            .await?;
+            .handle_write_response(tb.table_id(), &mut records_by_bucket, response)
+            .await;
 
         assert!(accumulator.is_throttled(&tb));
         accumulator.update_throttle(&tb, 0.0);
@@ -1933,12 +2037,12 @@ mod tests {
         let (batch, _handle) =
             build_ready_batch(accumulator.as_ref(), cluster.clone(), table_path)?;
 
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
             FlussError::StorageBackpressureException,
-            "backpressure".to_string(),
-            &mut Vec::new(),
-        )?;
+            "backpressure",
+        );
 
         assert!(accumulator.is_throttled(&tb));
         let server = cluster.get_tablet_server(1).expect("server");
@@ -1995,12 +2099,7 @@ mod tests {
             let record_count = batch.write_batch.record_count();
             assert_eq!(record_count, 1, "single-record batch expected");
 
-            sender.handle_write_batch_error(
-                batch,
-                FlussError::RequestTimeOut,
-                "timeout".to_string(),
-                &mut Vec::new(),
-            )?;
+            handle_batch_error_and_publish(&sender, batch, FlussError::RequestTimeOut, "timeout");
             Ok(())
         });
         result.expect("retry handling");
@@ -2332,12 +2431,12 @@ mod tests {
         );
 
         let (batch, handle) = build_ready_batch(accumulator.as_ref(), cluster.clone(), table_path)?;
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
             FlussError::InvalidTableException,
-            "invalid".to_string(),
-            &mut Vec::new(),
-        )?;
+            "invalid",
+        );
 
         let batch_result = handle.wait().await?;
         assert!(matches!(
@@ -2372,7 +2471,6 @@ mod tests {
         );
 
         let (batch, handle) = build_ready_batch(accumulator.as_ref(), cluster, table_path)?;
-        let request_buckets = vec![batch.table_bucket.clone()];
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(batch.table_bucket.clone(), batch);
 
@@ -2386,8 +2484,8 @@ mod tests {
         };
 
         sender
-            .handle_write_response(1, &request_buckets, &mut records_by_bucket, response)
-            .await?;
+            .handle_write_response(1, &mut records_by_bucket, response)
+            .await;
 
         let batch_result = handle.wait().await?;
         assert!(matches!(batch_result, Ok(())));
@@ -2423,12 +2521,12 @@ mod tests {
         assert_eq!(batch.write_batch.batch_sequence(), 0);
         assert_eq!(batch.write_batch.writer_id(), 42);
 
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
             FlussError::UnknownWriterIdException,
-            "unknown writer".to_string(),
-            &mut Vec::new(),
-        )?;
+            "unknown writer",
+        );
 
         // Writer ID should be reset
         assert!(!idempotence.has_writer_id());
@@ -2444,49 +2542,122 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invalid_bucket_routing_reclaims_the_batch_sequence() -> Result<()> {
+    async fn pre_write_rejection_reclaims_the_batch_sequence() -> Result<()> {
+        let pre_append_errors = [
+            FlussError::LeaderNotAvailableException,
+            FlussError::NotEnoughReplicasException,
+            FlussError::InvalidTargetColumn,
+            FlussError::DeletionDisabledException,
+            FlussError::SchemaNotExist,
+            FlussError::CorruptMessage,
+            FlussError::CorruptRecordException,
+            FlussError::DiskWriteLocked,
+            FlussError::StorageBackpressureException,
+            FlussError::HistoricalPartitionThrottled,
+            FlussError::InvalidBucketRouting,
+            FlussError::UnsupportedVersion,
+            FlussError::AuthorizationException,
+            FlussError::AuthenticateException,
+        ];
+        let uncertain_errors = [
+            FlussError::NotLeaderOrFollower,
+            FlussError::UnknownTableOrBucketException,
+            FlussError::NotEnoughReplicasAfterAppendException,
+            FlussError::NetworkException,
+            FlussError::RequestTimeOut,
+            FlussError::UnknownServerError,
+        ];
+
+        for (error, expected_next_seq) in pre_append_errors
+            .into_iter()
+            .map(|e| (e, 0))
+            .chain(uncertain_errors.into_iter().map(|e| (e, 1)))
+        {
+            let table_path = Arc::new(TablePath::new("db".to_string(), "tbl".to_string()));
+            let cluster = build_cluster_arc(table_path.as_ref(), 1, 1);
+            let idempotence = enabled_idempotence();
+            idempotence.set_writer_id(42);
+            // Exercise the sender directly with no remaining retry budget.
+            let sender = test_sender(cluster.clone(), Arc::clone(&idempotence), 0);
+
+            let (batch, handle) = build_ready_batch(
+                sender.accumulator.as_ref(),
+                cluster.clone(),
+                Arc::clone(&table_path),
+            )?;
+            let tb = batch.table_bucket.clone();
+            assert_eq!(batch.write_batch.batch_sequence(), 0);
+
+            handle_batch_error_and_publish(&sender, batch, error, error.message());
+            assert!(matches!(
+                handle.wait().await?,
+                Err(broadcast::Error::WriteFailed { code, .. }) if code == error.code()
+            ));
+            assert!(idempotence.has_writer_id());
+
+            sender.accumulator.update_throttle(&tb, 0.0);
+            sender.accumulator.ready(&cluster)?;
+            let (next, next_handle) =
+                build_ready_batch(sender.accumulator.as_ref(), cluster, table_path)?;
+            assert_eq!(
+                next.write_batch.batch_sequence(),
+                expected_next_seq,
+                "unexpected next sequence after {error:?}"
+            );
+            if expected_next_seq == 1 {
+                handle_batch_error_and_publish(
+                    &sender,
+                    next,
+                    FlussError::OutOfOrderSequenceException,
+                    "out of order",
+                );
+                assert!(matches!(
+                    next_handle.wait().await?,
+                    Err(broadcast::Error::WriteFailed { code, .. })
+                        if code == FlussError::OutOfOrderSequenceException.code()
+                ));
+                assert!(!idempotence.has_writer_id());
+            }
+        }
+
         let table_path = Arc::new(TablePath::new("db".to_string(), "tbl".to_string()));
         let cluster = build_cluster_arc(table_path.as_ref(), 1, 1);
-        let metadata = Arc::new(Metadata::new_for_test(cluster.clone()));
         let idempotence = enabled_idempotence();
-        let accumulator = Arc::new(RecordAccumulator::new(
-            Config::default(),
-            Arc::clone(&idempotence),
-        ));
         idempotence.set_writer_id(42);
-        // retries=0, so no other error would give the sequence back.
-        let sender = Sender::new(
-            metadata,
-            accumulator.clone(),
-            1024 * 1024,
-            1000,
-            -1,
-            0,
-            100,
-            1000,
-            Arc::clone(&idempotence),
-            Arc::new(crate::metrics::WriterMetrics::new()),
-        );
-
+        let sender = test_sender(cluster.clone(), Arc::clone(&idempotence), 1);
         let (batch, handle) = build_ready_batch(
-            accumulator.as_ref(),
+            sender.accumulator.as_ref(),
             cluster.clone(),
             Arc::clone(&table_path),
         )?;
-        assert_eq!(batch.write_batch.batch_sequence(), 0);
-
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
-            FlussError::InvalidBucketRouting,
-            "invalid routing".to_string(),
-            &mut Vec::new(),
-        )?;
-        assert!(handle.wait().await?.is_err());
-        assert!(idempotence.has_writer_id());
-
-        // The next batch reuses the sequence, leaving no hole the server would reject.
-        accumulator.ready(&cluster)?;
-        let (next, _) = build_ready_batch(accumulator.as_ref(), cluster, table_path)?;
+            FlussError::NotEnoughReplicasException,
+            "low isr",
+        );
+        sender.accumulator.clear_retry_backoff();
+        let server = cluster.get_tablet_server(1).expect("server").clone();
+        let retried = sender
+            .accumulator
+            .drain(cluster.clone(), &HashSet::from([server]), 1024 * 1024)?
+            .remove(&1)
+            .expect("retried")
+            .pop()
+            .expect("batch");
+        assert_eq!(retried.write_batch.attempts(), 1);
+        handle_batch_error_and_publish(
+            &sender,
+            retried,
+            FlussError::AuthorizationException,
+            "denied",
+        );
+        assert!(matches!(
+            handle.wait().await?,
+            Err(broadcast::Error::WriteFailed { code, .. })
+                if code == FlussError::AuthorizationException.code()
+        ));
+        let (next, _) = build_ready_batch(sender.accumulator.as_ref(), cluster, table_path)?;
         assert_eq!(next.write_batch.batch_sequence(), 0);
         Ok(())
     }
@@ -2521,12 +2692,12 @@ mod tests {
         assert_eq!(batch.write_batch.batch_sequence(), 0);
 
         // OutOfOrderSequence with retries exhausted → non-retriable → resets writer ID
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
             FlussError::OutOfOrderSequenceException,
-            "out of order".to_string(),
-            &mut Vec::new(),
-        )?;
+            "out of order",
+        );
 
         // Writer ID should be reset (matching Java behavior)
         assert!(!idempotence.has_writer_id());
@@ -2835,12 +3006,12 @@ mod tests {
         idempotence.set_writer_id(99); // new writer ID allocated
 
         // NetworkException is normally retriable, but writer ID changed
-        sender.handle_write_batch_error(
+        handle_batch_error_and_publish(
+            &sender,
             batch,
             FlussError::NetworkException,
-            "connection reset".to_string(),
-            &mut Vec::new(),
-        )?;
+            "connection reset",
+        );
 
         // Batch should be failed (not retried) because writer ID is stale
         let batch_result = handle.wait().await?;
@@ -3107,7 +3278,6 @@ mod tests {
         let tb = batch.table_bucket.clone();
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(tb.clone(), batch);
-        let request_buckets = vec![tb.clone()];
 
         let response = ProduceLogResponse {
             buckets_resp: vec![PbProduceLogRespForBucket {
@@ -3118,13 +3288,8 @@ mod tests {
             }],
         };
         sender
-            .handle_write_response(
-                tb.table_id(),
-                &request_buckets,
-                &mut records_by_bucket,
-                response,
-            )
-            .await?;
+            .handle_write_response(tb.table_id(), &mut records_by_bucket, response)
+            .await;
 
         // The table identity was checked against the cluster.
         assert_eq!(get_table_requests.load(Ordering::SeqCst), 1);
@@ -3198,7 +3363,6 @@ mod tests {
         let tb = batch.table_bucket.clone();
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(tb.clone(), batch);
-        let request_buckets = vec![tb.clone()];
 
         let response = ProduceLogResponse {
             buckets_resp: vec![PbProduceLogRespForBucket {
@@ -3209,13 +3373,8 @@ mod tests {
             }],
         };
         sender
-            .handle_write_response(
-                tb.table_id(),
-                &request_buckets,
-                &mut records_by_bucket,
-                response,
-            )
-            .await?;
+            .handle_write_response(tb.table_id(), &mut records_by_bucket, response)
+            .await;
 
         assert_eq!(get_table_requests.load(Ordering::SeqCst), 1);
         assert!(
@@ -3271,7 +3430,6 @@ mod tests {
         let tb = batch.table_bucket.clone();
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(tb.clone(), batch);
-        let request_buckets = vec![tb.clone()];
 
         let response = ProduceLogResponse {
             buckets_resp: vec![PbProduceLogRespForBucket {
@@ -3282,13 +3440,8 @@ mod tests {
             }],
         };
         sender
-            .handle_write_response(
-                tb.table_id(),
-                &request_buckets,
-                &mut records_by_bucket,
-                response,
-            )
-            .await?;
+            .handle_write_response(tb.table_id(), &mut records_by_bucket, response)
+            .await;
 
         // Unchanged, so the metadata stays cached and the batch retries.
         assert_eq!(get_table_requests.load(Ordering::SeqCst), 1);
@@ -3399,7 +3552,6 @@ mod tests {
         let tb = batch.table_bucket.clone();
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(tb.clone(), batch);
-        let request_buckets = vec![tb.clone()];
 
         let response = ProduceLogResponse {
             buckets_resp: vec![PbProduceLogRespForBucket {
@@ -3410,13 +3562,8 @@ mod tests {
             }],
         };
         sender
-            .handle_write_response(
-                tb.table_id(),
-                &request_buckets,
-                &mut records_by_bucket,
-                response,
-            )
-            .await?;
+            .handle_write_response(tb.table_id(), &mut records_by_bucket, response)
+            .await;
 
         assert_eq!(get_table_requests.load(Ordering::SeqCst), 1);
         // The metadata stays cached and the batch is retried.
@@ -3475,7 +3622,6 @@ mod tests {
         let tb = batch.table_bucket.clone();
         let mut records_by_bucket = HashMap::new();
         records_by_bucket.insert(tb.clone(), batch);
-        let request_buckets = vec![tb.clone()];
 
         let response = ProduceLogResponse {
             buckets_resp: vec![PbProduceLogRespForBucket {
@@ -3486,13 +3632,8 @@ mod tests {
             }],
         };
         sender
-            .handle_write_response(
-                tb.table_id(),
-                &request_buckets,
-                &mut records_by_bucket,
-                response,
-            )
-            .await?;
+            .handle_write_response(tb.table_id(), &mut records_by_bucket, response)
+            .await;
 
         // Unchecked, so the batch retries and the metadata stays cached.
         assert!(
@@ -3737,16 +3878,20 @@ mod tests {
         (id, request.table_path)
     }
 
-    async fn respond_init_error(stream: &mut TcpStream, id: i32, error: FlussError) {
+    async fn write_error_response(stream: &mut TcpStream, id: i32, error_code: i32, message: &str) {
         let body = ErrorResponse {
-            error_code: error.code(),
-            error_message: Some("InitWriter failed".into()),
+            error_code,
+            error_message: Some(message.into()),
         }
         .encode_to_vec();
         stream.write_i32((5 + body.len()) as i32).await.unwrap();
         stream.write_u8(1).await.unwrap();
         stream.write_i32(id).await.unwrap();
         stream.write_all(&body).await.unwrap();
+    }
+
+    async fn respond_init_error(stream: &mut TcpStream, id: i32, error: FlussError) {
+        write_error_response(stream, id, error.code(), "InitWriter failed").await;
     }
 
     async fn assert_init_error(handle: ResultHandle, expected: FlussError) {

@@ -12,7 +12,7 @@ Complete API reference for the Fluss Rust client.
 | `bootstrap_servers`                   | `String`        | `"127.0.0.1:9123"` | Coordinator server address                                                           |
 | `writer_request_max_size`             | `i32`           | `10485760` (10 MB) | Maximum request size in bytes                                                        |
 | `writer_acks`                         | `String`        | `"all"`            | Acknowledgment setting (`"all"` waits for all replicas)                              |
-| `writer_retries`                      | `i32`           | `i32::MAX`         | Number of retries on failure                                                         |
+| `writer_retries`                      | `i32`           | `i32::MAX`         | Maximum number of retries for retriable write errors; must be greater than `0` when `writer_enable_idempotence` is `true` |
 | `writer_enable_idempotence` | `bool` | `true` | Deduplicate retried batches using a writer ID and per-bucket sequence numbers. |
 | `writer_max_inflight_requests_per_bucket` | `usize` | `5` | Maximum concurrent requests per bucket for idempotent writes. |
 | `writer_retry_backoff_ms` | `u64` | `100` | Initial delay in ms before retrying a batch rejected with a retriable error. |
