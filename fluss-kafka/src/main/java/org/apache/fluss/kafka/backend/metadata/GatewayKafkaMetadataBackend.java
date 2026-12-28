@@ -168,6 +168,31 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
                     Collections.emptyList());
         }
         List<Partition> partitions = new ArrayList<>();
+        if (table.isPartitioned()) {
+            for (int kafkaPartitionId = 0;
+                    kafkaPartitionId < table.getPartitionedBucketCount();
+                    kafkaPartitionId++) {
+                int leaderId = ingressLeader(table.getTableId(), kafkaPartitionId, aliveBrokerIds);
+                List<Integer> replicas =
+                        leaderId < 0
+                                ? Collections.emptyList()
+                                : Collections.singletonList(leaderId);
+                partitions.add(
+                        new Partition(
+                                kafkaPartitionId,
+                                leaderId,
+                                -1,
+                                replicas,
+                                replicas,
+                                Collections.emptyList(),
+                                leaderId >= 0));
+            }
+            return new Topic(
+                    topicName,
+                    topicMapper.toTopicId(table.getTableId()),
+                    TopicError.NONE,
+                    partitions);
+        }
         for (BucketMetadata bucket : table.getBuckets()) {
             boolean leaderAvailable =
                     bucket.getLeaderId().isPresent()
@@ -207,6 +232,32 @@ public final class GatewayKafkaMetadataBackend implements KafkaMetadataBackend {
         Collections.sort(partitions, Comparator.comparingInt(Partition::partitionId));
         return new Topic(
                 topicName, topicMapper.toTopicId(table.getTableId()), TopicError.NONE, partitions);
+    }
+
+    private static int ingressLeader(long tableId, int kafkaPartitionId, Set<Integer> brokers) {
+        int leader = -1;
+        long highest = 0;
+        for (int broker : brokers) {
+            long score =
+                    mixHash(
+                            tableId
+                                    ^ mixHash(
+                                            ((long) kafkaPartitionId << 32)
+                                                    ^ (broker & 0xffffffffL)));
+            if (leader < 0
+                    || Long.compareUnsigned(score, highest) > 0
+                    || (score == highest && broker < leader)) {
+                leader = broker;
+                highest = score;
+            }
+        }
+        return leader;
+    }
+
+    private static long mixHash(long value) {
+        value = (value ^ (value >>> 30)) * 0xbf58476d1ce4e5b9L;
+        value = (value ^ (value >>> 27)) * 0x94d049bb133111ebL;
+        return value ^ (value >>> 31);
     }
 
     private static Topic failedTopic(@Nullable String name, Uuid id, Exception failure) {

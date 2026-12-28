@@ -25,10 +25,8 @@ import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult
 import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.TopicResult;
 import org.apache.fluss.kafka.error.KafkaErrorMapper;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
-import org.apache.fluss.kafka.schema.KafkaTopicSchemaException;
 import org.apache.fluss.kafka.transcode.ArrowKafkaRecordTranscoder;
 import org.apache.fluss.kafka.transcode.EncodedRecords;
-import org.apache.fluss.kafka.transcode.KafkaRecordEncodingException;
 import org.apache.fluss.kafka.transcode.KafkaRecordTranscoder;
 import org.apache.fluss.metadata.KafkaTableSchema;
 import org.apache.fluss.metadata.TableBucket;
@@ -36,7 +34,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
-import org.apache.fluss.rpc.netty.server.Session;
 import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.entity.UserContext;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
@@ -44,19 +41,15 @@ import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.tablet.TabletService;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
-import org.apache.kafka.common.errors.InvalidTopicException;
 import org.apache.kafka.common.protocol.Errors;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeoutException;
 
-import static org.apache.fluss.kafka.error.KafkaErrorMapper.unwrap;
+import static org.apache.fluss.kafka.error.KafkaErrorMapper.failedPartition;
 import static org.apache.fluss.security.acl.OperationType.WRITE;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
@@ -84,7 +77,7 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
 
     @Override
     public CompletableFuture<KafkaProduceResult> write(KafkaProduceCommand command) {
-        setCurrentSession(command);
+        service.setCurrentSession(command.session());
         List<CompletableFuture<TopicResult>> topics = new ArrayList<>();
         try (AppendBatch batch =
                 new AppendBatch(command.timeoutMs(), command.acks(), command.principal())) {
@@ -144,16 +137,6 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
         }
         return FutureUtils.combineAll(topics)
                 .thenApply(results -> new KafkaProduceResult(new ArrayList<>(results)));
-    }
-
-    private void setCurrentSession(KafkaProduceCommand command) {
-        service.setCurrentSession(
-                new Session(
-                        (short) 0,
-                        command.listenerName(),
-                        false,
-                        command.clientAddress(),
-                        command.principal()));
     }
 
     /** Closes cached writers; shared memory remains owned by the TabletServer. */
@@ -230,28 +213,5 @@ public final class GatewayKafkaProduceBackend implements KafkaProduceBackend {
                                         Errors.UNKNOWN_SERVER_ERROR,
                                         -1L,
                                         "Fluss Produce response omitted this bucket.")));
-    }
-
-    private static PartitionResult failedPartition(int partitionId, Throwable failure) {
-        Throwable cause = unwrap(failure);
-        Errors kafkaError;
-        if (cause instanceof RejectedExecutionException
-                || cause instanceof TimeoutException
-                || cause instanceof InterruptedException
-                || cause instanceof CancellationException) {
-            kafkaError = Errors.REQUEST_TIMED_OUT;
-        } else if (cause instanceof KafkaTopicSchemaException
-                || cause instanceof InvalidTopicException) {
-            kafkaError = Errors.INVALID_TOPIC_EXCEPTION;
-        } else if (cause instanceof KafkaRecordEncodingException) {
-            kafkaError = Errors.INVALID_RECORD;
-        } else if (cause instanceof IllegalArgumentException) {
-            kafkaError = Errors.INVALID_REQUEST;
-        } else {
-            kafkaError =
-                    KafkaErrorMapper.toKafkaError(
-                            org.apache.fluss.rpc.protocol.Errors.forException(cause));
-        }
-        return new PartitionResult(partitionId, kafkaError, -1L, cause.getMessage());
     }
 }

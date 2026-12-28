@@ -22,15 +22,20 @@ import org.apache.fluss.config.KafkaKeyConversionType;
 import org.apache.fluss.config.KafkaValueConversionLayout;
 import org.apache.fluss.config.KafkaValueConversionType;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression;
+import org.apache.fluss.metadata.kafka.partition.KafkaPartitionExpression.ConversionKind;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Collections;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -596,9 +601,123 @@ class KafkaTableSchemaTest {
         assertInvalid(enabled(keyed, "binary").build(), "without a primary key");
         assertInvalid(
                 enabled(valueSchema(), "binary").partitionedBy("_kafka_value").build(),
-                "non-partitioned");
+                "reserved name");
+        assertInvalid(
+                enabled(valueSchema(), "binary")
+                        .property("table.kafka.partition.p.value", "id")
+                        .build(),
+                "only supported on partitioned tables");
         assertInvalid(
                 enabled(valueSchema(), "binary").logFormat(LogFormat.INDEXED).build(), "Arrow");
+    }
+
+    @Test
+    void testFlatProjectionWithExplicitAndImplicitPartitionColumns() {
+        KafkaTableSchema schema =
+                KafkaTableSchema.resolve(
+                        partitionedJsonTable()
+                                .distributedBy(1)
+                                .property("table.kafka.partition.day.value", "metadata.timestamp")
+                                .build());
+        assertThat(schema.partitionMappings()).containsOnlyKeys("day");
+        assertThat(schema.valueProjection().positions()).containsExactly(0, 2);
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "day, id, Expected table.kafka.partition.<column>.value",
+        "id.value, day, non-partition column",
+        "day.value, upper(id), Expected STRING argument",
+        "day.value, missing, Unknown field",
+        "day.value, id.missing, Expected ROW",
+        "day.value, day, Cannot reference partition column",
+        "region.value, metadata.timestamp, Cannot assign"
+    })
+    void testInvalidPartitionMapping(String option, String source, String error) {
+        assertInvalid(
+                partitionedJsonTable()
+                        .distributedBy(1)
+                        .property("table.kafka.partition." + option, source)
+                        .build(),
+                error);
+    }
+
+    @Test
+    void testNullPartitionSource() {
+        assertThatThrownBy(() -> resolveConversion(null, DataTypes.INT()))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("partition expression");
+    }
+
+    @Test
+    void testIntegerPartitionAssignments() {
+        assertThat(resolveConversion("i", DataTypes.BIGINT()))
+                .isEqualTo(ConversionKind.INTEGER_TO_BIGINT);
+        assertThat(resolveConversion("metadata.partition", DataTypes.STRING()))
+                .isEqualTo(ConversionKind.PARTITION_TEXT);
+        for (String source :
+                Arrays.asList("i", "l", "metadata.timestamp", "metadata.ingestion_time")) {
+            assertThat(resolveConversion(source, DataTypes.TIMESTAMP_LTZ(3)))
+                    .isEqualTo(ConversionKind.EPOCH_MILLIS_TO_TIMESTAMP_LTZ);
+        }
+        for (DataType target : Arrays.asList(DataTypes.INT(), DataTypes.STRING())) {
+            assertThatThrownBy(() -> resolveConversion("l", target))
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining("Cannot assign");
+        }
+    }
+
+    private static ConversionKind resolveConversion(String source, DataType target) {
+        RowType rowType =
+                DataTypes.ROW(
+                        DataTypes.FIELD("i", DataTypes.INT()),
+                        DataTypes.FIELD("l", DataTypes.BIGINT()),
+                        DataTypes.FIELD("p", target));
+        KafkaPartitionExpression expression =
+                KafkaPartitionExpression.resolve(
+                        source,
+                        "p",
+                        target,
+                        rowType,
+                        Collections.singletonList("p"),
+                        ZoneOffset.UTC);
+        return expression.conversion("p", target);
+    }
+
+    @Test
+    void testBinaryValueRequiresExplicitPartitionSource() {
+        TableDescriptor.Builder table =
+                enabled(
+                                Schema.newBuilder()
+                                        .column("shard", DataTypes.INT())
+                                        .column("_kafka_value", DataTypes.BYTES())
+                                        .build(),
+                                "binary")
+                        .partitionedBy("shard")
+                        .distributedBy(1);
+        assertInvalid(table.build(), "requires an explicit");
+        KafkaTableSchema schema =
+                KafkaTableSchema.resolve(
+                        table.property("table.kafka.partition.shard.value", "metadata.partition")
+                                .build());
+        assertThat(schema.valueProjection().positions()).containsExactly(1);
+    }
+
+    @Test
+    void testPartitionedTableRequiresPositiveBucketCount() {
+        TableDescriptor.Builder table = partitionedJsonTable();
+        assertInvalid(table.build(), "at least 1");
+    }
+
+    private static TableDescriptor.Builder partitionedJsonTable() {
+        return enabled(
+                        Schema.newBuilder()
+                                .column("id", DataTypes.INT())
+                                .column("day", DataTypes.BIGINT().copy(false))
+                                .column("region", DataTypes.STRING().copy(false))
+                                .build(),
+                        "parse_json")
+                .partitionedBy("day", "region");
     }
 
     private static RowType metadataType() {

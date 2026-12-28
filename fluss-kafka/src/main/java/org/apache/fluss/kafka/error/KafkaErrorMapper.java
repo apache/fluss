@@ -18,13 +18,21 @@
 package org.apache.fluss.kafka.error;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.kafka.backend.produce.KafkaProduceResult.PartitionResult;
+import org.apache.fluss.kafka.schema.KafkaTopicSchemaException;
+import org.apache.fluss.kafka.transcode.KafkaRecordEncodingException;
 
+import org.apache.kafka.common.errors.InvalidTopicException;
+import org.apache.kafka.common.errors.RecordTooLargeException;
 import org.apache.kafka.common.protocol.Errors;
 import org.apache.kafka.common.requests.AbstractRequest;
 import org.apache.kafka.common.requests.AbstractResponse;
 
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeoutException;
 
 /** Maps failures from the compatibility layer to version-aware Kafka responses. */
 @Internal
@@ -42,6 +50,7 @@ public final class KafkaErrorMapper {
                 return Errors.NONE;
             case TABLE_NOT_EXIST:
             case DATABASE_NOT_EXIST:
+            case PARTITION_NOT_EXISTS:
             case UNKNOWN_TABLE_OR_BUCKET_EXCEPTION:
                 return Errors.UNKNOWN_TOPIC_OR_PARTITION;
             case NOT_LEADER_OR_FOLLOWER:
@@ -57,6 +66,8 @@ public final class KafkaErrorMapper {
                 return Errors.INVALID_REQUIRED_ACKS;
             case REQUEST_TIME_OUT:
                 return Errors.REQUEST_TIMED_OUT;
+            case NETWORK_EXCEPTION:
+                return Errors.NETWORK_EXCEPTION;
             case NOT_ENOUGH_REPLICAS_EXCEPTION:
                 return Errors.NOT_ENOUGH_REPLICAS;
             case NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION:
@@ -70,6 +81,30 @@ public final class KafkaErrorMapper {
             default:
                 return Errors.UNKNOWN_SERVER_ERROR;
         }
+    }
+
+    /** Maps a failed native Produce write to a result for the original Kafka partition. */
+    public static PartitionResult failedPartition(int partitionId, Throwable failure) {
+        Throwable cause = unwrap(failure);
+        Errors kafkaError;
+        if (cause instanceof RejectedExecutionException
+                || cause instanceof TimeoutException
+                || cause instanceof InterruptedException
+                || cause instanceof CancellationException) {
+            kafkaError = Errors.REQUEST_TIMED_OUT;
+        } else if (cause instanceof RecordTooLargeException) {
+            kafkaError = Errors.MESSAGE_TOO_LARGE;
+        } else if (cause instanceof KafkaTopicSchemaException
+                || cause instanceof InvalidTopicException) {
+            kafkaError = Errors.INVALID_TOPIC_EXCEPTION;
+        } else if (cause instanceof KafkaRecordEncodingException) {
+            kafkaError = Errors.INVALID_RECORD;
+        } else if (cause instanceof IllegalArgumentException) {
+            kafkaError = Errors.INVALID_REQUEST;
+        } else {
+            kafkaError = toKafkaError(org.apache.fluss.rpc.protocol.Errors.forException(cause));
+        }
+        return new PartitionResult(partitionId, kafkaError, -1L, cause.getMessage());
     }
 
     public static Throwable unwrap(Throwable failure) {
