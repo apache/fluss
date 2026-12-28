@@ -144,12 +144,12 @@ fn parse_date(s: &str) -> Option<i64> {
     };
     let mut parts = date.split('-').map(|part| part.trim_matches(|c| c <= ' '));
     let year: i16 = parts.next()?.parse().ok()?;
-    let month = parts.next().unwrap_or("1").parse().ok()?;
-    let day = parts.next().unwrap_or("1").parse().ok()?;
-    if parts.next().is_some() || year < 0 {
+    let month = parts.next().unwrap_or("1");
+    let day = parts.next().unwrap_or("1");
+    if parts.next().is_some() || year < 0 || month.starts_with('+') || day.starts_with('+') {
         return None;
     }
-    let d = civil::Date::new(year, month, day).ok()?;
+    let d = civil::Date::new(year, month.parse().ok()?, day.parse().ok()?).ok()?;
     Some(d.duration_since(civil::date(1970, 1, 1)).as_secs() / 86400)
 }
 
@@ -386,11 +386,23 @@ mod tests {
     }
 
     #[test]
-    fn date_cast_trims_the_date_components_like_java() {
-        assert_eq!(
-            cast(&Variant::from(" 2024-02-29"), &DataTypes::date()),
-            Date::new(19782).into()
-        );
+    fn date_cast_allows_a_leading_plus_only_on_the_year() {
+        let date = DataTypes::date();
+        for text in [" 2024-02-29", "+2024-02-29"] {
+            assert_eq!(cast(&Variant::from(text), &date), Date::new(19782).into());
+        }
+        for text in ["2024-+2-29", "2024-02-+29"] {
+            assert_eq!(cast(&Variant::from(text), &date), Datum::Null);
+        }
+    }
+
+    #[test]
+    fn double_cast_rejects_type_suffixes_and_hex_floats() {
+        let double = DataTypes::double();
+        assert_eq!(cast(&Variant::from("1.25e1"), &double), Datum::from(12.5));
+        for text in ["1.25d", "0x1.8p1"] {
+            assert_eq!(cast(&Variant::from(text), &double), Datum::Null);
+        }
     }
 
     #[test]
