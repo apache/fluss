@@ -977,10 +977,8 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
         assertQueryResultExactOrder(
                 tBatchEnv, select, Collections.singletonList("+I[1, manual, 200, checked]"));
         tBatchEnv.executeSql("DELETE FROM " + table + where).await();
-        try (CloseableIterator<Row> rows =
-                tBatchEnv.executeSql(select + " AND pay_status IS NOT NULL").collect()) {
-            assertThat(rows.hasNext()).isFalse();
-        }
+        assertQueryResultExactOrder(
+                tBatchEnv, select, Collections.singletonList("+I[1, null, 200, checked]"));
     }
 
     @Test
