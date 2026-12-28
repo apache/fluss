@@ -23,6 +23,8 @@ import org.apache.fluss.metadata.TableBucket;
 
 import javax.annotation.Nullable;
 
+import java.util.Objects;
+
 /** A split for reading a snapshot of lake. */
 public class LakeSnapshotSplit extends SourceSplitBase {
 
@@ -86,6 +88,16 @@ public class LakeSnapshotSplit extends SourceSplitBase {
     @Override
     public byte splitKind() {
         return LAKE_SNAPSHOT_SPLIT_KIND;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return super.equals(o) && splitIndex == ((LakeSnapshotSplit) o).splitIndex;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), splitIndex);
     }
 
     @Override
