@@ -135,7 +135,6 @@ import org.apache.fluss.server.log.ListOffsetsParam;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.MetadataView;
 import org.apache.fluss.server.metadata.MetadataViewProvider;
-import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
 import org.apache.fluss.server.replica.Replica;
@@ -749,12 +748,8 @@ public final class TabletService extends RpcServiceBase
         return submitReplicaStateChange(
                 response,
                 result -> {
-                    ServerMetadataSnapshot previous = metadataCache.getSnapshot();
                     replicaManager.maybeUpdateMetadataCache(coordinatorEpoch, clusterMetadata);
                     groupManager.onTableMetadataUpdate(clusterMetadata.getTableMetadataList());
-                    if (groupCoordinator != null) {
-                        groupCoordinator.onMetadataChanged(clusterMetadata, previous);
-                    }
                     result.complete(new UpdateMetadataResponse());
                 });
     }
@@ -896,18 +891,19 @@ public final class TabletService extends RpcServiceBase
     public CompletableFuture<ConsumerGroupHeartbeatResponse> consumerGroupHeartbeat(
             ConsumerGroupHeartbeatRequest request) {
         GroupId groupId = GroupId.of(request.getGroupId());
+        Session session = currentSession();
         if (authorizer != null) {
-            authorizer.authorize(currentSession(), READ, Resource.group(groupId));
+            authorizer.authorize(session, READ, Resource.group(groupId));
         }
         return groupCoordinator.heartbeat(
                 groupId,
                 request,
-                currentSession().getInetAddress().getHostAddress(),
+                session.getInetAddress().getHostAddress(),
                 authorizer == null
                         ? null
                         : path -> {
-                            authorizeTable(DESCRIBE, path);
-                            authorizeTable(READ, path);
+                            authorizer.authorize(session, DESCRIBE, Resource.table(path));
+                            authorizer.authorize(session, READ, Resource.table(path));
                         });
     }
 

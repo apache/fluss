@@ -40,7 +40,6 @@ import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
-import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
@@ -66,6 +65,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
@@ -123,7 +123,7 @@ class ConsumerGroupCoordinatorTest {
                                         .add(task),
                         deadlines::clear);
         coordinator.onBecomeLeader(OFFSETS, store.epoch);
-        executor.triggerAll();
+        drainEventsAndIo();
     }
 
     @AfterEach
@@ -137,36 +137,40 @@ class ConsumerGroupCoordinatorTest {
         ConsumerGroupHeartbeatResponse first = success(join(C1, DATA1_TABLE_PATH));
         assertThat(first.getMemberEpoch()).isEqualTo(1);
         assertThat(buckets(first)).hasSize(3);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.STABLE);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE));
         assertThat(success(request(C1, 1)).hasAssignment()).isFalse();
         assertThat(buckets(success(join(C1, DATA1_TABLE_PATH)))).isEqualTo(buckets(first));
         assertThat(store.writes).hasSize(1);
 
         ConsumerGroupHeartbeatResponse waiting = success(join(C2, DATA1_TABLE_PATH));
         assertThat(buckets(waiting)).isEmpty();
-        assertThat(group().groupEpoch).isEqualTo(2);
-        assertThat(group().targetAssignmentEpoch).isEqualTo(2);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.RECONCILING);
+        withGroup(
+                group -> {
+                    assertThat(group.groupEpoch).isEqualTo(2);
+                    assertThat(group.targetAssignmentEpoch).isEqualTo(2);
+                    assertThat(group.state).isEqualTo(ConsumerGroupState.RECONCILING);
+                });
         ConsumerGroupHeartbeatResponse contracted = success(request(C1, 1));
         assertThat(contracted.getMemberEpoch()).isEqualTo(1);
         assertThat(buckets(contracted)).hasSize(2);
-        assertThat(group().currentBucketOwner.values()).containsOnly(C1);
+        withGroup(group -> assertThat(group.currentBucketOwner.values()).containsOnly(C1));
         assertThat(buckets(success(request(C1, 1)))).isEqualTo(buckets(contracted));
         assertThat(success(ack(C1, 1, contracted)).getMemberEpoch()).isEqualTo(2);
-        assertThat(group().currentBucketOwner).hasSize(2);
+        withGroup(group -> assertThat(group.currentBucketOwner).hasSize(2));
         ConsumerGroupHeartbeatResponse claimed = success(request(C2, waiting.getMemberEpoch()));
         assertThat(buckets(claimed)).hasSize(1).doesNotContainAnyElementsOf(buckets(contracted));
-        assertThat(group().state).isEqualTo(ConsumerGroupState.STABLE);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE));
         assertThat(success(request(C2, -1)).getMemberEpoch()).isEqualTo(-1);
         assertThat(buckets(success(request(C1, 2)))).hasSize(3);
         assertThat(success(request(C1, -1)).getMemberEpoch()).isEqualTo(-1);
-        assertThat(group().groupEpoch).isEqualTo(4);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.EMPTY);
-        assertThat(group().currentBucketOwner).isEmpty();
-        ConsumerGroup old = group();
+        withGroup(
+                group -> {
+                    assertThat(group.groupEpoch).isEqualTo(4);
+                    assertThat(group.state).isEqualTo(ConsumerGroupState.EMPTY);
+                    assertThat(group.currentBucketOwner).isEmpty();
+                });
         reload();
-        assertThat(old.state).isEqualTo(ConsumerGroupState.DEAD);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.EMPTY);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.EMPTY));
         assertThat(success(join(C1, DATA1_TABLE_PATH)).getMemberEpoch()).isEqualTo(5);
     }
 
@@ -204,10 +208,16 @@ class ConsumerGroupCoordinatorTest {
         success(join(C1, DATA1_TABLE_PATH).setRebalanceTimeoutMs(1));
         success(join(C2, DATA1_TABLE_PATH));
         success(request(C1, 1));
-        assertThat(group().members.get(C1).bucketsPendingRevocation).hasSize(1);
-        assertThat(group().members.get(C1).rebalanceTimeoutMs).isEqualTo(6000);
+        withGroup(
+                group -> {
+                    assertThat(group.members.get(C1).bucketsPendingRevocation).hasSize(1);
+                    assertThat(group.members.get(C1).rebalanceTimeoutMs).isEqualTo(6000);
+                });
         assertThat(success(join(C3, DATA2_TABLE_PATH)).getMemberEpoch()).isEqualTo(3);
-        assertThat(group().members.get(C3).state).isEqualTo(ConsumerGroupMember.State.STABLE);
+        withGroup(
+                group ->
+                        assertThat(group.members.get(C3).state)
+                                .isEqualTo(ConsumerGroupMember.State.STABLE));
 
         // C3 can also change its own subscription while C1 still owes a revocation.
         cache.updatePartitionMetadata(
@@ -219,15 +229,21 @@ class ConsumerGroupCoordinatorTest {
                                 Arrays.asList(
                                         fromTablePath(DATA2_TABLE_PATH),
                                         fromTablePath(PARTITION_TABLE_PATH))));
-        assertThat(group().members.get(C3).assignedBuckets)
-                .contains(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
+        withGroup(
+                group -> {
+                    assertThat(group.members.get(C3).assignedBuckets)
+                            .contains(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
+                });
         advance(5999);
         success(request(C1, 1));
-        assertThat(group().members).containsKey(C1);
+        withGroup(group -> assertThat(group.members).containsKey(C1));
         advance(1);
-        assertThat(group().members).doesNotContainKey(C1);
-        assertThat(group().currentBucketOwner).doesNotContainValue(C1);
-        assertThat(group().groupEpoch).isEqualTo(5);
+        withGroup(
+                group -> {
+                    assertThat(group.members).doesNotContainKey(C1);
+                    assertThat(group.currentBucketOwner).doesNotContainValue(C1);
+                    assertThat(group.groupEpoch).isEqualTo(5);
+                });
         assertThat(buckets(success(request(C2, 0)))).hasSize(3);
         assertError(request(C1, 1), Errors.UNKNOWN_MEMBER_ID);
     }
@@ -244,29 +260,43 @@ class ConsumerGroupCoordinatorTest {
         Set<TableBucket> stillOwned = buckets(revoke);
         stillOwned.add(pending.iterator().next());
         ConsumerGroupHeartbeatRequest partial = request(C1, 1).setHasOwnedBuckets(true);
-        ConsumerGroupBuckets.encode(stillOwned, group().paths, partial::addOwnedBucket);
+        withGroup(
+                group ->
+                        ConsumerGroupBuckets.encode(
+                                stillOwned, group.paths, partial::addOwnedBucket));
         int writes = store.writes.size();
         ConsumerGroupHeartbeatResponse repeated = success(partial);
         assertThat(repeated.getMemberEpoch()).isEqualTo(1);
         assertThat(buckets(repeated)).isEqualTo(buckets(revoke));
-        assertThat(group().currentBucketOwner.values()).hasSize(6).containsOnly(C1);
+        withGroup(
+                group -> assertThat(group.currentBucketOwner.values()).hasSize(6).containsOnly(C1));
         assertThat(store.writes).hasSize(writes);
         reload();
-        ConsumerGroupMember owner = group().members.get(C1);
-        assertThat(owner.bucketsPendingRevocation).isEqualTo(pending);
-        assertThat(owner.assignmentEpochs().keySet()).isEqualTo(original);
-        assertThat(owner.assignmentEpochs().values()).containsOnly(1);
+        withGroup(
+                group -> {
+                    ConsumerGroupMember owner = group.members.get(C1);
+                    assertThat(owner.bucketsPendingRevocation).isEqualTo(pending);
+                    assertThat(owner.assignmentEpochs().keySet()).isEqualTo(original);
+                    assertThat(owner.assignmentEpochs().values()).containsOnly(1);
+                });
         assertThat(buckets(success(request(C2, waitingEpoch)))).isEmpty();
         assertThat(success(ack(C1, 1, revoke)).getMemberEpoch()).isEqualTo(2);
-        assertThat(owner.bucketsPendingRevocation).isEmpty();
-        assertThat(group().currentBucketOwner.keySet()).isEqualTo(buckets(revoke));
-        assertThat(owner.assignmentEpochs().keySet()).isEqualTo(buckets(revoke));
-        assertThat(owner.assignmentEpochs().values()).containsOnly(1);
+        withGroup(
+                group -> {
+                    ConsumerGroupMember owner = group.members.get(C1);
+                    assertThat(owner.bucketsPendingRevocation).isEmpty();
+                    assertThat(group.currentBucketOwner.keySet()).isEqualTo(buckets(revoke));
+                    assertThat(owner.assignmentEpochs().keySet()).isEqualTo(buckets(revoke));
+                    assertThat(owner.assignmentEpochs().values()).containsOnly(1);
+                });
         assertThat(buckets(success(request(C2, waitingEpoch)))).isEqualTo(pending);
-        assertThat(group().members.get(C2).assignmentEpochs().values()).containsOnly(2);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.STABLE);
+        withGroup(
+                group -> {
+                    assertThat(group.members.get(C2).assignmentEpochs().values()).containsOnly(2);
+                    assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE);
+                });
         advance(10000);
-        assertThat(group().members).containsKeys(C1, C2);
+        withGroup(group -> assertThat(group.members).containsKeys(C1, C2));
     }
 
     @Test
@@ -296,10 +326,13 @@ class ConsumerGroupCoordinatorTest {
         success(request(C1, 1));
         advance(44999);
         assertError(request(C1, 2), Errors.FENCED_MEMBER_EPOCH);
-        assertThat(group().members).containsOnlyKeys(C1);
+        withGroup(group -> assertThat(group.members).containsOnlyKeys(C1));
         advance(1);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.EMPTY);
-        assertThat(group().groupEpoch).isEqualTo(2);
+        withGroup(
+                group -> {
+                    assertThat(group.state).isEqualTo(ConsumerGroupState.EMPTY);
+                    assertThat(group.groupEpoch).isEqualTo(2);
+                });
         assertThat(store.last().getMembers()).isEmpty();
         assertError(request(C1, 1), Errors.UNKNOWN_MEMBER_ID);
     }
@@ -317,16 +350,16 @@ class ConsumerGroupCoordinatorTest {
                 join(C1, DATA1_TABLE_PATH).setHasSubscribedTables(false), Errors.INVALID_REQUEST);
         assertThat(store.writes).isEmpty();
         success(join(C1, DATA1_TABLE_PATH).setRebalanceTimeoutMs(Integer.MAX_VALUE));
-        assertThat(group().members.get(C1).rebalanceTimeoutMs).isEqualTo(1800000);
+        withGroup(group -> assertThat(group.members.get(C1).rebalanceTimeoutMs).isEqualTo(1800000));
         success(join(C2, DATA1_TABLE_PATH));
         success(join(C3, DATA1_TABLE_PATH));
         assertError(
                 join("00000000-0000-4000-8000-000000000004", DATA1_TABLE_PATH),
                 Errors.GROUP_MAX_SIZE_REACHED);
         success(join(C3, DATA1_TABLE_PATH));
-        assertThat(group().groupEpoch).isEqualTo(3);
+        withGroup(group -> assertThat(group.groupEpoch).isEqualTo(3));
         assertError(request(C1, 9), Errors.FENCED_MEMBER_EPOCH);
-        assertThat(group().members).hasSize(3);
+        withGroup(group -> assertThat(group.members).hasSize(3));
     }
 
     @Test
@@ -337,8 +370,11 @@ class ConsumerGroupCoordinatorTest {
                 success(join(C2, DATA1_TABLE_PATH, PARTITION_TABLE_PATH));
         assertThat(buckets(partial)).containsExactly(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
         assertThat(partial.getMemberEpoch()).isPositive();
-        assertThat(group().members.get(C2).state)
-                .isEqualTo(ConsumerGroupMember.State.UNRELEASED_BUCKETS);
+        withGroup(
+                group -> {
+                    assertThat(group.members.get(C2).state)
+                            .isEqualTo(ConsumerGroupMember.State.UNRELEASED_BUCKETS);
+                });
         ConsumerGroupHeartbeatResponse revoked =
                 success(
                         request(C2, partial.getMemberEpoch())
@@ -348,13 +384,16 @@ class ConsumerGroupCoordinatorTest {
                                                 fromTablePath(DATA1_TABLE_PATH))));
         assertThat(buckets(revoked)).isEmpty();
         success(ack(C2, revoked.getMemberEpoch(), revoked));
-        assertThat(group().members.get(C2).bucketsPendingRevocation).isEmpty();
-        assertThat(group().currentBucketOwner)
-                .doesNotContainKey(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
+        withGroup(
+                group -> {
+                    assertThat(group.members.get(C2).bucketsPendingRevocation).isEmpty();
+                    assertThat(group.currentBucketOwner)
+                            .doesNotContainKey(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
+                });
     }
 
     @Test
-    void testTopologyRecomputationAndBindingAcrossRecreation() {
+    void testBoundTableIdAcrossRecreationOnRecovery() {
         success(join(C1, DATA1_TABLE_PATH).setBoundTableId(DATA1_TABLE_ID));
         success(join(C2, DATA1_TABLE_PATH));
         long replacement = DATA1_TABLE_ID + 50;
@@ -368,11 +407,14 @@ class ConsumerGroupCoordinatorTest {
                         1,
                         1));
         reload();
-        assertThat(group().groupEpoch).isEqualTo(3);
-        assertThat(group().currentBucketOwner.keySet())
-                .extracting(TableBucket::getTableId)
-                .containsOnly(DATA1_TABLE_ID);
-        assertThat(group().members.get(C1).targetBuckets).isEmpty();
+        withGroup(
+                group -> {
+                    assertThat(group.groupEpoch).isEqualTo(3);
+                    assertThat(group.currentBucketOwner.keySet())
+                            .extracting(TableBucket::getTableId)
+                            .containsOnly(DATA1_TABLE_ID);
+                    assertThat(group.members.get(C1).targetBuckets).isEmpty();
+                });
         assertError(request(C1, 1), Errors.INVALID_TABLE_EXCEPTION);
         assertError(request(C1, 1).setBoundTableId(replacement), Errors.INVALID_TABLE_EXCEPTION);
         assertThat(buckets(success(request(C2, 0))))
@@ -382,31 +424,26 @@ class ConsumerGroupCoordinatorTest {
         assertError(
                 join(C3, DATA1_TABLE_PATH).setBoundTableId(DATA1_TABLE_ID),
                 Errors.INVALID_TABLE_EXCEPTION);
-        register(DATA2_TABLE_INFO);
-        assertThat(group().groupEpoch).isEqualTo(3);
     }
 
     @Test
-    void testMetadataUpdateAndPartitionedRoundTrip() {
-        success(join(C1, PARTITION_TABLE_PATH));
+    void testPartitionedHeartbeatRoundTrip() {
         addPartition(42, 2);
-        assertThat(group().groupEpoch).isEqualTo(2);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.RECONCILING);
-        ConsumerGroupHeartbeatResponse response = success(request(C1, 1));
-        assertThat(response.getMemberEpoch()).isEqualTo(2);
+        ConsumerGroupHeartbeatResponse response = success(join(C1, PARTITION_TABLE_PATH));
+        assertThat(response.getMemberEpoch()).isEqualTo(1);
         assertThat(buckets(response))
                 .containsExactlyInAnyOrder(
                         new TableBucket(PARTITION_TABLE_ID, 42L, 0),
                         new TableBucket(PARTITION_TABLE_ID, 42L, 1));
         reload();
-        assertThat(group().currentBucketOwner.keySet()).isEqualTo(buckets(response));
-        assertThat(success(request(C1, 2)).hasAssignment()).isFalse();
-        success(request(C1, 2).setHasSubscribedTables(true));
-        assertThat(group().members.get(C1).bucketsPendingRevocation).hasSize(2);
-        addPartition(43, 1);
-        assertThat(group().groupEpoch).isEqualTo(3);
-        assertThat(success(request(C1, 2).setHasOwnedBuckets(true)).getMemberEpoch()).isEqualTo(3);
-        assertThat(group().currentBucketOwner).isEmpty();
+        withGroup(
+                group ->
+                        assertThat(group.currentBucketOwner.keySet()).isEqualTo(buckets(response)));
+        assertThat(success(ack(C1, 1, response)).hasAssignment()).isFalse();
+        success(request(C1, 1).setHasSubscribedTables(true));
+        withGroup(group -> assertThat(group.members.get(C1).bucketsPendingRevocation).hasSize(2));
+        assertThat(success(request(C1, 1).setHasOwnedBuckets(true)).getMemberEpoch()).isEqualTo(2);
+        withGroup(group -> assertThat(group.currentBucketOwner).isEmpty());
     }
 
     @Test
@@ -418,24 +455,27 @@ class ConsumerGroupCoordinatorTest {
         CompletableFuture<Void> repair = new CompletableFuture<>();
         store.nextWrite = repair;
         coordinator.onBecomeLeader(OFFSETS, store.epoch);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(store.last().getGroupEpoch()).isEqualTo(2);
         assertThat(store.last().getTargetAssignmentEpoch()).isEqualTo(2);
         assertError(request(C1, 1), Errors.CONSUMER_GROUP_OWNER_LOADING);
         repair.complete(null);
-        executor.triggerAll();
+        drainEventsAndIo();
         ConsumerGroupHeartbeatResponse response = success(request(C1, 1));
         assertThat(response.getMemberEpoch()).isEqualTo(2);
         assertThat(buckets(response))
                 .hasSize(3)
                 .contains(new TableBucket(PARTITION_TABLE_ID, 43L, 0));
         reload();
-        assertThat(group().groupEpoch).isEqualTo(2);
-        assertThat(group().members.get(C1).assignmentEpochs())
-                .hasSize(3)
-                .containsEntry(new TableBucket(PARTITION_TABLE_ID, 42L, 0), 1)
-                .containsEntry(new TableBucket(PARTITION_TABLE_ID, 42L, 1), 1)
-                .containsEntry(new TableBucket(PARTITION_TABLE_ID, 43L, 0), 2);
+        withGroup(
+                group -> {
+                    assertThat(group.groupEpoch).isEqualTo(2);
+                    assertThat(group.members.get(C1).assignmentEpochs())
+                            .hasSize(3)
+                            .containsEntry(new TableBucket(PARTITION_TABLE_ID, 42L, 0), 1)
+                            .containsEntry(new TableBucket(PARTITION_TABLE_ID, 42L, 1), 1)
+                            .containsEntry(new TableBucket(PARTITION_TABLE_ID, 43L, 0), 2);
+                });
     }
 
     @Test
@@ -449,7 +489,7 @@ class ConsumerGroupCoordinatorTest {
         store.nextWrite = new CompletableFuture<>();
         store.nextWrite.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
         coordinator.onBecomeLeader(OFFSETS, store.epoch);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertError(request(C1, 1), Errors.CONSUMER_GROUP_OWNER_LOADING);
         advance(1000);
         assertThat(store.writes).hasSize(3);
@@ -466,9 +506,9 @@ class ConsumerGroupCoordinatorTest {
                 .isEmpty();
         ConsumerGroupHeartbeatResponse revoke = success(request(C1, 1));
         assertThat(buckets(revoke)).isEmpty();
-        assertThat(group().currentBucketOwner.keySet()).isEqualTo(original);
+        withGroup(group -> assertThat(group.currentBucketOwner.keySet()).isEqualTo(original));
         assertThat(success(ack(C1, 1, revoke)).getMemberEpoch()).isEqualTo(2);
-        assertThat(group().currentBucketOwner).isEmpty();
+        withGroup(group -> assertThat(group.currentBucketOwner).isEmpty());
     }
 
     @Test
@@ -502,14 +542,17 @@ class ConsumerGroupCoordinatorTest {
         assertThat(assignment.getArray(2).getRow(0, 6).isNullAt(4)).as("target_ids").isTrue();
 
         reload();
-        ConsumerGroupMember restored = group().members.get(C1);
-        assertThat(restored.boundTableId).isEqualTo(DATA1_TABLE_ID);
         assertThat(store.last().getAssignorName()).isEqualTo("uniform");
         Set<TableBucket> granted = buckets(joined);
-        assertThat(restored.assignedBuckets).isEqualTo(granted);
-        assertThat(restored.targetBuckets).isEqualTo(granted);
-        assertThat(group().currentBucketOwner.keySet()).isEqualTo(granted);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.STABLE);
+        withGroup(
+                group -> {
+                    ConsumerGroupMember restored = group.members.get(C1);
+                    assertThat(restored.boundTableId).isEqualTo(DATA1_TABLE_ID);
+                    assertThat(restored.assignedBuckets).isEqualTo(granted);
+                    assertThat(restored.targetBuckets).isEqualTo(granted);
+                    assertThat(group.currentBucketOwner.keySet()).isEqualTo(granted);
+                    assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE);
+                });
         assertThat(success(request(C1, 1)).hasAssignment()).isFalse();
         assertThat(store.writes).hasSize(1);
     }
@@ -548,25 +591,30 @@ class ConsumerGroupCoordinatorTest {
         int writes = store.writes.size();
         advance(5000);
         reload();
-        assertThat(group().state).isEqualTo(ConsumerGroupState.RECONCILING);
-        assertThat(group().groupEpoch).isEqualTo(2);
-        assertThat(group().targetAssignmentEpoch).isEqualTo(2);
-        assertThat(group().members.get(C1).memberEpoch).isEqualTo(1);
-        assertThat(group().members.get(C1).clientId).isEqualTo("client");
-        assertThat(group().members.get(C1).clientHost).isEqualTo("local");
-        assertThat(group().members.get(C1).assignedBuckets).isEqualTo(buckets(contracted));
-        assertThat(group().members.get(C1).bucketsPendingRevocation).isEqualTo(pending);
-        assertThat(group().members.get(C1).assignmentEpoch(pending.iterator().next())).isEqualTo(1);
-        assertThat(group().members.get(C1).targetBuckets).isEqualTo(buckets(contracted));
-        assertThat(group().members.get(C2).targetBuckets).isEqualTo(pending);
-        assertThat(group().currentBucketOwner).hasSize(3);
-        assertThat(group().currentBucketOwner.values()).containsOnly(C1);
+        withGroup(
+                group -> {
+                    assertThat(group.state).isEqualTo(ConsumerGroupState.RECONCILING);
+                    assertThat(group.groupEpoch).isEqualTo(2);
+                    assertThat(group.targetAssignmentEpoch).isEqualTo(2);
+                    assertThat(group.members.get(C1).memberEpoch).isEqualTo(1);
+                    assertThat(group.members.get(C1).clientId).isEqualTo("client");
+                    assertThat(group.members.get(C1).clientHost).isEqualTo("local");
+                    assertThat(group.members.get(C1).assignedBuckets)
+                            .isEqualTo(buckets(contracted));
+                    assertThat(group.members.get(C1).bucketsPendingRevocation).isEqualTo(pending);
+                    assertThat(group.members.get(C1).assignmentEpoch(pending.iterator().next()))
+                            .isEqualTo(1);
+                    assertThat(group.members.get(C1).targetBuckets).isEqualTo(buckets(contracted));
+                    assertThat(group.members.get(C2).targetBuckets).isEqualTo(pending);
+                    assertThat(group.currentBucketOwner).hasSize(3);
+                    assertThat(group.currentBucketOwner.values()).containsOnly(C1);
+                });
         assertThat(buckets(success(request(C2, waitingEpoch)))).isEmpty();
         assertThat(store.writes).hasSize(writes);
         advance(7999);
-        assertThat(group().members).containsKey(C1);
+        withGroup(group -> assertThat(group.members).containsKey(C1));
         advance(1);
-        assertThat(group().members).containsOnlyKeys(C2);
+        withGroup(group -> assertThat(group.members).containsOnlyKeys(C2));
         assertThat(buckets(success(request(C2, waitingEpoch)))).hasSize(3);
     }
 
@@ -578,7 +626,7 @@ class ConsumerGroupCoordinatorTest {
         cache.updatePartitionMetadata(
                 new PartitionMetadata(PARTITION_TABLE_ID, "p42", 43L, Collections.emptyList(), 1));
         coordinator.onBecomeLeader(OFFSETS, store.epoch);
-        executor.triggerAll();
+        drainEventsAndIo();
 
         ConsumerGroupHeartbeatResponse revoked = success(request(C1, 1));
         assertThat(buckets(revoked)).isEmpty();
@@ -593,11 +641,14 @@ class ConsumerGroupCoordinatorTest {
                         new PersistedBucketSet(
                                 43L, "p42", empty, empty, bucket, Collections.emptyMap()));
         reload();
-        assertThat(group().currentBucketOwner)
-                .containsOnlyKeys(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
+        withGroup(
+                group -> {
+                    assertThat(group.currentBucketOwner)
+                            .containsOnlyKeys(new TableBucket(PARTITION_TABLE_ID, 42L, 0));
+                });
         assertThat(buckets(success(ack(C1, 1, revoked))))
                 .containsExactly(new TableBucket(PARTITION_TABLE_ID, 43L, 0));
-        assertThat(group().state).isEqualTo(ConsumerGroupState.STABLE);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE));
     }
 
     @Test
@@ -616,9 +667,9 @@ class ConsumerGroupCoordinatorTest {
         reload();
         assertThat(store.writes).hasSize(2);
         advance(44999);
-        assertThat(group().members).containsKey(C1);
+        withGroup(group -> assertThat(group.members).containsKey(C1));
         advance(1);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.EMPTY);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.EMPTY));
         advance(60000);
         assertThat(store.writes).hasSize(3);
     }
@@ -628,11 +679,11 @@ class ConsumerGroupCoordinatorTest {
         success(join(C1, DATA1_TABLE_PATH));
         success(request(C1, -1));
         advance(60000);
-        assertThat(group().groupEpoch).isEqualTo(2);
+        withGroup(group -> assertThat(group.groupEpoch).isEqualTo(2));
         assertThat(store.writes).hasSize(2);
         store.writes.clear();
         advance(60000);
-        assertThat(group()).isNull();
+        withGroup(group -> assertThat(group).isNull());
         assertThat(success(join(C2, DATA1_TABLE_PATH)).getMemberEpoch()).isEqualTo(1);
     }
 
@@ -654,12 +705,12 @@ class ConsumerGroupCoordinatorTest {
                             };
                     coordinator.onBecomeLeader(OFFSETS, store.epoch);
                 };
-        executor.triggerAll();
+        drainEventsAndIo();
         assertError(request(C1, 1), Errors.CONSUMER_GROUP_OWNER_LOADING);
         store.duringScan = () -> {};
         advance(1000);
         assertThat(success(request(C1, 1)).hasAssignment()).isFalse();
-        assertThat(group().state).isEqualTo(ConsumerGroupState.STABLE);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE));
         assertThat(store.writes).hasSize(1);
     }
 
@@ -669,17 +720,17 @@ class ConsumerGroupCoordinatorTest {
         CompletableFuture<Void> firstWrite = new CompletableFuture<>();
         store.nextWrite = firstWrite;
         CompletableFuture<ConsumerGroupHeartbeatResponse> first = send(join(C1, DATA1_TABLE_PATH));
-        executor.triggerAll();
+        drainEventsAndIo();
         CompletableFuture<ConsumerGroupHeartbeatResponse> second = send(join(C2, DATA1_TABLE_PATH));
         CompletableFuture<ConsumerGroupHeartbeatResponse> third = send(join(C3, DATA2_TABLE_PATH));
         CompletableFuture<ConsumerGroupHeartbeatResponse> update =
                 send(request(C3, 3).setClientId("latest"));
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(store.writes).hasSize(1);
         CompletableFuture<Void> followUp = new CompletableFuture<>();
         store.nextWrite = followUp;
         firstWrite.complete(null);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(first.join().hasErrorCode()).isFalse();
         assertThat(second).isNotDone();
         assertThat(third).isNotDone();
@@ -698,7 +749,7 @@ class ConsumerGroupCoordinatorTest {
         } else {
             followUp.complete(null);
         }
-        executor.triggerAll();
+        drainEventsAndIo();
         for (CompletableFuture<ConsumerGroupHeartbeatResponse> result :
                 Arrays.asList(second, third, update)) {
             assertThat(result).isCompleted();
@@ -713,7 +764,7 @@ class ConsumerGroupCoordinatorTest {
         CompletableFuture<Void> blocked = new CompletableFuture<>();
         store.nextWrite = blocked;
         CompletableFuture<ConsumerGroupHeartbeatResponse> first = send(join(C1, DATA1_TABLE_PATH));
-        executor.triggerAll();
+        drainEventsAndIo();
         CompletableFuture<ConsumerGroupHeartbeatResponse> queued = send(join(C2, DATA1_TABLE_PATH));
         GroupId other = GroupId.of("other");
         CompletableFuture<ConsumerGroupHeartbeatResponse> independent =
@@ -722,14 +773,14 @@ class ConsumerGroupCoordinatorTest {
                         join(C3, DATA2_TABLE_PATH).setGroupId(other.getGroupId()),
                         "local",
                         null);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(independent).isCompleted();
         assertThat(independent.join().hasErrorCode()).isFalse();
         assertThat(store.last().getGroupId()).isEqualTo(other);
         assertThat(first).isNotDone();
         assertThat(queued).isNotDone();
         blocked.completeExceptionally(new ConsumerGroupOwnerLoadingException("busy"));
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(ApiError.fromErrorMessage(first.join()).error())
                 .isEqualTo(Errors.CONSUMER_GROUP_OWNER_LOADING);
         assertThat(queued).isCompleted();
@@ -741,14 +792,61 @@ class ConsumerGroupCoordinatorTest {
     }
 
     @Test
+    void testHeartbeatDetachesRequestBeforeShardExecution() {
+        addPartition(42, 2);
+        ConsumerGroupHeartbeatRequest first =
+                join(C1, PARTITION_TABLE_PATH)
+                        .setClientId("client")
+                        .setRebalanceTimeoutMs(8000)
+                        .setBoundTableId(PARTITION_TABLE_ID);
+        ConsumerGroupHeartbeatRequest partial = request(C1, 1).setHasOwnedBuckets(true);
+        partial.addOwnedBucket()
+                .setTableId(PARTITION_TABLE_ID)
+                .addPartition()
+                .setPartitionId(42L)
+                .addBucketId(0);
+
+        // Hold this shard until both RPC buffers have been recycled.
+        CompletableFuture<Void> release = new CompletableFuture<>();
+        CompletableFuture<Void> paused =
+                coordinator.withGroup(
+                        OFFSETS,
+                        GROUP.getGroupId(),
+                        ignored -> assertThat(release).succeedsWithin(Duration.ofSeconds(30)));
+        CompletableFuture<ConsumerGroupHeartbeatResponse> joined;
+        CompletableFuture<ConsumerGroupHeartbeatResponse> replay;
+        try {
+            joined = send(first);
+            first.clear();
+            replay = send(partial);
+            partial.clear();
+            TableBucket other = new TableBucket(OFFSETS.getTableId(), 1);
+            assertThat(coordinator.withGroup(other, GROUP.getGroupId(), ignored -> {}))
+                    .succeedsWithin(Duration.ofSeconds(10));
+            assertThat(executor.numQueuedRunnables()).isZero();
+        } finally {
+            release.complete(null);
+        }
+        assertThat(paused).succeedsWithin(Duration.ofSeconds(10));
+        drainEventsAndIo();
+        assertThat(joined).isCompleted();
+        assertThat(replay).isCompleted();
+        assertThat(buckets(joined.join())).hasSize(2);
+        assertThat(buckets(replay.join())).isEqualTo(buckets(joined.join()));
+        PersistedMember member = store.last().getMembers().get(0);
+        assertThat(member.getClientId()).isEqualTo("client");
+        assertThat(member.getRebalanceTimeoutMs()).isEqualTo(8000);
+        assertThat(member.getSubscribedTables()).containsExactly(PARTITION_TABLE_PATH);
+        assertThat(member.getBoundTableId()).isEqualTo(PARTITION_TABLE_ID);
+    }
+
+    @Test
     void testWriteQueueSnapshotsAreDetachedAndFencedOnLeadershipLoss() {
         store.nextWrite = new CompletableFuture<>();
         CompletableFuture<Void> blocked = store.nextWrite;
-        ConsumerGroupHeartbeatRequest first = join(C1, DATA1_TABLE_PATH);
-        CompletableFuture<ConsumerGroupHeartbeatResponse> joined = send(first);
-        first.clear();
+        CompletableFuture<ConsumerGroupHeartbeatResponse> joined = send(join(C1, DATA1_TABLE_PATH));
         CompletableFuture<ConsumerGroupHeartbeatResponse> second = send(join(C2, DATA1_TABLE_PATH));
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(store.writes).hasSize(1);
         assertThat(store.last().getMembers())
                 .extracting(PersistedMember::getMemberId)
@@ -756,7 +854,7 @@ class ConsumerGroupCoordinatorTest {
         assertThat(joined).isNotDone();
         assertThat(second).isNotDone();
         blocked.complete(null);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(joined.join().getMemberEpoch()).isEqualTo(1);
         assertThat(second.join().hasErrorCode()).isFalse();
         assertThat(store.writes).hasSize(2);
@@ -767,12 +865,13 @@ class ConsumerGroupCoordinatorTest {
         store.nextWrite = new CompletableFuture<>();
         blocked = store.nextWrite;
         CompletableFuture<ConsumerGroupHeartbeatResponse> pending = send(request(C2, -1));
-        executor.triggerAll();
+        drainEventsAndIo();
         CompletableFuture<ConsumerGroupHeartbeatResponse> queued = send(request(C1, -1));
+        drainEventsAndIo();
         store.epoch = -1;
         coordinator.onStopReplica(OFFSETS);
         blocked.complete(null);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(ApiError.fromErrorMessage(pending.join()).error())
                 .isEqualTo(Errors.NOT_CONSUMER_GROUP_OWNER);
         assertThat(ApiError.fromErrorMessage(queued.join()).error())
@@ -781,16 +880,71 @@ class ConsumerGroupCoordinatorTest {
     }
 
     @Test
+    void testWriteCompletionFencesWaitersBeforeLeadershipNotification() {
+        CompletableFuture<Void> blocked = new CompletableFuture<>();
+        store.nextWrite = blocked;
+        CompletableFuture<ConsumerGroupHeartbeatResponse> first = send(join(C1, DATA1_TABLE_PATH));
+        CompletableFuture<ConsumerGroupHeartbeatResponse> second = send(join(C2, DATA1_TABLE_PATH));
+        drainEventsAndIo();
+
+        store.epoch++;
+        blocked.complete(null);
+        drainEventsAndIo();
+        for (CompletableFuture<ConsumerGroupHeartbeatResponse> result :
+                Arrays.asList(first, second)) {
+            assertThat(result).isCompleted();
+            assertThat(ApiError.fromErrorMessage(result.join()).error())
+                    .isEqualTo(Errors.NOT_CONSUMER_GROUP_OWNER);
+        }
+        assertThat(store.writes).hasSize(1);
+    }
+
+    @Test
+    void testQueuedScanSkipsUnloadedReplica() {
+        loseLeadership();
+        CompletableFuture<Void> scanned = new CompletableFuture<>();
+        store.duringScan = () -> scanned.complete(null);
+        coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        coordinator.onStopReplica(OFFSETS);
+        drainEventsAndIo();
+        assertThat(scanned).isNotDone();
+    }
+
+    @Test
+    void testCloseFencesInFlightAndCoalescedHeartbeatsWithoutWaitingForIo() {
+        CompletableFuture<Void> blocked = new CompletableFuture<>();
+        store.nextWrite = blocked;
+        CompletableFuture<ConsumerGroupHeartbeatResponse> first = send(join(C1, DATA1_TABLE_PATH));
+        CompletableFuture<ConsumerGroupHeartbeatResponse> second = send(join(C2, DATA1_TABLE_PATH));
+        drainEventsAndIo();
+        assertThat(store.writes).hasSize(1);
+        assertThat(first).isNotDone();
+        assertThat(second).isNotDone();
+
+        coordinator.close();
+        assertThat(deadlines).isEmpty();
+        for (CompletableFuture<ConsumerGroupHeartbeatResponse> result :
+                Arrays.asList(first, second, send(request(C1, 1)))) {
+            assertThat(result).isCompleted();
+            assertThat(ApiError.fromErrorMessage(result.join()).error())
+                    .isEqualTo(Errors.NOT_CONSUMER_GROUP_OWNER);
+        }
+        blocked.complete(null);
+        assertThat(executor.numQueuedRunnables()).isZero();
+        assertThat(store.writes).hasSize(1);
+    }
+
+    @Test
     void testJoinAcknowledgedAfterSessionExpired() {
         CompletableFuture<Void> write = new CompletableFuture<>();
         store.nextWrite = write;
         CompletableFuture<ConsumerGroupHeartbeatResponse> response =
                 send(join(C1, DATA1_TABLE_PATH));
-        executor.triggerAll();
+        drainEventsAndIo();
         advance(45000);
-        assertThat(group().state).isEqualTo(ConsumerGroupState.EMPTY);
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.EMPTY));
         write.complete(null);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(ApiError.fromErrorMessage(response.join()).error())
                 .isEqualTo(Errors.UNKNOWN_MEMBER_ID);
     }
@@ -828,7 +982,7 @@ class ConsumerGroupCoordinatorTest {
         success(request(C2, -1));
         assertThat(gauge(values, MetricNames.CONSUMER_GROUP_COUNT_EMPTY)).isEqualTo(1);
         coordinator.onStopReplica(OFFSETS);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(gauge(values, MetricNames.CONSUMER_GROUP_COUNT_EMPTY)).isZero();
         assertThat(gauge(values, MetricNames.CONSUMER_GROUP_MEMBER_COUNT)).isZero();
     }
@@ -880,39 +1034,45 @@ class ConsumerGroupCoordinatorTest {
     }
 
     private void updateMetadata(List<TableMetadata> tables, List<PartitionMetadata> partitions) {
-        ClusterMetadata update =
-                new ClusterMetadata(null, Collections.emptySet(), tables, partitions);
-        ServerMetadataSnapshot previous = cache.getSnapshot();
-        cache.updateClusterMetadata(update);
-        if (coordinator != null) {
-            coordinator.onMetadataChanged(update, previous);
-        }
-        executor.triggerAll();
+        cache.updateClusterMetadata(
+                new ClusterMetadata(null, Collections.emptySet(), tables, partitions));
     }
 
     private void loseLeadership() {
         coordinator.onBecomeFollower(OFFSETS, ++store.epoch);
-        executor.triggerAll();
+        withGroup(group -> assertThat(group).isNull());
     }
 
     private void reload() {
         loseLeadership();
         coordinator.onBecomeLeader(OFFSETS, store.epoch);
-        executor.triggerAll();
+        drainEventsAndIo();
     }
 
     private void advance(long ms) {
         clock.advanceTime(ms, TimeUnit.MILLISECONDS);
         // Run even cancelled deadlines to exercise callbacks already dispatched during
         // cancellation.
+        List<DelayedOperation> expired = new ArrayList<>();
         while (!deadlines.isEmpty() && deadlines.firstKey() <= clock.milliseconds()) {
-            deadlines.pollFirstEntry().getValue().forEach(DelayedOperation::run);
+            expired.addAll(deadlines.pollFirstEntry().getValue());
         }
-        executor.triggerAll();
+        expired.forEach(DelayedOperation::run);
+        drainEventsAndIo();
     }
 
-    private ConsumerGroup group() {
-        return coordinator.group(OFFSETS, GROUP.getGroupId());
+    // I/O is manually driven and can enqueue a completion that schedules more I/O.
+    private void drainEventsAndIo() {
+        withGroup(ignored -> {});
+        while (executor.numQueuedRunnables() > 0) {
+            executor.triggerAll();
+            withGroup(ignored -> {});
+        }
+    }
+
+    private void withGroup(Consumer<ConsumerGroup> action) {
+        assertThat(coordinator.withGroup(OFFSETS, GROUP.getGroupId(), action))
+                .succeedsWithin(Duration.ofSeconds(10));
     }
 
     private CompletableFuture<ConsumerGroupHeartbeatResponse> send(
@@ -922,7 +1082,7 @@ class ConsumerGroupCoordinatorTest {
 
     private ConsumerGroupHeartbeatResponse success(ConsumerGroupHeartbeatRequest request) {
         CompletableFuture<ConsumerGroupHeartbeatResponse> result = send(request);
-        executor.triggerAll();
+        drainEventsAndIo();
         assertThat(result).isCompleted();
         ConsumerGroupHeartbeatResponse response = result.join();
         assertThat(ApiError.fromErrorMessage(response).error()).isEqualTo(Errors.NONE);
@@ -931,8 +1091,9 @@ class ConsumerGroupCoordinatorTest {
 
     private void assertError(ConsumerGroupHeartbeatRequest request, Errors error) {
         CompletableFuture<ConsumerGroupHeartbeatResponse> result = send(request);
+        withGroup(ignored -> {});
         if (!result.isDone()) {
-            executor.triggerAll();
+            drainEventsAndIo();
         }
         assertThat(result).isCompleted();
         assertThat(ApiError.fromErrorMessage(result.join()).error()).isEqualTo(error);
@@ -973,7 +1134,7 @@ class ConsumerGroupCoordinatorTest {
     private static final class TestingStore implements ConsumerGroupMetadataStore {
         private final List<ConsumerGroupMetadataRecord> writes = new ArrayList<>();
         private final ConsumerOffsetSchema schema = new ConsumerOffsetSchema();
-        private int epoch = 1;
+        private volatile int epoch = 1;
         private Runnable duringScan = () -> {};
         private CompletableFuture<Void> nextWrite = CompletableFuture.completedFuture(null);
 

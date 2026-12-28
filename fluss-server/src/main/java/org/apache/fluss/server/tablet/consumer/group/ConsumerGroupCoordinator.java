@@ -29,24 +29,19 @@ import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
 import org.apache.fluss.exception.UnknownMemberIdException;
-import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
 import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
 import org.apache.fluss.rpc.protocol.ApiError;
-import org.apache.fluss.server.metadata.ClusterMetadata;
-import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
-import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.ConsumerGroupMetricGroup;
 import org.apache.fluss.server.replica.ReplicaLeadershipListener;
 import org.apache.fluss.server.replica.ReplicaManager;
 import org.apache.fluss.server.replica.delay.DelayedOperation;
 import org.apache.fluss.server.replica.delay.DelayedOperationManager;
-import org.apache.fluss.shaded.guava32.com.google.common.util.concurrent.MoreExecutors;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.FutureUtils;
 
@@ -66,39 +61,39 @@ import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
  * Owns managed groups on local consumer-offsets leaders. A bucket instance fences callbacks from
- * previous leadership terms, including stop and recreation at the same epoch. The lifecycle lock
- * protects publication and removal. It is always acquired before any group lock.
+ * previous leadership terms, including stop and recreation at the same epoch. Each offsets bucket
+ * and all of its groups are confined to one event thread.
  */
 @Internal
 @ThreadSafe
 public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ConsumerGroupCoordinator.class);
+    private static final int NUM_SHARDS = 4;
     private static final long RETRY_DELAY_MS = 1000L;
     private static final ServerBucketAssignor ASSIGNOR = new UniformServerBucketAssignor();
 
-    private final Object lifecycleLock = new Object();
-    private final Map<TableBucket, Bucket> buckets = new ConcurrentHashMap<>();
-    private final Map<TablePath, Set<String>> tableToGroups = new ConcurrentHashMap<>();
+    private final ConsumerGroupEventProcessor events = new ConsumerGroupEventProcessor(NUM_SHARDS);
     private final ConsumerGroupConfig config;
     private final ConsumerGroupMetadataStore store;
     private final TabletServerMetadataCache cache;
     private final ConsumerGroupMetricGroup metrics;
     private final Clock clock;
     private final Executor ioExecutor;
-    private final Executor leadershipExecutor;
     private final Consumer<DelayedOperation> schedule;
     private final Runnable shutdown;
+    private final AtomicBoolean closed = new AtomicBoolean();
     @Nullable private ReplicaManager replicas;
-    private volatile boolean closed;
 
     /** Starts timers and subscribes to replica changes before serving RPCs. */
     public static ConsumerGroupCoordinator start(
@@ -142,71 +137,27 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         this.metrics = metrics;
         this.clock = clock;
         this.ioExecutor = ioExecutor;
-        // ReplicaManager notifies us under its state lock. Defer all replica lookups and group
-        // locking, preserving the order of transitions even on a multi-threaded IO executor.
-        this.leadershipExecutor = MoreExecutors.newSequentialExecutor(ioExecutor);
         this.schedule = schedule;
         this.shutdown = shutdown;
     }
 
-    /**
-     * Processes one member synchronously while the request buffer and caller session are valid.
-     * Only immutable metadata records and detached responses cross the asynchronous write boundary.
-     */
+    /** Detaches the request from its RPC buffer before dispatching it to the owning shard. */
     public CompletableFuture<ConsumerGroupHeartbeatResponse> heartbeat(
             GroupId groupId,
             ConsumerGroupHeartbeatRequest request,
             String clientHost,
             @Nullable Consumer<TablePath> authorize) {
         try {
-            TableBucket key = store.ownerBucket(groupId);
-            Bucket bucket = buckets.get(key);
-            if (bucket == null || !bucket.ready || !isCurrent(bucket)) {
-                if (closed || store.localLeader(key) == null) {
-                    throw notOwner(key);
-                }
-                throw new ConsumerGroupOwnerLoadingException("Loading consumer groups for " + key);
-            }
             validateRequest(request);
-            Set<TablePath> requested =
-                    hasSubscriptions(request)
-                            ? ConsumerGroupMember.subscriptions(request.getSubscribedTablesList())
-                            : null;
-            if (authorize != null && requested != null) {
-                requested.forEach(authorize);
+            TableBucket key = store.ownerBucket(groupId);
+            Heartbeat heartbeat = new Heartbeat(groupId, request, clientHost);
+            CompletableFuture<ConsumerGroupHeartbeatResponse> result = new CompletableFuture<>();
+            if (closed.get()
+                    || !events.enqueue(
+                            key, () -> processHeartbeat(key, heartbeat, authorize, result))) {
+                result.complete(errorResponse(notOwner(key)));
             }
-            ConsumerGroup group = bucket.groups.get(groupId.getGroupId());
-            if (group == null) {
-                if (request.getMemberEpoch() != 0) {
-                    throw unknownMember(request);
-                }
-                // Do not create unbounded empty groups for rejected joins.
-                validateBinding(
-                        requested == null ? Collections.emptySet() : requested,
-                        request.hasBoundTableId() ? request.getBoundTableId() : null,
-                        cache.getSnapshot());
-                synchronized (lifecycleLock) {
-                    ensureCurrent(bucket);
-                    group =
-                            bucket.groups.computeIfAbsent(
-                                    groupId.getGroupId(),
-                                    ignored -> {
-                                        ConsumerGroup created = new ConsumerGroup(groupId, metrics);
-                                        created.activate();
-                                        return created;
-                                    });
-                }
-            }
-            synchronized (group.lock) {
-                ensureCurrent(bucket);
-                if (group.state == ConsumerGroupState.DEAD) {
-                    throw new ConsumerGroupOwnerLoadingException(
-                            "Group expired while joining " + groupId);
-                }
-                return handleHeartbeat(bucket, group, request, requested, clientHost, authorize);
-            }
-        } catch (AuthorizationException denied) {
-            throw denied;
+            return result;
         } catch (ApiException e) {
             return CompletableFuture.completedFuture(errorResponse(e));
         }
@@ -215,7 +166,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
     /** {@inheritDoc} */
     @Override
     public void onBecomeLeader(TableBucket key, int leaderEpoch) {
-        leadershipExecutor.execute(() -> activate(key, leaderEpoch));
+        events.enqueue(key, () -> activate(key, leaderEpoch));
     }
 
     /** {@inheritDoc} */
@@ -227,102 +178,62 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
     /** {@inheritDoc} */
     @Override
     public void onStopReplica(TableBucket key) {
-        leadershipExecutor.execute(
-                () -> {
-                    synchronized (lifecycleLock) {
-                        unload(key);
-                    }
-                });
-    }
-
-    /** Schedules reconciliation after a metadata update, including ID-only table tombstones. */
-    public void onMetadataChanged(ClusterMetadata update, ServerMetadataSnapshot previous) {
-        if (tableToGroups.isEmpty()) {
-            return;
-        }
-        Set<TablePath> paths = new HashSet<>();
-        for (TableMetadata table : update.getTableMetadataList()) {
-            paths.add(table.getTableInfo().getTablePath());
-            if (table.isDeleted()) {
-                previous.getTablePath(table.getTableInfo().getTableId()).ifPresent(paths::add);
-            }
-        }
-        ServerMetadataSnapshot snapshot = cache.getSnapshot();
-        for (PartitionMetadata partition : update.getPartitionMetadataList()) {
-            snapshot.getTablePath(partition.getTableId()).ifPresent(paths::add);
-        }
-        if (!paths.isEmpty()) {
-            ioExecutor.execute(() -> reconcileTopology(paths));
-        }
+        events.enqueue(key, () -> unload(key));
     }
 
     /** Fences outstanding work and cancels deadlines before replica shutdown. */
     @Override
     public void close() {
-        synchronized (lifecycleLock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            if (replicas != null) {
-                replicas.unregisterReplicaLeadershipListener(this);
-            }
-            new HashSet<>(buckets.keySet()).forEach(this::unload);
+        if (!closed.compareAndSet(false, true)) {
+            return;
         }
+        if (replicas != null) {
+            replicas.unregisterReplicaLeadershipListener(this);
+        }
+        events.close();
         shutdown.run();
     }
 
+    /**
+     * Runs test assertions in queue order without publishing live group state to another thread.
+     */
     @VisibleForTesting
-    ConsumerGroup group(TableBucket bucket, String id) {
-        return buckets.get(bucket).groups.get(id);
+    CompletableFuture<Void> withGroup(TableBucket key, String id, Consumer<ConsumerGroup> action) {
+        return CompletableFuture.runAsync(
+                () -> {
+                    Bucket bucket = events.buckets(key).get(key);
+                    action.accept(bucket == null ? null : bucket.groups.get(id));
+                },
+                events.executor(key));
     }
 
     private void activate(TableBucket key, int leaderEpoch) {
         ConsumerGroupMetadataStore.Leader leader = store.localLeader(key);
-        if (leader == null || leader.epoch() != leaderEpoch) {
+        if (closed.get()
+                || leader == null
+                || leader.epoch() != leaderEpoch
+                || !leader.isCurrent()) {
             return;
         }
+        Map<TableBucket, Bucket> buckets = events.buckets(key);
+        Bucket previous = buckets.get(key);
+        if (previous != null && previous.leader.isCurrent()) {
+            return;
+        }
+        unload(key);
         Bucket bucket = new Bucket(key, leader);
-        synchronized (lifecycleLock) {
-            if (closed || !leader.isCurrent()) {
-                return;
-            }
-            Bucket previous = buckets.get(key);
-            if (previous != null && previous.leader.isCurrent()) {
-                return;
-            }
-            unload(key);
-            buckets.put(key, bucket);
-        }
-        ioExecutor.execute(() -> load(bucket));
+        buckets.put(key, bucket);
+        load(bucket);
     }
 
-    private void reconcileTopology(Set<TablePath> paths) {
-        Set<String> affected = new HashSet<>();
-        for (TablePath path : paths) {
-            affected.addAll(tableToGroups.getOrDefault(path, Collections.emptySet()));
-        }
-        if (affected.isEmpty()) {
-            return;
-        }
-        for (Bucket bucket : buckets.values()) {
-            for (String id : affected) {
-                ConsumerGroup group = bucket.groups.get(id);
-                if (group == null) {
-                    continue;
-                }
-                synchronized (group.lock) {
-                    if (isCurrent(bucket)
-                            && !Collections.disjoint(group.subscriptions, paths)
-                            && group.refreshTarget(ASSIGNOR, cache.getSnapshot(), clock)) {
-                        persist(bucket, group);
-                    }
-                }
-            }
+    private void unload(TableBucket key) {
+        Bucket bucket = events.buckets(key).remove(key);
+        if (bucket != null) {
+            bucket.unload();
         }
     }
 
-    private void validateRequest(ConsumerGroupHeartbeatRequest request) {
+    private static void validateRequest(ConsumerGroupHeartbeatRequest request) {
         if (request.getMemberEpoch() < -1) {
             throw new FencedMemberEpochException(
                     "Invalid member epoch " + request.getMemberEpoch());
@@ -346,16 +257,61 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         }
     }
 
+    private void processHeartbeat(
+            TableBucket key,
+            Heartbeat request,
+            @Nullable Consumer<TablePath> authorize,
+            CompletableFuture<ConsumerGroupHeartbeatResponse> result) {
+        try {
+            Bucket bucket = events.buckets(key).get(key);
+            if (bucket == null || !bucket.ready || !isCurrent(bucket)) {
+                if (closed.get() || store.localLeader(key) == null) {
+                    throw notOwner(key);
+                }
+                throw new ConsumerGroupOwnerLoadingException("Loading consumer groups for " + key);
+            }
+            if (authorize != null && request.subscriptions != null) {
+                request.subscriptions.forEach(authorize);
+            }
+            String id = request.groupId.getGroupId();
+            ConsumerGroup group = bucket.groups.get(id);
+            if (group == null) {
+                if (request.memberEpoch != 0) {
+                    throw unknownMember(request);
+                }
+                // Do not create unbounded empty groups for rejected joins.
+                validateBinding(
+                        request.subscriptions == null
+                                ? Collections.emptySet()
+                                : request.subscriptions,
+                        request.boundTableId,
+                        cache.getSnapshot());
+                group = new ConsumerGroup(request.groupId, metrics);
+                group.activate();
+                bucket.groups.put(id, group);
+            }
+            handleHeartbeat(bucket, group, request, authorize)
+                    .whenComplete(
+                            (response, failure) ->
+                                    FutureUtils.doForward(response, failure, result));
+        } catch (AuthorizationException denied) {
+            result.completeExceptionally(denied);
+        } catch (ApiException e) {
+            result.complete(errorResponse(e));
+        } catch (Exception e) {
+            result.completeExceptionally(e);
+        }
+    }
+
     private CompletableFuture<ConsumerGroupHeartbeatResponse> handleHeartbeat(
             Bucket bucket,
             ConsumerGroup group,
-            ConsumerGroupHeartbeatRequest request,
-            @Nullable Set<TablePath> requested,
-            String clientHost,
+            Heartbeat request,
             @Nullable Consumer<TablePath> authorize) {
-        ConsumerGroupMember member = group.members.get(request.getMemberId());
+        Set<TablePath> requested = request.subscriptions;
+        ConsumerGroupMember member = group.members.get(request.memberId);
         boolean joining = member == null;
-        int epoch = request.getMemberEpoch();
+        int epoch = request.memberEpoch;
         if (joining) {
             if (epoch != 0) {
                 throw unknownMember(request);
@@ -363,8 +319,8 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             if (group.members.size() >= config.maxSize) {
                 throw new GroupMaxSizeReachedException("Consumer group " + group.id + " is full.");
             }
-            member = new ConsumerGroupMember(request.getMemberId());
-            member.clientHost = clientHost;
+            member = new ConsumerGroupMember(request.memberId);
+            member.clientHost = request.clientHost;
             member.rebalanceTimeoutMs = config.maxRebalanceTimeoutMs;
         } else if (epoch > 0 && epoch != member.memberEpoch) {
             throw new FencedMemberEpochException(
@@ -400,11 +356,11 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         }
 
         Long bound = member.boundTableId;
-        if (bound != null && request.hasBoundTableId() && bound != request.getBoundTableId()) {
+        if (bound != null && request.boundTableId != null && !bound.equals(request.boundTableId)) {
             throw new InvalidTableException("Cannot replace the bound table ID of a live member.");
         }
-        if (!retry && request.hasBoundTableId()) {
-            bound = request.getBoundTableId();
+        if (!retry && request.boundTableId != null) {
+            bound = request.boundTableId;
         }
         // Resolve bindings, targets and partition names against the same topology.
         ServerMetadataSnapshot snapshot = cache.getSnapshot();
@@ -418,12 +374,12 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             group.add(member);
         }
         if (!retry) {
-            if (request.hasClientId() && !request.getClientId().equals(member.clientId)) {
-                member.clientId = request.getClientId();
+            if (request.clientId != null && !request.clientId.equals(member.clientId)) {
+                member.clientId = request.clientId;
                 changed = true;
             }
-            if (request.hasRebalanceTimeoutMs()) {
-                int timeout = config.clampTimeout(request.getRebalanceTimeoutMs());
+            if (request.rebalanceTimeoutMs != null) {
+                int timeout = config.clampTimeout(request.rebalanceTimeoutMs);
                 changed |= timeout != member.rebalanceTimeoutMs;
                 member.rebalanceTimeoutMs = timeout;
             }
@@ -431,14 +387,10 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         if (rebalance) {
             member.boundTableId = bound;
             member.subscriptions = subscriptions;
-            reindex(group);
             group.rebalance(ASSIGNOR, snapshot, clock);
         }
 
-        Set<TableBucket> owned =
-                hasOwnedBuckets(request)
-                        ? ConsumerGroupBuckets.decode(request.getOwnedBucketsList())
-                        : null;
+        Set<TableBucket> owned = request.ownedBuckets;
         int before = member.assignedBuckets.size();
         changed |= group.reconcile(member, owned);
         resetSession(bucket, group, member);
@@ -454,7 +406,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                     member.assignedBuckets, group.paths, response.setAssignment()::addTable);
         }
         if (changed
-                || group.writes.isCompletedExceptionally()
+                || group.currentWrite.isCompletedExceptionally()
                 || clock.milliseconds() - group.groupStateTimestamp >= config.renewalIntervalMs) {
             persist(bucket, group);
         }
@@ -478,44 +430,9 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
 
     private void evict(Bucket bucket, ConsumerGroup group, ConsumerGroupMember member) {
         group.remove(member);
-        reindex(group);
         ServerMetadataSnapshot snapshot = cache.getSnapshot();
         group.rebalance(ASSIGNOR, snapshot, clock);
         persist(bucket, group);
-    }
-
-    private void reindex(ConsumerGroup group) {
-        Set<TablePath> next = new HashSet<>();
-        group.members.values().forEach(member -> next.addAll(member.subscriptions));
-        updateIndex(group, next);
-    }
-
-    private void updateIndex(ConsumerGroup group, Set<TablePath> next) {
-        String id = group.id.getGroupId();
-        for (TablePath path : group.subscriptions) {
-            if (!next.contains(path)) {
-                tableToGroups.computeIfPresent(
-                        path,
-                        (key, groups) -> {
-                            groups.remove(id);
-                            return groups.isEmpty() ? null : groups;
-                        });
-            }
-        }
-        for (TablePath path : next) {
-            if (!group.subscriptions.contains(path)) {
-                tableToGroups.compute(
-                        path,
-                        (key, groups) -> {
-                            if (groups == null) {
-                                groups = ConcurrentHashMap.newKeySet();
-                            }
-                            groups.add(id);
-                            return groups;
-                        });
-            }
-        }
-        group.subscriptions = next;
     }
 
     private void resetSession(Bucket bucket, ConsumerGroup group, ConsumerGroupMember member) {
@@ -526,50 +443,101 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         }
     }
 
+    private void enqueueIfCurrent(Bucket bucket, Runnable event) {
+        events.enqueue(
+                bucket.key,
+                () -> {
+                    if (bucket.unloaded) {
+                        return;
+                    }
+                    if (isCurrent(bucket)) {
+                        event.run();
+                    } else {
+                        // A failed leader activation can fence the replica before any notification.
+                        unload(bucket.key);
+                    }
+                });
+    }
+
+    private ConsumerGroupTimeout scheduleTimeout(
+            Bucket bucket, long delay, Consumer<ConsumerGroupTimeout> expiration) {
+        ConsumerGroupTimeout timeout =
+                new ConsumerGroupTimeout(
+                        delay, timer -> enqueueIfCurrent(bucket, () -> expiration.accept(timer)));
+        schedule.accept(timeout);
+        return timeout;
+    }
+
     private void scheduleSession(
             Bucket bucket, ConsumerGroup group, ConsumerGroupMember member, long delay) {
         member.sessionTimer =
-                new ConsumerGroupTimeout(
+                scheduleTimeout(
+                        bucket,
                         delay,
                         timer -> {
-                            synchronized (group.lock) {
-                                if (isCurrent(bucket) && member.sessionTimer == timer) {
-                                    long remaining = member.sessionDeadline - monotonicMs();
-                                    if (remaining > 0) {
-                                        scheduleSession(bucket, group, member, remaining);
-                                    } else {
-                                        evict(bucket, group, member);
-                                    }
-                                }
+                            if (member.sessionTimer != timer) {
+                                return;
+                            }
+                            long remaining = member.sessionDeadline - monotonicMs();
+                            if (remaining > 0) {
+                                scheduleSession(bucket, group, member, remaining);
+                            } else {
+                                evict(bucket, group, member);
                             }
                         });
-        schedule.accept(member.sessionTimer);
     }
 
     private void armRevocation(Bucket bucket, ConsumerGroup group, ConsumerGroupMember member) {
         if (!member.bucketsPendingRevocation.isEmpty() && member.rebalanceTimer == null) {
             member.rebalanceTimer =
-                    new ConsumerGroupTimeout(
+                    scheduleTimeout(
+                            bucket,
                             member.rebalanceTimeoutMs,
                             timer -> {
-                                synchronized (group.lock) {
-                                    if (isCurrent(bucket) && member.rebalanceTimer == timer) {
-                                        evict(bucket, group, member);
-                                    }
+                                if (member.rebalanceTimer == timer) {
+                                    evict(bucket, group, member);
                                 }
                             });
-            schedule.accept(member.rebalanceTimer);
         }
     }
 
+    /** Check the replica both when queued I/O starts and when its result reaches the shard. */
+    private <T> void runIo(
+            Bucket bucket,
+            Function<ConsumerGroupMetadataStore.Leader, CompletableFuture<T>> operation,
+            BiConsumer<T, Throwable> completion) {
+        CompletableFuture.completedFuture(bucket.leader)
+                .thenComposeAsync(
+                        leader -> {
+                            if (!isCurrent(bucket)) {
+                                throw notOwner(bucket.key);
+                            }
+                            return operation.apply(leader);
+                        },
+                        ioExecutor)
+                .whenComplete(
+                        (value, failure) ->
+                                enqueueIfCurrent(bucket, () -> completion.accept(value, failure)));
+    }
+
     private void load(Bucket bucket) {
-        if (!isCurrent(bucket)) {
-            return;
-        }
         long start = monotonicMs();
+        runIo(
+                bucket,
+                leader -> CompletableFuture.completedFuture(leader.scanGroupMetadata()),
+                (records, failure) -> {
+                    if (failure != null) {
+                        retryLoad(bucket, failure);
+                    } else {
+                        finishLoad(bucket, start, records);
+                    }
+                });
+    }
+
+    private void finishLoad(Bucket bucket, long start, List<ConsumerGroupMetadataRecord> records) {
         Map<String, ConsumerGroup> restored = new HashMap<>();
         try {
-            for (ConsumerGroupMetadataRecord record : bucket.leader.scanGroupMetadata()) {
+            for (ConsumerGroupMetadataRecord record : records) {
                 if (record.getGroupEpoch() != null) {
                     checkState(
                             ASSIGNOR.name().equals(record.getAssignorName()),
@@ -581,177 +549,138 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                 }
             }
         } catch (Exception e) {
-            synchronized (lifecycleLock) {
-                if (isCurrent(bucket)) {
-                    LOG.warn("Failed loading consumer groups for {}, retrying.", bucket.key, e);
-                    bucket.loadRetry =
-                            new ConsumerGroupTimeout(
-                                    RETRY_DELAY_MS,
-                                    ignored -> ioExecutor.execute(() -> load(bucket)));
-                    schedule.accept(bucket.loadRetry);
-                }
-            }
+            retryLoad(bucket, e);
             return;
         }
-        synchronized (lifecycleLock) {
-            if (!isCurrent(bucket)) {
-                return;
+
+        List<CompletableFuture<Void>> repairs = new ArrayList<>();
+        bucket.groups.putAll(restored);
+        for (ConsumerGroup group : restored.values()) {
+            group.activate();
+            for (ConsumerGroupMember member : group.members.values()) {
+                resetSession(bucket, group, member);
+                armRevocation(bucket, group, member);
             }
-            List<CompletableFuture<Void>> repairs = new ArrayList<>();
-            bucket.groups.putAll(restored);
-            for (ConsumerGroup group : restored.values()) {
-                synchronized (group.lock) {
-                    group.activate();
-                    reindex(group);
-                    for (ConsumerGroupMember member : group.members.values()) {
-                        resetSession(bucket, group, member);
-                        armRevocation(bucket, group, member);
-                    }
-                    if (group.refreshTarget(ASSIGNOR, cache.getSnapshot(), clock)) {
-                        group.recoveryWrite = new CompletableFuture<>();
-                        repairs.add(group.recoveryWrite);
-                        persist(bucket, group);
-                    } else if (group.members.isEmpty()) {
-                        scheduleEmptyCheck(bucket, group);
-                    }
-                }
+            if (group.refreshTarget(ASSIGNOR, cache.getSnapshot(), clock)) {
+                group.recoveryWrite = new CompletableFuture<>();
+                repairs.add(group.recoveryWrite);
+                persist(bucket, group);
+            } else if (group.members.isEmpty()) {
+                scheduleEmptyCheck(bucket, group);
             }
-            // Failed repairs use the normal write retry. Never serve their uncommitted epochs.
-            FutureUtils.completeAll(repairs)
-                    .thenRun(
-                            () -> {
-                                if (isCurrent(bucket)) {
-                                    bucket.ready = true;
-                                    metrics.recordLoad(monotonicMs() - start);
-                                }
-                            });
         }
+        // Failed repairs use the normal write retry. Never serve their uncommitted epochs.
+        FutureUtils.completeAll(repairs)
+                .thenRun(
+                        () -> {
+                            if (isCurrent(bucket)) {
+                                bucket.ready = true;
+                                metrics.recordLoad(monotonicMs() - start);
+                            }
+                        });
     }
 
-    private void unload(TableBucket key) {
-        Bucket bucket = buckets.remove(key);
-        if (bucket != null) {
-            if (bucket.loadRetry != null) {
-                bucket.loadRetry.cancel();
-            }
-            for (ConsumerGroup group : bucket.groups.values()) {
-                synchronized (group.lock) {
-                    updateIndex(group, Collections.emptySet());
-                    group.unload();
-                }
-            }
-        }
+    private void retryLoad(Bucket bucket, Throwable failure) {
+        LOG.warn("Failed loading consumer groups for {}, retrying.", bucket.key, failure);
+        bucket.loadRetry =
+                scheduleTimeout(
+                        bucket,
+                        RETRY_DELAY_MS,
+                        timer -> {
+                            if (bucket.loadRetry == timer) {
+                                bucket.loadRetry = null;
+                                load(bucket);
+                            }
+                        });
     }
 
     private void persist(Bucket bucket, ConsumerGroup group) {
-        if (group.writePending) {
+        if (!group.currentWrite.isDone()) {
             // All mutations before the next snapshot share its durability future.
+            if (group.pendingWrite == null) {
+                group.pendingWrite = new CompletableFuture<>();
+            }
             return;
         }
         if (group.writeRetry != null) {
             group.writeRetry.cancel();
             group.writeRetry = null;
         }
-        CompletableFuture<ConsumerGroupMetadataRecord> snapshot;
-        if (group.writes.isDone()) {
-            snapshot =
-                    CompletableFuture.completedFuture(
-                            group.snapshot(ASSIGNOR.name(), clock.milliseconds()));
-        } else {
-            // A complete snapshot supersedes a failed write, but must never overtake it.
-            group.writePending = true;
-            snapshot =
-                    group.writes.handleAsync(
-                            (ignored, failure) -> {
-                                synchronized (group.lock) {
-                                    group.writePending = false;
-                                    ensureCurrent(bucket);
-                                    return group.snapshot(ASSIGNOR.name(), clock.milliseconds());
-                                }
-                            },
-                            ioExecutor);
-        }
-        CompletableFuture<Void> write =
-                snapshot.thenComposeAsync(
-                        record -> {
-                            ensureCurrent(bucket);
-                            return bucket.leader.persistGroupMetadata(record);
-                        },
-                        ioExecutor);
-        group.writes = write;
-        write.whenComplete(
-                (ignored, failure) -> {
-                    synchronized (group.lock) {
-                        if (!isCurrent(bucket) || group.writes != write) {
-                            return;
-                        }
-                        if (failure != null) {
-                            LOG.warn(
-                                    "Failed persisting consumer group {}, retrying.",
-                                    group.id,
-                                    failure);
-                            retryWrite(bucket, group);
-                        } else {
-                            if (group.recoveryWrite != null) {
-                                group.recoveryWrite.complete(null);
-                                group.recoveryWrite = null;
-                            }
-                            if (group.members.isEmpty()) {
-                                scheduleEmptyCheck(bucket, group);
-                            }
-                        }
-                    }
-                });
+        startWrite(bucket, group, new CompletableFuture<>());
     }
 
-    private void retryWrite(Bucket bucket, ConsumerGroup group) {
-        group.writeRetry =
-                new ConsumerGroupTimeout(
-                        RETRY_DELAY_MS,
-                        timer -> {
-                            synchronized (group.lock) {
-                                if (isCurrent(bucket) && group.writeRetry == timer) {
+    private void startWrite(Bucket bucket, ConsumerGroup group, CompletableFuture<Void> write) {
+        ConsumerGroupMetadataRecord record = group.snapshot(ASSIGNOR.name(), clock.milliseconds());
+        group.currentWrite = write;
+        runIo(
+                bucket,
+                leader -> leader.persistGroupMetadata(record),
+                (ignored, failure) -> finishWrite(bucket, group, failure));
+    }
+
+    private void finishWrite(Bucket bucket, ConsumerGroup group, @Nullable Throwable failure) {
+        FutureUtils.doForward(null, failure, group.currentWrite);
+        if (group.pendingWrite != null) {
+            // A complete snapshot supersedes even a failed write, but must never overtake it.
+            CompletableFuture<Void> next = group.pendingWrite;
+            group.pendingWrite = null;
+            startWrite(bucket, group, next);
+        } else if (failure != null) {
+            LOG.warn("Failed persisting consumer group {}, retrying.", group.id, failure);
+            group.writeRetry =
+                    scheduleTimeout(
+                            bucket,
+                            RETRY_DELAY_MS,
+                            timer -> {
+                                if (group.writeRetry == timer) {
                                     persist(bucket, group);
                                 }
-                            }
-                        });
-        schedule.accept(group.writeRetry);
+                            });
+        } else {
+            if (group.recoveryWrite != null) {
+                group.recoveryWrite.complete(null);
+                group.recoveryWrite = null;
+            }
+            if (group.members.isEmpty()) {
+                scheduleEmptyCheck(bucket, group);
+            }
+        }
     }
 
     private void scheduleEmptyCheck(Bucket bucket, ConsumerGroup group) {
         if (config.retentionMs > 0) {
             group.emptyTimer =
-                    new ConsumerGroupTimeout(
+                    scheduleTimeout(
+                            bucket,
                             config.retentionMs,
-                            timer ->
-                                    ioExecutor.execute(
-                                            () -> checkEmptyGroup(bucket, group, timer)));
-            schedule.accept(group.emptyTimer);
+                            timer -> {
+                                if (group.emptyTimer == timer) {
+                                    checkEmptyGroup(bucket, group, timer);
+                                }
+                            });
         }
     }
 
     private void checkEmptyGroup(Bucket bucket, ConsumerGroup group, ConsumerGroupTimeout timer) {
-        if (!isCurrent(bucket)) {
-            return;
-        }
         // An offset commit may have renewed the row since the last managed heartbeat.
         // Only discard the epoch after the KV store has actually expired the row.
-        boolean present = true;
-        try {
-            present = bucket.leader.hasGroupMetadata(group.id);
-        } catch (Exception failure) {
-            LOG.warn("Could not check retention for consumer group {}.", group.id, failure);
-        }
-        synchronized (group.lock) {
-            if (!isCurrent(bucket) || group.emptyTimer != timer) {
-                return;
-            }
-            if (present) {
-                scheduleEmptyCheck(bucket, group);
-            } else if (bucket.groups.remove(group.id.getGroupId(), group)) {
-                group.unload();
-            }
-        }
+        GroupId id = group.id;
+        runIo(
+                bucket,
+                leader -> CompletableFuture.completedFuture(leader.hasGroupMetadata(id)),
+                (present, failure) -> {
+                    if (group.emptyTimer != timer) {
+                        return;
+                    }
+                    if (failure != null) {
+                        LOG.warn("Could not check retention for consumer group {}.", id, failure);
+                    }
+                    if (failure != null || present) {
+                        scheduleEmptyCheck(bucket, group);
+                    } else if (bucket.groups.remove(id.getGroupId(), group)) {
+                        group.unload();
+                    }
+                });
     }
 
     private CompletableFuture<ConsumerGroupHeartbeatResponse> afterWrite(
@@ -759,37 +688,31 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             ConsumerGroup group,
             @Nullable ConsumerGroupMember member,
             ConsumerGroupHeartbeatResponse response) {
-        return group.writes.handle(
+        CompletableFuture<Void> durable =
+                group.pendingWrite == null ? group.currentWrite : group.pendingWrite;
+        return durable.handle(
                 (ignored, failure) -> {
-                    synchronized (group.lock) {
-                        if (!isCurrent(bucket)) {
-                            return errorResponse(notOwner(bucket.key));
-                        }
-                        if (failure != null) {
-                            return errorResponse(failure);
-                        }
-                        // A delayed ISR acknowledgement can arrive after eviction and rejoin.
-                        if (member != null && group.members.get(member.id) != member) {
-                            return errorResponse(
-                                    new UnknownMemberIdException("Member has left " + group.id));
-                        }
-                        if (member != null && member.memberEpoch != response.getMemberEpoch()) {
-                            return errorResponse(
-                                    new FencedMemberEpochException("Member epoch has advanced."));
-                        }
-                        return response;
+                    if (!isCurrent(bucket)) {
+                        return errorResponse(notOwner(bucket.key));
                     }
+                    if (failure != null) {
+                        return errorResponse(failure);
+                    }
+                    // A delayed ISR acknowledgement can arrive after eviction and rejoin.
+                    if (member != null && group.members.get(member.id) != member) {
+                        return errorResponse(
+                                new UnknownMemberIdException("Member has left " + group.id));
+                    }
+                    if (member != null && member.memberEpoch != response.getMemberEpoch()) {
+                        return errorResponse(
+                                new FencedMemberEpochException("Member epoch has advanced."));
+                    }
+                    return response;
                 });
     }
 
     private boolean isCurrent(Bucket bucket) {
-        return !closed && buckets.get(bucket.key) == bucket && bucket.leader.isCurrent();
-    }
-
-    private void ensureCurrent(Bucket bucket) {
-        if (!isCurrent(bucket)) {
-            throw notOwner(bucket.key);
-        }
+        return !closed.get() && !bucket.unloaded && bucket.leader.isCurrent();
     }
 
     private long monotonicMs() {
@@ -808,8 +731,8 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         return new NotConsumerGroupOwnerException("Lost ownership of " + key);
     }
 
-    private static UnknownMemberIdException unknownMember(ConsumerGroupHeartbeatRequest request) {
-        return new UnknownMemberIdException("Unknown member " + request.getMemberId());
+    private static UnknownMemberIdException unknownMember(Heartbeat request) {
+        return new UnknownMemberIdException("Unknown member " + request.memberId);
     }
 
     private static ConsumerGroupHeartbeatResponse errorResponse(Throwable failure) {
@@ -819,16 +742,72 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                 .setErrorMessage(error.messageWithFallback());
     }
 
-    private static final class Bucket {
+    private static final class Heartbeat {
+        final GroupId groupId;
+        final String memberId;
+        final int memberEpoch;
+        final String clientHost;
+        @Nullable final String clientId;
+        @Nullable final String instanceId;
+        @Nullable final Integer rebalanceTimeoutMs;
+        @Nullable final Long boundTableId;
+        @Nullable final Set<TablePath> subscriptions;
+        @Nullable final Set<TableBucket> ownedBuckets;
+
+        Heartbeat(GroupId groupId, ConsumerGroupHeartbeatRequest request, String clientHost) {
+            this.groupId = groupId;
+            this.clientHost = clientHost;
+            memberId = request.getMemberId();
+            memberEpoch = request.getMemberEpoch();
+            clientId = request.hasClientId() ? request.getClientId() : null;
+            // Reserved for static membership. It must not affect dynamic member identity.
+            instanceId = request.hasInstanceId() ? request.getInstanceId() : null;
+            rebalanceTimeoutMs =
+                    request.hasRebalanceTimeoutMs() ? request.getRebalanceTimeoutMs() : null;
+            boundTableId = request.hasBoundTableId() ? request.getBoundTableId() : null;
+            subscriptions =
+                    hasSubscriptions(request)
+                            ? Collections.unmodifiableSet(
+                                    ConsumerGroupMember.subscriptions(
+                                            request.getSubscribedTablesList()))
+                            : null;
+            ownedBuckets =
+                    hasOwnedBuckets(request)
+                            ? Collections.unmodifiableSet(
+                                    ConsumerGroupBuckets.decode(request.getOwnedBucketsList()))
+                            : null;
+        }
+    }
+
+    static final class Bucket {
         final TableBucket key;
         final ConsumerGroupMetadataStore.Leader leader;
-        final Map<String, ConsumerGroup> groups = new ConcurrentHashMap<>();
-        volatile boolean ready;
+        final Map<String, ConsumerGroup> groups = new HashMap<>();
+        boolean ready;
+        // The I/O executor checks this fence before starting queued work.
+        volatile boolean unloaded;
         @Nullable ConsumerGroupTimeout loadRetry;
 
         Bucket(TableBucket key, ConsumerGroupMetadataStore.Leader leader) {
             this.key = key;
             this.leader = leader;
+        }
+
+        void unload() {
+            unloaded = true;
+            if (loadRetry != null) {
+                loadRetry.cancel();
+            }
+            for (ConsumerGroup group : groups.values()) {
+                group.unload();
+                // The store's acknowledgement may never arrive after leadership loss.
+                if (!group.currentWrite.isDone()) {
+                    group.currentWrite.completeExceptionally(notOwner(key));
+                }
+                if (group.pendingWrite != null) {
+                    group.pendingWrite.completeExceptionally(notOwner(key));
+                }
+            }
         }
     }
 }

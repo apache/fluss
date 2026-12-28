@@ -46,6 +46,29 @@ class UniformServerBucketAssignorTest {
     private final ServerBucketAssignor assignor = new UniformServerBucketAssignor();
 
     @Test
+    void testHomogeneousInitialAssignmentSpreadsEachTableAcrossMembers() {
+        Map<Long, Set<TableBucket>> tables = new HashMap<>();
+        tables.put(1L, buckets(1, 4));
+        tables.put(2L, buckets(2, 4));
+        Map<String, Set<Long>> subscriptions = new HashMap<>();
+        subscriptions.put("a", ids(1L, 2L));
+        subscriptions.put("b", ids(1L, 2L));
+
+        Map<String, Set<TableBucket>> result =
+                assignor.assign(
+                        new GroupSpec(subscriptions, Collections.emptyMap()),
+                        new ClusterTopologySnapshot(tables));
+
+        assertExactCoverage(result, tables);
+        assertThat(result).containsOnlyKeys("a", "b");
+        for (Set<TableBucket> assigned : result.values()) {
+            assertThat(assigned)
+                    .extracting(TableBucket::getTableId)
+                    .containsExactlyInAnyOrder(1L, 1L, 2L, 2L);
+        }
+    }
+
+    @Test
     void testHomogeneousQuotasAndStickinessOnScaleUp() {
         assertThat(assignor.name()).isEqualTo("uniform");
         Map<Long, Set<TableBucket>> tables = new HashMap<>();

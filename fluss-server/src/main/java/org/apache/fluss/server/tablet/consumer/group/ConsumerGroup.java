@@ -41,24 +41,21 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
- * One managed group's membership and ownership. The coordinator holds this group's lock for
- * mutations and snapshots. A target describes intent, while only an acknowledgment or eviction
- * frees ownership.
+ * One managed group's membership and ownership, confined to its offsets bucket's event thread. A
+ * target describes intent, while only an acknowledgment or eviction frees ownership.
  */
 final class ConsumerGroup {
-    final Object lock = new Object();
     final GroupId id;
     final Map<String, ConsumerGroupMember> members = new HashMap<>();
     final Map<TableBucket, String> currentBucketOwner = new HashMap<>();
     // Keep old generations until revocation completes, even after the path leaves the cache.
     final Map<Long, TablePath> paths = new HashMap<>();
-    Set<TablePath> subscriptions = Collections.emptySet();
     int groupEpoch;
     int targetAssignmentEpoch;
     long groupStateTimestamp;
     ConsumerGroupState state = ConsumerGroupState.DEAD;
-    CompletableFuture<Void> writes = CompletableFuture.completedFuture(null);
-    boolean writePending;
+    CompletableFuture<Void> currentWrite = CompletableFuture.completedFuture(null);
+    @Nullable CompletableFuture<Void> pendingWrite;
     @Nullable CompletableFuture<Void> recoveryWrite;
     @Nullable ConsumerGroupTimeout writeRetry;
     @Nullable ConsumerGroupTimeout emptyTimer;

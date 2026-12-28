@@ -86,6 +86,7 @@ public final class UniformServerBucketAssignor implements ServerBucketAssignor {
         int extra = total % members.size();
         // Give the larger quotas to members that can fill them without a transfer.
         members.sort(Comparator.comparingInt((String id) -> result.get(id).size()).reversed());
+        Queue<Integer> underQuota = new ArrayDeque<>();
         for (int i = 0; i < members.size(); i++) {
             Set<TableBucket> retained = result.get(members.get(i));
             int quota = base + (i < extra ? 1 : 0);
@@ -94,13 +95,17 @@ public final class UniformServerBucketAssignor implements ServerBucketAssignor {
                 unowned.add(iterator.next());
                 iterator.remove();
             }
+            if (retained.size() < quota) {
+                underQuota.add(i);
+            }
         }
-        Iterator<TableBucket> free = unowned.iterator();
-        for (int i = 0; i < members.size(); i++) {
+        // Free buckets are grouped by table. Rotate only members that still have capacity.
+        for (TableBucket bucket : unowned) {
+            Integer i = underQuota.remove();
             Set<TableBucket> assigned = result.get(members.get(i));
-            int quota = base + (i < extra ? 1 : 0);
-            while (assigned.size() < quota) {
-                assigned.add(free.next());
+            assigned.add(bucket);
+            if (assigned.size() < base + (i < extra ? 1 : 0)) {
+                underQuota.add(i);
             }
         }
     }

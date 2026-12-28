@@ -248,25 +248,6 @@ class ConsumerGroupHeartbeatITCase {
         for (int bucket : buckets(acquired)) {
             assertThat(epochs).containsEntry(bucket, 3);
         }
-
-        // A recovered subscription must also pick up subsequent metadata updates without a rejoin.
-        long addedPartition =
-                createPartition(
-                        cluster,
-                        PARTITIONED_SOURCE,
-                        new PartitionSpec(Collections.singletonMap("b", "south")),
-                        false);
-        retry(
-                WAIT_TIMEOUT,
-                () -> assertThat(readGroup(replica, PARTITION_GROUP).getGroupEpoch()).isEqualTo(3));
-        for (String member : new String[] {first, second}) {
-            ConsumerGroupHeartbeatResponse expanded =
-                    heartbeat(recovered, request(PARTITION_GROUP, member, 2));
-            assertThat(expanded.getMemberEpoch()).isEqualTo(3);
-            assertThat(expanded.getAssignment().getTableAt(0).getPartitionsList())
-                    .extracting(PbAssignedPartitionBuckets::getPartitionId)
-                    .containsExactlyInAnyOrder(partitionId, addedPartition);
-        }
     }
 
     private static void verifyPartitionHandoff(

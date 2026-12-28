@@ -154,7 +154,7 @@ final class ConsumerGroupMember {
         return assignmentEpoch.get(bucket);
     }
 
-    /** Read-only view for use while holding the group lock. */
+    /** Read-only view for use on the owning shard. */
     Map<TableBucket, Integer> assignmentEpochs() {
         return Collections.unmodifiableMap(assignmentEpoch);
     }
