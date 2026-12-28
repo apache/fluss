@@ -465,6 +465,7 @@ class RocksDBResourceContainerTest {
     void testDefaultMaxBackgroundJobs() throws Exception {
         try (RocksDBResourceContainer container = new RocksDBResourceContainer()) {
             assertThat(container.getDbOptions().maxBackgroundJobs())
+                    .isBetween(2, 16)
                     .isEqualTo(
                             resolveMaxBackgroundJobs(
                                     -1, Runtime.getRuntime().availableProcessors()));
@@ -480,6 +481,15 @@ class RocksDBResourceContainerTest {
     @ParameterizedTest
     @ValueSource(ints = {0, -2})
     void testInvalidMaxBackgroundJobs(int configuredThreads) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_MAX_BACKGROUND_THREADS, configuredThreads);
+
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("kv.rocksdb.thread.num");
+        assertThatThrownBy(() -> new RocksDBResourceContainer(conf, null))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("kv.rocksdb.thread.num");
         assertThatThrownBy(() -> resolveMaxBackgroundJobs(configuredThreads, 8))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("kv.rocksdb.thread.num");
