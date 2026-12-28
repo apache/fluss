@@ -234,8 +234,7 @@ final class VariantCasts {
                             : floatValue;
                 case DECIMAL:
                     return canCastNumber(source)
-                            ? Decimal.fromBigDecimal(
-                                    numeric(value), getPrecision(target), getScale(target))
+                            ? decimal(numeric(value), getPrecision(target), getScale(target))
                             : null;
                 case BYTES:
                     return value instanceof byte[]
@@ -291,6 +290,18 @@ final class VariantCasts {
             return (Boolean) value ? BigDecimal.ONE : BigDecimal.ZERO;
         }
         return new BigDecimal(value.toString().trim());
+    }
+
+    @Nullable
+    private static Decimal decimal(BigDecimal value, int precision, int scale) {
+        // Check the resulting digits before rescaling expands an extreme exponent such as
+        // 1e99999999. Use long arithmetic because BigDecimal scales may span the entire int range.
+        long scaledPrecision = (long) value.precision() - value.scale() + scale;
+        if (value.signum() == 0 || scaledPrecision < 0) {
+            // Values below a tenth of the target unit round to zero.
+            return Decimal.zero(precision, scale);
+        }
+        return scaledPrecision > precision ? null : Decimal.fromBigDecimal(value, precision, scale);
     }
 
     private static String stringValue(Object value, DataTypeRoot source) {
