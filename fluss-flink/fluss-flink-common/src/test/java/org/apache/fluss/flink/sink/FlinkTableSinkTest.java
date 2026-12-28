@@ -152,7 +152,7 @@ class FlinkTableSinkTest {
                                     copy.getSinkRuntimeProvider(
                                             new SinkRuntimeProviderContext(false, split)))
                     .isInstanceOf(ValidationException.class)
-                    .hasMessageContaining("sequence group");
+                    .hasMessageContaining("sequence group 'g' (ordered by [major, minor])");
         }
         copy.getSinkRuntimeProvider(
                 new SinkRuntimeProviderContext(false, new int[][] {{0}, {1}, {2}, {3}}));
@@ -161,8 +161,10 @@ class FlinkTableSinkTest {
 
     private static FlinkTableSink createCompositeSequenceGroupSink() {
         Schema.SequenceGroup group =
-                new Schema.SequenceGroup(
-                        Arrays.asList("major", "minor"), Collections.singletonList("value"));
+                Schema.SequenceGroup.builder("g")
+                        .sequenceBy("major", "minor")
+                        .columns("value")
+                        .build();
         return createPkTableSink(false, false, null, new Configuration(), group);
     }
 

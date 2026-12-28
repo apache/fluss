@@ -89,12 +89,16 @@ status of an order while leaving a newer shipping status intact.
 
 ### Defining a Sequence Group
 
-Sequence groups are declared on the table schema at creation time:
+Declare each sequence group at table creation with a name unique within the table. Names may contain
+ASCII letters, digits, and underscores, but cannot start with an underscore or contain consecutive
+underscores. In Java, start with `Schema.SequenceGroup.builder(name)` and pass the built group to
+`Schema.Builder.sequenceGroup(...)`.
 
 | Flink SQL Option | Type | Default | Java API | Description |
 | --- | --- | --- | --- | --- |
-| `fields.<sequence-columns>.sequence-group` | String | (None) | `Schema.Builder.sequenceGroup(seqCols, protectedCols)` | Declares a sequence group. List sequence columns in comparison order in the key and protected columns in the value, separated by commas. |
-| `fields.<sequence-columns>.sequence-group.remove-record-on-delete` | Boolean | `false` | `Schema.Builder.sequenceGroup(seqCols, protectedCols, true)` | When `true`, an accepted conditional delete on this group physically removes the entire row instead of clearing only this group's protected columns. Requires a matching `fields.<sequence-columns>.sequence-group` option. |
+| `sequence-group.<name>.sequence-by` | String | Required | `sequenceBy(...)` | Comma-separated sequence columns in comparison order. |
+| `sequence-group.<name>.columns` | String | Required | `columns(...)` | Comma-separated columns protected by this group. |
+| `sequence-group.<name>.remove-record-on-delete` | Boolean | `false` | `removeRecordOnDelete(true)` | When `true`, an accepted conditional delete on this group physically removes the entire row instead of clearing only this group's protected columns. |
 
 In this example, `pay_time` protects `pay_status`, and `ship_time` protects `ship_status`:
 
@@ -110,8 +114,10 @@ CREATE TABLE orders (
     ship_time   BIGINT,
     PRIMARY KEY (order_id) NOT ENFORCED
 ) WITH (
-    'fields.pay_time.sequence-group'  = 'pay_status',
-    'fields.ship_time.sequence-group' = 'ship_status'
+    'sequence-group.payment.sequence-by' = 'pay_time',
+    'sequence-group.payment.columns' = 'pay_status',
+    'sequence-group.shipping.sequence-by' = 'ship_time',
+    'sequence-group.shipping.columns' = 'ship_status'
 );
 ```
 
@@ -129,8 +135,10 @@ Schema schema = Schema.newBuilder()
         .column("ship_status", DataTypes.STRING())
         .column("ship_time", DataTypes.BIGINT())
         .primaryKey("order_id")
-        .sequenceGroup("pay_time", "pay_status")
-        .sequenceGroup("ship_time", "ship_status")
+        .sequenceGroup(Schema.SequenceGroup.builder("payment")
+                .sequenceBy("pay_time").columns("pay_status").build())
+        .sequenceGroup(Schema.SequenceGroup.builder("shipping")
+                .sequenceBy("ship_time").columns("ship_status").build())
         .build();
 ```
 
@@ -176,7 +184,10 @@ CREATE TABLE T (
     epoch INT,
     ts    BIGINT,
     PRIMARY KEY (k) NOT ENFORCED
-) WITH ('fields.epoch,ts.sequence-group' = 'v');
+) WITH (
+    'sequence-group.events.sequence-by' = 'epoch,ts',
+    'sequence-group.events.columns' = 'v'
+);
 ```
 
 ### Update Behavior
@@ -209,7 +220,7 @@ When targeting sequence groups, `DELETE` compares sequence columns just like an 
   `CREATE TABLE` rejects `NOT NULL` protected columns when `table.delete.behavior` is `allow` (the default)
   and `remove-record-on-delete` is not enabled for the group.
   Make the column nullable, enable `remove-record-on-delete`, or set `table.delete.behavior` to `ignore` or `disable`.
-- **Whole-row removal**: Set `'fields.<sequence-columns>.sequence-group.remove-record-on-delete' = 'true'` on a
+- **Whole-row removal**: Set `'sequence-group.<name>.remove-record-on-delete' = 'true'` on a
   declared group to physically remove the entire row whenever that group accepts a delete, even if another group
   rejects it. Physical deletion leaves no tombstone or stored sequence, so a later out-of-order write can recreate
   the row.
@@ -231,9 +242,11 @@ CREATE TABLE orders (
     pay_time     BIGINT,
     PRIMARY KEY (order_id) NOT ENFORCED
 ) WITH (
-    'fields.order_ts.sequence-group' = 'order_status',
-    'fields.order_ts.sequence-group.remove-record-on-delete' = 'true',
-    'fields.pay_time.sequence-group' = 'pay_status'
+    'sequence-group.orders.sequence-by' = 'order_ts',
+    'sequence-group.orders.columns' = 'order_status',
+    'sequence-group.orders.remove-record-on-delete' = 'true',
+    'sequence-group.payment.sequence-by' = 'pay_time',
+    'sequence-group.payment.columns' = 'pay_status'
 );
 ```
 
@@ -248,11 +261,13 @@ Schema schema = Schema.newBuilder()
         .column("pay_status", DataTypes.STRING())
         .column("pay_time", DataTypes.BIGINT())
         .primaryKey("order_id")
-        .sequenceGroup(
-                Collections.singletonList("order_ts"),
-                Collections.singletonList("order_status"),
-                true)
-        .sequenceGroup("pay_time", "pay_status")
+        .sequenceGroup(Schema.SequenceGroup.builder("orders")
+                .sequenceBy("order_ts")
+                .columns("order_status")
+                .removeRecordOnDelete(true)
+                .build())
+        .sequenceGroup(Schema.SequenceGroup.builder("payment")
+                .sequenceBy("pay_time").columns("pay_status").build())
         .build();
 ```
 
@@ -276,7 +291,7 @@ INSERT INTO orders (order_id, pay_status, pay_time) VALUES (1, 'paid', 200);
 
 To lower an erroneously high sequence, you must first remove the stored sequence. By default, `DELETE`
 retains it. If the table allows deletes and a group that accepts the delete was defined with
-`'fields.<sequence-columns>.sequence-group.remove-record-on-delete' = 'true'`, the delete removes the
+`'sequence-group.<name>.remove-record-on-delete' = 'true'`, the delete removes the
 entire row. Save the full row before deleting it, then reinsert all columns with the corrected sequence.
 Coordinate with other writers because the delete and insert are separate operations.
 
@@ -286,8 +301,7 @@ Only the [Default Merge Engine](../merge-engines/default.md) supports sequence g
 partial-column writes. Fluss rejects sequence groups on Log Tables and on Primary Key Tables that use
 `first_row`, `versioned`, or `aggregation`.
 
-In the Java API, use `Schema.Builder.sequenceGroup(...)`. Fluss rejects raw
-`fields.<sequence-columns>.sequence-group` and `fields.<sequence-columns>.sequence-group.remove-record-on-delete`
+In the Java API, Fluss rejects raw `sequence-group.<name>.*`
 custom properties. Sequence groups cannot be added, changed, or removed with `ALTER TABLE SET` or
 `ALTER TABLE RESET`. BulkLoad is not supported for tables with sequence groups. A partial update
 must target all sequence and protected columns of each group or none of them.
@@ -305,6 +319,7 @@ load a table if any of these column names contain commas or have leading or trai
 
 A table is rejected at creation when:
 
+- a sequence group name is invalid or duplicated within the table;
 - a sequence or protected column doesn't exist in the schema;
 - a sequence column isn't a comparable scalar. Supported types are `BOOLEAN`,
   `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `CHAR`, `STRING`, `BINARY`, `BYTES`,

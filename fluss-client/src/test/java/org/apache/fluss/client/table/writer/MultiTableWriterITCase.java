@@ -297,11 +297,17 @@ class MultiTableWriterITCase extends ClientToServerITCaseBase {
                         .column("ts2", DataTypes.INT())
                         .column("v2", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup("ts", "v")
                         .sequenceGroup(
-                                Collections.singletonList("ts2"),
-                                Collections.singletonList("v2"),
-                                true)
+                                Schema.SequenceGroup.builder("first")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("second")
+                                        .sequenceBy("ts2")
+                                        .columns("v2")
+                                        .removeRecordOnDelete(true)
+                                        .build())
                         .build();
         TableDescriptor descriptor =
                 TableDescriptor.builder().schema(schema).distributedBy(1).build();

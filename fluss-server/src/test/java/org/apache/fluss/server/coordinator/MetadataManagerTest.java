@@ -122,7 +122,7 @@ class MetadataManagerTest {
 
     @Test
     void testAlterUnrelatedPropertyWithLegacySequenceGroupOption() {
-        String legacyKey = "fields.id.sequence-group";
+        String legacyKey = "sequence-group.g.columns";
         // Simulate metadata persisted before the option was reserved.
         TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "legacy_options");
         TableDescriptor legacy =

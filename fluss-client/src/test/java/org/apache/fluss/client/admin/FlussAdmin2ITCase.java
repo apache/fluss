@@ -93,25 +93,36 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRejectRawSequenceGroupOptions() throws Exception {
-        String key = "fields.ts.sequence-group";
+        String key = "sequence-group.g.sequence-by";
         TablePath path = tableNames.tablePath("test_db", "raw_groups");
         createTable(path, DATA1_TABLE_DESCRIPTOR_PK, false);
         TableDescriptor raw =
-                TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK).customProperty(key, "v").build();
+                TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK)
+                        .customProperty(key, "ts")
+                        .build();
         TablePath other = tableNames.tablePath("test_db", "raw_create");
         assertThatThrownBy(() -> admin.createTable(other, raw, false).get())
                 .cause()
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining(key);
-        for (TableChange change :
-                Arrays.asList(TableChange.set(key, "v"), TableChange.reset(key))) {
-            assertThatThrownBy(
-                            () ->
-                                    admin.alterTable(path, Collections.singletonList(change), false)
-                                            .get())
-                    .cause()
-                    .isInstanceOf(InvalidAlterTableException.class)
-                    .hasMessageContaining(key);
+        for (String option :
+                Arrays.asList(
+                        key,
+                        "sequence-group.g.columns",
+                        "sequence-group.g.remove-record-on-delete")) {
+            for (TableChange change :
+                    Arrays.asList(TableChange.set(option, "v"), TableChange.reset(option))) {
+                assertThatThrownBy(
+                                () ->
+                                        admin.alterTable(
+                                                        path,
+                                                        Collections.singletonList(change),
+                                                        false)
+                                                .get())
+                        .cause()
+                        .isInstanceOf(InvalidAlterTableException.class)
+                        .hasMessageContaining(option);
+            }
         }
     }
 

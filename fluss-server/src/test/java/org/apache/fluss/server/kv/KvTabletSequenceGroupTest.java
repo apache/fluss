@@ -93,8 +93,17 @@ class KvTabletSequenceGroupTest {
                     .column("ship", DataTypes.INT())
                     .column("ship_seq", DataTypes.INT())
                     .primaryKey("id")
-                    .sequenceGroup("pay_seq", "pay")
-                    .sequenceGroup(Arrays.asList("ship_seq"), Arrays.asList("ship"), true)
+                    .sequenceGroup(
+                            Schema.SequenceGroup.builder("payment")
+                                    .sequenceBy("pay_seq")
+                                    .columns("pay")
+                                    .build())
+                    .sequenceGroup(
+                            Schema.SequenceGroup.builder("shipping")
+                                    .sequenceBy("ship_seq")
+                                    .columns("ship")
+                                    .removeRecordOnDelete(true)
+                                    .build())
                     .build();
 
     private final ManualClock clock = new ManualClock(1000L);
@@ -127,7 +136,11 @@ class KvTabletSequenceGroupTest {
                         .column("uid", DataTypes.INT())
                         .primaryKey("id")
                         .enableAutoIncrement("uid")
-                        .sequenceGroup("ts", "v")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
                         .build();
         initTablet(schema, Collections.emptyMap());
         RowType type = schema.getRowType();

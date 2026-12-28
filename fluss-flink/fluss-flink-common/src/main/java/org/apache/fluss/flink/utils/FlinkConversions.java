@@ -816,12 +816,12 @@ public class FlinkConversions {
     }
 
     /**
-     * Parses the sequence groups declared in the table options. The key lists the sequence columns
-     * ordering the group and the value lists the columns it protects:
+     * Parses named sequence groups in group name order. Each group requires a comparison key and a
+     * list of protected columns:
      *
      * <pre>
-     * 'fields.g1.sequence-group' = 'a,b'
-     * 'fields.g2,g3.sequence-group' = 'c'
+     * 'sequence-group.payment.sequence-by' = 'epoch,ts',
+     * 'sequence-group.payment.columns' = 'amount,status'
      * </pre>
      */
     public static List<Schema.SequenceGroup> parseSequenceGroups(Map<String, String> options) {

@@ -17,14 +17,15 @@
 
 package org.apache.fluss.metadata;
 
+import org.apache.fluss.metadata.Schema.SequenceGroup;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
 
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static java.util.Arrays.asList;
-import static java.util.Collections.emptyList;
-import static java.util.Collections.singletonList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -32,7 +33,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 class SchemaSequenceGroupTest {
     @Test
     void testProtectedColumnNullability() {
-        assertInvalid(requiredValue(DataTypes.INT()), "'v'");
+        assertInvalid(requiredValue(DataTypes.INT()), "group 'payment'");
         assertThat(requiredValue(DataTypes.INT().copy(false)).build().getSequenceGroups())
                 .hasSize(1);
     }
@@ -40,56 +41,119 @@ class SchemaSequenceGroupTest {
     private static Schema.Builder requiredValue(DataType ts) {
         return schema().column("ts", ts)
                 .column("v", DataTypes.INT().copy(false))
-                .sequenceGroup(asList("g", "ts"), singletonList("v"));
+                .sequenceGroup(
+                        SequenceGroup.builder("payment")
+                                .sequenceBy("g", "ts")
+                                .columns("v")
+                                .build());
+    }
+
+    private static SequenceGroup group(String name, String sequence, String column) {
+        return SequenceGroup.builder(name).sequenceBy(sequence).columns(column).build();
+    }
+
+    @Test
+    void testGroupNames() {
+        assertThatThrownBy(() -> SequenceGroup.builder(null))
+                .isInstanceOf(NullPointerException.class);
+        for (String name : asList("", "_g", "g__1", "g.1", "g-1", "g 1")) {
+            assertThatThrownBy(() -> group(name, "g", "a"))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("Invalid sequence group name");
+        }
+        assertInvalid(
+                schema().column("ts", DataTypes.INT())
+                        .sequenceGroup(group("g_1", "g", "a"))
+                        .sequenceGroup(group("g_1", "ts", "b")),
+                "Duplicate sequence group name 'g_1'.");
+    }
+
+    @Test
+    void testGroupValueSemantics() {
+        List<String> sequence = asList("g");
+        String[] columns = {"a"};
+        SequenceGroup.Builder builder =
+                SequenceGroup.builder("G_1").sequenceBy(sequence).columns(columns);
+        sequence.set(0, "changed");
+        columns[0] = "changed";
+        SequenceGroup group = builder.build();
+        assertThat(group)
+                .isEqualTo(group("G_1", "g", "a"))
+                .hasSameHashCodeAs(group("G_1", "g", "a"))
+                .isNotEqualTo(group("G_2", "g", "a"));
+        assertThat(group.toString()).contains("G_1");
+        assertThatThrownBy(() -> group.getSequenceColumnNames().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
+        assertThatThrownBy(() -> group.getProtectedColumnNames().clear())
+                .isInstanceOf(UnsupportedOperationException.class);
     }
 
     @Test
     void testInvalidSequenceGroupDeclarations() {
-        assertThatThrownBy(() -> columns().sequenceGroup("g", "a").build())
+        SequenceGroup valid = group("first", "g", "a");
+        assertThatThrownBy(() -> columns().sequenceGroup(valid).build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("primary-key table");
-        assertInvalid(schema().sequenceGroup("missing", "a"), "'missing'");
-        assertInvalid(schema().sequenceGroup("g", "missing"), "'missing'");
-        assertInvalid(schema().sequenceGroup("k", "a"), "primary key");
-        assertInvalid(schema().sequenceGroup("g", "k"), "primary key");
-        assertInvalid(schema().enableAutoIncrement("g").sequenceGroup("g", "a"), "auto increment");
-        assertInvalid(schema().enableAutoIncrement("a").sequenceGroup("g", "a"), "auto increment");
+        assertInvalid(schema().sequenceGroup(group("first", "missing", "a")), "'missing'");
+        assertInvalid(schema().sequenceGroup(group("first", "g", "missing")), "'missing'");
+        assertInvalid(schema().sequenceGroup(group("first", "k", "a")), "primary key");
+        assertInvalid(schema().sequenceGroup(group("first", "g", "k")), "primary key");
+        assertInvalid(schema().enableAutoIncrement("g").sequenceGroup(valid), "auto increment");
+        assertInvalid(schema().enableAutoIncrement("a").sequenceGroup(valid), "auto increment");
     }
 
     @Test
     void testEmptyGroups() {
-        assertThatThrownBy(() -> schema().sequenceGroup(emptyList(), singletonList("a")).build())
+        assertThatThrownBy(() -> SequenceGroup.builder("first").columns("a").build())
                 .isInstanceOf(IllegalArgumentException.class);
-        assertThatThrownBy(() -> schema().sequenceGroup("g").build())
+        assertThatThrownBy(() -> SequenceGroup.builder("first").sequenceBy("g").build())
                 .isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> group("first", null, "a"))
+                .isInstanceOf(NullPointerException.class);
+        assertThatThrownBy(() -> group("first", "g", null))
+                .isInstanceOf(NullPointerException.class);
     }
 
     @Test
     void testDuplicateSequenceColumns() {
-        assertThatThrownBy(() -> new Schema.SequenceGroup(asList("g", "g"), singletonList("a")))
+        assertThatThrownBy(
+                        () ->
+                                SequenceGroup.builder("first")
+                                        .sequenceBy("g", "g")
+                                        .columns("a")
+                                        .build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("'g'");
     }
 
     @Test
     void testDuplicateProtectedColumns() {
-        assertThatThrownBy(() -> new Schema.SequenceGroup(singletonList("g"), asList("a", "a")))
+        assertThatThrownBy(
+                        () ->
+                                SequenceGroup.builder("first")
+                                        .sequenceBy("g")
+                                        .columns("a", "a")
+                                        .build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("'a'");
     }
 
     @Test
     void testOverlappingSequenceAndProtectedColumns() {
-        assertThatThrownBy(() -> new Schema.SequenceGroup(singletonList("g"), singletonList("g")))
+        assertThatThrownBy(() -> group("first", "g", "g"))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("'g'");
     }
 
     @Test
     void testExclusiveColumnAssignmentAcrossGroups() {
-        assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("g", "b"), "'g'");
-        assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("b", "a"), "'a'");
-        assertInvalid(schema().sequenceGroup("g", "a").sequenceGroup("a", "b"), "'a'");
+        SequenceGroup first = group("first", "g", "a");
+        assertInvalid(
+                schema().sequenceGroup(first).sequenceGroup(group("second", "g", "b")), "'g'");
+        assertInvalid(
+                schema().sequenceGroup(first).sequenceGroup(group("second", "b", "a")), "'a'");
+        assertInvalid(
+                schema().sequenceGroup(first).sequenceGroup(group("second", "a", "b")), "'a'");
     }
 
     @Test
@@ -97,7 +161,11 @@ class SchemaSequenceGroupTest {
         for (DataType type : asList(DataTypes.ARRAY(DataTypes.INT()), DataTypes.VARIANT())) {
             assertInvalid(
                     schema().column("bad", type)
-                            .sequenceGroup(asList("g", "bad"), singletonList("a")),
+                            .sequenceGroup(
+                                    SequenceGroup.builder("first")
+                                            .sequenceBy("g", "bad")
+                                            .columns("a")
+                                            .build()),
                     "'bad'");
         }
     }

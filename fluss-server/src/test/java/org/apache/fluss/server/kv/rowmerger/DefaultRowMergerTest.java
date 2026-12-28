@@ -47,8 +47,6 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.math.BigDecimal;
 import java.util.Arrays;
 
-import static java.util.Arrays.asList;
-import static java.util.Collections.singletonList;
 import static org.apache.fluss.testutils.DataTestUtils.compactedRow;
 import static org.apache.fluss.testutils.DataTestUtils.indexedRow;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -156,7 +154,12 @@ class DefaultRowMergerTest {
                         .column("ts", integer.copy(false))
                         .column("v", integer)
                         .primaryKey("id")
-                        .sequenceGroup(asList("epoch", "ts"), singletonList("v"), remove)
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("epoch", "ts")
+                                        .columns("v")
+                                        .removeRecordOnDelete(remove)
+                                        .build())
                         .build();
         RowMerger merger =
                 new DefaultRowMerger(format, DeleteBehavior.ALLOW)
@@ -200,7 +203,12 @@ class DefaultRowMergerTest {
                         .column("a", DataTypes.INT().copy(false))
                         .column("b", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup(singletonList("ts"), asList("a", "b"), remove)
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("a", "b")
+                                        .removeRecordOnDelete(remove)
+                                        .build())
                         .build();
         BinaryValue stored = value(schema, 1, 100, 2, 3);
         DefaultRowMerger merger = new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
@@ -223,7 +231,11 @@ class DefaultRowMergerTest {
                     .fromSchema(SCHEMA)
                     .column("ts", DataTypes.INT())
                     .column("note", DataTypes.STRING())
-                    .sequenceGroup("ts", "name")
+                    .sequenceGroup(
+                            Schema.SequenceGroup.builder("g")
+                                    .sequenceBy("ts")
+                                    .columns("name")
+                                    .build())
                     .build();
 
     @Test
@@ -296,7 +308,11 @@ class DefaultRowMergerTest {
                         .column("minor", DataTypes.INT())
                         .column("major", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup(asList("major", "minor"), singletonList("v"))
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("major", "minor")
+                                        .columns("v")
+                                        .build())
                         .build();
         RowMerger merger =
                 new DefaultRowMerger(KvFormat.COMPACTED, DeleteBehavior.ALLOW)
@@ -365,7 +381,11 @@ class DefaultRowMergerTest {
                         .column("k", DataTypes.INT())
                         .column("a", DataTypes.STRING())
                         .column("g", sequenceType)
-                        .sequenceGroup("g", "a")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("first")
+                                        .sequenceBy("g")
+                                        .columns("a")
+                                        .build())
                         .primaryKey("k")
                         .build();
         RowMerger merger =

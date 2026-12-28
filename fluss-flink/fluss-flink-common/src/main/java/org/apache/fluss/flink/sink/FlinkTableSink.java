@@ -239,8 +239,8 @@ public class FlinkTableSink
                     if (incomplete != null) {
                         throw new ValidationException(
                                 String.format(
-                                        "The target write columns must cover the sequence group ordered by %s entirely or not at all.",
-                                        incomplete.getSequenceColumnNames()));
+                                        "The target write columns must cover the sequence group '%s' (ordered by %s) entirely or not at all.",
+                                        incomplete.getName(), incomplete.getSequenceColumnNames()));
                     }
                 }
             }

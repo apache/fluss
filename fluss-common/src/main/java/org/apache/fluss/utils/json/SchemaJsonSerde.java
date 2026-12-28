@@ -42,6 +42,7 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
     private static final String PRIMARY_KEY_NAME = "primary_key";
     private static final String AUTO_INCREMENT_COLUMN_NAME = "auto_increment_column";
     private static final String SEQUENCE_GROUPS_NAME = "sequence_groups";
+    private static final String SEQUENCE_GROUP_NAME = "name";
     private static final String REMOVE_RECORD_ON_DELETE = "remove_record_on_delete";
     private static final String SEQUENCE_COLUMN_NAMES = "sequence_column_names";
     private static final String PROTECTED_COLUMN_NAMES = "protected_column_names";
@@ -111,6 +112,7 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
             generator.writeArrayFieldStart(SEQUENCE_GROUPS_NAME);
             for (Schema.SequenceGroup group : sequenceGroups) {
                 generator.writeStartObject();
+                generator.writeStringField(SEQUENCE_GROUP_NAME, group.getName());
                 generator.writeArrayFieldStart(SEQUENCE_COLUMN_NAMES);
                 for (String column : group.getSequenceColumnNames()) {
                     generator.writeString(column);
@@ -168,15 +170,22 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
                         group.isObject(),
                         "Each element of '%s' must be an object.",
                         SEQUENCE_GROUPS_NAME);
+                JsonNode name = group.get(SEQUENCE_GROUP_NAME);
+                checkArgument(
+                        name != null && name.isTextual(),
+                        "Sequence group '%s' must be a string.",
+                        SEQUENCE_GROUP_NAME);
                 JsonNode remove = group.get(REMOVE_RECORD_ON_DELETE);
                 checkArgument(
                         remove == null || remove.isBoolean(),
                         "'%s' must be a boolean.",
                         REMOVE_RECORD_ON_DELETE);
                 builder.sequenceGroup(
-                        readColumnNames(group, SEQUENCE_COLUMN_NAMES),
-                        readColumnNames(group, PROTECTED_COLUMN_NAMES),
-                        remove != null && remove.booleanValue());
+                        Schema.SequenceGroup.builder(name.textValue())
+                                .sequenceBy(readColumnNames(group, SEQUENCE_COLUMN_NAMES))
+                                .columns(readColumnNames(group, PROTECTED_COLUMN_NAMES))
+                                .removeRecordOnDelete(remove != null && remove.booleanValue())
+                                .build());
             }
         }
 

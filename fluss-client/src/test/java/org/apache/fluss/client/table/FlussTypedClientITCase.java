@@ -84,7 +84,13 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
     void testTypedDeleteRetainsSequence() throws Exception {
         TablePath path = tableNames.tablePath("pojo_db", "typed_sequence_delete");
         Schema.Builder builder = Schema.newBuilder().fromSchema(allTypesPkSchema());
-        Schema schema = builder.sequenceGroup("big", "intv").build();
+        Schema schema =
+                builder.sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("big")
+                                        .columns("intv")
+                                        .build())
+                        .build();
         createTable(path, TableDescriptor.builder().schema(schema).build(), true);
         try (Table table = conn.getTable(path)) {
             TypedUpsertWriter<AllTypesPojo> writer =
@@ -109,7 +115,11 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
                         .column("region", DataTypes.STRING())
                         .column("payload", DataTypes.CHAR(1))
                         .primaryKey("id")
-                        .sequenceGroup("region", "payload")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("region")
+                                        .columns("payload")
+                                        .build())
                         .build();
         createTable(path, TableDescriptor.builder().schema(schema).build(), true);
         try (Table table = conn.getTable(path)) {

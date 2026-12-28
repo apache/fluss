@@ -227,14 +227,23 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
                         .column("x", DataTypes.INT())
                         .column("y", DataTypes.INT())
                         .column("v", DataTypes.INT())
-                        .sequenceGroup("ts", protectedColumns)
                         .sequenceGroup(
-                                Arrays.asList("y", "x"), Collections.singletonList("v"), true)
+                                Schema.SequenceGroup.builder("first")
+                                        .sequenceBy("ts")
+                                        .columns(protectedColumns)
+                                        .build())
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("second")
+                                        .sequenceBy("y", "x")
+                                        .columns("v")
+                                        .removeRecordOnDelete(true)
+                                        .build())
                         .build();
         protectedColumns[0] = "changed";
         byte[] json = schema.toJsonBytes();
         JsonNode groups =
                 JsonSerdeUtils.OBJECT_MAPPER_INSTANCE.readTree(json).get("sequence_groups");
+        assertThat(groups.get(0).get("name").textValue()).isEqualTo("first");
         assertThat(groups.get(0).has("remove_record_on_delete")).isFalse();
         assertThat(groups.get(1).path("remove_record_on_delete").booleanValue()).isTrue();
 
@@ -252,16 +261,19 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
             value = {
                 "{} | sequence_groups",
                 "[null] | sequence_groups",
-                "[{}] | sequence_column_names",
-                "[{\"remove_record_on_delete\":\"true\"}] | remove_record_on_delete",
-                "[{\"remove_record_on_delete\":null}] | remove_record_on_delete",
-                "[{\"sequence_column_names\":null}] | sequence_column_names",
-                "[{\"sequence_column_names\":1}] | sequence_column_names",
-                "[{\"sequence_column_names\":[1]}] | sequence_column_names",
-                "[{\"sequence_column_names\":[\"b\"]}] | protected_column_names",
-                "[{\"sequence_column_names\":[\"b\"],\"protected_column_names\":null}] | protected_column_names",
-                "[{\"sequence_column_names\":[\"b\"],\"protected_column_names\":1}] | protected_column_names",
-                "[{\"sequence_column_names\":[\"b\"],\"protected_column_names\":[1]}] | protected_column_names"
+                "[{}] | 'name'",
+                "[{\"name\":null}] | 'name'",
+                "[{\"name\":1}] | 'name'",
+                "[{\"name\":\"g\"}] | sequence_column_names",
+                "[{\"name\":\"g\",\"remove_record_on_delete\":\"true\"}] | remove_record_on_delete",
+                "[{\"name\":\"g\",\"remove_record_on_delete\":null}] | remove_record_on_delete",
+                "[{\"name\":\"g\",\"sequence_column_names\":null}] | sequence_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":1}] | sequence_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":[1]}] | sequence_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"]}] | protected_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"protected_column_names\":null}] | protected_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"protected_column_names\":1}] | protected_column_names",
+                "[{\"name\":\"g\",\"sequence_column_names\":[\"b\"],\"protected_column_names\":[1]}] | protected_column_names"
             })
     void testMalformedSequenceGroups(String groups, String field) {
         String json = "{\"columns\":[],\"sequence_groups\":" + groups + "}";

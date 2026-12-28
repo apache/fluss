@@ -942,7 +942,8 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                         + table
                         + " (order_id INT NOT NULL PRIMARY KEY NOT ENFORCED, pay_status STRING,"
                         + " pay_time BIGINT, remark STRING) WITH ("
-                        + "'fields.pay_time.sequence-group' = 'pay_status')");
+                        + "'sequence-group.payment.sequence-by' = 'pay_time',"
+                        + "'sequence-group.payment.columns' = 'pay_status')");
         String select = "SELECT * FROM " + table + " WHERE order_id = 1";
         String update = "UPDATE " + table + " SET ";
         String where = " WHERE order_id = 1";
@@ -2584,9 +2585,11 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                 "CREATE TABLE "
                         + table
                         + " (id INT NOT NULL PRIMARY KEY NOT ENFORCED, pay INT, pay_ts INT, ship INT, ship_ts INT) WITH ("
-                        + "'fields.pay_ts.sequence-group' = 'pay',"
-                        + "'fields.ship_ts.sequence-group' = 'ship',"
-                        + "'fields.ship_ts.sequence-group.remove-record-on-delete' = 'true')");
+                        + "'sequence-group.payment.sequence-by' = 'pay_ts',"
+                        + "'sequence-group.payment.columns' = 'pay',"
+                        + "'sequence-group.shipping.sequence-by' = 'ship_ts',"
+                        + "'sequence-group.shipping.columns' = 'ship',"
+                        + "'sequence-group.shipping.remove-record-on-delete' = 'true')");
         List<Row> changes =
                 Arrays.asList(
                         Row.of(1, 11, 10, 12, 20),
@@ -2626,13 +2629,17 @@ abstract class FlinkTableSinkITCase extends AbstractTestBase {
                         + table
                         + " (k INT NOT NULL PRIMARY KEY NOT ENFORCED, pay_status STRING, pay_time BIGINT,"
                         + " ship_status STRING, ship_time BIGINT) WITH ("
-                        + "'fields.pay_time.sequence-group' = 'pay_status',"
-                        + "'fields.ship_time.sequence-group' = 'ship_status')");
+                        + "'sequence-group.payment.sequence-by' = 'pay_time',"
+                        + "'sequence-group.payment.columns' = 'pay_status',"
+                        + "'sequence-group.shipping.sequence-by' = 'ship_time',"
+                        + "'sequence-group.shipping.columns' = 'ship_status')");
         try (CloseableIterator<Row> ddl = tEnv.executeSql("SHOW CREATE TABLE " + table).collect()) {
             assertThat(ddl.next().getField(0).toString())
                     .contains(
-                            "'fields.pay_time.sequence-group' = 'pay_status'",
-                            "'fields.ship_time.sequence-group' = 'ship_status'");
+                            "'sequence-group.payment.sequence-by' = 'pay_time'",
+                            "'sequence-group.payment.columns' = 'pay_status'",
+                            "'sequence-group.shipping.sequence-by' = 'ship_time'",
+                            "'sequence-group.shipping.columns' = 'ship_status'");
         }
         assertThatThrownBy(
                         () ->
