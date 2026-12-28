@@ -191,7 +191,7 @@ Apache Fluss follows a layered Maven module architecture: `fluss-common` (founda
 
 #### Lake Tiering
 
-**`fluss-lake/`** - Lake format integrations: `fluss-lake-{iceberg,paimon,lance,hudi}`; Iceberg code lives in `fluss-lake-iceberg-common`, bundled by `fluss-lake-iceberg` (Iceberg 1.10, default) and `fluss-lake-iceberg-1.12` (opt-in, Java 17)
+**`fluss-lake/`** - Lake format integrations: `fluss-lake-{iceberg,paimon,lance,hudi,delta}`; Iceberg code lives in `fluss-lake-iceberg-common`, bundled by `fluss-lake-iceberg` (Iceberg 1.10, default) and `fluss-lake-iceberg-1.12` (opt-in, Java 17)
 
 #### Filesystems
 

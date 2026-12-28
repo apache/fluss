@@ -195,4 +195,11 @@ class BucketingFunctionTest {
                                 new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}, 5))
                 .isEqualTo(3);
     }
+
+    @Test
+    void testDeltaBucketing() {
+        // Delta Lake has no hash bucketing spec, so Delta uses the Fluss bucketing, like Lance
+        assertThat(BucketingFunction.of(DataLakeFormat.DELTA))
+                .isInstanceOf(FlussBucketingFunction.class);
+    }
 }
