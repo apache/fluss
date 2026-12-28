@@ -34,6 +34,7 @@ use crate::rpc::message::{InitWriterRequest, ProduceLogRequest, PutKvRequest};
 use crate::rpc::{ServerConnection, to_table_path};
 use crate::{BucketId, PartitionId, TableId};
 use futures::StreamExt;
+use futures::future::join_all;
 use futures::stream::FuturesUnordered;
 use log::{debug, info, warn};
 use parking_lot::Mutex;
@@ -375,7 +376,8 @@ impl Sender {
         let mut refreshes: Vec<RefreshFuture<'a>> = Vec::with_capacity(partitions.len() + 1);
         if !tables.is_empty() {
             refreshes.push(Box::pin(async move {
-                let table_paths = tables.iter().map(|path| path.get_table_path()).collect();
+                let table_paths: HashSet<_> =
+                    tables.iter().map(|path| path.get_table_path()).collect();
                 if let Err(e) = self
                     .with_request_timeout(self.metadata.update_tables_metadata(
                         &table_paths,
@@ -385,6 +387,13 @@ impl Sender {
                     .await
                 {
                     warn!("Failed to refresh metadata for unknown leader tables: {e}");
+                    // A dropped table fails the request for all of them.
+                    join_all(
+                        table_paths
+                            .into_iter()
+                            .map(|path| self.fail_if_dropped(path)),
+                    )
+                    .await;
                 }
                 (tables, RefreshOutcome::Done)
             }));
@@ -396,6 +405,37 @@ impl Sender {
             }));
         }
         refreshes
+    }
+
+    /// Fails the queued writes of a table without a known leader if the table no longer exists.
+    /// They are not sent while the leader is unknown, so no write response can report that.
+    /// Skipped if the metadata learned another table under the path meanwhile.
+    async fn fail_if_dropped(&self, table_path: &TablePath) {
+        let table_id = self.metadata.get_cluster().get_table_id(table_path);
+        match self
+            .with_request_timeout(self.metadata.fetch_table_id(table_path))
+            .await
+        {
+            Ok(None) => {}
+            Ok(Some(_)) => return,
+            Err(e) => {
+                warn!("Failed to check whether table {table_path} still exists: {e}");
+                return;
+            }
+        }
+        if self.metadata.get_cluster().get_table_id(table_path) != table_id {
+            return;
+        }
+        let message = format!("Table {table_path} no longer exists.");
+        warn!("Failing pending writes: {message}");
+        self.metadata.evict_table_metadata(table_path);
+        self.accumulator.fail_queued_batches_for_tables(
+            &HashSet::from([table_path]),
+            broadcast::Error::WriteFailed {
+                code: FlussError::TableNotExist.code(),
+                message,
+            },
+        );
     }
 
     /// Refreshes one partition from the server, as a cached partition may be missing a leader or
