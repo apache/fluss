@@ -21,6 +21,7 @@ package org.apache.fluss.client.admin;
 import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.utils.TestingRpcClient;
+import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.cluster.Cluster;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
@@ -29,14 +30,17 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.metadata.PartitionInfo;
+import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
@@ -49,8 +53,11 @@ import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
+import org.apache.fluss.rpc.messages.ListOffsetsRequest;
+import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
+import org.apache.fluss.rpc.messages.MetadataRequest;
 import org.apache.fluss.rpc.messages.MetadataResponse;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
@@ -72,12 +79,117 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Supplier;
 
+import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
+import static org.apache.fluss.rpc.protocol.ApiKeys.GET_METADATA;
+import static org.apache.fluss.rpc.protocol.ApiKeys.LIST_OFFSETS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for cluster discovery and inspection through {@link FlussAdmin}. */
 class FlussAdminTest {
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testListOffsetsByPhysicalId(boolean missingLeader) throws Exception {
+        TablePath path = TablePath.of("db", "orders");
+        PhysicalTablePath partition = PhysicalTablePath.of(path, "p");
+        TableBucket bucket = new TableBucket(42L, 7L, 2);
+        int cachedLeader = missingLeader ? 3 : 1;
+        BucketLocation location =
+                new BucketLocation(partition, bucket, cachedLeader, new int[] {cachedLeader});
+        Cluster cluster =
+                new Cluster(
+                        Collections.singletonMap(1, TABLET_SERVER),
+                        null,
+                        Collections.singletonMap(partition, Collections.singletonList(location)),
+                        Collections.singletonMap(path, 42L),
+                        Collections.singletonMap(partition, 7L),
+                        Collections.singletonMap(TableOrPartition.of(42L, 7L), 4),
+                        Collections.emptyMap());
+        ListOffsetsResponse response = new ListOffsetsResponse();
+        response.addBucketsResp().setBucketId(2).setOffset(123L);
+        List<ApiKeys> requests = new ArrayList<>();
+        List<Integer> leaders = new ArrayList<>();
+        TestingRpcClient client =
+                new TestingRpcClient((node, api) -> CompletableFuture.completedFuture(response)) {
+                    @Override
+                    public CompletableFuture<ApiMessage> sendRequest(
+                            ServerNode node, ApiKeys api, ApiMessage request) {
+                        requests.add(api);
+                        if (api == GET_METADATA) {
+                            MetadataRequest lookup = (MetadataRequest) request;
+                            assertThat(lookup.getPartitionsIds()).containsExactly(7L);
+                            assertThat(lookup.getPartitionsPathsList()).isEmpty();
+                            return CompletableFuture.completedFuture(newLeaderMetadata());
+                        }
+                        leaders.add(node.id());
+                        ListOffsetsRequest offsets = (ListOffsetsRequest) request;
+                        assertThat(offsets.getTableId()).isEqualTo(42L);
+                        assertThat(offsets.getPartitionId()).isEqualTo(7L);
+                        assertThat(offsets.getRoutingBucketCount()).isEqualTo(4);
+                        if (leaders.size() == 2) {
+                            ListOffsetsResponse stale = new ListOffsetsResponse();
+                            stale.addBucketsResp()
+                                    .setBucketId(2)
+                                    .setErrorCode(Errors.NOT_LEADER_OR_FOLLOWER.code());
+                            return CompletableFuture.completedFuture(stale);
+                        }
+                        return super.sendRequest(node, api, request);
+                    }
+                };
+        MetadataUpdater updater = new MetadataUpdater(client, new Configuration(), cluster);
+        try (Admin admin = new FlussAdmin(client, updater)) {
+            OffsetSpec latest = new OffsetSpec.LatestSpec();
+            Supplier<CompletableFuture<Long>> fetch =
+                    () ->
+                            admin.listOffsets(path, 42L, 7L, Collections.singleton(2), latest)
+                                    .bucketResult(2);
+            if (missingLeader) {
+                assertThatThrownBy(fetch::get).isInstanceOf(LeaderNotAvailableException.class);
+                assertThat(requests).isEmpty();
+            } else {
+                assertThat(fetch.get()).isCompletedWithValue(123L);
+                assertThat(requests).containsExactly(LIST_OFFSETS);
+                assertThatThrownBy(() -> fetch.get().get(10, TimeUnit.SECONDS))
+                        .hasCauseInstanceOf(NotLeaderOrFollowerException.class);
+                assertThat(requests).containsExactly(LIST_OFFSETS, LIST_OFFSETS);
+                assertThat(leaders).containsExactly(1, 1);
+            }
+            assertThat(updater.getCluster().leaderFor(bucket)).isNull();
+            requests.clear();
+            leaders.clear();
+            assertThat(fetch.get()).isCompletedWithValue(123L);
+            ListOffsetsResult empty =
+                    admin.listOffsets(path, 42L, 7L, Collections.emptyList(), latest);
+            assertThat(empty.all()).isCompletedWithValue(Collections.emptyMap());
+            assertThat(requests).containsExactly(GET_METADATA, LIST_OFFSETS);
+            assertThat(leaders).containsExactly(2);
+        }
+    }
+
+    private static MetadataResponse newLeaderMetadata() {
+        MetadataResponse metadata = new MetadataResponse();
+        metadata.addTabletServer().setNodeId(2).setHost("new-leader").setPort(9124);
+        metadata.addTableMetadata()
+                .setTableId(42L)
+                .setTableJson(DATA1_PARTITIONED_TABLE_DESCRIPTOR.withBucketCount(4).toJsonBytes())
+                .setBucketCount(4)
+                .setBucketCountEpoch(1L)
+                .setTablePath()
+                .setDatabaseName("db")
+                .setTableName("orders");
+        metadata.addPartitionMetadata()
+                .setTableId(42L)
+                .setPartitionId(7L)
+                .setPartitionName("p")
+                .setBucketCount(4)
+                .addBucketMetadata()
+                .setBucketId(2)
+                .setLeaderId(2);
+        return metadata;
+    }
 
     private static final ServerNode OLD_COORDINATOR =
             new ServerNode(0, "old-coordinator", 9123, ServerType.COORDINATOR);

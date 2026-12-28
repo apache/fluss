@@ -155,6 +155,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterDatabaseRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterTableRequest;
@@ -1096,14 +1097,58 @@ public class FlussAdmin implements Admin {
             metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(physicalTablePath));
             partitionId = metadataUpdater.getPartitionIdOrElseThrow(physicalTablePath);
         }
+        return sendListOffsets(
+                tableInfo.getTablePath(), tableInfo.getTableId(), partitionId, buckets, offsetSpec);
+    }
+
+    @Override
+    public ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
+        if (buckets.isEmpty()) {
+            return new ListOffsetsResult(Collections.emptyMap());
+        }
+        ListOffsetsResult result;
+        try {
+            result = sendListOffsets(tablePath, tableId, partitionId, buckets, offsetSpec);
+        } catch (LeaderNotAvailableException e) {
+            metadataUpdater.invalidBucketMeta(
+                    tablePath, new TableBucket(tableId, partitionId, buckets.iterator().next()));
+            throw e;
+        }
+        AtomicBoolean invalidated = new AtomicBoolean();
+        Map<Integer, CompletableFuture<Long>> offsets = new HashMap<>();
+        for (int bucket : buckets) {
+            offsets.put(
+                    bucket,
+                    result.bucketResult(bucket)
+                            .whenComplete(
+                                    (offset, error) -> {
+                                        if (error != null
+                                                && ExceptionUtils.stripFutureException(error)
+                                                        instanceof RetriableException
+                                                && invalidated.compareAndSet(false, true)) {
+                                            metadataUpdater.invalidBucketMeta(
+                                                    tablePath,
+                                                    new TableBucket(tableId, partitionId, bucket));
+                                        }
+                                    }));
+        }
+        return new ListOffsetsResult(offsets);
+    }
+
+    private ListOffsetsResult sendListOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
         Map<Integer, ListOffsetsRequest> requestMap =
                 prepareListOffsetsRequests(
-                        metadataUpdater,
-                        tableInfo.getTableId(),
-                        partitionId,
-                        buckets,
-                        offsetSpec,
-                        tableInfo.getTablePath());
+                        metadataUpdater, tableId, partitionId, buckets, offsetSpec, tablePath);
 
         Map<Integer, CompletableFuture<Long>> resultMap = new ConcurrentHashMap<>();
         for (int bucket : buckets) {

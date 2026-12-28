@@ -802,6 +802,26 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
+    void testUndoOffsetRefreshInterval() {
+        assertThat(createFlinkTableFactory().optionalOptions())
+                .contains(FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL);
+        String key = "sink.undo-recovery.offset-refresh-interval";
+        Map<String, String> options = getBasicOptionsWithBucketKey();
+        for (String value : Arrays.asList("0", "0 ms", "12 s")) {
+            options.put(key, value);
+            FlinkTableSink sink = (FlinkTableSink) createTableSink(createBasicSchema(), options);
+            assertThat(sink.getFlussConfig().getRawValue(key)).contains(value);
+        }
+        for (String value : Arrays.asList("-1 s", "500 us", "invalid", "9223372036854775807 s")) {
+            options.put(key, value);
+            assertThatThrownBy(() -> createTableSink(createBasicSchema(), options))
+                    .as(value)
+                    .isInstanceOf(ValidationException.class)
+                    .hasMessageContaining(key);
+        }
+    }
+
+    @Test
     void testStreamReadSuffix() {
         assertThat(FlinkCatalog.isStreamTableName("fluss_table$stream")).isTrue();
         assertThat(FlinkCatalog.isVirtualTableName("fluss_table$stream")).isFalse();

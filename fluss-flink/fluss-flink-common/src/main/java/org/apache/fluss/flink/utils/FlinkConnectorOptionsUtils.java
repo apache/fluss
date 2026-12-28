@@ -43,6 +43,7 @@ import org.apache.flink.table.types.logical.RowType;
 import javax.annotation.Nullable;
 
 import java.io.File;
+import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
@@ -109,6 +110,34 @@ public class FlinkConnectorOptionsUtils {
                             + tablePath);
         }
         return ReadMode.SYNC_INDEX_WATERMARK;
+    }
+
+    /** Parses the SQL or DataStream refresh interval in scheduler milliseconds. */
+    public static long getUndoOffsetRefreshIntervalMs(Configuration config) {
+        Object value =
+                config.getRawValue(FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL.key())
+                        .orElse(
+                                FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL
+                                        .defaultValue());
+        try {
+            Duration interval =
+                    value instanceof Duration
+                            ? (Duration) value
+                            : org.apache.flink.util.TimeUtils.parseDuration(value.toString());
+            long millis = interval.toMillis();
+            if (interval.isZero() || millis > 0) {
+                return millis;
+            }
+            throw new IllegalArgumentException("Expected zero or at least 1 ms");
+        } catch (IllegalArgumentException | ArithmeticException e) {
+            throw new ValidationException(
+                    "Invalid value for "
+                            + FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL.key()
+                            + ": "
+                            + value
+                            + ". Expected zero or at least 1 ms within the supported millisecond range.",
+                    e);
+        }
     }
 
     private static final DateTimeFormatter DATE_TIME_FORMATTER =

@@ -43,6 +43,7 @@ import java.util.Map;
 import java.util.concurrent.ExecutionException;
 
 import static org.apache.flink.configuration.Configuration.fromMap;
+import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.getUndoOffsetRefreshIntervalMs;
 import static org.apache.fluss.flink.utils.FlinkConnectorOptionsUtils.validateDistributionModeForMergeEngine;
 import static org.apache.fluss.flink.utils.FlinkConversions.toFlinkRowType;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -182,6 +183,7 @@ public class FlussSinkBuilder<InputT> {
         validateConfiguration();
 
         Configuration flussConfig = Configuration.fromMap(configOptions);
+        getUndoOffsetRefreshIntervalMs(flussConfig);
 
         FlinkSink.SinkWriterBuilder<? extends FlinkSinkWriter<InputT>, InputT> writerBuilder;
 

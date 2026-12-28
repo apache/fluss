@@ -237,6 +237,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         TablePath tablePath = toFlussTablePath(context.getObjectIdentifier());
         Configuration clientConfig =
                 toFlussClientConfig(resolvedCatalogTable.getOptions(), context.getConfiguration());
+        FlinkConnectorOptionsUtils.getUndoOffsetRefreshIntervalMs(clientConfig);
         boolean enableRetract = tableOptions.get(FlinkConnectorOptions.SINK_ENABLE_RETRACT);
         boolean sinkIgnoreDelete = tableOptions.get(FlinkConnectorOptions.SINK_IGNORE_DELETE);
         MergeEngineType mergeEngineType =
@@ -328,6 +329,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 FlinkConnectorOptions.SINK_BUCKET_SHUFFLE,
                                 FlinkConnectorOptions.SINK_DISTRIBUTION_MODE,
                                 FlinkConnectorOptions.SINK_PRODUCER_ID,
+                                FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL,
                                 LookupOptions.MAX_RETRIES,
                                 LookupOptions.CACHE_TYPE,
                                 LookupOptions.PARTIAL_CACHE_EXPIRE_AFTER_ACCESS,
@@ -367,6 +369,8 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
         tableOptions.forEach(
                 (key, value) -> {
                     if (key.startsWith(CLIENT_PREFIX)
+                            || key.equals(
+                                    FlinkConnectorOptions.SINK_UNDO_OFFSET_REFRESH_INTERVAL.key())
                             || key.equals(
                                     FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED
                                             .key())) {
