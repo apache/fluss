@@ -161,7 +161,7 @@ class LakeSplitGeneratorTest {
     void testPrimaryKeyOutOfRangeLakeBucketFailsLoud() throws Exception {
         // lake split lands in bucket 5, which is outside [0, 2)
         LakeSplitGenerator generator = createGenerator(2, 5);
-        assertThatThrownBy(generator::generateHybridLakeFlussSplits)
+        assertThatThrownBy(() -> generator.generateHybridLakeFlussSplits(false))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("outside the enumerated range")
                 .hasMessageContaining("refusing to generate union-read splits");
@@ -175,7 +175,7 @@ class LakeSplitGeneratorTest {
 
         // no out-of-range bucket: generation succeeds and produces one hybrid lake+log split per
         // bucket of the partition's enumerated range [0, partitionBucketCount)
-        List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
+        List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits(false);
         assertThat(partitionBucketCount).isNotEqualTo(TABLE_LEVEL_BUCKET_COUNT);
         assertThat(splits).isNotNull().hasSize(partitionBucketCount);
         for (int bucket = 0; bucket < partitionBucketCount; bucket++) {
@@ -244,7 +244,7 @@ class LakeSplitGeneratorTest {
                         2,
                         () -> Collections.singleton(partition));
 
-        List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
+        List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits(false);
 
         assertThat(splits).hasSize(2);
         assertThat(splits.get(0).getTableBucket()).isEqualTo(new TableBucket(1L, 7L, 0));
@@ -397,7 +397,7 @@ class LakeSplitGeneratorTest {
                         new NoStoppingOffsetsInitializer(),
                         2,
                         () -> new HashSet<>(Arrays.asList(ACTIVE, HISTORICAL)));
-        return generator.generateHybridLakeFlussSplits();
+        return generator.generateHybridLakeFlussSplits(false);
     }
 
     private static PartitionInfo partition(long id, String value) {
