@@ -25,7 +25,9 @@ import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TablePath;
 
+import org.apache.flink.table.api.DataTypes;
 import org.apache.flink.table.api.ValidationException;
+import org.apache.flink.table.catalog.Column;
 import org.apache.flink.table.connector.ChangelogMode;
 import org.apache.flink.table.connector.sink.DynamicTableSink;
 import org.apache.flink.table.runtime.connector.sink.SinkRuntimeProviderContext;
@@ -34,6 +36,8 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.types.RowKind;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -104,13 +108,43 @@ class FlinkTableSinkTest {
                 .hasMessageContaining("client.writer.enable-idempotence");
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"major", "minor", "value"})
+    void testRejectUpdateOfCompositeSequenceGroup(String column) {
+        FlinkTableSink sink = createCompositeSequenceGroupSink();
+        Column other = Column.physical("other", DataTypes.INT());
+        Column grouped = Column.physical(column, DataTypes.INT());
+
+        assertThatThrownBy(() -> sink.applyRowLevelUpdate(Arrays.asList(other, grouped), null))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("sequence group")
+                .hasMessageContaining(column)
+                .hasMessageContaining("INSERT INTO");
+    }
+
+    @Test
+    void testUpdateUngroupedColumn() {
+        FlinkTableSink sink = createCompositeSequenceGroupSink();
+        Column other = Column.physical("other", DataTypes.INT());
+
+        assertThat(sink.applyRowLevelUpdate(Collections.singletonList(other), null)).isNotNull();
+    }
+
+    @Test
+    void testUpdateReportsFirstGroupedColumn() {
+        FlinkTableSink sink = createCompositeSequenceGroupSink();
+        Column other = Column.physical("other", DataTypes.INT());
+        Column minor = Column.physical("minor", DataTypes.INT());
+        Column major = Column.physical("major", DataTypes.INT());
+
+        assertThatThrownBy(() -> sink.applyRowLevelUpdate(Arrays.asList(other, minor, major), null))
+                .isInstanceOf(UnsupportedOperationException.class)
+                .hasMessageContaining("column 'minor'");
+    }
+
     @Test
     void testSequenceGroupPartialUpdateValidationAndCopy() {
-        Schema.SequenceGroup group =
-                new Schema.SequenceGroup(
-                        Arrays.asList("major", "minor"), Collections.singletonList("value"));
-        DynamicTableSink copy =
-                createPkTableSink(false, false, null, new Configuration(), group).copy();
+        DynamicTableSink copy = createCompositeSequenceGroupSink().copy();
 
         for (int[][] split : new int[][][] {{{0}, {1}}, {{0}, {1}, {2}}, {{0}, {2}, {3}}}) {
             assertThatThrownBy(
@@ -123,6 +157,13 @@ class FlinkTableSinkTest {
         copy.getSinkRuntimeProvider(
                 new SinkRuntimeProviderContext(false, new int[][] {{0}, {1}, {2}, {3}}));
         copy.getSinkRuntimeProvider(new SinkRuntimeProviderContext(false, new int[][] {{0}, {4}}));
+    }
+
+    private static FlinkTableSink createCompositeSequenceGroupSink() {
+        Schema.SequenceGroup group =
+                new Schema.SequenceGroup(
+                        Arrays.asList("major", "minor"), Collections.singletonList("value"));
+        return createPkTableSink(false, false, null, new Configuration(), group);
     }
 
     private static FlinkTableSink createPkTableSink(
