@@ -136,6 +136,8 @@ If the `WHERE` clause consists only of equality predicates on every primary key 
 
 :::note
 Primary key columns cannot be updated. For partitioned primary-key tables this includes the partition columns, which are always part of the primary key.
+
+`UPDATE` cannot modify sequence columns or the columns they protect. To correct values in a sequence group, use a [partial-column `INSERT INTO`](/table-design/table-types/pk-table.md#correcting-values-with-flink-sql).
 :::
 
 :::caution

@@ -178,10 +178,11 @@ For example, to correct the payment status above without changing the shipping d
 INSERT INTO orders (order_id, pay_status, pay_time) VALUES (1, 'paid', 200);
 ```
 
-A lower sequence cannot overwrite an erroneously high one. If your table allows `DELETE` and the delete
-removes the entire row, save the full row, delete it, then reinsert the corrected row with all its columns.
-Coordinate with other writers because the delete and insert are separate operations. A delete that retains
-the stored sequence does not allow a lower sequence to take effect.
+To lower an erroneously high sequence, you must first remove the stored sequence. By default, `DELETE`
+retains it. If the table allows deletes and a group that accepts the delete was defined with
+`'fields.<sequence-columns>.sequence-group.remove-record-on-delete' = 'true'`, the delete removes the
+entire row. Save the full row before deleting it, then reinsert all columns with the corrected sequence.
+Coordinate with other writers because the delete and insert are separate operations.
 
 ### Composite Sequence Columns
 
