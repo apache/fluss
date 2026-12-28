@@ -110,7 +110,7 @@ public class FlussPaths {
     private static final String REMOTE_REBALANCE_DIR_NAME = "rebalance";
 
     /** Suffix of a rebalance task snapshot file. */
-    private static final String REBALANCE_TASK_FILE_SUFFIX = ".task";
+    public static final String REBALANCE_TASK_FILE_SUFFIX = ".task";
 
     private static final String REMOTE_LEASE_DIR_NAME = "lease";
 
@@ -894,12 +894,12 @@ public class FlussPaths {
                 uuid + PRODUCER_OFFSETS_FILE_SUFFIX);
     }
 
-    /** Returns a unique remote file path for a rebalance task snapshot. */
+    /** Returns a unique plan path of the form {@code rebalance/{rebalanceId}-{fileId}.task}. */
     public static FsPath remoteRebalanceTaskPath(
             String remoteDataDir, String rebalanceId, UUID fileId) {
         return new FsPath(
-                new FsPath(remoteRebalanceDir(remoteDataDir), rebalanceId),
-                fileId + REBALANCE_TASK_FILE_SUFFIX);
+                remoteRebalanceDir(remoteDataDir),
+                rebalanceId + "-" + fileId + REBALANCE_TASK_FILE_SUFFIX);
     }
 
     /** Returns the remote directory containing all rebalance task snapshots. */

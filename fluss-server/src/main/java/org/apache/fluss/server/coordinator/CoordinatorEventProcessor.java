@@ -278,7 +278,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         this.coordinatorEventManager = new CoordinatorEventManager(this, coordinatorMetricGroup);
         this.rebalanceManager =
                 new RebalanceManager(
-                        this, zooKeeperClient, coordinatorEventManager, clock, conf, scheduler);
+                        this,
+                        zooKeeperClient,
+                        coordinatorEventManager,
+                        clock,
+                        conf,
+                        scheduler,
+                        ioExecutor);
         CoordinatorRequestBatch replicaRequestBatch =
                 new CoordinatorRequestBatch(
                         coordinatorChannelManager,
@@ -2158,7 +2164,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     private RebalanceResponse processRebalance(RebalanceEvent rebalanceEvent) {
         // Recovery may still be loading or queued behind this request. Persisting a new task before
         // the recovered task is applied would let the delayed recovery overwrite the local state.
-        checkRebalanceRecoveryComplete();
+        rebalanceManager.checkRecoveryComplete();
         if (rebalanceManager.hasInProgressRebalance()) {
             throw new RebalanceFailureException(
                     String.format(
@@ -2197,7 +2203,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
     private CancelRebalanceResponse processCancelRebalance(
             CancelRebalanceEvent cancelRebalanceEvent) {
-        checkRebalanceRecoveryComplete();
+        rebalanceManager.checkRecoveryComplete();
         CancelRebalanceResponse response = new CancelRebalanceResponse();
         rebalanceManager.cancelRebalance(cancelRebalanceEvent.getRabalanceId());
         return response;
@@ -2205,17 +2211,10 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
 
     private ListRebalanceProgressResponse processListRebalanceProgress(
             ListRebalanceProgressEvent event) {
-        checkRebalanceRecoveryComplete();
+        rebalanceManager.checkRecoveryComplete();
         RebalanceProgress rebalanceProgress =
                 rebalanceManager.listRebalanceProgress(event.getRabalanceId());
         return makeListRebalanceProgressResponse(rebalanceProgress);
-    }
-
-    private void checkRebalanceRecoveryComplete() {
-        if (rebalanceManager.isRecoveryPending()) {
-            throw new RebalanceFailureException(
-                    "Rebalance recovery is still in progress. Please retry later.");
-        }
     }
 
     /**

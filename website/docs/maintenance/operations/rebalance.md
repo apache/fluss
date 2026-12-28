@@ -165,8 +165,6 @@ A remote plan is written once; canceling or completing the rebalance only update
 
 The Coordinator loads the saved plan synchronously during startup or leader takeover. If the load fails, rebalance requests stay blocked to protect the existing task. Restore access to the plan and restart the Coordinator or trigger a failover to retry.
 
-The remote task's optional `canceled_bucket_bitmap` preserves the inline format's per-bucket `canceled: true` flags without rewriting the plan. Its bits correspond to plan buckets sorted by table ID, partition ID (no partition sorts first), then bucket ID. Each set bit marks an explicitly canceled bucket. The bitmap uses Base64-encoded Java `BitSet` bytes; an absent field means no buckets were explicitly canceled.
-
 ### 4. Control Rebalance Speed
 
 The coordinator controls rebalance parallelism with `coordinator.rebalance.max-inflight-tasks`, which limits how many bucket-level rebalance tasks can run at the same time. The default value is `4`.

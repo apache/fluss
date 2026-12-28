@@ -2358,10 +2358,11 @@ public class ZooKeeperClient implements AutoCloseable {
         deletePath(ServerTagsZNode.path());
     }
 
+    /** Creates or replaces a legacy inline rebalance task for tests. */
+    @VisibleForTesting
     public void registerRebalanceTask(RebalanceTask rebalanceTask) throws Exception {
         String path = RebalanceZNode.path();
-        Stat stat = zkClient.checkExists().forPath(path);
-        if (stat == null) {
+        if (zkClient.checkExists().forPath(path) == null) {
             zkClient.create()
                     .creatingParentsIfNeeded()
                     .withMode(CreateMode.PERSISTENT)
@@ -2371,9 +2372,10 @@ public class ZooKeeperClient implements AutoCloseable {
         }
     }
 
+    /** Reads a legacy inline rebalance task for tests. */
+    @VisibleForTesting
     public Optional<RebalanceTask> getRebalanceTask() throws Exception {
-        String path = RebalanceZNode.path();
-        return getOrEmpty(path).map(RebalanceZNode::decode);
+        return getOrEmpty(RebalanceZNode.path()).map(RebalanceZNode::decode);
     }
 
     /** Gets the rebalance znode data together with the ZK version captured by the same read. */
@@ -2382,9 +2384,7 @@ public class ZooKeeperClient implements AutoCloseable {
         return getVersionedData(RebalanceZNode.path(), RebalanceZNode::decodeData);
     }
 
-    /**
-     * Creates or updates the rebalance znode using both coordinator-epoch fencing and znode CAS.
-     */
+    /** Writes the rebalance znode with coordinator-epoch fencing and znode CAS. */
     public void upsertRebalanceTaskData(
             RebalanceTaskZNodeData data,
             int expectedRebalanceZkVersion,
@@ -2396,14 +2396,15 @@ public class ZooKeeperClient implements AutoCloseable {
             createRecursiveWithEpochCheck(path, encoded, expectedCoordinatorEpochZkVersion, true);
             return;
         }
-        CuratorOp operation =
-                zkClient.transactionOp()
-                        .setData()
-                        .withVersion(expectedRebalanceZkVersion)
-                        .forPath(path, encoded);
+        CuratorOp op = zkOp.updateOp(path, encoded, expectedRebalanceZkVersion);
         zkClient.transaction()
-                .forOperations(
-                        wrapRequestWithEpochCheck(operation, expectedCoordinatorEpochZkVersion));
+                .forOperations(wrapRequestWithEpochCheck(op, expectedCoordinatorEpochZkVersion));
+    }
+
+    /** Fences rebalance write confirmation on the observed znode version and coordinator epoch. */
+    public void checkRebalanceTaskVersion(int zkVersion, int epochVersion) throws Exception {
+        CuratorOp op = zkOp.checkOp(RebalanceZNode.path(), zkVersion);
+        zkClient.transaction().forOperations(wrapRequestWithEpochCheck(op, epochVersion));
     }
 
     /** Deletes the rebalance task from ZooKeeper. Only for testing propose now */

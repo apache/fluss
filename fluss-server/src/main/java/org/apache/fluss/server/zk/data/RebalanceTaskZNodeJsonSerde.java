@@ -26,6 +26,14 @@ import org.apache.fluss.utils.json.JsonSerializer;
 
 import java.io.IOException;
 
+import static org.apache.fluss.server.zk.data.RebalanceTaskJsonSerde.CANCEL_REQUESTED;
+import static org.apache.fluss.server.zk.data.RebalanceTaskJsonSerde.COMPLETED_AT_MS;
+import static org.apache.fluss.server.zk.data.RebalanceTaskJsonSerde.REBALANCE_ID;
+import static org.apache.fluss.server.zk.data.RebalanceTaskJsonSerde.REBALANCE_STATUS;
+import static org.apache.fluss.server.zk.data.RebalanceTaskJsonSerde.STARTED_AT_MS;
+import static org.apache.fluss.server.zk.data.RebalanceTaskJsonSerde.VERSION_KEY;
+import static org.apache.fluss.utils.Preconditions.checkArgument;
+
 /** JSON serde for inline and remote rebalance task znode formats. */
 public final class RebalanceTaskZNodeJsonSerde
         implements JsonSerializer<RebalanceTaskZNodeData>,
@@ -33,18 +41,9 @@ public final class RebalanceTaskZNodeJsonSerde
 
     public static final RebalanceTaskZNodeJsonSerde INSTANCE = new RebalanceTaskZNodeJsonSerde();
 
-    private static final String VERSION_KEY = "version";
-    private static final String REBALANCE_ID = "rebalance_id";
     private static final String REBALANCE_TASK_PATH = "rebalance_task_path";
-    private static final String REBALANCE_STATUS = "rebalance_status";
-    private static final String CANCEL_REQUESTED = "cancel_requested";
     private static final String CANCELED_BUCKET_BITMAP = "canceled_bucket_bitmap";
-    private static final String STARTED_AT_MS = "started_at_ms";
-    private static final String COMPLETED_AT_MS = "completed_at_ms";
 
-    private static final int INLINE_VERSION_1 = 1;
-    private static final int INLINE_VERSION_2 = 2;
-    private static final int INLINE_VERSION_3 = 3;
     private static final int REMOTE_VERSION = 4;
 
     @Override
@@ -71,29 +70,44 @@ public final class RebalanceTaskZNodeJsonSerde
 
     @Override
     public RebalanceTaskZNodeData deserialize(JsonNode node) {
-        int version = node.get(VERSION_KEY).asInt();
-        if (version == INLINE_VERSION_1
-                || version == INLINE_VERSION_2
-                || version == INLINE_VERSION_3) {
+        int version = requiredInt(node, VERSION_KEY);
+        if (RebalanceTaskJsonSerde.supportsVersion(version)) {
             return RebalanceTaskZNodeData.inline(RebalanceTaskJsonSerde.INSTANCE.deserialize(node));
         }
         if (version == REMOTE_VERSION) {
-            JsonNode rebalanceId = node.get(REBALANCE_ID);
-            JsonNode taskPath = node.get(REBALANCE_TASK_PATH);
-            JsonNode status = node.get(REBALANCE_STATUS);
-            if (rebalanceId == null || taskPath == null || status == null) {
-                throw new IllegalArgumentException("Invalid remote rebalance task handle.");
-            }
+            String rebalanceId = requiredText(node, REBALANCE_ID);
+            FsPath taskPath = new FsPath(requiredText(node, REBALANCE_TASK_PATH));
+            int statusCode = requiredInt(node, REBALANCE_STATUS);
+            RebalanceStatus status = RebalanceStatus.of(statusCode);
+            checkArgument(status != null, "Invalid %s: %s.", REBALANCE_STATUS, statusCode);
             return RebalanceTaskZNodeData.remote(
                     new RebalanceTaskHandle(
-                            rebalanceId.asText(),
-                            new FsPath(taskPath.asText()),
-                            RebalanceStatus.of(status.asInt()),
+                            rebalanceId,
+                            taskPath,
+                            status,
                             node.path(CANCEL_REQUESTED).asBoolean(),
                             node.path(CANCELED_BUCKET_BITMAP).asText(""),
                             node.path(STARTED_AT_MS).asLong(-1L),
                             node.path(COMPLETED_AT_MS).asLong(-1L)));
         }
         throw new IllegalArgumentException("Unsupported rebalance task version: " + version);
+    }
+
+    private static int requiredInt(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        checkArgument(
+                value.isIntegralNumber() && value.canConvertToInt(),
+                "Expected an integer for %s.",
+                field);
+        return value.intValue();
+    }
+
+    private static String requiredText(JsonNode node, String field) {
+        JsonNode value = node.path(field);
+        checkArgument(
+                value.isTextual() && !value.textValue().trim().isEmpty(),
+                "Expected a non-empty string for %s.",
+                field);
+        return value.textValue();
     }
 }

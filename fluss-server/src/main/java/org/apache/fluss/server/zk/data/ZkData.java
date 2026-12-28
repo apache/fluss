@@ -1115,6 +1115,7 @@ public final class ZkData {
             return JsonSerdeUtils.writeValueAsBytes(data, RebalanceTaskZNodeJsonSerde.INSTANCE);
         }
 
+        /** Decodes a legacy inline task. Use {@link #decodeData(byte[])} for both formats. */
         public static RebalanceTask decode(byte[] json) {
             return decodeData(json).getInlineTask();
         }

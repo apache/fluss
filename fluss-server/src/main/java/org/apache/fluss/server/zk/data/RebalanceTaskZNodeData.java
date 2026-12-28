@@ -21,6 +21,7 @@ import javax.annotation.Nullable;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
+import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** Data stored in the rebalance znode, either an inline task or a remote task handle. */
 public final class RebalanceTaskZNodeData {
@@ -52,13 +53,23 @@ public final class RebalanceTaskZNodeData {
         return inlineTask != null;
     }
 
-    /** Returns the inline task. */
+    /**
+     * Returns the inline task.
+     *
+     * @throws IllegalStateException if this znode references a remote task
+     */
     public RebalanceTask getInlineTask() {
-        return checkNotNull(inlineTask, "The rebalance task is stored remotely.");
+        checkState(inlineTask != null, "The rebalance task is stored remotely.");
+        return inlineTask;
     }
 
-    /** Returns the remote task handle. */
+    /**
+     * Returns the remote task handle.
+     *
+     * @throws IllegalStateException if this znode contains an inline task
+     */
     public RebalanceTaskHandle getRemoteTaskHandle() {
-        return checkNotNull(remoteTaskHandle, "The rebalance task is stored inline.");
+        checkState(remoteTaskHandle != null, "The rebalance task is stored inline.");
+        return remoteTaskHandle;
     }
 }

@@ -31,6 +31,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * The generated rebalance task for this cluster.
@@ -162,23 +163,15 @@ public class RebalanceTask {
         return planForBucketsOfPartitionedTable;
     }
 
+    /** Visits all bucket plans without flattening the grouped plan into a map. */
+    public void forEachBucketPlan(Consumer<RebalancePlanForBucket> consumer) {
+        planForBuckets.values().forEach(plans -> plans.forEach(consumer));
+        planForBucketsOfPartitionedTable.values().forEach(plans -> plans.forEach(consumer));
+    }
+
     public Map<TableBucket, RebalancePlanForBucket> getExecutePlan() {
         Map<TableBucket, RebalancePlanForBucket> executePlan = new HashMap<>();
-        planForBuckets.forEach(
-                (tableId, rebalancePlanForBuckets) ->
-                        rebalancePlanForBuckets.forEach(
-                                rebalancePlanForBucket ->
-                                        executePlan.put(
-                                                rebalancePlanForBucket.getTableBucket(),
-                                                rebalancePlanForBucket)));
-
-        planForBucketsOfPartitionedTable.forEach(
-                (tablePartition, rebalancePlanForBuckets) ->
-                        rebalancePlanForBuckets.forEach(
-                                rebalancePlanForBucket ->
-                                        executePlan.put(
-                                                rebalancePlanForBucket.getTableBucket(),
-                                                rebalancePlanForBucket)));
+        forEachBucketPlan(plan -> executePlan.put(plan.getTableBucket(), plan));
         return executePlan;
     }
 

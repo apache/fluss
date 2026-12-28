@@ -22,6 +22,8 @@ import org.apache.fluss.fs.FsPath;
 
 import java.util.Objects;
 
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
+
 /** A remote plan reference and the current task state stored together in ZooKeeper. */
 public final class RebalanceTaskHandle {
 
@@ -42,11 +44,11 @@ public final class RebalanceTaskHandle {
             String canceledBucketBitmap,
             long startedAtMs,
             long completedAtMs) {
-        this.rebalanceId = rebalanceId;
-        this.taskPath = taskPath;
-        this.status = status;
+        this.rebalanceId = checkNotNull(rebalanceId, "rebalanceId");
+        this.taskPath = checkNotNull(taskPath, "taskPath");
+        this.status = checkNotNull(status, "status");
         this.cancelRequested = cancelRequested;
-        this.canceledBucketBitmap = canceledBucketBitmap;
+        this.canceledBucketBitmap = checkNotNull(canceledBucketBitmap, "canceledBucketBitmap");
         this.startedAtMs = startedAtMs;
         this.completedAtMs = completedAtMs;
     }
@@ -124,6 +126,10 @@ public final class RebalanceTaskHandle {
                 + '\''
                 + ", taskPath="
                 + taskPath
+                + ", status="
+                + status
+                + ", cancelRequested="
+                + cancelRequested
                 + '}';
     }
 }
