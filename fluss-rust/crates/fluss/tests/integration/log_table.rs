@@ -40,7 +40,7 @@ mod table_test {
     use fluss::error::FlussError;
     use fluss::metadata::{
         AddColumn, AlterTableChanges, ColumnPositionType, DataField, DataTypes, JsonSerde,
-        PartitionSpec, Schema, TableDescriptor, TablePath,
+        LogFormat, PartitionSpec, Schema, TableDescriptor, TablePath,
     };
     use fluss::predicate::{Literal, Predicate, col};
     use fluss::record::{ScanBatch, ScanRecord};
@@ -423,6 +423,30 @@ mod table_test {
         let nested = row.get_row(2).expect("nested");
         assert_eq!(nested.get_int(0).unwrap(), 42);
         assert_eq!(nested.get_string(1).unwrap(), "hello");
+    }
+
+    /// Rows are always written as Arrow, which readers of another format can't decode.
+    #[tokio::test]
+    async fn append_rejects_non_arrow_log_format() {
+        let cluster = get_shared_cluster();
+        let connection = cluster.get_fluss_connection().await;
+        let admin = connection.get_admin().expect("Failed to get admin");
+        let table_path = TablePath::new("fluss", "test_append_indexed");
+        let table_descriptor = TableDescriptor::builder()
+            .schema(
+                Schema::builder()
+                    .column("c1", DataTypes::int())
+                    .build()
+                    .expect("schema"),
+            )
+            .log_format(LogFormat::INDEXED)
+            .build()
+            .expect("table descriptor");
+        create_table(&admin, &table_path, &table_descriptor).await;
+
+        let table = connection.get_table(&table_path).await.expect("table");
+        let error = table.new_append().err().expect("must reject INDEXED");
+        assert!(error.to_string().contains("uses INDEXED format"), "{error}");
     }
 
     #[tokio::test]
