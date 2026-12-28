@@ -24,6 +24,22 @@ is unchanged.
 Explicit settings remain effective. To retain the previous behavior, set
 `log.retention.roll-active-segment.enabled: false` before upgrading.
 
+### RocksDB Background Threads Auto-Sized by Default
+
+In v1.1, `kv.rocksdb.thread.num` defaults to `-1` instead of `2`.
+TabletServers now auto-size `max_background_jobs` from the CPU count available to the JVM
+using `clamp(floor(3 * vCPUs / 4), 2, 16)` (for example, `3` on 4 vCPUs, `6` on 8 vCPUs,
+`12` on 16 vCPUs, and `16` on 22 or more vCPUs).
+
+After upgrading, TabletServers with 4 or more vCPUs can run more concurrent RocksDB background
+flush and compaction jobs across their shared `Env::Default()` thread pools. This relieves
+single-thread compaction bottlenecks under sustained primary-key writes and may increase
+background CPU and disk I/O utilization during compaction catch-up. On bandwidth-constrained
+storage, use `kv.rocksdb.shared-rate-limiter.bytes-per-sec` to bound background write throughput.
+
+Explicit settings remain effective. To retain the previous behavior, set
+`kv.rocksdb.thread.num: 2` in `server.yaml` before upgrading (requires a TabletServer restart).
+
 ### Request Queue Capacity Is Now Shared per Listener Resource Group
 
 In v1.1, all workers in a listener resource group share one soft backpressure threshold for
