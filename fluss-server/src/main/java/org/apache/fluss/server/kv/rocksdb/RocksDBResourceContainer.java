@@ -391,11 +391,26 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return configuration.get(option);
     }
 
+    @VisibleForTesting
+    static int resolveMaxBackgroundJobs(int configuredThreads, int availableProcessors) {
+        if (configuredThreads == -1) {
+            return Math.max(2, Math.min(16, (availableProcessors * 3) / 4));
+        }
+        checkArgument(
+                configuredThreads > 0,
+                "Invalid value %s for %s: must be a positive integer or -1 for auto-sizing.",
+                configuredThreads,
+                ConfigOptions.KV_MAX_BACKGROUND_THREADS.key());
+        return configuredThreads;
+    }
+
     @SuppressWarnings("ConstantConditions")
     private DBOptions setDBOptionsFromConfigurableOptions(DBOptions currentOptions)
             throws IOException {
         currentOptions.setMaxBackgroundJobs(
-                internalGetOption(ConfigOptions.KV_MAX_BACKGROUND_THREADS));
+                resolveMaxBackgroundJobs(
+                        internalGetOption(ConfigOptions.KV_MAX_BACKGROUND_THREADS),
+                        Runtime.getRuntime().availableProcessors()));
 
         currentOptions.setMaxOpenFiles(internalGetOption(ConfigOptions.KV_MAX_OPEN_FILES));
 

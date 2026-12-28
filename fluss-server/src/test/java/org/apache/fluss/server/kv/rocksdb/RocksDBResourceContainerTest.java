@@ -53,6 +53,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -63,6 +64,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.Set;
 
+import static org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer.resolveMaxBackgroundJobs;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -450,6 +452,39 @@ class RocksDBResourceContainerTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({
+        "0, 2", "1, 2", "2, 2", "3, 2", "4, 3", "8, 6", "12, 9", "16, 12", "20, 15", "22, 16",
+        "24, 16", "32, 16", "64, 16"
+    })
+    void testAutoSizedMaxBackgroundJobs(int cpus, int expectedJobs) {
+        assertThat(resolveMaxBackgroundJobs(-1, cpus)).isEqualTo(expectedJobs);
+    }
+
+    @Test
+    void testDefaultMaxBackgroundJobs() throws Exception {
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer()) {
+            assertThat(container.getDbOptions().maxBackgroundJobs())
+                    .isEqualTo(
+                            resolveMaxBackgroundJobs(
+                                    -1, Runtime.getRuntime().availableProcessors()));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {1, 4, 20})
+    void testExplicitMaxBackgroundJobs(int configuredThreads) {
+        assertThat(resolveMaxBackgroundJobs(configuredThreads, 8)).isEqualTo(configuredThreads);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, -2})
+    void testInvalidMaxBackgroundJobs(int configuredThreads) {
+        assertThatThrownBy(() -> resolveMaxBackgroundJobs(configuredThreads, 8))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("kv.rocksdb.thread.num");
+    }
+
     @Test
     void testConfigurationOptionsFromConfig() throws Exception {
         Configuration configuration = new Configuration();
@@ -484,6 +519,7 @@ class RocksDBResourceContainerTest {
 
             DBOptions dbOptions = optionsContainer.getDbOptions();
             assertThat(dbOptions.maxOpenFiles()).isEqualTo(-1);
+            assertThat(dbOptions.maxBackgroundJobs()).isEqualTo(4);
             assertThat(dbOptions.useDirectReads()).isTrue();
             assertThat(dbOptions.useDirectIoForFlushAndCompaction()).isTrue();
             assertThat(dbOptions.infoLogLevel()).isEqualTo(InfoLogLevel.DEBUG_LEVEL);
