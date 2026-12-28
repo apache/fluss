@@ -587,25 +587,6 @@ abstract class FlinkTableFactoryTest {
     }
 
     @Test
-    void testStreamingReadWithDeletionVectorsDoesNotReadLake() {
-        Map<String, String> properties = getBasicOptionsWithBucketKey();
-        // With a full cache, only a lake read creates the lake source, which the test plugin does
-        // not implement.
-        properties.put("lookup.cache", "FULL");
-        properties.put("table.datalake.enabled", "true");
-        properties.put("table.datalake.format", "paimon");
-        ScanTableSource source = createFullCacheTableSource(createBasicSchema(), properties);
-        assertThatThrownBy(() -> source.getScanRuntimeProvider(null))
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("paimon");
-
-        properties.put("table.datalake.deletion-vectors.enabled", "true");
-        ScanTableSource sourceWithDeletionVectors =
-                createFullCacheTableSource(createBasicSchema(), properties);
-        assertThat(sourceWithDeletionVectors.getScanRuntimeProvider(null)).isNotNull();
-    }
-
-    @Test
     void testLookupFullCacheRejectsMissingCustomShuffle() {
         Map<String, String> properties = getBasicOptionsWithBucketKey();
         properties.put("lookup.cache", "FULL");

@@ -31,6 +31,7 @@ import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
+import org.apache.fluss.lake.source.Planner;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -50,6 +51,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -81,7 +83,8 @@ class LakeSplitGeneratorTest {
      * STRING, c STRING; PK a+c) whose single partition "p" has {@code partitionBucketCount}
      * enumerated buckets and a single lake split landing in {@code lakeSplitBucket}.
      */
-    private static LakeSplitGenerator createGenerator(int partitionBucketCount, int lakeSplitBucket)
+    private static LakeSplitGenerator createGenerator(
+            int partitionBucketCount, int lakeSplitBucket, boolean deletionVectors)
             throws Exception {
         TablePath tablePath = TablePath.of("db", "pk_table");
         TableDescriptor descriptor =
@@ -95,6 +98,9 @@ class LakeSplitGeneratorTest {
                                         .build())
                         .distributedBy(TABLE_LEVEL_BUCKET_COUNT, "a")
                         .partitionedBy("c")
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+                                deletionVectors)
                         .build();
         TableInfo tableInfo = TableInfo.of(tablePath, 1L, 1, descriptor, null, 1L, 1L);
 
@@ -108,6 +114,13 @@ class LakeSplitGeneratorTest {
                             TablePath ignored) {
                         return CompletableFuture.completedFuture(
                                 new LakeSnapshot(1L, new HashMap<>()));
+                    }
+
+                    @Override
+                    public CompletableFuture<DeletionVectors> getDeletionVectors(
+                            TablePath ignored, TableBucket bucket, @Nullable Long lakeSnapshotId) {
+                        return CompletableFuture.completedFuture(
+                                new DeletionVectors(1L, 0L, 0L, null, Collections.emptyMap()));
                     }
                 };
         OffsetsInitializer.BucketOffsetsRetriever retriever = new ZeroOffsetsRetriever();
@@ -128,7 +141,8 @@ class LakeSplitGeneratorTest {
                 retriever,
                 OffsetsInitializer.latest(),
                 partitionBucketCount,
-                () -> Collections.singleton(partitionInfo));
+                () -> Collections.singleton(partitionInfo),
+                false);
     }
 
     private static class ZeroOffsetsRetriever implements OffsetsInitializer.BucketOffsetsRetriever {
@@ -165,10 +179,11 @@ class LakeSplitGeneratorTest {
         }
     }
 
-    @Test
-    void testPrimaryKeyOutOfRangeLakeBucketFailsLoud() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPrimaryKeyOutOfRangeLakeBucketFailsLoud(boolean deletionVectors) throws Exception {
         // lake split lands in bucket 5, which is outside [0, 2)
-        LakeSplitGenerator generator = createGenerator(2, 5);
+        LakeSplitGenerator generator = createGenerator(2, 5, deletionVectors);
         assertThatThrownBy(generator::generateHybridLakeFlussSplits)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("outside the enumerated range")
@@ -179,7 +194,7 @@ class LakeSplitGeneratorTest {
     void testPrimaryKeyInRangeLakeBucketSucceeds() throws Exception {
         // lake split lands in bucket 1, which is within [0, 4)
         int partitionBucketCount = 4;
-        LakeSplitGenerator generator = createGenerator(partitionBucketCount, 1);
+        LakeSplitGenerator generator = createGenerator(partitionBucketCount, 1, false);
 
         // no out-of-range bucket: generation succeeds and produces one hybrid lake+log split per
         // bucket of the partition's enumerated range [0, partitionBucketCount)
@@ -250,7 +265,8 @@ class LakeSplitGeneratorTest {
                         retriever,
                         OffsetsInitializer.latest(),
                         2,
-                        () -> Collections.singleton(partition));
+                        () -> Collections.singleton(partition),
+                        false);
 
         List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
@@ -372,6 +388,15 @@ class LakeSplitGeneratorTest {
                 Arrays.asList(
                         lakeSplit(ACTIVE.getPartitionName(), "file-1"),
                         lakeSplit("20240101", "file-2"));
+        List<Long> plannedSnapshots = new ArrayList<>();
+        LakeSource<LakeSplit> lakeSource =
+                new TestingLakeSource() {
+                    @Override
+                    public Planner<LakeSplit> createPlanner(PlannerContext context) {
+                        plannedSnapshots.add(context.snapshotId());
+                        return () -> lakeSplits;
+                    }
+                };
         byte[] deletionVector = {1};
         TestAdminAdapter admin =
                 new TestAdminAdapter() {
@@ -385,9 +410,10 @@ class LakeSplitGeneratorTest {
                     @Override
                     public CompletableFuture<DeletionVectors> getDeletionVectors(
                             TablePath ignored, TableBucket bucket, @Nullable Long lakeSnapshotId) {
+                        // the leader of bucket 1 is already on the next snapshot
                         return CompletableFuture.completedFuture(
                                 new DeletionVectors(
-                                        1L,
+                                        bucket.getBucket() == 0 ? 1L : 2L,
                                         10L,
                                         bucket.getBucket() == 0 ? 20L : 10L,
                                         null,
@@ -399,13 +425,15 @@ class LakeSplitGeneratorTest {
                 new LakeSplitGenerator(
                                 tableInfo(true, true),
                                 admin,
-                                TestingLakeSource.fromSplits(lakeSplits),
+                                lakeSource,
                                 new ZeroOffsetsRetriever(),
                                 OffsetsInitializer.latest(),
                                 2,
-                                () -> Collections.singleton(ACTIVE))
+                                () -> Collections.singleton(ACTIVE),
+                                false)
                         .generateHybridLakeFlussSplits();
 
+        assertThat(plannedSnapshots).containsExactly(1L, 2L);
         // the partition that is only in the lake has no leader to ask for deletion vectors
         assertThat(splits)
                 .extracting(SourceSplitBase::getPartitionName)
@@ -426,12 +454,8 @@ class LakeSplitGeneratorTest {
     }
 
     private static LakeSplit lakeSplit(String partitionName, String fileName) {
-        return new TestingLakeSplit(0, Collections.singletonList(partitionName)) {
-            @Override
-            public List<String> fileNames() {
-                return Collections.singletonList(fileName);
-            }
-        };
+        return new TestingLakeSplit(
+                0, Collections.singletonList(partitionName), Collections.singletonList(fileName));
     }
 
     private List<SourceSplitBase> generateSplits(
@@ -453,7 +477,8 @@ class LakeSplitGeneratorTest {
                         new ZeroOffsetsRetriever(),
                         new NoStoppingOffsetsInitializer(),
                         2,
-                        () -> new HashSet<>(Arrays.asList(ACTIVE, HISTORICAL)));
+                        () -> new HashSet<>(Arrays.asList(ACTIVE, HISTORICAL)),
+                        true);
         return generator.generateHybridLakeFlussSplits();
     }
 

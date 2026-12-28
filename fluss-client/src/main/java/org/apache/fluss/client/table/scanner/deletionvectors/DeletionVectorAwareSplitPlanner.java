@@ -30,16 +30,16 @@ import org.apache.fluss.utils.ExceptionUtils;
 import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.TimeUtils;
 import org.apache.fluss.utils.concurrent.FutureUtils;
-import org.apache.fluss.utils.types.Tuple2;
 
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
@@ -49,6 +49,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.fluss.client.utils.ClientUtils.checkLakeBucket;
 import static org.apache.fluss.metadata.ResolvedPartitionSpec.PARTITION_SPEC_SEPARATOR;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -101,18 +102,22 @@ public final class DeletionVectorAwareSplitPlanner {
     }
 
     /**
-     * Plans the splits of {@code buckets}. Data files of other buckets in the lake, such as those
-     * of dropped partitions, are not planned.
+     * Plans the splits of {@code buckets}. Data files of other partitions in the lake, such as
+     * dropped ones, are not planned.
      *
+     * @param buckets all buckets of the partitions to read
      * @param partitionNames the names of the buckets' partitions by id, empty if the table is not
      *     partitioned
+     * @param plannedLakeSplits the lake splits the caller has already planned, by snapshot id
      */
     public List<DeletionVectorAwareSplit> plan(
-            Collection<TableBucket> buckets, Map<Long, String> partitionNames)
+            Collection<TableBucket> buckets,
+            Map<Long, String> partitionNames,
+            Map<Long, List<LakeSplit>> plannedLakeSplits)
             throws IOException, InterruptedException {
         Map<TableBucket, DeletionVectors> deletionVectors = fetchDeletionVectors(buckets);
         List<DeletionVectorAwareSplit> splits = new ArrayList<>();
-        planLakeSplits(deletionVectors, partitionNames, splits);
+        planLakeSplits(deletionVectors, partitionNames, plannedLakeSplits, splits);
         planLogSplits(deletionVectors, splits);
         return splits;
     }
@@ -120,39 +125,43 @@ public final class DeletionVectorAwareSplitPlanner {
     private void planLakeSplits(
             Map<TableBucket, DeletionVectors> deletionVectors,
             Map<Long, String> partitionNames,
+            Map<Long, List<LakeSplit>> plannedLakeSplits,
             List<DeletionVectorAwareSplit> splits)
             throws IOException {
+        Map<String, Map<Integer, TableBucket>> bucketsByPartition = new HashMap<>();
         // the leaders may be on different lake snapshots
-        Map<Long, Map<Tuple2<String, Integer>, TableBucket>> bucketsBySnapshot =
-                new LinkedHashMap<>();
+        Set<Long> snapshotIds = new LinkedHashSet<>();
         for (Map.Entry<TableBucket, DeletionVectors> entry : deletionVectors.entrySet()) {
-            long snapshotId = entry.getValue().getLakeSnapshotId();
-            if (snapshotId >= 0) {
-                TableBucket bucket = entry.getKey();
-                bucketsBySnapshot
-                        .computeIfAbsent(snapshotId, k -> new HashMap<>())
-                        .put(
-                                Tuple2.of(
-                                        getPartitionName(bucket, partitionNames),
-                                        bucket.getBucket()),
-                                bucket);
+            TableBucket bucket = entry.getKey();
+            bucketsByPartition
+                    .computeIfAbsent(getPartitionName(bucket, partitionNames), k -> new HashMap<>())
+                    .put(bucket.getBucket(), bucket);
+            if (entry.getValue().getLakeSnapshotId() >= 0) {
+                snapshotIds.add(entry.getValue().getLakeSnapshotId());
             }
         }
-        for (Map.Entry<Long, Map<Tuple2<String, Integer>, TableBucket>> entry :
-                bucketsBySnapshot.entrySet()) {
-            long snapshotId = entry.getKey();
-            for (LakeSplit lakeSplit : lakeSource.createPlanner(() -> snapshotId).plan()) {
+        for (long snapshotId : snapshotIds) {
+            List<LakeSplit> lakeSplits = plannedLakeSplits.get(snapshotId);
+            if (lakeSplits == null) {
+                lakeSplits = lakeSource.createPlanner(() -> snapshotId).plan();
+            }
+            for (LakeSplit lakeSplit : lakeSplits) {
                 String partitionName = String.join(PARTITION_SPEC_SEPARATOR, lakeSplit.partition());
-                TableBucket bucket =
-                        entry.getValue().get(Tuple2.of(partitionName, lakeSplit.bucket()));
-                if (bucket != null) {
+                Map<Integer, TableBucket> buckets = bucketsByPartition.get(partitionName);
+                if (buckets == null) {
+                    continue;
+                }
+                checkLakeBucket(tablePath, partitionName, lakeSplit.bucket(), buckets.size());
+                TableBucket bucket = buckets.get(lakeSplit.bucket());
+                DeletionVectors bucketDeletionVectors = deletionVectors.get(bucket);
+                if (bucketDeletionVectors.getLakeSnapshotId() == snapshotId) {
                     splits.add(
                             new DeletionVectorAwareLakeSplit(
                                     bucket,
                                     lakeSplit,
                                     getSplitDeletionVectors(
                                             lakeSplit,
-                                            deletionVectors.get(bucket).getLakeDeletionVectors())));
+                                            bucketDeletionVectors.getLakeDeletionVectors())));
                 }
             }
         }

@@ -363,10 +363,7 @@ public class FlinkTableSource
 
     private boolean isLakeSourceEnabled() {
         return lakeUnionReadEnabled
-                && startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL
-                // Deletion vectors only cover the log up to a fixed offset, so streaming reads
-                // start with the KV snapshot instead.
-                && !(streaming && tableConfig.isDeletionVectorsEnabled());
+                && startupOptions.startupMode == FlinkConnectorOptions.ScanStartupMode.FULL;
     }
 
     private boolean canPushDownLimit() {

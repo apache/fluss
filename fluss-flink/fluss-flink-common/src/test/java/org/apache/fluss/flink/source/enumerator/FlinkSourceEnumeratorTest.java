@@ -20,8 +20,12 @@ package org.apache.fluss.flink.source.enumerator;
 import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.KvSnapshots;
+import org.apache.fluss.client.metadata.LakeSnapshot;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLakeSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplit;
 import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
@@ -31,6 +35,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.KvBatchStrategy;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
@@ -1650,6 +1655,140 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
             s2 = new LogSplit(t2, "p2", 0);
             assertThat(enumerator.getSplitOwner(s1)).isEqualTo(1);
             assertThat(enumerator.getSplitOwner(s2)).isEqualTo(2);
+        }
+    }
+
+    @Test
+    void testSpreadDeletionVectorAwareSplitsOfBucket() throws Throwable {
+        TableInfo tableInfo = deletionVectorsTable(DEFAULT_PK_TABLE_DESCRIPTOR);
+        List<LakeSplit> lakeSplits = new ArrayList<>();
+        for (int i = 0; i < 3; i++) {
+            lakeSplits.add(
+                    new TestingLakeSplit(
+                            0, Collections.emptyList(), Collections.singletonList("file-" + i)));
+        }
+        try (MockSplitEnumeratorContext<SourceSplitBase> context =
+                        new MockSplitEnumeratorContext<>(2);
+                FlinkSourceEnumerator enumerator =
+                        createLakeEnumerator(context, tableInfo, lakeSplits, false)) {
+            enumerator.start(new DeletionVectorsAdmin(tableInfo));
+            context.runNextOneTimeCallable();
+
+            registerReader(context, enumerator, 1);
+            List<SourceSplitBase> splitsOfReader1 = getReadersAssignments(context).get(1);
+            assertThat(splitsOfReader1).extracting(this::describe).containsExactly("file-1", "log");
+            // the splits of the reader that is not registered yet stay in the checkpoint
+            assertThat(enumerator.snapshotState(1L).getUnassignedSplits())
+                    .extracting(this::describe)
+                    .containsExactly("file-0", "file-2");
+
+            registerReader(context, enumerator, 0);
+            assertThat(getReadersAssignments(context).get(0))
+                    .extracting(this::describe)
+                    .containsExactly("file-0", "file-2");
+        }
+    }
+
+    @Test
+    void testStreamingReadWithDeletionVectors() throws Throwable {
+        TableInfo tableInfo = deletionVectorsTable(DEFAULT_AUTO_PARTITIONED_PK_TABLE_DESCRIPTOR);
+        SnapshotAdmin admin = new DeletionVectorsAdmin(tableInfo);
+        LakeSplit activeLakeSplit =
+                new TestingLakeSplit(0, Collections.singletonList(admin.partitionName()));
+        LakeSplit expiredLakeSplit = new TestingLakeSplit(0, Collections.singletonList("expired"));
+        try (MockSplitEnumeratorContext<SourceSplitBase> context =
+                        new MockSplitEnumeratorContext<>(1);
+                FlinkSourceEnumerator enumerator =
+                        createLakeEnumerator(
+                                context,
+                                tableInfo,
+                                Arrays.asList(activeLakeSplit, expiredLakeSplit),
+                                true)) {
+            enumerator.start(admin);
+            registerReader(context, enumerator, 0);
+
+            List<SourceSplitBase> splits = getReadersAssignments(context).get(0);
+            assertThat(splits).hasSize(2);
+            assertThat(splits.get(0).getPartitionName()).isEqualTo("expired");
+            assertThat(((LakeSnapshotSplit) splits.get(0)).getLakeSplit())
+                    .isSameAs(expiredLakeSplit);
+            // follow the changelog from the offset of the lake snapshot
+            LakeSnapshotAndFlussLogSplit split = (LakeSnapshotAndFlussLogSplit) splits.get(1);
+            assertThat(split.getLakeSplits()).containsExactly(activeLakeSplit);
+            assertThat(split.getStartingOffset()).isEqualTo(10L);
+            assertThat(split.isStreaming()).isTrue();
+        }
+    }
+
+    private String describe(SourceSplitBase split) {
+        DeletionVectorAwareSplit deletionVectorAwareSplit =
+                ((DeletionVectorAwareSourceSplit) split).getSplit();
+        return deletionVectorAwareSplit instanceof DeletionVectorAwareLakeSplit
+                ? ((DeletionVectorAwareLakeSplit) deletionVectorAwareSplit)
+                        .getLakeSplit()
+                        .fileNames()
+                        .get(0)
+                : "log";
+    }
+
+    private TableInfo deletionVectorsTable(TableDescriptor descriptor) {
+        return TableInfo.of(
+                defaultTablePath,
+                1L,
+                1,
+                TableDescriptor.builder(descriptor)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
+                        .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                        .build(),
+                DEFAULT_REMOTE_DATA_DIR,
+                0L,
+                0L);
+    }
+
+    private FlinkSourceEnumerator createLakeEnumerator(
+            MockSplitEnumeratorContext<SourceSplitBase> context,
+            TableInfo tableInfo,
+            List<LakeSplit> lakeSplits,
+            boolean streaming) {
+        return new FlinkSourceEnumerator(
+                defaultTablePath,
+                flussConf,
+                true,
+                tableInfo.isPartitioned(),
+                context,
+                OffsetsInitializer.full(),
+                0L,
+                streaming,
+                null,
+                TestingLakeSource.fromSplits(lakeSplits),
+                LeaseContext.DEFAULT,
+                // there is no KV snapshot lease to drop
+                true);
+    }
+
+    /** An admin of a table with deletion vectors, whose bucket is tiered up to offset 10. */
+    private static class DeletionVectorsAdmin extends SnapshotAdmin {
+        private final TableBucket bucket;
+
+        DeletionVectorsAdmin(TableInfo tableInfo) {
+            super(tableInfo, ReadMode.HIGH_WATERMARK, 1);
+            this.bucket =
+                    new TableBucket(
+                            tableInfo.getTableId(), tableInfo.isPartitioned() ? 1L : null, 0);
+        }
+
+        @Override
+        public CompletableFuture<LakeSnapshot> getReadableLakeSnapshot(TablePath path) {
+            return CompletableFuture.completedFuture(
+                    new LakeSnapshot(1L, Collections.singletonMap(bucket, 10L)));
+        }
+
+        @Override
+        public CompletableFuture<DeletionVectors> getDeletionVectors(
+                TablePath path, TableBucket bucket, @Nullable Long lakeSnapshotId) {
+            return CompletableFuture.completedFuture(
+                    new DeletionVectors(1L, 10L, 20L, null, Collections.emptyMap()));
         }
     }
 

@@ -20,6 +20,7 @@ package org.apache.fluss.flink.source.reader;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLakeSplit;
 import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
 import org.apache.fluss.client.table.scanner.log.OffsetCommitCallback;
 import org.apache.fluss.client.table.writer.UpsertResult;
@@ -50,6 +51,8 @@ import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.RecordReader;
+import org.apache.fluss.lake.source.RowWithPosResult;
+import org.apache.fluss.lake.source.SupportsRowPositions;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -609,7 +612,7 @@ class FlinkSourceReaderTest extends FlinkTestBase {
     }
 
     @Test
-    void testResumeDeletionVectorAwareSplit() throws Exception {
+    void testResumeDeletionVectorAwareSplits() throws Exception {
         TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "resume_deletion_vector_aware");
         TableDescriptor tableDescriptor =
                 TableDescriptor.builder()
@@ -617,21 +620,30 @@ class FlinkSourceReaderTest extends FlinkTestBase {
                         .distributedBy(1, "id")
                         .build();
         long tableId = createTable(tablePath, tableDescriptor);
-        upsert(tablePath, row(1, "old"));
-        upsert(tablePath, row(2, "live"));
+        TableBucket bucket = new TableBucket(tableId, 0);
+        LakeSource<LakeSplit> lakeSource =
+                new RowPositionsLakeSource(Arrays.asList(row(1, "old"), row(2, "live")));
         long endOffset = upsert(tablePath, row(1, "new")).getLogEndOffset();
-        // the update of key 1 deletes the row at offset 0
-        SourceSplitBase split =
+        // the update of key 1 deletes the row at position 0 of the data file
+        SourceSplitBase lakeSplit =
                 new DeletionVectorAwareSourceSplit(
-                        new DeletionVectorAwareLogSplit(
-                                new TableBucket(tableId, 0), 0L, endOffset, bitmap(0L)),
+                        new DeletionVectorAwareLakeSplit(
+                                bucket,
+                                new TestingLakeSplit(
+                                        0,
+                                        Collections.emptyList(),
+                                        Collections.singletonList("file")),
+                                Collections.singletonMap("file", bitmap(0L))),
                         null,
                         0,
                         0);
+        SourceSplitBase logSplit =
+                new DeletionVectorAwareSourceSplit(
+                        new DeletionVectorAwareLogSplit(bucket, 0L, endOffset, null), null, 1, 0);
 
         List<SourceSplitBase> checkpoint;
-        try (TestingFlinkSourceReader<RowData> reader = createLakeReader(tablePath)) {
-            reader.addSplits(Collections.singletonList(split));
+        try (TestingFlinkSourceReader<RowData> reader = createLakeReader(tablePath, lakeSource)) {
+            reader.addSplits(Arrays.asList(lakeSplit, logSplit));
             TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
             retry(
                     Duration.ofMinutes(1),
@@ -642,21 +654,26 @@ class FlinkSourceReaderTest extends FlinkTestBase {
             checkpoint = reader.snapshotState(1L);
             assertThat(readNamesToEnd(reader, output)).containsExactly("live", "new");
         }
-        try (TestingFlinkSourceReader<RowData> restoredReader = createLakeReader(tablePath)) {
+        try (TestingFlinkSourceReader<RowData> restoredReader =
+                createLakeReader(tablePath, lakeSource)) {
             restoredReader.addSplits(checkpoint);
             assertThat(readNamesToEnd(restoredReader, new TestingReaderOutput<>()))
                     .containsExactly("new");
         }
     }
 
-    private TestingFlinkSourceReader<RowData> createLakeReader(TablePath tablePath)
-            throws Exception {
+    private TestingFlinkSourceReader<RowData> createLakeReader(
+            TablePath tablePath, LakeSource<LakeSplit> lakeSource) throws Exception {
         return createReader(
                 clientConf,
                 tablePath,
                 DEFAULT_PK_TABLE_SCHEMA.getRowType(),
-                new TestingReaderContext(),
-                new TestingLakeSource());
+                // the metrics are closed once all splits are read
+                new TestingReaderContext(
+                        new org.apache.flink.configuration.Configuration(),
+                        InternalSourceReaderMetricGroup.mock(
+                                new MetricListener().getMetricGroup())),
+                lakeSource);
     }
 
     private static List<String> readNamesToEnd(
@@ -1419,6 +1436,38 @@ class FlinkSourceReaderTest extends FlinkTestBase {
                 return;
             }
             super.commitOffsetsAsync(offsetsToCommit, callback);
+        }
+    }
+
+    /** A lake source whose splits read the rows of a data file named "file". */
+    private static final class RowPositionsLakeSource extends TestingLakeSource {
+
+        private final List<InternalRow> rows;
+
+        private RowPositionsLakeSource(List<InternalRow> rows) {
+            this.rows = rows;
+        }
+
+        @Override
+        public RecordReader createRecordReader(ReaderContext<LakeSplit> context) {
+            return new RowPositionsReader();
+        }
+
+        private final class RowPositionsReader implements RecordReader, SupportsRowPositions {
+
+            @Override
+            public CloseableIterator<LogRecord> read() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public CloseableIterator<RowWithPosResult> readWithPos() {
+                List<RowWithPosResult> result = new ArrayList<>();
+                for (InternalRow row : rows) {
+                    result.add(new RowWithPosResult().set(row, result.size(), "file"));
+                }
+                return CloseableIterator.wrap(result.iterator());
+            }
         }
     }
 

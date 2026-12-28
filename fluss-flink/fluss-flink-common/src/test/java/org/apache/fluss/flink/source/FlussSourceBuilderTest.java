@@ -26,15 +26,11 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.FlinkConnectorOptions.ScanReadMode;
 import org.apache.fluss.flink.source.deserializer.FlussDeserializationSchema;
 import org.apache.fluss.flink.utils.FlinkTestBase;
-import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
-import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.protocol.ReadMode;
-import org.apache.fluss.server.zk.data.BucketAssignment;
-import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.types.RowType;
 
 import org.apache.flink.api.common.typeinfo.TypeInformation;
@@ -261,43 +257,6 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
         assertThat(source.isStreaming()).isFalse();
         assertThat(source.getStoppingOffsetsInitializer())
                 .isInstanceOf(LatestOffsetsInitializer.class);
-    }
-
-    @Test
-    void testStreamingReadWithDeletionVectorsDoesNotReadLake() throws Exception {
-        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "streaming_deletion_vectors");
-        // tables with deletion vectors cannot be created through the API yet
-        FLUSS_CLUSTER_EXTENSION
-                .getMetadataManager()
-                .createTable(
-                        tablePath,
-                        FLUSS_CLUSTER_EXTENSION.getRemoteDataDir(),
-                        TableDescriptor.builder(DEFAULT_PK_TABLE_DESCRIPTOR)
-                                .property(ConfigOptions.TABLE_DATALAKE_ENABLED, true)
-                                .property(
-                                        ConfigOptions.TABLE_DATALAKE_FORMAT, DataLakeFormat.PAIMON)
-                                .property(
-                                        ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
-                                .property(
-                                        ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION,
-                                        KvValueLayout.TAGGED.version())
-                                .build()
-                                .withReplicationFactor(1),
-                        TableAssignment.builder().add(0, BucketAssignment.of(0)).build(),
-                        false);
-        FlussSourceBuilder<TestRecord> builder =
-                FlussSource.<TestRecord>builder()
-                        .setBootstrapServers(bootstrapServers)
-                        .setDatabase(DEFAULT_DB)
-                        .setTable(tablePath.getTableName())
-                        .setStartingOffsets(OffsetsInitializer.full())
-                        .setDeserializationSchema(new TestDeserializationSchema());
-
-        assertThat(builder.build()).isNotNull();
-        // the test plugin does not implement the lake source
-        assertThatThrownBy(() -> builder.setBatch().build())
-                .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("paimon");
     }
 
     @Test

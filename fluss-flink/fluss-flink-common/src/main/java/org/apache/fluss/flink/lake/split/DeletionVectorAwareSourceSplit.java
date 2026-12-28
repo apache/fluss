@@ -22,6 +22,8 @@ import org.apache.fluss.flink.source.split.SourceSplitBase;
 
 import javax.annotation.Nullable;
 
+import java.util.Objects;
+
 /** The Flink split of a {@link DeletionVectorAwareSplit}. */
 public class DeletionVectorAwareSourceSplit extends SourceSplitBase {
 
@@ -69,6 +71,16 @@ public class DeletionVectorAwareSourceSplit extends SourceSplitBase {
     @Override
     public byte splitKind() {
         return DELETION_VECTOR_AWARE_SPLIT_KIND;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        return super.equals(o) && splitIndex == ((DeletionVectorAwareSourceSplit) o).splitIndex;
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(super.hashCode(), splitIndex);
     }
 
     @Override

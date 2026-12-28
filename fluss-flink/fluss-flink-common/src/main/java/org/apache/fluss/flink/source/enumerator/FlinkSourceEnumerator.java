@@ -32,6 +32,7 @@ import org.apache.fluss.config.KvBatchStrategy;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
 import org.apache.fluss.flink.lake.LakeSplitGenerator;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.source.FlinkSource;
@@ -101,7 +102,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  *   <li>Get the all splits(lake split + kv snapshot split + log split) for a table of Fluss to be
  *       read.
  *   <li>Assign the splits to readers with the guarantee that the splits belong to the same bucket
- *       will be assigned to same reader.
+ *       will be assigned to same reader, except for {@link DeletionVectorAwareSourceSplit}s.
  * </ul>
  */
 @Internal
@@ -1293,7 +1294,8 @@ public class FlinkSourceEnumerator
                             bucketOffsetsRetriever,
                             stoppingOffsetsInitializer,
                             tableInfo.getNumBuckets(),
-                            this::listPartitions);
+                            this::listPartitions,
+                            streaming);
             List<SourceSplitBase> generatedSplits =
                     lakeSplitGenerator.generateHybridLakeFlussSplits();
             if (generatedSplits == null) {
@@ -1527,7 +1529,8 @@ public class FlinkSourceEnumerator
      * <p>The resulting distribution of splits of a single table has the following contract:
      *
      * <ul>
-     *   <li>1. Splits in same bucket are assigned to same subtask
+     *   <li>1. Splits in same bucket are assigned to same subtask, except for the {@link
+     *       DeletionVectorAwareSourceSplit}s, which don't depend on each other
      *   <li>2. Uniformly distributed across subtasks
      *   <li>3. For partitioned table, the buckets in same partition are round-robin distributed
      *       (strictly clockwise w.r.t. ascending subtask indices) by using the partition id as the
@@ -1541,6 +1544,11 @@ public class FlinkSourceEnumerator
      */
     @VisibleForTesting
     protected int getSplitOwner(SourceSplitBase split) {
+        if (split instanceof DeletionVectorAwareSourceSplit) {
+            return ((DeletionVectorAwareSourceSplit) split).getSplitIndex()
+                    % context.currentParallelism();
+        }
+
         TableBucket tableBucket = split.getTableBucket();
         int startIndex =
                 tableBucket.getPartitionId() == null
