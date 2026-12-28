@@ -30,3 +30,18 @@ The Otter Crew is welcome in Fluss talks, tutorials, demos, blog posts and commu
 - Don't use the mascots as the logo of another product, or in a way that suggests the project endorses it.
 
 The [ASF trademark policy](https://www.apache.org/foundation/marks/) applies to Apache Fluss names and logos.
+
+## Drawing the Otter Crew
+
+Making new artwork? Start from the images above and keep the three otters easy to tell apart. They differ in build, pose and personality, not only in clothes.
+
+| Crew&nbsp;member | Personality and build | Typical poses | Main colors |
+|---|---|---|---|
+| **Ripple** | Playful and bold; the smallest and most athletic | Surfing, jumping, fist raised | Blue `#1E7BFF` |
+| **Pebble** | Calm and dependable; medium height, sturdy | Arms folded, steady on the board | Teal `#118C87`, yellow `#F5C23A` |
+| **Delta** | Curious, an explorer; the tallest and slightly leaner | Scanning the horizon, leading the way | Purple `#7A3FF2` |
+
+- **Style:** polished 3D cartoon with crisp outlines, soft shading and bright colors.
+- **Backgrounds:** a mountain river for scenes, plain white for diagrams.
+- **Diagrams:** keep them simple, with large labels and a clear left-to-right flow.
+- **Logos:** place the original logo files on the finished artwork. Don't redraw, recolor or stretch them.
