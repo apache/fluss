@@ -51,4 +51,4 @@ Fluss aims to provide a unified streaming storage for real-time analytics, offer
 
 If you're looking for a feature that doesn't exist in Fluss, you're probably not alone. Others likely have similar needs. Please open a [GitHub Issue](https://github.com/apache/fluss/issues/new) describing the feature you'd like to see, why you need it, and how it should work.
 
-When creating your feature request, start by clearly documenting your requirements and avoid jumping straight to implementation details. For substantial features or architectural changes that need broader community input, consider submitting a [Fluss Improvement Proposal (FIP)](https://cwiki.apache.org/confluence/display/FLUSS/Fluss+Improvement+Proposals). FIPs offer a formal process to propose, discuss, and document significant project enhancements.
+When creating your feature request, start by clearly documenting your requirements and avoid jumping straight to implementation details. For major features, architectural changes, or changes to public interfaces, see [Propose a FIP](propose-a-fip.md) to learn how to discuss the design with the community.
