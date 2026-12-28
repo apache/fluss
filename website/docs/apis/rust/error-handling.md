@@ -85,6 +85,8 @@ Some errors are transient, where the server may be temporarily unavailable, mid-
 
 `Error::is_retriable()` is available directly on any `Error` value. `RpcError` is always retriable; `FlussAPIError` delegates to the server error code; all other variants return `false`.
 
+For `ProduceLog` and `PutKv` write requests, the background sender preserves server RPC error codes and messages as `FlussAPIError`, including error codes not yet mapped to a named `FlussError` variant (inspect the numeric code via `api_error.code`). Non-retriable write RPC failures such as authentication, authorization, and unsupported API version errors fail fast instead of being retried as `NetworkException`.
+
 ```rust
 match writer.append(&row)?.await {
     Ok(_) => {}

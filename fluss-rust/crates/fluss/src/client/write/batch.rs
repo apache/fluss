@@ -43,6 +43,8 @@ pub struct InnerWriteBatch {
     last_acked_sequence_at_send: i32,
     /// The bucket count the bucket id was computed with, or 0 before routing sets it.
     routing_bucket_count: i32,
+    /// True once a dispatched attempt may have been appended on the server.
+    has_uncertain_delivery: bool,
 }
 
 impl InnerWriteBatch {
@@ -65,6 +67,7 @@ impl InnerWriteBatch {
             sequence_partition_id: None,
             last_acked_sequence_at_send: -1,
             routing_bucket_count: 0,
+            has_uncertain_delivery: false,
         }
     }
 
@@ -265,6 +268,14 @@ impl WriteBatch {
 
     pub(crate) fn set_routing_bucket_count(&mut self, bucket_count: i32) {
         self.inner_batch_mut().routing_bucket_count = bucket_count;
+    }
+
+    pub(crate) fn has_uncertain_delivery(&self) -> bool {
+        self.inner_batch().has_uncertain_delivery
+    }
+
+    pub(crate) fn mark_uncertain_delivery(&mut self) {
+        self.inner_batch_mut().has_uncertain_delivery = true;
     }
 
     pub fn set_writer_state(&mut self, writer_id: i64, batch_base_sequence: i32) {

@@ -170,8 +170,8 @@ impl IdempotenceManager {
     /// committed message").
     ///
     /// For other errors, removes the specific in-flight entry by `batch_id` and
-    /// optionally adjusts downstream sequences. `adjust_sequences` should only be true
-    /// when the batch has NOT exhausted its retries.
+    /// optionally adjusts downstream sequences. Set `adjust_sequences` only when
+    /// no attempt could have appended the batch.
     pub fn handle_failed_batch(
         &self,
         bucket: &TableBucket,
@@ -344,17 +344,21 @@ impl IdempotenceManager {
         }
     }
 
-    /// Returns true if the batch has already been committed on the server.
-    ///
-    /// If the batch's sequence is less than or equal to `last_acked_sequence`, it means
-    /// a higher-sequence batch has already been acknowledged. This implies the current batch
-    /// was also successfully written on the server (otherwise the higher-sequence batch could
-    /// not have been committed).
-    pub fn is_already_committed(&self, bucket: &TableBucket, batch_sequence: i32) -> bool {
+    /// A new writer restarts its sequences at zero. Its ACKs cannot cover a late
+    /// response from the previous writer, even for the same bucket and sequence.
+    pub fn has_covering_ack(
+        &self,
+        bucket: &TableBucket,
+        batch_writer_id: i64,
+        batch_sequence: i32,
+    ) -> bool {
         let entries = self.bucket_entries.lock();
-        entries
-            .get(bucket)
-            .is_some_and(|e| e.last_acked_sequence >= 0 && batch_sequence <= e.last_acked_sequence)
+        batch_writer_id != NO_WRITER_ID
+            && batch_writer_id == self.writer_id()
+            && batch_sequence >= 0
+            && entries
+                .get(bucket)
+                .is_some_and(|e| batch_sequence <= e.last_acked_sequence)
     }
 
     pub fn can_retry_for_error(
@@ -377,13 +381,17 @@ impl IdempotenceManager {
             .is_some_and(|sequence| sequence != sent_sequence);
 
         if error == FlussError::OutOfOrderSequenceException {
-            // Inline is_next_sequence logic to avoid double-locking
             let last_acked_sequence = entry.map_or(-1, |e| e.last_acked_sequence);
-            let is_next = last_acked_sequence + 1 == sent_sequence;
-            // A predecessor acknowledged since this attempt was sent makes the error stale.
-            // Without that progress, an unadjusted next batch must still fail and reset.
+            // A failed batch can leave its sequence reserved without a pending write.
+            // Retrying an unchanged successor cannot fill such a gap.
+            let pending_predecessor = entry.is_some_and(|e| {
+                e.in_flight.iter().any(|batch| {
+                    batch.batch_sequence > last_acked_sequence
+                        && batch.batch_sequence < sent_sequence
+                })
+            });
             return sequence_changed
-                || !is_next
+                || pending_predecessor
                 || last_acked_sequence > last_acked_sequence_at_send;
         }
         if error == FlussError::UnknownWriterIdException {
@@ -498,8 +506,11 @@ mod tests {
 
         // seq=0 IS next expected (last_acked=-1+1=0) → genuine violation, NOT retriable
         assert!(!mgr.can_retry_for_error(&b0, 0, 100, -1, error));
-        // seq=1 is NOT next expected → retriable
+        // Sequence 1 can still make progress while sequence 0 is pending.
         assert!(mgr.can_retry_for_error(&b0, 1, 101, -1, error));
+
+        mgr.handle_failed_batch(&b0, 100, 42, None, false);
+        assert!(!mgr.can_retry_for_error(&b0, 1, 101, -1, error));
     }
 
     #[test]
@@ -586,33 +597,32 @@ mod tests {
     }
 
     #[test]
-    fn test_is_already_committed() {
+    fn test_has_covering_ack() {
         let mgr = IdempotenceManager::new(true, 5);
         let b0 = test_bucket(0);
         mgr.set_writer_id(42);
 
-        // No entry yet → not committed
-        assert!(!mgr.is_already_committed(&b0, 0));
+        assert!(!mgr.has_covering_ack(&b0, 42, 0));
 
         // Initialize bucket and ack seq=0
         let _ = mgr.next_sequence_and_increment(&b0); // 0
         mgr.add_in_flight_batch(&b0, 0, 100);
         mgr.handle_completed_batch(&b0, 100, 42); // last_acked=0
 
-        // seq=0 <= last_acked(0) → committed
-        assert!(mgr.is_already_committed(&b0, 0));
-        // seq=1 > last_acked(0) → not committed
-        assert!(!mgr.is_already_committed(&b0, 1));
+        assert!(mgr.has_covering_ack(&b0, 42, 0));
+        assert!(!mgr.has_covering_ack(&b0, 41, 0));
+        assert!(!mgr.has_covering_ack(&b0, 42, 1));
 
-        // Ack up to seq=4, then check seq=0 still committed
+        // A later ACK still covers an earlier sequence of the same writer.
         for seq in 1..=4 {
             let _ = mgr.next_sequence_and_increment(&b0);
             mgr.add_in_flight_batch(&b0, seq, 100 + seq as i64);
             mgr.handle_completed_batch(&b0, 100 + seq as i64, 42);
         }
-        assert!(mgr.is_already_committed(&b0, 0)); // seq=0 <= last_acked(4)
-        assert!(mgr.is_already_committed(&b0, 4)); // seq=4 <= last_acked(4)
-        assert!(!mgr.is_already_committed(&b0, 5)); // seq=5 > last_acked(4)
+        assert!(mgr.has_covering_ack(&b0, 42, 0));
+        assert!(mgr.has_covering_ack(&b0, 42, 4));
+        assert!(!mgr.has_covering_ack(&b0, 41, 1));
+        assert!(!mgr.has_covering_ack(&b0, 42, 5));
     }
 
     #[test]

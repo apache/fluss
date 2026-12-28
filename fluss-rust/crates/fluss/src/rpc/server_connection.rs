@@ -970,7 +970,11 @@ where
         R: RequestBody + Send + WriteType<Vec<u8>>,
         R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
     {
-        self.dispatch_request(msg).await?.receive().await
+        self.dispatch_request(msg)
+            .await
+            .map_err(RequestFailure::into_error)?
+            .receive()
+            .await
     }
 
     pub(crate) async fn request_with_send_status<R>(
@@ -1022,14 +1026,12 @@ where
     pub(crate) async fn dispatch_request<R>(
         &self,
         msg: R,
-    ) -> Result<PendingResponse<R::ResponseBody>, Error>
+    ) -> Result<PendingResponse<R::ResponseBody>, RequestFailure>
     where
         R: RequestBody + Send + WriteType<Vec<u8>>,
         R::ResponseBody: ReadType<Cursor<Vec<u8>>>,
     {
-        self.dispatch_with_send_status(msg, &mut false, None)
-            .await
-            .map_err(RequestFailure::into_error)
+        self.dispatch_with_send_status(msg, &mut false, None).await
     }
 
     async fn dispatch_with_send_status<R>(
@@ -2749,7 +2751,11 @@ mod tests {
         tokio::time::advance(Duration::from_secs(1)).await;
         let dispatch = || {
             let conn = Arc::clone(&conn);
-            let task = tokio::spawn(async move { conn.dispatch_request(TestProduceRequest).await });
+            let task = tokio::spawn(async move {
+                conn.dispatch_request(TestProduceRequest)
+                    .await
+                    .map_err(RequestFailure::into_error)
+            });
             async { task.await.unwrap() }
         };
         let (blocked, queued) = (dispatch(), dispatch());
