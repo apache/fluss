@@ -106,13 +106,6 @@
 
         <dependency>
             <groupId>org.apache.fluss</groupId>
-            <artifactId>fluss-lake-lance</artifactId>
-            <version>${project.version}</version>
-            <scope>provided</scope>
-        </dependency>
-        
-        <dependency>
-            <groupId>org.apache.fluss</groupId>
             <artifactId>fluss-lake-hudi</artifactId>
             <version>${project.version}</version>
             <scope>provided</scope>

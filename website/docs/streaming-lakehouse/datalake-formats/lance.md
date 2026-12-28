@@ -32,6 +32,20 @@ Verify downloaded JARs using the [verification instructions](/downloads#verifyin
 
 ## Configure Lance as LakeHouse Storage
 
+### Install the Lance Plugin
+
+Lance support is not included in the default Fluss binary distribution. Before starting the Fluss servers, install the Lance plugin into `${FLUSS_HOME}/plugins/lance/`:
+
+1. Download [fluss-lake-lance-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-lance/$FLUSS_VERSION$/fluss-lake-lance-$FLUSS_VERSION$.jar) (see [Dependencies](#dependencies)).
+2. Place the JAR file in `${FLUSS_HOME}/plugins/lance/` on your Fluss servers:
+
+   ```bash
+   mkdir -p ${FLUSS_HOME}/plugins/lance/
+   cp fluss-lake-lance-$FLUSS_VERSION$.jar ${FLUSS_HOME}/plugins/lance/
+   ```
+
+3. Restart Fluss if the cluster is already running so the plugin is loaded.
+
 ### Configure Lance in Cluster Configurations
 
 To configure Lance as the lakehouse storage, you must configure the following configurations in `server.yaml`:

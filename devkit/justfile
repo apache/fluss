@@ -51,9 +51,15 @@ build profile="core":
         ./mvnw -DskipTests -pl fluss-dist,fluss-flink/fluss-flink-1.20 -am package
     }
     build_tiering() {
+        local FORMAT
+        FORMAT=$(just profile-format "$PROFILE")
+        if [ -z "$FORMAT" ]; then
+          echo "Profile $PROFILE does not configure datalake.format"
+          exit 1
+        fi
         clean_dist
         cd "{{ FLUSS_DEV_HOME }}"
-        ./mvnw -DskipTests -pl fluss-dist,fluss-flink/fluss-flink-1.20,fluss-flink/fluss-flink-tiering -am package
+        ./mvnw -DskipTests -pl "fluss-dist,fluss-flink/fluss-flink-1.20,fluss-flink/fluss-flink-tiering,fluss-lake/fluss-lake-$FORMAT" -am package
     }
     build_gateway() {
         mkdir -p "{{ DEPS_DIR }}/cargo" "{{ DEPS_DIR }}/gateway"
@@ -356,6 +362,12 @@ ensure-tiering profile:
 
     SERVER_PLUGIN_DIR="{{ FLUSS_DEV_HOME }}/build-target/plugins/$FORMAT"
     mkdir -p "$SERVER_PLUGIN_DIR"
+    # Stage opt-in lake plugins that are not bundled in fluss-dist, without
+    # duplicating plugins already present in the distribution.
+    if ! compgen -G "$SERVER_PLUGIN_DIR/fluss-lake-$FORMAT-*.jar" >/dev/null; then
+      stage "{{ FLUSS_DEV_HOME }}/fluss-lake/fluss-lake-$FORMAT/target/fluss-lake-$FORMAT-*.jar" "$SERVER_PLUGIN_DIR/devkit-fluss-lake-$FORMAT.jar"
+      chmod a+rX "$SERVER_PLUGIN_DIR" "$SERVER_PLUGIN_DIR/devkit-fluss-lake-$FORMAT.jar"
+    fi
     # Filesystem plugins must stay isolated from lake plugin classpaths.
     rm -f "$SERVER_PLUGIN_DIR"/fluss-fs-*.jar
     chmod -R a+rX "$ACTIVE_DIR"

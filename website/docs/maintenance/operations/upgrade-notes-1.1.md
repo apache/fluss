@@ -113,3 +113,15 @@ This affects setups with the same lake jar both in `plugins/` and on the classpa
 in `lib/`), or with both `fluss-lake-iceberg` and `fluss-lake-iceberg-1.12` installed. Keep exactly
 one plugin per format: the plugin jar under `plugins/<format>/` on servers, and one copy on the
 Flink classpath for the tiering service and Flink jobs that read lake data.
+
+### Lance Plugin Is No Longer Bundled in the Binary Distribution
+
+In v1.1, `fluss-lake-lance` is no longer bundled under `plugins/lance/` in the default Fluss
+binary distribution. Clusters configured with `datalake.format: lance` fail to load the Lance
+lake storage plugin unless the plugin JAR is installed manually.
+
+Before starting v1.1 Fluss servers, download
+[fluss-lake-lance-$FLUSS_VERSION$.jar]($FLUSS_MAVEN_REPO_URL$/org/apache/fluss/fluss-lake-lance/$FLUSS_VERSION$/fluss-lake-lance-$FLUSS_VERSION$.jar)
+from Maven Central and place it in `${FLUSS_HOME}/plugins/lance/`. See
+[Lance](../../streaming-lakehouse/datalake-formats/lance.md#install-the-lance-plugin) for
+installation instructions.
