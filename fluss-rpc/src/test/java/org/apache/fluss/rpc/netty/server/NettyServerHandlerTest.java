@@ -154,7 +154,7 @@ final class NettyServerHandlerTest {
 
     @Test
     void testInactiveLazyRequestIsRejectedBeforeQueuing() throws Exception {
-        RecordingRequestChannel channel = new RecordingRequestChannel();
+        RequestChannel channel = new RequestChannel(100);
         NettyServerHandler handler = newServerHandler(channel);
         TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
         ByteBuf requestBuffer = encodeProduceLogRequest();
@@ -164,7 +164,6 @@ final class NettyServerHandlerTest {
             handler.exceptionCaught(context, new RuntimeException("close connection"));
             handler.channelRead(context, requestBuffer);
 
-            assertThat(channel.getEnqueueInvocations()).isZero();
             assertThat(channel.requestsCount()).isZero();
             assertThat(requestBuffer.refCnt()).isZero();
         } finally {
@@ -202,9 +201,7 @@ final class NettyServerHandlerTest {
         AtomicInteger produceInvocations = new AtomicInteger();
         AtomicReference<Boolean> validBeforeRelease = new AtomicReference<>();
         AtomicReference<Throwable> appendFailure = new AtomicReference<>();
-        AtomicReference<Throwable> coordinationFailure = new AtomicReference<>();
-        RequestChannel channel =
-                new CoordinatedRequestChannel(capturedRecords, coordinationFailure);
+        RequestChannel channel = new RequestChannel(100);
         NettyServerHandler handler = newServerHandler(channel);
         TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
         ChannelHandlerContext context = embeddedChannel.pipeline().context(handler);
@@ -260,7 +257,6 @@ final class NettyServerHandlerTest {
                 boolean validOnDisk =
                         fileRecords.sizeInBytes() == 0
                                 || fileRecords.batches().iterator().next().isValid();
-                assertThat(coordinationFailure.get()).isNull();
                 assertThat(appendFailure.get()).isNull();
                 if (fileRecords.sizeInBytes() > 0) {
                     assertThat(validBeforeRelease).hasValue(true);
@@ -817,16 +813,14 @@ final class NettyServerHandlerTest {
                 connection.writeInbound(apiVersionsFrame(id));
             }
             assertThat(connection.config().isAutoRead()).isFalse();
-            assertThat(worker.requestsCount()).isEqualTo(depth);
+            assertThat(worker.requestsCount()).isEqualTo(depth + 1);
 
             for (int id = 0; id <= depth; id++) {
                 FlussRequest request = (FlussRequest) worker.pollRequest(0);
                 assertThat(request).isNotNull();
                 assertThat(request.getRequestId()).isEqualTo(id);
                 connection.runPendingTasks();
-                if (id == 0) {
-                    assertThat(worker.requestsCount()).isEqualTo(depth);
-                }
+                assertThat(connection.config().isAutoRead()).isEqualTo(id > 0);
                 request.releaseBuffer();
                 worker.requestFinished();
             }
@@ -836,8 +830,57 @@ final class NettyServerHandlerTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testReadsResumeOnlyAfterBothThresholdsClear(boolean groupFirst) {
+        RequestChannel worker = RequestChannel.forGroup(1, groupFirst ? 3 : 2, 2).workers[0];
+        TestEmbeddedChannel target = new TestEmbeddedChannel(newServerHandler(worker));
+        TestEmbeddedChannel other = new TestEmbeddedChannel(newServerHandler(worker));
+        try {
+            if (groupFirst) {
+                other.writeInbound(apiVersionsFrame(0));
+            }
+            target.writeInbound(apiVersionsFrame(1), apiVersionsFrame(2));
+            if (!groupFirst) {
+                other.writeInbound(apiVersionsFrame(0));
+            }
+            assertThat(target.config().isAutoRead()).isFalse();
+            for (int index = 0; index < 3; index++) {
+                FlussRequest request = (FlussRequest) worker.pollRequest(0);
+                assertThat(request.getRequestId())
+                        .isEqualTo(index == 2 ? 2 : groupFirst ? index : 1 - index);
+                worker.requestFinished();
+                target.runPendingTasks();
+                assertThat(target.config().isAutoRead()).isEqualTo(index > 0);
+            }
+        } finally {
+            target.finishAndReleaseAll();
+            other.finishAndReleaseAll();
+        }
+    }
+
     @Test
-    void testFramingFailureAfterBufferedRequestPreservesValidPrefix() {
+    void testStaleResumeCannotUndoNewGroupPause() {
+        RequestChannel worker = RequestChannel.forGroup(1, 1, 5).workers[0];
+        TestEmbeddedChannel channel = new TestEmbeddedChannel(newServerHandler(worker));
+        try {
+            channel.writeInbound(apiVersionsFrame(1));
+            assertThat(worker.pollRequest(0)).isNotNull();
+            worker.requestFinished();
+            channel.pipeline().fireChannelRead(apiVersionsFrame(2));
+            channel.runPendingTasks();
+            assertThat(channel.config().isAutoRead()).isFalse();
+            assertThat(worker.pollRequest(0)).isNotNull();
+            worker.requestFinished();
+            channel.runPendingTasks();
+            assertThat(channel.config().isAutoRead()).isTrue();
+        } finally {
+            channel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void testCoalescedValidFramesEnqueuedBeforeOversizedSuffixClosesChannel() {
         RequestChannel worker = new RequestChannel(1);
         TestEmbeddedChannel connection = new TestEmbeddedChannel(newServerHandler(worker));
         connection.pipeline().addFirst(new LengthFieldBasedFrameDecoder(256, 0, 4, 0, 0));
@@ -846,15 +889,13 @@ final class NettyServerHandlerTest {
                         apiVersionsFrame(1), apiVersionsFrame(2), Unpooled.buffer(4).writeInt(512));
         try {
             connection.writeInbound(batch);
-            assertThat(connection.isActive()).isTrue();
-            assertThat(worker.requestsCount()).isOne();
+            assertThat(connection.isActive()).isFalse();
+            assertThat(worker.requestsCount()).isEqualTo(2);
 
             FlussRequest first = (FlussRequest) worker.pollRequest(0);
             assertThat(first.getRequestId()).isOne();
             worker.requestFinished();
 
-            connection.runPendingTasks();
-            assertThat(connection.isActive()).isFalse();
             FlussRequest second = (FlussRequest) worker.pollRequest(0);
             assertThat(second.getRequestId()).isEqualTo(2);
             worker.requestFinished();
@@ -866,21 +907,8 @@ final class NettyServerHandlerTest {
 
     @Test
     void testShutdownRejectsLazyRequest() throws Exception {
-        RequestChannel worker =
-                new RequestChannel(1) {
-                    @Override
-                    Connection newConnection(Runnable onResume) {
-                        RequestChannel worker = this;
-                        return new Connection(worker, onResume) {
-                            @Override
-                            boolean tryAcquireSlot() {
-                                boolean acquired = super.tryAcquireSlot();
-                                worker.group.close();
-                                return acquired;
-                            }
-                        };
-                    }
-                };
+        RequestChannel worker = new RequestChannel(1);
+        worker.group.close();
         TestEmbeddedChannel channel = new TestEmbeddedChannel(newServerHandler(worker));
         ByteBuf frame = encodeProduceLogRequest();
         try {
@@ -894,23 +922,16 @@ final class NettyServerHandlerTest {
     }
 
     @Test
-    void testFramingFailureLeavesBufferedLazyRequestWithWorker() throws Exception {
-        RequestChannel worker =
-                new RequestChannel(1) {
-                    @Override
-                    Connection newConnection(Runnable resume) {
-                        return super.newConnection(
-                                () -> {
-                                    resume.run();
-                                    resume.run();
-                                });
-                    }
-                };
+    void testFramingFailureLeavesQueuedLazyRequestWithWorker() throws Exception {
+        RequestChannel worker = new RequestChannel(1);
         TestEmbeddedChannel channel = new TestEmbeddedChannel(newServerHandler(worker));
         ByteBuf frame = encodeProduceLogRequest();
         try {
             channel.writeInbound(apiVersionsFrame(1), frame);
             channel.pipeline().fireExceptionCaught(new TooLongFrameException());
+            assertThat(channel.isActive()).isFalse();
+            assertThat(worker.requestsCount()).isEqualTo(2);
+            assertThat(frame.refCnt()).isOne();
             assertThat(worker.pollRequest(0)).isInstanceOf(FlussRequest.class);
             worker.requestFinished();
             channel.runPendingTasks();
@@ -935,7 +956,7 @@ final class NettyServerHandlerTest {
                 ApiKeys.API_VERSIONS.highestSupportedVersion,
                 requestId,
                 new ApiVersionsRequest()
-                        .setClientSoftwareName("admission-test")
+                        .setClientSoftwareName("backpressure-test")
                         .setClientSoftwareVersion("1"));
     }
 
@@ -1021,59 +1042,6 @@ final class NettyServerHandlerTest {
             throw new AssertionError("Interrupted while waiting for " + operation, e);
         } catch (Exception e) {
             throw new AssertionError("Failed while waiting for " + operation, e);
-        }
-    }
-
-    private static final class RecordingRequestChannel extends RequestChannel {
-        private int enqueueInvocations;
-
-        private RecordingRequestChannel() {
-            super(100);
-        }
-
-        @Override
-        Connection newConnection(Runnable onResume) {
-            return new Connection(this, onResume) {
-                @Override
-                EnqueueResult enqueue(RpcRequest request) {
-                    enqueueInvocations++;
-                    return super.enqueue(request);
-                }
-            };
-        }
-
-        private int getEnqueueInvocations() {
-            return enqueueInvocations;
-        }
-    }
-
-    private static final class CoordinatedRequestChannel extends RequestChannel {
-        private final CompletableFuture<MemoryLogRecords> capturedRecords;
-        private final AtomicReference<Throwable> coordinationFailure;
-
-        private CoordinatedRequestChannel(
-                CompletableFuture<MemoryLogRecords> capturedRecords,
-                AtomicReference<Throwable> coordinationFailure) {
-            super(100);
-            this.capturedRecords = capturedRecords;
-            this.coordinationFailure = coordinationFailure;
-        }
-
-        @Override
-        Connection newConnection(Runnable onResume) {
-            return new Connection(this, onResume) {
-                @Override
-                EnqueueResult enqueue(RpcRequest request) {
-                    EnqueueResult result = super.enqueue(request);
-                    try {
-                        getWithTimeout(capturedRecords, "request processor to capture records");
-                    } catch (Throwable t) {
-                        coordinationFailure.set(t);
-                        throw t;
-                    }
-                    return result;
-                }
-            };
         }
     }
 

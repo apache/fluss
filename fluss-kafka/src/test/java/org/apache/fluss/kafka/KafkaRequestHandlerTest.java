@@ -307,6 +307,7 @@ public class KafkaRequestHandlerTest extends KafkaServerTestBase {
     }
 
     private static AbstractResponse parseResponse(KafkaRequest request) {
+        request.releaseBuffer();
         ByteBuf responseBuffer = request.responseBuffer();
         try {
             return AbstractResponse.parseResponse(responseBuffer.nioBuffer(), request.header());

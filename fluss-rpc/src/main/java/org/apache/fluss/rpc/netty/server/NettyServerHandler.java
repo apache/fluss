@@ -36,7 +36,7 @@ import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
-import org.apache.fluss.shaded.netty4.io.netty.handler.codec.CorruptedFrameException;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInboundHandlerAdapter;
 import org.apache.fluss.shaded.netty4.io.netty.handler.ssl.SslHandler;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleState;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleStateEvent;
@@ -63,10 +63,13 @@ import static org.apache.fluss.rpc.protocol.MessageCodec.encodeServerFailure;
 import static org.apache.fluss.rpc.protocol.MessageCodec.encodeSuccessResponse;
 
 /** Implementation of the channel handler to process inbound requests for RPC server. */
-public final class NettyServerHandler extends ConnectionRequestAdmission {
+public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
 
     private static final Logger LOG = LoggerFactory.getLogger(NettyServerHandler.class);
 
+    private final RequestChannel.Connection connection;
+    private volatile ChannelHandlerContext ctx;
+    private boolean closed;
     private final ApiManager apiManager;
     private final boolean isInternal;
     private final String listenerName;
@@ -85,7 +88,14 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
             boolean isInternal,
             RequestsMetrics requestsMetrics,
             ServerAuthenticator authenticator) {
-        super(requestChannel);
+        this.connection =
+                requestChannel.newConnection(
+                        () -> {
+                            ChannelHandlerContext context = ctx;
+                            if (context != null) {
+                                context.executor().execute(this::reconcileAutoRead);
+                            }
+                        });
         this.apiManager = apiManager;
         this.listenerName = listenerName;
         this.isInternal = isInternal;
@@ -94,17 +104,27 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
         this.state = ConnectionState.START;
     }
 
-    /**
-     * Peeks the 2-byte API key after the 4-byte length prefix ({@code initialBytesToStrip = 0}) so
-     * authentication frames can proceed without blocking on a saturated worker queue. Truncated
-     * frames also bypass queuing to fail fast in {@link #processFrame} without claiming a slot.
-     */
     @Override
-    protected boolean bypassesRequestQueue(ByteBuf frame) {
-        if (frame.readableBytes() < Integer.BYTES + Short.BYTES) {
-            return true;
+    public void handlerAdded(ChannelHandlerContext ctx) {
+        this.ctx = ctx;
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        closeConnection();
+    }
+
+    private void closeConnection() {
+        if (!closed) {
+            closed = true;
+            connection.close();
         }
-        return isAuthenticationFrame(frame.getShort(frame.readerIndex() + Integer.BYTES));
+    }
+
+    private void reconcileAutoRead() {
+        if (!closed && connection.canResumeReads() && ctx.channel().isActive()) {
+            ctx.channel().config().setAutoRead(true);
+        }
     }
 
     private boolean isAuthenticationFrame(short apiKey) {
@@ -113,10 +133,10 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
     }
 
     @Override
-    protected void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
-        if (buffer.readableBytes() < Integer.BYTES + MessageCodec.REQUEST_HEADER_LENGTH) {
+    public void channelRead(ChannelHandlerContext ctx, Object message) {
+        ByteBuf buffer = (ByteBuf) message;
+        if (closed) {
             buffer.release();
-            handleFailure(ctx, new CorruptedFrameException("RPC frame is shorter than its header"));
             return;
         }
         CompletableFuture<ApiMessage> future = new CompletableFuture<>();
@@ -161,11 +181,16 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
 
             boolean authenticationFrame = isAuthenticationFrame(apiKey);
             if (!authenticationFrame) {
-                if (!enqueue(request)) {
+                RequestChannel.EnqueueResult result = connection.enqueue(request);
+                if (result == RequestChannel.EnqueueResult.CLOSED) {
                     close();
                     return;
                 }
                 needRelease = !requestMessage.isLazilyParsed();
+                if (result == RequestChannel.EnqueueResult.ACCEPTED_AND_PAUSE
+                        && ctx.channel().config().isAutoRead()) {
+                    ctx.channel().config().setAutoRead(false);
+                }
             }
             future.whenCompleteAsync((r, t) -> sendResponse(ctx, request), ctx.executor());
             if (authenticationFrame) {
@@ -203,6 +228,7 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
         try {
             IOUtils.closeQuietly(authenticator);
         } finally {
+            closeConnection();
             super.channelInactive(ctx);
         }
     }
@@ -219,7 +245,7 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
     }
 
     @Override
-    protected void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         // debug level to avoid too many logs if NLB(Network Load Balancer is mounted, see
         // more detail in #377
         // may revert to warn level if we found warn level is necessary
@@ -236,7 +262,7 @@ public final class NettyServerHandler extends ConnectionRequestAdmission {
     }
 
     private void close() {
-        closeAdmission();
+        closeConnection();
         switchState(ConnectionState.CLOSE);
         IOUtils.closeQuietly(authenticator);
         ctx.close();

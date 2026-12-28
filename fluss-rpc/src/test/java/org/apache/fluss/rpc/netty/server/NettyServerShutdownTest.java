@@ -73,11 +73,8 @@ class NettyServerShutdownTest {
             RequestChannel secondGroup = channels.get(1)[0];
             RequestChannel.Connection firstConnection = firstGroup.newConnection(() -> {});
             RequestChannel.Connection secondConnection = secondGroup.newConnection(() -> {});
-            assertThat(firstConnection.tryAcquireSlot()).isTrue();
             firstConnection.enqueue(first);
-            assertThat(firstConnection.tryAcquireSlot()).isTrue();
             firstConnection.enqueue(follower);
-            assertThat(secondConnection.tryAcquireSlot()).isTrue();
             secondConnection.enqueue(second);
             first.started.get(10, TimeUnit.SECONDS);
             second.started.get(10, TimeUnit.SECONDS);

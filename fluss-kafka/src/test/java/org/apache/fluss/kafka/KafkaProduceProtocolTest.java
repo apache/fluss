@@ -871,6 +871,7 @@ class KafkaProduceProtocolTest {
                         new CompletableFuture<>());
         buffer.release();
         request.complete(dispatcher(backend).dispatch(request).join());
+        request.releaseBuffer();
         ByteBuf response = request.responseBuffer();
         try {
             ByteBuffer bytes = response.nioBuffer();

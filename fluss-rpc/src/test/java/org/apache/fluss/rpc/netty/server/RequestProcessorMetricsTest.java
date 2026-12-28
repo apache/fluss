@@ -143,7 +143,6 @@ class RequestProcessorMetricsTest {
     }
 
     private static void submit(RequestChannel.Connection connection, RpcRequest request) {
-        assertThat(connection.tryAcquireSlot()).isTrue();
         assertThat(connection.enqueue(request)).isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
     }
 

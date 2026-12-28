@@ -18,6 +18,7 @@
 package org.apache.fluss.kafka;
 
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.rpc.netty.server.FlussRequest;
 import org.apache.fluss.rpc.netty.server.NettyServerHandler;
@@ -32,12 +33,15 @@ import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelOutboundHandlerAda
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelPromise;
 import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 
+import org.apache.kafka.common.compress.Compression;
 import org.apache.kafka.common.message.ApiVersionsRequestData;
 import org.apache.kafka.common.message.ApiVersionsResponseData;
 import org.apache.kafka.common.message.ProduceRequestData;
 import org.apache.kafka.common.message.ProduceResponseData;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.protocol.Errors;
+import org.apache.kafka.common.record.MemoryRecords;
+import org.apache.kafka.common.record.SimpleRecord;
 import org.apache.kafka.common.requests.AbstractRequest;
 import org.apache.kafka.common.requests.ApiVersionsRequest;
 import org.apache.kafka.common.requests.ApiVersionsResponse;
@@ -51,12 +55,14 @@ import org.junit.jupiter.api.Test;
 import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
+import java.util.Collections;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.rpc.netty.server.KafkaMetricsTestUtils.createRequestMetrics;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests response ordering and ownership in {@link KafkaCommandDecoder}. */
-public class KafkaCommandDecoderTest extends KafkaServerTestBase {
+class KafkaCommandDecoderTest {
 
     @Test
     public void testUnsupportedApiVersionsRequestReturnsVersionZeroErrorResponse()
@@ -75,7 +81,14 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
         KafkaRequest request = null;
         ByteBuf responseBuffer = null;
         try (KafkaRequestHandler handler =
-                new KafkaRequestHandler(new KafkaTopicMapper(conf), createTabletService())) {
+                new KafkaRequestHandler(
+                        new KafkaTopicMapper(new Configuration()),
+                        query -> {
+                            throw new AssertionError("Unexpected metadata lookup");
+                        },
+                        command -> {
+                            throw new AssertionError("Unexpected produce request");
+                        })) {
             channel.writeInbound(requestBuffer);
             request = (KafkaRequest) requestChannel.pollRequest(1000);
             assertThat(request).isNotNull();
@@ -114,17 +127,27 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
     }
 
     @Test
-    public void testDisconnectReleasesQueuedRequestBuffer() {
+    void testDisconnectKeepsProduceRecordsReadableUntilWorkerRelease() {
         RequestChannel requestChannel = new RequestChannel(100);
         EmbeddedChannel channel =
                 new EmbeddedChannel(
                         new KafkaCommandDecoder(
                                 requestChannel, "KAFKA", null, createRequestMetrics()));
         short produceVersion = ApiKeys.PRODUCE.latestVersion();
-        ProduceRequest produceRequest =
-                new ProduceRequest(
-                        new ProduceRequestData().setAcks((short) 1).setTimeoutMs(1000),
-                        produceVersion);
+        byte[] value = {1, 2, 3};
+        MemoryRecords records =
+                MemoryRecords.withRecords(Compression.NONE, new SimpleRecord(value));
+        ProduceRequestData data = new ProduceRequestData().setAcks((short) 1).setTimeoutMs(1000);
+        data.topicData()
+                .add(
+                        new ProduceRequestData.TopicProduceData()
+                                .setName("topic")
+                                .setPartitionData(
+                                        Collections.singletonList(
+                                                new ProduceRequestData.PartitionProduceData()
+                                                        .setIndex(0)
+                                                        .setRecords(records))));
+        ProduceRequest produceRequest = new ProduceRequest(data, produceVersion);
         RequestHeader header = new RequestHeader(ApiKeys.PRODUCE, produceVersion, "client", 1);
         ByteBuf requestBuffer = serialize(header, produceRequest);
 
@@ -138,8 +161,24 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
             channel.runPendingTasks();
 
             assertThat(queuedRequest.cancelled()).isTrue();
-            assertThat(requestBuffer.refCnt()).isZero();
-            queuedRequest.releaseBuffer();
+            try {
+                assertThat(requestBuffer.refCnt()).isPositive();
+                ProduceRequest parsed = queuedRequest.request();
+                MemoryRecords input =
+                        (MemoryRecords)
+                                parsed.data()
+                                        .topicData()
+                                        .iterator()
+                                        .next()
+                                        .partitionData()
+                                        .get(0)
+                                        .records();
+                assertThat(input.records().iterator().next().value())
+                        .isEqualTo(ByteBuffer.wrap(value));
+            } finally {
+                queuedRequest.releaseBuffer();
+                requestChannel.requestFinished();
+            }
             assertThat(requestBuffer.refCnt()).isZero();
         } finally {
             channel.finishAndReleaseAll();
@@ -219,8 +258,8 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
     }
 
     @Test
-    void testFlussAndKafkaShareAdmissionAndDisconnectDropsBufferedFrame() {
-        RequestChannel worker = new RequestChannel(1);
+    void testFlussAndKafkaShareBackpressureAndDrainDisconnectedRequests() {
+        RequestChannel worker = new RequestChannel(2);
         EmbeddedChannel fluss =
                 new EmbeddedChannel(
                         new NettyServerHandler(
@@ -248,24 +287,31 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
                             versions.highestSupportedVersion,
                             1,
                             new org.apache.fluss.rpc.messages.ApiVersionsRequest()
-                                    .setClientSoftwareName("admission-test")
+                                    .setClientSoftwareName("backpressure-test")
                                     .setClientSoftwareVersion("1")));
             firstKafka.writeInbound(firstKafkaFrame);
-            secondKafka.writeInbound(kafkaVersionsFrame(2));
-            assertThat(worker.requestsCount()).isOne();
+            assertThat(fluss.config().isAutoRead()).isTrue();
             assertThat(firstKafka.config().isAutoRead()).isFalse();
+            secondKafka.writeInbound(kafkaVersionsFrame(2));
+            assertThat(worker.requestsCount()).isEqualTo(3);
             assertThat(secondKafka.config().isAutoRead()).isFalse();
 
             firstKafka.close();
-            assertThat(firstKafkaFrame.refCnt()).isZero();
+            assertThat(firstKafkaFrame.refCnt()).isOne();
 
             FlussRequest first = (FlussRequest) worker.pollRequest(0);
             assertThat(first).isNotNull();
             first.releaseBuffer();
             secondKafka.runPendingTasks();
-            assertThat(worker.requestsCount())
-                    .as("admission does not wait for handler return")
-                    .isOne();
+            assertThat(secondKafka.config().isAutoRead()).isFalse();
+            worker.requestFinished();
+
+            KafkaRequest disconnected = (KafkaRequest) worker.pollRequest(0);
+            assertThat(disconnected.cancelled()).isTrue();
+            disconnected.releaseBuffer();
+            assertThat(firstKafkaFrame.refCnt()).isZero();
+            secondKafka.runPendingTasks();
+            assertThat(secondKafka.config().isAutoRead()).isTrue();
             worker.requestFinished();
 
             KafkaRequest second = (KafkaRequest) worker.pollRequest(0);
@@ -284,16 +330,17 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
 
     @Test
     void testClosedConnectionRejectsDecodedKafkaRequest() {
-        RequestChannel worker = new RequestChannel(1);
-        KafkaCommandDecoder decoder =
-                new KafkaCommandDecoder(worker, "KAFKA", null, createRequestMetrics()) {
+        AtomicReference<RequestChannel.Connection> connection = new AtomicReference<>();
+        RequestChannel worker =
+                new RequestChannel(1) {
                     @Override
-                    protected void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
-                        closeAdmission();
-                        super.processFrame(ctx, buffer);
+                    public Connection newConnection(Runnable onResume) {
+                        connection.set(super.newConnection(onResume));
+                        return connection.get();
                     }
                 };
-        EmbeddedChannel channel = new EmbeddedChannel(decoder);
+        EmbeddedChannel channel = kafkaConnection(worker);
+        connection.get().close();
         ByteBuf frame = kafkaVersionsFrame(1);
         try {
             channel.writeInbound(frame);
@@ -306,7 +353,7 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
     }
 
     @Test
-    void testMalformedBufferedFrameStopsAdmissionBeforeChannelInactive() {
+    void testStaleResumeAndDecodedFramesAfterLogicalClose() {
         RequestChannel worker = new RequestChannel(1);
         EmbeddedChannel channel = kafkaConnection(worker);
         ChannelOutboundHandlerAdapter deferClose =
@@ -320,11 +367,14 @@ public class KafkaCommandDecoderTest extends KafkaServerTestBase {
         ByteBuf malformed = Unpooled.buffer(1).writeByte(0);
         ByteBuf next = kafkaVersionsFrame(2);
         try {
-            channel.writeInbound(kafkaVersionsFrame(1), malformed, next);
-            assertThat(malformed.refCnt()).isOne();
+            channel.writeInbound(kafkaVersionsFrame(1));
+            assertThat(channel.config().isAutoRead()).isFalse();
             KafkaRequest first = (KafkaRequest) worker.pollRequest(0);
             first.releaseBuffer();
             worker.requestFinished();
+            channel.pipeline().fireChannelRead(malformed);
+            channel.pipeline().fireChannelRead(next);
+            assertThat(first.cancelled()).isTrue();
             channel.runPendingTasks();
             assertThat(channel.isActive()).isTrue();
             assertThat(channel.config().isAutoRead()).isFalse();

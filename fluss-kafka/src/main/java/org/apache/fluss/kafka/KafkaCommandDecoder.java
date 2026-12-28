@@ -18,7 +18,6 @@
 package org.apache.fluss.kafka;
 
 import org.apache.fluss.kafka.security.KafkaSaslConnection;
-import org.apache.fluss.rpc.netty.server.ConnectionRequestAdmission;
 import org.apache.fluss.rpc.netty.server.RequestChannel;
 import org.apache.fluss.rpc.netty.server.RequestsMetrics;
 import org.apache.fluss.security.auth.ServerAuthenticator;
@@ -27,6 +26,7 @@ import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFuture;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelFutureListener;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
+import org.apache.fluss.shaded.netty4.io.netty.channel.SimpleChannelInboundHandler;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleState;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleStateEvent;
 import org.apache.fluss.shaded.netty4.io.netty.util.ReferenceCountUtil;
@@ -60,9 +60,12 @@ import static org.apache.kafka.common.protocol.ApiKeys.PRODUCE;
  * A decoder that decodes the incoming ByteBuf into Kafka requests and sends them to the
  * corresponding RequestChannel.
  */
-public class KafkaCommandDecoder extends ConnectionRequestAdmission {
+public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCommandDecoder.class);
 
+    private final RequestChannel.Connection connection;
+    protected volatile ChannelHandlerContext ctx;
+    private boolean closed;
     private final String listenerName;
     private final KafkaSaslConnection saslConnection;
     private final RequestsMetrics requestMetrics;
@@ -81,7 +84,15 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
             String listenerName,
             @Nullable Supplier<ServerAuthenticator> authenticatorSupplier,
             RequestsMetrics requestMetrics) {
-        super(requestChannel);
+        super(false);
+        this.connection =
+                requestChannel.newConnection(
+                        () -> {
+                            ChannelHandlerContext context = ctx;
+                            if (context != null) {
+                                context.executor().execute(this::reconcileAutoRead);
+                            }
+                        });
         this.listenerName = listenerName;
         this.requestMetrics = requestMetrics;
         this.saslConnection =
@@ -91,16 +102,35 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
     }
 
     @Override
-    protected boolean bypassesRequestQueue(ByteBuf frame) {
-        return saslConnection.isAuthenticatingWithRawTokens();
+    public void handlerAdded(ChannelHandlerContext ctx) {
+        this.ctx = ctx;
     }
 
     @Override
-    protected void processFrame(ChannelHandlerContext ctx, ByteBuf buffer) {
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        closeConnection();
+    }
+
+    private void closeConnection() {
+        if (!closed) {
+            closed = true;
+            connection.close();
+        }
+    }
+
+    private void reconcileAutoRead() {
+        if (!closed && connection.canResumeReads() && ctx.channel().isActive()) {
+            ctx.channel().config().setAutoRead(true);
+        }
+    }
+
+    @Override
+    public void channelRead0(ChannelHandlerContext ctx, ByteBuf buffer) throws Exception {
         CompletableFuture<AbstractResponse> future = new CompletableFuture<>();
         KafkaRequest request = null;
+        boolean enqueued = false;
         try {
-            if (!isActive.get()) {
+            if (closed || !isActive.get()) {
                 return;
             }
             if (saslConnection.isAuthenticatingWithRawTokens()) {
@@ -123,25 +153,30 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
                     parseRequest(
                             ctx, future, buffer, listenerName, saslConnection, header, nioBuffer);
             request.setMetrics(resolveMetrics(request.apiKey()));
-            if (!enqueue(request)) {
+            RequestChannel.EnqueueResult result = connection.enqueue(request);
+            if (result == RequestChannel.EnqueueResult.CLOSED) {
                 request.cancel();
                 request.releaseBuffer();
                 close();
                 return;
+            }
+            enqueued = true;
+            if (result == RequestChannel.EnqueueResult.ACCEPTED_AND_PAUSE
+                    && ctx.channel().config().isAutoRead()) {
+                ctx.channel().config().setAutoRead(false);
             }
             inflightResponses.addLast(request);
             future.whenCompleteAsync((r, t) -> sendResponse(ctx), ctx.executor());
         } catch (Throwable t) {
             if (request != null) {
                 request.cancel();
-                request.releaseBuffer();
+                if (!enqueued) {
+                    request.releaseBuffer();
+                }
             }
             LOG.error("Error handling request", t);
             close();
         } finally {
-            // KafkaRequest retains the buffer to transfer ownership to request processing. Release
-            // the decoder's ownership on every path. KafkaRequest.releaseBuffer() is idempotent
-            // because worker cleanup and response completion can both release that ownership.
             ReferenceCountUtil.release(buffer);
         }
     }
@@ -174,6 +209,7 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         LOG.info("Connection closed from {}", ctx.channel().remoteAddress());
+        closeConnection();
         deactivate();
         super.channelInactive(ctx);
         // TODO Channel metrics
@@ -217,14 +253,12 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
                     if (!cancelled) {
                         updateRequestMetrics(request);
                     }
-                    request.releaseBuffer();
                     continue;
                 }
             }
 
             if (cancelled) {
                 inflightResponses.pollFirst();
-                request.releaseBuffer();
                 continue;
             }
 
@@ -235,14 +269,17 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
             inflightResponses.pollFirst();
             if (isActive.get()) {
                 ByteBuf buffer = request.responseBuffer();
+                boolean closeAfterResponse = request.shouldCloseConnectionAfterResponse();
+                if (closeAfterResponse) {
+                    isActive.set(false);
+                    closeConnection();
+                    saslConnection.close();
+                }
                 ChannelFuture responseFuture =
                         ctx.writeAndFlush(buffer)
                                 .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
                 updateRequestMetrics(request);
-                if (request.shouldCloseConnectionAfterResponse()) {
-                    isActive.set(false);
-                    closeAdmission();
-                    saslConnection.close();
+                if (closeAfterResponse) {
                     responseFuture.addListener(
                             ignored -> {
                                 releasePendingRequests();
@@ -252,13 +289,13 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
                 }
             } else {
                 request.cancel();
-                request.releaseBuffer();
             }
         }
     }
 
+    /** Cancels pending responses and closes the transport immediately. */
     protected void close() {
-        closeAdmission();
+        closeConnection();
         deactivate();
         if (ctx != null) {
             ctx.close();
@@ -308,12 +345,11 @@ public class KafkaCommandDecoder extends ConnectionRequestAdmission {
         KafkaRequest request;
         while ((request = inflightResponses.pollFirst()) != null) {
             request.cancel();
-            request.releaseBuffer();
         }
     }
 
     @Override
-    protected void handleFailure(ChannelHandlerContext ctx, Throwable cause) {
+    public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
         LOG.error("Exception caught on channel {}", remoteAddress, cause);
         close();
     }
