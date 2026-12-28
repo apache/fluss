@@ -82,7 +82,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             SchemaGetter schemaGetter,
             @Nullable Predicate recordBatchFilter,
             @Nullable VariantFieldProjection variantProjection,
-            ReadMode readMode) {
+            ReadMode readMode,
+            boolean boundedScan) {
         this(
                 conf,
                 tableInfo,
@@ -94,7 +95,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                 schemaGetter,
                 recordBatchFilter,
                 variantProjection,
-                readMode);
+                readMode,
+                boundedScan);
     }
 
     private LogScannerImpl(
@@ -108,7 +110,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
             SchemaGetter schemaGetter,
             @Nullable Predicate recordBatchFilter,
             @Nullable VariantFieldProjection variantProjection,
-            ReadMode readMode) {
+            ReadMode readMode,
+            boolean boundedScan) {
         super(
                 tableInfo.getTablePath().toString(),
                 logScannerStatus,
@@ -120,7 +123,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                         scannerMetricGroup,
                         remoteFileDownloader,
                         LogRecordReadContext.SchemaResolution.TARGET,
-                        readMode),
+                        readMode,
+                        boundedScan),
                 scannerMetricGroup,
                 conf,
                 metadataUpdater);
@@ -255,7 +259,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
                         return scanRecords;
                     }
                 } else {
-                    logFetcher.sendFetches();
+                    logFetcher.prefetch();
                     return scanRecords;
                 }
             } while (System.nanoTime() - startNanos < timeoutNanos);

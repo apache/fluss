@@ -17,6 +17,7 @@
 
 package org.apache.fluss.client.table.scanner;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.KvSnapshotMetadata;
@@ -181,6 +182,18 @@ public class TableScan implements Scan {
 
     @Override
     public LogScanner createLogScanner(ReadMode readMode) {
+        return createLogScanner(readMode, false);
+    }
+
+    /** Creates a scanner for a single bounded split that cannot outlive its partition. */
+    @Internal
+    public static LogScanner createBoundedLogScanner(Scan scan) {
+        return scan instanceof TableScan
+                ? ((TableScan) scan).createLogScanner(ReadMode.HIGH_WATERMARK, true)
+                : scan.createLogScanner(ReadMode.HIGH_WATERMARK);
+    }
+
+    private LogScanner createLogScanner(ReadMode readMode, boolean boundedScan) {
         if (limit != null) {
             throw new UnsupportedOperationException(
                     String.format(
@@ -207,7 +220,8 @@ public class TableScan implements Scan {
                 schemaGetter,
                 recordBatchFilter,
                 variantProjection,
-                checkNotNull(readMode));
+                checkNotNull(readMode),
+                boundedScan);
     }
 
     @Override

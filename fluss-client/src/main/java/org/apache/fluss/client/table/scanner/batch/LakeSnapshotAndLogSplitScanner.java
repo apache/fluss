@@ -21,6 +21,7 @@ package org.apache.fluss.client.table.scanner.batch;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.SortMergeReader;
+import org.apache.fluss.client.table.scanner.TableScan;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.lake.source.LakeSource;
@@ -33,6 +34,7 @@ import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.KeyValueRow;
 import org.apache.fluss.utils.CloseableIterator;
+import org.apache.fluss.utils.IOUtils;
 
 import javax.annotation.Nullable;
 
@@ -91,19 +93,25 @@ public class LakeSnapshotAndLogSplitScanner implements BatchScanner {
         this.adjustProjectedFields = projectionPlan.adjustProjectedFields;
         int[] newProjectedFields = projectionPlan.scanProjectedFields;
 
-        this.logScanner = table.newScan().project(newProjectedFields).createLogScanner();
-        this.lakeSource.withProject(
-                Arrays.stream(newProjectedFields)
-                        .mapToObj(field -> new int[] {field})
-                        .toArray(int[][]::new));
+        this.logScanner =
+                TableScan.createBoundedLogScanner(table.newScan().project(newProjectedFields));
+        try {
+            this.lakeSource.withProject(
+                    Arrays.stream(newProjectedFields)
+                            .mapToObj(field -> new int[] {field})
+                            .toArray(int[][]::new));
 
-        if (tableBucket.getPartitionId() != null) {
-            this.logScanner.subscribe(
-                    tableBucket.getPartitionId(), tableBucket.getBucket(), startingOffset);
-        } else {
-            this.logScanner.subscribe(tableBucket.getBucket(), startingOffset);
+            if (tableBucket.getPartitionId() != null) {
+                this.logScanner.subscribe(
+                        tableBucket.getPartitionId(), tableBucket.getBucket(), startingOffset);
+            } else {
+                this.logScanner.subscribe(tableBucket.getBucket(), startingOffset);
+            }
+
+        } catch (RuntimeException e) {
+            IOUtils.closeQuietly(logScanner);
+            throw e;
         }
-
         this.logScanFinished = startingOffset >= stoppingOffset || stoppingOffset <= 0;
     }
 

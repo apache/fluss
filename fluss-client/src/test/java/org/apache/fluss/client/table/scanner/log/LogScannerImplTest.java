@@ -21,11 +21,14 @@ import org.apache.fluss.client.metadata.TestingClientSchemaGetter;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
 import org.apache.fluss.client.table.scanner.RemoteFileDownloader;
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.cluster.BucketLocation;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.LogDecodeException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ArrowBatchData;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
@@ -39,6 +42,7 @@ import org.apache.fluss.utils.crc.Crc32C;
 
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -47,8 +51,10 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.TreeMap;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.apache.fluss.client.metadata.TestingMetadataUpdater.NODE1;
 import static org.apache.fluss.record.LogRecordBatchFormat.LOG_MAGIC_VALUE_V2;
@@ -117,7 +123,8 @@ class LogScannerImplTest {
                                         conf),
                                 null,
                                 null,
-                                ReadMode.HIGH_WATERMARK)) {
+                                ReadMode.HIGH_WATERMARK,
+                                false)) {
             scanner.subscribe(tb.getBucket(), 0L);
             if (pollMode == PollMode.FILTERED_ROWS) {
                 ScanRecords progress =
@@ -154,6 +161,71 @@ class LogScannerImplTest {
             scanner.subscribe(tb.getBucket(), resumeOffset);
             assertThat(awaitOffsets(scanner, arrowBatches, 10))
                     .containsExactlyElementsOf(range(resumeOffset, resumeOffset + 10));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(PollMode.class)
+    void testBoundedPrefetchPreservesProgressOnMissingLeader(PollMode mode) throws Exception {
+        TreeMap<Long, MemoryLogRecords> records = new TreeMap<>();
+        records.put(0L, batch(0L));
+        AtomicBoolean dropped = new AtomicBoolean();
+        TestTabletServerGateway gateway =
+                new FixedLogTabletServerGateway(records, 10L) {
+                    @Override
+                    public CompletableFuture<FetchLogResponse> fetchLog(FetchLogRequest request) {
+                        dropped.set(true);
+                        return super.fetchLog(request);
+                    }
+                };
+        Configuration conf = new Configuration();
+        TestingMetadataUpdater updater =
+                new TestingMetadataUpdater(
+                        TestingMetadataUpdater.COORDINATOR,
+                        Arrays.asList(
+                                NODE1, TestingMetadataUpdater.NODE2, TestingMetadataUpdater.NODE3),
+                        Collections.singletonMap(DATA1_TABLE_PATH, DATA1_TABLE_INFO),
+                        Collections.singletonMap(NODE1.id(), gateway),
+                        conf) {
+                    @Override
+                    public Optional<BucketLocation> getBucketLocation(TableBucket bucket) {
+                        return dropped.get() ? Optional.empty() : super.getBucketLocation(bucket);
+                    }
+
+                    @Override
+                    public void updateTableOrPartitionMetadata(TablePath path, Long partitionId) {
+                        throw new TableNotExistException("Table dropped after fetch");
+                    }
+                };
+        try (RemoteFileDownloader downloader = new RemoteFileDownloader(1);
+                LogScannerImpl scanner =
+                        new LogScannerImpl(
+                                conf,
+                                DATA1_TABLE_INFO,
+                                updater,
+                                TestingClientMetricGroup.newInstance(),
+                                downloader,
+                                null,
+                                new TestingClientSchemaGetter(
+                                        DATA1_TABLE_PATH,
+                                        DATA1_TABLE_INFO.getSchemaInfo(),
+                                        updater,
+                                        conf),
+                                null,
+                                null,
+                                ReadMode.HIGH_WATERMARK,
+                                true)) {
+            scanner.subscribe(tb.getBucket(), 0L);
+            if (mode == PollMode.FILTERED_ROWS) {
+                ScanRecords progress =
+                        scanner.pollFiltered(POLL_TIMEOUT, (bucket, record) -> false);
+                assertThat(progress.consumedUpToOffset(tb)).isEqualTo(10L);
+            } else {
+                assertThat(pollOffsets(scanner, mode == PollMode.ARROW, POLL_TIMEOUT))
+                        .containsExactlyElementsOf(range(0, 10));
+            }
+            assertThatThrownBy(() -> pollOffsets(scanner, mode == PollMode.ARROW, POLL_TIMEOUT))
+                    .isInstanceOf(TableNotExistException.class);
         }
     }
 

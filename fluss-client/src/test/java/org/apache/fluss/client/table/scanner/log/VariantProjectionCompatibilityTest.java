@@ -250,7 +250,8 @@ class VariantProjectionCompatibilityTest {
                                     SCHEMAS,
                                     null,
                                     projection,
-                                    ReadMode.HIGH_WATERMARK)) {
+                                    ReadMode.HIGH_WATERMARK,
+                                    false)) {
                         scanner.subscribe(0, 0);
                         waitUntil(
                                 () -> {

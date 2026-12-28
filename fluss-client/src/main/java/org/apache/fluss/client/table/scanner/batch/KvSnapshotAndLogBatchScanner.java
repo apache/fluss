@@ -22,6 +22,7 @@ import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.SortMergeReader;
+import org.apache.fluss.client.table.scanner.TableScan;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.memory.MemorySegment;
@@ -104,13 +105,23 @@ public class KvSnapshotAndLogBatchScanner implements BatchScanner {
         if (emptyLogRange) {
             this.logScanner = null;
         } else {
-            this.logScanner =
-                    table.newScan().project(projectionPlan.scanProjectedFields).createLogScanner();
-            Long partitionId = tableBucket.getPartitionId();
-            if (partitionId == null) {
-                this.logScanner.subscribe(tableBucket.getBucket(), logStartingOffset);
-            } else {
-                this.logScanner.subscribe(partitionId, tableBucket.getBucket(), logStartingOffset);
+            LogScanner scanner = null;
+            try {
+                scanner =
+                        TableScan.createBoundedLogScanner(
+                                table.newScan().project(projectionPlan.scanProjectedFields));
+                this.logScanner = scanner;
+                Long partitionId = tableBucket.getPartitionId();
+                if (partitionId == null) {
+                    this.logScanner.subscribe(tableBucket.getBucket(), logStartingOffset);
+                } else {
+                    this.logScanner.subscribe(
+                            partitionId, tableBucket.getBucket(), logStartingOffset);
+                }
+            } catch (RuntimeException e) {
+                IOUtils.closeQuietly(scanner);
+                IOUtils.closeQuietly(snapshotScanner);
+                throw e;
             }
         }
     }

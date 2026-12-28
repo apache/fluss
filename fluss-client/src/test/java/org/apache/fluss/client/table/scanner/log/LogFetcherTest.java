@@ -28,6 +28,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FetchException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
+import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -52,6 +53,7 @@ import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.FetchLogReadPreference;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.rpc.util.PredicateMessageUtils;
 import org.apache.fluss.server.entity.FetchReqInfo;
 import org.apache.fluss.server.tablet.TestTabletServerGateway;
@@ -72,6 +74,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -147,6 +150,94 @@ public class LogFetcherTest {
     private ClientSchemaGetter createSchemaGetter(Configuration conf) {
         return new TestingClientSchemaGetter(
                 DATA1_TABLE_PATH, new SchemaInfo(DATA1_SCHEMA, 0), metadataUpdater, conf);
+    }
+
+    @Test
+    void testBoundedPrefetchWithCachedLeader() throws Exception {
+        DelayedTabletServerGateway gateway = new DelayedTabletServerGateway();
+        TestingMetadataUpdater updater = initializeMetadataUpdater(gateway);
+        Configuration conf = new Configuration();
+        try (RemoteFileDownloader downloader = new RemoteFileDownloader(1);
+                LogFetcher fetcher =
+                        new LogFetcher(
+                                "missing-partition",
+                                initializeLogScannerStatus(),
+                                conf,
+                                updater,
+                                TestingScannerMetricGroup.newInstance(),
+                                downloader,
+                                LogRecordReadContext.SchemaResolution.TARGET,
+                                ReadMode.HIGH_WATERMARK,
+                                true)) {
+            fetcher.registerTable(
+                    new TableScanSpec(DATA1_TABLE_INFO, null, null, Collections.emptyMap()),
+                    new TestingClientSchemaGetter(
+                            DATA1_TABLE_PATH, DATA1_TABLE_INFO.getSchemaInfo(), updater, conf));
+            fetcher.prefetch();
+            assertThat(gateway.getRequestCount()).isOne();
+            gateway.completeResponse();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMissingPartitionDuringMetadataRefresh(boolean bounded) throws Exception {
+        TableInfo table =
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        DATA1_TABLE_ID,
+                        2,
+                        TableDescriptor.builder()
+                                .schema(DATA1_SCHEMA)
+                                .distributedBy(1)
+                                .partitionedBy("b")
+                                .build(),
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        0,
+                        0);
+        AtomicInteger refreshes = new AtomicInteger();
+        TestingMetadataUpdater updater =
+                new TestingMetadataUpdater(Collections.singletonMap(DATA1_TABLE_PATH, table)) {
+                    @Override
+                    public void updateMetadata(
+                            Set<TablePath> paths,
+                            Collection<PhysicalTablePath> names,
+                            Collection<Long> ids) {
+                        refreshes.incrementAndGet();
+                        throw new PartitionNotExistException("Partition dropped");
+                    }
+                };
+        LogScannerStatus status = new LogScannerStatus();
+        status.assignScanBuckets(
+                Collections.singletonMap(new TableBucket(DATA1_TABLE_ID, 42L, 0), 0L));
+        Configuration conf = new Configuration();
+        try (RemoteFileDownloader downloader = new RemoteFileDownloader(1);
+                LogFetcher fetcher =
+                        new LogFetcher(
+                                "missing-partition",
+                                status,
+                                conf,
+                                updater,
+                                TestingScannerMetricGroup.newInstance(),
+                                downloader,
+                                LogRecordReadContext.SchemaResolution.TARGET,
+                                ReadMode.HIGH_WATERMARK,
+                                bounded)) {
+            fetcher.registerTable(
+                    new TableScanSpec(table, null, null, Collections.emptyMap()),
+                    new TestingClientSchemaGetter(
+                            DATA1_TABLE_PATH, table.getSchemaInfo(), updater, conf));
+            fetcher.prefetch();
+            if (bounded) {
+                assertThat(refreshes.get()).isZero();
+                assertThatThrownBy(fetcher::sendFetches)
+                        .isInstanceOf(PartitionNotExistException.class);
+            } else {
+                assertThat(refreshes.get()).isOne();
+                fetcher.sendFetches();
+            }
+            assertThat(refreshes.get()).isEqualTo(bounded ? 1 : 2);
+        }
     }
 
     @Test

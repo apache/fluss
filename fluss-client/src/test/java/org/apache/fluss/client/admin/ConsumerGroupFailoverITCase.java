@@ -434,7 +434,8 @@ public class ConsumerGroupFailoverITCase extends ClientToServerITCaseBase {
                                             connection.getAdmin()),
                                     null,
                                     null,
-                                    ReadMode.HIGH_WATERMARK)) {
+                                    ReadMode.HIGH_WATERMARK,
+                                    false)) {
                         scanner.subscribeFromBeginning(0);
                         scanner.commitSync(initialOffset);
                         CompletableFuture<Exception> callbackError = new CompletableFuture<>();
