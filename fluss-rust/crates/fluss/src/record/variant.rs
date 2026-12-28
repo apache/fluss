@@ -401,11 +401,12 @@ impl Shredded {
         // At most 4 bytes each for ID and offset, 9 for the tag and fixed
         // payload. The sum of all string buffers bounds any one row's strings.
         let mut bound = 9 + 17 * fields.len() as u64;
+        let mut missing = Vec::new();
         for field in fields {
-            if field.id.is_none()
-                || field.pair.null_count() != 0
-                || field.fallback.null_count() != parent.len()
-            {
+            if field.id.is_none() {
+                missing.push(field);
+            }
+            if field.pair.null_count() != 0 || field.fallback.null_count() != parent.len() {
                 return Ok(false);
             }
             if let DataType::Utf8 = field.scalar.data_type() {
@@ -427,14 +428,17 @@ impl Shredded {
                 return Ok(false);
             }
             let bytes = metadata.value(i);
-            if bytes == previous {
-                continue;
+            if bytes != previous {
+                let md = parse_dictionary(bytes, &[])?;
+                missing.clear();
+                missing.extend(fields.iter().filter(|f| md.get_entry(&f.name).is_none()));
+                previous = bytes;
             }
-            let md = parse_dictionary(bytes, &[])?;
-            if fields.iter().any(|f| md.get_entry(&f.name).is_none()) {
+            // A sparse row can omit the key. Only a populated field requires
+            // reconstruction to extend the dictionary, even if the dictionary repeats.
+            if missing.iter().any(|f| f.scalar.is_valid(i)) {
                 return Ok(false);
             }
-            previous = bytes;
         }
         Ok(true)
     }

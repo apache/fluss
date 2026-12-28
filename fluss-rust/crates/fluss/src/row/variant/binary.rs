@@ -66,6 +66,7 @@ pub(crate) struct Container<'a> {
     // Object indexes are ordered by name, not necessarily by payload offset.
     ends: Option<Vec<usize>>,
     utf16: bool,
+    ordered_offsets: bool,
 }
 
 impl<'a> Container<'a> {
@@ -114,6 +115,7 @@ impl<'a> Container<'a> {
             payload: payload.get(..size).ok_or_else(truncated)?,
             ends: None,
             utf16: false,
+            ordered_offsets: false,
         };
         Ok((result, header + size))
     }
@@ -137,7 +139,7 @@ impl<'a> Container<'a> {
     pub(crate) fn new(bytes: &'a [u8]) -> Result<Self> {
         let mut result = Self::parse_header(bytes)?;
         let count = result.len();
-        if result.offset(0) != 0 || (0..count).any(|i| result.offset(i) >= result.offset(i + 1)) {
+        if result.offset(0) != 0 || !result.offsets_in_order() {
             if !result.is_object() {
                 return Err(invalid("Invalid VARIANT array offsets"));
             }
@@ -159,6 +161,28 @@ impl<'a> Container<'a> {
             result.ends = Some(ends);
         }
         Ok(result)
+    }
+
+    fn offsets_in_order(&self) -> bool {
+        // A fixed width and no early exit let the compiler vectorize this scan.
+        fn increasing<const N: usize>(bytes: &[u8]) -> bool {
+            let mut previous = 0;
+            let mut ordered = true;
+            for (i, chunk) in bytes.chunks_exact(N).enumerate() {
+                let offset: &[u8; N] = chunk.try_into().unwrap();
+                let current = uint(offset);
+                ordered &= (i == 0) | (previous < current);
+                previous = current;
+            }
+            ordered
+        }
+
+        match self.width {
+            1 => increasing::<1>(self.offsets),
+            2 => increasing::<2>(self.offsets),
+            3 => increasing::<3>(self.offsets),
+            _ => increasing::<4>(self.offsets),
+        }
     }
 
     fn offset(&self, i: usize) -> usize {
@@ -185,14 +209,18 @@ impl<'a> Container<'a> {
         Ok(self.find(md, name, self.utf16)?.map(|i| self.child(i)))
     }
 
-    // Unlike full reads, a projection checks only the index entries it visits.
+    // Check physical order once per object without decoding unrelated keys or values.
     pub(super) fn projection_root(bytes: &'a [u8]) -> Result<Option<Self>> {
         if bytes.first().ok_or_else(truncated)? & 3 < 2 {
             check_scalar_size(bytes)?;
             return Ok(None);
         }
-        let root = Self::parse_header(bytes)?;
-        Ok(root.is_object().then_some(root))
+        let mut root = Self::parse_header(bytes)?;
+        if !root.is_object() {
+            return Ok(None);
+        }
+        root.ordered_offsets = root.offsets_in_order();
+        Ok(Some(root))
     }
 
     pub(super) fn projected_field(
@@ -206,14 +234,26 @@ impl<'a> Container<'a> {
             index = self.find(md, name, true)?;
         }
         let Some(i) = index else { return Ok(None) };
-        // The next key need not point to the next physical value.
-        let tail = self.payload.get(self.offset(i)..).ok_or_else(truncated)?;
+        let start = self.offset(i);
+        let tail = self.payload.get(start..).ok_or_else(truncated)?;
         let size = if tail.first().ok_or_else(truncated)? & 3 < 2 {
             scalar_size(tail)?
         } else {
             Self::parse_prefix(tail)?.1
         };
-        Ok(Some(tail.get(..size).ok_or_else(truncated)?))
+        let value = tail.get(..size).ok_or_else(truncated)?;
+        let end = start + size;
+        // For reordered payloads any sibling, not just the next key, can
+        // start inside the selected value's declared range.
+        let overlaps = if self.ordered_offsets {
+            end > self.offset(i + 1)
+        } else {
+            (0..self.len()).any(|j| j != i && (start..end).contains(&self.offset(j)))
+        };
+        if overlaps {
+            return Err(truncated());
+        }
+        Ok(Some(value))
     }
 
     fn find(&self, md: &VariantMetadata<'_>, name: &str, utf16: bool) -> Result<Option<usize>> {

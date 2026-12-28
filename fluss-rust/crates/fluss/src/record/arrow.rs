@@ -3287,7 +3287,7 @@ mod tests {
                     if fallback.is_some() {
                         partial
                     } else {
-                        dictionary
+                        &[17, 0, 0]
                     },
                 ])),
                 false,
@@ -3371,6 +3371,35 @@ mod tests {
         assert_eq!(rx.get_variant(0)?.to_json()?, r#"{"a":1,"x":7}"#);
         assert_eq!(ry.get_variant(0)?.to_json()?, r#"{"a":1,"y":7}"#);
         assert_eq!(rx.get_record_batch().unwrap(), &ctx.record_batch(x)?);
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_projection_checks_values_even_when_the_dictionary_repeats() -> Result<()> {
+        use crate::record::variant::Shredded;
+        use crate::row::column_vector::TypedColumn;
+        use arrow::array::{AsArray, BinaryArray, UInt32Array};
+
+        let (row, bytes) = shredded_ipc("x", None)?;
+        let ctx = ReadContext::new(to_arrow_schema(&row)?, Arc::new(row), false);
+        let reader = ctx.row_reader(bytes.into())?;
+        let TypedColumn::Variant { array, value, .. } = &reader.columns()[0] else {
+            unreachable!()
+        };
+        // Start with an absent x, then a populated x.
+        let reversed = arrow::compute::take(array, &UInt32Array::from(vec![1, 0]), None)?;
+        let parent = reversed.as_struct();
+        let typed = parent.column_by_name("typed_value").unwrap().as_struct();
+        let shredded = Shredded::new(typed.clone());
+        let metadata = parent
+            .column_by_name("metadata")
+            .unwrap()
+            .as_binary::<i32>();
+        assert!(shredded.can_project_directly(parent, metadata, value)?);
+
+        // If both rows omit x from the dictionary, the second needs an extension.
+        let repeated = BinaryArray::from(vec![metadata.value(0); 2]);
+        assert!(!shredded.can_project_directly(parent, &repeated, value)?);
         Ok(())
     }
 

@@ -321,6 +321,25 @@ mod tests {
     }
 
     #[test]
+    fn projection_respects_physical_field_boundaries() -> Result<()> {
+        let md = [17, 3, 0, 1, 2, 3, b'a', b'b', b'c'];
+        // Only the INT8 tag belongs to a. Its payload would come from b or c.
+        let ordered = [2, 2, 0, 1, 0, 1, 3, 12, 12, 7];
+        assert!(VariantRef::new(&md, &ordered)?.field("a").is_err());
+        let reordered = [2, 3, 0, 1, 2, 0, 3, 1, 5, 12, 12, 42, 12, 7];
+        assert!(VariantRef::new(&md, &reordered)?.field("a").is_err());
+
+        // Even when b starts at the expected end of a, c can start inside a.
+        let overlap = [2, 3, 0, 1, 2, 0, 2, 1, 4, 12, 0, 12, 7];
+        assert!(VariantRef::new(&md, &overlap)?.field("a").is_err());
+
+        let valid = [2, 3, 0, 1, 2, 0, 4, 2, 6, 12, 5, 12, 42, 12, 7];
+        let view = VariantRef::new(&md, &valid)?;
+        assert_eq!(view.field("a")?.unwrap().raw.value.as_ref(), &[12, 5]);
+        Ok(())
+    }
+
+    #[test]
     fn projection_uses_child_size_and_flink_key_order() -> Result<()> {
         // UTF-16 key order: a, emoji, U+E000. Values are stored in reverse order.
         let md = [1, 3, 0, 1, 5, 8, 97, 240, 159, 152, 128, 238, 128, 128];
