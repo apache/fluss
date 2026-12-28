@@ -33,6 +33,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // Forward declare Arrow classes to avoid including heavy Arrow headers in header
@@ -2181,6 +2182,10 @@ class TableScan {
     /// Replaces the projection by name, with the same empty-list semantics as ProjectByIndex.
     TableScan& ProjectByName(std::vector<std::string> column_names);
 
+    /// Replaces the projection with literal columns and top-level VARIANT fields.
+    /// VARIANT fields require CreateLogScanner. Use indexes for duplicate output names.
+    TableScan& ProjectFields(std::vector<ScanProjection> fields);
+
     /// Replaces the scan predicate. Use Filter(a.And(b)) to require both conditions.
     /// Arrow log scans may return non-matching rows; UnionRead returns exact matches.
     TableScan& Filter(Predicate predicate);
@@ -2199,16 +2204,6 @@ class TableScan {
     Result CreateLogScanner(const ConsumerGroupOptions& group, LogScanner& out);
     Result CreateLogScanner(const ConsumerGroupOptions& group, const ConsumerOffsetOptions& options,
                             LogScanner& out);
-
-    /// Select literal columns and VARIANT fields for this scanner only. The list must
-    /// be nonempty and cannot be combined with ProjectByName or ProjectByIndex.
-    /// Name-based getters throw for duplicate output names. Use positions instead.
-    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields, LogScanner& out);
-    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
-                                      const ConsumerGroupOptions& group, LogScanner& out);
-    Result CreateLogScannerWithFields(const std::vector<ScanProjection>& fields,
-                                      const ConsumerGroupOptions& group,
-                                      const ConsumerOffsetOptions& options, LogScanner& out);
 
     /// Creates a batch-mode log scanner that yields Arrow record batches.
     ///
@@ -2265,17 +2260,15 @@ class TableScan {
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    struct Projection {
-        std::vector<size_t> indices;
-        std::vector<std::string> names;
-    };
+    using Projection = std::variant<std::monostate, std::vector<size_t>, std::vector<std::string>,
+                                    std::vector<ScanProjection>>;
+    std::vector<std::string_view> ProjectionNames() const;
     std::vector<size_t> ResolveProjection() const;
     Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group,
                                 const ConsumerOffsetOptions& options = {});
     Result DoCreateScanner(LogScanner& out, bool is_record_batch,
                            const ConsumerGroupOptions* group = nullptr,
-                           const ConsumerOffsetOptions& options = {},
-                           const std::vector<ScanProjection>* selections = nullptr);
+                           const ConsumerOffsetOptions& options = {});
     struct EncodedPredicate;
     EncodedPredicate EncodePredicate() const;
 #ifdef FLUSS_ENABLE_UNION_READ
@@ -2285,7 +2278,7 @@ class TableScan {
 #endif
 
     ffi::Table* table_{nullptr};
-    std::optional<Projection> projection_;
+    Projection projection_;
     std::optional<Predicate> predicate_;
     std::optional<int32_t> limit_;
 };

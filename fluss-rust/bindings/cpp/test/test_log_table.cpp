@@ -2029,7 +2029,7 @@ TEST(VariantViewTest, ChildOutlivesParentAndPreservesJsonNull) {
     EXPECT_FALSE(items->View().GetElement(1));
 }
 
-TEST_F(LogTableTest, ExplicitFieldsApplyOnlyToTheNewScanner) {
+TEST_F(LogTableTest, ExplicitFieldProjection) {
     using fluss::ScanProjection;
     fluss::TablePath path("fluss", "test_variant_scanner_fields");
     auto schema = fluss::Schema::NewBuilder()
@@ -2045,17 +2045,28 @@ TEST_F(LogTableTest, ExplicitFieldsApplyOnlyToTheNewScanner) {
     fluss::Table table;
     ASSERT_OK(connection().GetTable(path, table));
     auto scan = table.NewScan();
-    const std::vector<ScanProjection> fields = {ScanProjection::Column("v:x"),
-                                                ScanProjection::VariantField("v", "x")};
     fluss::LogScanner scanner;
-    EXPECT_FALSE(scan.CreateLogScannerWithFields({}, scanner).Ok());
-    ASSERT_OK(scan.CreateLogScannerWithFields(fields, scanner));
+    EXPECT_FALSE(scan.ProjectFields({}).CreateLogScanner(scanner).Ok());
+    scan.ProjectByIndex({1}).ProjectFields(
+        {ScanProjection::Column("v:x"), ScanProjection::VariantField("v", "x")});
+    ASSERT_OK(scan.CreateLogScanner(fluss::ConsumerGroupOptions{"variant-fields"}, scanner));
+
+    // Reusing the builder retains the field projection until it is replaced.
     fluss::RecordBatchLogScanner batch;
-    ASSERT_OK(scan.CreateRecordBatchLogScanner(batch));
-    scan.ProjectByName({"v:x"});
-    fluss::LogScanner other;
-    EXPECT_FALSE(scan.CreateLogScannerWithFields(fields, other).Ok());
-    ASSERT_OK(scan.CreateLogScanner(other));
+    EXPECT_FALSE(scan.CreateRecordBatchLogScanner(batch).Ok());
+#ifdef FLUSS_ENABLE_UNION_READ
+    fluss::UnionReadReader reader;
+    auto result = scan.CreateBoundedUnionReader({}, reader);
+    EXPECT_NE(result.error_message.find("VARIANT"), std::string::npos);
+#endif
+    ASSERT_OK(scan.ProjectByName({"v:x"}).CreateRecordBatchLogScanner(batch));
+
+    fluss::TableBucket bucket{table.GetTableInfo().table_id, 0};
+    fluss::BatchScanner limited;
+    scan.Limit(1).ProjectFields({ScanProjection::VariantField("v", "x")});
+    EXPECT_FALSE(scan.CreateBucketBatchScanner(bucket, limited).Ok());
+    ASSERT_OK(scan.ProjectFields({ScanProjection::Column("v:x")})
+                  .CreateBucketBatchScanner(bucket, limited));
     ASSERT_OK(admin().DropTable(path, false));
 }
 

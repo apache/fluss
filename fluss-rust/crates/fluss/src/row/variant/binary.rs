@@ -70,6 +70,15 @@ pub(crate) struct Container<'a> {
 
 impl<'a> Container<'a> {
     fn parse_header(bytes: &'a [u8]) -> Result<Self> {
+        let (container, size) = Self::parse_prefix(bytes)?;
+        if size != bytes.len() {
+            return Err(invalid("Invalid VARIANT container size"));
+        }
+        Ok(container)
+    }
+
+    // A nested value can be followed by other fields in the same payload.
+    fn parse_prefix(bytes: &'a [u8]) -> Result<(Self, usize)> {
         let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
         let object = tag & 3 == 2;
         if !object && tag & 3 != 3 {
@@ -95,19 +104,18 @@ impl<'a> Container<'a> {
         let (offsets, payload) = rest
             .split_at_checked((count + 1) * width)
             .ok_or_else(truncated)?;
+        let size = uint(&offsets[count * width..]);
+        let header = bytes.len() - payload.len();
         let result = Self {
             ids,
             id_width,
             offsets,
             width,
-            payload,
+            payload: payload.get(..size).ok_or_else(truncated)?,
             ends: None,
             utf16: false,
         };
-        if result.offset(count) != payload.len() {
-            return Err(invalid("Invalid VARIANT container size"));
-        }
-        Ok(result)
+        Ok((result, header + size))
     }
 
     // Indexed access only needs the selected range; full reads validate every offset.
@@ -173,14 +181,47 @@ impl<'a> Container<'a> {
         Ok(md.get(self.id(i) as usize)?)
     }
 
-    // Root lookup is only performed on a validated index. Flink may have
-    // used UTF-16 order instead of unsigned UTF-8 for nested objects.
     pub(super) fn field(&self, md: &VariantMetadata<'_>, name: &str) -> Result<Option<&'a [u8]>> {
+        Ok(self.find(md, name, self.utf16)?.map(|i| self.child(i)))
+    }
+
+    // Unlike full reads, a projection checks only the index entries it visits.
+    pub(super) fn projection_root(bytes: &'a [u8]) -> Result<Option<Self>> {
+        if bytes.first().ok_or_else(truncated)? & 3 < 2 {
+            check_scalar_size(bytes)?;
+            return Ok(None);
+        }
+        let root = Self::parse_header(bytes)?;
+        Ok(root.is_object().then_some(root))
+    }
+
+    pub(super) fn projected_field(
+        &self,
+        md: &VariantMetadata<'_>,
+        name: &str,
+    ) -> Result<Option<&'a [u8]>> {
+        let mut index = self.find(md, name, false)?;
+        // Flink 2.2/2.3 may use UTF-16 order. ASCII compares identically in both orders.
+        if index.is_none() && !name.is_ascii() {
+            index = self.find(md, name, true)?;
+        }
+        let Some(i) = index else { return Ok(None) };
+        // The next key need not point to the next physical value.
+        let tail = self.payload.get(self.offset(i)..).ok_or_else(truncated)?;
+        let size = if tail.first().ok_or_else(truncated)? & 3 < 2 {
+            scalar_size(tail)?
+        } else {
+            Self::parse_prefix(tail)?.1
+        };
+        Ok(Some(tail.get(..size).ok_or_else(truncated)?))
+    }
+
+    fn find(&self, md: &VariantMetadata<'_>, name: &str, utf16: bool) -> Result<Option<usize>> {
         let (mut start, mut end) = (0, self.len());
         while start < end {
             let mid = start + (end - start) / 2;
             let key = self.name(md, mid)?;
-            let order = if self.utf16 {
+            let order = if utf16 {
                 key.encode_utf16().cmp(name.encode_utf16())
             } else {
                 key.cmp(name)
@@ -188,7 +229,7 @@ impl<'a> Container<'a> {
             match order {
                 std::cmp::Ordering::Less => start = mid + 1,
                 std::cmp::Ordering::Greater => end = mid,
-                std::cmp::Ordering::Equal => return Ok(Some(self.child(mid))),
+                std::cmp::Ordering::Equal => return Ok(Some(mid)),
             }
         }
         Ok(None)
@@ -223,7 +264,7 @@ pub(super) fn decode<'m, 'v>(md: &VariantMetadata<'m>, bytes: &'v [u8]) -> Resul
 
 // Arrow accepts prefixes. Fluss frames one scalar per slice. Check the
 // physical width before interpreting dates/times in a narrower host type.
-pub(super) fn check_scalar_size(bytes: &[u8]) -> Result<()> {
+fn scalar_size(bytes: &[u8]) -> Result<usize> {
     let (&tag, rest) = bytes.split_first().ok_or_else(truncated)?;
     // The low two bits select the basic type. Only primitive tags have a fixed width.
     let size = match tag {
@@ -237,10 +278,14 @@ pub(super) fn check_scalar_size(bytes: &[u8]) -> Result<()> {
         36 => 9,
         40 => 17,
         80 => 16,
-        60 | 64 => 4usize.saturating_add(uint(rest.get(..4).ok_or_else(truncated)?)),
+        60 | 64 => return Ok(5usize.saturating_add(uint(rest.get(..4).ok_or_else(truncated)?))),
         _ => return Err(invalid("Invalid VARIANT scalar tag")),
     };
-    if rest.len() != size {
+    Ok(1 + size)
+}
+
+fn check_scalar_size(bytes: &[u8]) -> Result<()> {
+    if bytes.len() != scalar_size(bytes)? {
         return Err(invalid("Invalid VARIANT scalar length"));
     }
     Ok(())
