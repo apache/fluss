@@ -23,6 +23,8 @@ mod bucket_pruning;
 mod error;
 mod executor;
 #[cfg(feature = "paimon")]
+mod lake_format;
+#[cfg(feature = "paimon")]
 mod paimon;
 mod partition;
 mod plan;

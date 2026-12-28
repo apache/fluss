@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Lossless adaptation of Paimon's Arrow representation to the Fluss schema.
+//! Lossless adaptation of a lake format's Arrow representation to the Fluss schema.
 //! This is deliberately not a general schema-evolution or coercion layer.
 
 use crate::{FlussLakeError, Result};
@@ -36,7 +36,7 @@ pub(super) fn normalize_batch(batch: RecordBatch, schema: SchemaRef) -> Result<R
     let incompatible = FlussLakeError::SchemaIncompatible;
     if batch.num_columns() != schema.fields().len() {
         return Err(incompatible(format!(
-            "Paimon returned {} columns, expected {}",
+            "lake source returned {} columns, expected {}",
             batch.num_columns(),
             schema.fields().len()
         )));
@@ -49,14 +49,14 @@ pub(super) fn normalize_batch(batch: RecordBatch, schema: SchemaRef) -> Result<R
         .map(|((array, actual), expected)| {
             if actual.name() != expected.name() {
                 return Err(incompatible(format!(
-                    "Paimon returned column {}, expected {}",
+                    "lake source returned column {}, expected {}",
                     actual.name(),
                     expected.name()
                 )));
             }
             normalize_array(array, expected).map_err(|error| {
                 incompatible(format!(
-                    "cannot adapt Paimon column {} from {} to {}: {error}",
+                    "cannot adapt lake column {} from {} to {}: {error}",
                     expected.name(),
                     array.data_type(),
                     expected.data_type()
@@ -69,7 +69,7 @@ pub(super) fn normalize_batch(batch: RecordBatch, schema: SchemaRef) -> Result<R
         columns,
         &RecordBatchOptions::new().with_row_count(Some(batch.num_rows())),
     )
-    .map_err(|error| incompatible(format!("invalid Paimon result batch: {error}")))
+    .map_err(|error| incompatible(format!("invalid lake result batch: {error}")))
 }
 
 fn normalize_array(array: &ArrayRef, field: &Field) -> arrow::error::Result<ArrayRef> {
@@ -176,7 +176,7 @@ fn normalize_array(array: &ArrayRef, field: &Field) -> arrow::error::Result<Arra
             DataType::Time32(to) | DataType::Time64(to),
         ) => cast_temporal_losslessly(array, expected, *from, *to),
         _ => Err(ArrowError::CastError(format!(
-            "unsupported Paimon representation change from {} to {expected}",
+            "unsupported lake representation change from {} to {expected}",
             array.data_type()
         ))),
     }

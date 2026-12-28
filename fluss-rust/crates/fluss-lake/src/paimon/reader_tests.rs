@@ -16,12 +16,14 @@
 // under the License.
 
 use super::*;
+use crate::lake_format::MAX_PINNED_TABLES;
 use crate::{LakePlannerContext, LakeReadSemantics, LakeReaderContext, LakeSource};
 use arrow::array::{
     Array, ArrayRef, FixedSizeBinaryArray, Int8Array, Int32Array, ListArray, TimestampSecondArray,
 };
 use arrow::compute::{concat_batches, sort_to_indices, take_record_batch};
 use arrow::datatypes::{DataType as ArrowType, Field as ArrowField, Schema as ArrowSchema};
+use arrow::record_batch::RecordBatch;
 use fluss::metadata::{DataTypes, Schema};
 use fluss::predicate::col;
 use futures::TryStreamExt;
@@ -364,7 +366,7 @@ fn pinned_key(info: &TableInfo, snapshot_id: i64) -> PinnedTableKey {
 
 /// Opens a snapshot through `cache`, counting the opens that actually run.
 async fn open_counted(
-    cache: &PinnedTables,
+    cache: &PinnedTables<Table>,
     catalog: &Arc<dyn Catalog>,
     info: &TableInfo,
     snapshot_id: i64,
