@@ -27,9 +27,13 @@ Explicit settings remain effective. To retain the previous behavior, set
 ### Request Queue Capacity Is Now Shared per Listener Resource Group
 
 In v1.1, `netty.server.max-queued-requests` changes from a backpressure threshold divided
-among workers in a listener resource group to a hard limit on queued requests plus reserved
-admission slots shared by those workers. Already-decoded frames buffered while awaiting
-admission do not count toward this limit. The default remains `500`.
+among workers in a listener resource group to a hard limit shared by all workers in the group.
+The default remains `500`.
+
+The server sets aside space for incoming requests before adding them to the queue. As a result,
+new requests may have to wait even when `requestQueueSize` is still below the configured limit.
+Requests that the server has already read and decoded but that are still waiting for queue space
+do not count toward this limit.
 
 On both CoordinatorServer and TabletServer, all external listeners, including Fluss and Kafka
 listeners, share one quota. A separate internal listener has its own quota.

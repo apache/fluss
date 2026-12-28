@@ -730,26 +730,26 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
       <th rowspan="2"><strong>coordinator</strong></th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
-      <td>The number of queued requests across CoordinatorServer workers, excluding reserved slots and requests being processed. The count is approximate during concurrent queue updates, including work stealing.</td>
+      <td>The approximate number of requests queued for processing on this CoordinatorServer. A sustained increase may indicate that requests are arriving faster than the server can process them.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td rowspan="1">request_processor_index</td>
       <td>requestQueueSize</td>
-      <td>The number of queued requests for connections currently owned by the worker identified by <code>processor_index</code>. Work stealing can transfer queued requests between workers.</td>
+      <td>The number of requests currently queued for the worker identified by <code>processor_index</code>.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <th rowspan="12">tabletserver</th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
-      <td>The number of queued requests across TabletServer workers, excluding reserved slots and requests being processed. The count is approximate during concurrent queue updates, including work stealing.</td>
+      <td>The approximate number of requests queued for processing on this TabletServer. A sustained increase may indicate that requests are arriving faster than the server can process them.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td rowspan="1">request_processor_index</td>
       <td>requestQueueSize</td>
-      <td>The number of queued requests for connections currently owned by the worker identified by <code>processor_index</code>. Work stealing can transfer queued requests between workers.</td>
+      <td>The number of requests currently queued for the worker identified by <code>processor_index</code>.</td>
       <td>Gauge</td>
     </tr>
     <tr>

@@ -1461,8 +1461,10 @@ public class ConfigOptions {
                     .intType()
                     .defaultValue(500)
                     .withDescription(
-                            "The hard limit on queued requests plus reserved admission slots "
-                                    + "per listener resource group. "
+                            "The maximum number of requests that can be queued or have queue space "
+                                    + "reserved per listener resource group. Because the server reserves "
+                                    + "space for incoming requests before enqueuing them, new requests "
+                                    + "may wait even when requestQueueSize is below this limit. "
                                     + "A separate internal listener has its own quota. All external "
                                     + "listeners share one quota.");
 
