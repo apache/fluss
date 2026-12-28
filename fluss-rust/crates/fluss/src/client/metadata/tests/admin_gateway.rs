@@ -146,6 +146,24 @@ async fn node_discovery_reconnects_to_a_failed_bootstrap_address() {
 }
 
 #[tokio::test]
+async fn node_discovery_skips_a_starting_tablet() {
+    let tablet = listen().await;
+    let bootstrap = listen().await;
+    let nodes = MetadataResponse {
+        coordinator_server: Some(node(&bootstrap)),
+        ..server_metadata(&[1], tablet.local_addr().unwrap().port())
+    };
+    let admin = admin(nodes.clone(), &bootstrap.local_addr().unwrap().to_string());
+    let server = async {
+        let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
+        serve_success(&mut ts, MetaData, &MetadataResponse::default()).await;
+        serve_metadata_as(bootstrap, CoordinatorServer, Ok(nodes)).await;
+    };
+    let discovered = exchange(server, admin.get_server_nodes()).await.unwrap();
+    assert_eq!(discovered.len(), 2);
+}
+
+#[tokio::test]
 async fn coordinator_only_bootstrap_allows_discovery_but_not_admin_reads() {
     use futures::{StreamExt, stream};
 

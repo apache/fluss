@@ -425,6 +425,8 @@ impl Metadata {
             )
             .await
             {
+                // A tablet server that has just started doesn't know the cluster yet.
+                Ok(response) if response.tablet_servers.is_empty() => continue,
                 Ok(response) => {
                     self.update(response).await?;
                     return Ok(Some(tablet));
