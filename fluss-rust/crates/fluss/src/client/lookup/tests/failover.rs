@@ -16,12 +16,19 @@
 // under the License.
 
 use super::*;
+use crate::client::{FlussConnection, FlussTable};
 use crate::cluster::ServerNode;
-use crate::metadata::{DataTypes, JsonSerde, Schema, TableDescriptor};
+use crate::config::Config;
+use crate::metadata::{
+    DataTypes, JsonSerde, PhysicalTablePath, Schema, TableDescriptor, TableInfo,
+};
 use crate::proto::{
     AuthenticateResponse, ErrorResponse, MetadataResponse, PbBucketMetadata, PbPartitionMetadata,
     PbServerNode, PbTableMetadata, PbTablePath,
 };
+use crate::row::GenericRow;
+use crate::row::binary::BinaryWriter;
+use crate::row::compacted::CompactedRowWriter;
 use crate::rpc::message::REQUEST_HEADER_LENGTH;
 use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU64, AtomicUsize};
 use tokio::net::TcpStream;
@@ -46,6 +53,8 @@ struct FakeClusterState {
     requested_partition_ids: Mutex<HashSet<PartitionId>>,
     table_dropped: AtomicBool,
     table_recreations: AtomicI64,
+    /// The value lookups find, `value` by default.
+    value: Mutex<Option<Vec<u8>>>,
 }
 
 impl FakeClusterState {
@@ -60,6 +69,10 @@ impl FakeClusterState {
 
     fn metadata_requests(&self) -> usize {
         self.metadata_requests.load(Ordering::Relaxed)
+    }
+
+    fn value(&self) -> Vec<u8> {
+        self.value.lock().clone().unwrap_or(b"value".to_vec())
     }
 
     fn table_id(&self) -> TableId {
@@ -105,11 +118,16 @@ impl FakeClusterState {
                 _ => {}
             }
         }
-        let partition_id = self.partition.lock().as_ref().map(|(id, _)| *id);
+        let partition = self.partition.lock().clone();
+        let (partition_id, partition_name) = partition.unzip();
         let asks_for_dropped_partition = request
             .partitions_id
             .iter()
-            .any(|id| Some(*id) != partition_id);
+            .any(|id| Some(*id) != partition_id)
+            || request
+                .partitions_path
+                .iter()
+                .any(|path| path.partition_name != partition_name);
         self.requested_partition_ids
             .lock()
             .extend(request.partitions_id);
@@ -339,6 +357,7 @@ impl FakeTabletServer {
                                     });
                                     response.partition_metadata.retain(|partition| {
                                         request.partitions_id.contains(&partition.partition_id)
+                                            || !request.partitions_path.is_empty()
                                     });
                                     Ok(response.encode_to_vec())
                                 }
@@ -382,7 +401,7 @@ fn lookup_response(api_key: ApiKey, request: &[u8], state: &FakeClusterState) ->
                         .keys
                         .iter()
                         .map(|_| PbValue {
-                            values: Some(b"value".to_vec()),
+                            values: Some(state.value()),
                         })
                         .collect(),
                     ..Default::default()
@@ -410,7 +429,7 @@ fn lookup_response(api_key: ApiKey, request: &[u8], state: &FakeClusterState) ->
                     .keys
                     .iter()
                     .map(|_| PbValueList {
-                        values: vec![b"value".to_vec()],
+                        values: vec![state.value()],
                     })
                     .collect(),
                 ..Default::default()
@@ -1312,4 +1331,204 @@ async fn lookups_wait_for_a_stopped_single_replica_while_other_buckets_go_on() {
     state.set(&servers, &leaders);
     assert_found(waiting).await;
     stop(shutdown_tx, run).await;
+}
+
+async fn connect(server: &FakeTabletServer) -> FlussConnection {
+    FlussConnection::new(Config {
+        bootstrap_servers: format!("127.0.0.1:{}", server.port),
+        lookup_batch_timeout_ms: 0,
+        lookup_retry_backoff_ms: 1,
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+}
+
+/// A connection to `server`, and the table `tbl` of `state` with primary key `(p, id, seq)`,
+/// partitioned by `p` and bucketed by `id`.
+async fn connect_to_partitioned_table(
+    state: &FakeClusterState,
+    server: &FakeTabletServer,
+) -> (FlussConnection, TableInfo) {
+    state.set(
+        &[(1, server.port)],
+        &[(0, Some(1)), (1, Some(1)), (2, Some(1))],
+    );
+    let schema_id: i16 = 1;
+    let mut row = CompactedRowWriter::new(3);
+    row.write_string("p1");
+    row.write_int(1);
+    row.write_int(2);
+    *state.value.lock() = Some([&schema_id.to_le_bytes(), row.buffer()].concat());
+
+    let schema = Schema::builder()
+        .column("p", DataTypes::string())
+        .column("id", DataTypes::int())
+        .column("seq", DataTypes::int())
+        .primary_key(vec!["p", "id", "seq"])
+        .unwrap()
+        .build()
+        .unwrap();
+    let descriptor = TableDescriptor::builder()
+        .schema(schema)
+        .partitioned_by(vec!["p"])
+        .distributed_by(Some(BUCKET_COUNT), vec!["id".to_string()])
+        .build()
+        .unwrap();
+    let table_info = TableInfo::of(
+        table_path(),
+        TABLE_ID,
+        i32::from(schema_id),
+        descriptor,
+        0,
+        0,
+    );
+    let connection = connect(server).await;
+    connection
+        .get_metadata()
+        .update(state.metadata_response())
+        .await
+        .unwrap();
+    (connection, table_info)
+}
+
+/// How many rows a lookup of key `(p1, 1, 2)`, or of its prefix `(p1, 1)`, finds.
+async fn look_up(
+    connection: &FlussConnection,
+    table_info: &TableInfo,
+    prefix: bool,
+) -> Result<usize> {
+    let table = FlussTable::new(connection, connection.get_metadata(), table_info.clone());
+    let lookup = table.new_lookup()?;
+    let mut key = GenericRow::new(if prefix { 2 } else { 3 });
+    key.set_field(0, "p1");
+    key.set_field(1, 1);
+    let looking_up = async {
+        if prefix {
+            let columns = vec!["p".to_string(), "id".to_string()];
+            let lookuper = lookup.lookup_by(columns).create_lookuper()?;
+            lookuper.lookup(&key).await
+        } else {
+            key.set_field(2, 2);
+            lookup.create_lookuper()?.lookup(&key).await
+        }
+    };
+    let result = tokio::time::timeout(TIMEOUT, looking_up)
+        .await
+        .expect("the lookup completed")?;
+    Ok(result.get_rows()?.len())
+}
+
+#[tokio::test]
+async fn lookups_follow_a_partition_that_is_dropped_and_recreated() {
+    for prefix in [false, true] {
+        let state = Arc::new(FakeClusterState::default());
+        let server = FakeTabletServer::start(&state).await;
+        state.set_partition(PARTITION_ID, "p1");
+        let (connection, table_info) = connect_to_partitioned_table(&state, &server).await;
+        let look_up = || look_up(&connection, &table_info, prefix);
+        assert_eq!(look_up().await.unwrap(), 1, "{prefix}");
+
+        // Recreated before a lookup notices the drop, which many then do at once.
+        state.set_partition(PARTITION_ID + 1, "p1");
+        for found in futures::future::join_all((0..20).map(|_| look_up())).await {
+            assert_eq!(found.unwrap(), 1, "{prefix}");
+        }
+
+        // Dropped for longer: finds nothing, like in a partition that never existed.
+        state.set_partition(PARTITION_ID + 2, "p2");
+        assert_eq!(look_up().await.unwrap(), 0, "{prefix}");
+        let partition_path =
+            PhysicalTablePath::of_partitioned(Arc::new(table_path()), Some("p1".to_string()));
+        let cluster = connection.get_metadata().get_cluster();
+        assert_eq!(cluster.get_partition_id(&partition_path), None, "{prefix}");
+        assert_eq!(look_up().await.unwrap(), 0, "{prefix}");
+
+        state.set_partition(PARTITION_ID + 3, "p1");
+        assert_eq!(look_up().await.unwrap(), 1, "{prefix}");
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_fails_if_the_table_of_its_dropped_partition_was_dropped_too() {
+    for prefix in [false, true] {
+        for (recreated, partition_name) in [(false, "p1"), (true, "p1"), (true, "p2")] {
+            let context = format!("{prefix}, {recreated}, {partition_name}");
+            let state = Arc::new(FakeClusterState::default());
+            let server = FakeTabletServer::start(&state).await;
+            state.set_partition(PARTITION_ID, "p1");
+            let (connection, table_info) = connect_to_partitioned_table(&state, &server).await;
+            server.reject_lookups(FlussError::PartitionNotExists);
+            state.drop_table();
+            if recreated {
+                state.recreate_table();
+            }
+            state.set_partition(PARTITION_ID + 1, partition_name);
+
+            for _ in 0..2 {
+                let error = look_up(&connection, &table_info, prefix).await.unwrap_err();
+                assert_eq!(
+                    error.api_error(),
+                    Some(FlussError::TableNotExist),
+                    "{context}: {error}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_does_not_take_a_partition_for_missing_unless_the_server_says_so() {
+    for prefix in [false, true] {
+        let state = Arc::new(FakeClusterState::default());
+        let server = FakeTabletServer::start(&state).await;
+        state.set_partition(PARTITION_ID, "p1");
+        let (connection, table_info) = connect_to_partitioned_table(&state, &server).await;
+        let look_up = || look_up(&connection, &table_info, prefix);
+
+        // The metadata still lists the dropped partition.
+        server.reject_lookups(FlussError::PartitionNotExists);
+        let error = look_up().await.unwrap_err();
+        assert_eq!(error.api_error(), Some(FlussError::PartitionNotExists));
+
+        // The refresh fails, so whether the partition was recreated stays unknown.
+        state.set_partition(PARTITION_ID + 1, "p1");
+        server.reject_metadata(FlussError::UnknownServerError);
+        for _ in 0..2 {
+            let error = look_up().await.unwrap_err();
+            assert_eq!(error.api_error(), Some(FlussError::UnknownServerError));
+        }
+
+        server.accept_metadata();
+        *server.lookup_error.lock() = None;
+        assert_eq!(look_up().await.unwrap(), 1, "{prefix}");
+    }
+}
+
+#[tokio::test]
+async fn a_lookup_fails_if_the_refresh_of_its_partition_only_finds_servers() {
+    for prefix in [false, true] {
+        let state = Arc::new(FakeClusterState::default());
+        let server = FakeTabletServer::start(&state).await;
+        state.set_partition(PARTITION_ID, "p1");
+        let (_, table_info) = connect_to_partitioned_table(&state, &server).await;
+        let servers = std::mem::take(&mut *state.servers.lock());
+        let connection = connect(&server).await;
+        *state.servers.lock() = servers;
+
+        // Knows no tablet server, so it refreshes through the bootstrap server.
+        let result = look_up(&connection, &table_info, prefix).await;
+        assert!(result.is_err(), "{prefix}: {result:?}");
+
+        connection
+            .get_metadata()
+            .update_table_metadata(&table_path())
+            .await
+            .unwrap();
+        assert_eq!(
+            look_up(&connection, &table_info, prefix).await.unwrap(),
+            1,
+            "{prefix}"
+        );
+    }
 }
