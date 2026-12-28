@@ -278,7 +278,13 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
         this.coordinatorEventManager = new CoordinatorEventManager(this, coordinatorMetricGroup);
         this.rebalanceManager =
                 new RebalanceManager(
-                        this, zooKeeperClient, coordinatorEventManager, clock, conf, scheduler);
+                        this,
+                        zooKeeperClient,
+                        coordinatorEventManager,
+                        clock,
+                        conf,
+                        scheduler,
+                        coordinatorMetricGroup.getRebalanceMetrics());
         CoordinatorRequestBatch replicaRequestBatch =
                 new CoordinatorRequestBatch(
                         coordinatorChannelManager,
@@ -692,14 +698,17 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
     }
 
     public void shutdown() {
-        bulkLoadManager.stopMetadataReclamation();
-        clearOfflineLeaderRetryTask();
-        // Cancel periodic event producers before stopping the event loop.
-        rebalanceManager.stopTimeoutChecker();
-        // close the event manager
-        coordinatorEventManager.close();
-        clearPartitionTombstoneRetries();
-        rebalanceManager.close();
+        try {
+            bulkLoadManager.stopMetadataReclamation();
+            clearOfflineLeaderRetryTask();
+            // Cancel periodic event producers before stopping the event loop.
+            rebalanceManager.stopTimeoutChecker();
+            // close the event manager
+            coordinatorEventManager.close();
+            clearPartitionTombstoneRetries();
+        } finally {
+            rebalanceManager.close();
+        }
         onShutdown();
         assignmentPersistenceByBucket.clear();
         coordinatorContext.resetContext();
