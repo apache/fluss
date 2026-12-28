@@ -19,6 +19,14 @@ If you have found a defect, have a question the docs could not answer, or have a
 
 Good for: users of any experience level who want to help improve Fluss without writing code.
 
+### Propose a FIP
+
+A Fluss Improvement Proposal (FIP) gives the community a chance to discuss the design of a major change before implementation.
+
+- See [Propose a FIP](propose-a-fip.md) to learn when a proposal is needed, how to draft one, and how to start a discussion.
+
+Good for: contributors designing a major feature or changing a public interface.
+
 ### Contribute Code
 
 Code contributions — bug fixes, new features, performance improvements, refactors — are the heart of the project. Fluss follows a *discuss first, implement after* workflow so that reviewers and contributors stay aligned on the approach before effort is spent on a pull request.
@@ -58,7 +66,7 @@ Good for: experienced contributors and committers who want to help others land t
 
 **Comfortable with the project?** Look through the [open issues](https://github.com/apache/fluss/issues) for unassigned work that matches your interests, or propose an improvement you have wanted to see.
 
-**Experienced contributor?** Help review pull requests, mentor newcomers on issues, or drive a larger feature through a [Fluss Improvement Proposal (FIP)](https://cwiki.apache.org/confluence/display/FLUSS/Fluss+Improvement+Proposals).
+**Experienced contributor?** Help review pull requests, mentor newcomers on issues, or drive a larger feature through a [Fluss Improvement Proposal (FIP)](propose-a-fip.md).
 
 ## Connect with the Community
 
