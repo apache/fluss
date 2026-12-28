@@ -21,7 +21,10 @@ import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.PositionedReadable;
 import org.apache.hadoop.fs.Seekable;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 
@@ -67,6 +70,29 @@ class HadoopDataInputStreamTest {
 
         assertThatThrownBy(() -> seekAndAssert(-HadoopDataInputStream.MIN_SKIP_BYTES - 1))
                 .isInstanceOf(Exception.class);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSeekWhenSkipReturnsZero(boolean supportsSkip) throws IOException {
+        FSDataInputStream input =
+                new FSDataInputStream(new SeekableByteArrayInputStream(new byte[100])) {
+                    private long lastSkipPosition = -1;
+
+                    @Override
+                    public long skip(long n) throws IOException {
+                        // Fail fast if a seek keeps retrying skip without making progress.
+                        long position = getPos();
+                        assertThat(position).isNotEqualTo(lastSkipPosition);
+                        lastSkipPosition = position;
+                        return supportsSkip ? super.skip(n) : 0;
+                    }
+                };
+        try (HadoopDataInputStream stream = new HadoopDataInputStream(input)) {
+            stream.seek(1);
+            assertThat(stream.getPos()).isEqualTo(1);
+            assertThatThrownBy(() -> stream.seek(200)).isInstanceOf(EOFException.class);
+        }
     }
 
     private void seekAndAssert(long seekPos) throws IOException {
