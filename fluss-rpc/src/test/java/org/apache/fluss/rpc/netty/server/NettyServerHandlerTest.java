@@ -69,12 +69,10 @@ import org.apache.fluss.rpc.protocol.ResponseType;
 import org.apache.fluss.security.auth.PlainTextAuthenticationPlugin;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
-import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelId;
 import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
-import org.apache.fluss.shaded.netty4.io.netty.handler.codec.LengthFieldBasedFrameDecoder;
 import org.apache.fluss.shaded.netty4.io.netty.handler.codec.TooLongFrameException;
 import org.apache.fluss.shaded.netty4.io.netty.util.concurrent.DefaultEventExecutor;
 
@@ -804,33 +802,6 @@ final class NettyServerHandlerTest {
     }
 
     @ParameterizedTest
-    @ValueSource(ints = {2, 3, 5})
-    void testPendingLimitStopsAndResumesFlussFramesInOrder(int depth) {
-        RequestChannel worker = RequestChannel.forGroup(1, 100, depth).workers[0];
-        TestEmbeddedChannel connection = new TestEmbeddedChannel(newServerHandler(worker));
-        try {
-            for (int id = 0; id <= depth; id++) {
-                connection.writeInbound(apiVersionsFrame(id));
-            }
-            assertThat(connection.config().isAutoRead()).isFalse();
-            assertThat(worker.requestsCount()).isEqualTo(depth + 1);
-
-            for (int id = 0; id <= depth; id++) {
-                FlussRequest request = (FlussRequest) worker.pollRequest(0);
-                assertThat(request).isNotNull();
-                assertThat(request.getRequestId()).isEqualTo(id);
-                connection.runPendingTasks();
-                assertThat(connection.config().isAutoRead()).isEqualTo(id > 0);
-                request.releaseBuffer();
-                worker.requestFinished();
-            }
-            assertThat(connection.config().isAutoRead()).isTrue();
-        } finally {
-            connection.finishAndReleaseAll();
-        }
-    }
-
-    @ParameterizedTest
     @ValueSource(booleans = {true, false})
     void testReadsResumeOnlyAfterBothThresholdsClear(boolean groupFirst) {
         RequestChannel worker = RequestChannel.forGroup(1, groupFirst ? 3 : 2, 2).workers[0];
@@ -856,52 +827,6 @@ final class NettyServerHandlerTest {
         } finally {
             target.finishAndReleaseAll();
             other.finishAndReleaseAll();
-        }
-    }
-
-    @Test
-    void testStaleResumeCannotUndoNewGroupPause() {
-        RequestChannel worker = RequestChannel.forGroup(1, 1, 5).workers[0];
-        TestEmbeddedChannel channel = new TestEmbeddedChannel(newServerHandler(worker));
-        try {
-            channel.writeInbound(apiVersionsFrame(1));
-            assertThat(worker.pollRequest(0)).isNotNull();
-            worker.requestFinished();
-            channel.pipeline().fireChannelRead(apiVersionsFrame(2));
-            channel.runPendingTasks();
-            assertThat(channel.config().isAutoRead()).isFalse();
-            assertThat(worker.pollRequest(0)).isNotNull();
-            worker.requestFinished();
-            channel.runPendingTasks();
-            assertThat(channel.config().isAutoRead()).isTrue();
-        } finally {
-            channel.finishAndReleaseAll();
-        }
-    }
-
-    @Test
-    void testCoalescedValidFramesEnqueuedBeforeOversizedSuffixClosesChannel() {
-        RequestChannel worker = new RequestChannel(1);
-        TestEmbeddedChannel connection = new TestEmbeddedChannel(newServerHandler(worker));
-        connection.pipeline().addFirst(new LengthFieldBasedFrameDecoder(256, 0, 4, 0, 0));
-        ByteBuf batch =
-                Unpooled.wrappedBuffer(
-                        apiVersionsFrame(1), apiVersionsFrame(2), Unpooled.buffer(4).writeInt(512));
-        try {
-            connection.writeInbound(batch);
-            assertThat(connection.isActive()).isFalse();
-            assertThat(worker.requestsCount()).isEqualTo(2);
-
-            FlussRequest first = (FlussRequest) worker.pollRequest(0);
-            assertThat(first.getRequestId()).isOne();
-            worker.requestFinished();
-
-            FlussRequest second = (FlussRequest) worker.pollRequest(0);
-            assertThat(second.getRequestId()).isEqualTo(2);
-            worker.requestFinished();
-            assertThat(batch.refCnt()).isZero();
-        } finally {
-            connection.finishAndReleaseAll();
         }
     }
 

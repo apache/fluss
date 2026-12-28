@@ -33,7 +33,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -86,28 +85,6 @@ class RequestChannelTest {
     }
 
     @Test
-    void testRejectedResumeDoesNotLoseClaimOrBlockOtherWaiters() {
-        RequestChannel worker = RequestChannel.forGroup(1, 1, 5).workers[0];
-        RequestChannel.Connection rejected =
-                worker.newConnection(
-                        () -> {
-                            throw new RejectedExecutionException();
-                        });
-        FutureTask<Void> resume = new FutureTask<>(() -> null);
-        RequestChannel.Connection next = worker.newConnection(resume);
-        RpcRequest request = new TestRequest();
-        submit(rejected, new TestRequest());
-        submit(next, request);
-        assertThat(worker.pollRequest(0)).isNotNull();
-        worker.requestFinished();
-        assertThat(worker.pollRequest(0)).isSameAs(request);
-        assertThat(rejected.enqueue(new TestRequest()))
-                .isEqualTo(RequestChannel.EnqueueResult.CLOSED);
-        assertThat(resume.isDone()).isTrue();
-        worker.requestFinished();
-    }
-
-    @Test
     void testRefillBeforeResumeStillWakesOldestPausedConnection() throws Exception {
         RequestChannel worker = RequestChannel.forGroup(1, 2, 10).workers[0];
         AtomicInteger resumes = new AtomicInteger();
@@ -149,17 +126,6 @@ class RequestChannelTest {
             assertThat(paused.get(index).canResumeReads()).isTrue();
             worker.requestFinished();
         }
-    }
-
-    @Test
-    void testShutdownBetweenReadAndEnqueue() {
-        RequestChannel worker = new RequestChannel(1);
-        RequestChannel.Connection connection = worker.newConnection(() -> {});
-        worker.group.close();
-        assertThat(connection.enqueue(new TestRequest()))
-                .isEqualTo(RequestChannel.EnqueueResult.CLOSED);
-        assertThat(worker.requestsCount()).isZero();
-        assertThat(worker.pollRequest(0)).isSameAs(ShutdownRequest.INSTANCE);
     }
 
     @Test

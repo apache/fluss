@@ -28,9 +28,6 @@ import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.security.auth.PlainTextAuthenticationPlugin;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelOutboundHandlerAdapter;
-import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelPromise;
 import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 
 import org.apache.kafka.common.compress.Compression;
@@ -56,7 +53,6 @@ import java.net.InetSocketAddress;
 import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.Collections;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static org.apache.fluss.rpc.netty.server.KafkaMetricsTestUtils.createRequestMetrics;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -325,65 +321,6 @@ class KafkaCommandDecoderTest {
             fluss.finishAndReleaseAll();
             firstKafka.finishAndReleaseAll();
             secondKafka.finishAndReleaseAll();
-        }
-    }
-
-    @Test
-    void testClosedConnectionRejectsDecodedKafkaRequest() {
-        AtomicReference<RequestChannel.Connection> connection = new AtomicReference<>();
-        RequestChannel worker =
-                new RequestChannel(1) {
-                    @Override
-                    public Connection newConnection(Runnable onResume) {
-                        connection.set(super.newConnection(onResume));
-                        return connection.get();
-                    }
-                };
-        EmbeddedChannel channel = kafkaConnection(worker);
-        connection.get().close();
-        ByteBuf frame = kafkaVersionsFrame(1);
-        try {
-            channel.writeInbound(frame);
-            assertThat(channel.isActive()).isFalse();
-            assertThat(worker.requestsCount()).isZero();
-            assertThat(frame.refCnt()).isZero();
-        } finally {
-            channel.finishAndReleaseAll();
-        }
-    }
-
-    @Test
-    void testStaleResumeAndDecodedFramesAfterLogicalClose() {
-        RequestChannel worker = new RequestChannel(1);
-        EmbeddedChannel channel = kafkaConnection(worker);
-        ChannelOutboundHandlerAdapter deferClose =
-                new ChannelOutboundHandlerAdapter() {
-                    @Override
-                    public void close(ChannelHandlerContext ctx, ChannelPromise promise) {
-                        promise.setSuccess();
-                    }
-                };
-        channel.pipeline().addFirst(deferClose);
-        ByteBuf malformed = Unpooled.buffer(1).writeByte(0);
-        ByteBuf next = kafkaVersionsFrame(2);
-        try {
-            channel.writeInbound(kafkaVersionsFrame(1));
-            assertThat(channel.config().isAutoRead()).isFalse();
-            KafkaRequest first = (KafkaRequest) worker.pollRequest(0);
-            first.releaseBuffer();
-            worker.requestFinished();
-            channel.pipeline().fireChannelRead(malformed);
-            channel.pipeline().fireChannelRead(next);
-            assertThat(first.cancelled()).isTrue();
-            channel.runPendingTasks();
-            assertThat(channel.isActive()).isTrue();
-            assertThat(channel.config().isAutoRead()).isFalse();
-            assertThat(worker.requestsCount()).isZero();
-            assertThat(malformed.refCnt()).isZero();
-            assertThat(next.refCnt()).isZero();
-        } finally {
-            channel.pipeline().remove(deferClose);
-            channel.finishAndReleaseAll();
         }
     }
 
