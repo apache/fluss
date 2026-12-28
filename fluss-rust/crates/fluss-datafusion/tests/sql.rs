@@ -298,6 +298,74 @@ async fn a_failed_insert_returns_the_error() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_failed_write_stops_the_insert() {
+    let (ctx, connection, _) = session().await;
+    let schema = Schema::builder()
+        .column("id", DataTypes::bigint())
+        .column("region", DataTypes::string());
+    let descriptor = TableDescriptor::builder()
+        .schema(schema.build().unwrap())
+        .distributed_by(Some(1), vec![])
+        .partitioned_by(vec!["region"])
+        .build()
+        .unwrap();
+    create_table(&connection, "test_df_early_failure", descriptor).await;
+
+    // Only the first row can't be written.
+    let rows = 50_000_000;
+    let insert = format!(
+        "INSERT INTO fluss.fluss.test_df_early_failure
+         SELECT value, CASE value WHEN 0 THEN 'not a partition' ELSE 'eu' END
+         FROM range(0, {rows})"
+    );
+    let error = query(&ctx, &insert).await.unwrap_err();
+    assert!(error.to_string().contains("not a partition"), "{error}");
+    let written = query(&ctx, "SELECT id FROM fluss.fluss.test_df_early_failure").await;
+    let written: usize = written.unwrap().iter().map(RecordBatch::num_rows).sum();
+    assert!(written < rows / 2, "{written}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn planned_statements_notice_a_recreated_table() {
+    let (ctx, connection, _) = session().await;
+    let name = "test_df_recreated";
+    let recreate = async |id| {
+        let admin = connection.get_admin().unwrap();
+        let table_path = TablePath::new("fluss", name);
+        admin.drop_table(&table_path, true).await.unwrap();
+        let descriptor = TableDescriptor::builder()
+            .schema(Schema::builder().column("id", id).build().unwrap())
+            .build()
+            .unwrap();
+        create_table(&connection, name, descriptor).await;
+    };
+    recreate(DataTypes::int()).await;
+    let insert = "INSERT INTO fluss.fluss.test_df_recreated VALUES (1)";
+    let planned = ctx.sql(insert).await.unwrap();
+    let planned = planned.create_physical_plan().await.unwrap();
+    query(
+        &ctx,
+        "CREATE VIEW recreated AS SELECT id FROM fluss.fluss.test_df_recreated",
+    )
+    .await
+    .unwrap();
+
+    recreate(DataTypes::int()).await;
+    let error = collect(planned, ctx.task_ctx()).await.unwrap_err();
+    assert!(error.to_string().contains("was recreated"), "{error}");
+    query(&ctx, insert).await.unwrap();
+    // A view keeps working as long as its columns are the same.
+    assert_batches_eq!(
+        ["+----+", "| id |", "+----+", "| 1  |", "+----+"],
+        &query(&ctx, "SELECT * FROM recreated").await.unwrap()
+    );
+
+    recreate(DataTypes::string()).await;
+    let error = query(&ctx, "SELECT * FROM recreated").await.unwrap_err();
+    assert!(error.to_string().contains("have changed"), "{error}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn new_tables_can_be_queried_before_a_refresh() {
     let (ctx, connection, catalog) = session().await;
     create_log_table(&connection, "test_df_new_table").await;

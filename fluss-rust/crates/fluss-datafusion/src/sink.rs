@@ -19,14 +19,17 @@
 use crate::external;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
+use datafusion::common::exec_err;
 use datafusion::common::runtime::SpawnedTask;
 use datafusion::datasource::sink::DataSink;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
+use fluss::TableId;
 use fluss::client::FlussConnection;
 use fluss::metadata::TablePath;
-use futures::TryStreamExt;
+use futures::stream::FuturesUnordered;
+use futures::{FutureExt, StreamExt, TryStreamExt};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
@@ -37,6 +40,7 @@ use std::sync::Arc;
 pub(crate) struct FlussAppendSink {
     connection: Arc<FlussConnection>,
     table_path: TablePath,
+    table_id: TableId,
     schema: SchemaRef,
 }
 
@@ -44,11 +48,13 @@ impl FlussAppendSink {
     pub(crate) fn new(
         connection: Arc<FlussConnection>,
         table_path: TablePath,
+        table_id: TableId,
         schema: SchemaRef,
     ) -> Self {
         Self {
             connection,
             table_path,
+            table_id,
             schema,
         }
     }
@@ -76,13 +82,16 @@ impl DataSink for FlussAppendSink {
             .get_table(&self.table_path)
             .await
             .map_err(external)?;
+        if table.get_table_info().table_id != self.table_id {
+            return exec_err!("{} was recreated, plan the insert again", self.table_path);
+        }
         let writer = table
             .new_append()
             .and_then(|append| append.create_writer())
             .map_err(external)?;
         let writer = Arc::new(writer);
         let mut rows = 0;
-        let mut acks = Vec::new();
+        let mut acks = FuturesUnordered::new();
         while let Some(batch) = data.try_next().await? {
             rows += batch.num_rows() as u64;
             // The append blocks while the write buffer is full, and draining the buffer may need
@@ -94,11 +103,15 @@ impl DataSink for FlussAppendSink {
                 .map_err(external)?
                 .map_err(external)?;
             acks.push(ack);
+            // Stops at a failed write instead of reading the rest of the input.
+            while let Some(Some(ack)) = acks.next().now_or_never() {
+                ack.map_err(external)?;
+            }
         }
         writer.flush().await.map_err(external)?;
         // flush() waits for the writes but doesn't return their errors.
-        for ack in acks {
-            ack.await.map_err(external)?;
+        while let Some(ack) = acks.next().await {
+            ack.map_err(external)?;
         }
         Ok(rows)
     }

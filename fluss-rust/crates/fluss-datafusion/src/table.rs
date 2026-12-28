@@ -23,7 +23,7 @@ use crate::sink::FlussAppendSink;
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::{Session, TableProvider};
-use datafusion::common::{SchemaExt, not_impl_err};
+use datafusion::common::{SchemaExt, not_impl_err, plan_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
@@ -101,7 +101,7 @@ impl TableProvider for FlussTableProvider {
             Some(projection) => Arc::new(self.schema.project(projection)?),
             None => self.schema.clone(),
         };
-        // Planning loads the table again. Names still match if its columns have changed since.
+        // Planning loads the table again, and it may have new columns or be recreated by then.
         let columns = schema.fields().iter().map(|f| f.name().clone()).collect();
         let mut scan = FlussLakeTable::new(self.connection.clone(), table_path)
             .new_scan()
@@ -115,6 +115,11 @@ impl TableProvider for FlussTableProvider {
             }
         }
         let plan = scan.plan().await.map_err(external)?;
+        if !schema.equivalent_names_and_types(&plan.schema()) {
+            return plan_err!(
+                "The columns of {table_path} have changed, create the query or view again"
+            );
+        }
         Ok(Arc::new(FlussScanExec::new(
             table_path.clone(),
             pushed_filters,
@@ -142,6 +147,7 @@ impl TableProvider for FlussTableProvider {
         let sink = FlussAppendSink::new(
             self.connection.clone(),
             table_path.clone(),
+            self.table_info.table_id,
             self.schema.clone(),
         );
         Ok(Arc::new(DataSinkExec::new(input, Arc::new(sink), None)))
