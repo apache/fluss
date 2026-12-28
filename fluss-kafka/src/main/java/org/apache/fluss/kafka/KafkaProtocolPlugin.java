@@ -106,7 +106,7 @@ public class KafkaProtocolPlugin implements NetworkProtocolPlugin, ServerReconfi
                 service instanceof TabletService,
                 "Kafka protocol endpoints only supports TabletServer, but the service is %s",
                 service.getClass().getSimpleName());
-        return new KafkaRequestHandler(new KafkaTopicMapper(conf), (TabletService) service);
+        return new KafkaRequestHandler(new KafkaTopicMapper(conf), (TabletService) service, conf);
     }
 
     @Override

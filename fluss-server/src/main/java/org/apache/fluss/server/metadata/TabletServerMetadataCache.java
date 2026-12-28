@@ -145,6 +145,23 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
         return serverMetadataSnapshot.getTableId(tablePath);
     }
 
+    /** Returns the cached descriptor for writes to a Kafka-enabled partitioned table. */
+    public Optional<TableInfo> getKafkaPartitionedTableInfo(TablePath tablePath) {
+        return inLock(
+                metadataLock,
+                () -> {
+                    OptionalLong id = serverMetadataSnapshot.getTableId(tablePath);
+                    if (!id.isPresent()) {
+                        return Optional.empty();
+                    }
+                    ServerTablePropertyCache.KafkaProperties properties =
+                            tablePropertyCache.getKafkaProperties(id.getAsLong());
+                    return properties == null
+                            ? Optional.empty()
+                            : Optional.ofNullable(properties.partitionedTableInfo);
+                });
+    }
+
     public Optional<TablePath> getTablePath(long tableId) {
         return serverMetadataSnapshot.getTablePath(tableId);
     }
@@ -418,7 +435,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                                     tableId,
                                     (short) tableInfo.getSchemaId(),
                                     tableInfo.getSchema());
-                            tableProperties.update(tableId, tableInfo.getProperties());
+                            tableProperties.update(tableInfo);
                             // Copy only the changed bucket map. Older snapshots retain their map.
                             Map<Integer, BucketMetadata> tableBuckets =
                                     new HashMap<>(
@@ -627,7 +644,7 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
                         partitionTombstones.remove(previousId);
                         bucketMetadataMapForTables.remove(previousId);
                     }
-                    tableProperties.update(tableId, tableInfo.getProperties());
+                    tableProperties.update(tableInfo);
                     pathByTableId.put(tableId, tablePath);
 
                     // Update bucket metadata for this table
@@ -709,15 +726,19 @@ public class TabletServerMetadataCache implements ServerMetadataCache {
     /**
      * Publishes a cache-aside load only if no metadata update occurred while ZK was being read. In
      * particular, an in-flight lookup must not restore a replaced partition or an outdated leader.
+     *
+     * @return false if a concurrent update invalidated the snapshot
      */
-    public void updatePartitionMetadata(
+    public boolean updatePartitionMetadata(
             Collection<PartitionMetadata> partitions, ServerMetadataSnapshot expectedSnapshot) {
-        inLock(
+        return inLock(
                 metadataLock,
                 () -> {
-                    if (serverMetadataSnapshot == expectedSnapshot) {
-                        partitions.forEach(this::updatePartitionMetadata);
+                    if (serverMetadataSnapshot != expectedSnapshot) {
+                        return false;
                     }
+                    partitions.forEach(this::updatePartitionMetadata);
+                    return true;
                 });
     }
 

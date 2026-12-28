@@ -23,6 +23,7 @@ import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 
 import java.util.Collection;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -104,5 +105,16 @@ public class TabletServerMetadataProvider extends ZkBasedMetadataProvider {
         List<PartitionMetadata> result = super.getPartitionsMetadataFromZK(partitionPaths);
         metadataCache.updatePartitionMetadata(result, snapshot);
         return result;
+    }
+
+    /** Refreshes a partition in the background, retrying once if the snapshot changed. */
+    public void refreshPartitionMetadataFromZK(PhysicalTablePath path) {
+        List<PhysicalTablePath> paths = Collections.singletonList(path);
+        ServerMetadataSnapshot snapshot = metadataCache.getSnapshot();
+        List<PartitionMetadata> result = super.getPartitionsMetadataFromZK(paths);
+        if (!metadataCache.updatePartitionMetadata(result, snapshot)) {
+            // Read ZK again against a fresh snapshot. Never republish the discarded result.
+            getPartitionsMetadataFromZK(paths);
+        }
     }
 }
