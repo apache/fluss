@@ -28,6 +28,8 @@ pub mod kv;
 mod log_record_batch;
 mod statistics;
 pub(crate) mod variant;
+pub(crate) mod variant_projection;
+pub(crate) use variant_projection::{ScanColumns, VariantProjection};
 
 pub(crate) use statistics::is_supported_statistics_type;
 

@@ -39,6 +39,7 @@ use std::sync::Arc;
 
 /// Resolves `ReadContext` per schema version to support schema evolution.
 pub(crate) struct ReadContextResolver {
+    pub(super) variant_projection: Option<crate::record::VariantProjection>,
     /// Schema ID at scanner creation time.
     initial_schema_id: i16,
     /// ReadContexts keyed by schema_id. Contains both local and remote contexts.
@@ -88,6 +89,7 @@ impl ReadContextResolver {
             initial_schema_id,
             contexts: RwLock::new(map),
             projected_fields,
+            variant_projection: None,
             schema_getter: None,
             fixed_target: None,
             check_crc: true,

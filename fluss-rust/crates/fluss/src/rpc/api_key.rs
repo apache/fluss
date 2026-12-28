@@ -105,7 +105,6 @@ impl ApiKey {
             | ApiKey::TableExists
             | ApiKey::GetTableSchema
             | ApiKey::MetaData
-            | ApiKey::FetchLog
             | ApiKey::ListOffsets
             | ApiKey::GetLatestKvSnapshots
             | ApiKey::GetFileSystemSecurityToken
@@ -147,6 +146,8 @@ impl ApiKey {
             ApiKey::AlterTable => Some(ApiVersionRange::new(ApiVersion(0), ApiVersion(1))),
             // ProduceLog v1 adds historical partition context to requests and responses.
             ApiKey::ProduceLog => Some(ApiVersionRange::new(ApiVersion(0), ApiVersion(1))),
+            // FetchLog v1 adds optional VARIANT field projection hints.
+            ApiKey::FetchLog => Some(ApiVersionRange::new(ApiVersion(0), ApiVersion(1))),
             // PutKv v2 adds the storage backpressure error code; v3 adds historical partition
             // context to requests and responses.
             ApiKey::PutKv => Some(ApiVersionRange::new(ApiVersion(0), ApiVersion(3))),

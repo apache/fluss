@@ -122,6 +122,7 @@ pub(crate) enum TimestampColumn {
     Millisecond(TimestampMillisecondArray),
     Microsecond(TimestampMicrosecondArray),
     Nanosecond(TimestampNanosecondArray),
+    Split(TimestampMillisecondArray, Arc<[i32]>),
 }
 
 /// Typed Arrow columns sharing a row count. Built once per `ArrowReader` and
@@ -226,12 +227,16 @@ impl TypedBatch {
                 &field.data_type,
             )?);
         }
-        Ok(TypedBatch {
+        Ok(Self::projected(columns, struct_arr.len()))
+    }
+
+    pub(crate) fn projected(columns: Vec<TypedColumn>, num_rows: usize) -> Self {
+        Self {
             columns,
-            num_rows: struct_arr.len(),
+            num_rows,
             record_batch: None,
             deferred: None,
-        })
+        }
     }
 }
 
@@ -662,6 +667,7 @@ impl TimestampColumn {
 
     fn as_array(&self) -> &dyn Array {
         match self {
+            Self::Split(ms, _) => ms,
             Self::Second(a) => a,
             Self::Millisecond(a) => a,
             Self::Microsecond(a) => a,
@@ -673,6 +679,7 @@ impl TimestampColumn {
     /// keeps `nanos` in `[0, 999_999]` even for pre-epoch values.
     fn get_millis_nanos(&self, row_id: usize) -> (i64, i32) {
         match self {
+            Self::Split(ms, ns) => (ms.value(row_id), ns[row_id]),
             Self::Second(a) => (a.value(row_id) * 1_000, 0),
             Self::Millisecond(a) => (a.value(row_id), 0),
             Self::Microsecond(a) => {

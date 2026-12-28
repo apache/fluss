@@ -33,6 +33,7 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <variant>
 #include <vector>
 
 // Forward declare Arrow classes to avoid including heavy Arrow headers in header
@@ -787,6 +788,7 @@ struct TableInfo {
 
 namespace detail {
 struct ColumnInfo {
+    static constexpr size_t kAmbiguousIndex = std::numeric_limits<size_t>::max();
     size_t index;
     TypeId type_id;
 };
@@ -796,6 +798,9 @@ inline size_t ResolveColumn(const ColumnMap& map, const std::string& name) {
     auto it = map.find(name);
     if (it == map.end()) {
         throw std::runtime_error("Unknown column '" + name + "'");
+    }
+    if (it->second.index == ColumnInfo::kAmbiguousIndex) {
+        throw std::runtime_error("Ambiguous column '" + name + "'; use a column index");
     }
     return it->second.index;
 }
@@ -2142,6 +2147,29 @@ class UnionReadReader {
 };
 #endif
 
+/// Select literal columns and top-level VARIANT fields without name ambiguity.
+class ScanProjection {
+   public:
+    static ScanProjection Column(std::string column) {
+        return ScanProjection(std::move(column), std::nullopt, std::nullopt);
+    }
+    /// Missing fields and failed casts yield SQL NULL. Without a target,
+    /// an explicit JSON null remains a non-null VARIANT.
+    static ScanProjection VariantField(std::string column, std::string field,
+                                       std::optional<DataType> target = std::nullopt) {
+        return ScanProjection(std::move(column), std::move(field), std::move(target));
+    }
+
+   private:
+    friend class TableScan;
+    ScanProjection(std::string column, std::optional<std::string> field,
+                   std::optional<DataType> target)
+        : column_(std::move(column)), field_(std::move(field)), target_(std::move(target)) {}
+    std::string column_;
+    std::optional<std::string> field_;
+    std::optional<DataType> target_;
+};
+
 class TableScan {
    public:
     TableScan(const TableScan&) = delete;
@@ -2154,6 +2182,10 @@ class TableScan {
     TableScan& ProjectByIndex(std::vector<size_t> column_indices);
     /// Replaces the projection by name, with the same empty-list semantics as ProjectByIndex.
     TableScan& ProjectByName(std::vector<std::string> column_names);
+
+    /// Replaces the projection with literal columns and top-level VARIANT fields.
+    /// VARIANT fields require CreateLogScanner. Use indexes for duplicate output names.
+    TableScan& ProjectFields(std::vector<ScanProjection> fields);
 
     /// Replaces the scan predicate. Use Filter(a.And(b)) to require both conditions.
     /// Arrow log scans may return non-matching rows; UnionRead returns exact matches.
@@ -2229,10 +2261,9 @@ class TableScan {
     friend class Table;
     explicit TableScan(ffi::Table* table) noexcept;
 
-    struct Projection {
-        std::vector<size_t> indices;
-        std::vector<std::string> names;
-    };
+    using Projection = std::variant<std::monostate, std::vector<size_t>, std::vector<std::string>,
+                                    std::vector<ScanProjection>>;
+    std::vector<std::string_view> ProjectionNames() const;
     std::vector<size_t> ResolveProjection() const;
     Result DoCreateBatchScanner(RecordBatchLogScanner& out, const ConsumerGroupOptions* group,
                                 const ConsumerOffsetOptions& options = {});
@@ -2248,7 +2279,7 @@ class TableScan {
 #endif
 
     ffi::Table* table_{nullptr};
-    std::optional<Projection> projection_;
+    Projection projection_;
     std::optional<Predicate> predicate_;
     std::optional<int32_t> limit_;
 };

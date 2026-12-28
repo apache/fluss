@@ -251,7 +251,7 @@ fn timestamp_precision(t: &TimestampColumn) -> u32 {
         TimestampColumn::Second(_) => 0,
         TimestampColumn::Millisecond(_) => 3,
         TimestampColumn::Microsecond(_) => 6,
-        TimestampColumn::Nanosecond(_) => 9,
+        TimestampColumn::Nanosecond(_) | TimestampColumn::Split(..) => 9,
     }
 }
 

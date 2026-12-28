@@ -18,6 +18,7 @@
 mod binary;
 use super::{Datum, Variant};
 use crate::error::{Error, Result};
+use crate::metadata::DataType;
 pub(crate) use binary::Container;
 use binary::{Action, visit};
 use parquet_variant::{Variant as Value, VariantMetadata};
@@ -46,6 +47,81 @@ pub(crate) fn dictionary<'a>(metadata: &'a [u8], value: &[u8]) -> Result<Variant
         name?;
     }
     Ok(md)
+}
+
+// One dictionary view and root index per input row, shared by
+// all fields in a projection. Child buffers retain their original bytes.
+pub(crate) struct VariantRef<'a> {
+    metadata: &'a [u8],
+    md: VariantMetadata<'a>,
+    root: Option<Container<'a>>,
+}
+
+impl<'a> VariantRef<'a> {
+    pub(crate) fn new(metadata: &'a [u8], bytes: &'a [u8]) -> Result<Self> {
+        let md = binary::dictionary_view(metadata, bytes)?;
+        let root = Container::projection_root(bytes)?;
+        Ok(Self { metadata, md, root })
+    }
+
+    pub(crate) fn field(&self, name: &str) -> Result<Option<ProjectedField<'a>>> {
+        let Some(root) = &self.root else {
+            return Ok(None);
+        };
+        let Some(bytes) = root.projected_field(&self.md, name)? else {
+            return Ok(None);
+        };
+        let scalar = if bytes.first().is_some_and(|tag| tag & 3 >= 2) {
+            visit(&self.md, bytes, &mut Action::Read)?;
+            // Containers are valid raw fields but have no scalar cast.
+            Scalar::Value(Value::Null)
+        } else {
+            match binary::native_time(bytes) {
+                Some(parts) => Scalar::Time(bytes[0], parts),
+                None => Scalar::Value(binary::decode(&self.md, bytes)?),
+            }
+        };
+        Ok(Some(ProjectedField {
+            raw: Variant {
+                metadata: self.metadata.into(),
+                value: bytes.into(),
+            },
+            scalar,
+        }))
+    }
+}
+
+pub(crate) struct ProjectedField<'a> {
+    raw: Variant<'a>,
+    scalar: Scalar<'a>,
+}
+
+enum Scalar<'a> {
+    Value(Value<'a, 'a>),
+    Time(u8, (i64, i32)),
+}
+
+impl<'a> ProjectedField<'a> {
+    pub(crate) fn project(&self, target: &DataType) -> Datum<'a> {
+        if matches!(target, DataType::Variant(_)) {
+            return self.raw.clone().into();
+        }
+        match &self.scalar {
+            Scalar::Value(value) => super::variant_cast::cast(value, target),
+            Scalar::Time(tag, parts) => match target {
+                DataType::Timestamp(_) | DataType::TimestampLTz(_) => {
+                    super::variant_cast::timestamp(*parts, target)
+                }
+                DataType::Date(_) if *tag == 44 => {
+                    super::Date::new((parts.0 / 86400) as i32).into()
+                }
+                DataType::String(_) => super::variant_cast::temporal_string(*tag, *parts)
+                    .map(Datum::from)
+                    .unwrap_or(Datum::Null),
+                _ => Datum::Null,
+            },
+        }
+    }
 }
 
 impl<'a> Variant<'a> {
@@ -97,14 +173,11 @@ impl<'a> Variant<'a> {
     /// Missing fields and non-object inputs return None. JSON null is a value.
     pub fn get_field(&self, name: &str) -> Result<Option<Variant<'_>>> {
         let md = dictionary(&self.metadata, &self.value)?;
-        let Some(object) = binary::inspect(&md, &self.value, &mut Action::Read)? else {
+        let root = binary::inspect(&md, &self.value, &mut Action::Read)?;
+        let Some(obj) = root.filter(Container::is_object) else {
             return Ok(None);
         };
-        if !object.is_object() {
-            return Ok(None);
-        }
-        object
-            .field(&md, name)?
+        obj.field(&md, name)?
             .map(|bytes| self.child(&md, bytes))
             .transpose()
     }
@@ -227,6 +300,58 @@ mod tests {
         assert!(view(&[]).get_element(0).is_err());
         assert!(view(&[12]).get_field("missing").is_err());
         assert!(view(&[3, 1, 0, 1, 12]).get_element(1).is_err());
+    }
+
+    #[test]
+    fn projection_checks_only_referenced_names_and_values() -> Result<()> {
+        // The first name is invalid UTF-8, the last offset points outside the payload.
+        let md = [1, 3, 0, 1, 2, 3, 0xff, b'b', b'c'];
+        let bytes = [2, 3, 0, 1, 2, 0, 1, 99, 3, 0, 12, 7];
+        let view = VariantRef::new(&md, &bytes)?;
+        assert_eq!(view.field("b")?.unwrap().raw.value.as_ref(), &[12, 7]);
+        assert!(view.field("a").is_err());
+        assert!(view.field("c").is_err());
+        assert!(Variant::new(&md, &bytes).is_err());
+
+        // A valid offset must not let a truncated string read past its parent.
+        let md = [17, 1, 0, 1, b'x'];
+        let bytes = [2, 1, 0, 0, 5, 64, 1, 0, 0, 0];
+        assert!(VariantRef::new(&md, &bytes)?.field("x").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn projection_respects_physical_field_boundaries() -> Result<()> {
+        let md = [17, 3, 0, 1, 2, 3, b'a', b'b', b'c'];
+        // Only the INT8 tag belongs to a. Its payload would come from b or c.
+        let ordered = [2, 2, 0, 1, 0, 1, 3, 12, 12, 7];
+        assert!(VariantRef::new(&md, &ordered)?.field("a").is_err());
+        let reordered = [2, 3, 0, 1, 2, 0, 3, 1, 5, 12, 12, 42, 12, 7];
+        assert!(VariantRef::new(&md, &reordered)?.field("a").is_err());
+
+        // Even when b starts at the expected end of a, c can start inside a.
+        let overlap = [2, 3, 0, 1, 2, 0, 2, 1, 4, 12, 0, 12, 7];
+        assert!(VariantRef::new(&md, &overlap)?.field("a").is_err());
+
+        let valid = [2, 3, 0, 1, 2, 0, 4, 2, 6, 12, 5, 12, 42, 12, 7];
+        let view = VariantRef::new(&md, &valid)?;
+        assert_eq!(view.field("a")?.unwrap().raw.value.as_ref(), &[12, 5]);
+        Ok(())
+    }
+
+    #[test]
+    fn projection_uses_child_size_and_flink_key_order() -> Result<()> {
+        // UTF-16 key order: a, emoji, U+E000. Values are stored in reverse order.
+        let md = [1, 3, 0, 1, 5, 8, 97, 240, 159, 152, 128, 238, 128, 128];
+        let bytes = [2, 3, 0, 1, 2, 7, 2, 0, 9, 12, 9, 3, 1, 0, 1, 0, 12, 7];
+        let view = VariantRef::new(&md, &bytes)?;
+        assert_eq!(
+            view.field("\u{e000}")?.unwrap().raw.value.as_ref(),
+            &[12, 9]
+        );
+        assert_eq!(view.field("😀")?.unwrap().raw.to_json()?, "[null]");
+        assert!(view.field("missing")?.is_none());
+        Ok(())
     }
 
     #[test]

@@ -68,8 +68,8 @@ impl ColumnarRow {
     }
 
     /// Returns the logical batch, reconstructing shredded columns on first use.
-    /// Returns `None` for nested cursors or if reconstruction fails. Use
-    /// `get_variant` to inspect the error for an individual row.
+    /// Returns `None` for nested cursors, row-only field projections,
+    /// or if reconstruction fails. Use `get_variant` to inspect a row's error.
     pub fn get_record_batch(&self) -> Option<&RecordBatch> {
         self.batch.record_batch()
     }

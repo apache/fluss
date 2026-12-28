@@ -200,14 +200,16 @@ streaming bootstrap. It excludes lake backend allocations and output batches.
 
 ## `TableScan`
 
-By default, scans return all columns. Passing an empty list to `ProjectByIndex` or
-`ProjectByName` returns zero columns and preserves row counts in UnionRead.
+By default, scans return all columns. Each call to `ProjectByIndex`, `ProjectByName`
+or `ProjectFields` replaces the previous projection. In UnionRead, an empty
+projection returns zero columns and preserves row counts.
 Log and bucket scanners reject an empty projection at creation.
 
 | Method                                                               | Description                                   |
 |----------------------------------------------------------------------|-----------------------------------------------|
 | `ProjectByIndex(std::vector<size_t> column_indices) -> TableScan&`   | Project columns by index                      |
 | `ProjectByName(std::vector<std::string> column_names) -> TableScan&` | Project columns by name                       |
+| `ProjectFields(std::vector<ScanProjection> fields) -> TableScan&`    | Select literal columns and top-level VARIANT fields in output order |
 | `Filter(Predicate predicate) -> TableScan&`                          | Replaces the scan predicate; use `Filter(a.And(b))` to require both conditions. UnionRead returns exact matches; Arrow log scans may return non-matching rows. |
 | `Limit(int32_t row_number) -> TableScan&`                            | Set a positive row limit (enables `CreateBucketBatchScanner`; rejected by log scanners) |
 | `CreateLogScanner(LogScanner& out) -> Result`                        | Create a record-based log scanner; on a primary-key table, subscribes to its CDC changelog (per-record `change_type`) |
@@ -216,6 +218,27 @@ Log and bucket scanners reject an empty projection at creation.
 | `CreateRecordBatchLogReader(Admin& admin, const std::vector<TableBucket>& buckets, const TimestampRange& range, RecordBatchLogReader& out) -> Result` | Resolve a timestamp range per bucket and create a bounded reader |
 | `CreateRecordBatchLogScanner(LogScanner& out) -> Result` | Legacy overload; prefer the strongly typed scanner above. |
 | `CreateBucketBatchScanner(const TableBucket& bucket, BatchScanner& out) -> Result` | Bounded scan of one bucket (requires `Limit`) |
+
+### Projecting VARIANT fields
+
+For record-mode log scans, `ProjectByName({"id", "v:x", "v:x::INT"})`
+selects a column, a VARIANT child and a nullable cast. Exact column names
+take precedence. If a column is named `v:x`, use `ProjectFields` to select
+the child explicitly:
+
+```cpp
+using fluss::ScanProjection;
+fluss::LogScanner scanner;
+auto scan = table.NewScan();
+scan.ProjectFields({ScanProjection::Column("id"),
+                    ScanProjection::VariantField("v", "x"),
+                    ScanProjection::VariantField("v", "x", fluss::DataType::Int())});
+auto result = scan.CreateLogScanner(scanner);
+```
+
+Missing fields and failed casts yield SQL NULL. An uncast JSON null remains
+a VARIANT value. Name-based getters throw for duplicate output names; use
+indexes instead. Arrow batch scans, limit scans and UnionRead select whole columns only.
 
 ## Filter predicates
 

@@ -48,6 +48,22 @@ pub const DATA_TYPE_MAP: i32 = 18;
 pub const DATA_TYPE_ROW: i32 = 19;
 pub const DATA_TYPE_VARIANT: i32 = 20;
 
+pub(super) fn scan_projection(
+    selection: &ffi::FfiScanProjection,
+) -> Result<fcore::client::ScanProjection<'_>> {
+    use fcore::client::ScanProjection;
+    let column = &selection.column;
+    let field = &selection.field;
+    Ok(if !selection.is_field {
+        ScanProjection::column(column)
+    } else if selection.target.is_empty() {
+        ScanProjection::variant_field(column, field)
+    } else {
+        let ty = nodes_to_data_type(&selection.target, &mut 0)?;
+        ScanProjection::variant_field_as(column, field, ty)
+    })
+}
+
 fn ffi_column_to_core_data_type(col: &ffi::FfiColumn) -> Result<DataType> {
     let mut cursor = 0usize;
     let dt = nodes_to_data_type(&col.type_nodes, &mut cursor)?;
@@ -131,9 +147,11 @@ fn scalar_to_core(data_type: i32, precision: u32, scale: u32, nullable: bool) ->
         DATA_TYPE_BYTES => DataTypes::bytes(),
         DATA_TYPE_VARIANT => DataTypes::variant(),
         DATA_TYPE_DATE => DataTypes::date(),
-        DATA_TYPE_TIME => DataTypes::time_with_precision(precision),
-        DATA_TYPE_TIMESTAMP => DataTypes::timestamp_with_precision(precision),
-        DATA_TYPE_TIMESTAMP_LTZ => DataTypes::timestamp_ltz_with_precision(precision),
+        DATA_TYPE_TIME => DataType::Time(fcore::metadata::TimeType::new(precision)?),
+        DATA_TYPE_TIMESTAMP => DataType::Timestamp(fcore::metadata::TimestampType::new(precision)?),
+        DATA_TYPE_TIMESTAMP_LTZ => {
+            DataType::TimestampLTz(fcore::metadata::TimestampLTzType::new(precision)?)
+        }
         DATA_TYPE_DECIMAL => DataType::Decimal(DecimalType::new(precision, scale)?),
         DATA_TYPE_CHAR => DataTypes::char(precision),
         DATA_TYPE_BINARY => DataTypes::binary(precision as usize),
