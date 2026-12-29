@@ -117,7 +117,7 @@ class FlinkTableSinkTest {
 
         assertThatThrownBy(() -> sink.applyRowLevelUpdate(Arrays.asList(other, grouped), null))
                 .isInstanceOf(UnsupportedOperationException.class)
-                .hasMessageContaining("sequence group")
+                .hasMessageContaining("sequence group 'g'")
                 .hasMessageContaining(column)
                 .hasMessageContaining("INSERT INTO");
     }

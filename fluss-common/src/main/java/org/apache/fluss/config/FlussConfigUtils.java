@@ -76,6 +76,18 @@ public class FlussConfigUtils {
         return key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX);
     }
 
+    /** Identifies unsupported field-based sequence group options for server-side rejection. */
+    public static boolean isLegacySequenceGroupOption(String key) {
+        return key.startsWith("fields.")
+                && (matchesLegacySequenceGroupSuffix(key, ".sequence-group")
+                        || matchesLegacySequenceGroupSuffix(
+                                key, ".sequence-group.remove-record-on-delete"));
+    }
+
+    private static boolean matchesLegacySequenceGroupSuffix(String key, String suffix) {
+        return key.length() > "fields.".length() + suffix.length() && key.endsWith(suffix);
+    }
+
     public static boolean isTableStorageConfig(String key) {
         return key.startsWith(TABLE_PREFIX);
     }

@@ -261,9 +261,9 @@ public class SchemaJsonSerdeTest extends JsonSerdeTestBase<Schema> {
             value = {
                 "{} | sequence_groups",
                 "[null] | sequence_groups",
-                "[{}] | 'name'",
-                "[{\"name\":null}] | 'name'",
-                "[{\"name\":1}] | 'name'",
+                "[{}] | must be a string",
+                "[{\"name\":null}] | must be a string",
+                "[{\"name\":1}] | must be a string",
                 "[{\"name\":\"g\"}] | sequence_column_names",
                 "[{\"name\":\"g\",\"remove_record_on_delete\":\"true\"}] | remove_record_on_delete",
                 "[{\"name\":\"g\",\"remove_record_on_delete\":null}] | remove_record_on_delete",

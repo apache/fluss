@@ -757,9 +757,13 @@ public final class Schema implements Serializable {
     /**
      * A sequence group, relating an ordered list of sequence columns to the columns they protect.
      *
-     * <p>{@code sequenceColumnNames} defines the composite comparison key in declaration order.
-     * Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration order,
-     * which matters for equality and hashing.
+     * <p>Fluss evaluates each group independently. A protected column takes an incoming value only
+     * when the incoming sequence is not older than the stored sequence. Multiple sequence columns
+     * form a composite key compared in declaration order. The first unequal column decides the
+     * order.
+     *
+     * <p>Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration
+     * order, which matters for equality and hashing.
      *
      * @since 1.1
      */

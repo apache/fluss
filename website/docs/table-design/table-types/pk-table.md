@@ -319,7 +319,8 @@ load a table if any of these column names contain commas or have leading or trai
 
 A table is rejected at creation when:
 
-- a sequence group name is invalid or duplicated within the table;
+- a sequence group name is invalid, or the Java API declares the same group name twice within the table
+  (in Flink SQL, repeating a `WITH` option key for the same group silently overwrites its earlier value);
 - a sequence or protected column doesn't exist in the schema;
 - a sequence column isn't a comparable scalar. Supported types are `BOOLEAN`,
   `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `FLOAT`, `DOUBLE`, `DECIMAL`, `CHAR`, `STRING`, `BINARY`, `BYTES`,

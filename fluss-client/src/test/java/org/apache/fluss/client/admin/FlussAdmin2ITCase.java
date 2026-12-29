@@ -105,6 +105,33 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
                 .cause()
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining(key);
+        for (String legacyKey :
+                Arrays.asList(
+                        "fields.ts.sequence-group",
+                        "fields.ts.sequence-group.remove-record-on-delete")) {
+            String value = legacyKey.endsWith("remove-record-on-delete") ? "true" : "v";
+            TableDescriptor legacy =
+                    TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK)
+                            .customProperty(legacyKey, value)
+                            .build();
+            assertThatThrownBy(() -> admin.createTable(other, legacy, false).get())
+                    .cause()
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining(legacyKey)
+                    .hasMessageContaining("sequence-group.<name>");
+            assertThatThrownBy(
+                            () ->
+                                    admin.alterTable(
+                                                    path,
+                                                    Collections.singletonList(
+                                                            TableChange.set(legacyKey, value)),
+                                                    false)
+                                            .get())
+                    .cause()
+                    .isInstanceOf(InvalidAlterTableException.class)
+                    .hasMessageContaining(legacyKey)
+                    .hasMessageContaining("sequence-group.<name>");
+        }
         for (String option :
                 Arrays.asList(
                         key,

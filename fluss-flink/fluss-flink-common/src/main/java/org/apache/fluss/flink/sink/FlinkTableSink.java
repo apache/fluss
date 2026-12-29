@@ -428,10 +428,10 @@ public class FlinkTableSink
                             || group.getProtectedColumnNames().contains(name)) {
                         throw new UnsupportedOperationException(
                                 String.format(
-                                        "Cannot UPDATE column '%s' in table %s because it belongs to a sequence group. "
+                                        "Cannot UPDATE column '%s' in table %s because it belongs to sequence group '%s'. "
                                                 + "Use INSERT INTO with the primary key, all columns of the group "
                                                 + "and an equal or newer sequence instead.",
-                                        name, tablePath));
+                                        name, tablePath, group.getName()));
                     }
                 }
             }
