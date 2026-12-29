@@ -19,6 +19,7 @@ package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.config.ConfigOption;
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.ConfigOptions.KvFilterPolicy;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.server.exception.KvBuildingException;
@@ -34,6 +35,7 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.Filter;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
@@ -43,6 +45,7 @@ import io.github.fluss_contrib.rocksdb.Options;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
+import io.github.fluss_contrib.rocksdb.RibbonFilterPolicy;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
 import io.github.fluss_contrib.rocksdb.Statistics;
@@ -53,16 +56,20 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Random;
 import java.util.Set;
 
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -222,13 +229,125 @@ class RocksDBResourceContainerTest {
                 .hasMessageContaining(ConfigOptions.KV_METADATA_BLOCK_SIZE.key());
     }
 
+    @Test
+    void testFilterPolicyAndDeprecatedKey() throws Exception {
+        RocksDB.loadLibrary();
+        Configuration conf = new Configuration();
+        assertPolicy(conf, new BloomFilter(10.0));
+        conf.set(ConfigOptions.KV_FILTER_POLICY, KvFilterPolicy.RIBBON);
+        assertPolicy(conf, new RibbonFilterPolicy(10.0, 1));
+        conf.setString("kv.rocksdb.bloom-filter.bits-per-key", "16.0");
+        assertPolicy(conf, new RibbonFilterPolicy(16.0, 1));
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 22.0);
+        for (int level : new int[] {-1, 0, 2}) {
+            conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, level);
+            assertPolicy(conf, new RibbonFilterPolicy(22.0, level));
+        }
+        conf.set(ConfigOptions.KV_FILTER_POLICY, KvFilterPolicy.BLOOM);
+        assertPolicy(conf, new BloomFilter(22.0));
+    }
+
+    private static void assertPolicy(Configuration conf, Filter expected) throws Exception {
+        try (Filter policy = expected;
+                RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+            BlockBasedTableConfig table =
+                    (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
+            assertThat(table.filterPolicy()).isEqualTo(policy);
+        }
+    }
+
     @ParameterizedTest
-    @CsvSource({"false, false", "true, false", "false, true", "true, true"})
-    void testPartitionedIndexBloomFilters(boolean wholeKey, boolean prefix) throws Exception {
+    @CsvSource({"false,,false", "false,true,true", "true,false,false"})
+    void testWholeKeyFilterFallbackAndPrecedence(boolean legacy, Boolean current, boolean expected)
+            throws Exception {
+        Configuration conf = new Configuration();
+        conf.setString("kv.rocksdb.use-bloom-filter", Boolean.toString(legacy));
+        if (current != null) {
+            conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, current);
+        }
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+            BlockBasedTableConfig table =
+                    (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
+            assertThat(table.filterPolicy() != null).isEqualTo(expected);
+        }
+        PrefixLayout layout = PrefixLayout.of(PrefixLayout.fixed(1));
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(
+                        conf, null, false, KvManager.getDefaultRateLimiter(), null, null, layout)) {
+            BlockBasedTableConfig table =
+                    (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
+            assertThat(table.filterPolicy()).isInstanceOf(BloomFilter.class);
+            assertThat(table.wholeKeyFiltering()).isEqualTo(expected);
+        }
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 0.0);
+        if (expected) {
+            assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
+        } else {
+            RocksDBResourceContainer.validateConfiguration(conf);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(doubles = {0, -1, Double.NaN, Double.POSITIVE_INFINITY})
+    void testFilterBitsValidation(double bits) {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, bits);
+        for (boolean wholeKey : new boolean[] {true, false}) {
+            conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, wholeKey);
+            conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, !wholeKey);
+            assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
+        }
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, false);
+        RocksDBResourceContainer.validateConfiguration(conf);
+        PrefixLayout layout = PrefixLayout.of(PrefixLayout.fixed(1));
+        assertThatThrownBy(
+                        () ->
+                                new RocksDBResourceContainer(
+                                        conf,
+                                        null,
+                                        false,
+                                        KvManager.getDefaultRateLimiter(),
+                                        null,
+                                        null,
+                                        layout))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
+    }
+
+    @Test
+    void testRibbonLevelValidation() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -2);
+        RocksDBResourceContainer.validateConfiguration(conf);
+        conf.set(ConfigOptions.KV_FILTER_POLICY, KvFilterPolicy.RIBBON);
+        assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL.key());
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "BLOOM,false,false",
+        "BLOOM,true,false",
+        "BLOOM,false,true",
+        "BLOOM,true,true",
+        "RIBBON,false,false",
+        "RIBBON,true,false",
+        "RIBBON,false,true",
+        "RIBBON,true,true"
+    })
+    void testPartitionedIndexBloomFilters(KvFilterPolicy policy, boolean wholeKey, boolean prefix)
+            throws Exception {
         boolean filterEnabled = wholeKey || prefix;
         Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_FILTER_POLICY, policy);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, prefix);
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
+        conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, wholeKey);
         conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, !filterEnabled);
         PrefixLayout layout = prefix ? PrefixLayout.of(PrefixLayout.fixed(1)) : null;
         try (RocksDBResourceContainer container =
@@ -239,11 +358,113 @@ class RocksDBResourceContainerTest {
             assertThat(table.indexType()).isEqualTo(IndexType.kTwoLevelIndexSearch);
             assertThat(table.partitionFilters()).isEqualTo(filterEnabled);
             if (filterEnabled) {
-                assertThat(table.filterPolicy()).isInstanceOf(BloomFilter.class);
+                assertThat(table.filterPolicy())
+                        .isInstanceOf(
+                                policy == KvFilterPolicy.BLOOM
+                                        ? BloomFilter.class
+                                        : RibbonFilterPolicy.class);
                 assertThat(table.wholeKeyFiltering()).isEqualTo(wholeKey);
             } else {
                 assertThat(table.filterPolicy()).isNull();
             }
+        }
+    }
+
+    @Test
+    void testHybridFilterAutoCompaction(@TempDir Path directory) throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_FILTER_POLICY, KvFilterPolicy.RIBBON);
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
+        conf.set(ConfigOptions.KV_WRITE_BUFFER_SIZE, MemorySize.ofMebiBytes(2));
+        conf.set(ConfigOptions.KV_MAX_SIZE_LEVEL_BASE, MemorySize.ofMebiBytes(4));
+        conf.set(ConfigOptions.KV_TARGET_FILE_SIZE_BASE, MemorySize.ofMebiBytes(2));
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null);
+                Options options =
+                        new Options(container.getDbOptions(), container.getColumnOptions())
+                                .setLevel0FileNumCompactionTrigger(4);
+                RocksDB db = RocksDB.open(options, directory.toString());
+                FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
+            Random random = new Random(5886);
+            for (int batch = 0; batch < 4; batch++) {
+                for (int index = 0; index < 20000; index++) {
+                    byte[] key = intKey(random.nextInt(1000000) * 2);
+                    db.put(key, key);
+                }
+                db.flush(flush);
+                if (batch == 0) {
+                    assertThat(db.getPropertiesOfAllTables().values())
+                            .isNotEmpty()
+                            .allSatisfy(
+                                    table ->
+                                            assertThat(
+                                                            table.getFilterSize()
+                                                                    * 8.0
+                                                                    / table.getNumEntries())
+                                                    .isBetween(15.0, 17.0));
+                }
+            }
+            waitUntil(
+                    () ->
+                            db.getLiveFilesMetaData().stream().anyMatch(file -> file.level() > 0)
+                                    && db.getLiveFilesMetaData().stream()
+                                            .noneMatch(file -> file.level() == 0),
+                    Duration.ofSeconds(30),
+                    "Expected L0 files to compact into L1+");
+            assertThat(db.getPropertiesOfAllTables().values())
+                    .isNotEmpty()
+                    .allSatisfy(
+                            table ->
+                                    assertThat(table.getFilterSize() * 8.0 / table.getNumEntries())
+                                            .isPositive()
+                                            .isLessThan(13.0));
+            random.setSeed(5886);
+            for (int index = 0; index < 100; index++) {
+                int value = random.nextInt(1000000) * 2;
+                assertThat(db.get(intKey(value))).isEqualTo(intKey(value));
+                assertThat(db.get(intKey(value + 1))).isNull();
+            }
+        }
+    }
+
+    @Test
+    void testMixedFilterPoliciesAcrossReopens(@TempDir Path directory) throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_BLOCK_SIZE, MemorySize.parse("256b"));
+        conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.parse("256b"));
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
+        conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
+        for (int phase = 0; phase < 3; phase++) {
+            conf.set(
+                    ConfigOptions.KV_FILTER_POLICY,
+                    phase == 1 ? KvFilterPolicy.RIBBON : KvFilterPolicy.BLOOM);
+            conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, phase == 1);
+            try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null);
+                    Options options =
+                            new Options(container.getDbOptions(), container.getColumnOptions())
+                                    .setDisableAutoCompactions(true);
+                    RocksDB db = RocksDB.open(options, directory.toString());
+                    FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
+                for (int index = 0; index < 1000; index++) {
+                    byte[] key = intKey(index * 4 + phase);
+                    db.put(key, key);
+                }
+                db.flush(flush);
+                assertMixedKeys(db, phase);
+                if (phase == 2) {
+                    db.compactRange();
+                    assertMixedKeys(db, phase);
+                }
+            }
+        }
+    }
+
+    private static void assertMixedKeys(RocksDB db, int phase) throws Exception {
+        for (int index = 0; index < 1000; index++) {
+            for (int batch = 0; batch <= phase; batch++) {
+                byte[] key = intKey(index * 4 + batch);
+                assertThat(db.get(key)).isEqualTo(key);
+            }
+            assertThat(db.get(intKey(index * 4 + 3))).isNull();
         }
     }
 
@@ -259,7 +480,7 @@ class RocksDBResourceContainerTest {
                 Configuration conf = new Configuration();
                 conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, phase == 1);
                 conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, cacheMetadata);
-                conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
+                conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, true);
                 conf.set(ConfigOptions.KV_BLOCK_SIZE, MemorySize.parse("256b"));
                 conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.parse("256b"));
                 try (RocksDBResourceContainer container =
@@ -471,7 +692,7 @@ class RocksDBResourceContainerTest {
         configuration.setString(ConfigOptions.KV_BLOCK_SIZE.key(), "4 kb");
         configuration.setString(ConfigOptions.KV_METADATA_BLOCK_SIZE.key(), "8 kb");
         configuration.setString(ConfigOptions.KV_BLOCK_CACHE_SIZE.key(), "512 mb");
-        configuration.setString(ConfigOptions.KV_USE_BLOOM_FILTER.key(), "TRUE");
+        configuration.setString(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED.key(), "TRUE");
         configuration.set(
                 ConfigOptions.KV_COMPRESSION_PER_LEVEL,
                 Arrays.asList(

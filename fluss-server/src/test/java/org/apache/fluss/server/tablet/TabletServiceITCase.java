@@ -158,7 +158,7 @@ public class TabletServiceITCase {
                     .setNumOfTabletServers(3)
                     .setTabletServerListeners("FLUSS://localhost:0, CLIENT://localhost:0")
                     .setClusterConf(
-                            new Configuration().set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, true))
+                            new Configuration().set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, true))
                     .build();
 
     private final TestTableNames tableNames = new TestTableNames();

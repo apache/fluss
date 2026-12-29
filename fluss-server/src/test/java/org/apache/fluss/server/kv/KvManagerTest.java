@@ -211,9 +211,25 @@ final class KvManagerTest {
     void testClusterPrefixBloomOnCreateAndRecovery(
             PrefixBloomTable table, boolean enabled, boolean enabledOnRecovery, boolean partitioned)
             throws Exception {
+        checkPrefixFilters(table, enabled, enabledOnRecovery, partitioned);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true, false", "false, true"})
+    void testRibbonFilterOnCreateAndRecovery(boolean enabledOnRecovery, boolean partitioned)
+            throws Exception {
+        conf.set(ConfigOptions.KV_FILTER_POLICY, ConfigOptions.KvFilterPolicy.RIBBON);
+        conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
+        checkPrefixFilters(PrefixBloomTable.COMPACTED, true, enabledOnRecovery, partitioned);
+    }
+
+    private void checkPrefixFilters(
+            PrefixBloomTable table, boolean enabled, boolean enabledOnRecovery, boolean partitioned)
+            throws Exception {
         kvManager.shutdown();
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabled);
+        ConfigOptions.KvFilterPolicy policy = conf.get(ConfigOptions.KV_FILTER_POLICY);
+        conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, false);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, enabled);
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
         conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, partitioned);
         boolean managed = table == PrefixBloomTable.MANAGED;
@@ -246,7 +262,8 @@ final class KvManagerTest {
                 TablePath.of(
                         "db1",
                         String.format(
-                                "prefix_bloom_%s_%s_%s_%s",
+                                "prefix_%s_%s_%s_%s_%s",
+                                policy.name().toLowerCase(Locale.ROOT),
                                 table.name().toLowerCase(Locale.ROOT),
                                 enabled,
                                 enabledOnRecovery,
@@ -331,15 +348,15 @@ final class KvManagerTest {
                             });
         }
         File tabletDir = tablet.getKvTabletDir();
-        assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom);
+        assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom, policy);
         assertStoredKeysReadable(kv, keys, prefix, prefixMatches);
         kvManager.shutdown();
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabledOnRecovery);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, enabledOnRecovery);
         kvManager = createKvManager();
         KvTablet recovered =
                 kvManager.loadKv(
                         tabletDir, KvManager.getTableInfo(zkClient, path), getter, null, null);
-        assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom);
+        assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom, policy);
         assertStoredKeysReadable(recovered.getRocksDBKv(), keys, prefix, prefixMatches);
     }
 
@@ -362,7 +379,8 @@ final class KvManagerTest {
         }
     }
 
-    private static void assertPrefixBloomOptions(File tabletDir, boolean expected)
+    private static void assertPrefixBloomOptions(
+            File tabletDir, boolean expected, ConfigOptions.KvFilterPolicy policy)
             throws IOException {
         try (Stream<Path> files = Files.walk(tabletDir.toPath())) {
             Path latest =
@@ -372,10 +390,15 @@ final class KvManagerTest {
             String options = new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
             if (expected) {
                 assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
-                assertThat(options).contains("filter_policy=bloomfilter");
+                if (policy == ConfigOptions.KvFilterPolicy.RIBBON) {
+                    assertThat(options).contains("filter_policy={id=ribbonfilter:");
+                } else {
+                    assertThat(options).contains("filter_policy=bloomfilter");
+                }
             } else {
                 assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
                 assertThat(options).doesNotContain("filter_policy=bloomfilter");
+                assertThat(options).doesNotContain("filter_policy={id=ribbonfilter:");
             }
         }
     }

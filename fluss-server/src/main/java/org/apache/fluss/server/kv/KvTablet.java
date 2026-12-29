@@ -424,10 +424,10 @@ public final class KvTablet {
             throws IOException {
         TableConfig tableConfig = tableInfo.getTableConfig();
         PrefixLayout prefixLayout = null;
-        if (serverConf.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)) {
+        if (serverConf.get(ConfigOptions.KV_FILTER_PREFIX_ENABLED)) {
             if (HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName())) {
                 LOG.debug(
-                        "Prefix Bloom filters disabled for historical KV tablet {} of {}: unsupported partition-name key envelope.",
+                        "Prefix filters disabled for historical KV tablet {} of {}: unsupported partition-name key envelope.",
                         tableBucket,
                         tablePath);
             } else {

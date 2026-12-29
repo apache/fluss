@@ -17,6 +17,8 @@
 
 package org.apache.fluss.server.kv.snapshot;
 
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.local.LocalFileSystem;
 import org.apache.fluss.metrics.Counter;
@@ -24,6 +26,7 @@ import org.apache.fluss.metrics.ThreadSafeSimpleCounter;
 import org.apache.fluss.server.kv.rocksdb.RocksDBExtension;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
+import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.kv.snapshot.RocksIncrementalSnapshot.NativeRocksDBSnapshotResources;
 import org.apache.fluss.server.testutils.KvTestUtils;
 import org.apache.fluss.server.utils.ResourceGuard;
@@ -31,13 +34,17 @@ import org.apache.fluss.server.utils.TestProcessBuilder;
 import org.apache.fluss.utils.CloseableRegistry;
 import org.apache.fluss.utils.FlussPaths;
 
+import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.File;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
@@ -213,12 +220,70 @@ class RocksIncrementalSnapshotTest {
                 String.valueOf(numRows));
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSnapshotWithRibbonFilterCanBeReadByFrocksDB(
+            boolean partitioned,
+            @TempDir File dir,
+            @TempDir Path snapshotBaseDir,
+            @TempDir Path snapshotDownDir)
+            throws Exception {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        conf.set(ConfigOptions.KV_FILTER_POLICY, ConfigOptions.KvFilterPolicy.RIBBON);
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
+        conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
+        RocksDBResourceContainer resources = new RocksDBResourceContainer(conf, dir);
+        try (RocksDBKv kv =
+                        new RocksDBKvBuilder(dir, resources, resources.getColumnOptions()).build();
+                FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
+            RocksDB db = kv.getDb();
+            int numKeys = 50000;
+            for (int index = 0; index < numKeys; index++) {
+                byte[] key = ("key" + index).getBytes(StandardCharsets.UTF_8);
+                db.put(key, key);
+            }
+            db.flush(flush);
+            assertThat(db.getPropertiesOfAllTables().values())
+                    .isNotEmpty()
+                    .allSatisfy(
+                            table -> {
+                                assertThat(table.getIndexPartitions() > 0).isEqualTo(partitioned);
+                                assertThat(table.getFilterSize() * 8.0 / table.getNumEntries())
+                                        .isPositive()
+                                        .isLessThan(13.0);
+                            });
+            assertSnapshotReadableByFrocksDB(
+                    db,
+                    dir,
+                    snapshotBaseDir,
+                    snapshotDownDir,
+                    FrocksDBSnapshotReader.COUNT_ARG,
+                    String.valueOf(numKeys),
+                    "key42",
+                    "key42",
+                    FrocksDBSnapshotReader.MISSING_ARG,
+                    "missing-key");
+        }
+    }
+
     private static byte[] longKey(long value) {
         return ByteBuffer.allocate(Long.BYTES).putLong(value).array();
     }
 
     private void assertSnapshotReadableByFrocksDB(
             Path snapshotBaseDir, Path snapshotDownDir, String... readerArgs) throws Exception {
+        assertSnapshotReadableByFrocksDB(
+                rocksDBExtension.getRocksDb(),
+                rocksDBExtension.getRockDbDir(),
+                snapshotBaseDir,
+                snapshotDownDir,
+                readerArgs);
+    }
+
+    private void assertSnapshotReadableByFrocksDB(
+            RocksDB db, File dir, Path snapshotBaseDir, Path snapshotDownDir, String... readerArgs)
+            throws Exception {
         FsPath testingTabletDir = FsPath.fromLocalFile(snapshotBaseDir.toFile());
         SnapshotLocation snapshotLocation =
                 new SnapshotLocation(
@@ -228,7 +293,7 @@ class RocksIncrementalSnapshotTest {
                         1024);
 
         try (CloseableRegistry closeableRegistry = new CloseableRegistry();
-                RocksIncrementalSnapshot incrementalSnapshot = createIncrementalSnapshot()) {
+                RocksIncrementalSnapshot incrementalSnapshot = createIncrementalSnapshot(db, dir)) {
             KvSnapshotHandle snapshotHandle =
                     snapshot(1L, incrementalSnapshot, snapshotLocation, closeableRegistry);
             incrementalSnapshot.notifySnapshotComplete(1L);
@@ -286,11 +351,14 @@ class RocksIncrementalSnapshotTest {
     }
 
     private RocksIncrementalSnapshot createIncrementalSnapshot() {
+        return createIncrementalSnapshot(
+                rocksDBExtension.getRocksDb(), rocksDBExtension.getRockDbDir());
+    }
+
+    private RocksIncrementalSnapshot createIncrementalSnapshot(RocksDB rocksDB, File dir) {
         long lastCompletedSnapshotId = -1L;
         Map<Long, Collection<KvFileHandleAndLocalPath>> uploadedSstFiles = new HashMap<>();
         ResourceGuard rocksDBResourceGuard = new ResourceGuard();
-
-        RocksDB rocksDB = rocksDBExtension.getRocksDb();
 
         KvSnapshotDataUploader snapshotDataUploader =
                 new KvSnapshotDataUploader(dataTransferThreadPool);
@@ -299,7 +367,7 @@ class RocksIncrementalSnapshotTest {
                 rocksDB,
                 rocksDBResourceGuard,
                 snapshotDataUploader,
-                rocksDBExtension.getRockDbDir(),
+                dir,
                 lastCompletedSnapshotId,
                 remoteKvCopyBytes);
     }
