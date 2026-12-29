@@ -19,7 +19,7 @@ use crate::client::connection::FlussConnection;
 use crate::client::metadata::Metadata;
 use crate::client::schema_getter::ClientSchemaGetter;
 use crate::error::{Error, Result};
-use crate::metadata::{SchemaInfo, TableInfo, TablePath};
+use crate::metadata::{LogFormat, SchemaInfo, TableInfo, TablePath};
 use std::sync::Arc;
 
 pub const EARLIEST_OFFSET: i64 = -2;
@@ -119,6 +119,15 @@ impl<'a> FlussTable<'a> {
             return Err(Error::UnsupportedOperation {
                 message: "Append is only supported for log tables (without primary key)"
                     .to_string(),
+            });
+        }
+        let log_format = self.table_info.table_config.get_log_format()?;
+        if log_format != LogFormat::ARROW {
+            return Err(Error::UnsupportedOperation {
+                message: format!(
+                    "Append is only supported for ARROW log format, but table {} uses {log_format} format",
+                    self.table_path
+                ),
             });
         }
         self.check_write_support()?;
