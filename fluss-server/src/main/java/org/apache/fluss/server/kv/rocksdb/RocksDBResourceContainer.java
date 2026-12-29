@@ -36,6 +36,7 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.Filter;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
@@ -43,6 +44,7 @@ import io.github.fluss_contrib.rocksdb.PlainTableConfig;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
+import io.github.fluss_contrib.rocksdb.RibbonFilterPolicy;
 import io.github.fluss_contrib.rocksdb.Statistics;
 import io.github.fluss_contrib.rocksdb.TableFormatConfig;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
@@ -179,7 +181,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
                 null);
     }
 
-    /** Creates RocksDB options with a matching prefix extractor and Bloom filter policy. */
+    /** Creates RocksDB options with a matching prefix extractor and SST filter policy. */
     public RocksDBResourceContainer(
             ReadableConfig configuration,
             @Nullable File instanceBasePath,
@@ -232,6 +234,21 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** Validates metadata options before allocating RocksDB resources. */
     public static void validateConfiguration(ReadableConfig configuration) {
+        if (configuration.get(ConfigOptions.KV_USE_BLOOM_FILTER)
+                || configuration.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)) {
+            double bitsPerKey = configuration.get(ConfigOptions.KV_FILTER_BITS_PER_KEY);
+            checkArgument(
+                    Double.isFinite(bitsPerKey) && bitsPerKey > 0,
+                    "%s must be finite and positive.",
+                    ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
+        }
+        if (configuration.get(ConfigOptions.KV_FILTER_POLICY)
+                == ConfigOptions.KvFilterPolicy.RIBBON) {
+            checkArgument(
+                    configuration.get(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL) >= -1,
+                    "%s must be at least -1.",
+                    ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL.key());
+        }
         boolean managedMemoryEnabled =
                 configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
         if (managedMemoryEnabled) {
@@ -535,14 +552,24 @@ public class RocksDBResourceContainer implements AutoCloseable {
                         || internalGetOption(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER));
 
         if (hasBloomFilter) {
-            final double bitsPerKey = internalGetOption(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY);
-            BloomFilter bloomFilter = new BloomFilter(bitsPerKey);
-            handlesToClose.add(bloomFilter);
+            Filter filter =
+                    createFilterPolicy(internalGetOption(ConfigOptions.KV_FILTER_BITS_PER_KEY));
+            handlesToClose.add(filter);
             blockBasedTableConfig.setWholeKeyFiltering(wholeKeyFiltering);
-            blockBasedTableConfig.setFilterPolicy(bloomFilter);
+            blockBasedTableConfig.setFilterPolicy(filter);
         }
 
         return currentOptions.setTableFormatConfig(blockBasedTableConfig);
+    }
+
+    private Filter createFilterPolicy(double bitsPerKey) {
+        if (internalGetOption(ConfigOptions.KV_FILTER_POLICY)
+                == ConfigOptions.KvFilterPolicy.RIBBON) {
+            return new RibbonFilterPolicy(
+                    bitsPerKey,
+                    internalGetOption(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL));
+        }
+        return new BloomFilter(bitsPerKey);
     }
 
     private static boolean usePartitionedIndexFilters(

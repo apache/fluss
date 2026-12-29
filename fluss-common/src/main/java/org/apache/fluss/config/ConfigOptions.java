@@ -3163,7 +3163,7 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "Adds whole-key entries to Bloom filters in new SST files. "
+                            "Adds whole-key entries to new SST filters configured by `kv.rocksdb.filter.policy`. "
                                     + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
 
     public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
@@ -3171,20 +3171,59 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Adds prefix entries to Bloom filters for primary-key KV tables whose bucket keys "
+                            "Adds prefix entries to SST filters configured by `kv.rocksdb.filter.policy` "
+                                    + "for primary-key KV tables whose bucket keys "
                                     + "form a supported strict prefix of the physical primary key. "
                                     + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
                                     + "Unsupported key layouts and historical KV state retain their existing behavior, "
                                     + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
                                     + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
 
+    /** Selects the filter implementation for new SSTs. */
+    public static final ConfigOption<KvFilterPolicy> KV_FILTER_POLICY =
+            key("kv.rocksdb.filter.policy")
+                    .enumType(KvFilterPolicy.class)
+                    .defaultValue(KvFilterPolicy.BLOOM)
+                    .withDescription(
+                            "BLOOM (default) builds Bloom filters at all levels. RIBBON uses the hybrid "
+                                    + "RibbonFilterPolicy to build Bloom filters before `kv.rocksdb.filter.ribbon.bloom-before-level` "
+                                    + "and Ribbon filters at or beyond it. Existing SSTs remain readable when switching policies. "
+                                    + "After restarting TabletServers, changes apply to newly flushed or compacted SSTs.");
+
+    /** Sets the first output level that uses Ribbon filters. */
+    public static final ConfigOption<Integer> KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL =
+            key("kv.rocksdb.filter.ribbon.bloom-before-level")
+                    .intType()
+                    .defaultValue(1)
+                    .withDescription(
+                            "Only applies when `kv.rocksdb.filter.policy` is RIBBON. Must be at least -1. "
+                                    + "-1 uses Ribbon everywhere, including memtable flushes. 0 uses Bloom only for "
+                                    + "memtable flushes and Ribbon for intra-L0 and L1+ compactions. 1 (default) uses "
+                                    + "Bloom for flushes and intra-L0 compactions and Ribbon for L1+. N >= 2 uses "
+                                    + "Bloom for flushes and L0 through L(N-1), and Ribbon for L(N) and above.");
+
+    /** Configures the Bloom-equivalent bits per key for SST filters. */
+    public static final ConfigOption<Double> KV_FILTER_BITS_PER_KEY =
+            key("kv.rocksdb.filter.bits-per-key")
+                    .doubleType()
+                    .defaultValue(10.0)
+                    .withDeprecatedKeys("kv.rocksdb.bloom-filter.bits-per-key")
+                    .withDescription(
+                            "Bloom-equivalent bits per key for BLOOM and RIBBON SST filters. Only applies when "
+                                    + "whole-key or prefix filtering is enabled, in which case it must be finite and positive. "
+                                    + "Replaces the deprecated `kv.rocksdb.bloom-filter.bits-per-key`.");
+
+    /**
+     * @deprecated Since 1.1. Use {@link #KV_FILTER_BITS_PER_KEY} instead. Scheduled for removal in
+     *     2.0.
+     */
+    @Deprecated
     public static final ConfigOption<Double> KV_BLOOM_FILTER_BITS_PER_KEY =
             key("kv.rocksdb.bloom-filter.bits-per-key")
                     .doubleType()
                     .defaultValue(10.0)
                     .withDescription(
-                            "Bits per key that bloom filter will use, this only take effect when bloom filter is used. "
-                                    + "The default value is 10.0.");
+                            "Deprecated since 1.1. Use `kv.rocksdb.filter.bits-per-key` instead. Scheduled for removal in 2.0.");
 
     /**
      * @deprecated RocksDB no longer supports building block-based Bloom filters.
@@ -3214,7 +3253,7 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
+                            "Enables partitioned indexes and partitions any whole-key or prefix SST filters "
                                     + "enabled for the table. Managed RocksDB memory always enables partitioning. "
                                     + "Requires a positive `kv.rocksdb.block.metadata-blocksize`. "
                                     + "Only newly generated SSTs "
@@ -3563,6 +3602,14 @@ public class ConfigOptions {
     public enum NoKeyAssigner {
         ROUND_ROBIN,
         STICKY
+    }
+
+    /** Filter policy for RocksDB SST files. */
+    public enum KvFilterPolicy {
+        /** Bloom filters at every level. */
+        BLOOM,
+        /** Hybrid Bloom and Ribbon filters. */
+        RIBBON
     }
 
     /** Compression type for Fluss's kv. Currently only exposes the following compression type. */

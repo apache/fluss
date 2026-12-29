@@ -211,7 +211,21 @@ final class KvManagerTest {
     void testClusterPrefixBloomOnCreateAndRecovery(
             PrefixBloomTable table, boolean enabled, boolean enabledOnRecovery, boolean partitioned)
             throws Exception {
+        checkPrefixFilters(table, enabled, enabledOnRecovery, partitioned);
+    }
+
+    @Test
+    void testRibbonFilterOnCreateAndRecovery() throws Exception {
+        conf.set(ConfigOptions.KV_FILTER_POLICY, ConfigOptions.KvFilterPolicy.RIBBON);
+        conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
+        checkPrefixFilters(PrefixBloomTable.COMPACTED, true, true, false);
+    }
+
+    private void checkPrefixFilters(
+            PrefixBloomTable table, boolean enabled, boolean enabledOnRecovery, boolean partitioned)
+            throws Exception {
         kvManager.shutdown();
+        ConfigOptions.KvFilterPolicy policy = conf.get(ConfigOptions.KV_FILTER_POLICY);
         conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
         conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabled);
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
@@ -331,7 +345,7 @@ final class KvManagerTest {
                             });
         }
         File tabletDir = tablet.getKvTabletDir();
-        assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom);
+        assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom, policy);
         assertStoredKeysReadable(kv, keys, prefix, prefixMatches);
         kvManager.shutdown();
         conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabledOnRecovery);
@@ -339,7 +353,7 @@ final class KvManagerTest {
         KvTablet recovered =
                 kvManager.loadKv(
                         tabletDir, KvManager.getTableInfo(zkClient, path), getter, null, null);
-        assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom);
+        assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom, policy);
         assertStoredKeysReadable(recovered.getRocksDBKv(), keys, prefix, prefixMatches);
     }
 
@@ -362,7 +376,8 @@ final class KvManagerTest {
         }
     }
 
-    private static void assertPrefixBloomOptions(File tabletDir, boolean expected)
+    private static void assertPrefixBloomOptions(
+            File tabletDir, boolean expected, ConfigOptions.KvFilterPolicy policy)
             throws IOException {
         try (Stream<Path> files = Files.walk(tabletDir.toPath())) {
             Path latest =
@@ -372,7 +387,11 @@ final class KvManagerTest {
             String options = new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
             if (expected) {
                 assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
-                assertThat(options).contains("filter_policy=bloomfilter");
+                if (policy == ConfigOptions.KvFilterPolicy.RIBBON) {
+                    assertThat(options).contains("filter_policy={id=ribbonfilter:");
+                } else {
+                    assertThat(options).contains("filter_policy=bloomfilter");
+                }
             } else {
                 assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
                 assertThat(options).doesNotContain("filter_policy=bloomfilter");

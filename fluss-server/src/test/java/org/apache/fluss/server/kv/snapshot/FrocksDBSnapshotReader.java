@@ -42,11 +42,12 @@ public final class FrocksDBSnapshotReader {
         RocksDB.loadLibrary();
         try (Options options = new Options();
                 RocksDB rocksDB = RocksDB.openReadOnly(options, args[0])) {
+            int firstKey = 1;
             if (COUNT_ARG.equals(args[1])) {
                 assertRowCount(rocksDB, Long.parseLong(args[2]));
-                return;
+                firstKey = 3;
             }
-            for (int i = 1; i < args.length; i += 2) {
+            for (int i = firstKey; i < args.length; i += 2) {
                 byte[] actualValue = rocksDB.get(args[i].getBytes(StandardCharsets.UTF_8));
                 byte[] expectedValue = args[i + 1].getBytes(StandardCharsets.UTF_8);
                 if (!Arrays.equals(actualValue, expectedValue)) {

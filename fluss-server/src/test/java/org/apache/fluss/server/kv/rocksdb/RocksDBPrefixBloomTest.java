@@ -18,6 +18,7 @@
 package org.apache.fluss.server.kv.rocksdb;
 
 import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.config.ConfigOptions.KvFilterPolicy;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.DataLakeFormat;
 import org.apache.fluss.metadata.Schema;
@@ -38,17 +39,20 @@ import org.apache.fluss.types.RowType;
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
+import io.github.fluss_contrib.rocksdb.TableProperties;
 import io.github.fluss_contrib.rocksdb.TickerType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -460,6 +464,87 @@ class RocksDBPrefixBloomTest {
                             new byte[] {(byte) markerIndex, (byte) valueIndex, 1},
                             new byte[] {(byte) markerIndex, (byte) valueIndex, 2});
         }
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+        "true,false,false",
+        "false,true,false",
+        "true,true,false",
+        "true,false,true",
+        "false,true,true",
+        "true,true,true"
+    })
+    void testRibbonFilterSizeAndBloomCompatibility(
+            boolean wholeKey, boolean prefix, boolean partitioned, @TempDir Path dir)
+            throws Exception {
+        Configuration config = new Configuration();
+        config.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
+        config.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, prefix);
+        config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
+        config.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
+        config.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
+        PrefixLayout layout = prefix ? PrefixLayout.of(PrefixLayout.fixed(Integer.BYTES)) : null;
+        long bloomSize = 0;
+        for (KvFilterPolicy policy :
+                new KvFilterPolicy[] {KvFilterPolicy.BLOOM, KvFilterPolicy.RIBBON}) {
+            config.set(ConfigOptions.KV_FILTER_POLICY, policy);
+            RocksDBResourceContainer resources =
+                    new RocksDBResourceContainer(
+                            config,
+                            dir.toFile(),
+                            true,
+                            KvManager.getDefaultRateLimiter(),
+                            null,
+                            null,
+                            layout);
+            ColumnFamilyOptions options =
+                    resources.getColumnOptions().setDisableAutoCompactions(true);
+            try (RocksDBKv kv = new RocksDBKvBuilder(dir.toFile(), resources, options).build();
+                    FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
+                int suffix = policy == KvFilterPolicy.BLOOM ? 0 : 1;
+                for (int bucket = 0; bucket < 100000; bucket += 2) {
+                    byte[] key = ribbonKey(bucket, suffix);
+                    kv.put(key, key);
+                }
+                kv.db.flush(flush);
+                long size =
+                        kv.db.getPropertiesOfAllTables().values().stream()
+                                .mapToLong(TableProperties::getFilterSize)
+                                .sum();
+                if (policy == KvFilterPolicy.BLOOM) {
+                    bloomSize = size;
+                    continue;
+                }
+                assertThat(size - bloomSize).isPositive().isLessThan(bloomSize * 85 / 100);
+                byte[] oldKey = ribbonKey(42, 0);
+                byte[] newKey = ribbonKey(42, 1);
+                assertThat(kv.get(oldKey)).isEqualTo(oldKey);
+                assertThat(kv.get(newKey)).isEqualTo(newKey);
+                assertThat(kv.get(ribbonKey(42, 2))).isNull();
+                if (prefix) {
+                    try (RocksDBKv.PrefixLookup lookup =
+                            kv.openPrefixLookup(Arrays.copyOf(oldKey, Integer.BYTES))) {
+                        assertThat(lookup.readAll()).containsExactly(oldKey, newKey);
+                    }
+                    long before = seekFiltered(resources);
+                    for (int bucket = 1; bucket < 41; bucket += 2) {
+                        try (RocksDBKv.PrefixLookup lookup =
+                                kv.openPrefixLookup(
+                                        ByteBuffer.allocate(Integer.BYTES)
+                                                .putInt(bucket)
+                                                .array())) {
+                            assertThat(lookup.readAll()).isEmpty();
+                        }
+                    }
+                    assertThat(seekFiltered(resources) - before).isGreaterThan(20);
+                }
+            }
+        }
+    }
+
+    private static byte[] ribbonKey(int bucket, int suffix) {
+        return ByteBuffer.allocate(2 * Integer.BYTES).putInt(bucket).putInt(suffix).array();
     }
 
     private static long seekFiltered(RocksDBResourceContainer resources) {
