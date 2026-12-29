@@ -25,10 +25,12 @@ use crate::error::{ErrorEnvelope, ErrorKind, GatewayError, GatewayResult};
 use crate::observability;
 use crate::protocol::rest::codec::{RowDecodeError, RowShape, SchemaDecoder};
 use crate::protocol::rest::{
-    RestState, collect_body, error_response, json_response, request_id, resolve_cluster,
+    RestState, error_response, json_response, request_id, resolve_cluster,
     validate_json_content_type,
 };
-use axum::extract::{Path, Request, State};
+use axum::body::Bytes;
+use axum::extract::{FromRequest, Path, Request, State};
+use axum::http::StatusCode;
 use axum::response::Response;
 use fluss::TableId;
 use fluss::metadata::{TableInfo, TablePath};
@@ -43,7 +45,7 @@ use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
 
 /// Records routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<Arc<RestState>> {
+pub fn routes() -> OpenApiRouter<RestState> {
     OpenApiRouter::new().routes(routes!(write_records))
 }
 
@@ -494,7 +496,7 @@ pub struct WriteResponse {
     )
 )]
 pub(crate) async fn write_records(
-    State(state): State<Arc<RestState>>,
+    State(state): State<RestState>,
     Path((cluster, database, table)): Path<(String, String, String)>,
     request: Request,
 ) -> Response {
@@ -538,7 +540,7 @@ async fn run_write(
     let write_request = decode_batch(
         &ctx,
         backend.as_ref(),
-        &state.schemas,
+        state.schemas.as_ref(),
         &path,
         &entries,
         partial_update_columns,
@@ -564,6 +566,17 @@ async fn run_write(
         );
     }
     json_response(&shape_response(&entries, result))
+}
+
+/// Applies the router's byte cap while reading, including bodies without Content-Length.
+async fn collect_body(request: Request) -> Result<Bytes, GatewayError> {
+    Bytes::from_request(request, &()).await.map_err(|error| {
+        if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            GatewayError::limit_exceeded("the request body exceeds the byte limit")
+        } else {
+            GatewayError::invalid_argument(format!("the request body is unreadable: {error}"))
+        }
+    })
 }
 
 /// Validates the entry envelope and lifts each row object out as raw bytes.
@@ -642,7 +655,7 @@ mod tests {
     use crate::backend::fake::FakeFlussBackend;
     use crate::backend::fake::{log_table_info, users_table_info};
     use crate::protocol::rest::{RestOptions, test_support};
-    use axum::body::{Body, Bytes};
+    use axum::body::Body;
     use axum::http::{Request as HttpRequest, StatusCode};
     use fluss::metadata::{DataType, JsonSerde, Schema, TableDescriptor};
     use http_body_util::BodyExt;

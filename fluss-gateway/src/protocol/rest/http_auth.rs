@@ -17,12 +17,12 @@
 
 //! HTTP authentication middleware, credential extraction and challenges.
 
-use super::{LoggedCaller, RestState, error_response, request_id};
+use super::{LoggedCaller, error_response, request_id};
 use crate::auth::{
-    AuthenticationError, GatewayPrincipal, MAX_AUTHORIZATION_BYTES, PasswordAuthenticator,
+    AuthenticationError, Authenticator, GatewayPrincipal, MAX_AUTHORIZATION_BYTES,
     PasswordCredentials, Secret, valid_principal,
 };
-use crate::config::{ConfigError, PASSWORD_MODE};
+use crate::config::ConfigError;
 use crate::error::GatewayError;
 use async_trait::async_trait;
 use axum::extract::{ConnectInfo, Request, State};
@@ -127,56 +127,63 @@ impl HttpAuthContext<'_> {
     }
 }
 
-/// The scheme is shared by the 401 challenge and the OpenAPI security scheme.
-pub struct Challenge<'a> {
-    pub scheme: &'a str,
-    /// Parameters after the scheme, for example `realm="catalog"`, or the empty string.
-    pub parameters: &'a str,
+type Extractor<C> = fn(&HttpAuthContext<'_>) -> Result<C, AuthenticationError>;
+
+/// Extracts credentials from HTTP request metadata.
+pub struct HttpScheme<C> {
+    /// HTTP authentication scheme used for the 401 challenge and OpenAPI.
+    pub name: &'static str,
+    /// Challenge parameters, such as `realm="catalog"`, or the empty string.
+    pub parameters: &'static str,
+    extract: Extractor<C>,
 }
 
-const BASIC_CHALLENGE: Challenge<'_> = Challenge {
-    scheme: "Basic",
-    parameters: r#"realm="fluss-gateway", charset="UTF-8""#,
-};
+impl<C> HttpScheme<C> {
+    pub const fn new(name: &'static str, parameters: &'static str, extract: Extractor<C>) -> Self {
+        Self {
+            name,
+            parameters,
+            extract,
+        }
+    }
+}
 
-/// Authenticates HTTP requests using the method, URI, headers and peer address.
-///
-/// One instance serves requests concurrently. Use [`HttpAuthContext::basic_credentials`],
-/// [`HttpAuthContext::bearer_token`] or [`HttpAuthContext::credentials`] to extract credentials.
-/// Bound any blocking work that can survive cancellation of the authentication future.
+/// HTTP Basic with a non-empty username and password.
+pub fn basic() -> HttpScheme<PasswordCredentials> {
+    HttpScheme::new(
+        "Basic",
+        r#"realm="fluss-gateway", charset="UTF-8""#,
+        |request| request.basic_credentials(),
+    )
+}
+
+/// HTTP Bearer with the scheme prefix removed.
+pub fn bearer() -> HttpScheme<Secret> {
+    HttpScheme::new("Bearer", "", |request| request.bearer_token())
+}
+
 #[async_trait]
-pub trait HttpAuthenticator: Send + Sync {
-    /// Unique name selected by `gateway.security.authentication` before initialization.
-    /// Use ASCII letters, digits, `-` or `_`. The names `trust` and `password` are reserved.
-    fn name() -> &'static str
-    where
-        Self: Sized;
-
-    /// Verifies the caller before admission. The handler reads the request body after admission.
+trait HttpAuthenticator: Send + Sync {
     async fn authenticate(
         &self,
         request: &HttpAuthContext<'_>,
     ) -> Result<GatewayPrincipal, AuthenticationError>;
+}
 
-    /// Read once before binding the listeners.
-    fn challenge(&self) -> Challenge<'_>;
+struct HttpAdapter<A: Authenticator> {
+    extract: Extractor<A::Credential>,
+    authenticator: A,
 }
 
 #[async_trait]
-impl HttpAuthenticator for PasswordAuthenticator {
-    fn name() -> &'static str {
-        PASSWORD_MODE
-    }
-
+impl<A: Authenticator> HttpAuthenticator for HttpAdapter<A> {
     async fn authenticate(
         &self,
         request: &HttpAuthContext<'_>,
     ) -> Result<GatewayPrincipal, AuthenticationError> {
-        self.verify(request.basic_credentials()?).await
-    }
-
-    fn challenge(&self) -> Challenge<'_> {
-        BASIC_CHALLENGE
+        self.authenticator
+            .authenticate((self.extract)(request)?)
+            .await
     }
 }
 
@@ -186,13 +193,22 @@ pub(crate) struct HttpAuthState {
     pub(super) scheme: HeaderName,
 }
 
-impl HttpAuthState {
-    pub(crate) fn new(
-        authenticator: Option<Box<dyn HttpAuthenticator>>,
-    ) -> Result<Self, ConfigError> {
-        let Challenge { scheme, parameters } = authenticator
-            .as_deref()
-            .map_or(BASIC_CHALLENGE, HttpAuthenticator::challenge);
+impl<C> HttpScheme<C> {
+    pub(crate) fn bind(
+        self,
+        authenticator: impl Authenticator<Credential = C> + 'static,
+    ) -> Result<HttpAuthState, ConfigError> {
+        let mut state = self.build()?;
+        state.authenticator = Some(Box::new(HttpAdapter {
+            extract: self.extract,
+            authenticator,
+        }));
+        Ok(state)
+    }
+
+    fn build(&self) -> Result<HttpAuthState, ConfigError> {
+        let scheme = self.name;
+        let parameters = self.parameters;
         let invalid = || ConfigError::invalid("invalid HTTP authentication challenge");
         // Auth schemes and header names share the HTTP token grammar.
         let name = HeaderName::from_bytes(scheme.as_bytes()).map_err(|_| invalid())?;
@@ -205,18 +221,24 @@ impl HttpAuthState {
             HeaderValue::from_str(&format!("{scheme} {parameters}"))
         }
         .map_err(|_| invalid())?;
-        Ok(Self {
-            authenticator,
+        Ok(HttpAuthState {
+            authenticator: None,
             challenge,
             scheme: name,
         })
+    }
+}
+
+impl HttpAuthState {
+    pub(crate) fn trust() -> Result<Self, ConfigError> {
+        basic().build()
     }
 
     pub(super) fn is_trust(&self) -> bool {
         self.authenticator.is_none()
     }
 
-    async fn authenticate_headers(
+    async fn authenticate(
         &self,
         context: HttpAuthContext<'_>,
     ) -> Result<GatewayPrincipal, AuthenticationError> {
@@ -230,14 +252,14 @@ impl HttpAuthState {
     }
 }
 
-/// Authenticates before the route group's concurrency limit or any body reads.
+/// Checks credentials before the route group's concurrency limit or any body reads.
 pub(super) async fn authenticate(
-    State(state): State<Arc<RestState>>,
+    State(auth): State<Arc<HttpAuthState>>,
     mut request: Request,
     next: Next,
 ) -> Response {
     let result = match HttpAuthContext::try_from(&request) {
-        Ok(context) => state.authentication.authenticate_headers(context).await,
+        Ok(context) => auth.authenticate(context).await,
         Err(error) => Err(error),
     };
     let mut response = match result {
@@ -252,10 +274,9 @@ pub(super) async fn authenticate(
         Err(error) => error_response(&error.into(), &request_id(&request)),
     };
     if response.status() == StatusCode::UNAUTHORIZED {
-        response.headers_mut().insert(
-            header::WWW_AUTHENTICATE,
-            state.authentication.challenge.clone(),
-        );
+        response
+            .headers_mut()
+            .insert(header::WWW_AUTHENTICATE, auth.challenge.clone());
     }
     response
 }
@@ -326,11 +347,11 @@ mod tests {
 
     #[tokio::test]
     async fn trust_accepts_only_well_formed_optional_basic_credentials() {
-        let trust = HttpAuthState::new(None).unwrap();
+        let trust = HttpAuthState::trust().unwrap();
         let verify = async |values: &[String]| {
             let request = request(values);
             trust
-                .authenticate_headers(HttpAuthContext::try_from(&request)?)
+                .authenticate(HttpAuthContext::try_from(&request)?)
                 .await
         };
 

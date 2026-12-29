@@ -1,11 +1,5 @@
 components:
   responses:
-    AccessDenied:
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/ErrorEnvelope'
-      description: Permission denied by the Gateway or Fluss
     AuthenticationFailed:
       content:
         application/json:
@@ -1256,8 +1250,6 @@ paths:
           description: Invalid page parameter or page token
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1338,8 +1330,6 @@ paths:
           description: Malformed body or invalid definition
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1424,8 +1414,6 @@ paths:
           description: Unsupported query parameter
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1522,8 +1510,6 @@ paths:
           description: Invalid page parameter or page token
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1612,8 +1598,6 @@ paths:
           description: Malformed body or invalid definition
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1704,8 +1688,6 @@ paths:
           description: Unsupported query parameter
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1787,8 +1769,6 @@ paths:
           description: Unsupported query parameter
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1872,8 +1852,6 @@ paths:
           description: Malformed body or invalid change
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -1976,8 +1954,6 @@ paths:
           description: Invalid page parameter or page token
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2070,8 +2046,6 @@ paths:
           description: Malformed body, or a spec that does not match the partition keys
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2168,8 +2142,6 @@ paths:
           description: Unsupported query parameter, or a name that does not match the partition keys
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:
@@ -2259,8 +2231,6 @@ paths:
           description: Malformed request, or preflight rejected the whole batch
         '401':
           $ref: '#/components/responses/AuthenticationFailed'
-        '403':
-          $ref: '#/components/responses/AccessDenied'
         '404':
           content:
             application/json:

@@ -66,32 +66,26 @@ discovery, configure `gateway.yaml` as follows.
 
 ```yaml
 gateway.security.authentication: password
-gateway.security.password.credentials: 'alice:bcrypt:<bcrypt-hash>,bob:bcrypt:<bcrypt-hash>'
+gateway.security.users: 'alice:bcrypt:<bcrypt-hash>,bob:bcrypt:<bcrypt-hash>'
 ```
 
 Replace the placeholders with bcrypt hashes (cost 4–14, passwords up to
 72 bytes). The built-in table accepts up to 1,024 comma-separated entries.
 For local testing it also accepts `username:password`. Keep credentials in a
-mounted secret or inject `FLUSS_GATEWAY__SECURITY__PASSWORD__CREDENTIALS`.
+mounted secret or inject `FLUSS_GATEWAY__SECURITY__USERS`.
 
 Use `curl --user alice http://127.0.0.1:8080/v1/clusters` to enter the password
 at the prompt. Missing or invalid credentials return HTTP 401 with a Basic
 challenge. Health, readiness, and the separate metrics listener remain public.
 
-Custom distributions implement and [register an `HttpAuthenticator`](https://github.com/apache/fluss/blob/main/fluss-gateway/README.md#custom-http-authenticators)
-in their binary. To enable it, set `gateway.security.authentication` to the
-value returned by `HttpAuthenticator::name()` and omit
-`gateway.security.password.credentials`. Registration
-alone leaves the default `trust` mode in effect. The authenticator can inspect the HTTP
-method, URI, headers and direct peer address. Handlers read the request body
-after authentication and admission.
+Custom distributions [register an `Authenticator` and its HTTP scheme](https://github.com/apache/fluss/blob/main/fluss-gateway/README.md#custom-http-authenticators).
+Set `gateway.security.authentication` to the name declared by the plugin
+(`Authenticator::NAME`) and omit `gateway.security.users`. Registration alone
+leaves the default `trust` mode in effect.
 
-At DEBUG level, Gateway access logs include the verified `caller` and request
-ID in both identity modes. If an authenticator maps the caller to a different
-Fluss user, the log also includes `mapped_user`. These fields remain available
-when validation or admission rejects an authenticated request, including
-HTTP 429 from a full concurrency group. Requests in `trust` mode and requests
-that fail authentication omit the caller.
+At DEBUG level, Gateway access logs include the request ID, verified `caller`
+and any distinct `mapped_user`. Requests in `trust` mode and requests that fail
+authentication omit the caller.
 
 The Gateway serves HTTP and logs a warning when it listens on a non-loopback
 address. Terminate TLS at the ingress and protect the hop to the Gateway.
@@ -116,10 +110,17 @@ Fluss with its service credentials and sends the verified Fluss user name as
 the SASL authorization ID. It rejects the service account itself as a target
 and never falls back to that account. Fluss forbids impersonating a super
 user even with an explicit proxy grant. A failed SASL handshake, including
-a missing proxy grant, returns HTTP 500. ACL denials for metadata and DDL requests
-return HTTP 403. For batch writes, [check each entry](#check-write-results).
-A denied write can surface as `backend` or `timeout`. If Fluss denies writer
-initialization, later writes on the same connection can fail with `unavailable`.
+a missing proxy grant, returns HTTP 500 (`backend`) in either mode.
+
+When Fluss denies an operation, the response depends on whose ACLs apply.
+
+| Identity mode | Request failure | Failed write entry | Account to check |
+| --- | --- | --- | --- |
+| `service` | 500 `backend` | `backend` | Gateway service account (`ANONYMOUS` for plaintext) |
+| `user` | 403 `unauthorized` | `unauthorized` | Impersonated Fluss user |
+
+The Gateway logs request-level ACL denials with the effective `fluss_user`
+at ERROR in `service` mode and DEBUG in `user` mode.
 
 Fluss uses `User:ANONYMOUS` for plaintext connections. If a verified caller's
 name matches that principal under `security.acl.principal.ignore-case`, map
@@ -128,7 +129,7 @@ the caller to a distinct Fluss user to keep their ACLs separate.
 In `user` mode, each Gateway instance caches one connection per logical cluster
 and verified Fluss user. Callers mapped to the same user share its permissions
 and connection. Cached connections and pending dials count toward `connection.max`
-(default 512 per cluster). The Gateway checks for idle connections every
+(default 128 per cluster). The Gateway checks for idle connections every
 30 seconds and when a new user needs a slot in a full cache. A connection
 is eligible for removal when no request holds it and its last acquisition
 was at least `connection.idle-timeout` ago (default 10 minutes). Removed
@@ -283,7 +284,9 @@ A successful two-row batch returns:
 - Each entry must contain exactly one of `append`, `upsert`, or `delete`.
 - The entry `id` must be unique within a request. It correlates outcomes but is
   not an idempotency key across requests.
-- HTTP 200 can contain partial failures. Check both `successes` and `failures`.
+- HTTP 200 can contain failed entries, even when all writes were denied.
+  Check both `successes` and `failures`. If the client cannot identify a denial,
+  a write can surface as `backend` or `timeout`.
 - A schema validation error rejects the whole batch with HTTP 400 before any
   row is submitted.
 - Delivery is at least once from the caller's perspective. Retrying can

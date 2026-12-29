@@ -22,7 +22,6 @@ use crate::protocol::rest::{RestState, json_response};
 use axum::extract::State;
 use axum::response::Response;
 use serde::Serialize;
-use std::sync::Arc;
 use utoipa::ToSchema;
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -34,7 +33,7 @@ pub struct ClustersResponse {
 }
 
 /// Cluster discovery routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<Arc<RestState>> {
+pub fn routes() -> OpenApiRouter<RestState> {
     OpenApiRouter::new().routes(routes!(list_clusters))
 }
 
@@ -59,7 +58,7 @@ pub fn routes() -> OpenApiRouter<Arc<RestState>> {
         (status = 504, description = "Request deadline exceeded", body = ErrorEnvelope),
     )
 )]
-pub(crate) async fn list_clusters(State(state): State<Arc<RestState>>) -> Response {
+pub(crate) async fn list_clusters(State(state): State<RestState>) -> Response {
     let clusters = state
         .backend
         .clusters()

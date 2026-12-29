@@ -54,17 +54,19 @@ per cluster and verified user in `user` mode. See the
 ## Custom HTTP authenticators
 
 The community binary ships with `trust` and `password`. To build a custom
-distribution, add `fluss-gateway` as a path dependency and implement
-[`HttpAuthenticator`](src/protocol/rest/http_auth.rs) with `#[async_trait::async_trait]`
-and a unique `name()`. Register the constructor directly.
+distribution, add `fluss-gateway` as a path dependency. Implement
+[`Authenticator`](src/auth.rs) with a unique `NAME` and a `Credential` type.
+Register its constructor with an [HTTP scheme](src/protocol/rest/http_auth.rs)
+that supplies those credentials.
 
 ```rust
-let gateway = GatewayBuilder::new().register_authenticator(ExampleAuthenticator::new)?;
+let gateway = GatewayBuilder::new()
+    .register_authenticator(http_auth::bearer(), ExampleAuthenticator::new)?;
 ```
 
-In the [complete example](examples/custom_authenticator.rs), `name()` returns
-`"example"` and `new()` loads a single Bearer token for local testing. Run it
-from this directory with a disposable test token.
+Set `gateway.security.authentication` to the authenticator's `NAME`. The
+[example](examples/custom_authenticator.rs) uses `example` for configuration
+and `Bearer` for HTTP. Run it with a disposable test token.
 
 ```bash
 EXAMPLE_BEARER_TOKEN=local-test-token \
@@ -80,56 +82,38 @@ curl -i http://127.0.0.1:8080/v1/clusters
 curl -i -H 'Authorization: Bearer local-test-token' http://127.0.0.1:8080/v1/clusters
 ```
 
-Select the name returned by `name()` with `gateway.security.authentication` in
-`gateway.yaml` or the environment override above. Registration alone leaves
-the default `trust` mode in effect. Omit `gateway.security.password.credentials`
-for custom authenticators. Only the selected factory runs, once before the
-listeners bind. Load plugin settings in the factory using a separate environment
-prefix, as the Gateway rejects unknown `FLUSS_GATEWAY__*` variables.
+Registration alone leaves the default `trust` mode in effect. Omit
+`gateway.security.users` for custom authenticators. Only the selected
+factory runs, once before the listeners bind. Load plugin settings in the
+factory using a separate environment prefix, as the Gateway rejects unknown
+`FLUSS_GATEWAY__*` variables.
 
-The Gateway shares the authenticator across requests. Its `authenticate`
-method receives the HTTP method, URI, headers and direct peer address through
-`HttpAuthContext`. The body stays with the handler. Use a scheme that can
-authenticate the caller from request metadata alone.
+The scheme supplies credentials and sets the HTTP 401 `WWW-Authenticate`
+challenge and OpenAPI security scheme. `http_auth::basic()` supplies
+`PasswordCredentials` and `http_auth::bearer()` supplies a `Secret`.
+Use `HttpScheme::new` to extract custom credentials from the method, URI,
+headers and direct peer address in `HttpAuthContext`.
 
-| `HttpAuthContext` helper | Result on success |
-| --- | --- |
-| `basic_credentials()` | `PasswordCredentials` with a non-empty username and password |
-| `bearer_token()` | A `Secret` containing the token without the Bearer prefix |
-| `credentials(scheme)` | The credential string after the requested authorization scheme |
-
-The helpers only parse credentials. Your authenticator must verify them.
 Return `GatewayPrincipal::verified(name)` when the caller
 and the Fluss user have the same name. For an external identity, return
 `GatewayPrincipal::mapped(caller, fluss_user)` using a trusted mapping. The
-DEBUG access log records the original caller and, when different, the mapped
-user, even if later validation or concurrency checks reject the request.
-Never put credentials in either field. In `user` mode, callers mapped to the
+DEBUG access log records the verified `caller` and any distinct `mapped_user`.
+Request-level Fluss errors include the effective `fluss_user` in the log.
+Never put credentials in these fields. In `user` mode, callers mapped to the
 same Fluss user share a connection and Fluss permissions. Enforce any
 caller-specific restrictions on each request before returning the principal.
 
 Use `Unauthenticated` for invalid credentials and `Unavailable` for outages.
-The Gateway reads `challenge()` once at startup and uses the scheme in both
-the HTTP 401 `WWW-Authenticate` header and OpenAPI.
-
 Bound concurrency and timeouts for remote calls. Blocking work must keep its
 permit until it finishes even if the request is cancelled.
 
 ### Routing and concurrency
 
-Each endpoint module registers its own routes. [`build_router`](src/protocol/rest/mod.rs)
-applies header authentication to all application routes, including
-`/v1/openapi.json` and `/v1/clusters`. The REST listener leaves `/health`
-and `/ready` public. Implicit `HEAD` requests use the same authentication as
-`GET`. Unsupported methods skip authentication and return HTTP 405.
-An oversized `Content-Length` can trigger HTTP 413 before authentication.
-
-Authentication runs before the write and metadata concurrency checks.
-Each slot covers the upload and handler execution. DDL shares slots with
-metadata reads. Discovery uses neither group. A full group returns HTTP 429
-with `Retry-After` without reading the body. Handlers check the cluster and
-media type after acquiring a slot. The byte limit and deadline also apply
-to chunked uploads.
+The [router](src/protocol/rest/mod.rs) authenticates all `/v1` operations,
+including implicit `HEAD` requests. `/health` and `/ready` remain public.
+Unsupported methods (405) and oversized `Content-Length` values (413) can
+trigger a response before authentication. OpenAPI and cluster discovery
+bypass the [write and metadata concurrency limits](../website/docs/install-deploy/deploying-gateway.md#scaling-and-load-balancing).
 
 ## Distribution and container
 

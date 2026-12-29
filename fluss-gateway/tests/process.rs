@@ -81,7 +81,7 @@ async fn a_native_client_override_fails_before_binding_without_leaking_credentia
          gateway.cluster.default.connection.service.account: gateway-user\n\
          gateway.cluster.default.connection.service.secret: canonical-secret\n\
          gateway.security.authentication: password\n\
-         gateway.security.password.credentials: alice:password-secret\n\
+         gateway.security.users: alice:password-secret\n\
          gateway.cluster.default.client.writer.batch-size: client-secret-value\n",
     )
     .expect("write");
@@ -113,7 +113,7 @@ async fn the_binary_redacts_credentials_and_drains_cleanly_on_sigterm() {
          gateway.cluster.default.connection.service.account: canonical-user\n\
          gateway.cluster.default.connection.service.secret: canonical-secret\n\
          gateway.security.authentication: password\n\
-         gateway.security.password.credentials: alice:password-secret,anonymous:other-secret",
+         gateway.security.users: alice:password-secret,anonymous:other-secret",
     );
 
     let log = dir.path().join("gateway.log");

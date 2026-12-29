@@ -38,8 +38,10 @@ const KV_TABLE: &str = "profiles";
 const JOURNEY_DATABASE: &str = "gateway_e2e_journey";
 const SERVICE_ACCOUNT: &str = "admin";
 const SERVICE_SECRET: &str = "admin-secret";
-const UPSERT_PROFILE: &str =
-    r#"{"entries":[{"id":"p1","upsert":{"id":1,"name":"service","note":null}}]}"#;
+const UPSERT_PROFILES: &str = r#"{"entries":[
+    {"id":"p2","upsert":{"id":2,"name":"service","note":null}},
+    {"id":"p1","upsert":{"id":1,"name":"service","note":null}}
+]}"#;
 
 /// A detached Docker cluster managed through the same helper used by the other language bindings.
 ///
@@ -159,7 +161,7 @@ async fn start_gateway(
     if security_protocol == "sasl" {
         settings.push_str(&format!(
             "gateway.security.authentication: password\n\
-             gateway.security.password.credentials: alice:http-secret,bob:other-secret,carol:no-proxy\n\
+             gateway.security.users: alice:http-secret,bob:other-secret,carol:no-proxy\n\
              gateway.cluster.default.connection.service.account: {SERVICE_ACCOUNT}\n\
              gateway.cluster.default.connection.service.secret: {SERVICE_SECRET}"
         ));
@@ -202,18 +204,41 @@ async fn assert_metadata_apis(bootstrap_servers: &str, security_protocol: &str) 
             .await,
         serde_json::json!({"tables": [LOG_TABLE, TABLE, KV_TABLE]})
     );
+    let records = format!("/v1/clusters/default/databases/{DATABASE}/tables/{KV_TABLE}/records");
+    let result = api.post_json_text_ok(&records, UPSERT_PROFILES).await;
     if security_protocol == "sasl" {
-        assert_catalog_journey(&api).await;
         // Bob has only DESCRIBE on this table. Service mode writes as the Gateway account.
-        let records =
-            format!("/v1/clusters/default/databases/{DATABASE}/tables/{KV_TABLE}/records");
-        let result = api.post_json_text_ok(&records, UPSERT_PROFILE).await;
-        assert_eq!(result["success_count"], 1, "{result}");
+        assert_eq!(result["success_count"], 2, "{result}");
+        assert_catalog_journey(&api).await;
+    } else {
+        assert_write_denied(&result, "backend");
+        assert_create_database_denied(&api, 500, "backend").await;
     }
 
     gateway.send_sigterm();
     let status = gateway.wait_for_exit(Duration::from_secs(35)).await;
     assert_eq!(status.code(), Some(0), "Gateway drains cleanly");
+}
+
+fn assert_write_denied(result: &serde_json::Value, code: &str) {
+    assert_eq!(result["success_count"], 0, "{result}");
+    assert_eq!(result["error_count"], 2, "{result}");
+    for (index, id) in ["p2", "p1"].into_iter().enumerate() {
+        let failure = &result["failures"][index];
+        assert_eq!(failure["id"], id, "{result}");
+        assert_eq!(failure["error_code"], code, "{result}");
+    }
+}
+
+async fn assert_create_database_denied(api: &Api, expected_status: u16, code: &str) {
+    let (status, _, denied) = api
+        .post(
+            "/v1/clusters/default/databases",
+            &serde_json::json!({"database":"denied"}),
+        )
+        .await;
+    assert_eq!(status, expected_status, "{denied}");
+    assert_eq!(denied["error"]["code"], code);
 }
 
 /// Drives the catalog life cycle using only the REST API.
@@ -394,14 +419,7 @@ async fn assert_write_apis(bootstrap_servers: &str, connection: &FlussConnection
     // A verified caller without a proxy grant must never use the service connection.
     let carol = anonymous.basic_auth("carol", "no-proxy");
     assert_eq!(carol.get(&tables).await.status(), 500);
-    let (status, _, denied) = bob
-        .post(
-            "/v1/clusters/default/databases",
-            &serde_json::json!({"database":"denied"}),
-        )
-        .await;
-    assert_eq!(status, 403, "{denied}");
-    assert_eq!(denied["error"]["code"], "unauthorized");
+    assert_create_database_denied(&bob, 403, "unauthorized").await;
 
     let appended = api
         .post_json_text_ok(
@@ -435,10 +453,8 @@ async fn assert_write_apis(bootstrap_servers: &str, connection: &FlussConnection
         .await;
     assert_eq!(upserted["success_count"], 5, "{upserted}");
 
-    // The native writer can report ACL denials differently during initialization and writes.
-    let denied = bob.post_json_text_ok(&records, UPSERT_PROFILE).await;
-    assert_eq!(denied["success_count"], 0, "{denied}");
-    assert_eq!(denied["error_count"], 1, "{denied}");
+    let denied = bob.post_json_text_ok(&records, UPSERT_PROFILES).await;
+    assert_write_denied(&denied, "unauthorized");
 
     let deleted = api
         .post_json_text_ok(&records, r#"{"entries":[{"id":"d1","delete":{"id":3}}]}"#)

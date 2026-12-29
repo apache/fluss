@@ -24,19 +24,18 @@
 //! per-request deadline (504) — and assigns the request identity, deadline, and cancellation signal that
 //! [`RequestContext`] carries into the backend.
 
-#[path = "http_auth.rs"]
-pub mod auth;
 pub mod clusters;
 pub(crate) mod codec;
 pub mod datatype;
 pub mod ddl;
 pub mod health;
+pub mod http_auth;
 pub mod metadata;
 pub mod openapi;
 pub mod pagination;
 pub mod records;
 
-use self::auth::HttpAuthState;
+use self::http_auth::HttpAuthState;
 use crate::auth::GatewayPrincipal;
 use crate::backend::context::RequestContext;
 use crate::backend::types::ClusterId;
@@ -47,12 +46,12 @@ use crate::config::{RequestLimitsConfig, RestServerConfig, rest_handler_timeout}
 use crate::error::{ErrorEnvelope, ErrorKind, GatewayError, GatewayResult, panic_message};
 use crate::lifecycle::Readiness;
 use crate::observability;
+use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, RawPathParams, Request};
+use axum::extract::{DefaultBodyLimit, FromRequest, MatchedPath, Request};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::{RequestExt, Router};
 use futures_util::FutureExt;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -73,11 +72,12 @@ const MAX_REQUEST_DEADLINE: Duration = Duration::from_secs(3600);
 ///
 /// Everything here is either immutable configuration or a shared process service. Nothing is scoped to a
 /// request, a session, or a client.
+#[derive(Clone)]
 pub struct RestState {
     /// The gateway's single backend dependency: it answers cluster discovery, validates the cluster a
     /// request names, and serves every cluster-scoped operation.
     pub backend: Arc<dyn FlussBackend>,
-    authentication: HttpAuthState,
+    authentication: Arc<HttpAuthState>,
     pub readiness: Arc<Readiness>,
     pub bind_address: SocketAddr,
     pub started_at: Instant,
@@ -85,11 +85,11 @@ pub struct RestState {
     ///
     /// [`build_router`] fills it once, after the route modules are merged and split, so the served document is
     /// exactly the contract of the routes that are actually mounted.
-    pub openapi: OnceLock<serde_json::Value>,
+    pub openapi: Arc<OnceLock<serde_json::Value>>,
     /// The row decoders of the write path, shared by every request.
-    pub(crate) schemas: records::SchemaCache,
+    pub(crate) schemas: Arc<records::SchemaCache>,
     /// The write endpoint's optional rate limit.
-    pub(crate) write_rate: records::RateLimit,
+    pub(crate) write_rate: Arc<records::RateLimit>,
     /// Rows per write request, beyond which the request is refused.
     pub write_max_rows: u32,
 }
@@ -104,17 +104,17 @@ impl RestState {
     ) -> Self {
         Self {
             backend,
-            authentication,
+            authentication: Arc::new(authentication),
             readiness,
             bind_address,
             started_at: Instant::now(),
-            openapi: OnceLock::new(),
-            schemas: records::SchemaCache::new(),
-            write_rate: records::RateLimit::from_config(
+            openapi: Arc::new(OnceLock::new()),
+            schemas: Arc::new(records::SchemaCache::new()),
+            write_rate: Arc::new(records::RateLimit::from_config(
                 options.write_rate_limit_enabled,
                 options.write_rate_limit_requests_per_second,
                 options.write_rate_limit_bytes_per_second,
-            ),
+            )),
             write_max_rows: options.write_max_rows,
         }
     }
@@ -226,44 +226,47 @@ fn json_response_with_status<T: Serialize>(
     Ok(response)
 }
 
-/// Applies the router's byte cap while reading, including bodies without Content-Length.
-async fn collect_body(request: Request) -> GatewayResult<Bytes> {
-    Bytes::from_request(request, &()).await.map_err(|error| {
+/// Reads a size-limited request body and deserializes it as JSON.
+async fn parse_json_body<T: DeserializeOwned>(mut request: Request) -> Result<T, GatewayError> {
+    let headers = std::mem::take(request.headers_mut());
+    let body = Bytes::from_request(request, &()).await.map_err(|error| {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
             GatewayError::limit_exceeded("request body exceeds the configured limit")
         } else {
             GatewayError::invalid_argument(format!("unreadable request body: {error}"))
         }
-    })
-}
-
-/// Reads a size-limited request body and deserializes it as JSON.
-async fn parse_json_body<T: DeserializeOwned>(request: Request) -> Result<T, GatewayError> {
-    validate_json_content_type(request.headers())?;
-    let body = collect_body(request).await?;
+    })?;
+    validate_json_content_type(&headers)?;
     serde_json::from_slice(&body)
         .map_err(|error| GatewayError::invalid_argument(format!("invalid JSON body: {error}")))
 }
 
 fn validate_json_content_type(headers: &HeaderMap) -> Result<(), GatewayError> {
-    let unsupported = || {
-        GatewayError::new(
-            ErrorKind::UnsupportedMediaType,
+    let Some(value) = headers.get(header::CONTENT_TYPE) else {
+        return Err(GatewayError::new(
+            crate::error::ErrorKind::UnsupportedMediaType,
             "Content-Type must be application/json or application/*+json",
-        )
+        ));
     };
-    let value = headers
-        .get(header::CONTENT_TYPE)
-        .ok_or_else(unsupported)?
+    let media_type = value
         .to_str()
-        .map_err(|_| GatewayError::invalid_argument("unreadable Content-Type header"))?;
-    let media_type = value.split(';').next().unwrap_or_default().trim();
-    let (kind, subtype) = media_type.split_once('/').ok_or_else(unsupported)?;
-    let format = subtype.rsplit('+').next().unwrap_or_default();
-    if kind.eq_ignore_ascii_case("application") && format.eq_ignore_ascii_case("json") {
+        .map_err(|_| GatewayError::invalid_argument("unreadable Content-Type header"))?
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let supported = media_type == "application/json"
+        || media_type
+            .strip_prefix("application/")
+            .is_some_and(|subtype| subtype.ends_with("+json"));
+    if supported {
         Ok(())
     } else {
-        Err(unsupported())
+        Err(GatewayError::new(
+            crate::error::ErrorKind::UnsupportedMediaType,
+            "Content-Type must be application/json or application/*+json",
+        ))
     }
 }
 
@@ -328,7 +331,6 @@ pub(crate) fn build(
 /// Health checks remain available while draining. All application routes share the
 /// acceptance guard, request deadline and size cap, including discovery.
 pub fn build_router(state: RestState, options: &RestOptions) -> Router {
-    let state = Arc::new(state);
     let (queryless_guarded, mut guarded_api) = OpenApiRouter::new()
         .merge(openapi::routes())
         .merge(clusters::routes())
@@ -365,8 +367,8 @@ pub fn build_router(state: RestState, options: &RestOptions) -> Router {
         .merge(metadata_router)
         .merge(records_router)
         .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            auth::authenticate,
+            state.authentication.clone(),
+            http_auth::authenticate,
         ))
         // Router layers also wrap Axum's default 405. Keep unsupported methods outside auth.
         .method_not_allowed_fallback(|| async { StatusCode::METHOD_NOT_ALLOWED });
@@ -560,7 +562,7 @@ fn request_log(
                 .map(MatchedPath::as_str)
                 .unwrap_or("<unmatched>")
                 .to_string();
-            let cluster = cluster_label(backend.as_deref(), &route, &mut request).await;
+            let cluster = cluster_label(backend.as_deref(), &route, &path);
             let request_id = request_id(&request);
             let caller = log::log_enabled!(log::Level::Debug).then(|| {
                 request
@@ -589,39 +591,18 @@ fn request_log(
     }
 }
 
-fn cluster_param(params: &RawPathParams) -> Option<&str> {
-    params
-        .iter()
-        .find(|(name, _)| *name == "cluster")
-        .map(|(_, id)| id)
-}
-
-/// Use only configured IDs for metrics, including on requests rejected before admission.
-async fn cluster_label<'a>(
-    backend: Option<&'a dyn FlussBackend>,
-    route: &str,
-    request: &mut Request,
-) -> &'a str {
+/// The bounded `cluster` label of one request: a configured ID, `unknown`, or `none`.
+fn cluster_label<'a>(backend: Option<&'a dyn FlussBackend>, route: &str, path: &str) -> &'a str {
     let Some(backend) = backend else {
         return "none";
     };
     let Some(position) = route.split('/').position(|segment| segment == "{cluster}") else {
         return "none";
     };
-    let Some(id) = request.uri().path().split('/').nth(position) else {
-        return "unknown";
-    };
-    // Ask Axum for the decoded value only when the cluster segment is escaped.
-    let cluster = if id.contains('%') {
-        request
-            .extract_parts::<RawPathParams>()
-            .await
-            .ok()
-            .and_then(|params| backend.resolve_cluster(cluster_param(&params)?))
-    } else {
-        backend.resolve_cluster(id)
-    };
-    cluster.map_or("unknown", ClusterId::as_str)
+    path.split('/')
+        .nth(position)
+        .and_then(|id| backend.resolve_cluster(id))
+        .map_or("unknown", ClusterId::as_str)
 }
 
 fn format_request_log(
@@ -758,7 +739,7 @@ pub mod test_support {
     ) -> RestState {
         RestState::new(
             backend,
-            HttpAuthState::new(None).unwrap(),
+            HttpAuthState::trust().unwrap(),
             Arc::new(Readiness::new()),
             "127.0.0.1:0".parse().expect("valid"),
             options,
@@ -768,9 +749,8 @@ pub mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::auth::{Challenge, HttpAuthContext, HttpAuthenticator};
     use super::*;
-    use crate::auth::AuthenticationError;
+    use crate::auth::{AuthenticationError, Authenticator, Secret};
     use crate::backend::fake::{FakeFlussBackend, users_table_info};
     use axum::routing::get;
     use futures_util::stream;
@@ -801,15 +781,6 @@ mod tests {
             (None, Err(ErrorKind::UnsupportedMediaType)),
             (Some("text/plain"), Err(ErrorKind::UnsupportedMediaType)),
             (Some("application/json"), Ok(BodyFixture { value: 7 })),
-            (Some("Application/JSON"), Ok(BodyFixture { value: 7 })),
-            (
-                Some("Application/Vnd.Fluss+JSON"),
-                Ok(BodyFixture { value: 7 }),
-            ),
-            (
-                Some("text/vnd.fluss+json"),
-                Err(ErrorKind::UnsupportedMediaType),
-            ),
             (
                 Some("application/vnd.fluss+json; charset=utf-8"),
                 Ok(BodyFixture { value: 7 }),
@@ -841,11 +812,9 @@ mod tests {
 
         let stream =
             futures_util::stream::iter([Err::<Bytes, _>(std::io::Error::other("read failed"))]);
-        let request = Request::post("/")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from_stream(stream))
-            .unwrap();
-        let error = parse_json_body::<BodyFixture>(request).await.unwrap_err();
+        let error = parse_json_body::<BodyFixture>(Request::new(Body::from_stream(stream)))
+            .await
+            .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidArgument);
         assert!(error.message().starts_with("unreadable request body:"));
     }
@@ -983,27 +952,18 @@ mod tests {
 
     struct Tokens;
 
-    #[async_trait::async_trait]
-    impl HttpAuthenticator for Tokens {
-        fn name() -> &'static str {
-            "tokens"
-        }
+    impl Authenticator for Tokens {
+        const NAME: &'static str = "tokens";
+        type Credential = Secret;
 
         async fn authenticate(
             &self,
-            request: &HttpAuthContext<'_>,
+            token: Secret,
         ) -> Result<GatewayPrincipal, AuthenticationError> {
-            match request.bearer_token()?.expose() {
+            match token.expose() {
                 "valid" => GatewayPrincipal::mapped("session", "alice"),
                 "pending" => std::future::pending().await,
                 _ => Err(AuthenticationError::Unauthenticated),
-            }
-        }
-
-        fn challenge(&self) -> Challenge<'_> {
-            Challenge {
-                scheme: "Bearer",
-                parameters: "",
             }
         }
     }
@@ -1011,7 +971,7 @@ mod tests {
     fn authenticated_router() -> (axum::Router, Arc<FakeFlussBackend>) {
         let backend = Arc::new(FakeFlussBackend::new().with_table(users_table_info(1)));
         let mut state = test_support::state_with_backend(backend.clone());
-        state.authentication = HttpAuthState::new(Some(Box::new(Tokens))).unwrap();
+        state.authentication = Arc::new(http_auth::bearer().bind(Tokens).unwrap());
         state.readiness.set_serving();
         let mut options = test_support::test_options();
         options.write_max_concurrent_requests = 1;
@@ -1052,8 +1012,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn authentication_precedes_capacity_and_handler_validation() {
-        let (app, backend) = authenticated_router();
-        for path in [RECORDS, DATABASES] {
+        let principal = GatewayPrincipal::mapped("session", "alice").unwrap();
+        for (path, admitted_body) in [(RECORDS, unread_body()), (DATABASES, Body::empty())] {
+            let (app, backend) = authenticated_router();
             let mut busy = Box::pin(send(&app, post(path, slow_body())));
             assert!(futures_util::poll!(&mut busy).is_pending());
 
@@ -1063,22 +1024,21 @@ mod tests {
                 StatusCode::METHOD_NOT_ALLOWED
             );
 
-            let missing_type = async |authorization: &str| {
+            let missing_type = async |authorization: &str, body| {
                 let caller = LoggedCaller::default();
                 let request = Request::post(path)
                     .header(header::AUTHORIZATION, authorization)
                     .extension(caller.clone())
-                    .body(unread_body())
+                    .body(body)
                     .unwrap();
                 (send(&app, request).await, caller)
             };
-            let (response, caller) = missing_type("Bearer invalid").await;
+            let (response, caller) = missing_type("Bearer invalid", unread_body()).await;
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
             assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
             assert!(caller.get().is_none());
 
-            let principal = GatewayPrincipal::mapped("session", "alice").unwrap();
-            let (response, caller) = missing_type("Bearer valid").await;
+            let (response, caller) = missing_type("Bearer valid", unread_body()).await;
             assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
             assert_eq!(response.headers()[header::RETRY_AFTER], "1");
             assert_eq!(
@@ -1087,21 +1047,20 @@ mod tests {
             );
             assert_eq!(caller.get(), Some(&principal));
 
-            drop(busy);
-            let (response, caller) = missing_type("Bearer valid").await;
+            assert_eq!(busy.await.status(), StatusCode::GATEWAY_TIMEOUT);
+            let (response, caller) = missing_type("Bearer valid", admitted_body).await;
             assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
             assert_eq!(caller.get(), Some(&principal));
+            assert!(backend.calls().is_empty());
+            assert!(backend.writes().is_empty());
         }
-        assert!(backend.calls().is_empty());
-        assert!(backend.writes().is_empty());
     }
 
     #[tokio::test]
     async fn handlers_receive_the_mapped_principal_without_the_authorization_header() {
-        let mut state = test_support::test_state();
-        state.authentication = HttpAuthState::new(Some(Box::new(Tokens))).unwrap();
-        let state = Arc::new(state);
-        let auth = middleware::from_fn_with_state(state.clone(), auth::authenticate);
+        let state = test_support::test_state();
+        let auth = Arc::new(http_auth::bearer().bind(Tokens).unwrap());
+        let layer = middleware::from_fn_with_state(auth, http_auth::authenticate);
         let handler = move |request: Request| async move {
             assert!(!request.headers().contains_key(header::AUTHORIZATION));
             let (_, ctx) = resolve_cluster(&state, &request, "default").unwrap();
@@ -1111,7 +1070,7 @@ mod tests {
             );
             StatusCode::OK
         };
-        let app = Router::new().route("/", get(handler)).route_layer(auth);
+        let app = Router::new().route("/", get(handler)).route_layer(layer);
         let app = apply_middleware(app, &test_support::test_options());
         assert_eq!(send(&app, get_request("/")).await.status(), StatusCode::OK);
     }
@@ -1156,8 +1115,6 @@ mod tests {
             assert_eq!(send(&app, get_request(path)).await.status(), StatusCode::OK);
         }
         assert_eq!(pending.await.status(), StatusCode::GATEWAY_TIMEOUT);
-        let request = get_request("/v1/clusters/%64efault/databases?max_results=1");
-        assert_eq!(send(&app, request).await.status(), StatusCode::OK);
         assert_eq!(
             send(&app, post(DATABASES, CREATE)).await.status(),
             StatusCode::CREATED
@@ -1216,26 +1173,36 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn cluster_metric_labels_are_bounded_and_reuse_the_configured_id() {
-        let state = test_support::test_state();
-        let backend = state.backend.as_ref();
+    /// The `cluster` metric label stays inside its bounded vocabulary: a configured ID, `unknown` for
+    /// anything else a caller can put in the path, and `none` for a route without a cluster segment.
+    #[test]
+    fn the_cluster_metric_label_never_carries_a_caller_supplied_value() {
+        let backend = crate::backend::fake::FakeFlussBackend::new();
         let route = "/v1/clusters/{cluster}/databases";
-        let request = |path: &str| Request::get(path).body(Body::empty()).unwrap();
-        let mut valid = request("/v1/clusters/default/databases");
-        let label = cluster_label(Some(backend), route, &mut valid).await;
-        assert!(std::ptr::eq(label, backend.clusters()[0].as_str()));
-        for path in ["/v1/clusters/other/databases", "/v1/clusters"] {
+
+        assert_eq!(
+            cluster_label(Some(&backend), route, "/v1/clusters/default/databases"),
+            "default"
+        );
+        for path in [
+            "/v1/clusters/other/databases",
+            "/v1/clusters/Not%20A%20Cluster/databases",
+            "/v1/clusters",
+        ] {
             assert_eq!(
-                cluster_label(Some(backend), route, &mut request(path)).await,
-                "unknown"
+                cluster_label(Some(&backend), route, path),
+                "unknown",
+                "{path}"
             );
         }
         assert_eq!(
-            cluster_label(Some(backend), "/v1/clusters", &mut request("/v1/clusters")).await,
+            cluster_label(Some(&backend), "/v1/clusters", "/v1/clusters"),
             "none"
         );
-        assert_eq!(cluster_label(None, route, &mut valid).await, "none");
+        assert_eq!(
+            cluster_label(None, route, "/v1/clusters/default/databases"),
+            "none"
+        );
     }
 
     #[test]

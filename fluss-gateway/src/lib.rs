@@ -17,9 +17,9 @@
 
 //! Stateless REST gateway for Apache Fluss.
 //!
-//! Custom distributions implement [`protocol::rest::auth::HttpAuthenticator`] and register
-//! a factory with [`GatewayBuilder::register_authenticator`]. The community binary ships
-//! with the built-in `trust` and `password` modes.
+//! Custom distributions register an [`auth::Authenticator`] and an HTTP scheme with
+//! [`GatewayBuilder::register_authenticator`]. The library is not published as a reusable
+//! crate and makes no public API compatibility commitment.
 //!
 //! # Statelessness contract
 //!

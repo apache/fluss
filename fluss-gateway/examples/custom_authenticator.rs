@@ -17,11 +17,10 @@
 
 //! Custom distribution with a single Bearer token for local testing.
 
-use async_trait::async_trait;
 use fluss_gateway::GatewayBuilder;
-use fluss_gateway::auth::{AuthenticationError, GatewayPrincipal, Secret};
+use fluss_gateway::auth::{AuthenticationError, Authenticator, GatewayPrincipal, Secret};
 use fluss_gateway::lifecycle::RunError;
-use fluss_gateway::protocol::rest::auth::{Challenge, HttpAuthContext, HttpAuthenticator};
+use fluss_gateway::protocol::rest::http_auth;
 use std::process::ExitCode;
 use subtle::ConstantTimeEq;
 
@@ -41,17 +40,11 @@ impl ExampleAuthenticator {
     }
 }
 
-#[async_trait]
-impl HttpAuthenticator for ExampleAuthenticator {
-    fn name() -> &'static str {
-        "example"
-    }
+impl Authenticator for ExampleAuthenticator {
+    const NAME: &'static str = "example";
+    type Credential = Secret;
 
-    async fn authenticate(
-        &self,
-        request: &HttpAuthContext<'_>,
-    ) -> Result<GatewayPrincipal, AuthenticationError> {
-        let token = request.bearer_token()?;
+    async fn authenticate(&self, token: Secret) -> Result<GatewayPrincipal, AuthenticationError> {
         let valid = token
             .expose()
             .as_bytes()
@@ -61,17 +54,11 @@ impl HttpAuthenticator for ExampleAuthenticator {
         }
         GatewayPrincipal::verified("example-user")
     }
-
-    fn challenge(&self) -> Challenge<'_> {
-        Challenge {
-            scheme: "Bearer",
-            parameters: "",
-        }
-    }
 }
 
 #[tokio::main]
 async fn main() -> Result<ExitCode, RunError> {
-    let gateway = GatewayBuilder::new().register_authenticator(ExampleAuthenticator::new)?;
+    let gateway = GatewayBuilder::new()
+        .register_authenticator(http_auth::bearer(), ExampleAuthenticator::new)?;
     Ok(gateway.run_cli().await)
 }

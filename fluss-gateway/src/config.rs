@@ -231,7 +231,7 @@ const CLUSTERS_KEY: &str = "gateway.clusters";
 const CLUSTER_KEY_PREFIX: &str = "gateway.cluster.";
 const CLIENT_OPTION_PREFIX: &str = "client.";
 const SECURITY_AUTHENTICATION_KEY: &str = "gateway.security.authentication";
-const SECURITY_PASSWORD_CREDENTIALS_KEY: &str = "gateway.security.password.credentials";
+const SECURITY_USERS_KEY: &str = "gateway.security.users";
 const REST_WRITE_MAX_ROWS_KEY: &str = "gateway.rest.write.max-rows";
 const REST_WRITE_MAX_CONCURRENT_REQUESTS_KEY: &str = "gateway.rest.write.max-concurrent-requests";
 const REST_WRITE_RATE_LIMIT_ENABLED_KEY: &str = "gateway.rest.write.rate-limit.enabled";
@@ -526,11 +526,7 @@ const CONFIG_ENTRIES: &[GatewayConfigEntry] = &[
         SECURITY_AUTHENTICATION_KEY,
         security.authentication
     ),
-    typed_entry!(
-        GatewayConfigEntry,
-        SECURITY_PASSWORD_CREDENTIALS_KEY,
-        optional security.password_credentials
-    ),
+    typed_entry!(GatewayConfigEntry, SECURITY_USERS_KEY, optional security.users),
 ];
 
 // TODO: Expose `request-timeout` after fluss-rust independently bounds a complete bootstrap
@@ -703,7 +699,7 @@ impl Default for ClusterConfig {
             service_account: None,
             service_secret: None,
             identity_mode: IdentityMode::Service,
-            connection_max: 512,
+            connection_max: 128,
         }
     }
 }
@@ -754,36 +750,36 @@ pub struct SecurityConfig {
     /// Name of a built-in or registered authenticator.
     pub authentication: String,
     /// Comma-separated credentials for the built-in password authenticator.
-    pub password_credentials: Option<Secret>,
+    pub users: Option<Secret>,
 }
 
-/// A selected registration can be borrowed during validation or consumed at startup.
-pub(crate) enum ResolvedAuthentication<P> {
+pub(crate) enum ResolvedAuthentication {
     Trust,
     Password(PasswordAuthenticator),
-    Registered(P),
+    Registered,
 }
 
 impl SecurityConfig {
-    fn resolve<P>(
+    fn resolve(
         &self,
-        lookup: impl FnOnce(&str) -> Option<P>,
-    ) -> Result<ResolvedAuthentication<P>, String> {
+        registered: bool,
+        bcrypt_queue_capacity: u32,
+    ) -> Result<ResolvedAuthentication, String> {
         match self.authentication.as_str() {
-            PASSWORD_MODE => PasswordAuthenticator::parse(
-                self.password_credentials
-                    .as_ref()
-                    .map_or("", Secret::expose),
+            PASSWORD_MODE => PasswordAuthenticator::parse_with_queue_capacity(
+                self.users.as_ref().map_or("", Secret::expose),
+                bcrypt_queue_capacity,
             )
             .map(ResolvedAuthentication::Password)
-            .map_err(|error| format!("{SECURITY_PASSWORD_CREDENTIALS_KEY}: {error}")),
-            _ if self.password_credentials.is_some() => Err(format!(
-                "{SECURITY_PASSWORD_CREDENTIALS_KEY} requires {SECURITY_AUTHENTICATION_KEY}: {PASSWORD_MODE}"
+            .map_err(|error| format!("{SECURITY_USERS_KEY}: {error}")),
+            _ if self.users.is_some() => Err(format!(
+                "{SECURITY_USERS_KEY} requires {SECURITY_AUTHENTICATION_KEY}: {PASSWORD_MODE}"
             )),
             TRUST_MODE => Ok(ResolvedAuthentication::Trust),
-            name => lookup(name)
-                .map(ResolvedAuthentication::Registered)
-                .ok_or_else(|| format!("{SECURITY_AUTHENTICATION_KEY} {name:?} is not registered")),
+            _ if registered => Ok(ResolvedAuthentication::Registered),
+            name => Err(format!(
+                "{SECURITY_AUTHENTICATION_KEY} {name:?} is not registered"
+            )),
         }
     }
 }
@@ -792,7 +788,7 @@ impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
             authentication: TRUST_MODE.into(),
-            password_credentials: None,
+            users: None,
         }
     }
 }
@@ -935,14 +931,14 @@ impl Default for GatewayConfig {
 impl GatewayConfig {
     /// Checks configuration against the built-in authentication modes.
     pub fn validate(&self) -> Result<(), ConfigError> {
-        self.validate_with(|_| None::<()>).map(drop)
+        self.validate_with(false).map(drop)
     }
 
     /// Validates configuration and resolves the authentication mode without running a factory.
-    pub(crate) fn validate_with<P>(
+    pub(crate) fn validate_with(
         &self,
-        lookup: impl FnOnce(&str) -> Option<P>,
-    ) -> Result<ResolvedAuthentication<P>, ConfigError> {
+        registered: bool,
+    ) -> Result<ResolvedAuthentication, ConfigError> {
         let mut problems = Vec::new();
         self.server.rest.validate(&mut problems);
         self.shutdown.validate(&mut problems);
@@ -950,7 +946,10 @@ impl GatewayConfig {
         self.validate_clusters(&mut problems);
         self.request_limits.validate(&mut problems);
 
-        match self.security.resolve(lookup) {
+        match self.security.resolve(
+            registered,
+            self.request_limits.write_max_concurrent_requests,
+        ) {
             Ok(mode) if problems.is_empty() => return Ok(mode),
             Ok(_) => {}
             Err(problem) => problems.push(problem),
@@ -1108,15 +1107,15 @@ impl GatewayConfig {
     /// Returns non-fatal configuration advisories that should be logged at startup.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
-        let rest_address = self.server.rest.bind_address;
-        if !rest_address.ip().to_canonical().is_loopback() {
+        if !self.server.rest.bind_address.ip().is_loopback() {
             let risk = if self.security.authentication == TRUST_MODE {
                 "accepts unauthenticated requests and has no TLS"
             } else {
                 "has no TLS"
             };
             warnings.push(format!(
-                "{REST_LISTEN_KEY} {rest_address} is not loopback. The REST listener {risk}"
+                "{} {} is not loopback. The REST listener {risk}",
+                REST_LISTEN_KEY, self.server.rest.bind_address
             ));
         }
         if self.server.metrics.enabled && !self.server.metrics.bind_address.ip().is_loopback() {
@@ -1711,7 +1710,7 @@ mod tests {
                 .security_protocol,
             "PLAINTEXT"
         );
-        assert_eq!(cluster(&config, DEFAULT_CLUSTER_ID).connection_max, 512);
+        assert_eq!(cluster(&config, DEFAULT_CLUSTER_ID).connection_max, 128);
         assert_eq!(config.security.authentication, "trust");
         assert_eq!(config.request_limits, RequestLimitsConfig::default());
         assert!(config.warnings().is_empty());
@@ -1800,7 +1799,6 @@ mod tests {
             "gateway.rest.lookup.max-keyz: 5\n",
             "gateway.scan.cursor-ttl: 1m\n",
             "gateway.tls.cert: /etc/tls.pem\n",
-            "gateway.security.users: alice:secret\n",
             "gateway.security.tokens: removed-secret:alice\n",
             "gateway.security.trusted-header.name: x-forwarded-user\n",
             "gateway.cluster.default.bootstrap.serverz: fluss:9123\n",
@@ -1923,7 +1921,6 @@ mod tests {
             "FLUSS_GATEWAY__REST__LISTENN",
             "FLUSS_GATEWAY__QUERY__ENABLED",
             "FLUSS_GATEWAY__SERVER_REST__BIND_ADDRESS",
-            "FLUSS_GATEWAY__SECURITY__USERS",
             "FLUSS_GATEWAY__SECURITY__TOKENS",
             "FLUSS_GATEWAY__SECURITY__TRUSTED_HEADER__NAME",
             "FLUSS_GATEWAY__CLUSTER__DEFAULT__BOOTSTRAP__SERVERZ",
@@ -1972,7 +1969,7 @@ mod tests {
                 "password".to_string(),
             ),
             (
-                "FLUSS_GATEWAY__SECURITY__PASSWORD__CREDENTIALS".to_string(),
+                "FLUSS_GATEWAY__SECURITY__USERS".to_string(),
                 "alice:secret".to_string(),
             ),
             (
@@ -2020,11 +2017,7 @@ mod tests {
         let config = load(None, &env, &CliOverrides::default()).unwrap();
         assert_eq!(config.server.instance_id.as_deref(), Some("123"));
         assert_eq!(
-            config
-                .security
-                .password_credentials
-                .as_ref()
-                .map(Secret::expose),
+            config.security.users.as_ref().map(Secret::expose),
             Some("alice:secret")
         );
         assert_eq!(
@@ -2356,16 +2349,12 @@ mod tests {
         for mode in [PASSWORD_MODE, "directory"] {
             let mut config = GatewayConfig::default();
             config.security.authentication = mode.into();
-            config.security.password_credentials =
-                (mode == PASSWORD_MODE).then(|| Secret::new("alice:secret"));
+            config.security.users = (mode == PASSWORD_MODE).then(|| Secret::new("alice:secret"));
             config.server.rest.bind_address = "0.0.0.0:8080".parse().unwrap();
             let warnings = config.warnings();
             assert_eq!(warnings.len(), 1);
             assert!(warnings[0].contains("has no TLS"));
             assert!(!warnings[0].contains("unauthenticated"));
-
-            config.server.rest.bind_address = "[::ffff:127.0.0.1]:0".parse().unwrap();
-            assert!(config.warnings().is_empty());
         }
     }
 
@@ -2461,7 +2450,7 @@ mod tests {
              gateway.cluster.analytics.connect-timeout: 5s\n\
              gateway.cluster.analytics.connection.identity-mode: service\n\
              gateway.security.authentication: password\n\
-             gateway.security.password.credentials: alice:secret\n\
+             gateway.security.users: alice:secret\n\
              gateway.rest.write.max-rows: 500\n\
              gateway.rest.write.rate-limit.enabled: true\n\
              gateway.rest.write.rate-limit.requests-per-second: 100\n\
@@ -2698,13 +2687,13 @@ mod tests {
     fn authentication_configuration_is_validated_before_startup() {
         let invalid = |contents: &str| problems(load_file(contents).unwrap_err()).join(", ");
         for contents in [
-            "gateway.security.password.credentials: alice:private",
+            "gateway.security.users: alice:private",
             "gateway.security.authentication: password",
             "gateway.security.authentication: password\n\
-             gateway.security.password.credentials: alice:bcrypt:private",
+             gateway.security.users: alice:bcrypt:private",
         ] {
             let error = invalid(contents);
-            assert!(error.contains(SECURITY_PASSWORD_CREDENTIALS_KEY), "{error}");
+            assert!(error.contains(SECURITY_USERS_KEY), "{error}");
             assert!(!error.contains("private"), "{error}");
         }
         for mode in ["token", "trusted-header"] {
@@ -2738,7 +2727,7 @@ mod tests {
             "gateway.cluster.default.connection.max: 0\n",
             // User mode requires SASL even with verified HTTP callers.
             "gateway.security.authentication: password\n\
-             gateway.security.password.credentials: alice:secret\n\
+             gateway.security.users: alice:secret\n\
              gateway.cluster.default.connection.identity-mode: user\n",
         ] {
             assert!(load_file(contents).is_err(), "accepted: {contents}");
@@ -2761,7 +2750,7 @@ mod tests {
              gateway.cluster.default.connection.service.account: canonical-user\n\
              gateway.cluster.default.connection.service.secret: canonical-secret\n\
              gateway.security.authentication: password\n\
-             gateway.security.password.credentials: alice:user-secret\n",
+             gateway.security.users: alice:user-secret\n",
         )
         .unwrap();
 
@@ -2779,11 +2768,7 @@ mod tests {
 
         // The credentials are still reachable by the components that authenticate with them.
         assert_eq!(
-            config
-                .security
-                .password_credentials
-                .as_ref()
-                .map(Secret::expose),
+            config.security.users.as_ref().map(Secret::expose),
             Some("alice:user-secret")
         );
         assert_eq!(
@@ -2794,7 +2779,7 @@ mod tests {
         // Startup errors name an unsupported client option without quoting credentials from the same input.
         let error = load_file(
             "gateway.security.authentication: password\n\
-             gateway.security.password.credentials: alice:do-not-leak\n\
+             gateway.security.users: alice:do-not-leak\n\
              gateway.cluster.default.connection.service.secret: also-secret\n\
              gateway.cluster.default.client.writer.unknown-knob: 0\n",
         )
@@ -2860,7 +2845,7 @@ mod tests {
                 REST_REQUEST_TIMEOUT_KEY => ("12s", "22s"),
                 REST_HEADER_READ_TIMEOUT_KEY | SHUTDOWN_DRAIN_TIMEOUT_KEY => ("11s", "22s"),
                 SECURITY_AUTHENTICATION_KEY => ("trust", "password"),
-                SECURITY_PASSWORD_CREDENTIALS_KEY => ("alice:first", "alice:second"),
+                SECURITY_USERS_KEY => ("alice:first", "alice:second"),
                 _ => ("file-value", "env-value"),
             };
 

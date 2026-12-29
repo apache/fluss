@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Gateway caller identities, credentials and authentication errors.
+//! Protocol-independent credential verification and caller identities.
 
 mod password;
 
@@ -27,6 +27,19 @@ use std::sync::Arc;
 pub(crate) const MAX_AUTHORIZATION_BYTES: usize = 8192;
 /// Leave room for the Basic prefix, Base64 padding and the separator in `username:password`.
 const MAX_PASSWORD_CREDENTIAL_BYTES: usize = (MAX_AUTHORIZATION_BYTES - "Basic ".len()) / 4 * 3 - 1;
+
+/// Verifies credentials supplied by a protocol adapter. One instance serves concurrent requests.
+pub trait Authenticator: Send + Sync {
+    /// Unique name selected by `gateway.security.authentication` before initialization.
+    /// Use ASCII letters, digits, `-` or `_`. The names `trust` and `password` are reserved.
+    const NAME: &'static str;
+    type Credential: Send;
+
+    fn authenticate(
+        &self,
+        credential: Self::Credential,
+    ) -> impl Future<Output = Result<GatewayPrincipal, AuthenticationError>> + Send;
+}
 
 /// Failures carry no authenticator details or credentials into responses or logs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

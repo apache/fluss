@@ -23,14 +23,13 @@
 //! schemas are the live wire types from [`crate::error`], and the `ErrorCode` vocabulary is generated from
 //! the taxonomy, so the contract cannot drift from the implementation either.
 
-use super::auth::HttpAuthState;
+use super::http_auth::HttpAuthState;
 use crate::error::{ErrorCode, ErrorEnvelope};
 use crate::protocol::rest::datatype::{ColumnDataType, WireDataType, WireRowField};
 use crate::protocol::rest::{RestState, json_response};
 use axum::extract::State;
 use axum::response::Response;
 use serde_json::{Value, json};
-use std::sync::Arc;
 use utoipa::{OpenApi, ToSchema, openapi::OpenApiBuilder};
 use utoipa_axum::router::OpenApiRouter;
 use utoipa_axum::routes;
@@ -41,7 +40,7 @@ use utoipa_axum::routes;
 struct SharedSchemas;
 
 /// OpenAPI routes, merged into the main router by [`crate::protocol::rest::build_router`].
-pub fn routes() -> OpenApiRouter<Arc<RestState>> {
+pub fn routes() -> OpenApiRouter<RestState> {
     OpenApiRouter::with_openapi(SharedSchemas::openapi()).routes(routes!(serve))
 }
 
@@ -98,10 +97,12 @@ pub(super) fn finalize(
         "headers": {"WWW-Authenticate": {"schema": {"type": "string"}}},
         "content": body,
     });
-    document["components"]["responses"]["AccessDenied"] = json!({
-        "description": "Permission denied by the Gateway or Fluss",
-        "content": body,
-    });
+    if !trust {
+        document["components"]["responses"]["AccessDenied"] = json!({
+            "description": "The Gateway denied the caller or Fluss denied the impersonated user",
+            "content": body,
+        });
+    }
     for (path, item) in document["paths"].as_object_mut().expect("paths") {
         let item = item.as_object_mut().expect("path item");
         let open = open_paths.contains(path);
@@ -115,10 +116,8 @@ pub(super) fn finalize(
             }
             let responses = &mut operation["responses"];
             responses["401"] = json!({"$ref": "#/components/responses/AuthenticationFailed"});
-            if !trust || path.contains("{cluster}") {
-                responses["403"] = json!({"$ref": "#/components/responses/AccessDenied"});
-            }
             if !trust {
+                responses["403"] = json!({"$ref": "#/components/responses/AccessDenied"});
                 for (code, description) in [
                     ("429", "Authentication capacity exhausted"),
                     ("500", "Authentication failed internally"),
@@ -158,7 +157,7 @@ pub(super) fn finalize(
         (status = 504, description = "Request deadline exceeded", body = ErrorEnvelope),
     )
 )]
-pub(crate) async fn serve(State(state): State<Arc<RestState>>) -> Response {
+pub(crate) async fn serve(State(state): State<RestState>) -> Response {
     let document = state
         .openapi
         .get()
@@ -243,6 +242,11 @@ mod tests {
             "a relative root server is declared"
         );
         assert_eq!(document["security"], json!([{}, {"basicAuth": []}]));
+        assert!(
+            document["components"]["responses"]
+                .get("AccessDenied")
+                .is_none()
+        );
         assert_eq!(
             document["components"]["securitySchemes"]["basicAuth"]["scheme"],
             "basic"
@@ -381,8 +385,9 @@ mod tests {
                 let Some(operation) = item.get(method) else {
                     continue;
                 };
+                assert!(operation["responses"].get("403").is_none());
                 for status in [
-                    "400", "401", "403", "404", "413", "429", "500", "501", "503", "504",
+                    "400", "401", "404", "413", "429", "500", "501", "503", "504",
                 ] {
                     assert!(
                         operation["responses"].get(status).is_some(),

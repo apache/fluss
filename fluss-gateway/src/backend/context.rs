@@ -15,17 +15,22 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! The per-request context every [`crate::backend::FlussBackend`] call carries.
-//!
-//! It is the whole protocol-neutral description of one request: who asked, which cluster, how long
-//! there is left, and whether the caller is still waiting. Nothing in it outlives the call.
+//! Cluster and request contexts for the Fluss backend.
 
 use crate::auth::GatewayPrincipal;
 use crate::backend::types::ClusterId;
+use crate::config::IdentityMode;
 use crate::error::{GatewayError, GatewayResult};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+/// Identity settings shared by all connections to one cluster.
+pub(super) struct ClusterContext {
+    pub(super) id: ClusterId,
+    pub(super) identity_mode: IdentityMode,
+    pub(super) service_account: String,
+}
 
 /// One request's deadline, cancellation signal, principal, and cluster.
 #[derive(Clone, Debug)]

@@ -26,7 +26,7 @@
 //! a waiter or a connection still held by a request. Shutdown drains request and cleaner tasks
 //! before calling `ConnectionCache::close`.
 
-use crate::backend::context::RequestContext;
+use crate::backend::context::{ClusterContext, RequestContext};
 use crate::backend::errors::map_fluss_error;
 use crate::backend::types::ClusterId;
 use crate::config::{ClusterConfig, IdentityMode};
@@ -154,9 +154,7 @@ impl<C> CacheState<C> {
 
 /// The connections of one configured Fluss cluster, indexed by effective Fluss user.
 pub(crate) struct ConnectionCache<K: Connector> {
-    cluster: ClusterId,
-    /// Set only in user mode. This account must never be an impersonation target.
-    impersonation_account: Option<String>,
+    pub(super) cluster: ClusterContext,
     max_entries: usize,
     connector: K,
     idle_timeout_ms: u64,
@@ -166,15 +164,13 @@ pub(crate) struct ConnectionCache<K: Connector> {
 }
 
 impl<K: Connector> ConnectionCache<K> {
-    pub(crate) fn new(cluster: ClusterId, config: &ClusterConfig, connector: K) -> Self {
+    pub(crate) fn new(id: ClusterId, config: &ClusterConfig, connector: K) -> Self {
         Self {
-            cluster,
-            impersonation_account: (config.identity_mode == IdentityMode::User).then(|| {
-                config
-                    .service_account()
-                    .expect("user mode requires SASL")
-                    .to_owned()
-            }),
+            cluster: ClusterContext {
+                id,
+                identity_mode: config.identity_mode,
+                service_account: config.service_account().unwrap_or("ANONYMOUS").into(),
+            },
             max_entries: config.connection_max as usize,
             connector,
             idle_timeout_ms: u64::try_from(config.connection_idle_timeout.get().as_millis())
@@ -210,13 +206,11 @@ impl<K: Connector> ConnectionCache<K> {
         let connection = entry
             .connection
             .get_or_try_init(|| async {
-                let connection = self
-                    .connector
-                    .dial(&key)
-                    .await
-                    .map_err(|native| map_fluss_error("connect to Fluss", native, Some(ctx)))?;
-                observability::connection_created(self.cluster.as_str());
-                log::info!("connected to Fluss cluster `{}`", self.cluster);
+                let connection = self.connector.dial(&key).await.map_err(|native| {
+                    map_fluss_error("connect to Fluss", native, &self.cluster, Some(ctx))
+                })?;
+                observability::connection_created(self.cluster.id.as_str());
+                log::info!("connected to Fluss cluster `{}`", self.cluster.id);
                 Ok::<_, GatewayError>(Arc::new(connection))
             })
             .await?;
@@ -255,10 +249,10 @@ impl<K: Connector> ConnectionCache<K> {
             if let Err(error) = result {
                 log::warn!(
                     "failed to drain an idle Fluss connection of cluster `{}`: {error}",
-                    self.cluster
+                    self.cluster.id
                 );
             }
-            observability::connection_closed(self.cluster.as_str(), "idle");
+            observability::connection_closed(self.cluster.id.as_str(), "idle");
         }
     }
 
@@ -294,10 +288,11 @@ impl<K: Connector> ConnectionCache<K> {
         let mut first_failure = None;
         for result in results {
             if let Err(error) = result {
-                first_failure = first_failure
-                    .or_else(|| Some(map_fluss_error("close the Fluss connection", error, None)));
+                first_failure.get_or_insert_with(|| {
+                    map_fluss_error("close the Fluss connection", error, &self.cluster, None)
+                });
             }
-            observability::connection_closed(self.cluster.as_str(), "shutdown");
+            observability::connection_closed(self.cluster.id.as_str(), "shutdown");
         }
         first_failure.map_or(Ok(()), Err)
     }
@@ -324,15 +319,15 @@ impl<K: Connector> ConnectionCache<K> {
     }
 
     fn key_for(&self, ctx: &RequestContext) -> GatewayResult<ConnectionKey> {
-        let Some(account) = &self.impersonation_account else {
+        if self.cluster.identity_mode == IdentityMode::Service {
             return Ok(ConnectionKey::Service);
-        };
+        }
         let user = ctx
             .principal()
             .verified_name()
             .ok_or_else(|| GatewayError::unauthenticated("user mode requires a verified caller"))?;
         // SASL treats a target equal to the authenticating account as a direct login.
-        if user.as_ref() == account {
+        if user.as_ref() == self.cluster.service_account {
             return Err(GatewayError::unauthorized(
                 "cannot act as the Gateway service account",
             ));

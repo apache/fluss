@@ -18,12 +18,12 @@
 //! The production [`FlussBackend`] over one connection cache per configured cluster.
 
 use crate::backend::connection::{ConnectionCache, NativeConnector};
-use crate::backend::context::RequestContext;
+use crate::backend::context::{ClusterContext, RequestContext};
 use crate::backend::errors::{classify_fluss_error, map_fluss_error};
 use crate::backend::types::ClusterId;
 use crate::backend::unknown_cluster;
 use crate::backend::{FlussBackend, RowWriteError, WriteRequest, WriteResult};
-use crate::config::GatewayConfig;
+use crate::config::{GatewayConfig, IdentityMode};
 use crate::error::{ErrorKind, GatewayError, GatewayResult, Resource};
 use crate::observability;
 use async_trait::async_trait;
@@ -114,12 +114,13 @@ impl NativeFlussBackend {
                 Ok(admin) => operation(admin).await,
                 Err(error) => Err(error),
             };
-            result.map_err(|native| map_fluss_error(what, native, Some(ctx)))
+            result.map_err(|native| map_fluss_error(what, native, &cache.cluster, Some(ctx)))
         })
         .await
     }
 
     async fn submit_write(
+        cluster: &ClusterContext,
         connection: &Arc<FlussConnection>,
         ctx: &RequestContext,
         request: WriteRequest,
@@ -129,7 +130,8 @@ impl NativeFlussBackend {
         let (table_info, rows, change_types, partial_update_columns) = request.into_parts();
         let table = FlussTable::new(connection.as_ref(), metadata, table_info);
         let row_count = rows.len() as u64;
-        let writer_error = |error| map_fluss_error("prepare the table writer", error, Some(ctx));
+        let writer_error =
+            |error| map_fluss_error("prepare the table writer", error, cluster, Some(ctx));
         let writer = if is_append {
             Writer::Append(
                 table
@@ -152,8 +154,9 @@ impl NativeFlussBackend {
             Writer::Upsert(upsert.create_writer().map_err(writer_error)?)
         };
 
+        let mode = cluster.identity_mode;
         let (mut failures, pending) =
-            tokio::task::spawn_blocking(move || submit_in_order(&writer, rows, change_types))
+            tokio::task::spawn_blocking(move || submit_in_order(&writer, rows, change_types, mode))
                 .await
                 .map_err(map_submit_join_error)?;
 
@@ -161,7 +164,7 @@ impl NativeFlussBackend {
         for (index, future) in pending {
             let error = match tokio::time::timeout_at(deadline.into(), future).await {
                 Ok(Ok(())) => continue,
-                Ok(Err(error)) => classify_unknown(error),
+                Ok(Err(error)) => classify_unknown(error, mode),
                 Err(_) => GatewayError::new(ErrorKind::DeadlineExceeded, UNKNOWN_COMPLETION),
             };
             failures.push(RowWriteError { index, error });
@@ -316,7 +319,8 @@ impl FlussBackend for NativeFlussBackend {
         ctx: &RequestContext,
         request: WriteRequest,
     ) -> GatewayResult<WriteResult> {
-        let connection = ctx.run(self.cache_for(ctx)?.connection(ctx)).await?;
+        let cache = self.cache_for(ctx)?;
+        let connection = ctx.run(cache.connection(ctx)).await?;
         let row_count = request.rows().len() as u64;
         let table = request.table().clone();
         let current = connection
@@ -338,7 +342,7 @@ impl FlussBackend for NativeFlussBackend {
             .with_resource(Resource::Table));
         }
 
-        let result = Self::submit_write(&connection, ctx, request).await;
+        let result = Self::submit_write(&cache.cluster, &connection, ctx, request).await;
         let stale = match &result {
             Err(error) => error.resource() == Some(Resource::Table),
             Ok(result) => result
@@ -364,6 +368,7 @@ fn submit_in_order(
     writer: &Writer,
     rows: Vec<GenericRow<'static>>,
     change_types: Vec<ChangeType>,
+    mode: IdentityMode,
 ) -> (Vec<RowWriteError>, Vec<(usize, WriteResultFuture)>) {
     let mut failures = Vec::new();
     let mut pending = Vec::with_capacity(rows.len());
@@ -380,20 +385,20 @@ fn submit_in_order(
             Ok(future) => pending.push((index, future)),
             Err(error) => failures.push(RowWriteError {
                 index,
-                error: classify_rejected(error),
+                error: classify_rejected(error, mode),
             }),
         }
     }
     (failures, pending)
 }
 
-fn classify_rejected(error: FlussClientError) -> GatewayError {
-    let failure = classify_fluss_error("write the row", &error);
+fn classify_rejected(error: FlussClientError, mode: IdentityMode) -> GatewayError {
+    let failure = classify_fluss_error("write the row", &error, mode);
     log::debug!("a write row was refused before submission: {error}");
     failure
 }
 
-fn classify_unknown(error: FlussClientError) -> GatewayError {
+fn classify_unknown(error: FlussClientError, mode: IdentityMode) -> GatewayError {
     if matches!(
         error.api_error(),
         Some(
@@ -402,9 +407,9 @@ fn classify_unknown(error: FlussClientError) -> GatewayError {
                 | FlussError::TableNotExist
         )
     ) {
-        return classify_rejected(error);
+        return classify_rejected(error, mode);
     }
-    let classified = classify_fluss_error("write the row", &error);
+    let classified = classify_fluss_error("write the row", &error, mode);
     log::debug!("a submitted write row ended indeterminately: {error}");
     let failure = GatewayError::new(classified.kind(), UNKNOWN_COMPLETION);
     match classified.resource() {
@@ -461,8 +466,9 @@ mod tests {
 
     #[test]
     fn failures_after_submission_report_an_unknown_outcome() {
-        let rejected = classify_rejected(api_failure(FlussError::RequestTimeOut));
-        let unknown = classify_unknown(api_failure(FlussError::RequestTimeOut));
+        let timeout = || api_failure(FlussError::RequestTimeOut);
+        let rejected = classify_rejected(timeout(), IdentityMode::Service);
+        let unknown = classify_unknown(timeout(), IdentityMode::Service);
 
         assert_eq!(rejected.kind(), ErrorKind::DeadlineExceeded);
         assert!(!rejected.message().contains("unknown"));
@@ -472,16 +478,20 @@ mod tests {
 
     #[test]
     fn definite_server_rejections_remain_definite_after_submission() {
-        for error in [
-            FlussError::StorageBackpressureException,
-            FlussError::AuthorizationException,
-            FlussError::TableNotExist,
+        use ErrorKind::{Backend, NotFound, StorageBackpressure, Unauthorized};
+        use FlussError::{AuthorizationException, StorageBackpressureException, TableNotExist};
+        use IdentityMode::{Service, User};
+
+        for (mode, error, kind) in [
+            (Service, StorageBackpressureException, StorageBackpressure),
+            (Service, AuthorizationException, Backend),
+            (User, AuthorizationException, Unauthorized),
+            (User, TableNotExist, NotFound),
         ] {
-            assert!(
-                !classify_unknown(api_failure(error))
-                    .message()
-                    .contains("unknown")
-            );
+            let failure = classify_unknown(api_failure(error), mode);
+            assert_eq!(failure, classify_rejected(api_failure(error), mode));
+            assert_eq!(failure.kind(), kind);
+            assert!(!failure.message().contains("unknown"));
         }
     }
 

@@ -93,18 +93,23 @@ The most relevant deployment options:
 | `gateway.rest.write.max-concurrent-requests` | `64` | Concurrent writes per instance, including uploads |
 | `gateway.rest.metadata.max-concurrent-requests` | `16` | Concurrent metadata reads and DDL per instance, including uploads |
 | `gateway.rest.write.rate-limit.*` | disabled | Optional per-instance write rate limiting |
-| `gateway.security.authentication` | `trust` | `trust`, `password`, or a registered HTTP authenticator |
-| `gateway.security.password.credentials` | — | Comma-separated credentials for the built-in `password` mode |
+| `gateway.security.authentication` | `trust` | `trust`, `password`, or a registered authenticator name |
+| `gateway.security.users` | — | Comma-separated credentials for the built-in `password` mode |
 | `gateway.clusters` | `default` | Comma-separated logical cluster IDs |
 | `gateway.cluster.<id>.bootstrap.servers` | `127.0.0.1:9123` | Fluss client bootstrap servers |
 | `gateway.cluster.<id>.connect-timeout` | `10s` | Timeout for establishing the native Fluss client connection |
 | `gateway.cluster.<id>.connection.identity-mode` | `service` | `service` shares a connection across callers. `user` requires verified HTTP callers and SASL/PLAIN impersonation |
-| `gateway.cluster.<id>.connection.max` | `512` | Maximum cached connections and pending dials per logical cluster per instance. Connections draining after eviction no longer occupy a slot |
+| `gateway.cluster.<id>.connection.max` | `128` | Maximum cached connections and pending dials per logical cluster per instance. Connections draining after eviction no longer occupy a slot |
 | `gateway.cluster.<id>.connection.idle-timeout` | `10m` | Time since last acquisition before an unused connection can be reclaimed by a periodic scan or on a full cache |
 | `gateway.cluster.<id>.connection.security.protocol` | `plaintext` | `plaintext` or `sasl` |
 | `gateway.cluster.<id>.connection.service.account` / `...service.secret` | — | SASL/PLAIN service credentials |
 | `gateway.metrics.exporter.prometheus.listen` | `127.0.0.1:9095` | Prometheus bind address. The container image sets `0.0.0.0:9095` |
 | `gateway.shutdown.drain-timeout` | `30s` | Graceful-shutdown drain budget for in-flight requests |
+
+In `user` mode, write buffers grow on demand. Budget 64 MiB per connection
+used for writes, or 8 GiB per cluster per Gateway instance if all 128 cached
+connections write. Allow extra memory for draining connections and other
+Gateway operations.
 
 See
 [`conf/gateway.yaml`](https://github.com/apache/fluss/blob/main/fluss-gateway/conf/gateway.yaml)
@@ -225,11 +230,6 @@ accepts requests with no credentials or one well-formed Basic header.
 Forwarding a Bearer token, malformed credentials or multiple
 `Authorization` headers now results in HTTP 401.
 
-For `password` mode, replace `gateway.security.users` with
-`gateway.security.password.credentials` or set
-`FLUSS_GATEWAY__SECURITY__PASSWORD__CREDENTIALS` instead of
-`FLUSS_GATEWAY__SECURITY__USERS`. The Gateway rejects both old names at startup.
-
 Remove the previously reserved `gateway.security.tokens` and
 `gateway.security.trusted-header.name` settings before upgrading. The Gateway
 rejects these keys at startup. If you selected `token` or `trusted-header`,
@@ -261,6 +261,12 @@ over errors such as an unknown cluster or an unsupported media type.
 Each admitted request holds one slot through upload and processing until
 completion, cancellation or timeout. Slow DDL uploads compete with metadata
 reads, while writes use their own slots.
+
+Each instance limits concurrent bcrypt checks to the number of available
+CPUs, with a minimum of two. Up to `gateway.rest.write.max-concurrent-requests`
+additional requests can wait before the Gateway returns HTTP 429. Waiting
+counts toward the request timeout without consuming a write slot.
+Cache hits bypass this limit.
 
 - Any L4 or L7 load balancer works; no session affinity is required.
 - Scale by adding instances; admission limits such as

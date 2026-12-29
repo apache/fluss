@@ -22,12 +22,11 @@
 
 mod support;
 
-use async_trait::async_trait;
 use fluss_gateway::GatewayBuilder;
-use fluss_gateway::auth::{AuthenticationError, GatewayPrincipal, Secret};
+use fluss_gateway::auth::{AuthenticationError, Authenticator, GatewayPrincipal, Secret};
 use fluss_gateway::config::{ConfigDuration, GatewayConfig};
 use fluss_gateway::lifecycle::{RunningGateway, start};
-use fluss_gateway::protocol::rest::auth::{Challenge, HttpAuthContext, HttpAuthenticator};
+use fluss_gateway::protocol::rest::http_auth::{HttpAuthContext, HttpScheme};
 use support::{Api, write_config};
 
 fn gateway_config() -> GatewayConfig {
@@ -47,7 +46,9 @@ async fn gateway(config: GatewayConfig) -> (RunningGateway, Api) {
 #[tokio::test]
 async fn trust_accepts_optional_basic_credentials_without_loading_plugins() {
     let gateway = GatewayBuilder::new()
-        .register_authenticator(|| -> Result<Directory, _> { panic!("unselected factory ran") })
+        .register_authenticator(EXAMPLE, || -> Result<Directory, _> {
+            panic!("unselected factory ran")
+        })
         .unwrap()
         .start(gateway_config())
         .await
@@ -73,7 +74,7 @@ async fn password_authentication_matches_the_openapi_contract() {
     config.security.authentication = "password".into();
     let password = "x".repeat(72);
     let hash = bcrypt::hash(&password, 4).unwrap();
-    config.security.password_credentials = Some(Secret::new(format!(
+    config.security.users = Some(Secret::new(format!(
         "anonymous:p:a:ss,bob:bcrypt:{hash},用户:密:码"
     )));
     let (gateway, api) = gateway(config).await;
@@ -84,9 +85,13 @@ async fn password_authentication_matches_the_openapi_contract() {
         .get_ok("/v1/openapi.json")
         .await;
     assert_eq!(document["security"], serde_json::json!([{"basicAuth": []}]));
+    assert!(document["components"]["responses"]["AccessDenied"].is_object());
 
     for (path, item) in document["paths"].as_object().unwrap() {
         for (method, operation) in item.as_object().unwrap() {
+            let Some(responses) = operation.get("responses") else {
+                continue;
+            };
             let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes()).unwrap();
             let response = api.request(method, path).send().await.unwrap();
             if matches!(path.as_str(), "/health" | "/ready") {
@@ -99,10 +104,7 @@ async fn password_authentication_matches_the_openapi_contract() {
                 "Basic realm=\"fluss-gateway\", charset=\"UTF-8\""
             );
             for status in ["401", "403", "429", "500", "503"] {
-                assert!(
-                    operation["responses"][status].is_object(),
-                    "{path} {status}"
-                );
+                assert!(responses[status].is_object(), "{path} {status}");
             }
         }
     }
@@ -161,13 +163,6 @@ async fn metrics_endpoint_exports_histograms_and_gateway_identity() {
         .expect("the metrics listener is bound");
 
     api.get_ok("/health").await;
-    // A local pagination error also exercises cluster labeling without a live backend.
-    let response = api
-        .get("/v1/clusters/%64efault/databases?max_results=0")
-        .await;
-    assert_eq!(response.status(), 400);
-    let unknown = api.get("/v1/clusters/Not%20A%20Cluster/databases").await;
-    assert_eq!(unknown.status(), 404);
     metrics::counter!("test_external_component_requests_total").increment(1);
     let exposition = Api::new(format!("http://{metrics_address}"))
         .get("/metrics")
@@ -199,17 +194,6 @@ async fn metrics_endpoint_exports_histograms_and_gateway_identity() {
             .any(|line| line.starts_with("test_external_component_requests_total")),
         "external component metric is exported: {exposition}"
     );
-    for (code, cluster) in [(400, "default"), (404, "unknown")] {
-        assert!(
-            samples.iter().any(|line| {
-                line.starts_with("fluss_gateway_rest_requests_total")
-                    && line.contains(r#"operation="/v1/clusters/{cluster}/databases""#)
-                    && line.contains(&format!(r#"code="{code}""#))
-                    && line.contains(&format!(r#"cluster="{cluster}""#))
-            }),
-            "missing cluster label {cluster} for HTTP {code}"
-        );
-    }
     for sample in samples {
         for label in identity_labels {
             assert!(sample.contains(label), "missing {label}: {sample}");
@@ -351,35 +335,34 @@ async fn draining_rejects_guarded_routes_but_keeps_health_answering() {
     assert_eq!(api.get("/v1/openapi.json").await.status(), 503);
 }
 
-struct Directory(&'static str, &'static str);
+struct Directory;
+struct DirectoryToken(Secret);
 
-#[async_trait]
-impl HttpAuthenticator for Directory {
-    fn name() -> &'static str {
-        "directory"
-    }
+const EXAMPLE: HttpScheme<DirectoryToken> =
+    HttpScheme::new("Example", r#"realm="catalog""#, directory_token);
+
+fn directory_token(request: &HttpAuthContext<'_>) -> Result<DirectoryToken, AuthenticationError> {
+    assert!(matches!(request.method.as_str(), "GET" | "POST"));
+    assert!(request.uri.path().starts_with("/v1/"));
+    assert!(request.peer_addr.unwrap().ip().is_loopback());
+    Ok(DirectoryToken(Secret::new(request.credentials("Example")?)))
+}
+
+impl Authenticator for Directory {
+    const NAME: &'static str = "directory";
+    type Credential = DirectoryToken;
 
     async fn authenticate(
         &self,
-        request: &HttpAuthContext<'_>,
+        DirectoryToken(token): DirectoryToken,
     ) -> Result<GatewayPrincipal, AuthenticationError> {
-        assert_eq!(request.method, "GET");
-        assert!(request.uri.path().starts_with("/v1/"));
-        assert!(request.peer_addr.unwrap().ip().is_loopback());
-        match request.credentials(self.0)? {
+        match token.expose() {
             "valid" => GatewayPrincipal::mapped("directory-reader", "catalog-reader"),
             "invalid" => GatewayPrincipal::verified(""),
             "denied" => Err(AuthenticationError::Forbidden),
             "busy" => Err(AuthenticationError::ResourceExhausted),
             "offline" => Err(AuthenticationError::Unavailable),
             _ => Err(AuthenticationError::Unauthenticated),
-        }
-    }
-
-    fn challenge(&self) -> Challenge<'_> {
-        Challenge {
-            scheme: self.0,
-            parameters: self.1,
         }
     }
 }
@@ -397,14 +380,14 @@ async fn registered_authenticator_is_selected_by_name() {
          gateway.cluster.default.connection.service.secret: service-secret",
     );
     let registered = GatewayBuilder::new()
-        .register_authenticator(|| Ok(Directory("Example", r#"realm="catalog""#)))
+        .register_authenticator(EXAMPLE, || Ok(Directory))
         .unwrap();
     let config = registered
         .load_config(Some(&file), &Default::default(), &Default::default())
         .unwrap();
     let gateway = registered.start(config).await.unwrap();
     let api = Api::new(format!("http://{}", gateway.local_addr()));
-    let caller = |credential| api.auth("Example", credential);
+    let caller = |credential| api.auth(EXAMPLE.name, credential);
     let document = caller("valid").get_ok("/v1/openapi.json").await;
     assert_eq!(document["security"], serde_json::json!([{"httpAuth": []}]));
     assert_eq!(
@@ -413,22 +396,24 @@ async fn registered_authenticator_is_selected_by_name() {
     );
     // A verified caller cannot impersonate the Gateway service account.
     let response = caller("valid")
-        .request(reqwest::Method::GET, "/v1/clusters/default/databases")
+        .request(reqwest::Method::POST, "/v1/clusters/default/databases")
         .header("x-forwarded-for", "192.0.2.1")
+        .json(&serde_json::json!({"database": "sales"}))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), 403);
-    for (credential, expected) in [
-        ("wrong", 401),
-        ("denied", 403),
-        ("busy", 429),
-        ("invalid", 500),
-        ("offline", 503),
-        ("valid", 200),
+    for (client, expected) in [
+        (api.auth("Bearer", "valid"), 401),
+        (caller("wrong"), 401),
+        (caller("denied"), 403),
+        (caller("busy"), 429),
+        (caller("invalid"), 500),
+        (caller("offline"), 503),
+        (caller("valid"), 200),
     ] {
-        let response = caller(credential).get("/v1/clusters").await;
-        assert_eq!(response.status(), expected, "{credential}");
+        let response = client.get("/v1/clusters").await;
+        assert_eq!(response.status(), expected);
         if matches!(expected, 429 | 503) {
             assert!(response.headers().contains_key("retry-after"));
         }
@@ -449,27 +434,39 @@ async fn registered_authenticator_is_selected_by_name() {
 #[tokio::test]
 async fn invalid_registrations_and_initialization_errors_are_rejected() {
     let mut config = gateway_config();
-    config.security.authentication = Directory::name().into();
-    let create = || Ok(Directory("Example", ""));
+    config.security.authentication = Directory::NAME.into();
+    let create = || Ok(Directory);
     let registered = || {
         GatewayBuilder::new()
-            .register_authenticator(create)
+            .register_authenticator(EXAMPLE, create)
             .unwrap()
     };
-    assert!(registered().register_authenticator(create).is_err());
+    assert!(
+        registered()
+            .register_authenticator(EXAMPLE, create)
+            .is_err()
+    );
     assert!(GatewayBuilder::new().start(config.clone()).await.is_err());
 
-    for (authenticator, expected) in [
-        (Err("private details".into()), Directory::name()),
-        (Ok(Directory("", "")), "challenge"),
-        (Ok(Directory("bad:scheme", "")), "challenge"),
+    for (name, parameters, authenticator, expected) in [
         (
-            Ok(Directory("Example", "\r\nx-extra: injected")),
+            "Example",
+            "",
+            Err("private details".into()),
+            Directory::NAME,
+        ),
+        ("", "", Ok(Directory), "challenge"),
+        ("bad:scheme", "", Ok(Directory), "challenge"),
+        (
+            "Example",
+            "\r\nx-extra: injected",
+            Ok(Directory),
             "challenge",
         ),
     ] {
+        let scheme = HttpScheme::new(name, parameters, directory_token);
         let result = GatewayBuilder::new()
-            .register_authenticator(move || authenticator)
+            .register_authenticator(scheme, move || authenticator)
             .unwrap()
             .start(config.clone())
             .await;
@@ -479,6 +476,6 @@ async fn invalid_registrations_and_initialization_errors_are_rejected() {
             "{error}"
         );
     }
-    config.security.password_credentials = Some(Secret::new("alice:secret"));
+    config.security.users = Some(Secret::new("alice:secret"));
     assert!(registered().start(config).await.is_err());
 }

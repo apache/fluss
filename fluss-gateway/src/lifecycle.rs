@@ -25,6 +25,7 @@
 //! no request-spanning state, there is nothing to hand over, flush, or migrate: a terminated instance leaves
 //! no work that another instance would have to pick up.
 
+use crate::auth::Authenticator;
 use crate::backend::client::NativeFlussBackend;
 use crate::config::{
     self, CliOverrides, ConfigError, GatewayConfig, PASSWORD_MODE, ResolvedAuthentication,
@@ -33,7 +34,7 @@ use crate::config::{
 use crate::error::{GatewayError, panic_message};
 use crate::observability;
 use crate::protocol::rest;
-use crate::protocol::rest::auth::{HttpAuthState, HttpAuthenticator};
+use crate::protocol::rest::http_auth::{self, HttpAuthState, HttpScheme};
 use axum::Router;
 use axum::extract::ConnectInfo;
 use axum::http::{HeaderValue, StatusCode, header};
@@ -269,8 +270,7 @@ impl RunningGateway {
     }
 }
 
-type HttpAuthenticatorFactory =
-    Box<dyn FnOnce() -> Result<Box<dyn HttpAuthenticator>, RunError> + Send>;
+type HttpAuthenticatorFactory = Box<dyn FnOnce() -> Result<HttpAuthState, ConfigError> + Send>;
 
 /// Configures the HTTP authenticators available at Gateway startup.
 #[derive(Default)]
@@ -284,17 +284,23 @@ impl GatewayBuilder {
         Self::default()
     }
 
-    /// Registers a factory under [`HttpAuthenticator::name`].
+    /// Registers a factory under [`Authenticator::NAME`] with its HTTP credential scheme.
     /// Only the selected factory runs, once before the listeners bind.
-    pub fn register_authenticator<A, F>(mut self, create: F) -> Result<Self, ConfigError>
-    where
-        A: HttpAuthenticator + 'static,
-        F: FnOnce() -> Result<A, RunError> + Send + 'static,
-    {
-        let name = A::name();
+    pub fn register_authenticator<A: Authenticator + 'static>(
+        mut self,
+        scheme: HttpScheme<A::Credential>,
+        create: impl FnOnce() -> Result<A, RunError> + Send + 'static,
+    ) -> Result<Self, ConfigError> {
+        let name = A::NAME;
         self.validate_authenticator_name(name)?;
-        self.authenticators
-            .insert(name, Box::new(move || Ok(Box::new(create()?))));
+        let factory = move || {
+            // Plugin errors can contain private configuration.
+            let authenticator = create().map_err(|_| {
+                ConfigError::invalid(format!("could not initialize authenticator {name:?}"))
+            })?;
+            scheme.bind(authenticator)
+        };
+        self.authenticators.insert(name, Box::new(factory));
         Ok(self)
     }
 
@@ -319,25 +325,26 @@ impl GatewayBuilder {
         cli: &CliOverrides,
     ) -> Result<GatewayConfig, ConfigError> {
         let config = config::read(path, env, cli)?;
-        config.validate_with(|name| self.authenticators.get(name))?;
+        config.validate_with(
+            self.authenticators
+                .contains_key(config.security.authentication.as_str()),
+        )?;
         Ok(config)
     }
 
     /// Starts a Gateway with the selected authenticator shared across requests.
     pub async fn start(mut self, config: GatewayConfig) -> Result<RunningGateway, RunError> {
-        let mode = config.validate_with(|name| self.authenticators.remove(name))?;
-        let authenticator: Option<Box<dyn HttpAuthenticator>> = match mode {
-            ResolvedAuthentication::Trust => None,
-            ResolvedAuthentication::Password(authenticator) => Some(Box::new(authenticator)),
-            ResolvedAuthentication::Registered(create) => Some(create().map_err(|_| {
-                // Authenticator errors can contain private configuration.
-                ConfigError::invalid(format!(
-                    "could not initialize authenticator {:?}",
-                    config.security.authentication
-                ))
-            })?),
-        };
-        start_internal(config, HttpAuthState::new(authenticator)?).await
+        let factory = self
+            .authenticators
+            .remove(config.security.authentication.as_str());
+        let authentication = match config.validate_with(factory.is_some())? {
+            ResolvedAuthentication::Trust => HttpAuthState::trust(),
+            ResolvedAuthentication::Password(authenticator) => {
+                http_auth::basic().bind(authenticator)
+            }
+            ResolvedAuthentication::Registered => factory.expect("validated registration")(),
+        }?;
+        start_internal(config, authentication).await
     }
 
     /// Runs the shared CLI until shutdown. Configuration errors exit with 2 and runtime failures with 1.

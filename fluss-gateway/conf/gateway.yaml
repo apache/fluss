@@ -84,14 +84,15 @@ gateway.cluster.default.connection.identity-mode: service
 
 # Each cluster counts cached connections and pending dials. At capacity, a new
 # user can take an idle connection's slot while the old connection drains.
-gateway.cluster.default.connection.max: 512
+# Allow 64 MiB of write buffer memory per connection used for writes.
+gateway.cluster.default.connection.max: 128
 gateway.cluster.default.connection.idle-timeout: 10m
 
 #==============================================================================
 # HTTP Caller Authentication
 #==============================================================================
 
-# Use trust (anonymous access), password (HTTP Basic), or a registered HTTP
+# Use trust (anonymous access), password (HTTP Basic), or a registered
 # authenticator. In trust mode, omit Authorization or send one valid Basic
 # header. The username is unverified. Other schemes return HTTP 401.
 # Protect credentials with TLS at the ingress and secure the hop to the Gateway.
@@ -99,8 +100,8 @@ gateway.security.authentication: trust
 
 # Only for password mode. Use comma-separated username:bcrypt:<hash> or
 # username:password entries. Prefer setting credentials through
-# FLUSS_GATEWAY__SECURITY__PASSWORD__CREDENTIALS.
-# gateway.security.password.credentials: "alice:bcrypt:<hash>"
+# FLUSS_GATEWAY__SECURITY__USERS.
+# gateway.security.users: "alice:bcrypt:<hash>"
 
 #==============================================================================
 # Request Admission
