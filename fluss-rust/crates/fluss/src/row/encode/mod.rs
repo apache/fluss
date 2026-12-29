@@ -184,3 +184,116 @@ impl RowEncoderFactory {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::metadata::{DataField, DataTypes};
+    use crate::row::compacted::CompactedRow;
+    use crate::row::datum::append_decimal_to_builder;
+    use crate::row::{DataGetters, Decimal, GenericRow};
+    use arrow::array::Decimal128Builder;
+
+    /// `(unscaled value, scale)` pairs that aren't in the scale of the column below.
+    const VALUES: [(i64, u32); 6] = [
+        (125, 1),
+        (-125, 1),
+        (7, 0),
+        (0, 0),
+        (12_345, 3),
+        (-12_345, 3),
+    ];
+
+    fn decimal(unscaled: i64, scale: u32) -> Decimal {
+        Decimal::from_unscaled_long(unscaled, 18, scale).unwrap()
+    }
+
+    /// What a log table stores for `value` in a `DECIMAL(precision, scale)` column.
+    fn stored_in_log_table(value: &Decimal, precision: u32, scale: u32) -> Result<i128> {
+        let mut builder = Decimal128Builder::new();
+        append_decimal_to_builder(value, precision, scale as i64, &mut builder)?;
+        Ok(builder.finish().value(0))
+    }
+
+    #[test]
+    fn compacted_row_stores_decimals_like_a_log_table() {
+        for (precision, scale) in [(10, 2), (25, 2), (38, 10)] {
+            let nested = DataTypes::row(vec![DataField::new(
+                "d",
+                DataTypes::decimal(precision, scale),
+                None,
+            )]);
+            let row_type = RowType::with_data_types(vec![
+                DataTypes::decimal(precision, scale),
+                nested,
+                DataTypes::decimal(precision, scale),
+            ]);
+            let mut encoder = CompactedRowEncoder::new(row_type.clone()).unwrap();
+            let mut encode = |value: &Decimal| {
+                let value = Datum::Decimal(value.clone());
+                encoder.start_new_row()?;
+                encoder.encode_field(0, value.clone())?;
+                encoder
+                    .encode_field(1, Datum::Row(Box::new(GenericRow::from_data(vec![value]))))?;
+                encoder.encode_field(2, Datum::Null)?;
+                encoder.finish_row()
+            };
+
+            for (unscaled, value_scale) in VALUES {
+                let value = decimal(unscaled, value_scale);
+                let expected = stored_in_log_table(&value, precision, scale).unwrap();
+                let bytes = encode(&value).unwrap();
+                let row = CompactedRow::from_bytes(&row_type, &bytes);
+                let (p, s) = (precision as usize, scale as usize);
+                let nested = row.get_row(1).unwrap();
+                for stored in [row.get_decimal(0, p, s), nested.get_decimal(0, p, s)] {
+                    let stored = stored.unwrap().to_unscaled_long().unwrap();
+                    assert_eq!(stored as i128, expected, "{value}");
+                }
+                assert!(row.is_null_at(2).unwrap());
+            }
+
+            if precision == 10 {
+                let too_long = decimal(1_234_567_890_125, 1);
+                assert!(stored_in_log_table(&too_long, precision, scale).is_err());
+                let error = encode(&too_long).unwrap_err().to_string();
+                assert!(error.contains("precision overflow"), "{error}");
+            }
+        }
+    }
+
+    #[test]
+    fn decimal_keys_do_not_depend_on_the_scale_of_the_value() {
+        for precision in [10, 25] {
+            let row_type = RowType::with_data_types_and_field_names(
+                vec![DataTypes::decimal(precision, 2)],
+                vec!["k"],
+            );
+            let keys = ["k".to_string()];
+            let encoders: [Box<dyn KeyEncoder>; 3] = [
+                Box::new(CompactedKeyEncoder::create_key_encoder(&row_type, &keys).unwrap()),
+                Box::new(PaimonKeyEncoder::new(&row_type, &keys).unwrap()),
+                Box::new(IcebergKeyEncoder::new(&row_type, &keys).unwrap()),
+            ];
+            for mut encoder in encoders {
+                let mut encode = |value: Decimal| {
+                    let row = GenericRow::from_data(vec![Datum::Decimal(value)]);
+                    encoder.encode_key(&row)
+                };
+                for (unscaled, value_scale) in VALUES {
+                    let value = decimal(unscaled, value_scale);
+                    let stored = stored_in_log_table(&value, precision, 2).unwrap();
+                    let in_column_scale = decimal(stored as i64, 2);
+                    assert_eq!(
+                        encode(value).unwrap(),
+                        encode(in_column_scale).unwrap(),
+                        "{unscaled} scale {value_scale}"
+                    );
+                }
+                if precision == 10 {
+                    assert!(encode(decimal(1_234_567_890_125, 1)).is_err());
+                }
+            }
+        }
+    }
+}

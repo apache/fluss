@@ -1516,7 +1516,9 @@ fn python_value_to_datum(value: &Bound<PyAny>, data_type: &DataType) -> PyResult
                         Datum::Blob(v) => writer.write_binary_bytes(i, v.as_ref()),
                         Datum::Decimal(v) => {
                             if let DataType::Decimal(dt) = element_type {
-                                writer.write_decimal(i, &v, dt.precision());
+                                writer
+                                    .write_decimal(i, &v, dt.precision())
+                                    .map_err(|e| FlussError::from_core_error(&e))?;
                             }
                         }
                         Datum::Date(v) => writer.write_date(i, v),

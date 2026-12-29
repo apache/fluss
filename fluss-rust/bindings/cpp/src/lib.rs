@@ -4873,8 +4873,9 @@ impl ArrayWriterInner {
         let bd = bigdecimal::BigDecimal::from_str(val).map_err(|e| e.to_string())?;
         let decimal = fcore::row::Decimal::from_big_decimal(bd, precision, scale)
             .map_err(|e| e.to_string())?;
-        self.writer_mut()?.write_decimal(idx, &decimal, precision);
-        Ok(())
+        self.writer_mut()?
+            .write_decimal(idx, &decimal, precision)
+            .map_err(|e| e.to_string())
     }
 
     fn aw_set_array(&mut self, idx: usize, nested: &mut ArrayWriterInner) -> Result<(), String> {

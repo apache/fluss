@@ -260,8 +260,10 @@ impl InnerValueWriter {
             (InnerValueWriter::Double, Datum::Float64(v)) => {
                 writer.write_double(v.into_inner());
             }
-            (InnerValueWriter::Decimal(p, _s), Datum::Decimal(v)) => {
-                writer.write_decimal(v, *p);
+            (InnerValueWriter::Decimal(p, s), Datum::Decimal(v)) => {
+                // The scale isn't stored, readers take it from the column type.
+                let v = v.rescale(*p, *s)?;
+                writer.write_decimal(&v, *p);
             }
             (InnerValueWriter::Date, Datum::Date(d)) => {
                 writer.write_int(d.get_inner());

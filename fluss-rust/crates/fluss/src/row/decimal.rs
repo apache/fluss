@@ -19,6 +19,7 @@ use crate::error::{Error, Result};
 use bigdecimal::num_bigint::BigInt;
 use bigdecimal::num_traits::Zero;
 use bigdecimal::{BigDecimal, RoundingMode};
+use std::borrow::Cow;
 use std::fmt;
 
 #[cfg(test)]
@@ -158,6 +159,18 @@ impl Decimal {
             long_val,
             decimal_val: Some(scaled),
         })
+    }
+
+    /// Returns this value with the given precision and scale, as [`from_big_decimal`]
+    /// does: extra fraction digits are rounded HALF_UP, and a value with too many
+    /// digits is an error. Borrows `self` if there is nothing to change.
+    ///
+    /// [`from_big_decimal`]: Self::from_big_decimal
+    pub(crate) fn rescale(&self, precision: u32, scale: u32) -> Result<Cow<'_, Self>> {
+        if self.scale == scale && self.precision <= precision {
+            return Ok(Cow::Borrowed(self));
+        }
+        Self::from_big_decimal(self.to_big_decimal(), precision, scale).map(Cow::Owned)
     }
 
     /// Creates an instance of Decimal from an unscaled long value with the given precision and scale.
@@ -342,6 +355,47 @@ mod tests {
         let bd = BigDecimal::new(BigInt::from(12345), 3); // 12.345
         let rounded = Decimal::from_big_decimal(bd, 10, 2).unwrap();
         assert_eq!(rounded.to_unscaled_long().unwrap(), 1235); // 12.35
+    }
+
+    #[test]
+    fn test_rescale() {
+        let decimal = |s: &str, precision, scale| {
+            Decimal::from_big_decimal(BigDecimal::from_str(s).unwrap(), precision, scale).unwrap()
+        };
+
+        // Nothing to change: no copy, whatever the column's precision.
+        let value = decimal("12.50", 4, 2);
+        for precision in [4, 10, 38] {
+            assert!(matches!(
+                value.rescale(precision, 2).unwrap(),
+                Cow::Borrowed(_)
+            ));
+        }
+
+        // (value, its scale, target precision, target scale, expected unscaled value)
+        for (value, from, precision, scale, expected) in [
+            ("12.5", 1, 10, 2, 1_250),
+            ("-12.5", 1, 10, 2, -1_250),
+            ("12.5", 1, 38, 10, 125_000_000_000),
+            ("0", 0, 4, 2, 0),
+            // Lost digits are rounded HALF_UP, away from zero.
+            ("12.344", 3, 10, 2, 1_234),
+            ("12.345", 3, 10, 2, 1_235),
+            ("-12.345", 3, 10, 2, -1_235),
+            ("0.004", 3, 10, 2, 0),
+            ("0.5", 1, 1, 0, 1),
+        ] {
+            let value = decimal(value, 20, from);
+            let rescaled = value.rescale(precision, scale).unwrap();
+            assert_eq!(rescaled.to_unscaled_long().unwrap(), expected, "{value}");
+            assert_eq!((rescaled.precision(), rescaled.scale()), (precision, scale));
+        }
+
+        assert!(decimal("123456789012.5", 13, 1).rescale(10, 2).is_err());
+        // Same scale, too many digits.
+        assert!(decimal("123.45", 5, 2).rescale(4, 2).is_err());
+        // Rounding adds a digit.
+        assert!(decimal("99.995", 5, 3).rescale(4, 2).is_err());
     }
 
     /// Test serialization round-trip (unscaled bytes)
