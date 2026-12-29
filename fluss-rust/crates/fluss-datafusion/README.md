@@ -41,6 +41,8 @@ ctx.sql("SELECT region, count(*) FROM fluss.shop.orders GROUP BY region")
 
 A query reads up to the latest offsets at the time it is planned. A table that a query references twice is planned twice, so the two scans can end at different offsets.
 
+A view belongs to the table it was created on. If the table is dropped and recreated, run `CREATE OR REPLACE VIEW`.
+
 `INSERT INTO` returns after the servers have acknowledged all rows. It isn't atomic: if it fails, the rows written so far stay in the table.
 
 ## Pushdown

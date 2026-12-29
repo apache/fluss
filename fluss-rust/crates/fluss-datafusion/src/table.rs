@@ -115,10 +115,8 @@ impl TableProvider for FlussTableProvider {
             }
         }
         let plan = scan.plan().await.map_err(external)?;
-        if !schema.equivalent_names_and_types(&plan.schema()) {
-            return plan_err!(
-                "The columns of {table_path} have changed, create the query or view again"
-            );
+        if plan.read_context().table_id() != self.table_info.table_id {
+            return plan_err!("{table_path} was recreated, create the query or view again");
         }
         Ok(Arc::new(FlussScanExec::new(
             table_path.clone(),

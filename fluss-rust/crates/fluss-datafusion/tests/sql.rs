@@ -328,41 +328,30 @@ async fn a_failed_write_stops_the_insert() {
 #[tokio::test(flavor = "multi_thread")]
 async fn planned_statements_notice_a_recreated_table() {
     let (ctx, connection, _) = session().await;
-    let name = "test_df_recreated";
-    let recreate = async |id| {
-        let admin = connection.get_admin().unwrap();
-        let table_path = TablePath::new("fluss", name);
-        admin.drop_table(&table_path, true).await.unwrap();
-        let descriptor = TableDescriptor::builder()
-            .schema(Schema::builder().column("id", id).build().unwrap())
-            .build()
-            .unwrap();
-        create_table(&connection, name, descriptor).await;
-    };
-    recreate(DataTypes::int()).await;
-    let insert = "INSERT INTO fluss.fluss.test_df_recreated VALUES (1)";
+    create_log_table(&connection, "test_df_recreated").await;
+    let insert = "INSERT INTO fluss.fluss.test_df_recreated VALUES (1, 'eu', 1.0, NULL)";
     let planned = ctx.sql(insert).await.unwrap();
     let planned = planned.create_physical_plan().await.unwrap();
-    query(
-        &ctx,
-        "CREATE VIEW recreated AS SELECT id FROM fluss.fluss.test_df_recreated",
-    )
-    .await
-    .unwrap();
+    let create_view = "CREATE OR REPLACE VIEW recreated AS
+                       SELECT id FROM fluss.fluss.test_df_recreated";
+    query(&ctx, create_view).await.unwrap();
 
-    recreate(DataTypes::int()).await;
+    let admin = connection.get_admin().unwrap();
+    let table_path = TablePath::new("fluss", "test_df_recreated");
+    admin.drop_table(&table_path, false).await.unwrap();
+    create_log_table(&connection, "test_df_recreated").await;
+
     let error = collect(planned, ctx.task_ctx()).await.unwrap_err();
     assert!(error.to_string().contains("was recreated"), "{error}");
+    let error = query(&ctx, "SELECT * FROM recreated").await.unwrap_err();
+    assert!(error.to_string().contains("was recreated"), "{error}");
+
     query(&ctx, insert).await.unwrap();
-    // A view keeps working as long as its columns are the same.
+    query(&ctx, create_view).await.unwrap();
     assert_batches_eq!(
         ["+----+", "| id |", "+----+", "| 1  |", "+----+"],
         &query(&ctx, "SELECT * FROM recreated").await.unwrap()
     );
-
-    recreate(DataTypes::string()).await;
-    let error = query(&ctx, "SELECT * FROM recreated").await.unwrap_err();
-    assert!(error.to_string().contains("have changed"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
