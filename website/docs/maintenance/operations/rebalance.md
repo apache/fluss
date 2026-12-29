@@ -159,6 +159,8 @@ Only target-relevant assignment, leader, and ISR changes count as observed progr
 
 Both durations must be at least `1 ms` and fit in a signed 64-bit millisecond value; the task limit must be at least `1`. Invalid values prevent coordinator initialization. Timeouts are evaluated during periodic reconciliation, so the transition to `FAILED` can occur after the configured duration has elapsed.
 
+#### Rebalance Plan Storage and Upgrade Constraints
+
 New rebalance plans are stored in remote storage. During a rolling upgrade from a version that does not support this format, the deployment platform must block new rebalance requests until **all** Coordinators, including standbys, have been upgraded. Existing inline tasks remain in ZooKeeper and can still be recovered, canceled, or completed in their original format.
 
 A remote plan is written once; canceling or completing the rebalance only updates its ZooKeeper state. Do not roll back a Coordinator to a version that cannot read the remote format while ZooKeeper still references a remote plan, even for a completed task.

@@ -338,10 +338,9 @@ public final class RebalanceTaskStore {
 
     private void deleteFile(FsPath path) {
         try {
-            FileSystem fileSystem = path.getFileSystem();
-            if (fileSystem.exists(path)) {
-                fileSystem.delete(path, false);
-            }
+            path.getFileSystem().delete(path, false);
+        } catch (FileNotFoundException ignored) {
+            // The file was already removed.
         } catch (Exception e) {
             LOG.warn("Failed to delete rebalance task file {}.", path, e);
         }
@@ -380,7 +379,7 @@ public final class RebalanceTaskStore {
                         && fileName.endsWith(REBALANCE_TASK_FILE_SUFFIX)
                         && !fileName.equals(retainedFileName)
                         && taskStatus.getModificationTime() < cutoffMillis) {
-                    fileSystem.delete(taskStatus.getPath(), false);
+                    deleteFile(taskStatus.getPath());
                 }
             }
         } catch (Exception e) {

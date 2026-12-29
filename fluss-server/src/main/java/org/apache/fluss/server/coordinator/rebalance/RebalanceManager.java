@@ -384,6 +384,11 @@ public class RebalanceManager implements ServerReconfigurable {
             applyRecoveredRebalance(rebalanceTask);
             recoveryState = RecoveryState.COMPLETE;
         } catch (RuntimeException e) {
+            // Partially recovered attempts may still need timeout reconciliation.
+            hasActiveRebalance =
+                    !runningRebalanceTasks.isEmpty()
+                            || !timedOutRebalanceTasks.isEmpty()
+                            || finalizationPending;
             recoveryState = RecoveryState.FAILED;
             throw e;
         }

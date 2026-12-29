@@ -18,9 +18,11 @@
 package org.apache.fluss.server.coordinator.rebalance;
 
 import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
+import org.apache.fluss.cluster.rebalance.RebalanceStatus;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
+import org.apache.fluss.fs.TestFileSystem;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZkEpoch;
@@ -42,6 +44,7 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -96,7 +99,7 @@ class RebalanceTaskStoreTest {
     @AfterEach
     void afterEach() throws Exception {
         ZOOKEEPER.getCustomExtension().cleanupRoot();
-        FsPath rebalanceDir = new FsPath(zkClient.getDefaultRemoteDataDir(), "rebalance");
+        FsPath rebalanceDir = FlussPaths.remoteRebalanceDir(zkClient.getDefaultRemoteDataDir());
         if (rebalanceDir.getFileSystem().exists(rebalanceDir)) {
             rebalanceDir.getFileSystem().delete(rebalanceDir, true);
         }
@@ -276,6 +279,31 @@ class RebalanceTaskStoreTest {
     }
 
     @Test
+    void testCleanupContinuesAfterOrphanDeleteFailure(@TempDir Path tempDir) throws Exception {
+        String remoteDataDir = "test://" + tempDir.toAbsolutePath();
+        store = new RebalanceTaskStore(zkClient, remoteDataDir, cleanupExecutor, clock);
+        FsPath dir = FlussPaths.remoteRebalanceDir(remoteDataDir);
+        FileSystem fileSystem = dir.getFileSystem();
+        fileSystem.mkdirs(dir);
+        FsPath first = new FsPath(dir, "first.task");
+        FsPath second = new FsPath(dir, "second.task");
+        for (FsPath path : Arrays.asList(first, second)) {
+            try (FSDataOutputStream output =
+                    fileSystem.create(path, FileSystem.WriteMode.NO_OVERWRITE)) {
+                output.write(1);
+            }
+        }
+        advancePastRetention(second);
+        TestFileSystem.failNextDeleteUnder(dir);
+
+        store.cleanupOrphanFiles();
+
+        assertThat(fileSystem.listStatus(dir)).hasSize(1);
+        store.cleanupOrphanFiles();
+        assertThat(fileSystem.listStatus(dir)).isEmpty();
+    }
+
+    @Test
     void testCleanupRetainsRecentUnreferencedFile() throws Exception {
         FsPath recentFile =
                 FlussPaths.remoteRebalanceTaskPath(
@@ -322,9 +350,7 @@ class RebalanceTaskStoreTest {
         clock.advanceTime(expiredAtMs - clock.milliseconds(), TimeUnit.MILLISECONDS);
     }
 
-    private static RebalanceTask task(
-            String rebalanceId,
-            org.apache.fluss.cluster.rebalance.RebalanceStatus rebalanceStatus) {
+    private static RebalanceTask task(String rebalanceId, RebalanceStatus rebalanceStatus) {
         TableBucket tableBucket = new TableBucket(1L, 0);
         Map<TableBucket, RebalancePlanForBucket> plans = new LinkedHashMap<>();
         plans.put(

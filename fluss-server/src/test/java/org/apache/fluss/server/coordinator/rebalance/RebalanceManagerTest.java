@@ -1297,12 +1297,14 @@ public class RebalanceManagerTest {
         configureManager(new Configuration());
         rebalanceExecutor.failOriginCheck = true;
 
-        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.get(0);
+        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.remove(0);
         assertThatThrownBy(
                         () -> rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("origin check failed");
 
+        timeoutChecker.triggerPeriodicScheduledTasks();
+        assertThat(eventManager.events).isEmpty();
         assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
         assertThatThrownBy(rebalanceManager::checkRecoveryComplete)
                 .isInstanceOf(RebalanceFailureException.class)
@@ -1315,6 +1317,29 @@ public class RebalanceManagerTest {
                                         "too-early", plans(new TableBucket(2L, 0))))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("startup recovery");
+    }
+
+    @Test
+    void testRecoveryFailureKeepsTimeoutCheckForAdmittedBucket() throws Exception {
+        TableBucket bucket = new TableBucket(1L, 0);
+        zookeeperClient.registerRebalanceTask(
+                new RebalanceTask("failed-during-admission", REBALANCING, plans(bucket)));
+        configureManager(new Configuration());
+        rebalanceExecutor.originBuckets.add(bucket);
+        rebalanceExecutor.failExecution = true;
+
+        RecoverRebalanceEvent recoveryEvent = (RecoverRebalanceEvent) eventManager.events.remove(0);
+        assertThatThrownBy(
+                        () -> rebalanceManager.recoverRebalance(recoveryEvent.getRebalanceTask()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("execution failed");
+
+        clock.advanceTime(Duration.ofMillis(130_000));
+        timeoutChecker.triggerPeriodicScheduledTasks();
+        assertThat(eventManager.events).hasExactlyElementsOfTypes(CheckRebalanceTimeoutEvent.class);
+        rebalanceManager.checkTimeout();
+        assertThat(statuses(rebalanceManager)).containsEntry(bucket, TIMEOUT);
+        assertThat(rebalanceManager.isRecoveryComplete()).isFalse();
     }
 
     @Test
@@ -1444,6 +1469,7 @@ public class RebalanceManagerTest {
         private final Set<TableBucket> deletedBuckets = new HashSet<>();
         private final Set<TableBucket> synchronouslyCompletedBuckets = new HashSet<>();
         private boolean failOriginCheck;
+        private boolean failExecution;
 
         private TestingRebalanceExecutor(CoordinatorContext coordinatorContext) {
             this.coordinatorContext = coordinatorContext;
@@ -1457,6 +1483,9 @@ public class RebalanceManagerTest {
         @Override
         public ExecutionResult tryToExecuteRebalanceTask(RebalancePlanForBucket planForBucket) {
             executedPlans.add(planForBucket);
+            if (failExecution) {
+                throw new IllegalStateException("execution failed");
+            }
             return synchronouslyCompletedBuckets.contains(planForBucket.getTableBucket())
                     ? ExecutionResult.COMPLETED
                     : ExecutionResult.IN_PROGRESS;
