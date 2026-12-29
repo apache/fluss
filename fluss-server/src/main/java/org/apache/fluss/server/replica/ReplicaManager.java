@@ -857,6 +857,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 "Put records to local kv storage and wait generate cdc log in {} ms",
                 System.currentTimeMillis() - startTime);
 
+        // Register any delayed write before waking fetches waiting for the new cdc log.
         maybeAddDelayedWrite(
                 timeoutMs,
                 requiredAcks,
@@ -864,6 +865,7 @@ public class ReplicaManager implements ServerReconfigurable {
                 kvPutResult.f0,
                 kvPutResult.f1,
                 responseCallback);
+        completeDelayedFetches(kvPutResult.f0);
     }
 
     /** Puts records to historical partition leaders. */
@@ -916,6 +918,9 @@ public class ReplicaManager implements ServerReconfigurable {
                                                                     new ArrayList<>(results));
                                                         }
                                                     });
+                                            if (completedResult.succeeded()) {
+                                                completeDelayedFetch(putData.tableBucket());
+                                            }
                                         }));
     }
 
@@ -2399,21 +2404,21 @@ public class ReplicaManager implements ServerReconfigurable {
     }
 
     private void completeDelayedFetches(
-            Map<TableBucket, ? extends WriteResultForBucket> appendResults) {
-        appendResults.forEach(
-                (tableBucket, appendResult) -> {
-                    if (appendResult.succeeded()) {
-                        try {
-                            delayedFetchLogManager.checkAndComplete(
-                                    new DelayedTableBucketKey(tableBucket));
-                        } catch (Exception e) {
-                            LOG.error(
-                                    "Failed to complete delayed fetches for bucket {}.",
-                                    tableBucket,
-                                    e);
-                        }
+            Map<TableBucket, ? extends WriteResultForBucket> writeResults) {
+        writeResults.forEach(
+                (tableBucket, writeResult) -> {
+                    if (writeResult.succeeded()) {
+                        completeDelayedFetch(tableBucket);
                     }
                 });
+    }
+
+    private void completeDelayedFetch(TableBucket tableBucket) {
+        try {
+            delayedFetchLogManager.checkAndComplete(new DelayedTableBucketKey(tableBucket));
+        } catch (Exception e) {
+            LOG.error("Failed to complete delayed fetches for bucket {}.", tableBucket, e);
+        }
     }
 
     private void completeDelayedOperations(TableBucket tableBucket) {
