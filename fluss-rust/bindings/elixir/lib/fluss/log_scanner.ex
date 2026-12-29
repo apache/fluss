@@ -96,17 +96,20 @@ defmodule Fluss.LogScanner do
   @doc """
   `subscribe/3` for several buckets: `%{bucket => offset}`, e.g. from
   `Fluss.Admin.list_offsets/5`. Keys can also be `%Fluss.TableBucket{}`, so a saved
-  `next_offsets` can be passed as is.
+  `next_offsets` can be passed as is. Offsets of another table, such as one dropped and
+  recreated since, return an error.
   """
   @spec subscribe_buckets(t(), %{(non_neg_integer() | Fluss.TableBucket.t()) => integer()}) ::
           :ok | {:error, Fluss.Error.t()}
   def subscribe_buckets(scanner, bucket_offsets) do
-    bucket_offsets =
+    plain_offsets =
       validate_offsets_map!(bucket_offsets, "%{bucket => offset}", &validate_bucket_key!/1)
 
-    scanner
-    |> Native.log_scanner_subscribe_buckets(bucket_offsets)
-    |> Native.await_nif()
+    with :ok <- check_table_ids(scanner, bucket_offsets) do
+      scanner
+      |> Native.log_scanner_subscribe_buckets(plain_offsets)
+      |> Native.await_nif()
+    end
   end
 
   @doc """
@@ -132,16 +135,18 @@ defmodule Fluss.LogScanner do
           ({integer(), non_neg_integer()} | Fluss.TableBucket.t()) => integer()
         }) :: :ok | {:error, Fluss.Error.t()}
   def subscribe_partition_buckets(scanner, partition_bucket_offsets) do
-    partition_bucket_offsets =
+    plain_offsets =
       validate_offsets_map!(
         partition_bucket_offsets,
         "%{{partition_id, bucket} => offset}",
         &validate_partition_bucket_key!/1
       )
 
-    scanner
-    |> Native.log_scanner_subscribe_partition_buckets(partition_bucket_offsets)
-    |> Native.await_nif()
+    with :ok <- check_table_ids(scanner, partition_bucket_offsets) do
+      scanner
+      |> Native.log_scanner_subscribe_partition_buckets(plain_offsets)
+      |> Native.await_nif()
+    end
   end
 
   @spec unsubscribe(t(), non_neg_integer()) :: :ok | {:error, Fluss.Error.t()}
@@ -187,6 +192,11 @@ defmodule Fluss.LogScanner do
     do: validate_integer!(partition_id, @i64, "partition id")
 
   defp validate_offset!(offset), do: validate_integer!(offset, @i64, "offset")
+
+  defp check_table_ids(scanner, offsets) do
+    table_ids = for {%Fluss.TableBucket{table_id: id}, _offset} <- offsets, uniq: true, do: id
+    Native.log_scanner_check_table_ids(scanner, table_ids)
+  end
 
   # A %Fluss.TableBucket{} key (e.g. from next_offsets) becomes the plain key.
   defp validate_bucket_key!(%Fluss.TableBucket{bucket_id: bucket}), do: validate_bucket!(bucket)
