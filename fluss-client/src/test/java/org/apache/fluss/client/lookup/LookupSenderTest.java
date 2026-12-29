@@ -784,6 +784,29 @@ public class LookupSenderTest {
     }
 
     @Test
+    void testZeroBatchTimeoutSendsAndRetriesLookup() throws Exception {
+        teardown();
+        Configuration conf = lookupQueueConf();
+        conf.set(ConfigOptions.CLIENT_LOOKUP_BATCH_TIMEOUT, Duration.ZERO);
+        createLookupSender(new LookupQueue(conf), new ExponentialBackoff(10, 2, 100, 0.2));
+        // The first attempt fails, so that the lookup is also sent as a re-enqueued one.
+        AtomicInteger attemptCount = new AtomicInteger();
+        gateway.setLookupHandler(
+                request ->
+                        attemptCount.incrementAndGet() == 1
+                                ? createFailedResponse(request, new TimeoutException("timeout"))
+                                : createSuccessResponse(request, bytes("value")));
+        senderThread = new Thread(lookupSender);
+        senderThread.start();
+
+        LookupQuery query = new LookupQuery(DATA1_TABLE_PATH_PK, TABLE_BUCKET, bytes("key"));
+        lookupQueue.appendLookup(query);
+
+        assertThat(query.future().get(5, TimeUnit.SECONDS)).isEqualTo(bytes("value"));
+        assertThat(query.retries()).isEqualTo(1);
+    }
+
+    @Test
     void testLeaderlessBucketDoesNotUseUpRetries() throws Exception {
         int leaderlessPasses = MAX_RETRIES + 2;
         metadataUpdater.failLeaderLookups(TABLE_BUCKET, leaderlessPasses, null);

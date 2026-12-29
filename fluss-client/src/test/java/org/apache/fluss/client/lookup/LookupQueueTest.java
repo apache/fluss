@@ -22,14 +22,20 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
+import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.config.ConfigOptions.CLIENT_LOOKUP_BATCH_TIMEOUT;
 import static org.apache.fluss.config.ConfigOptions.CLIENT_LOOKUP_MAX_BATCH_SIZE;
 import static org.apache.fluss.config.ConfigOptions.CLIENT_LOOKUP_QUEUE_SIZE;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests for {@link LookupQueue}. */
@@ -155,6 +161,74 @@ class LookupQueueTest {
         assertThat(queue.getLookupQueue()).hasSize(2);
         assertThat(queue.getReEnqueuedLookupQueue()).hasSize(1);
         assertThat(queue.drainAll()).hasSize(3);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testZeroBatchTimeoutDrainsUpToMaxBatchSize(boolean reEnqueued) throws Exception {
+        LookupQueue queue = zeroBatchTimeoutQueue();
+        if (reEnqueued) {
+            for (int i = 0; i < 3; i++) {
+                queue.reEnqueue(
+                        new LookupQuery(
+                                DATA1_TABLE_PATH_PK, new TableBucket(1, 1), new byte[] {0}));
+            }
+        } else {
+            appendLookups(queue, 3);
+        }
+
+        assertThat(queue.drain()).hasSize(2);
+        assertThat(queue.hasUnDrained()).isTrue();
+        assertThat(queue.drain()).hasSize(1);
+        assertThat(queue.hasUnDrained()).isFalse();
+    }
+
+    @Test
+    void testZeroBatchTimeoutDrainWaitsForLookupWhenQueueIsEmpty() throws Exception {
+        LookupQueue queue = zeroBatchTimeoutQueue();
+        LookupQuery lookup =
+                new LookupQuery(DATA1_TABLE_PATH_PK, new TableBucket(1, 1), new byte[] {0});
+        // Drains in a loop like the sender, as a drain may stop waiting before the lookup arrives.
+        FutureTask<List<AbstractLookupQuery<?>>> drain =
+                new FutureTask<>(
+                        () -> {
+                            List<AbstractLookupQuery<?>> batch;
+                            do {
+                                batch = queue.drain();
+                            } while (batch.isEmpty() && !Thread.currentThread().isInterrupted());
+                            return batch;
+                        });
+        Thread drainThread = new Thread(drain);
+        drainThread.start();
+        try {
+            // The thread can wait only in drain(), so drain() blocks instead of returning at once.
+            waitUntil(
+                    () -> drainThread.getState() == Thread.State.TIMED_WAITING,
+                    Duration.ofSeconds(10),
+                    "drain to wait for a lookup");
+            queue.appendLookup(lookup);
+
+            drainThread.join(10_000);
+            assertThat(drainThread.isAlive()).isFalse();
+            assertThat(drain.get()).containsExactly(lookup);
+        } finally {
+            drainThread.interrupt();
+        }
+    }
+
+    @Test
+    void testZeroBatchTimeoutDrainReturnsWithoutLookup() throws Exception {
+        LookupQueue queue = zeroBatchTimeoutQueue();
+
+        // The wait for a lookup is bounded, so that the sender regains control.
+        assertThat(queue.drain()).isEmpty();
+    }
+
+    private static LookupQueue zeroBatchTimeoutQueue() {
+        Configuration conf = new Configuration();
+        conf.set(CLIENT_LOOKUP_MAX_BATCH_SIZE, 2);
+        conf.setString(CLIENT_LOOKUP_BATCH_TIMEOUT.key(), "0ms");
+        return new LookupQueue(conf);
     }
 
     private static void appendLookups(LookupQueue queue, int count) {

@@ -41,6 +41,11 @@ import java.util.concurrent.TimeUnit;
 @Internal
 class LookupQueue {
 
+    // How long drain() waits on an empty queue when the batch timeout is zero. The wait is bounded,
+    // as the sender also has to get to re-enqueued lookups and to lookups waiting for a leader.
+    private static final long IDLE_WAIT_NANOS =
+            ConfigOptions.CLIENT_LOOKUP_BATCH_TIMEOUT.defaultValue().toNanos();
+
     private volatile boolean closed;
     // buffering both the Lookup and PrefixLookup.
     // TODO This queue could be refactored into a memory-managed queue similar to
@@ -136,9 +141,6 @@ class LookupQueue {
         int count = 0;
         while (true) {
             long waitNanos = batchTimeoutNanos - (System.nanoTime() - startNanos);
-            if (waitNanos <= 0) {
-                break;
-            }
 
             long nextRetryDelayNanos = Long.MAX_VALUE;
             int reEnqueuedToCheck = reEnqueuedLookupQueue.size();
@@ -162,8 +164,13 @@ class LookupQueue {
             }
 
             long lookupWaitNanos = waitNanos;
+            if (batchTimeoutNanos == 0 && count == 0) {
+                // Without a batch timeout, an empty queue waits for a lookup, so that the sender
+                // does not spin.
+                lookupWaitNanos = IDLE_WAIT_NANOS;
+            }
             if (count == 0 && nextRetryDelayNanos != Long.MAX_VALUE) {
-                lookupWaitNanos = Math.min(waitNanos, Math.max(1L, nextRetryDelayNanos));
+                lookupWaitNanos = Math.min(lookupWaitNanos, Math.max(1L, nextRetryDelayNanos));
             }
             AbstractLookupQuery<?> lookup = lookupQueue.poll(lookupWaitNanos, TimeUnit.NANOSECONDS);
             if (lookup == null) {
@@ -173,7 +180,8 @@ class LookupQueue {
             count++;
             int transferred = lookupQueue.drainTo(lookupOperations, maxBatchSize - count);
             count += transferred;
-            if (count >= maxBatchSize) {
+            // The timeout ends the batch here, so that even a zero timeout reads the queues once.
+            if (count >= maxBatchSize || System.nanoTime() - startNanos >= batchTimeoutNanos) {
                 break;
             }
         }
