@@ -123,8 +123,11 @@ pub(super) fn finalize(
                     ("500", "Authentication failed internally"),
                     ("503", "Authenticator unavailable"),
                 ] {
-                    if responses.get(code).is_none() {
-                        responses[code] = json!({"description": description, "content": body});
+                    let response = &mut responses[code];
+                    if response.is_null() {
+                        *response = json!({"description": description, "content": body});
+                    } else if let Some(Value::String(existing)) = response.get_mut("description") {
+                        *existing = format!("- {existing}\n- {description}");
                     }
                 }
             }

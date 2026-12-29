@@ -230,6 +230,7 @@ mod tests {
             "alice",
             ":private",
             "alice:",
+            "alice:private,",
             "alice:private,alice:other",
             "alice :private",
             "a\nlice:private",

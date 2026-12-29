@@ -196,15 +196,17 @@ impl<C> HttpScheme<C> {
         self,
         authenticator: impl Authenticator<Credential = C> + 'static,
     ) -> Result<HttpAuthState, ConfigError> {
-        let mut state = self.build()?;
-        state.authenticator = Some(Box::new(HttpAdapter {
+        let adapter = HttpAdapter {
             extract: self.extract,
             authenticator,
-        }));
-        Ok(state)
+        };
+        self.build(Some(Box::new(adapter)))
     }
 
-    fn build(&self) -> Result<HttpAuthState, ConfigError> {
+    fn build(
+        &self,
+        authenticator: Option<Box<dyn HttpAuthenticator>>,
+    ) -> Result<HttpAuthState, ConfigError> {
         let scheme = self.name;
         let parameters = self.parameters;
         let invalid = || ConfigError::invalid("invalid HTTP authentication challenge");
@@ -220,7 +222,7 @@ impl<C> HttpScheme<C> {
         }
         .map_err(|_| invalid())?;
         Ok(HttpAuthState {
-            authenticator: None,
+            authenticator,
             challenge,
             scheme: name,
         })
@@ -229,7 +231,7 @@ impl<C> HttpScheme<C> {
 
 impl HttpAuthState {
     pub(crate) fn trust() -> Result<Self, ConfigError> {
-        basic().build()
+        basic().build(None)
     }
 
     pub(super) fn is_trust(&self) -> bool {

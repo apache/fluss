@@ -43,17 +43,22 @@ async fn gateway(config: GatewayConfig) -> (RunningGateway, Api) {
     (gateway, api)
 }
 
-#[tokio::test]
-async fn trust_accepts_optional_basic_credentials_without_loading_plugins() {
+async fn gateway_with_unselected_plugin(config: GatewayConfig) -> (RunningGateway, Api) {
     let gateway = GatewayBuilder::new()
         .register_authenticator(EXAMPLE, || -> Result<Directory, _> {
             panic!("unselected factory ran")
         })
         .unwrap()
-        .start(gateway_config())
+        .start(config)
         .await
         .unwrap();
     let api = Api::new(format!("http://{}", gateway.local_addr()));
+    (gateway, api)
+}
+
+#[tokio::test]
+async fn trust_accepts_optional_basic_credentials_without_loading_plugins() {
+    let (gateway, api) = gateway_with_unselected_plugin(gateway_config()).await;
     api.get_ok("/v1/clusters").await;
     api.basic_auth("alice", "ignored")
         .get_ok("/v1/clusters")
@@ -77,7 +82,7 @@ async fn password_authentication_matches_the_openapi_contract() {
     config.security.users = Some(Secret::new(format!(
         "anonymous:p:a:ss,bob:bcrypt:{hash},用户:密:码"
     )));
-    let (gateway, api) = gateway(config).await;
+    let (gateway, api) = gateway_with_unselected_plugin(config).await;
     let head = api.request(reqwest::Method::HEAD, "/v1/clusters");
     assert_eq!(head.send().await.unwrap().status(), 401);
     let document = api
@@ -393,6 +398,18 @@ async fn registered_authenticator_is_selected_by_name() {
         document["components"]["securitySchemes"]["httpAuth"]["scheme"],
         "example"
     );
+    let responses = &document["paths"]["/v1/clusters/{cluster}/databases"]["get"]["responses"];
+    for (status, original, auth) in [
+        ("429", "Metadata concurrency", "Authentication capacity"),
+        ("500", "Fluss backend", "Authentication failed internally"),
+        ("503", "Fluss is unavailable", "Authenticator unavailable"),
+    ] {
+        let description = responses[status]["description"].as_str().unwrap();
+        assert!(
+            description.contains(original) && description.contains(auth),
+            "{status} {description}"
+        );
+    }
     // A verified caller cannot impersonate the Gateway service account.
     let response = caller("valid")
         .request(reqwest::Method::POST, "/v1/clusters/default/databases")

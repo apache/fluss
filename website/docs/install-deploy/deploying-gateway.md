@@ -235,6 +235,11 @@ Remove the previously reserved `gateway.security.tokens` and
 rejects these keys at startup. If you selected `token` or `trusted-header`,
 configure a [supported authenticator](../gateway/index.md#security) instead.
 
+Remove `gateway.security.users` in `trust` mode or when using a custom
+authenticator. In `password` mode, remove empty entries and trailing commas.
+Place the `:` separator immediately after each username. The Gateway rejects
+invalid entries at startup.
+
 On `SIGTERM` (or Ctrl-C), the Gateway:
 
 1. flips `/ready` to failing so load balancers and orchestrators stop sending new
