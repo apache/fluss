@@ -54,11 +54,13 @@ impl GatewayTarget {
     }
 }
 
+type RefreshRound = OnceCell<Option<ServerNode>>;
+
 pub(super) struct RetryableGateway {
     target: GatewayTarget,
     metadata: Arc<Metadata>,
     client: Arc<RpcClient>,
-    refresh: ArcSwap<OnceCell<()>>,
+    refresh: ArcSwap<RefreshRound>,
 }
 
 impl RetryableGateway {
@@ -75,11 +77,33 @@ impl RetryableGateway {
         }
     }
 
-    fn select(&self) -> Result<ServerNode> {
+    fn select(
+        &self,
+        preferred: Option<&ServerNode>,
+        avoided: Option<&ServerNode>,
+    ) -> Result<ServerNode> {
         let cluster = self.metadata.get_cluster();
         let (server, missing) = match self.target {
+            // A recovered peer may still advertise stale addresses. Prefer the tablet that
+            // answered discovery only while its endpoint still matches this snapshot and
+            // differs from the failed address; otherwise avoid the failed address when possible.
             GatewayTarget::TabletServer => (
-                cluster.get_one_available_server(),
+                preferred
+                    .filter(|tablet| {
+                        cluster.get_tablet_server(tablet.id()) == Some(*tablet)
+                            && avoided.is_none_or(|failed| {
+                                (tablet.host(), tablet.port()) != (failed.host(), failed.port())
+                            })
+                    })
+                    .or_else(|| {
+                        avoided.and_then(|failed| {
+                            cluster.get_one_available_server_excluding_address(
+                                failed.host(),
+                                failed.port(),
+                            )
+                        })
+                    })
+                    .or_else(|| cluster.get_one_available_server()),
                 "No available tablet server for a read-only Admin request",
             ),
             GatewayTarget::Coordinator => (
@@ -130,27 +154,29 @@ impl RetryableGateway {
         // Capture the round before sending: even a late failure from the same batch can
         // reuse discovery already completed by a sibling.
         let round = self.refresh.load_full();
-        let (error, replay) = match self.select() {
-            Ok(server) => match send(server).await {
+        let (failed, error, replay) = match self.select(None, None) {
+            Ok(server) => match send(server.clone()).await {
                 Ok(response) => return Ok(response),
-                Err(failure) => failure,
+                Err((error, replay)) => (Some(server), error, replay),
             },
             // No destination was selected, so nothing has been sent, even for a mutation.
-            Err(e) => (e, true),
+            Err(e) => (None, e, true),
         };
         if !GatewayTarget::needs_refresh(&error) {
             return Err(error);
         }
-        round
+        let responding_tablet = round
             .get_or_init(|| async {
-                if let Err(e) = self.metadata.refresh_server_nodes(Some(self.target)).await {
-                    log::warn!("Failed to refresh {:?}: {e}", self.target);
-                }
+                let result = self.metadata.refresh_server_nodes(Some(self.target)).await;
                 self.refresh.store(Arc::new(OnceCell::new()));
+                result.unwrap_or_else(|e| {
+                    log::warn!("Failed to refresh {:?}: {e}", self.target);
+                    None
+                })
             })
             .await;
         // A concurrent update can install a usable endpoint even if this refresh failed.
-        if replay && let Ok(server) = self.select() {
+        if replay && let Ok(server) = self.select(responding_tablet.as_ref(), failed.as_ref()) {
             return send(server).await.map_err(|(e, _)| e);
         }
         Err(error)
