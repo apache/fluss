@@ -36,6 +36,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /** Serializes events for each offsets bucket on a fixed set of single-threaded FIFO queues. */
@@ -70,6 +71,24 @@ final class ConsumerGroupEventProcessor implements AutoCloseable {
     /** Only the event thread for this key may access the returned map. */
     Map<TableBucket, Bucket> buckets(TableBucket key) {
         return shard(key).buckets;
+    }
+
+    /** Enqueues an action on each shard without waiting for any shard to run it. */
+    void broadcast(Consumer<Collection<Bucket>> action) {
+        for (Shard shard : shards) {
+            try {
+                shard.executor.execute(
+                        () -> {
+                            try {
+                                action.accept(shard.buckets.values());
+                            } catch (Exception e) {
+                                LOG.error("Failed processing consumer group broadcast.", e);
+                            }
+                        });
+            } catch (RejectedExecutionException closed) {
+                // A notification already in progress can race with shutdown.
+            }
+        }
     }
 
     /** Takes a detached snapshot on each shard, in order with leadership and membership events. */

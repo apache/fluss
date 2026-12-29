@@ -47,6 +47,8 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 final class ConsumerGroup {
     final GroupId id;
     final Map<String, ConsumerGroupMember> members = new HashMap<>();
+    // Paths indexed by the owning bucket, including subscriptions with no current table ID.
+    Set<TablePath> subscriptions = Collections.emptySet();
     final Map<TableBucket, String> currentBucketOwner = new HashMap<>();
     // Targets cover all live assignments, including both sides of a cooperative handoff.
     // A dropped or unsubscribed bucket may still have an owner for its final commit only.
@@ -111,6 +113,7 @@ final class ConsumerGroup {
 
     void unload() {
         cancelMaintenance();
+        subscriptions = Collections.emptySet();
         members.values().forEach(ConsumerGroupMember::cancelTimers);
         metrics.addMembers(-members.size());
         transition(ConsumerGroupState.DEAD);
@@ -144,7 +147,7 @@ final class ConsumerGroup {
         computeTarget(assignor, snapshot, clock);
     }
 
-    /** Repairs missed layout changes or an unfinished assignment on a recovered group. */
+    /** Refreshes a changed layout or finishes an incomplete assignment on recovery. */
     boolean refreshTarget(
             ServerBucketAssignor assignor, ServerMetadataSnapshot snapshot, Clock clock) {
         if (!members.isEmpty() && !matchesTopology(snapshot)) {

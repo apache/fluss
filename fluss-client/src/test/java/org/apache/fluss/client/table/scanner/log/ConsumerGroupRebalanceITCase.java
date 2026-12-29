@@ -20,18 +20,24 @@ package org.apache.fluss.client.table.scanner.log;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
+import org.apache.fluss.client.admin.ConsumerGroupDescription;
 import org.apache.fluss.client.admin.MemberDescription;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.scanner.MultiTableRecord;
 import org.apache.fluss.client.table.writer.AppendWriter;
+import org.apache.fluss.client.table.writer.MultiTableWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.StaleMemberEpochException;
+import org.apache.fluss.metadata.ConsumerGroupState;
+import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryString;
@@ -58,6 +64,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
+import static org.apache.fluss.client.table.writer.MultiTableWriteRecord.forAppend;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -415,6 +422,179 @@ class ConsumerGroupRebalanceITCase {
     }
 
     @Test
+    void testUnsupportedNonPartitionedRescaleKeepsLiveAssignment() throws Exception {
+        TableBucket original = new TableBucket(createTable(source, 1), 0);
+        RecordingListener events = new RecordingListener();
+        List<Integer> ids = new ArrayList<>();
+        append(source, 0, 1);
+        try (Connection group = groupConnection(false);
+                Table table = group.getTable(source);
+                LogScanner scanner = table.newScan().createLogScanner()) {
+            scanner.consume(events);
+            readUntil(scanner, ids, 1);
+            ConsumerGroupDescription before = describe();
+            assertThatThrownBy(
+                            () ->
+                                    admin.alterTable(
+                                                    source,
+                                                    Collections.singletonList(
+                                                            TableChange.modifyBucketCount(3)),
+                                                    false)
+                                            .get())
+                    .rootCause()
+                    .isInstanceOf(InvalidAlterTableException.class)
+                    .hasMessageContaining("non-partitioned");
+            assertThat(admin.getTableInfo(source).get().getBucketCountEpoch())
+                    .isEqualTo(table.getTableInfo().getBucketCountEpoch());
+            append(source, 1, 2);
+            readUntil(scanner, ids, 2);
+            assertThat(ids).containsExactly(0, 1);
+            assertThat(describe()).isEqualTo(before);
+            assertThat(scanner.assignment()).containsExactly(original);
+            assertThat(events.assigned).containsExactly(Collections.singleton(original));
+            assertThat(events.revoked).isEmpty();
+        }
+    }
+
+    @Test
+    void testPartitionRescaleAndDrop() throws Exception {
+        TableBucket retained = createPartitionedTable(source);
+        RecordingListener events = new RecordingListener();
+        List<Integer> ids = new ArrayList<>();
+        append(source, 0, 1);
+        try (Connection group = groupConnection(true);
+                Table table = group.getTable(source);
+                LogScanner scanner = table.newScan().createLogScanner()) {
+            scanner.consume(events);
+            readUntil(scanner, ids, 1);
+            int groupEpoch = describe().getGroupEpoch();
+            long epoch = table.getTableInfo().getBucketCountEpoch();
+            admin.alterTable(
+                            source,
+                            Collections.singletonList(TableChange.modifyBucketCount(3)),
+                            false)
+                    .get();
+            assertThat(admin.getTableInfo(source).get().getBucketCountEpoch()).isEqualTo(epoch + 1);
+            PartitionInfo added = addPartition(source, "p2");
+            assertThat(added.getBucketCount()).isEqualTo(3);
+            Set<TableBucket> newBuckets = new HashSet<>();
+            // Route one record to each new bucket independently of the writer's hash function.
+            try (MultiTableWriter writer =
+                    producer.getMultiTable().newMultiTableWrite().createWriter()) {
+                for (int bucket = 0; bucket < added.getBucketCount(); bucket++) {
+                    newBuckets.add(
+                            new TableBucket(retained.getTableId(), added.getPartitionId(), bucket));
+                    writer.write(
+                                    forAppend(
+                                            source,
+                                            GenericRow.of(
+                                                    bucket + 1, BinaryString.fromString("p2")),
+                                            table.getTableInfo().getSchemaId(),
+                                            bucket))
+                            .get();
+                }
+            }
+            append(source, 4, 5);
+            readUntil(scanner, ids, 5);
+            assertIds(ids, 5);
+            // Changing the default bucket count alone must not rebalance existing partitions.
+            assertThat(describe().getGroupEpoch()).isEqualTo(groupEpoch + 1);
+            assertThat(scanner.assignment()).hasSize(4).contains(retained).containsAll(newBuckets);
+            assertThat(events.assigned)
+                    .containsExactly(Collections.singleton(retained), newBuckets);
+            assertThat(events.revoked).isEmpty();
+            for (TableBucket bucket : newBuckets) {
+                assertThat(scanner.position(bucket)).isOne();
+            }
+
+            admin.dropPartition(source, partitionSpec("p2"), false).get();
+            waitUntil(
+                    () -> {
+                        assertThat(scanner.poll(POLL)).isEmpty();
+                        return scanner.assignment().equals(Collections.singleton(retained))
+                                && describe().getState() == ConsumerGroupState.STABLE;
+                    },
+                    TIMEOUT,
+                    "Dropped partition was not released");
+            assertThat(describe().getGroupEpoch()).isEqualTo(groupEpoch + 2);
+            assertThat(events.revoked).containsExactly(newBuckets);
+            assertThat(events.assigned).hasSize(2);
+            assertThat(scanner.position(retained)).isEqualTo(2);
+            assertThat(members())
+                    .singleElement()
+                    .satisfies(
+                            member ->
+                                    assertThat(member.getCurrentAssignment())
+                                            .containsExactly(retained));
+            append(source, 5, 6);
+            readUntil(scanner, ids, 6);
+            assertIds(ids, 6);
+        }
+    }
+
+    @Test
+    void testStandbysAcquireNewAndReleasedPartitions() throws Exception {
+        TableBucket original = createPartitionedTable(source);
+        List<Integer> ids = new ArrayList<>();
+        append(source, 0, 1);
+        try (Connection group = groupConnection(true);
+                Table table = group.getTable(source);
+                LogScanner active = table.newScan().createLogScanner();
+                LogScanner second = table.newScan().createLogScanner();
+                LogScanner third = table.newScan().createLogScanner()) {
+            RecordingListener activeEvents = new RecordingListener();
+            active.consume(activeEvents);
+            readUntil(active, ids, 1);
+            second.consume();
+            third.consume();
+            waitUntil(
+                    () -> {
+                        assertThat(second.poll(POLL)).isEmpty();
+                        assertThat(third.poll(POLL)).isEmpty();
+                        ConsumerGroupDescription groupState = describe();
+                        return groupState.getMembers().size() == 3
+                                && groupState.getState() == ConsumerGroupState.STABLE;
+                    },
+                    TIMEOUT,
+                    "Standbys did not join");
+            assertThat(second.assignment()).isEmpty();
+            assertThat(third.assignment()).isEmpty();
+            assertThat(members())
+                    .filteredOn(member -> member.getCurrentAssignment().isEmpty())
+                    .hasSize(2);
+
+            int beforeAdd = describe().getGroupEpoch();
+            PartitionInfo partition = addPartition(source, "p2");
+            TableBucket added =
+                    new TableBucket(original.getTableId(), partition.getPartitionId(), 0);
+            waitUntil(
+                    () -> {
+                        assertThat(active.poll(POLL)).isEmpty();
+                        assertThat(second.poll(POLL)).isEmpty();
+                        assertThat(third.poll(POLL)).isEmpty();
+                        return second.assignment().size() + third.assignment().size() == 1
+                                && describe().getState() == ConsumerGroupState.STABLE;
+                    },
+                    TIMEOUT,
+                    "No standby picked up the new partition");
+            LogScanner promoted = second.assignment().isEmpty() ? third : second;
+            LogScanner standby = promoted == second ? third : second;
+            assertThat(promoted.assignment()).containsExactly(added);
+            assertThat(describe().getGroupEpoch()).isEqualTo(beforeAdd + 1);
+            assertThat(active.assignment()).containsExactly(original);
+            assertThat(activeEvents.revoked).isEmpty();
+            active.stopConsume();
+            append(source, 1, 2);
+            readUntil(standby, ids, 2);
+            assertThat(standby.assignment()).containsExactly(original);
+            assertThat(promoted.assignment()).containsExactly(added);
+            assertThat(standby.position(original)).isEqualTo(2);
+            assertThat(ids).containsExactly(0, 1);
+            assertThat(describe().getGroupEpoch()).isEqualTo(beforeAdd + 2);
+        }
+    }
+
+    @Test
     void testRecreationInvalidatesBoundScanners() throws Exception {
         long original = createTable(source, 2);
         try (Connection group = groupConnection(true);
@@ -444,16 +624,13 @@ class ConsumerGroupRebalanceITCase {
     @Test
     void testMultiTableRecreationKeepsOtherTableAssigned() throws Exception {
         TablePath other = names.tablePath("fluss", "other");
-        TablePath independent = names.tablePath("fluss", "independent");
         TableBucket original = new TableBucket(createTable(source, 1), 0);
         TableBucket retained = new TableBucket(createTable(other, 1), 0);
-        TableBucket independentBucket = new TableBucket(createTable(independent, 1), 0);
         RecordingListener events = new RecordingListener();
         append(source, 0, 1);
         append(other, 1, 2);
         try (Connection group = groupConnection(true);
-                MultiTableLogScanner scanner = multiScanner(group);
-                MultiTableLogScanner joining = multiScanner(group)) {
+                MultiTableLogScanner scanner = multiScanner(group)) {
             scanner.consume(Arrays.asList(source, other), events);
             List<MultiTableRecord> records = new ArrayList<>();
             waitUntil(
@@ -470,18 +647,13 @@ class ConsumerGroupRebalanceITCase {
             append(source, 2, 3);
             append(other, 3, 4);
             records.clear();
-            // A member join makes the coordinator recompute the assignment. A disjoint
-            // subscription leaves both original paths with the first scanner.
-            joining.consume(Collections.singleton(independent));
             waitUntil(
                     () -> {
-                        joining.poll(POLL);
                         scanner.poll(POLL).forEach(records::add);
-                        return joining.assignment().contains(independentBucket)
-                                && records.size() >= 2;
+                        return records.size() >= 2;
                     },
                     TIMEOUT,
-                    "The recreated table was not picked up after the second member joined");
+                    "The scanner did not pick up the recreated table");
             assertThat(records)
                     .extracting(r -> r.getRow().getInt(0))
                     .containsExactlyInAnyOrder(2, 3);
@@ -515,10 +687,13 @@ class ConsumerGroupRebalanceITCase {
     }
 
     private Collection<MemberDescription> members() throws Exception {
+        return describe().getMembers();
+    }
+
+    private ConsumerGroupDescription describe() throws Exception {
         return admin.describeConsumerGroups(Collections.singleton(groupId))
                 .describedGroup(groupId)
-                .get(10, TimeUnit.SECONDS)
-                .getMembers();
+                .get(10, TimeUnit.SECONDS);
     }
 
     private long createTable(TablePath path, int buckets) throws Exception {
@@ -544,11 +719,19 @@ class ConsumerGroupRebalanceITCase {
                         .partitionedBy("pt")
                         .build();
         admin.createTable(path, descriptor, false).get();
-        admin.createPartition(path, new PartitionSpec(Collections.singletonMap("pt", "p1")), false)
-                .get();
-        CLUSTER.waitUntilTableReady(path);
-        long partitionId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+        long partitionId = addPartition(path, "p1").getPartitionId();
         return new TableBucket(admin.getTableInfo(path).get().getTableId(), partitionId, 0);
+    }
+
+    private PartitionInfo addPartition(TablePath path, String name) throws Exception {
+        PartitionSpec spec = partitionSpec(name);
+        admin.createPartition(path, spec, false).get();
+        CLUSTER.waitUntilTableReady(path);
+        return admin.listPartitionInfos(path, spec).get().get(0);
+    }
+
+    private static PartitionSpec partitionSpec(String name) {
+        return new PartitionSpec(Collections.singletonMap("pt", name));
     }
 
     private void append(TablePath path, int start, int end) throws Exception {

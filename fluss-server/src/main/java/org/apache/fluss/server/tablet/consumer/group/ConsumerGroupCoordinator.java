@@ -43,6 +43,7 @@ import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
 import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.server.metadata.MetadataChangeListener;
 import org.apache.fluss.server.metadata.ServerMetadataSnapshot;
 import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metrics.group.ConsumerGroupMetricGroup;
@@ -88,7 +89,8 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  */
 @Internal
 @ThreadSafe
-public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener, AutoCloseable {
+public final class ConsumerGroupCoordinator
+        implements ReplicaLeadershipListener, MetadataChangeListener, AutoCloseable {
     private static final Logger LOG = LoggerFactory.getLogger(ConsumerGroupCoordinator.class);
     private static final int NUM_SHARDS = 4;
     private static final long RETRY_DELAY_MS = 1000L;
@@ -106,7 +108,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
     private final AtomicBoolean closed = new AtomicBoolean();
     @Nullable private ReplicaManager replicas;
 
-    /** Starts timers and subscribes to replica changes before serving RPCs. */
+    /** Starts timers and subscribes to topology and leadership changes before serving RPCs. */
     public static ConsumerGroupCoordinator start(
             int serverId,
             Configuration conf,
@@ -129,6 +131,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                         timers::addTimeout,
                         timers::shutdown);
         coordinator.replicas = replicas;
+        cache.registerMetadataChangeListener(coordinator);
         replicas.registerReplicaLeadershipListener(coordinator);
         return coordinator;
     }
@@ -340,8 +343,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                                 }
                                 group.deleting = false;
                                 if (failure == null) {
-                                    bucket.groups.remove(id.getGroupId(), group);
-                                    group.unload();
+                                    bucket.removeGroup(group);
                                 } else if (group.currentWrite.isCompletedExceptionally()) {
                                     retryWrite(bucket, group);
                                 } else {
@@ -555,6 +557,32 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         events.enqueue(key, () -> unload(key));
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public void onMetadataChanged(Set<TablePath> changedTablePaths) {
+        if (closed.get() || changedTablePaths.isEmpty()) {
+            return;
+        }
+        events.broadcast(buckets -> reconcileTopology(buckets, changedTablePaths));
+    }
+
+    private void reconcileTopology(Collection<Bucket> buckets, Set<TablePath> changedTablePaths) {
+        for (Bucket bucket : buckets) {
+            if (!bucket.ready || bucket.groupsByTable.isEmpty() || !isCurrent(bucket)) {
+                continue;
+            }
+            Set<ConsumerGroup> affected = new HashSet<>();
+            for (TablePath path : changedTablePaths) {
+                affected.addAll(bucket.groupsByTable.getOrDefault(path, Collections.emptySet()));
+            }
+            for (ConsumerGroup group : affected) {
+                if (!group.deleting && group.refreshTarget(ASSIGNOR, cache.getSnapshot(), clock)) {
+                    persist(bucket, group);
+                }
+            }
+        }
+    }
+
     /** Fences outstanding work and cancels deadlines before replica shutdown. */
     @Override
     public void close() {
@@ -564,6 +592,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         if (replicas != null) {
             replicas.unregisterReplicaLeadershipListener(this);
         }
+        cache.unregisterMetadataChangeListener(this);
         events.close();
         shutdown.run();
     }
@@ -760,6 +789,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         if (rebalance) {
             member.boundTableId = bound;
             member.subscriptions = subscriptions;
+            bucket.updateSubscriptions(group);
             group.rebalance(ASSIGNOR, snapshot, clock);
         }
 
@@ -806,6 +836,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
 
     private void evict(Bucket bucket, ConsumerGroup group, ConsumerGroupMember member) {
         group.remove(member);
+        bucket.updateSubscriptions(group);
         ServerMetadataSnapshot snapshot = cache.getSnapshot();
         group.rebalance(ASSIGNOR, snapshot, clock);
         persist(bucket, group);
@@ -989,14 +1020,16 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         }
 
         List<CompletableFuture<Void>> repairs = new ArrayList<>();
+        ServerMetadataSnapshot snapshot = cache.getSnapshot();
         bucket.groups.putAll(restored);
         for (ConsumerGroup group : restored.values()) {
             group.activate();
+            bucket.updateSubscriptions(group);
             for (ConsumerGroupMember member : group.members.values()) {
                 resetSession(bucket, group, member);
                 armRevocation(bucket, group, member);
             }
-            if (group.refreshTarget(ASSIGNOR, cache.getSnapshot(), clock)) {
+            if (group.refreshTarget(ASSIGNOR, snapshot, clock)) {
                 group.recoveryWrite = new CompletableFuture<>();
                 repairs.add(group.recoveryWrite);
                 persist(bucket, group);
@@ -1010,6 +1043,13 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                         () -> {
                             if (isCurrent(bucket)) {
                                 bucket.ready = true;
+                                // Notifications processed while recovery writes were outstanding
+                                // skipped this bucket. Catch up before its first heartbeat.
+                                if (!repairs.isEmpty() && cache.getSnapshot() != snapshot) {
+                                    reconcileTopology(
+                                            Collections.singleton(bucket),
+                                            bucket.groupsByTable.keySet());
+                                }
                                 metrics.recordLoad(monotonicMs() - start);
                             }
                         });
@@ -1136,8 +1176,8 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
                     }
                     if (failure != null || present) {
                         scheduleEmptyCheck(bucket, group);
-                    } else if (bucket.groups.remove(id.getGroupId(), group)) {
-                        group.unload();
+                    } else {
+                        bucket.removeGroup(group);
                     }
                 });
     }
@@ -1242,6 +1282,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
         final TableBucket key;
         final ConsumerGroupMetadataStore.Leader leader;
         final Map<String, ConsumerGroup> groups = new HashMap<>();
+        final Map<TablePath, Set<ConsumerGroup>> groupsByTable = new HashMap<>();
         final Map<GroupId, CompletableFuture<?>> pendingWrites = new HashMap<>();
         final Set<CompletableFuture<?>> inFlight = new HashSet<>();
         boolean ready;
@@ -1254,6 +1295,39 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
             this.leader = leader;
         }
 
+        void updateSubscriptions(ConsumerGroup group) {
+            Set<TablePath> subscriptions = new HashSet<>();
+            for (ConsumerGroupMember member : group.members.values()) {
+                subscriptions.addAll(member.subscriptions);
+            }
+            setSubscriptions(group, subscriptions);
+        }
+
+        void removeGroup(ConsumerGroup group) {
+            if (groups.remove(group.id.getGroupId(), group)) {
+                setSubscriptions(group, Collections.emptySet());
+                group.unload();
+            }
+        }
+
+        private void setSubscriptions(ConsumerGroup group, Set<TablePath> subscriptions) {
+            for (TablePath path : group.subscriptions) {
+                if (!subscriptions.contains(path)) {
+                    Set<ConsumerGroup> subscribers = groupsByTable.get(path);
+                    subscribers.remove(group);
+                    if (subscribers.isEmpty()) {
+                        groupsByTable.remove(path);
+                    }
+                }
+            }
+            for (TablePath path : subscriptions) {
+                if (!group.subscriptions.contains(path)) {
+                    groupsByTable.computeIfAbsent(path, ignored -> new HashSet<>()).add(group);
+                }
+            }
+            group.subscriptions = subscriptions;
+        }
+
         <T> CompletableFuture<T> trackIo() {
             CompletableFuture<T> result = new CompletableFuture<>();
             inFlight.add(result);
@@ -1263,6 +1337,7 @@ public final class ConsumerGroupCoordinator implements ReplicaLeadershipListener
 
         void unload() {
             unloaded = true;
+            groupsByTable.clear();
             for (CompletableFuture<?> result : new ArrayList<>(inFlight)) {
                 result.completeExceptionally(notOwner(key));
             }

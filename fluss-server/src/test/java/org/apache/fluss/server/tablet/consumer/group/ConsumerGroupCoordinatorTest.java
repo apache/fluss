@@ -46,6 +46,7 @@ import org.apache.fluss.rpc.messages.PbDescribedConsumerGroupMember;
 import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.protocol.ApiError;
 import org.apache.fluss.rpc.protocol.Errors;
+import org.apache.fluss.server.metadata.BucketMetadata;
 import org.apache.fluss.server.metadata.ClusterMetadata;
 import org.apache.fluss.server.metadata.PartitionMetadata;
 import org.apache.fluss.server.metadata.TableMetadata;
@@ -134,6 +135,7 @@ class ConsumerGroupCoordinatorTest {
                                                 ignored -> new ArrayList<>())
                                         .add(task),
                         deadlines::clear);
+        cache.registerMetadataChangeListener(coordinator);
         coordinator.onBecomeLeader(OFFSETS, store.epoch);
         drainEventsAndIo();
     }
@@ -431,12 +433,14 @@ class ConsumerGroupCoordinatorTest {
 
     @Test
     void testDeleteWaitsForLeaveAndDiscardsTheEmptyEpoch() {
-        success(join(C1, DATA1_TABLE_PATH));
+        success(join(C1, DATA1_TABLE_PATH, PARTITION_TABLE_PATH));
         CompletableFuture<Void> leave = new CompletableFuture<>();
         store.nextWrite = leave;
         send(request(C1, -1));
         drainEventsAndIo();
         CompletableFuture<Void> deletion = coordinator.deleteGroup(GROUP);
+        drainEventsAndIo();
+        addPartition(42, 1);
         drainEventsAndIo();
         assertThat(deletion).isNotDone();
         assertThat(store.writes).hasSize(2);
@@ -902,10 +906,26 @@ class ConsumerGroupCoordinatorTest {
                 });
     }
 
-    @Test
-    void testBoundTableIdAcrossRecreationOnRecovery() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testBoundTableIdAcrossRecreation(boolean duringRecovery) {
         success(join(C1, DATA1_TABLE_PATH).setBoundTableId(DATA1_TABLE_ID));
         success(join(C2, DATA1_TABLE_PATH));
+        if (duringRecovery) {
+            loseLeadership();
+        } else {
+            updateMetadata(
+                    Collections.singletonList(
+                            new TableMetadata(DATA1_TABLE_INFO, Collections.emptyList(), true)),
+                    Collections.emptyList());
+            drainEventsAndIo();
+            assertThat(store.last().getGroupEpoch()).isEqualTo(3);
+            withGroup(
+                    group ->
+                            assertThat(group.members.values())
+                                    .allSatisfy(
+                                            member -> assertThat(member.targetBuckets).isEmpty()));
+        }
         long replacement = DATA1_TABLE_ID + 50;
         register(
                 TableInfo.of(
@@ -916,10 +936,13 @@ class ConsumerGroupCoordinatorTest {
                         DATA1_TABLE_INFO.getRemoteDataDir(),
                         1,
                         1));
-        reload();
+        if (duringRecovery) {
+            coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        }
+        drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(duringRecovery ? 3 : 4);
         withGroup(
                 group -> {
-                    assertThat(group.groupEpoch).isEqualTo(3);
                     assertThat(group.currentBucketOwner.keySet())
                             .extracting(TableBucket::getTableId)
                             .containsOnly(DATA1_TABLE_ID);
@@ -937,6 +960,52 @@ class ConsumerGroupCoordinatorTest {
     }
 
     @Test
+    void testNonPartitionedBucketExpansionInOneHeartbeat() {
+        Set<TableBucket> original = buckets(success(join(C1, DATA1_TABLE_PATH)));
+        // Non-partitioned ALTER is rejected by the catalog, so publish the new layout directly.
+        register(
+                TableInfo.of(
+                        DATA1_TABLE_PATH,
+                        DATA1_TABLE_ID,
+                        DATA1_TABLE_INFO.getSchemaId(),
+                        DATA1_TABLE_DESCRIPTOR.withBucketCount(5),
+                        DATA1_TABLE_INFO.getRemoteDataDir(),
+                        DATA1_TABLE_INFO.getCreatedTime(),
+                        DATA1_TABLE_INFO.getModifiedTime() + 1,
+                        DATA1_TABLE_INFO.getBucketCountEpoch() + 1));
+        drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(2);
+        assertThat(store.last().getTargetAssignmentEpoch()).isEqualTo(2);
+        ConsumerGroupHeartbeatResponse expanded = success(request(C1, 1));
+        assertThat(expanded.getMemberEpoch()).isEqualTo(2);
+        assertThat(buckets(expanded))
+                .hasSize(5)
+                .containsAll(original)
+                .contains(new TableBucket(DATA1_TABLE_ID, 3), new TableBucket(DATA1_TABLE_ID, 4));
+        withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE));
+        assertThat(success(request(C1, 2)).hasAssignment()).isFalse();
+    }
+
+    @Test
+    void testLeaderAndIsrChangesDoNotRebalance() {
+        List<Integer> replicas = Arrays.asList(0, 1);
+        BucketMetadata original = new BucketMetadata(0, 0, 1, replicas, replicas, 1);
+        cache.updateTableMetadata(
+                new TableMetadata(DATA1_TABLE_INFO, Collections.singletonList(original)));
+        success(join(C1, DATA1_TABLE_PATH));
+
+        BucketMetadata changed =
+                new BucketMetadata(0, 1, 2, replicas, Collections.singletonList(1), 2);
+        cache.updateTableMetadata(
+                new TableMetadata(DATA1_TABLE_INFO, Collections.singletonList(changed)));
+        assertThat(cache.getSnapshot().getBucketMetadataForTable(DATA1_TABLE_ID))
+                .containsEntry(0, changed);
+        assertThat(describeGroup(GROUP).getGroupEpoch()).isEqualTo(1);
+        assertThat(success(request(C1, 1)).hasAssignment()).isFalse();
+        assertThat(store.writes).hasSize(1);
+    }
+
+    @Test
     void testPartitionedHeartbeatRoundTrip() {
         addPartition(42, 2);
         ConsumerGroupHeartbeatResponse response = success(join(C1, PARTITION_TABLE_PATH));
@@ -950,10 +1019,65 @@ class ConsumerGroupCoordinatorTest {
                 group ->
                         assertThat(group.currentBucketOwner.keySet()).isEqualTo(buckets(response)));
         assertThat(success(ack(C1, 1, response)).hasAssignment()).isFalse();
-        success(request(C1, 1).setHasSubscribedTables(true));
-        withGroup(group -> assertThat(group.members.get(C1).bucketsPendingRevocation).hasSize(2));
-        assertThat(success(request(C1, 1).setHasOwnedBuckets(true)).getMemberEpoch()).isEqualTo(2);
+
+        addPartition(43, 1);
+        drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(2);
+        assertThat(buckets(success(request(C1, 1))))
+                .hasSize(3)
+                .containsAll(buckets(response))
+                .contains(new TableBucket(PARTITION_TABLE_ID, 43L, 0));
+        success(request(C1, 2).setHasSubscribedTables(true));
+        withGroup(group -> assertThat(group.members.get(C1).bucketsPendingRevocation).hasSize(3));
+        addPartition(44, 1);
+        assertThat(success(request(C1, 2).setHasOwnedBuckets(true)).getMemberEpoch()).isEqualTo(3);
         withGroup(group -> assertThat(group.currentBucketOwner).isEmpty());
+    }
+
+    @Test
+    void testTopologyChangeReachesSubscribersOnDifferentShards() {
+        GroupId other = GroupId.of("other");
+        TableBucket otherOffsets = new TableBucket(OFFSETS.getTableId(), 1);
+        store.otherOwners.put(other, otherOffsets);
+        coordinator.onBecomeLeader(otherOffsets, store.epoch);
+        drainEventsAndIo();
+
+        success(join(C1, PARTITION_TABLE_PATH));
+        CompletableFuture<ConsumerGroupHeartbeatResponse> joined =
+                coordinator.heartbeat(
+                        other,
+                        join(C2, PARTITION_TABLE_PATH).setGroupId(other.getGroupId()),
+                        "local",
+                        null);
+        drainEventsAndIo();
+        assertThat(joined).isCompleted();
+        assertThat(joined.join().hasErrorCode()).isFalse();
+
+        addPartition(42, 1);
+        drainEventsAndIo();
+        assertThat(store.writes)
+                .filteredOn(record -> record.getGroupEpoch() == 2)
+                .extracting(ConsumerGroupMetadataRecord::getGroupId)
+                .containsExactlyInAnyOrder(GROUP, other);
+    }
+
+    @Test
+    void testNewSubscriberStillReceivesPartitionsAfterOriginalSubscriberLeaves() {
+        success(join(C1, PARTITION_TABLE_PATH));
+        success(join(C2, DATA1_TABLE_PATH));
+        success(
+                request(C2, 2)
+                        .setHasSubscribedTables(true)
+                        .addAllSubscribedTables(
+                                Arrays.asList(
+                                        fromTablePath(DATA1_TABLE_PATH),
+                                        fromTablePath(PARTITION_TABLE_PATH))));
+        success(request(C1, -1));
+        addPartition(42, 1);
+        drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(5);
+        assertThat(buckets(success(request(C2, 3))))
+                .contains(SOURCE, new TableBucket(PARTITION_TABLE_ID, 42L, 0));
     }
 
     @Test
@@ -986,6 +1110,29 @@ class ConsumerGroupCoordinatorTest {
                             .containsEntry(new TableBucket(PARTITION_TABLE_ID, 42L, 1), 1)
                             .containsEntry(new TableBucket(PARTITION_TABLE_ID, 43L, 0), 2);
                 });
+    }
+
+    @Test
+    void testTopologyChangeWaitsForRecoveryWrite() {
+        success(join(C1, PARTITION_TABLE_PATH));
+        loseLeadership();
+        addPartition(42, 1);
+        CompletableFuture<Void> repair = new CompletableFuture<>();
+        store.nextWrite = repair;
+        coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(2);
+
+        addPartition(43, 1);
+        withGroup(group -> assertThat(group.groupEpoch).isEqualTo(2));
+        assertError(request(C1, 1), Errors.CONSUMER_GROUP_OWNER_LOADING);
+        repair.complete(null);
+        drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(3);
+        assertThat(buckets(success(request(C1, 1))))
+                .containsExactlyInAnyOrder(
+                        new TableBucket(PARTITION_TABLE_ID, 42L, 0),
+                        new TableBucket(PARTITION_TABLE_ID, 43L, 0));
     }
 
     @Test
@@ -1128,15 +1275,34 @@ class ConsumerGroupCoordinatorTest {
         assertThat(buckets(success(request(C2, waitingEpoch)))).hasSize(3);
     }
 
-    @Test
-    void testRecreatedPartitionRetainsOldNameUntilRevocation() {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRecreatedPartitionRetainsOldNameUntilRevocation(boolean duringRecovery) {
         addPartition(42, 1);
         success(join(C1, PARTITION_TABLE_PATH));
-        loseLeadership();
+        if (duringRecovery) {
+            loseLeadership();
+        } else {
+            updateMetadata(
+                    Collections.emptyList(),
+                    Collections.singletonList(
+                            new PartitionMetadata(
+                                    PARTITION_TABLE_ID,
+                                    PartitionMetadata.DELETED_PARTITION_NAME,
+                                    42L,
+                                    Collections.emptyList(),
+                                    null)));
+            drainEventsAndIo();
+            assertThat(store.last().getGroupEpoch()).isEqualTo(2);
+            withGroup(group -> assertThat(group.members.get(C1).targetBuckets).isEmpty());
+        }
         cache.updatePartitionMetadata(
                 new PartitionMetadata(PARTITION_TABLE_ID, "p42", 43L, Collections.emptyList(), 1));
-        coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        if (duringRecovery) {
+            coordinator.onBecomeLeader(OFFSETS, store.epoch);
+        }
         drainEventsAndIo();
+        assertThat(store.last().getGroupEpoch()).isEqualTo(duringRecovery ? 2 : 3);
 
         ConsumerGroupHeartbeatResponse revoked = success(request(C1, 1));
         assertThat(buckets(revoked)).isEmpty();
@@ -1158,6 +1324,9 @@ class ConsumerGroupCoordinatorTest {
                 });
         assertThat(buckets(success(ack(C1, 1, revoked))))
                 .containsExactly(new TableBucket(PARTITION_TABLE_ID, 43L, 0));
+        assertThat(store.last().getMembers().get(0).getAssignments().get(0).getBucketSets())
+                .extracting(PersistedBucketSet::getPartitionId)
+                .containsExactly(43L);
         withGroup(group -> assertThat(group.state).isEqualTo(ConsumerGroupState.STABLE));
     }
 
@@ -1643,11 +1812,19 @@ class ConsumerGroupCoordinatorTest {
 
     // I/O is manually driven and can enqueue a completion that schedules more I/O.
     private void drainEventsAndIo() {
-        withGroup(ignored -> {});
+        awaitEvents();
         while (executor.numQueuedRunnables() > 0) {
             executor.triggerAll();
-            withGroup(ignored -> {});
+            awaitEvents();
         }
+    }
+
+    private void awaitEvents() {
+        withGroup(ignored -> {});
+        store.otherOwners.forEach(
+                (id, key) ->
+                        assertThat(coordinator.withGroup(key, id.getGroupId(), ignored -> {}))
+                                .succeedsWithin(Duration.ofSeconds(10)));
     }
 
     private void withGroup(Consumer<ConsumerGroup> action) {
@@ -1712,6 +1889,7 @@ class ConsumerGroupCoordinatorTest {
     }
 
     private static final class TestingStore implements ConsumerGroupMetadataStore {
+        private final Map<GroupId, TableBucket> otherOwners = new HashMap<>();
         private final List<ConsumerGroupMetadataRecord> writes = new ArrayList<>();
         private final ConsumerOffsetSchema schema = new ConsumerOffsetSchema();
         private final List<Boolean> managedCommits = new ArrayList<>();
@@ -1733,7 +1911,7 @@ class ConsumerGroupCoordinatorTest {
             if (epoch < 0) {
                 throw new NotConsumerGroupOwnerException("follower");
             }
-            return OFFSETS;
+            return otherOwners.getOrDefault(id, OFFSETS);
         }
 
         @Override
