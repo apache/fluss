@@ -252,7 +252,9 @@ class RocksIncrementalSnapshotTest {
                     FrocksDBSnapshotReader.COUNT_ARG,
                     String.valueOf(numKeys),
                     "key42",
-                    "key42");
+                    "key42",
+                    FrocksDBSnapshotReader.MISSING_ARG,
+                    "missing-key");
         }
     }
 

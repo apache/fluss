@@ -30,24 +30,33 @@ public final class FrocksDBSnapshotReader {
     /** Switches the reader to a full scan that expects the given number of rows. */
     static final String COUNT_ARG = "--count";
 
+    /** Verifies that the following key is absent. */
+    static final String MISSING_ARG = "--missing";
+
     private FrocksDBSnapshotReader() {}
 
-    /** Opens a snapshot and verifies the key/value pairs supplied after the database path. */
+    /** Opens a snapshot and verifies the requested row count, present keys and missing keys. */
     public static void main(String[] args) throws Exception {
         if (args.length < 3 || args.length % 2 == 0) {
             throw new IllegalArgumentException(
-                    "Expected a database path followed by one or more key/value pairs.");
+                    "Expected a database path followed by pairs: --count <n>, --missing <key> or <key> <value>.");
         }
 
         RocksDB.loadLibrary();
         try (Options options = new Options();
                 RocksDB rocksDB = RocksDB.openReadOnly(options, args[0])) {
-            int firstKey = 1;
-            if (COUNT_ARG.equals(args[1])) {
-                assertRowCount(rocksDB, Long.parseLong(args[2]));
-                firstKey = 3;
-            }
-            for (int i = firstKey; i < args.length; i += 2) {
+            for (int i = 1; i < args.length; i += 2) {
+                if (COUNT_ARG.equals(args[i])) {
+                    assertRowCount(rocksDB, Long.parseLong(args[i + 1]));
+                    continue;
+                }
+                if (MISSING_ARG.equals(args[i])) {
+                    String key = args[i + 1];
+                    if (rocksDB.get(key.getBytes(StandardCharsets.UTF_8)) != null) {
+                        throw new AssertionError("Expected missing key: " + key);
+                    }
+                    continue;
+                }
                 byte[] actualValue = rocksDB.get(args[i].getBytes(StandardCharsets.UTF_8));
                 byte[] expectedValue = args[i + 1].getBytes(StandardCharsets.UTF_8);
                 if (!Arrays.equals(actualValue, expectedValue)) {

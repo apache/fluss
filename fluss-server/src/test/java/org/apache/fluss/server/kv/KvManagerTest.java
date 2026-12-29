@@ -395,6 +395,7 @@ final class KvManagerTest {
             } else {
                 assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
                 assertThat(options).doesNotContain("filter_policy=bloomfilter");
+                assertThat(options).doesNotContain("filter_policy={id=ribbonfilter:");
             }
         }
     }

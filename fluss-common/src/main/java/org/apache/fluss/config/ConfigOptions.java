@@ -3226,7 +3226,8 @@ public class ConfigOptions {
                             "Deprecated since 1.1. Use `kv.rocksdb.filter.bits-per-key` instead. Scheduled for removal in 2.0.");
 
     /**
-     * @deprecated RocksDB no longer supports building block-based Bloom filters.
+     * @deprecated RocksDB no longer supports building block-based Bloom filters. Scheduled for
+     *     removal in 2.0.
      */
     @Deprecated
     public static final ConfigOption<Boolean> KV_BLOOM_FILTER_BLOCK_BASED_MODE =
@@ -3235,7 +3236,7 @@ public class ConfigOptions {
                     .defaultValue(false)
                     .withDescription(
                             "Deprecated. RocksDB no longer supports building block-based Bloom filters. "
-                                    + "Fluss ignores this option.");
+                                    + "Fluss ignores this option. Scheduled for removal in 2.0.");
 
     @ConfigOverrideDefault("false (legacy), true (managed)")
     public static final ConfigOption<Boolean> KV_CACHE_INDEX_AND_FILTER_BLOCKS =

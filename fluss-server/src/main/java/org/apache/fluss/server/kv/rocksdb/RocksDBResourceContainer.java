@@ -190,7 +190,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
             @Nullable Cache sharedBlockCache,
             @Nullable WriteBufferManager sharedWriteBufferManager,
             @Nullable PrefixLayout prefixLayout) {
-        validateConfiguration(configuration);
+        validateConfiguration(configuration, prefixLayout != null);
         this.prefixLayout = prefixLayout;
         this.configuration = configuration;
 
@@ -234,8 +234,14 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** Validates metadata options before allocating RocksDB resources. */
     public static void validateConfiguration(ReadableConfig configuration) {
+        validateConfiguration(configuration, false);
+    }
+
+    private static void validateConfiguration(
+            ReadableConfig configuration, boolean hasPrefixLayout) {
         if (configuration.get(ConfigOptions.KV_USE_BLOOM_FILTER)
-                || configuration.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)) {
+                || configuration.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)
+                || hasPrefixLayout) {
             double bitsPerKey = configuration.get(ConfigOptions.KV_FILTER_BITS_PER_KEY);
             checkArgument(
                     Double.isFinite(bitsPerKey) && bitsPerKey > 0,
@@ -533,10 +539,10 @@ public class RocksDBResourceContainer implements AutoCloseable {
                 configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
         boolean partitioning = usePartitionedIndexFilters(configuration, managedMemoryEnabled);
         boolean wholeKeyFiltering = internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER);
-        boolean hasBloomFilter = wholeKeyFiltering || prefixLayout != null;
+        boolean hasFilter = wholeKeyFiltering || prefixLayout != null;
         blockBasedTableConfig.setIndexType(
                 partitioning ? IndexType.kTwoLevelIndexSearch : IndexType.kBinarySearch);
-        blockBasedTableConfig.setPartitionFilters(partitioning && hasBloomFilter);
+        blockBasedTableConfig.setPartitionFilters(partitioning && hasFilter);
 
         // Configure index and filter blocks caching
         blockBasedTableConfig.setCacheIndexAndFilterBlocks(
@@ -551,7 +557,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
                 managedMemoryEnabled
                         || internalGetOption(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER));
 
-        if (hasBloomFilter) {
+        if (hasFilter) {
             Filter filter =
                     createFilterPolicy(internalGetOption(ConfigOptions.KV_FILTER_BITS_PER_KEY));
             handlesToClose.add(filter);

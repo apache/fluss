@@ -270,6 +270,19 @@ class RocksDBResourceContainerTest {
         }
         conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, false);
         RocksDBResourceContainer.validateConfiguration(conf);
+        PrefixLayout layout = PrefixLayout.of(PrefixLayout.fixed(1));
+        assertThatThrownBy(
+                        () ->
+                                new RocksDBResourceContainer(
+                                        conf,
+                                        null,
+                                        false,
+                                        KvManager.getDefaultRateLimiter(),
+                                        null,
+                                        null,
+                                        layout))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining(ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
     }
 
     @Test
