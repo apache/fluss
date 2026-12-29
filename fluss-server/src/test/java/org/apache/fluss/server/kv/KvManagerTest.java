@@ -262,7 +262,8 @@ final class KvManagerTest {
                 TablePath.of(
                         "db1",
                         String.format(
-                                "prefix_bloom_%s_%s_%s_%s",
+                                "prefix_%s_%s_%s_%s_%s",
+                                policy.name().toLowerCase(Locale.ROOT),
                                 table.name().toLowerCase(Locale.ROOT),
                                 enabled,
                                 enabledOnRecovery,

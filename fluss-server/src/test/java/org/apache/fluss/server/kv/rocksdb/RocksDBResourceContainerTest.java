@@ -429,6 +429,8 @@ class RocksDBResourceContainerTest {
     @Test
     void testMixedFilterPoliciesAcrossReopens(@TempDir Path directory) throws Exception {
         Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_BLOCK_SIZE, MemorySize.parse("256b"));
+        conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.parse("256b"));
         conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
         conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
         for (int phase = 0; phase < 3; phase++) {
@@ -442,7 +444,7 @@ class RocksDBResourceContainerTest {
                                     .setDisableAutoCompactions(true);
                     RocksDB db = RocksDB.open(options, directory.toString());
                     FlushOptions flush = new FlushOptions().setWaitForFlush(true)) {
-                for (int index = 0; index < 20000; index++) {
+                for (int index = 0; index < 1000; index++) {
                     byte[] key = intKey(index * 4 + phase);
                     db.put(key, key);
                 }
@@ -457,7 +459,7 @@ class RocksDBResourceContainerTest {
     }
 
     private static void assertMixedKeys(RocksDB db, int phase) throws Exception {
-        for (int index = 0; index < 20000; index++) {
+        for (int index = 0; index < 1000; index++) {
             for (int batch = 0; batch <= phase; batch++) {
                 byte[] key = intKey(index * 4 + batch);
                 assertThat(db.get(key)).isEqualTo(key);
