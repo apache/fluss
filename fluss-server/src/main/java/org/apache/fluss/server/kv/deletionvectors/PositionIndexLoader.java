@@ -46,7 +46,6 @@ public final class PositionIndexLoader {
     private final PositionIndexStore store;
     private final SupplierWithException<Optional<LakeTable>, Exception> lakeTableSupplier;
 
-    /** Creates a loader that reads the registered snapshots from {@code lakeTableSupplier}. */
     public PositionIndexLoader(
             TableBucket tableBucket,
             PositionIndexStore store,
@@ -74,73 +73,85 @@ public final class PositionIndexLoader {
                 lakeTable.getLakeSnapshotMetadatas().stream()
                         .map(LakeSnapshotMetadata::toRegisteredIndexDelta)
                         .collect(Collectors.toList());
-        int start = indexOf(registeredDeltas, currentSnapshotId);
+        List<RegisteredIndexDelta> deltasToLoad =
+                findIncrementalDeltas(registeredDeltas, currentSnapshotId);
         LocalBucketCheckpoint checkpoint = null;
         // a new leader is on the empty lake, which is never registered
-        if (start < 0) {
-            IndexCheckpoint latestCheckpoint = findLatestCheckpoint(registeredDeltas);
-            if (latestCheckpoint != null) {
-                checkpoint = store.readCheckpoint(latestCheckpoint, localDir);
-                start = indexOf(registeredDeltas, latestCheckpoint.getSnapshotId());
+        if (deltasToLoad == null) {
+            // without a checkpoint, none of the bucket's deltas is dropped
+            deltasToLoad = registeredDeltas;
+            for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
+                IndexCheckpoint candidate =
+                        store.getCheckpoint(tableBucket, registeredDeltas.get(i));
+                if (candidate != null) {
+                    checkpoint = store.readCheckpoint(candidate, localDir);
+                    deltasToLoad = registeredDeltas.subList(i + 1, registeredDeltas.size());
+                    break;
+                }
             }
         }
-        List<LocalBucketDelta> deltas = new ArrayList<>();
-        for (RegisteredIndexDelta delta :
-                registeredDeltas.subList(start + 1, registeredDeltas.size())) {
-            deltas.add(store.downloadBucket(delta, tableBucket, localDir));
-        }
-        return new LoadedSnapshot(registeredDeltas, readableOffset, checkpoint, deltas);
+        return new LoadedSnapshot(
+                new SnapshotMetadata(registeredDeltas),
+                readableOffset,
+                checkpoint,
+                downloadDeltas(deltasToLoad, localDir));
     }
 
     PositionIndexStore store() {
         return store;
     }
 
-    private static int indexOf(List<RegisteredIndexDelta> registeredDeltas, long snapshotId) {
-        for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
-            if (registeredDeltas.get(i).getSnapshotId() == snapshotId) {
-                return i;
-            }
-        }
-        return -1;
-    }
-
-    /**
-     * Returns null if the bucket has no checkpoint, in which case none of its deltas is dropped.
-     */
+    /** Returns the deltas after the current snapshot, or null if it is not registered. */
     @Nullable
-    private IndexCheckpoint findLatestCheckpoint(List<RegisteredIndexDelta> registeredDeltas)
-            throws IOException {
+    private static List<RegisteredIndexDelta> findIncrementalDeltas(
+            List<RegisteredIndexDelta> registeredDeltas, long currentSnapshotId) {
         for (int i = registeredDeltas.size() - 1; i >= 0; i--) {
-            IndexCheckpoint checkpoint = store.getCheckpoint(tableBucket, registeredDeltas.get(i));
-            if (checkpoint != null) {
-                return checkpoint;
+            if (registeredDeltas.get(i).getSnapshotId() == currentSnapshotId) {
+                return registeredDeltas.subList(i + 1, registeredDeltas.size());
             }
         }
         return null;
     }
 
-    /** A lake snapshot, with the downloaded parts of the index that lead to it. */
-    static final class LoadedSnapshot {
+    private List<LocalBucketDelta> downloadDeltas(List<RegisteredIndexDelta> deltas, File localDir)
+            throws IOException {
+        List<LocalBucketDelta> localDeltas = new ArrayList<>();
+        for (RegisteredIndexDelta delta : deltas) {
+            localDeltas.add(store.downloadBucket(delta, tableBucket, localDir));
+        }
+        return localDeltas;
+    }
+
+    /** The registration of a lake snapshot. */
+    static final class SnapshotMetadata {
         final RegisteredIndexDelta registeredDelta;
         // of the snapshots registered before it
         final Set<Long> olderSnapshotIds;
-        final long readableOffset;
-        // null if the deltas apply to the current index
-        @Nullable final LocalBucketCheckpoint checkpoint;
-        final List<LocalBucketDelta> deltas;
 
-        private LoadedSnapshot(
-                List<RegisteredIndexDelta> registeredDeltas,
-                long readableOffset,
-                @Nullable LocalBucketCheckpoint checkpoint,
-                List<LocalBucketDelta> deltas) {
+        private SnapshotMetadata(List<RegisteredIndexDelta> registeredDeltas) {
             int latest = registeredDeltas.size() - 1;
             this.registeredDelta = registeredDeltas.get(latest);
             this.olderSnapshotIds =
                     registeredDeltas.subList(0, latest).stream()
                             .map(RegisteredIndexDelta::getSnapshotId)
                             .collect(Collectors.toSet());
+        }
+    }
+
+    /** A lake snapshot, with the downloaded parts of the index that lead to it. */
+    static final class LoadedSnapshot {
+        final SnapshotMetadata metadata;
+        final long readableOffset;
+        // null if the deltas apply to the current index
+        @Nullable final LocalBucketCheckpoint checkpoint;
+        final List<LocalBucketDelta> deltas;
+
+        private LoadedSnapshot(
+                SnapshotMetadata metadata,
+                long readableOffset,
+                @Nullable LocalBucketCheckpoint checkpoint,
+                List<LocalBucketDelta> deltas) {
+            this.metadata = metadata;
             this.readableOffset = readableOffset;
             this.checkpoint = checkpoint;
             this.deltas = deltas;

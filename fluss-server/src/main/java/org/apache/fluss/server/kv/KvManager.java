@@ -36,7 +36,8 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.server.TabletManagerBase;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.ZkSequenceGeneratorFactory;
-import org.apache.fluss.server.kv.deletionvectors.DeletionVectorSchedulers;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorScheduler;
+import org.apache.fluss.server.kv.deletionvectors.PendingDeletesRebuilder;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader;
 import org.apache.fluss.server.kv.rocksdb.RocksDBMemoryManager;
 import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
@@ -178,7 +179,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
 
     private final KvFlushScheduler kvFlushScheduler;
 
-    private final DeletionVectorSchedulers deletionVectorSchedulers;
+    private final DeletionVectorScheduler deletionVectorScheduler;
 
     private volatile boolean isShutdown = false;
 
@@ -263,9 +264,9 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             throw e;
         }
         this.kvFlushScheduler = createdFlushScheduler;
-        this.deletionVectorSchedulers =
-                new DeletionVectorSchedulers(
-                        conf.get(ConfigOptions.KV_DELETION_VECTORS_MAX_CONCURRENT_REBUILDS));
+        this.deletionVectorScheduler =
+                new DeletionVectorScheduler(
+                        conf.get(ConfigOptions.KV_DELETION_VECTORS_REBUILD_THREAD_NUM));
         if (sharedBlockCache != null) {
             tabletServerMetricGroup.setSharedBlockCacheMetrics(
                     this::getSharedBlockCacheUsage,
@@ -536,7 +537,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         kvs, "kv-tablet-closing", kvTablet -> closeKvTablet(kvTablet, closeMode))
                 .join();
         // after the tablets, whose close stops their rebuilds
-        IOUtils.closeQuietly(deletionVectorSchedulers);
+        IOUtils.closeQuietly(deletionVectorScheduler);
         IOUtils.closeQuietly(sharedWriteBufferManager);
         IOUtils.closeQuietly(sharedWriteBufferAccountingCache);
         arrowBufferAllocator.close();
@@ -574,6 +575,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
      * @param tableBucket the table bucket
      * @param logTablet the cdc log tablet of the kv tablet
      * @param tableInfo the table metadata used to configure and encode this tablet
+     * @param kvLogReader reads the log of the kv tablet, only needed for deletion vectors
      * @param flushCompleteListener invoked after each kv flush that made progress, nullable
      * @param valueTagSpec optional specification for tagged KV values
      */
@@ -583,6 +585,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             LogTablet logTablet,
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
+            @Nullable KvLogReader kvLogReader,
             @Nullable Runnable flushCompleteListener,
             @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
@@ -626,8 +629,9 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                     statisticsRegistry,
                                     managedMemory,
                                     kvFlushScheduler,
-                                    deletionVectorSchedulers,
+                                    deletionVectorScheduler,
                                     createPositionIndexLoader(tableInfo, tableBucket),
+                                    createPendingDeletesRebuilder(tableInfo, kvLogReader),
                                     flushCompleteListener,
                                     autoIncrementManager,
                                     clock,
@@ -724,6 +728,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             File tabletDir,
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
+            @Nullable KvLogReader kvLogReader,
             @Nullable Runnable flushCompleteListener,
             @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
@@ -739,6 +744,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                                 tableBucket,
                                 tableInfo,
                                 schemaGetter,
+                                kvLogReader,
                                 flushCompleteListener,
                                 valueTagSpec));
     }
@@ -749,6 +755,7 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             TableBucket tableBucket,
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
+            @Nullable KvLogReader kvLogReader,
             @Nullable Runnable flushCompleteListener,
             @Nullable KvValueTagSpec valueTagSpec)
             throws Exception {
@@ -816,8 +823,9 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                         statisticsRegistry,
                         managedMemory,
                         kvFlushScheduler,
-                        deletionVectorSchedulers,
+                        deletionVectorScheduler,
                         createPositionIndexLoader(tableInfo, tableBucket),
+                        createPendingDeletesRebuilder(tableInfo, kvLogReader),
                         flushCompleteListener,
                         autoIncrementManager,
                         clock,
@@ -839,6 +847,15 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                 tableBucket,
                 new FlussPositionIndexStore(FlussPaths.remoteLakeTableSnapshotDir(tableInfo, conf)),
                 () -> zkClient.getLakeTable(tableBucket.getTableId()));
+    }
+
+    /** Returns null for tables without deletion vectors. */
+    @Nullable
+    private static PendingDeletesRebuilder createPendingDeletesRebuilder(
+            TableInfo tableInfo, @Nullable KvLogReader kvLogReader) {
+        return tableInfo.getTableConfig().isDeletionVectorsEnabled()
+                ? new PendingDeletesRebuilder(kvLogReader, tableInfo)
+                : null;
     }
 
     /** Applies the latest table contribution once per metadata update. */

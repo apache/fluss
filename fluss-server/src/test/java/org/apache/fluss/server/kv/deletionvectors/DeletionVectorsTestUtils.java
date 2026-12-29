@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv.deletionvectors;
 
+import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.utils.BytesUtils;
 
 import org.roaringbitmap.longlong.Roaring64Bitmap;
@@ -64,12 +65,10 @@ final class DeletionVectorsTestUtils {
                         .collect(Collectors.toList()));
     }
 
-    /** Applies the next batch and returns its keys whose superseded versions are in the lake. */
-    static List<byte[]> applyNextBatch(PendingDeletes pendingDeletes, long highWatermark)
-            throws IOException {
-        PendingDeletes.Batch batch = pendingDeletes.readNextBatch(highWatermark);
-        pendingDeletes.apply(batch);
-        return batch.keysInLake;
+    static Roaring64Bitmap deserialize(byte[] bytes) throws IOException {
+        Roaring64Bitmap bitmap = new Roaring64Bitmap();
+        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, bytes);
+        return bitmap;
     }
 
     /** Returns {@code key@offset supersedes supersededVersionOffset}. */

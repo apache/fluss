@@ -67,12 +67,12 @@ import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.index.IndexReplicationManager;
 import org.apache.fluss.server.index.IndexReplicator;
 import org.apache.fluss.server.kv.IndexReplicationApplier;
+import org.apache.fluss.server.kv.KvLogReader;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.KvValueTagSpec;
-import org.apache.fluss.server.kv.RemoteLogFetcher;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
@@ -1159,6 +1159,15 @@ public final class Replica {
                                 () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
             }
 
+            KvLogReader kvLogReader =
+                    new KvLogReader(
+                            logTablet,
+                            remoteLogManager,
+                            schemaGetter,
+                            tableConfig,
+                            snapshotContext.maxFetchLogSizeInRecoverKv(),
+                            snapshotContext.remoteLogPrefetchNumInRecoverKv(),
+                            snapshotContext.remoteLogDownloadThreadsInRecoverKv());
             Long rowCount;
             AutoIncIDRange autoIncIDRange;
             if (recovery.snapshot.isPresent()) {
@@ -1168,6 +1177,7 @@ public final class Replica {
                                 tabletDir,
                                 recoveryTableInfo,
                                 schemaGetter,
+                                kvLogReader,
                                 this::onKvFlushComplete,
                                 valueTagSpec);
 
@@ -1193,6 +1203,7 @@ public final class Replica {
                                 logTablet,
                                 recoveryTableInfo,
                                 schemaGetter,
+                                kvLogReader,
                                 this::onKvFlushComplete,
                                 valueTagSpec);
 
@@ -1215,28 +1226,14 @@ public final class Replica {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
-            recoverKvTablet(recoveryTableInfo, restoreStartOffset, rowCount, autoIncIDRange);
+            recoverKvTablet(
+                    recoveryTableInfo, kvLogReader, restoreStartOffset, rowCount, autoIncIDRange);
             DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
             if (deletionVectorManager != null) {
                 deletionVectorManager.setBatchAppliedListener(
                         () ->
                                 delayedWriteManager.checkAndCompleteAsync(
                                         new DelayedTableBucketKey(tableBucket)));
-                KvTablet recoveredKv = kvTablet;
-                deletionVectorManager.setChangeReader(
-                        (startOffset, endOffset, tempDir, consumer) -> {
-                            try (RemoteLogFetcher remoteLogFetcher =
-                                    createRemoteLogFetcher(tempDir)) {
-                                createKvRecoverHelper(
-                                                recoveredKv,
-                                                recoveryTableInfo,
-                                                startOffset,
-                                                null,
-                                                null,
-                                                remoteLogFetcher)
-                                        .readChanges(endOffset, consumer);
-                            }
-                        });
                 // a retried write is acknowledged even if the high watermark never advances again
                 deletionVectorManager.requestApplyCommittedDeletes();
             }
@@ -1360,55 +1357,27 @@ public final class Replica {
         }
     }
 
-    private RemoteLogFetcher createRemoteLogFetcher(File dir) {
-        // Temp directory is created lazily on first fetch().
-        return new RemoteLogFetcher(
-                remoteLogManager,
-                tableBucket,
-                dir,
-                snapshotContext.remoteLogPrefetchNumInRecoverKv(),
-                snapshotContext.remoteLogDownloadThreadsInRecoverKv());
-    }
-
-    private KvRecoverHelper createKvRecoverHelper(
-            KvTablet kvTablet,
-            TableInfo recoveryTableInfo,
-            long startRecoverLogOffset,
-            @Nullable Long rowCount,
-            @Nullable AutoIncIDRange autoIncIDRange,
-            RemoteLogFetcher remoteLogFetcher) {
-        return new KvRecoverHelper(
-                kvTablet,
-                logTablet,
-                startRecoverLogOffset,
-                rowCount,
-                autoIncIDRange,
-                snapshotContext.maxFetchLogSizeInRecoverKv(),
-                recoveryTableInfo,
-                schemaGetter,
-                remoteLogFetcher,
-                isHistoricalPartition());
-    }
-
     private void recoverKvTablet(
             TableInfo recoveryTableInfo,
+            KvLogReader kvLogReader,
             long startRecoverLogOffset,
             @Nullable Long rowCount,
             @Nullable AutoIncIDRange autoIncIDRange) {
         long start = clock.milliseconds();
         checkNotNull(kvTablet, "kv tablet should not be null.");
         try {
-            try (RemoteLogFetcher remoteLogFetcher =
-                    createRemoteLogFetcher(logTablet.getLogDir())) {
-                createKvRecoverHelper(
-                                kvTablet,
-                                recoveryTableInfo,
-                                startRecoverLogOffset,
-                                rowCount,
-                                autoIncIDRange,
-                                remoteLogFetcher)
-                        .recover();
-            }
+            KvRecoverHelper kvRecoverHelper =
+                    new KvRecoverHelper(
+                            kvTablet,
+                            logTablet,
+                            kvLogReader,
+                            startRecoverLogOffset,
+                            rowCount,
+                            autoIncIDRange,
+                            recoveryTableInfo,
+                            schemaGetter,
+                            isHistoricalPartition());
+            kvRecoverHelper.recover();
         } catch (Exception e) {
             throw new KvStorageException(
                     String.format(

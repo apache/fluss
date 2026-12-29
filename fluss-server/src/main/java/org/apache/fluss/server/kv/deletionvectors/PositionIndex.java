@@ -46,6 +46,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -57,7 +58,6 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 @NotThreadSafe
 final class PositionIndex implements Closeable {
 
-    // bounds the history the coordinator keeps for a bucket that rarely changes
     private static final int MAX_DELTAS_BETWEEN_CHECKPOINTS = 50;
 
     private final RocksDBInstance rocksDB;
@@ -82,59 +82,87 @@ final class PositionIndex implements Closeable {
     }
 
     /**
-     * Ingests {@code deltas} in order, after {@code checkpoint} if it is not null. A failure
-     * changes nothing.
+     * Loads {@code checkpoint} and the deltas after it into this index. It must be empty, as a
+     * checkpoint doesn't tell which keys were deleted before it. A failure changes nothing.
      */
-    void ingest(@Nullable LocalBucketCheckpoint checkpoint, List<LocalBucketDelta> deltas)
+    void restore(LocalBucketCheckpoint checkpoint, List<LocalBucketDelta> deltas)
             throws IOException {
-        List<String> localSsts = new ArrayList<>();
-        if (checkpoint != null) {
-            localSsts.addAll(checkpoint.getLocalSstPaths());
+        checkState(isEmpty(), "A checkpoint can't be restored into a position index with rows.");
+        List<String> checkpointSstPaths = checkpoint.getLocalSstPaths();
+        List<String> deltaSstPaths = localSstPathsOf(deltas);
+        long restoredBytes = sizeOf(checkpointSstPaths);
+        long deltaBytes = sizeOf(deltaSstPaths);
+        List<String> localSstPaths = new ArrayList<>(checkpointSstPaths);
+        localSstPaths.addAll(deltaSstPaths);
+        ingestSsts(localSstPaths);
+        dataFileNamesById.putAll(checkpoint.getDataFileNamesById());
+        updateDataFileNames(deltas);
+        checkpointBytes = restoredBytes;
+        deltasSinceCheckpoint = deltas.size();
+        deltaBytesSinceCheckpoint = deltaBytes;
+    }
+
+    /** Ingests {@code deltas} in order. A failure changes nothing. */
+    void ingest(List<LocalBucketDelta> deltas) throws IOException {
+        List<String> deltaSstPaths = localSstPathsOf(deltas);
+        long deltaBytes = sizeOf(deltaSstPaths);
+        ingestSsts(deltaSstPaths);
+        updateDataFileNames(deltas);
+        deltasSinceCheckpoint += deltas.size();
+        deltaBytesSinceCheckpoint += deltaBytes;
+    }
+
+    private boolean isEmpty() {
+        try (RocksIteratorWrapper iterator =
+                new RocksIteratorWrapper(rocksDB.db().newIterator(rocksDB.cfHandle()))) {
+            iterator.seekToFirst();
+            return !iterator.isValid();
         }
-        // before the ingestion moves the files
-        long ingestedCheckpointBytes = sizeOf(localSsts);
-        deltas.forEach(delta -> localSsts.addAll(delta.getLocalSsts()));
-        long ingestedDeltaBytes = sizeOf(localSsts) - ingestedCheckpointBytes;
-        if (!localSsts.isEmpty()) {
-            // one atomic call, in which the later SSTs win
-            try (IngestExternalFileOptions options =
-                    new IngestExternalFileOptions().setMoveFiles(true)) {
-                rocksDB.db().ingestExternalFile(rocksDB.cfHandle(), localSsts, options);
-            } catch (RocksDBException e) {
-                throw new IOException("Failed to ingest index deltas", e);
-            }
+    }
+
+    /** Moves the SSTs into the index in one atomic call, in which the later ones win. */
+    private void ingestSsts(List<String> localSstPaths) throws IOException {
+        if (localSstPaths.isEmpty()) {
+            return;
         }
-        if (checkpoint != null) {
-            dataFileNamesById.clear();
-            dataFileNamesById.putAll(checkpoint.getDataFileNamesById());
-            checkpointBytes = ingestedCheckpointBytes;
-            deltasSinceCheckpoint = 0;
-            deltaBytesSinceCheckpoint = 0;
+        try (IngestExternalFileOptions options =
+                new IngestExternalFileOptions().setMoveFiles(true)) {
+            rocksDB.db().ingestExternalFile(rocksDB.cfHandle(), localSstPaths, options);
+        } catch (RocksDBException e) {
+            throw new IOException("Failed to ingest index SSTs", e);
         }
+    }
+
+    private void updateDataFileNames(List<LocalBucketDelta> deltas) {
         for (LocalBucketDelta delta : deltas) {
             if (!delta.getRemovedFiles().isEmpty()) {
                 dataFileNamesById.values().removeAll(new HashSet<>(delta.getRemovedFiles()));
             }
             dataFileNamesById.putAll(delta.getAddedFiles());
         }
-        deltasSinceCheckpoint += deltas.size();
-        deltaBytesSinceCheckpoint += ingestedDeltaBytes;
+    }
+
+    private static List<String> localSstPathsOf(List<LocalBucketDelta> deltas) {
+        return deltas.stream()
+                .flatMap(delta -> delta.getLocalSsts().stream())
+                .collect(Collectors.toList());
     }
 
     private static long sizeOf(List<String> files) {
         return files.stream().mapToLong(file -> new File(file).length()).sum();
     }
 
-    /**
-     * Returns whether the deltas since the last checkpoint are as large as it, or too many. This
-     * bounds what a new leader loads.
-     */
     boolean needsCheckpoint() {
-        return deltasSinceCheckpoint >= MAX_DELTAS_BETWEEN_CHECKPOINTS
-                || (deltaBytesSinceCheckpoint > 0 && deltaBytesSinceCheckpoint >= checkpointBytes);
+        // Bounds the number of deltas, so that idle buckets don't prevent the coordinator from
+        // trimming the index history.
+        if (deltasSinceCheckpoint >= MAX_DELTAS_BETWEEN_CHECKPOINTS) {
+            return true;
+        }
+        // Once the deltas are as large as the last checkpoint, a new one limits what a new leader
+        // downloads.
+        return deltaBytesSinceCheckpoint > 0 && deltaBytesSinceCheckpoint >= checkpointBytes;
     }
 
-    /** Starts a checkpoint of the index as it is now, which later deltas don't change. */
     CheckpointWriter newCheckpointWriter() throws IOException {
         return new CheckpointWriter();
     }

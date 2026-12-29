@@ -19,8 +19,6 @@ package org.apache.fluss.server.log;
 
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.metadata.TablePath;
-import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 
@@ -35,7 +33,6 @@ import java.util.HashMap;
 import java.util.Map;
 
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
-import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -119,26 +116,15 @@ final class LocalSegmentTTLTest extends ReplicaTestBase {
         assertThat(logTablet.activeLogSegment().getBaseOffset()).isEqualTo(50L);
     }
 
-    /** A new leader rebuilds the deletion vectors from the log that the lake misses. */
     @Test
-    void testDeletionVectorTableKeepsTheLogAfterTheLakeProgress() throws Exception {
-        TablePath tablePath = TablePath.of("test_db", "deletion_vectors_log_ttl");
-        long tableId = 160_001L;
-        Map<String, String> properties = new HashMap<>();
-        properties.put(ConfigOptions.TABLE_LOG_TTL.key(), "1h");
-        properties.put(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED.key(), "true");
-        properties.put(
-                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION.key(),
-                String.valueOf(KvValueLayout.TAGGED.version()));
-        registerTableInZkClient(
-                tablePath, DATA1_SCHEMA_PK, tableId, Collections.singletonList("a"), properties);
-        makeKvTableAsLeader(tableId, tablePath, 0);
-        LogTablet logTablet =
-                replicaManager.getReplicaOrException(new TableBucket(tableId, 0)).getLogTablet();
+    void testRetainUntieredLogOfLakeTable() throws Exception {
+        TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID, 0);
+        makeLogTableAsLeader(tableBucket, false);
+        Replica replica = replicaManager.getReplicaOrException(tableBucket);
+        LogTablet logTablet = replica.getLogTablet();
+        updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "true");
 
         addMultiSegmentsToLogTablet(logTablet, 5);
-        // a KV snapshot has it all
-        logTablet.updateMinRetainOffset(50L);
         manualClock.advanceTime(Duration.ofHours(2));
         logManager.cleanupExpiredLocalLogSegments();
         assertThat(logTablet.localLogStartOffset()).isEqualTo(0L);
@@ -146,6 +132,10 @@ final class LocalSegmentTTLTest extends ReplicaTestBase {
         logTablet.updateLakeLogEndOffset(25L);
         logManager.cleanupExpiredLocalLogSegments();
         assertThat(logTablet.localLogStartOffset()).isEqualTo(20L);
+
+        updateTableConfig(replica, ConfigOptions.TABLE_DATALAKE_ENABLED, "false");
+        logManager.cleanupExpiredLocalLogSegments();
+        assertThat(logTablet.localLogStartOffset()).isEqualTo(40L);
     }
 
     @Test

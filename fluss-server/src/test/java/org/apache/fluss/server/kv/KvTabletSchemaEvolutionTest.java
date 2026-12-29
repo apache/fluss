@@ -180,6 +180,7 @@ class KvTabletSchemaEvolutionTest {
                         null,
                         null,
                         null,
+                        null,
                         autoIncrementManager,
                         SystemClock.getInstance(),
                         tableInfo,

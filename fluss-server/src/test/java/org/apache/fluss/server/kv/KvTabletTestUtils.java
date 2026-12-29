@@ -134,6 +134,7 @@ public class KvTabletTestUtils {
                 null,
                 null,
                 null,
+                null,
                 new AutoIncrementManager(
                         schemas,
                         info.getTablePath(),

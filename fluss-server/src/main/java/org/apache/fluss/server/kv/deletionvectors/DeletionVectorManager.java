@@ -25,15 +25,12 @@ import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.server.kv.deletionvectors.PendingDeletesRebuilder.ChangeReader;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndex.CheckpointWriter;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader.LoadedSnapshot;
+import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader.SnapshotMetadata;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
-import org.apache.fluss.utils.ExponentialBackoff;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
-import org.apache.fluss.utils.concurrent.Scheduler;
-import org.apache.fluss.utils.function.ThrowingRunnable;
 
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
@@ -48,16 +45,15 @@ import javax.annotation.concurrent.ThreadSafe;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 
+import static org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration.EMPTY_LAKE;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /**
@@ -65,9 +61,9 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  * and of the log after it that later changes supersede.
  *
  * <p>KV flushes write the pending deletes. Once the high watermark passes them, a background task
- * applies them to the deletion vectors. Other tasks load each new lake snapshot, write checkpoints
- * of the position index for the next leader, and rebuild the pending deletes from the log after a
- * leader change. The local RocksDBs are in the KV tablet's directory and close with the tablet.
+ * applies them to the deletion vectors. Other tasks load new lake snapshots, write checkpoints of
+ * the position index and rebuild the pending deletes after a leader change. The local RocksDBs are
+ * in the KV tablet's directory and close with the tablet.
  */
 @Internal
 @ThreadSafe
@@ -78,21 +74,15 @@ public final class DeletionVectorManager implements Closeable {
     // in the KV tablet's directory
     private static final String DIR_NAME = "deletion-vectors";
 
-    @VisibleForTesting static final long RETRY_DELAY_MS = 1_000;
-
-    // of loads and rebuilds
-    private static final ExponentialBackoff RETRY_BACKOFF =
-            new ExponentialBackoff(1_000, 2, 30_000, 0.2);
-
     private final TableBucket tableBucket;
     private final LongSupplier highWatermark;
-    private final DeletionVectorSchedulers schedulers;
+    private final DeletionVectorScheduler scheduler;
     private final AtomicBoolean applyScheduled = new AtomicBoolean();
 
     private final PositionIndexLoader positionIndexLoader;
     private final File kvTabletDir;
-    // the requests since the last load; a load task is scheduled or running unless it's 0
-    private final AtomicInteger loadRequests = new AtomicInteger();
+    // a load is scheduled or running unless it's 0
+    private final AtomicInteger pendingLoadRequests = new AtomicInteger();
 
     private final PendingDeletesStore pendingDeletesStore;
 
@@ -103,29 +93,24 @@ public final class DeletionVectorManager implements Closeable {
     @GuardedBy("this")
     private final PositionIndex positionIndex;
 
-    // the superseded rows of the lake snapshot, by data file
+    // the committed pending deletes are applied to it; a snapshot switch starts a new one
     @GuardedBy("this")
-    private final Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
+    private DeletionVectorState workingState = new DeletionVectorState(EMPTY_LAKE, 0);
 
-    // -1 for the empty lake
+    // what reads get: the working state, or the previous one until a new one has caught up
     @GuardedBy("this")
-    private long lakeSnapshotId = -1;
+    private DeletionVectorState publishedState = workingState;
 
-    // the registered lake snapshots before the current one
     @GuardedBy("this")
-    private Set<Long> olderSnapshotIds = Collections.emptySet();
+    private volatile long publishedEndOffset;
 
-    // of the lake snapshot, null for the empty lake
+    // of the working state, null for the empty lake
     @GuardedBy("this")
     @Nullable
-    private RegisteredIndexDelta registeredDelta;
+    private SnapshotMetadata currentSnapshot;
 
     @GuardedBy("this")
     private boolean checkpointScheduled;
-
-    // the furthest end offset the deletion vectors have reached
-    @GuardedBy("this")
-    private volatile long publishedEndOffset;
 
     // the end of the log when this leader took over, which reads must reach
     @GuardedBy("this")
@@ -133,14 +118,14 @@ public final class DeletionVectorManager implements Closeable {
 
     private volatile Runnable batchAppliedListener = () -> {};
 
-    private volatile ChangeReader changeReader;
-
-    // the changes before it have no pending deletes until they are rebuilt; 0 if all have
+    // 0 if there is nothing to rebuild
     @GuardedBy("this")
     private long rebuildEndOffset;
 
+    // Each manager initiates at most one rebuild during its lifetime. Failed attempts are retried
+    // by the scheduler.
     @GuardedBy("this")
-    private boolean rebuildScheduled;
+    private boolean rebuildStarted;
 
     @GuardedBy("this")
     private boolean closed;
@@ -150,17 +135,18 @@ public final class DeletionVectorManager implements Closeable {
             PendingDeletesStore pendingDeletesStore,
             PositionIndex positionIndex,
             LongSupplier highWatermark,
-            DeletionVectorSchedulers schedulers,
+            DeletionVectorScheduler scheduler,
             PositionIndexLoader positionIndexLoader,
+            PendingDeletesRebuilder pendingDeletesRebuilder,
             File kvTabletDir) {
         this.tableBucket = tableBucket;
         this.pendingDeletesStore = pendingDeletesStore;
         this.pendingDeletes = new PendingDeletes(pendingDeletesStore);
-        this.pendingDeletesRebuilder = new PendingDeletesRebuilder(pendingDeletesStore);
         this.positionIndex = positionIndex;
         this.highWatermark = highWatermark;
-        this.schedulers = schedulers;
+        this.scheduler = scheduler;
         this.positionIndexLoader = positionIndexLoader;
+        this.pendingDeletesRebuilder = pendingDeletesRebuilder;
         this.kvTabletDir = kvTabletDir;
     }
 
@@ -174,8 +160,9 @@ public final class DeletionVectorManager implements Closeable {
             @Nullable Cache blockCache,
             @Nullable WriteBufferManager writeBufferManager,
             LongSupplier highWatermark,
-            DeletionVectorSchedulers schedulers,
-            PositionIndexLoader positionIndexLoader)
+            DeletionVectorScheduler scheduler,
+            PositionIndexLoader positionIndexLoader,
+            PendingDeletesRebuilder pendingDeletesRebuilder)
             throws IOException {
         File dir = new File(kvTabletDir, DIR_NAME);
         PendingDeletesStore pendingDeletesStore =
@@ -188,8 +175,9 @@ public final class DeletionVectorManager implements Closeable {
                     PositionIndex.open(
                             new File(dir, "position-index"), blockCache, writeBufferManager),
                     highWatermark,
-                    schedulers,
+                    scheduler,
                     positionIndexLoader,
+                    pendingDeletesRebuilder,
                     kvTabletDir);
         } catch (Throwable t) {
             IOUtils.closeQuietly(pendingDeletesStore);
@@ -211,76 +199,66 @@ public final class DeletionVectorManager implements Closeable {
     /** Schedules a task that applies the committed pending deletes, if none is scheduled yet. */
     public void requestApplyCommittedDeletes() {
         if (applyScheduled.compareAndSet(false, true)) {
-            scheduleApplyTask(0);
+            scheduler.scheduleApplyPendingDeletes(this);
         }
     }
 
-    private void scheduleApplyTask(long delayMs) {
-        schedulers.applyScheduler.scheduleOnce(
-                "apply-committed-deletes", this::applyCommittedDeletes, delayMs);
-    }
-
-    private void applyCommittedDeletes() {
-        try {
-            applyNextBatch();
-            batchAppliedListener.run();
-        } catch (Throwable t) {
-            LOG.warn("Failed to apply pending deletes of {}, retrying.", tableBucket, t);
-            // still scheduled, so that new commits don't retry it earlier
-            scheduleApplyTask(RETRY_DELAY_MS);
-            return;
-        }
+    /** Applies one batch, so that a bucket far behind shares the threads. */
+    void applyCommittedDeletes() throws IOException {
+        // stays scheduled if it fails, so that new commits don't retry it earlier
+        applyNextBatch();
+        batchAppliedListener.run();
         // Reset before the check: a request that came until now scheduled no task, so the check
         // must see its change. A later one schedules a task itself.
         applyScheduled.set(false);
-        // a task applies one batch, so that a bucket far behind shares the threads
         if (shouldApplyCommittedDeletes()) {
             requestApplyCommittedDeletes();
         }
     }
 
     private synchronized boolean shouldApplyCommittedDeletes() {
-        return !closed
-                && !needsRebuild()
-                && pendingDeletes.nextOffsetToApply() < highWatermark.getAsLong();
+        return !closed && !needsRebuild() && workingState.endOffset < highWatermark.getAsLong();
     }
 
-    private synchronized void applyNextBatch() throws IOException {
+    @VisibleForTesting
+    synchronized void applyNextBatch() throws IOException {
         if (closed || needsRebuild()) {
             return;
         }
-        PendingDeletes.Batch batch = pendingDeletes.readNextBatch(highWatermark.getAsLong());
+        PendingDeletes.Batch batch =
+                pendingDeletes.readBatch(
+                        workingState.endOffset,
+                        highWatermark.getAsLong(),
+                        workingState.readableOffset);
         // the lookup can fail, so it comes before any change
         Map<String, Roaring64Bitmap> rowsInLake = positionIndex.lookup(batch.keysInLake);
-        rowsInLake.forEach(
-                (dataFile, rows) ->
-                        lakeDeletionVectors
-                                .computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
-                                .or(rows));
-        // last, since it moves on to the next batch
-        pendingDeletes.apply(batch);
-        publishedEndOffset = Math.max(publishedEndOffset, pendingDeletes.nextOffsetToApply());
+        workingState.apply(batch, rowsInLake);
+        maybePublishWorkingState();
+    }
+
+    /** Publishes the working state, unless reads already cover more changes. */
+    @GuardedBy("this")
+    private void maybePublishWorkingState() {
+        if (workingState.endOffset >= publishedState.endOffset) {
+            publishedState = workingState;
+            publishedEndOffset = publishedState.endOffset;
+        }
     }
 
     /** Schedules a task that loads the latest lake snapshot, if none is scheduled yet. */
     public void requestLoadLatestSnapshot() {
-        if (loadRequests.getAndIncrement() == 0) {
-            scheduleLoadTask();
+        if (pendingLoadRequests.getAndIncrement() == 0) {
+            scheduler.scheduleLoadLakeSnapshot(this);
         }
     }
 
-    private void scheduleLoadTask() {
-        scheduleWithRetries(
-                schedulers.loadScheduler, "load-latest-snapshot", this::loadLatestSnapshot, 0, 0);
-    }
-
-    private void loadLatestSnapshot() throws Exception {
-        int requests = loadRequests.get();
+    void loadLatestSnapshot() throws Exception {
+        int requestsToProcess = pendingLoadRequests.get();
         loadAndSwitchToLatestSnapshot();
         requestRebuildPendingDeletes();
-        // the load can have missed the snapshot of a request that came meanwhile
-        if (!loadRequests.compareAndSet(requests, 0)) {
-            scheduleLoadTask();
+        // a request that came during the load can be for a later snapshot
+        if (pendingLoadRequests.addAndGet(-requestsToProcess) > 0) {
+            scheduler.scheduleLoadLakeSnapshot(this);
         }
     }
 
@@ -290,7 +268,7 @@ public final class DeletionVectorManager implements Closeable {
             if (closed) {
                 return;
             }
-            currentSnapshotId = lakeSnapshotId;
+            currentSnapshotId = workingState.lakeSnapshotId;
         }
         File tempDir = newTempDir();
         try {
@@ -310,27 +288,42 @@ public final class DeletionVectorManager implements Closeable {
         if (closed) {
             return;
         }
-        // ZooKeeper can return an earlier snapshot, whose pending deletes are gone
-        checkState(
-                snapshot.readableOffset >= pendingDeletes.readableOffset(),
-                "Lake snapshot %s ends at offset %s, before the current one at %s.",
-                snapshot.registeredDelta.getSnapshotId(),
-                snapshot.readableOffset,
-                pendingDeletes.readableOffset());
-        positionIndex.ingest(snapshot.checkpoint, snapshot.deltas);
-        registeredDelta = snapshot.registeredDelta;
-        lakeSnapshotId = registeredDelta.getSnapshotId();
-        olderSnapshotIds = snapshot.olderSnapshotIds;
-        lakeDeletionVectors.clear();
-        pendingDeletes.advanceReadableOffset(snapshot.readableOffset);
+        validateSnapshot(snapshot);
+        if (snapshot.checkpoint == null) {
+            positionIndex.ingest(snapshot.deltas);
+        } else {
+            positionIndex.restore(snapshot.checkpoint, snapshot.deltas);
+        }
+        currentSnapshot = snapshot.metadata;
+        workingState =
+                new DeletionVectorState(
+                        currentSnapshot.registeredDelta.getSnapshotId(), snapshot.readableOffset);
+        maybePublishWorkingState();
+        pendingDeletes.cleanupBefore(snapshot.readableOffset);
         requestApplyCommittedDeletes();
+        maybeScheduleCheckpoint();
+    }
+
+    /** ZooKeeper can return an earlier snapshot, whose pending deletes are gone. */
+    @GuardedBy("this")
+    private void validateSnapshot(LoadedSnapshot snapshot) {
+        checkState(
+                snapshot.readableOffset >= workingState.readableOffset,
+                "Lake snapshot %s ends at offset %s, before the current one at %s.",
+                snapshot.metadata.registeredDelta.getSnapshotId(),
+                snapshot.readableOffset,
+                workingState.readableOffset);
+    }
+
+    @GuardedBy("this")
+    private void maybeScheduleCheckpoint() {
         if (!checkpointScheduled && positionIndex.needsCheckpoint()) {
             checkpointScheduled = true;
-            schedulers.checkpointScheduler.scheduleOnce("write-checkpoint", this::writeCheckpoint);
+            scheduler.schedulePositionIndexCheckpoint(this);
         }
     }
 
-    private void writeCheckpoint() {
+    void writeCheckpoint() {
         File tempDir = newTempDir();
         try {
             writeCheckpointOfCurrentSnapshot(tempDir);
@@ -358,7 +351,7 @@ public final class DeletionVectorManager implements Closeable {
             if (closed) {
                 return;
             }
-            checkpointedDelta = registeredDelta;
+            checkpointedDelta = currentSnapshot.registeredDelta;
             writer = positionIndex.newCheckpointWriter();
         }
         File localIndexSst;
@@ -383,22 +376,17 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /**
-     * Returns a temporary directory next to the KV tablet's, so that a running task doesn't fail
-     * the deletion of the tablet. After a crash, the restart finds it by the shared name prefix.
+     * Returns a directory next to the KV tablet's, so that a running task doesn't fail the deletion
+     * of the tablet. A restart after a crash finds it by the shared name prefix.
      */
     private File newTempDir() {
         return new File(kvTabletDir.getPath() + "." + UUID.randomUUID());
     }
 
-    /** Sets the reader of the log for a rebuild. Must be called before the first load. */
-    public void setChangeReader(ChangeReader changeReader) {
-        this.changeReader = changeReader;
-    }
-
     /**
-     * Marks that the changes before {@code endOffset} have no pending deletes yet. Nothing is
-     * applied until they are rebuilt, which starts after the next load, as only the changes after
-     * the latest lake snapshot need them.
+     * Marks that the changes before {@code endOffset} have no pending deletes yet. They are rebuilt
+     * after the next load, for the changes that the lake snapshot misses. Until then, nothing is
+     * applied.
      */
     public synchronized void markNeedsRebuild(long endOffset) {
         rebuildEndOffset = endOffset;
@@ -406,29 +394,24 @@ public final class DeletionVectorManager implements Closeable {
 
     @GuardedBy("this")
     private boolean needsRebuild() {
-        return pendingDeletes.readableOffset() < rebuildEndOffset;
+        return workingState.readableOffset < rebuildEndOffset;
     }
 
     private synchronized void requestRebuildPendingDeletes() {
-        if (!closed && !rebuildScheduled && needsRebuild()) {
-            rebuildScheduled = true;
-            scheduleWithRetries(
-                    schedulers.rebuildScheduler,
-                    "rebuild-pending-deletes",
-                    this::rebuildPendingDeletes,
-                    0,
-                    0);
+        if (!closed && !rebuildStarted && needsRebuild()) {
+            rebuildStarted = true;
+            scheduler.scheduleRebuildPendingDeletes(this);
         }
     }
 
-    private void rebuildPendingDeletes() throws Exception {
+    void rebuildPendingDeletes() throws Exception {
         long startOffset;
         long endOffset;
         synchronized (this) {
             if (closed || !needsRebuild()) {
                 return;
             }
-            startOffset = pendingDeletes.readableOffset();
+            startOffset = workingState.readableOffset;
             endOffset = rebuildEndOffset;
         }
         long startTimeMs = System.currentTimeMillis();
@@ -437,7 +420,8 @@ public final class DeletionVectorManager implements Closeable {
         try {
             // without the lock, so a load can move on to a newer lake snapshot meanwhile
             rebuilt =
-                    pendingDeletesRebuilder.rebuild(changeReader, startOffset, endOffset, tempDir);
+                    pendingDeletesRebuilder.rebuild(
+                            pendingDeletesStore, startOffset, endOffset, tempDir);
         } finally {
             FileUtils.deleteDirectoryQuietly(tempDir);
         }
@@ -452,36 +436,6 @@ public final class DeletionVectorManager implements Closeable {
             rebuildEndOffset = 0;
         }
         requestApplyCommittedDeletes();
-    }
-
-    /** Runs the task after {@code delayMs}, and again after a growing delay while it fails. */
-    private void scheduleWithRetries(
-            Scheduler scheduler,
-            String taskName,
-            ThrowingRunnable<Exception> task,
-            int failedAttempts,
-            long delayMs) {
-        scheduler.scheduleOnce(
-                taskName,
-                () -> {
-                    try {
-                        task.run();
-                    } catch (Throwable t) {
-                        if (isClosed()) {
-                            return;
-                        }
-                        long retryDelayMs = RETRY_BACKOFF.backoff(failedAttempts);
-                        LOG.warn(
-                                "Task {} of {} failed, retrying in {} ms.",
-                                taskName,
-                                tableBucket,
-                                retryDelayMs,
-                                t);
-                        scheduleWithRetries(
-                                scheduler, taskName, task, failedAttempts + 1, retryDelayMs);
-                    }
-                },
-                delayMs);
     }
 
     /** Refuses reads until they cover the changes before {@code readBarrierOffset}. */
@@ -500,11 +454,12 @@ public final class DeletionVectorManager implements Closeable {
     }
 
     /**
-     * Returns a copy of the deletion vectors up to the last applied change.
+     * Returns a copy of the published deletion vectors. During a snapshot switch, these are the
+     * previous ones until the new ones have caught up.
      *
      * @param requestedSnapshotId the lake snapshot they must be on, or null for any
      * @throws DeletionVectorsNotReadyException if they can't be read yet
-     * @throws StaleSnapshotException if they are on a newer lake snapshot
+     * @throws StaleSnapshotException if a newer lake snapshot has replaced the requested one
      */
     public synchronized BucketDeletionVectors getDeletionVectors(
             @Nullable Long requestedSnapshotId) {
@@ -512,47 +467,56 @@ public final class DeletionVectorManager implements Closeable {
             throw new NotLeaderOrFollowerException(
                     String.format("Bucket %s is no longer led by this server.", tableBucket));
         }
-        if (requestedSnapshotId != null && requestedSnapshotId != lakeSnapshotId) {
-            if (requestedSnapshotId == -1 || olderSnapshotIds.contains(requestedSnapshotId)) {
-                throw new StaleSnapshotException(
-                        String.format(
-                                "The deletion vectors of bucket %s are on lake snapshot %s, which is"
-                                        + " newer than the requested %s.",
-                                tableBucket, lakeSnapshotId, requestedSnapshotId));
-            }
-            requestLoadLatestSnapshot();
-            throw new DeletionVectorsNotReadyException(
-                    String.format(
-                            "The deletion vectors of bucket %s are on lake snapshot %s, not on %s.",
-                            tableBucket, lakeSnapshotId, requestedSnapshotId));
+        if (requestedSnapshotId != null) {
+            validateRequestedSnapshot(requestedSnapshotId);
         }
-        long appliedEndOffset = pendingDeletes.nextOffsetToApply();
-        long requiredEndOffset = Math.max(readBarrierOffset, publishedEndOffset);
-        if (appliedEndOffset < requiredEndOffset) {
+        if (publishedState.endOffset < readBarrierOffset) {
             throw new DeletionVectorsNotReadyException(
                     String.format(
                             "The deletion vectors of bucket %s on lake snapshot %s are at offset %s,"
                                     + " but reads must reach %s.",
-                            tableBucket, lakeSnapshotId, appliedEndOffset, requiredEndOffset));
+                            tableBucket,
+                            publishedState.lakeSnapshotId,
+                            publishedState.endOffset,
+                            readBarrierOffset));
         }
-        Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
-        lakeDeletionVectors.forEach(
-                (dataFile, rows) -> copiedLakeDeletionVectors.put(dataFile, rows.clone()));
-        return new BucketDeletionVectors(
-                lakeSnapshotId,
-                pendingDeletes.readableOffset(),
-                appliedEndOffset,
-                pendingDeletes.logDeletionVector().clone(),
-                copiedLakeDeletionVectors);
+        return publishedState.copy();
     }
 
-    private synchronized boolean isClosed() {
+    @GuardedBy("this")
+    private void validateRequestedSnapshot(long requestedSnapshotId) {
+        if (requestedSnapshotId == publishedState.lakeSnapshotId) {
+            return;
+        }
+        if (requestedSnapshotId == EMPTY_LAKE
+                || (currentSnapshot != null
+                        && currentSnapshot.olderSnapshotIds.contains(requestedSnapshotId))) {
+            throw new StaleSnapshotException(
+                    String.format(
+                            "The leader of bucket %s is on lake snapshot %s, which is newer than the"
+                                    + " requested %s.",
+                            tableBucket, workingState.lakeSnapshotId, requestedSnapshotId));
+        }
+        if (requestedSnapshotId != workingState.lakeSnapshotId) {
+            requestLoadLatestSnapshot();
+        }
+        throw new DeletionVectorsNotReadyException(
+                String.format(
+                        "The deletion vectors of bucket %s are on lake snapshot %s, not on %s.",
+                        tableBucket, publishedState.lakeSnapshotId, requestedSnapshotId));
+    }
+
+    synchronized boolean isClosed() {
         return closed;
     }
 
+    TableBucket tableBucket() {
+        return tableBucket;
+    }
+
     @VisibleForTesting
-    PendingDeletes pendingDeletes() {
-        return pendingDeletes;
+    synchronized long appliedEndOffset() {
+        return workingState.endOffset;
     }
 
     @VisibleForTesting
@@ -571,8 +535,49 @@ public final class DeletionVectorManager implements Closeable {
             return;
         }
         closed = true;
-        pendingDeletesRebuilder.close();
+        IOUtils.closeQuietly(pendingDeletesRebuilder);
         pendingDeletesStore.close();
         positionIndex.close();
+    }
+
+    /** The deletion vectors on one lake snapshot. */
+    private static final class DeletionVectorState {
+        private final long lakeSnapshotId;
+        // the lake snapshot holds the changes before it
+        private final long readableOffset;
+        // the superseded rows of the lake snapshot, by data file
+        private final Map<String, Roaring64Bitmap> lakeDeletionVectors = new HashMap<>();
+        // the log offsets of the superseded versions at or after the readable offset
+        private final Roaring64Bitmap logDeletionVector = new Roaring64Bitmap();
+        // the pending deletes before it are applied
+        private long endOffset;
+
+        private DeletionVectorState(long lakeSnapshotId, long readableOffset) {
+            this.lakeSnapshotId = lakeSnapshotId;
+            this.readableOffset = readableOffset;
+            this.endOffset = readableOffset;
+        }
+
+        private void apply(PendingDeletes.Batch batch, Map<String, Roaring64Bitmap> rowsInLake) {
+            rowsInLake.forEach(
+                    (dataFile, rows) ->
+                            lakeDeletionVectors
+                                    .computeIfAbsent(dataFile, file -> new Roaring64Bitmap())
+                                    .or(rows));
+            logDeletionVector.or(batch.offsetsInLog);
+            endOffset = batch.endOffset;
+        }
+
+        private BucketDeletionVectors copy() {
+            Map<String, Roaring64Bitmap> copiedLakeDeletionVectors = new HashMap<>();
+            lakeDeletionVectors.forEach(
+                    (dataFile, rows) -> copiedLakeDeletionVectors.put(dataFile, rows.clone()));
+            return new BucketDeletionVectors(
+                    lakeSnapshotId,
+                    readableOffset,
+                    endOffset,
+                    logDeletionVector.clone(),
+                    copiedLakeDeletionVectors);
+        }
     }
 }

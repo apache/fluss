@@ -88,7 +88,7 @@ final class TestingLocalBucketDeltas {
      */
     int dropSnapshotsBeforeTheLatestCheckpoint() throws IOException {
         for (int i = registeredSnapshots.size() - 1; i > 0; i--) {
-            if (hasCheckpoint(registeredSnapshots.get(i))) {
+            if (hasCheckpoint(registeredSnapshots.get(i).toRegisteredIndexDelta())) {
                 List<LakeSnapshotMetadata> dropped = registeredSnapshots.subList(0, i);
                 for (LakeSnapshotMetadata snapshot : dropped) {
                     store.deleteDelta(snapshot.toRegisteredIndexDelta().getManifest());
@@ -100,29 +100,25 @@ final class TestingLocalBucketDeltas {
         return 0;
     }
 
-    /** Writes a checkpoint at the latest registered lake snapshot. */
-    void writeCheckpoint(File localIndexSst, Map<Long, String> dataFileNamesById)
+    /** Writes a checkpoint of the index at the lake snapshot of {@code delta}. */
+    void writeCheckpoint(
+            RegisteredIndexDelta delta, File localIndexSst, Map<Long, String> dataFileNamesById)
             throws IOException {
-        store.writeCheckpoint(
-                latestSnapshot().toRegisteredIndexDelta(),
-                bucket,
-                localIndexSst,
-                dataFileNamesById);
+        store.writeCheckpoint(delta, bucket, localIndexSst, dataFileNamesById);
     }
 
-    /** Downloads the checkpoint at the latest registered lake snapshot. */
-    LocalBucketCheckpoint readCheckpoint() throws IOException {
-        return store.readCheckpoint(
-                store.getCheckpoint(bucket, latestSnapshot().toRegisteredIndexDelta()),
-                new File(dir, "downloads"));
+    /** Downloads the checkpoint of the index at the lake snapshot of {@code delta}. */
+    LocalBucketCheckpoint readCheckpoint(RegisteredIndexDelta delta) throws IOException {
+        return store.readCheckpoint(store.getCheckpoint(bucket, delta), new File(dir, "downloads"));
     }
 
-    LakeSnapshotMetadata latestSnapshot() {
-        return registeredSnapshots.get(registeredSnapshots.size() - 1);
+    boolean hasCheckpoint(RegisteredIndexDelta delta) throws IOException {
+        return store.getCheckpoint(bucket, delta) != null;
     }
 
-    boolean hasCheckpoint(LakeSnapshotMetadata snapshot) throws IOException {
-        return store.getCheckpoint(bucket, snapshot.toRegisteredIndexDelta()) != null;
+    /** Returns the delta of the latest registered lake snapshot. */
+    RegisteredIndexDelta latestDelta() {
+        return registeredSnapshots.get(registeredSnapshots.size() - 1).toRegisteredIndexDelta();
     }
 
     /** Registers the next snapshot, and returns the bucket's part of its delta. */

@@ -19,7 +19,6 @@ package org.apache.fluss.server.kv;
 
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.metadata.KvFormat;
-import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -28,8 +27,6 @@ import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
-import org.apache.fluss.record.LogRecords;
-import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.row.BinaryRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.RowPartitionGetter;
@@ -40,7 +37,6 @@ import org.apache.fluss.row.encode.RowEncoder;
 import org.apache.fluss.row.indexed.IndexedRow;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
-import org.apache.fluss.server.kv.deletionvectors.PendingDeletesRebuilder.ChangeConsumer;
 import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.log.FetchIsolation;
@@ -60,7 +56,6 @@ import java.util.List;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
-import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** A helper for recovering Kv from log. */
 public class KvRecoverHelper {
@@ -68,14 +63,12 @@ public class KvRecoverHelper {
 
     private final KvTablet kvTablet;
     private final LogTablet logTablet;
+    private final KvLogReader kvLogReader;
     private final long recoverPointOffset;
     @Nullable private final Long recoverPointRowCount;
     @Nullable private final AutoIncIDRange autoIncRange;
     private final TableInfo tableInfo;
-    private final int maxFetchLogSizeInRecoverKv;
     private final KvFormat kvFormat;
-    private final LogFormat logFormat;
-    private final RemoteLogFetcher remoteLogFetcher;
     private final boolean historicalPartition;
 
     // will be initialized when first encounter a log record during recovering from log
@@ -96,24 +89,22 @@ public class KvRecoverHelper {
     public KvRecoverHelper(
             KvTablet kvTablet,
             LogTablet logTablet,
+            KvLogReader kvLogReader,
             long recoverPointOffset,
             @Nullable Long recoverPointRowCount,
             @Nullable AutoIncIDRange autoIncRange,
-            int maxFetchLogSizeInRecoverKv,
             TableInfo tableInfo,
             SchemaGetter schemaGetter,
-            RemoteLogFetcher remoteLogFetcher,
             boolean historicalPartition) {
         this.kvTablet = kvTablet;
         this.logTablet = logTablet;
+        this.kvLogReader = kvLogReader;
         this.recoverPointOffset = recoverPointOffset;
         this.recoverPointRowCount = recoverPointRowCount;
         this.autoIncRange = autoIncRange;
-        this.maxFetchLogSizeInRecoverKv = maxFetchLogSizeInRecoverKv;
         this.tableInfo = tableInfo;
         TableConfig tableConfig = tableInfo.getTableConfig();
         this.kvFormat = tableConfig.getKvFormat();
-        this.logFormat = tableConfig.getLogFormat();
         this.keyLayout = tableConfig.getKvKeyLayout();
         this.systemCodec =
                 keyLayout == KvKeyLayout.NAMESPACED
@@ -122,7 +113,6 @@ public class KvRecoverHelper {
         this.schemaGetter = schemaGetter;
         this.stateValueEncoder = kvTablet.getStateValueEncoder();
         this.rowTtlTimestampProvider = kvTablet.getRowTtlTimestampProvider();
-        this.remoteLogFetcher = remoteLogFetcher;
         this.historicalPartition = historicalPartition;
     }
 
@@ -226,47 +216,6 @@ public class KvRecoverHelper {
         }
     }
 
-    /** Reads the changes from the recover point to {@code endOffset} without recovering the KV. */
-    public void readChanges(long endOffset, ChangeConsumer consumer) throws Exception {
-        initSchema(schemaGetter.getLatestSchemaInfo().getSchemaId());
-        try (LogRecordReadContext readContext = createLogRecordReadContext()) {
-            long readEndOffset =
-                    readBatches(
-                            recoverPointOffset,
-                            endOffset,
-                            FetchIsolation.HIGH_WATERMARK,
-                            batch -> readChanges(batch, readContext, endOffset, consumer));
-            checkState(
-                    readEndOffset >= endOffset,
-                    "The log of %s ends at offset %s, before %s.",
-                    logTablet.getTableBucket(),
-                    readEndOffset,
-                    endOffset);
-        }
-    }
-
-    private void readChanges(
-            LogRecordBatch batch,
-            LogRecordReadContext readContext,
-            long endOffset,
-            ChangeConsumer consumer)
-            throws Exception {
-        try (CloseableIterator<LogRecord> records = batch.records(readContext)) {
-            while (records.hasNext()) {
-                LogRecord record = records.next();
-                long offset = record.logOffset();
-                // the batch can reach beyond the range
-                if (offset < recoverPointOffset
-                        || offset >= endOffset
-                        || record.getChangeType() == ChangeType.UPDATE_BEFORE) {
-                    continue;
-                }
-                consumer.accept(
-                        record.getChangeType(), keyEncoder.encodeKey(record.getRow()), offset);
-            }
-        }
-    }
-
     private long readLogRecordsAndApply(
             long startFetchOffset,
             RowCountUpdater rowCountUpdater,
@@ -274,11 +223,12 @@ public class KvRecoverHelper {
             FetchIsolation fetchIsolation,
             ThrowingConsumer<KeyValueAndLogOffset, Exception> resumeRecordConsumer)
             throws Exception {
-        try (LogRecordReadContext readContext = createLogRecordReadContext()) {
-            return readBatches(
+        try (LogRecordReadContext readContext = kvLogReader.createReadContext(currentSchemaId)) {
+            return kvLogReader.readBatches(
                     startFetchOffset,
                     Long.MAX_VALUE,
                     fetchIsolation,
+                    logTablet.getLogDir(),
                     logRecordBatch -> {
                         applyLogRecordBatch(
                                 logRecordBatch,
@@ -292,51 +242,6 @@ public class KvRecoverHelper {
                         }
                     });
         }
-    }
-
-    /**
-     * Reads the batches from {@code startOffset} up to {@code endOffset} or the end of the log,
-     * from the remote log where the local log no longer has them.
-     *
-     * @return the next log offset after the last batch
-     */
-    private long readBatches(
-            long startOffset,
-            long endOffset,
-            FetchIsolation fetchIsolation,
-            ThrowingConsumer<LogRecordBatch, Exception> batchConsumer)
-            throws Exception {
-        long nextFetchOffset = startOffset;
-        while (nextFetchOffset < endOffset) {
-            long localLogStartOffset = logTablet.localLogStartOffset();
-            final Iterable<LogRecordBatch> batches;
-            if (nextFetchOffset < localLogStartOffset) {
-                batches =
-                        remoteLogFetcher.fetch(
-                                nextFetchOffset, Math.min(localLogStartOffset, endOffset));
-            } else {
-                LogRecords logRecords =
-                        logTablet
-                                .read(
-                                        nextFetchOffset,
-                                        maxFetchLogSizeInRecoverKv,
-                                        fetchIsolation,
-                                        true,
-                                        null,
-                                        null)
-                                .getRecords();
-                if (logRecords == MemoryLogRecords.EMPTY) {
-                    break;
-                }
-                batches = logRecords.batches();
-            }
-
-            for (LogRecordBatch logRecordBatch : batches) {
-                batchConsumer.accept(logRecordBatch);
-                nextFetchOffset = logRecordBatch.nextLogOffset();
-            }
-        }
-        return nextFetchOffset;
     }
 
     /**
@@ -412,24 +317,6 @@ public class KvRecoverHelper {
                     autoIncIdRangeUpdater.applyRecord(changeType, logRow);
                 }
             }
-        }
-    }
-
-    private LogRecordReadContext createLogRecordReadContext() {
-        SchemaGetter walSchemas =
-                systemCodec == null ? schemaGetter : SystemKvCodec.walSchemaGetter(schemaGetter);
-        RowType walRowType =
-                systemCodec == null
-                        ? currentRowType
-                        : walSchemas.getSchema(currentSchemaId).getRowType();
-        if (logFormat == LogFormat.ARROW) {
-            return LogRecordReadContext.createArrowReadContext(
-                    walRowType, currentSchemaId, walSchemas);
-        } else if (logFormat == LogFormat.COMPACTED) {
-            return LogRecordReadContext.createCompactedRowReadContext(
-                    walRowType, currentSchemaId, walSchemas);
-        } else {
-            throw new UnsupportedOperationException("Unsupported log format: " + logFormat);
         }
     }
 

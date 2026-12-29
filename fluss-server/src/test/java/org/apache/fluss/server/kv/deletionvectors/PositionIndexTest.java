@@ -20,6 +20,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 import org.apache.fluss.lake.deletionvectors.FilePos;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndex.CheckpointWriter;
 
@@ -112,12 +113,12 @@ class PositionIndexTest {
         File sst = new File(second.getLocalSsts().get(0));
         File hidden = new File(tempDir, "hidden");
         Files.move(sst.toPath(), hidden.toPath());
-        assertThatThrownBy(() -> index.ingest(null, Arrays.asList(first, second)))
+        assertThatThrownBy(() -> index.ingest(Arrays.asList(first, second)))
                 .isInstanceOf(IOException.class);
         assertThat(lookup("a", "b", "c")).containsOnly(entry("file1", bitmapOf(0, 1, 2)));
 
         Files.move(hidden.toPath(), sst.toPath());
-        index.ingest(null, Arrays.asList(first, second));
+        index.ingest(Arrays.asList(first, second));
         assertThat(lookup("a")).containsOnly(entry("file3", bitmapOf(7)));
         assertThatThrownBy(() -> lookup("b")).hasMessageContaining("no row for a key");
         assertThatThrownBy(() -> lookup("c")).hasMessageContaining("no data file");
@@ -146,29 +147,31 @@ class PositionIndexTest {
 
         // the bucket doesn't change, but the coordinator keeps the deltas of the table for it
         for (int i = 0; i < 49; i++) {
-            index.ingest(null, Collections.singletonList(LocalBucketDelta.EMPTY));
+            index.ingest(Collections.singletonList(LocalBucketDelta.EMPTY));
             assertThat(index.needsCheckpoint()).isFalse();
         }
-        index.ingest(null, Collections.singletonList(LocalBucketDelta.EMPTY));
+        index.ingest(Collections.singletonList(LocalBucketDelta.EMPTY));
         assertThat(index.needsCheckpoint()).isTrue();
     }
 
     /** A new leader counts from the checkpoint it loads. */
     @Test
-    void testNeedsCheckpointOnANewLeader() throws Exception {
+    void testNeedsCheckpointOnNewLeader() throws Exception {
         for (int i = 0; i < 2000; i++) {
             rows.put("key" + i, new FilePos(0, i));
         }
         ingest("file2", Collections.emptyList());
+        RegisteredIndexDelta checkpointedDelta = bucketDeltas.latestDelta();
         try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            bucketDeltas.writeCheckpoint(writer.writeSst(tempDir), writer.dataFileNamesById);
+            bucketDeltas.writeCheckpoint(
+                    checkpointedDelta, writer.writeSst(tempDir), writer.dataFileNamesById);
         }
 
         rows.put("a", new FilePos(0, 0));
         try (PositionIndex newIndex = PositionIndex.open(new File(tempDir, "new"), null, null);
-                LocalBucketCheckpoint checkpoint = bucketDeltas.readCheckpoint();
+                LocalBucketCheckpoint checkpoint = bucketDeltas.readCheckpoint(checkpointedDelta);
                 LocalBucketDelta delta = next("file3", Collections.emptyList())) {
-            newIndex.ingest(checkpoint, Collections.singletonList(delta));
+            newIndex.restore(checkpoint, Collections.singletonList(delta));
             assertThat(newIndex.needsCheckpoint()).isFalse();
             assertThat(DeletionVectorsTestUtils.lookup(newIndex, "a", "b"))
                     .containsOnly(entry("file1", bitmapOf(1)), entry("file3", bitmapOf(0)));
@@ -177,26 +180,27 @@ class PositionIndexTest {
 
     /** Deltas ingested during a checkpoint don't change it, and count towards the next one. */
     @Test
-    void testIngestDuringACheckpoint() throws Exception {
+    void testIngestDuringCheckpoint() throws Exception {
         rows.put("a", null);
         ingest("file2", Collections.emptyList());
-        CheckpointWriter writer = index.newCheckpointWriter();
-        rows.put("a", new FilePos(0, 0));
-        rows.put("b", null);
-        rows.put("c", new FilePos(0, 1));
-        ingest("file3", Collections.singletonList("file1"));
+        RegisteredIndexDelta checkpointedDelta = bucketDeltas.latestDelta();
+        try (CheckpointWriter writer = index.newCheckpointWriter()) {
+            rows.put("a", new FilePos(0, 0));
+            rows.put("b", null);
+            rows.put("c", new FilePos(0, 1));
+            ingest("file3", Collections.singletonList("file1"));
 
-        File sst = writer.writeSst(tempDir);
-        writer.close();
-        index.completeCheckpoint(writer);
+            File sst = writer.writeSst(tempDir);
+            index.completeCheckpoint(writer);
+            assertThat(writer.dataFileNamesById).containsValues("file1", "file2").hasSize(2);
+            bucketDeltas.writeCheckpoint(checkpointedDelta, sst, writer.dataFileNamesById);
+        }
         assertThat(index.needsCheckpoint()).isTrue();
         assertThat(lookup("a", "c")).containsOnly(entry("file3", bitmapOf(0, 1)));
 
-        assertThat(writer.dataFileNamesById).containsValues("file1", "file2").hasSize(2);
-        bucketDeltas.writeCheckpoint(sst, writer.dataFileNamesById);
         try (PositionIndex newIndex = PositionIndex.open(new File(tempDir, "new"), null, null);
-                LocalBucketCheckpoint checkpoint = bucketDeltas.readCheckpoint()) {
-            newIndex.ingest(checkpoint, Collections.emptyList());
+                LocalBucketCheckpoint checkpoint = bucketDeltas.readCheckpoint(checkpointedDelta)) {
+            newIndex.restore(checkpoint, Collections.emptyList());
             assertThat(DeletionVectorsTestUtils.lookup(newIndex, "b", "c"))
                     .containsOnly(entry("file1", bitmapOf(1, 2)));
             assertThatThrownBy(() -> DeletionVectorsTestUtils.lookup(newIndex, "a"))
@@ -204,8 +208,20 @@ class PositionIndexTest {
         }
     }
 
+    /** The rows that the checkpoint doesn't have would stay in the index. */
     @Test
-    void testCheckpointOfAnEmptyIndex() throws Exception {
+    void testRestoreIntoIndexWithRows() throws Exception {
+        RegisteredIndexDelta latest = bucketDeltas.latestDelta();
+        bucketDeltas.writeCheckpoint(latest, null, Collections.emptyMap());
+        try (LocalBucketCheckpoint checkpoint = bucketDeltas.readCheckpoint(latest)) {
+            assertThatThrownBy(() -> index.restore(checkpoint, Collections.emptyList()))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("into a position index with rows");
+        }
+    }
+
+    @Test
+    void testCheckpointOfEmptyIndex() throws Exception {
         rows.put("a", null);
         rows.put("b", null);
         rows.put("c", null);
@@ -221,7 +237,7 @@ class PositionIndexTest {
 
     /** A close waits for a running checkpoint, which ends early. */
     @Test
-    void testCloseDuringACheckpoint() throws Exception {
+    void testCloseDuringCheckpoint() throws Exception {
         CompletableFuture<Void> close;
         try (CheckpointWriter writer = index.newCheckpointWriter()) {
             close = CompletableFuture.runAsync(index::close);
@@ -251,7 +267,7 @@ class PositionIndexTest {
 
     private void ingest(String addedFile, List<String> removedFiles) throws IOException {
         try (LocalBucketDelta delta = next(addedFile, removedFiles)) {
-            index.ingest(null, Collections.singletonList(delta));
+            index.ingest(Collections.singletonList(delta));
         }
     }
 

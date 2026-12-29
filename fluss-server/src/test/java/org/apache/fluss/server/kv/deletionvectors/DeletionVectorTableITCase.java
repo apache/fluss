@@ -48,13 +48,13 @@ import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.CommitLakeTableSnapshotRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
+import org.apache.fluss.rpc.messages.PbLakeDvEntry;
 import org.apache.fluss.rpc.messages.PutKvResponse;
 import org.apache.fluss.server.coordinator.MetadataManager;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
-import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
@@ -64,7 +64,6 @@ import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
 
 import javax.annotation.Nullable;
 
@@ -83,6 +82,7 @@ import static org.apache.fluss.fs.utils.FileSystemUtils.writeBytes;
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
+import static org.apache.fluss.server.kv.deletionvectors.DeletionVectorsTestUtils.deserialize;
 import static org.apache.fluss.server.testutils.KvTestUtils.assertLookupResponse;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newLookupRequest;
 import static org.apache.fluss.server.testutils.RpcMessageTestUtils.newPutKvRequest;
@@ -124,6 +124,8 @@ class DeletionVectorTableITCase {
     private final KvRecordFactory records = KvRecordFactory.of(DATA1_ROW_TYPE);
     // the table's own encoding, which a new leader's log replay uses
     private KeyEncoder keyEncoder;
+    // the largest data file id in the lake snapshots of the test's table
+    private long maxFileId = LakeIndexRegistration.NO_FILE_ID;
 
     @Test
     void testVersionOffsetsSurviveALeaderChange() throws Exception {
@@ -199,7 +201,7 @@ class DeletionVectorTableITCase {
 
     /** A leader follows the registered lake snapshots, and a new leader starts from the latest. */
     @Test
-    void testLeadersLoadTheLatestLakeSnapshot() throws Exception {
+    void testLeadersLoadLatestLakeSnapshot() throws Exception {
         TableBucket tb = createTableBucket("dv_snapshots");
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
         TabletServerGateway gateway = FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
@@ -234,7 +236,7 @@ class DeletionVectorTableITCase {
 
     /** The coordinator drops old lake snapshots, as the leader writes checkpoints. */
     @Test
-    void testNewLeaderStartsFromACheckpoint() throws Exception {
+    void testNewLeaderStartsFromCheckpoint() throws Exception {
         TableBucket tb = createTableBucket("dv_checkpoints");
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
         TabletServerGateway gateway = FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
@@ -244,9 +246,8 @@ class DeletionVectorTableITCase {
         waitUntil(
                 () -> {
                     long snapshotId = lastSnapshotId.incrementAndGet();
-                    // rewrites both rows
-                    commitLakeSnapshot(
-                            tb, snapshotId, snapshotId - 1, 2, "file" + snapshotId, 1, 2);
+                    // k2 stays in file0
+                    commitLakeSnapshot(tb, snapshotId, snapshotId - 1, 2, "file" + snapshotId, 1);
                     return registeredSnapshots(tb).get(0).getSnapshotId() > 0;
                 },
                 Duration.ofMinutes(1),
@@ -262,9 +263,12 @@ class DeletionVectorTableITCase {
                                     newReplica.getLeaderId()),
                             tb);
             assertThat(response.getReadableSnapshotId()).isEqualTo(lastSnapshotId.get());
+            // the remaining deltas don't have k2, so its row comes from the checkpoint
             assertThat(response.getLakeDvEntriesList()).hasSize(1);
-            assertThat(response.getLakeDvEntryAt(0).getFilePath())
-                    .isEqualTo("file" + lastSnapshotId.get());
+            PbLakeDvEntry lakeDvEntry = response.getLakeDvEntryAt(0);
+            assertThat(lakeDvEntry.getFilePath()).isEqualTo("file0");
+            assertThat(deserialize(lakeDvEntry.getDeletedPositionsBitmap()).toArray())
+                    .containsExactly(1);
         } finally {
             FLUSS_CLUSTER_EXTENSION.startTabletServer(leader);
         }
@@ -272,7 +276,7 @@ class DeletionVectorTableITCase {
 
     /** A new leader also reads the changes that only the remote log still has. */
     @Test
-    void testNewLeaderReadsTheRemoteLog() throws Exception {
+    void testNewLeaderReadsRemoteLog() throws Exception {
         TableBucket tb = createTableBucket("dv_remote_log");
         int leader = FLUSS_CLUSTER_EXTENSION.waitAndGetLeader(tb);
         TabletServerGateway gateway = FLUSS_CLUSTER_EXTENSION.newTabletServerClientForNode(leader);
@@ -342,15 +346,15 @@ class DeletionVectorTableITCase {
         String manifest;
         try (StagedBucketWriter bucketWriter = store.stageBucket(tb, baseSnapshotId);
                 IndexDeltaWriter deltaWriter =
-                        store.newDelta(
-                                new PositionIndexDeltaBase(
-                                        baseSnapshotId, LakeIndexRegistration.NO_FILE_ID))) {
+                        store.newDelta(new PositionIndexDeltaBase(baseSnapshotId, maxFileId))) {
             for (int i = 0; i < keys.length; i++) {
                 bucketWriter.put(key(keys[i]), new FilePos(0, i));
             }
             bucketWriter.addFile(0, dataFile);
             deltaWriter.addStagedBucket(bucketWriter.finish());
-            manifest = deltaWriter.finish().getManifest();
+            LakeIndexRegistration registration = deltaWriter.finish();
+            manifest = registration.getManifest();
+            maxFileId = registration.getMaxFileId();
         }
         FsPath offsets = new FsPath(lakeTableDir, snapshotId + ".offsets");
         writeBytes(
@@ -463,9 +467,8 @@ class DeletionVectorTableITCase {
         assertThat(response.getReadableSnapshotId()).isEqualTo(-1);
         assertThat(response.getLogStartOffset()).isZero();
         assertThat(response.getLakeDvEntriesList()).isEmpty();
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, response.getLogDvBitmap());
-        assertThat(bitmap.toArray()).containsExactly(logDeletionVector);
+        assertThat(deserialize(response.getLogDvBitmap()).toArray())
+                .containsExactly(logDeletionVector);
     }
 
     private static GetDeletionVectorsResponse waitForDeletionVectors(

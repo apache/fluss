@@ -2855,13 +2855,13 @@ public class ConfigOptions {
                             "The number of threads that the server uses to asynchronously flush primary-key table writes to RocksDB. "
                                     + "The default value is 10.");
 
-    public static final ConfigOption<Integer> KV_DELETION_VECTORS_MAX_CONCURRENT_REBUILDS =
-            key("kv.deletion-vectors.max-concurrent-rebuilds")
+    public static final ConfigOption<Integer> KV_DELETION_VECTORS_REBUILD_THREAD_NUM =
+            key("kv.deletion-vectors.rebuild-thread-num")
                     .intType()
                     .defaultValue(4)
                     .withDescription(
-                            "The maximum number of buckets whose deletion vectors a tablet server rebuilds at the same time "
-                                    + "after it became their leader. The default value is 4.");
+                            "The number of threads that the server uses to rebuild the deletion vectors of buckets after it became their leader. "
+                                    + "The default value is 4.");
 
     /**
      * @deprecated This option is deprecated. Please use {@link ConfigOptions#SERVER_IO_POOL_SIZE}
