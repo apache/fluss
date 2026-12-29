@@ -69,6 +69,8 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -81,6 +83,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -487,11 +490,11 @@ public class RebalanceManagerTest {
             persistInitialTask(
                     testingClient, new RebalanceTask(rebalanceId, NOT_STARTED, plan), remote);
             rebalanceManager.registerRebalance(rebalanceId, plan);
-            testingClient.failNextCancellationAfterCommitWithBadVersion();
+            testingClient.cancellationWriteBeforeBadVersion = UnaryOperator.identity();
 
             rebalanceManager.cancelRebalance(rebalanceId);
 
-            assertThat(testingClient.failNextCancellationAfterCommitWithBadVersion).isFalse();
+            assertThat(testingClient.cancellationWriteBeforeBadVersion).isNull();
             RebalanceTask persistedTask = rebalanceManager.loadPersistedRebalanceTask().get();
             assertThat(persistedTask.isCancelRequested()).isTrue();
             assertThat(persistedTask.getCanceledBuckets()).isEqualTo(pending);
@@ -511,6 +514,36 @@ public class RebalanceManagerTest {
             assertThat(rebalanceManager.loadPersistedRebalanceTask().get().getRebalanceStatus())
                     .isEqualTo(CANCELED);
             assertThat(rebalanceManager.getRebalanceStatus()).isEqualTo(CANCELED);
+        }
+    }
+
+    @Test
+    void testInlineCancellationDoesNotConfirmDifferentCanceledBuckets() throws Exception {
+        rebalanceManager.close();
+        try (TestingZooKeeperClient testingClient = new TestingZooKeeperClient()) {
+            rebalanceManager = createManager(new Configuration(), testingClient);
+            TableBucket running = new TableBucket(1L, 0);
+            TableBucket pending = new TableBucket(1L, 1);
+            Map<TableBucket, RebalancePlanForBucket> plan = plans(running, pending);
+            String rebalanceId = "different-inline-cancellation";
+            testingClient.registerRebalanceTask(new RebalanceTask(rebalanceId, NOT_STARTED, plan));
+            rebalanceManager.registerRebalance(rebalanceId, plan, 1_000L);
+            testingClient.cancellationWriteBeforeBadVersion =
+                    ignored ->
+                            RebalanceTaskZNodeData.inline(
+                                    new RebalanceTask(
+                                            rebalanceId,
+                                            REBALANCING,
+                                            plan,
+                                            true,
+                                            plan.keySet(),
+                                            1_000L,
+                                            -1L));
+
+            assertThatThrownBy(() -> rebalanceManager.cancelRebalance(rebalanceId))
+                    .isInstanceOf(RebalanceFailureException.class)
+                    .hasCauseInstanceOf(KeeperException.BadVersionException.class);
+            assertThat(rebalanceManager.isCancelRequested()).isFalse();
         }
     }
 
@@ -1447,7 +1480,7 @@ public class RebalanceManagerTest {
 
         private boolean failNextFinalWrite;
         private boolean failNextFinalWriteAfterCommitWithBadVersion;
-        private boolean failNextCancellationAfterCommitWithBadVersion;
+        private @Nullable UnaryOperator<RebalanceTaskZNodeData> cancellationWriteBeforeBadVersion;
 
         private TestingZooKeeperClient() {
             super(createCuratorFrameworkWrapper(), createConfiguration());
@@ -1455,10 +1488,6 @@ public class RebalanceManagerTest {
 
         private void failNextFinalWrite() {
             failNextFinalWrite = true;
-        }
-
-        private void failNextCancellationAfterCommitWithBadVersion() {
-            failNextCancellationAfterCommitWithBadVersion = true;
         }
 
         @Override
@@ -1476,14 +1505,15 @@ public class RebalanceManagerTest {
                 failNextFinalWrite = false;
                 throw new RuntimeException("Expected finalization failure");
             }
-            if (failNextCancellationAfterCommitWithBadVersion
+            if (cancellationWriteBeforeBadVersion != null
                     && status == REBALANCING
                     && (data.isInline()
                             ? data.getInlineTask().isCancelRequested()
                             : data.getRemoteTaskHandle().isCancelRequested())) {
-                failNextCancellationAfterCommitWithBadVersion = false;
+                RebalanceTaskZNodeData committed = cancellationWriteBeforeBadVersion.apply(data);
+                cancellationWriteBeforeBadVersion = null;
                 super.upsertRebalanceTaskData(
-                        data, expectedRebalanceZkVersion, expectedCoordinatorEpochZkVersion);
+                        committed, expectedRebalanceZkVersion, expectedCoordinatorEpochZkVersion);
                 throw new KeeperException.BadVersionException();
             }
             super.upsertRebalanceTaskData(

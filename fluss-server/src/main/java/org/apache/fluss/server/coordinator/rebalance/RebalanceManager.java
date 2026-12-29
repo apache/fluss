@@ -230,10 +230,11 @@ public class RebalanceManager implements ServerReconfigurable {
                 ConfigOptions.COORDINATOR_REBALANCE_MAX_TRACKED_TIMED_OUT_TASKS.key(),
                 maxTrackedTimedOutTasks);
         this.rebalanceExecutor = rebalanceExecutor;
-        this.rebalanceTaskStore =
-                new RebalanceTaskStore(zkClient, zkClient.getDefaultRemoteDataDir(), ioExecutor);
-        this.eventManager = eventManager;
         this.clock = clock == null ? SystemClock.getInstance() : clock;
+        this.rebalanceTaskStore =
+                new RebalanceTaskStore(
+                        zkClient, zkClient.getDefaultRemoteDataDir(), ioExecutor, this.clock);
+        this.eventManager = eventManager;
         this.scheduler = scheduler;
         this.goalOptimizer = new GoalOptimizer();
         validate(conf);

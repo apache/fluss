@@ -19,6 +19,8 @@ package org.apache.fluss.server.zk.data;
 
 import javax.annotation.Nullable;
 
+import java.util.Objects;
+
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -71,5 +73,35 @@ public final class RebalanceTaskZNodeData {
     public RebalanceTaskHandle getRemoteTaskHandle() {
         checkState(remoteTaskHandle != null, "The rebalance task is stored inline.");
         return remoteTaskHandle;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof RebalanceTaskZNodeData)) {
+            return false;
+        }
+        RebalanceTaskZNodeData that = (RebalanceTaskZNodeData) o;
+        return Objects.equals(inlineTask, that.inlineTask)
+                && Objects.equals(remoteTaskHandle, that.remoteTaskHandle);
+    }
+
+    @Override
+    public int hashCode() {
+        return Objects.hash(inlineTask, remoteTaskHandle);
+    }
+
+    @Override
+    public String toString() {
+        if (inlineTask != null) {
+            return "RebalanceTaskZNodeData{inlineRebalanceId='"
+                    + inlineTask.getRebalanceId()
+                    + "', status="
+                    + inlineTask.getRebalanceStatus()
+                    + '}';
+        }
+        return "RebalanceTaskZNodeData{remoteTaskHandle=" + remoteTaskHandle + '}';
     }
 }

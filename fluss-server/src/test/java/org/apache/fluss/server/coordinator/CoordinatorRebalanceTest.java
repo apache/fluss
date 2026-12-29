@@ -1365,7 +1365,8 @@ class CoordinatorRebalanceTest extends CoordinatorEventProcessorTestBase {
     }
 
     private Optional<RebalanceTask> loadPersistedRebalanceTask() throws Exception {
-        return new RebalanceTaskStore(zookeeperClient, remoteDataDir, Runnable::run).load();
+        return new RebalanceTaskStore(zookeeperClient, remoteDataDir, Runnable::run, testClock)
+                .load();
     }
 
     private void restartCoordinator(@Nullable ConcurrentLinkedDeque<PendingNotify> responses)

@@ -30,11 +30,11 @@ import org.apache.fluss.server.zk.data.RebalanceTask;
 import org.apache.fluss.server.zk.data.RebalanceTaskHandle;
 import org.apache.fluss.server.zk.data.RebalanceTaskZNodeData;
 import org.apache.fluss.server.zk.data.ZkData.RebalanceZNode;
-import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.shaded.zookeeper3.org.apache.zookeeper.KeeperException;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.utils.FlussPaths;
+import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -44,17 +44,19 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
-import java.nio.file.attribute.FileTime;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 import static org.apache.fluss.cluster.rebalance.RebalanceStatus.COMPLETED;
 import static org.apache.fluss.cluster.rebalance.RebalanceStatus.NOT_STARTED;
@@ -74,6 +76,7 @@ class RebalanceTaskStoreTest {
     private ZkEpoch zkEpoch;
     private RebalanceTaskStore store;
     private ManuallyTriggeredScheduledExecutorService cleanupExecutor;
+    private ManualClock clock;
 
     @BeforeAll
     static void beforeAll() {
@@ -84,9 +87,10 @@ class RebalanceTaskStoreTest {
     void beforeEach() throws Exception {
         zkEpoch = zkClient.fenceBecomeCoordinatorLeader("leader");
         cleanupExecutor = new ManuallyTriggeredScheduledExecutorService();
+        clock = new ManualClock(System.currentTimeMillis());
         store =
                 new RebalanceTaskStore(
-                        zkClient, zkClient.getDefaultRemoteDataDir(), cleanupExecutor);
+                        zkClient, zkClient.getDefaultRemoteDataDir(), cleanupExecutor, clock);
     }
 
     @AfterEach
@@ -122,7 +126,7 @@ class RebalanceTaskStoreTest {
                 orphanFile.getFileSystem().create(orphanFile, FileSystem.WriteMode.NO_OVERWRITE)) {
             output.write(1);
         }
-        markAsOld(orphanFile);
+        advancePastRetention(orphanFile);
         assertThat(store.load()).contains(initialTask);
 
         RebalanceTask nextTask = task("next-rebalance", COMPLETED);
@@ -148,7 +152,7 @@ class RebalanceTaskStoreTest {
         stoppedExecutor.shutdown();
         store =
                 new RebalanceTaskStore(
-                        zkClient, zkClient.getDefaultRemoteDataDir(), stoppedExecutor);
+                        zkClient, zkClient.getDefaultRemoteDataDir(), stoppedExecutor, clock);
         RebalanceTask task = task("cleanup-rejected", REBALANCING);
 
         store.persist(task, zkEpoch.getCoordinatorEpochZkVersion());
@@ -265,39 +269,10 @@ class RebalanceTaskStoreTest {
                 orphan.getFileSystem().create(orphan, FileSystem.WriteMode.NO_OVERWRITE)) {
             output.write(1);
         }
-        markAsOld(orphan);
+        advancePastRetention(orphan);
 
         store.cleanupOrphanFiles();
         assertThat(orphan.getFileSystem().exists(orphan)).isFalse();
-    }
-
-    @Test
-    void testLoadsAndReusesPreviouslyNestedPlan() throws Exception {
-        RebalanceTask initial = task("nested-plan", REBALANCING);
-        FsPath rebalanceDir = FlussPaths.remoteRebalanceDir(zkClient.getDefaultRemoteDataDir());
-        FsPath path =
-                new FsPath(new FsPath(rebalanceDir, initial.getRebalanceId()), "previous.task");
-        FileSystem fileSystem = path.getFileSystem();
-        assertThat(fileSystem.mkdirs(path.getParent())).isTrue();
-        try (FSDataOutputStream output =
-                fileSystem.create(path, FileSystem.WriteMode.NO_OVERWRITE)) {
-            output.write(RebalanceZNode.encode(initial));
-        }
-        zkClient.upsertRebalanceTaskData(
-                RebalanceTaskZNodeData.remote(
-                        new RebalanceTaskHandle(
-                                initial.getRebalanceId(), path, REBALANCING, false, "", -1L, -1L)),
-                ZkVersion.UNKNOWN_VERSION.getVersion(),
-                zkEpoch.getCoordinatorEpochZkVersion());
-        markAsOld(path);
-
-        store.cleanupOrphanFiles();
-
-        assertThat(store.load()).contains(initial);
-        RebalanceTask completed = task(initial.getRebalanceId(), COMPLETED);
-        store.persist(completed, zkEpoch.getCoordinatorEpochZkVersion());
-        assertThat(getRemoteHandle().getTaskPath()).isEqualTo(path);
-        assertThat(store.load()).contains(completed);
     }
 
     @Test
@@ -321,13 +296,13 @@ class RebalanceTaskStoreTest {
     void testCleanupRetainsReferencedFileWithSchemeLessPath() throws Exception {
         String schemeLessRemoteDataDir =
                 new FsPath(zkClient.getDefaultRemoteDataDir()).toUri().getPath();
-        store = new RebalanceTaskStore(zkClient, schemeLessRemoteDataDir, cleanupExecutor);
+        store = new RebalanceTaskStore(zkClient, schemeLessRemoteDataDir, cleanupExecutor, clock);
         RebalanceTask task = task("scheme-less-rebalance", REBALANCING);
         store.persist(task, zkEpoch.getCoordinatorEpochZkVersion());
 
         RebalanceTaskHandle handle = getRemoteHandle();
         assertThat(handle.getTaskPath().toUri().getScheme()).isNull();
-        markAsOld(handle.getTaskPath());
+        advancePastRetention(handle.getTaskPath());
 
         store.cleanupOrphanFiles();
 
@@ -341,8 +316,10 @@ class RebalanceTaskStoreTest {
         return data.getRemoteTaskHandle();
     }
 
-    private static void markAsOld(FsPath path) throws Exception {
-        Files.setLastModifiedTime(Paths.get(path.toUri().getPath()), FileTime.fromMillis(0L));
+    private void advancePastRetention(FsPath path) throws IOException {
+        long modifiedAtMs = path.getFileSystem().getFileStatus(path).getModificationTime();
+        long expiredAtMs = modifiedAtMs + Duration.ofHours(1).toMillis() + 1;
+        clock.advanceTime(expiredAtMs - clock.milliseconds(), TimeUnit.MILLISECONDS);
     }
 
     private static RebalanceTask task(

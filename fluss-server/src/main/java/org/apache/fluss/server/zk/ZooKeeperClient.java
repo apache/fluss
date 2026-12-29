@@ -2799,7 +2799,7 @@ public class ZooKeeperClient implements AutoCloseable {
      *
      * @param path the path to create
      * @param data the data to write
-     * @param throwIfPathExists whether to throw exception if path exist
+     * @param throwIfPathExists whether to throw if the target node already exists
      * @throws Exception if any error occurs
      */
     public void createRecursiveWithEpochCheck(
@@ -2834,8 +2834,7 @@ public class ZooKeeperClient implements AutoCloseable {
             } else {
                 // indexOfLastSlash > 0
                 String parentPath = path.substring(0, indexOfLastSlash);
-                createRecursiveWithEpochCheck(
-                        parentPath, null, expectedZkVersion, throwIfPathExists);
+                createRecursiveWithEpochCheck(parentPath, null, expectedZkVersion, false);
                 // After creating parent (or if parent is root), retry creating the original path
                 zkClient.transaction().forOperations(ops);
             }

@@ -66,6 +66,7 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.RebalanceTask;
+import org.apache.fluss.server.zk.data.RebalanceTaskZNodeData;
 import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.ServerTags;
 import org.apache.fluss.server.zk.data.TableAssignment;
@@ -78,6 +79,7 @@ import org.apache.fluss.server.zk.data.ZkData.LeaderAndIsrZNode;
 import org.apache.fluss.server.zk.data.ZkData.PartitionIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableIdZNode;
 import org.apache.fluss.server.zk.data.ZkData.TableZNode;
+import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.server.zk.data.lease.KvSnapshotLeaseMetadata;
 import org.apache.fluss.shaded.curator5.org.apache.curator.CuratorZookeeperClient;
 import org.apache.fluss.shaded.curator5.org.apache.curator.framework.CuratorFramework;
@@ -1432,6 +1434,39 @@ class ZooKeeperClientTest {
         zookeeperClient.updateServerTags(new ServerTags(Collections.emptyMap()));
         assertThat(zookeeperClient.getServerTags())
                 .hasValue(new ServerTags(Collections.emptyMap()));
+    }
+
+    @Test
+    void testRebalanceCreateToleratesConcurrentParentCreation() throws Exception {
+        String parent = "/cluster";
+        assertThat(zookeeperClient.getOrEmpty(parent)).isEmpty();
+        Configuration conf = new Configuration().set(ConfigOptions.REMOTE_DATA_DIR, remoteDataDir);
+        ZooKeeperClient racingClient =
+                new ZooKeeperClient(zookeeperClient.getCuratorFrameworkWrapper(), conf) {
+                    @Override
+                    public void createRecursiveWithEpochCheck(
+                            String path, byte[] data, int version, boolean throwIfPathExists)
+                            throws Exception {
+                        if (parent.equals(path)) {
+                            // Another writer creates the parent after the leaf create sees NoNode.
+                            zookeeperClient.getCuratorClient().create().forPath(parent);
+                        }
+                        super.createRecursiveWithEpochCheck(path, data, version, throwIfPathExists);
+                    }
+                };
+        RebalanceTask task = new RebalanceTask("rebalance", NOT_STARTED, Collections.emptyMap());
+        RebalanceTaskZNodeData data = RebalanceTaskZNodeData.inline(task);
+        int missingVersion = ZkVersion.UNKNOWN_VERSION.getVersion();
+        int epochVersion = zkEpoch.getCoordinatorEpochZkVersion();
+
+        racingClient.upsertRebalanceTaskData(data, missingVersion, epochVersion);
+
+        assertThat(zookeeperClient.getRebalanceTask()).hasValue(task);
+        assertThatThrownBy(
+                        () ->
+                                racingClient.upsertRebalanceTaskData(
+                                        data, missingVersion, epochVersion))
+                .isInstanceOf(KeeperException.NodeExistsException.class);
     }
 
     @Test

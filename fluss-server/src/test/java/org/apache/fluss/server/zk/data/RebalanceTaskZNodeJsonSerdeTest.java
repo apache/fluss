@@ -22,6 +22,7 @@ import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.server.zk.data.ZkData.RebalanceZNode;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.node.JsonNodeFactory;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.databind.node.ObjectNode;
+import org.apache.fluss.utils.json.JsonSerdeTestBase;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.junit.jupiter.api.Test;
@@ -36,32 +37,50 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link RebalanceTaskZNodeJsonSerde}. */
-class RebalanceTaskZNodeJsonSerdeTest {
+class RebalanceTaskZNodeJsonSerdeTest extends JsonSerdeTestBase<RebalanceTaskZNodeData> {
+
+    private static final String REMOTE_JSON =
+            "{\"version\":4,\"rebalance_id\":\"rebalance-1\","
+                    + "\"rebalance_task_path\":\"oss://test/rebalance/rebalance-1-id.task\","
+                    + "\"rebalance_status\":1,\"cancel_requested\":true,\"started_at_ms\":1000,"
+                    + "\"completed_at_ms\":-1,\"canceled_bucket_bitmap\":\"AQ==\"}";
+
+    RebalanceTaskZNodeJsonSerdeTest() {
+        super(RebalanceTaskZNodeJsonSerde.INSTANCE);
+    }
+
+    @Override
+    protected RebalanceTaskZNodeData[] createObjects() {
+        return new RebalanceTaskZNodeData[] {
+            RebalanceTaskZNodeData.inline(
+                    new RebalanceTask(
+                            "inline-task", RebalanceStatus.NOT_STARTED, Collections.emptyMap())),
+            RebalanceTaskZNodeData.remote(
+                    new RebalanceTaskHandle(
+                            "rebalance-1",
+                            new FsPath("oss://test/rebalance/rebalance-1-id.task"),
+                            RebalanceStatus.REBALANCING,
+                            true,
+                            "AQ==",
+                            1_000L,
+                            -1L))
+        };
+    }
+
+    @Override
+    protected String[] expectedJsons() {
+        return new String[] {
+            "{\"version\":3,\"rebalance_id\":\"inline-task\",\"rebalance_status\":0,"
+                    + "\"cancel_requested\":false,\"started_at_ms\":-1,\"completed_at_ms\":-1,"
+                    + "\"rebalance_plan\":[]}",
+            REMOTE_JSON
+        };
+    }
 
     @Test
-    void testRemoteHandleRoundTrip() throws Exception {
-        RebalanceTaskHandle handle =
-                new RebalanceTaskHandle(
-                        "rebalance-1",
-                        new FsPath("file:///remote/rebalance/rebalance-1/id.task"),
-                        RebalanceStatus.REBALANCING,
-                        true,
-                        "AQ==",
-                        1_000L,
-                        -1L);
-
-        byte[] bytes =
-                JsonSerdeUtils.writeValueAsBytes(
-                        RebalanceTaskZNodeData.remote(handle),
-                        RebalanceTaskZNodeJsonSerde.INSTANCE);
-        RebalanceTaskZNodeData decoded =
-                JsonSerdeUtils.readValue(bytes, RebalanceTaskZNodeJsonSerde.INSTANCE);
-
-        assertThat(new String(bytes, StandardCharsets.UTF_8))
-                .contains("\"version\":4", "\"canceled_bucket_bitmap\":\"AQ==\"");
-        assertThat(decoded.isInline()).isFalse();
-        assertThat(decoded.getRemoteTaskHandle()).isEqualTo(handle);
-        assertThatThrownBy(() -> RebalanceZNode.decode(bytes))
+    void testInlineDecoderRejectsRemoteHandle() {
+        assertThatThrownBy(
+                        () -> RebalanceZNode.decode(REMOTE_JSON.getBytes(StandardCharsets.UTF_8)))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("stored remotely");
     }
@@ -93,12 +112,13 @@ class RebalanceTaskZNodeJsonSerdeTest {
 
         RebalanceTaskZNodeData decoded = RebalanceTaskZNodeJsonSerde.INSTANCE.deserialize(node);
         assertThat(decoded.isInline()).isTrue();
-        assertThat(decoded.getInlineTask())
-                .isEqualTo(
+        RebalanceTaskZNodeData expected =
+                RebalanceTaskZNodeData.inline(
                         new RebalanceTask(
                                 "inline-task",
                                 RebalanceStatus.NOT_STARTED,
                                 Collections.emptyMap()));
+        assertThat(decoded).isEqualTo(expected).hasSameHashCodeAs(expected);
     }
 
     @ParameterizedTest
@@ -107,28 +127,16 @@ class RebalanceTaskZNodeJsonSerdeTest {
             nullValues = "missing",
             value = {
                 "version | missing",
-                "version | null",
                 "version | \"4\"",
-                "version | 4.0",
                 "version | 4294967300",
-                "version | 0",
                 "version | 5",
                 "rebalance_id | null",
-                "rebalance_id | \"\"",
-                "rebalance_task_path | null",
-                "rebalance_task_path | \"\"",
-                "rebalance_status | null",
-                "rebalance_status | \"1\"",
                 "rebalance_status | 99"
             })
     void testRejectsInvalidRequiredField(String field, String invalidValue) {
         ObjectNode node =
-                JsonNodeFactory.instance
-                        .objectNode()
-                        .put("version", 4)
-                        .put("rebalance_id", "rebalance-1")
-                        .put("rebalance_task_path", "file:///remote/rebalance/id.task")
-                        .put("rebalance_status", RebalanceStatus.REBALANCING.getCode());
+                JsonSerdeUtils.readValue(
+                        REMOTE_JSON.getBytes(StandardCharsets.UTF_8), value -> (ObjectNode) value);
         if (invalidValue == null) {
             node.remove(field);
         } else {

@@ -101,14 +101,15 @@ public class RebalanceTask {
             Set<TableBucket> canceledBuckets,
             long startedAtMs,
             long completedAtMs) {
-        this.rebalanceId = rebalanceId;
-        this.rebalanceStatus = rebalanceStatus;
-        this.cancelRequested = cancelRequested;
-        this.canceledBuckets = new HashSet<>(canceledBuckets);
-        this.startedAtMs = startedAtMs;
-        this.completedAtMs = completedAtMs;
-        this.planForBuckets = new HashMap<>();
-        this.planForBucketsOfPartitionedTable = new HashMap<>();
+        this(
+                rebalanceId,
+                rebalanceStatus,
+                cancelRequested,
+                canceledBuckets,
+                startedAtMs,
+                completedAtMs,
+                new HashMap<>(),
+                new HashMap<>());
 
         for (Map.Entry<TableBucket, RebalancePlanForBucket> entry : bucketPlan.entrySet()) {
             TableBucket tableBucket = entry.getKey();
@@ -125,6 +126,43 @@ public class RebalanceTask {
                         .add(rebalancePlanForBucket);
             }
         }
+    }
+
+    private RebalanceTask(
+            String rebalanceId,
+            RebalanceStatus rebalanceStatus,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs,
+            Map<Long, List<RebalancePlanForBucket>> planForBuckets,
+            Map<TablePartition, List<RebalancePlanForBucket>> planForBucketsOfPartitionedTable) {
+        this.rebalanceId = rebalanceId;
+        this.rebalanceStatus = rebalanceStatus;
+        this.cancelRequested = cancelRequested;
+        this.canceledBuckets = new HashSet<>(canceledBuckets);
+        this.startedAtMs = startedAtMs;
+        this.completedAtMs = completedAtMs;
+        this.planForBuckets = planForBuckets;
+        this.planForBucketsOfPartitionedTable = planForBucketsOfPartitionedTable;
+    }
+
+    /** Returns a task with updated execution state and the same grouped plan. */
+    public RebalanceTask withState(
+            RebalanceStatus status,
+            boolean cancelRequested,
+            Set<TableBucket> canceledBuckets,
+            long startedAtMs,
+            long completedAtMs) {
+        return new RebalanceTask(
+                rebalanceId,
+                status,
+                cancelRequested,
+                canceledBuckets,
+                startedAtMs,
+                completedAtMs,
+                planForBuckets,
+                planForBucketsOfPartitionedTable);
     }
 
     public String getRebalanceId() {
@@ -155,11 +193,12 @@ public class RebalanceTask {
         return completedAtMs;
     }
 
-    public Map<Long, List<RebalancePlanForBucket>> getPlanForBuckets() {
+    // The serde reads these groups without mutating them; state copies share the same maps.
+    Map<Long, List<RebalancePlanForBucket>> getPlanForBuckets() {
         return planForBuckets;
     }
 
-    public Map<TablePartition, List<RebalancePlanForBucket>> getPlanForBucketsOfPartitionedTable() {
+    Map<TablePartition, List<RebalancePlanForBucket>> getPlanForBucketsOfPartitionedTable() {
         return planForBucketsOfPartitionedTable;
     }
 

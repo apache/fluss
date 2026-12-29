@@ -130,6 +130,12 @@ public final class RebalanceTaskHandle {
                 + status
                 + ", cancelRequested="
                 + cancelRequested
+                + ", startedAtMs="
+                + startedAtMs
+                + ", completedAtMs="
+                + completedAtMs
+                + ", canceledBucketBitmapLength="
+                + canceledBucketBitmap.length()
                 + '}';
     }
 }

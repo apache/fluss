@@ -17,7 +17,6 @@
 
 package org.apache.fluss.server.coordinator.rebalance;
 
-import org.apache.fluss.cluster.rebalance.RebalancePlanForBucket;
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FSDataOutputStream;
 import org.apache.fluss.fs.FileStatus;
@@ -34,6 +33,7 @@ import org.apache.fluss.server.zk.data.ZkVersion;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.RetryUtils;
+import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
 import org.slf4j.Logger;
@@ -51,14 +51,12 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
-import static org.apache.fluss.cluster.rebalance.RebalanceStatus.REBALANCING;
 import static org.apache.fluss.utils.FlussPaths.REBALANCE_TASK_FILE_SUFFIX;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -91,13 +89,15 @@ public final class RebalanceTaskStore {
     private final ZooKeeperClient zkClient;
     private final String remoteDataDir;
     private final Executor cleanupExecutor;
+    private final Clock clock;
 
     /** Creates a task store that uses the supplied executor for remote file cleanup. */
     public RebalanceTaskStore(
-            ZooKeeperClient zkClient, String remoteDataDir, Executor cleanupExecutor) {
+            ZooKeeperClient zkClient, String remoteDataDir, Executor cleanupExecutor, Clock clock) {
         this.zkClient = zkClient;
         this.remoteDataDir = remoteDataDir;
         this.cleanupExecutor = cleanupExecutor;
+        this.clock = clock;
     }
 
     /** Loads the currently committed rebalance task, resolving a remote handle when necessary. */
@@ -121,14 +121,11 @@ public final class RebalanceTaskStore {
                 task.getRebalanceId(),
                 handle.getTaskPath(),
                 handle.getRebalanceId());
-        Map<TableBucket, RebalancePlanForBucket> plan = task.getExecutePlan();
         return Optional.of(
-                new RebalanceTask(
-                        handle.getRebalanceId(),
+                task.withState(
                         handle.getStatus(),
-                        plan,
                         handle.isCancelRequested(),
-                        decodeCanceledBuckets(plan.keySet(), handle.getCanceledBucketBitmap()),
+                        decodeCanceledBuckets(task, handle.getCanceledBucketBitmap()),
                         handle.getStartedAtMs(),
                         handle.getCompletedAtMs()));
     }
@@ -222,9 +219,7 @@ public final class RebalanceTaskStore {
         if (canceled.isEmpty()) {
             return "";
         }
-        List<TableBucket> ordered = new ArrayList<>();
-        task.forEachBucketPlan(plan -> ordered.add(plan.getTableBucket()));
-        ordered.sort(BUCKET_ORDER);
+        List<TableBucket> ordered = orderedBuckets(task);
         BitSet bitmap = new BitSet();
         for (int i = 0; i < ordered.size(); i++) {
             if (canceled.contains(ordered.get(i))) {
@@ -234,16 +229,15 @@ public final class RebalanceTaskStore {
         return Base64.getEncoder().encodeToString(bitmap.toByteArray());
     }
 
-    private static Set<TableBucket> decodeCanceledBuckets(
-            Set<TableBucket> buckets, String encoded) {
+    private static Set<TableBucket> decodeCanceledBuckets(RebalanceTask task, String encoded) {
         if (encoded.isEmpty()) {
             return Collections.emptySet();
         }
         BitSet bitmap = BitSet.valueOf(Base64.getDecoder().decode(encoded));
+        List<TableBucket> ordered = orderedBuckets(task);
         checkState(
-                bitmap.length() <= buckets.size(),
+                bitmap.length() <= ordered.size(),
                 "Cancellation bitmap exceeds the rebalance plan.");
-        List<TableBucket> ordered = orderedBuckets(buckets);
         Set<TableBucket> canceled = new HashSet<>();
         for (int i = bitmap.nextSetBit(0); i >= 0; i = bitmap.nextSetBit(i + 1)) {
             canceled.add(ordered.get(i));
@@ -251,8 +245,9 @@ public final class RebalanceTaskStore {
         return canceled;
     }
 
-    private static List<TableBucket> orderedBuckets(Set<TableBucket> buckets) {
-        List<TableBucket> ordered = new ArrayList<>(buckets);
+    private static List<TableBucket> orderedBuckets(RebalanceTask task) {
+        List<TableBucket> ordered = new ArrayList<>();
+        task.forEachBucketPlan(plan -> ordered.add(plan.getTableBucket()));
         ordered.sort(BUCKET_ORDER);
         return ordered;
     }
@@ -279,15 +274,6 @@ public final class RebalanceTaskStore {
         }
         RebalanceTask expectedTask = expected.getInlineTask();
         RebalanceTask actualTask = actual.getInlineTask();
-        if (expectedTask.getRebalanceStatus() == REBALANCING && expectedTask.isCancelRequested()) {
-            // Inline deserialization can reorder bucket plans. Confirm the cancellation state,
-            // not the plan's iteration order.
-            return expectedTask.getRebalanceId().equals(actualTask.getRebalanceId())
-                    && actualTask.isCancelRequested()
-                    && actualTask
-                            .getCanceledBuckets()
-                            .containsAll(expectedTask.getCanceledBuckets());
-        }
         return expectedTask.getRebalanceId().equals(actualTask.getRebalanceId())
                 && expectedTask.getRebalanceStatus() == actualTask.getRebalanceStatus()
                 && expectedTask.isCancelRequested() == actualTask.isCancelRequested()
@@ -365,7 +351,13 @@ public final class RebalanceTaskStore {
         FsPath rebalanceDir = FlussPaths.remoteRebalanceDir(remoteDataDir);
         try {
             FileSystem fileSystem = rebalanceDir.getFileSystem();
-            FileStatus[] taskFiles = fileSystem.listStatus(rebalanceDir);
+            FileStatus[] taskFiles;
+            try {
+                taskFiles = fileSystem.listStatus(rebalanceDir);
+            } catch (FileNotFoundException ignored) {
+                // Some file systems throw rather than return an empty listing for a missing path.
+                return;
+            }
             if (taskFiles == null || taskFiles.length == 0) {
                 return;
             }
@@ -381,7 +373,7 @@ public final class RebalanceTaskStore {
             }
 
             // Protect recent uploads whose pointer may not have been committed yet.
-            long cutoffMillis = System.currentTimeMillis() - ORPHAN_FILE_RETENTION_MS;
+            long cutoffMillis = clock.milliseconds() - ORPHAN_FILE_RETENTION_MS;
             for (FileStatus taskStatus : taskFiles) {
                 String fileName = taskStatus.getPath().getName();
                 if (!taskStatus.isDir()
