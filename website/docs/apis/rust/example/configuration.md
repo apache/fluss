@@ -33,7 +33,8 @@ config.writer_buffer_wait_timeout_ms = 2000;
 Idempotent writes are enabled by default. Keep `writer_acks` at `"all"` or `"-1"`,
 `writer_retries` positive and `writer_max_inflight_requests_per_bucket` between 1 and 5.
 Retries of the same batch are deduplicated. Submitting the same row twice is still
-two writes.
+two writes. For long-lived writers that may stay idle past the server's writer state
+expiration window, see [Writer ID Recovery](../api-reference.md#writer-id-recovery).
 
 ## SASL Authentication
 

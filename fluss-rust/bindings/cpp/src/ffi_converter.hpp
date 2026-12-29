@@ -247,6 +247,8 @@ inline ffi::FfiConfig to_ffi_config(const Configuration& config) {
     ffi_config.scanner_log_check_crc = config.scanner_log_check_crc;
     ffi_config.writer_batch_timeout_ms = config.writer_batch_timeout_ms;
     ffi_config.writer_enable_idempotence = config.writer_enable_idempotence;
+    ffi_config.writer_recover_on_out_of_order_sequence =
+        config.writer_recover_on_out_of_order_sequence;
     ffi_config.writer_max_inflight_requests_per_bucket =
         config.writer_max_inflight_requests_per_bucket;
     ffi_config.writer_buffer_memory_size = config.writer_buffer_memory_size;

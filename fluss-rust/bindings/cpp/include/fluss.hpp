@@ -1848,6 +1848,8 @@ struct Configuration {
     // Positive retry delay (ms) for failed filesystem token renewals, capped at 5000 ms
     // until the first token is obtained.
     uint64_t filesystem_security_token_renewal_backoff_ms{30000};
+    // Allow an idempotent writer to recover with a new writer ID on OUT_OF_ORDER_SEQUENCE_EXCEPTION
+    bool writer_recover_on_out_of_order_sequence{false};
 };
 
 class Connection {

@@ -26,6 +26,7 @@ const DEFAULT_WRITER_BATCH_SIZE: i32 = 2 * 1024 * 1024;
 const DEFAULT_WRITER_DYNAMIC_BATCH_SIZE_MIN: i32 = 256 * 1024;
 const DEFAULT_WRITER_DYNAMIC_BATCH_SIZE_ENABLED: bool = true;
 const DEFAULT_WRITER_DYNAMIC_CREATE_PARTITION_ENABLED: bool = true;
+const DEFAULT_WRITER_RECOVER_ON_OUT_OF_ORDER_SEQUENCE: bool = false;
 const DEFAULT_RETRIES: i32 = i32::MAX;
 const DEFAULT_PREFETCH_NUM: usize = 4;
 const DEFAULT_DOWNLOAD_THREADS: usize = 3;
@@ -202,6 +203,54 @@ pub struct Config {
     /// Default: true (matching Java CLIENT_WRITER_ENABLE_IDEMPOTENCE)
     #[arg(long, default_value_t = true)]
     pub writer_enable_idempotence: bool,
+
+    /// Allow an idempotent writer to recover with a new writer ID when the next batch of a
+    /// previously acknowledged bucket is rejected with `OutOfOrderSequenceException` (for example
+    /// after idle writer state expires on the server).
+    ///
+    /// A retriable write RPC that might still reach the server (such as a timeout) continues
+    /// retrying under the original writer ID, but permanently prevents future writer ID rotation
+    /// even if a retry succeeds; aborting a sequenced batch for a dropped table also permanently
+    /// prevents future rotation. A later batch's ACK cannot confirm an earlier rejected batch.
+    ///
+    /// Pre-send failures, `DiskWriteLocked`, and `HistoricalPartitionThrottled` fail only that
+    /// batch when the rejected tail sequence can be reclaimed (no prior uncertain attempt and no
+    /// later batch sequenced on that bucket); if retries are exhausted and tail reclamation is
+    /// impossible, the shared writer stops fatally. Non-retriable bucket errors without a prior
+    /// uncertain attempt fail only that batch (`RecordTooLargeException` and other proven
+    /// pre-append rejections adjust sequences on that bucket; unprovable errors such as
+    /// `UnknownServerError` do not roll back the sequence). Pending writes aborted for a dropped
+    /// table (`TableNotExist`) or retries targeting a replaced partition ID (`PartitionNotExists`)
+    /// fail only the affected batches.
+    ///
+    /// Client-side `InvalidBucketRouting` before sending fresh records can be retried with the
+    /// same writer. Server-side `InvalidBucketRouting`, non-reclaimable exhausted retriable
+    /// errors, failures after an uncertain attempt, terminal request-level failures other than a
+    /// reclaimable `DiskWriteLocked` / `HistoricalPartitionThrottled`, and unrecoverable
+    /// out-of-order errors stop the connection's shared writer across all buckets and tables.
+    ///
+    /// The triggering batch reports its own error. If recovery fails, batches awaiting replay
+    /// after a sequence rejection report the recovery error. Explicit acknowledgements in
+    /// the same response remain successful.
+    ///
+    /// If no prior attempt has an unknown outcome, a non-retriable bucket rejection before
+    /// append keeps its own error even if retries remain. `DiskWriteLocked` and
+    /// `HistoricalPartitionThrottled` keep their own errors only after retries are exhausted.
+    ///
+    /// Other aborted writes and new sends fail with non-retriable `Error::WriterClosed`.
+    /// The message distinguishes unsent writes from writes whose delivery outcome is unknown.
+    /// A final rejection cannot rule out an append during an earlier timed-out attempt.
+    /// Check each write's future because `flush()` does not report individual errors.
+    /// Avoid blindly replaying writes with unknown outcomes.
+    /// Create a new connection to resume writing.
+    /// Default: false (matching Java `client.writer.recover-on-out-of-order-sequence`).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_WRITER_RECOVER_ON_OUT_OF_ORDER_SEQUENCE,
+        action = clap::ArgAction::Set
+    )]
+    #[serde(default)]
+    pub writer_recover_on_out_of_order_sequence: bool,
 
     /// Maximum number of in-flight requests per bucket for idempotent writes.
     /// Default: 5 (matching Java client.writer.max-inflight-requests-per-bucket)
@@ -403,6 +452,10 @@ impl std::fmt::Debug for Config {
             .field("writer_batch_timeout_ms", &self.writer_batch_timeout_ms)
             .field("writer_enable_idempotence", &self.writer_enable_idempotence)
             .field(
+                "writer_recover_on_out_of_order_sequence",
+                &self.writer_recover_on_out_of_order_sequence,
+            )
+            .field(
                 "writer_max_inflight_requests_per_bucket",
                 &self.writer_max_inflight_requests_per_bucket,
             )
@@ -486,6 +539,8 @@ impl Default for Config {
             scanner_log_check_crc: true,
             writer_batch_timeout_ms: DEFAULT_WRITER_BATCH_TIMEOUT_MS,
             writer_enable_idempotence: true,
+            writer_recover_on_out_of_order_sequence:
+                DEFAULT_WRITER_RECOVER_ON_OUT_OF_ORDER_SEQUENCE,
             writer_max_inflight_requests_per_bucket:
                 DEFAULT_WRITER_MAX_INFLIGHT_REQUESTS_PER_BUCKET,
             writer_buffer_memory_size: DEFAULT_WRITER_BUFFER_MEMORY_SIZE,
@@ -1247,6 +1302,37 @@ mod tests {
             "false"
         ]));
         assert!(parse(&["--writer-dynamic-create-partition-enabled=true"]));
+    }
+
+    #[test]
+    fn test_writer_recover_on_out_of_order_sequence_config() {
+        let parse = |args: &[&str]| {
+            Config::try_parse_from(std::iter::once("fluss").chain(args.iter().copied()))
+                .expect("parse")
+                .writer_recover_on_out_of_order_sequence
+        };
+        assert!(!parse(&[]));
+        assert!(parse(&[
+            "--writer-recover-on-out-of-order-sequence",
+            "true"
+        ]));
+        assert!(!parse(&["--writer-recover-on-out-of-order-sequence=false"]));
+
+        let mut value = serde_json::to_value(Config::default()).expect("serialize config");
+        let obj = value.as_object_mut().expect("config object");
+        obj.insert("security_sasl_password".to_string(), "".into());
+        obj.remove("writer_recover_on_out_of_order_sequence");
+        let legacy: Config = serde_json::from_value(value.clone()).expect("deserialize legacy");
+        assert!(!legacy.writer_recover_on_out_of_order_sequence);
+
+        for expected in [true, false] {
+            value.as_object_mut().expect("config object").insert(
+                "writer_recover_on_out_of_order_sequence".to_string(),
+                expected.into(),
+            );
+            let parsed: Config = serde_json::from_value(value.clone()).expect("deserialize config");
+            assert_eq!(parsed.writer_recover_on_out_of_order_sequence, expected);
+        }
     }
 
     #[test]

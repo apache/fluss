@@ -28,15 +28,15 @@ use crate::error::{Error, FlussError, Result};
 use crate::metadata::{
     PhysicalTablePath, ResolvedPartitionSpec, TableBucket, TableInfo, TableOrPartition, TablePath,
 };
-use crate::record::{ArrowBatchConfig, NO_WRITER_ID};
+use crate::record::ArrowBatchConfig;
 use crate::util::current_time_ms;
 use crate::{BucketId, PartitionId, TableId};
 use dashmap::DashMap;
 use parking_lot::{Condvar, Mutex, RwLock};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::DerefMut;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
@@ -195,6 +195,16 @@ impl Drop for MemoryPermit {
 // Type alias to simplify complex nested types
 type BucketBatches = Vec<(BucketId, Arc<Mutex<VecDeque<WriteBatch>>>)>;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DequeuedBatchAbortPolicy {
+    /// Aborting a sequenced batch for a dropped/recreated table instance blocks
+    /// future writer ID recovery (matching Java `RecordAccumulator.abortBatch`).
+    BlockWriterIdRecovery,
+    /// Aborting a retried batch targeting a recreated partition only releases the
+    /// old partition's in-flight slot; no RPC was sent to the new partition.
+    PreserveWriterIdRecovery,
+}
+
 #[allow(dead_code)]
 pub struct RecordAccumulator {
     config: Config,
@@ -221,6 +231,9 @@ pub struct RecordAccumulator {
     /// from `throttle_expiry_ms` so that a short retry backoff can never shorten a
     /// server-driven backpressure throttle, nor the other way round.
     retry_backoff_expiry_ms: DashMap<TableBucket, i64>,
+    /// Fatal writer error recorded by the sender when idempotent recovery can no
+    /// longer guarantee ordering or exactly-once delivery.
+    fatal_error: OnceLock<broadcast::Error>,
 }
 
 impl RecordAccumulator {
@@ -249,7 +262,36 @@ impl RecordAccumulator {
             throttle_expiry_ms: Default::default(),
             max_throttle_ms,
             retry_backoff_expiry_ms: Default::default(),
+            fatal_error: OnceLock::new(),
         }
+    }
+
+    pub(crate) fn record_fatal_error(&self, error: broadcast::Error) -> bool {
+        if self.fatal_error.set(error).is_ok() {
+            // Publish the cause before closing appends and waking blocked producers.
+            self.closed.store(true, Ordering::Release);
+            self.memory_limiter.close();
+            self.wakeup_sender();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn fatal_error(&self) -> Option<broadcast::Error> {
+        self.fatal_error.get().cloned()
+    }
+
+    pub(crate) fn fatal_closed_error(&self) -> Option<Error> {
+        self.fatal_error.get().map(|fatal| Error::WriterClosed {
+            message: format!(
+                "An earlier failure closed the writer ({fatal}), so this write was not sent"
+            ),
+        })
+    }
+
+    pub(crate) fn has_fatal_error(&self) -> bool {
+        self.fatal_error.get().is_some()
     }
 
     /// Total writer buffer memory in bytes (constant).
@@ -382,6 +424,9 @@ impl RecordAccumulator {
         table_info: &TableInfo,
         cluster: &Cluster,
     ) -> Result<i32> {
+        if let Some(err) = self.fatal_closed_error() {
+            return Err(err);
+        }
         let cached = self
             .write_batches
             .get(physical_table_path)
@@ -512,6 +557,9 @@ impl RecordAccumulator {
         cluster: &Cluster,
         abort_if_batch_full: bool,
     ) -> Result<RecordAppendResult> {
+        if let Some(err) = self.fatal_closed_error() {
+            return Err(err);
+        }
         let physical_table_path = &record.physical_table_path;
         let (dq, routing, compression_ratio_estimator, dynamic_target) = {
             let Some(mut binding) = self.write_batches.get_mut(physical_table_path) else {
@@ -536,6 +584,11 @@ impl RecordAccumulator {
         };
 
         let mut dq_guard = dq.lock();
+        // Recheck under the deque lock so any batch accepted before a fatal error is
+        // guaranteed to be observed by `abort_batches` when it locks the same deque.
+        if let Some(err) = self.fatal_closed_error() {
+            return Err(err);
+        }
         // Under the deque lock, so `resolve_routing` sees every batch built with an older count.
         if routing.current() != bucket_count {
             return Ok(RecordAppendResult::routing_changed());
@@ -557,12 +610,24 @@ impl RecordAccumulator {
         let batch_size = dynamic_target.unwrap_or(self.config.writer_batch_size as usize);
         let record_size = record.estimated_record_size();
         let alloc_size = batch_size.max(record_size);
-        let permit = self
+        let permit = match self
             .memory_limiter
-            .acquire_within(alloc_size, record.submit_deadline)?;
+            .acquire_within(alloc_size, record.submit_deadline)
+        {
+            Ok(permit) => permit,
+            Err(e) => {
+                if let Some(err) = self.fatal_closed_error() {
+                    return Err(err);
+                }
+                return Err(e);
+            }
+        };
 
         // Re-acquire dq lock after memory is available
         let mut dq_guard = dq.lock();
+        if let Some(err) = self.fatal_closed_error() {
+            return Err(err);
+        }
         // A producer that obtained a permit just before shutdown must not register a
         // batch after the sender has finished draining this queue.
         if self.is_closed() {
@@ -898,7 +963,9 @@ impl RecordAccumulator {
         if !self.idempotence_manager.is_enabled() {
             return false;
         }
-        if !self.idempotence_manager.is_writer_id_valid() {
+        if !self.idempotence_manager.is_writer_id_valid()
+            || self.idempotence_manager.is_recovering_writer_id()
+        {
             return true;
         }
 
@@ -1051,9 +1118,18 @@ impl RecordAccumulator {
                         (
                             batch.table_id(),
                             Self::sequence_partition_order(batch, &table_bucket),
+                            batch.has_batch_sequence()
+                                && batch
+                                    .sequenced_bucket()
+                                    .is_some_and(|sequenced| sequenced != &table_bucket),
                         )
                     });
-                    if let Some((head_table_id, head_partition_order)) = head {
+                    if let Some((
+                        head_table_id,
+                        head_partition_order,
+                        head_sequenced_for_other_bucket,
+                    )) = head
+                    {
                         if head_table_id < table_bucket.table_id() {
                             // Table ids only ever grow, so a lower one means these belong to
                             // a dropped table. Take every consecutive stale head batch in one
@@ -1079,11 +1155,17 @@ impl RecordAccumulator {
                                 break;
                             }
                             continue;
-                        } else if head_partition_order.is_lt() {
+                        } else if head_partition_order.is_lt() || head_sequenced_for_other_bucket {
                             // A re-created partition starts its sequences over, so resending these
                             // could be deduplicated against its new batches and silently lost.
                             while batch_lock.front().is_some_and(|batch| {
-                                Self::sequence_partition_order(batch, &table_bucket).is_lt()
+                                let order = Self::sequence_partition_order(batch, &table_bucket);
+                                order.is_lt()
+                                    || (!order.is_gt()
+                                        && batch.has_batch_sequence()
+                                        && batch
+                                            .sequenced_bucket()
+                                            .is_some_and(|sequenced| sequenced != &table_bucket))
                             }) {
                                 dropped_partition_batches.push(batch_lock.pop_front().unwrap());
                             }
@@ -1109,6 +1191,23 @@ impl RecordAccumulator {
                                 continue;
                             }
 
+                            if self.idempotence_manager.is_enabled() {
+                                let first_batch_mut = batch_lock.front_mut().unwrap();
+                                if !first_batch_mut.has_batch_sequence() {
+                                    if !self
+                                        .idempotence_manager
+                                        .try_assign_sequence(first_batch_mut, &table_bucket)
+                                    {
+                                        if current_index == start {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                } else {
+                                    self.sync_writer_state(&table_bucket, first_batch_mut);
+                                }
+                            }
+
                             maybe_batch = Some(batch_lock.pop_front().unwrap());
                         }
                     }
@@ -1123,7 +1222,6 @@ impl RecordAccumulator {
                 );
 
                 if let Some(mut batch) = maybe_batch {
-                    self.prepare_writer_state(&table_bucket, &mut batch);
                     // A drained batch must not accept new records when re-enqueued for retry.
                     batch.close()?;
                     let current_batch_size = batch.estimated_size_in_bytes();
@@ -1188,36 +1286,29 @@ impl RecordAccumulator {
             .map(|est| est.current())
     }
 
-    fn prepare_writer_state(&self, bucket: &TableBucket, batch: &mut WriteBatch) {
-        let manager = &self.idempotence_manager;
-        if !manager.is_enabled() {
+    #[cfg(feature = "integration_tests")]
+    pub(crate) fn writer_id(&self) -> Option<i64> {
+        let id = self.idempotence_manager.writer_id();
+        (id != crate::record::NO_WRITER_ID).then_some(id)
+    }
+
+    pub(crate) fn sync_writer_state(&self, table_bucket: &TableBucket, batch: &mut WriteBatch) {
+        if !self.idempotence_manager.is_enabled() || !batch.has_batch_sequence() {
             return;
         }
-
-        if batch.has_batch_sequence() {
-            // Only the first in-flight batch can be retried. By drain time every
-            // earlier failure has been reflected in its sequence.
-            if let Some(sequence) = manager
-                .in_flight_sequence(bucket, batch.batch_id())
-                .filter(|&sequence| sequence != batch.batch_sequence())
-            {
+        if let Some((writer_id, adjusted_seq)) = self
+            .idempotence_manager
+            .in_flight_writer_state(table_bucket, batch.batch_id())
+        {
+            if writer_id != batch.writer_id() || adjusted_seq != batch.batch_sequence() {
                 log::debug!(
-                    "Adjusting sequence for batch {} on {bucket} from {} to {sequence}",
+                    "Adjusting writer state for batch {} on {table_bucket} from ({}, {}) to ({writer_id}, {adjusted_seq})",
                     batch.batch_id(),
+                    batch.writer_id(),
                     batch.batch_sequence()
                 );
-                batch.set_writer_state(batch.writer_id(), sequence);
+                batch.set_writer_state(writer_id, adjusted_seq);
             }
-            return;
-        }
-
-        let writer_id = manager.writer_id();
-        if writer_id != NO_WRITER_ID {
-            manager.maybe_update_writer_id(bucket);
-            let sequence = manager.next_sequence_and_increment(bucket);
-            batch.set_writer_state(writer_id, sequence);
-            batch.set_sequence_partition_id(bucket.partition_id());
-            manager.add_in_flight_batch(bucket, sequence, batch.batch_id());
         }
     }
 
@@ -1308,8 +1399,52 @@ impl RecordAccumulator {
         });
     }
 
+    pub(crate) fn abort_batches_on_fatal(&self, fatal: &broadcast::Error, recovery_failure: bool) {
+        let sequence_rejected_batch_ids = if recovery_failure {
+            self.idempotence_manager.take_sequence_rejected_batch_ids()
+        } else {
+            HashSet::new()
+        };
+        self.abort_batches_with(
+            |batch| {
+                if sequence_rejected_batch_ids.contains(&batch.batch_id()) {
+                    fatal.clone()
+                } else {
+                    Self::writer_closed_broadcast_error(batch, fatal)
+                }
+            },
+            broadcast::Error::WriterClosed {
+                message: format!(
+                    "Writer closed due to fatal error ({fatal}); batch may have been sent; delivery outcome is unknown"
+                ),
+            },
+        );
+    }
+
+    pub(crate) fn writer_closed_broadcast_error(
+        batch: &WriteBatch,
+        fatal: &broadcast::Error,
+    ) -> broadcast::Error {
+        let delivery = if batch.has_batch_sequence() || batch.attempts() > 0 {
+            "batch may have been sent; delivery outcome is unknown"
+        } else {
+            "batch was not sent"
+        };
+        broadcast::Error::WriterClosed {
+            message: format!("Writer closed due to fatal error ({fatal}); {delivery}"),
+        }
+    }
+
     /// Abort all outstanding batches without preventing the next writer ID allocation.
     pub fn abort_batches(&self, error: broadcast::Error) {
+        self.abort_batches_with(|_| error.clone(), error.clone());
+    }
+
+    fn abort_batches_with(
+        &self,
+        queued_error: impl Fn(&WriteBatch) -> broadcast::Error,
+        in_flight_error: broadcast::Error,
+    ) {
         let closed = self.is_closed();
         // Snapshot at failure time. Producers can register new batches while we visit the
         // queues, and flush must still see each old handle until it has been completed.
@@ -1319,15 +1454,15 @@ impl RecordAccumulator {
             .iter()
             .map(|(&id, (handle, _))| (id, handle.clone()))
             .collect();
-        self.fail_queued_batches(
+        self.fail_queued_batches_with(
             self.write_batches.iter_mut(),
             // On shutdown also catch producers that were already inside the deque lock.
             |batch| pending.remove(&batch.batch_id()).is_some() || closed,
-            error.clone(),
+            queued_error,
         );
         // Drained batches are owned by the sender and may still receive a response.
         for (id, handle) in pending {
-            handle.fail(error.clone());
+            handle.fail(in_flight_error.clone());
             self.remove_incomplete_batches(id);
         }
     }
@@ -1455,8 +1590,17 @@ impl RecordAccumulator {
     fn fail_queued_batches(
         &self,
         entries: impl IntoIterator<Item = impl DerefMut<Target = BucketAndWriteBatches>>,
-        mut matches_batch: impl FnMut(&WriteBatch) -> bool,
+        matches_batch: impl FnMut(&WriteBatch) -> bool,
         error: broadcast::Error,
+    ) -> usize {
+        self.fail_queued_batches_with(entries, matches_batch, |_| error.clone())
+    }
+
+    fn fail_queued_batches_with(
+        &self,
+        entries: impl IntoIterator<Item = impl DerefMut<Target = BucketAndWriteBatches>>,
+        mut matches_batch: impl FnMut(&WriteBatch) -> bool,
+        error_for_batch: impl Fn(&WriteBatch) -> broadcast::Error,
     ) -> usize {
         let mut failed = Vec::new();
         for mut entry in entries {
@@ -1476,7 +1620,14 @@ impl RecordAccumulator {
         // A woken producer can append to the same queue. Release both the deque and
         // the DashMap shard before publishing any results.
         for batch in &failed {
-            batch.complete(Err(error.clone()));
+            if !self.has_fatal_error()
+                && self.idempotence_manager.recovery_enabled()
+                && batch.has_batch_sequence()
+            {
+                self.idempotence_manager
+                    .prevent_writer_id_recovery_for_batch(batch, "failed queued batch");
+            }
+            batch.complete(Err(error_for_batch(batch)));
             self.release_idempotence_slot(batch);
         }
         let mut incomplete = self.incomplete_batches.write();
@@ -1507,13 +1658,17 @@ impl RecordAccumulator {
         let error = broadcast::Error::WriteFailed {
             code: FlussError::TableNotExist.code(),
             message: format!(
-                "Table {} now resolves to table_id={}, so this write to table_id={} was not sent.",
+                "Table {} now resolves to table_id={}. The pending write to the previous table instance (table_id={}) will not be retried.",
                 table_path.as_ref(),
                 table_bucket.table_id(),
                 stale_table_id
             ),
         };
-        self.fail_dequeued_batches(stale_batches, error);
+        self.fail_dequeued_batches(
+            stale_batches,
+            error,
+            DequeuedBatchAbortPolicy::BlockWriterIdRecovery,
+        );
     }
 
     /// Orders the partition a retried batch was sequenced in against the one `table_bucket`
@@ -1559,13 +1714,29 @@ impl RecordAccumulator {
                 dropped_partition_id
             ),
         };
-        self.fail_dequeued_batches(batches, error);
+        self.fail_dequeued_batches(
+            batches,
+            error,
+            DequeuedBatchAbortPolicy::PreserveWriterIdRecovery,
+        );
     }
 
-    /// Fails batches that `drain` took out of their queue.
-    fn fail_dequeued_batches(&self, batches: Vec<WriteBatch>, error: broadcast::Error) {
+    /// Fails batches detached from their queue. Call outside the deque lock.
+    fn fail_dequeued_batches(
+        &self,
+        batches: Vec<WriteBatch>,
+        error: broadcast::Error,
+        abort_policy: DequeuedBatchAbortPolicy,
+    ) {
         for batch in batches {
             if batch.complete(Err(error.clone())) {
+                if abort_policy == DequeuedBatchAbortPolicy::BlockWriterIdRecovery
+                    && self.idempotence_manager.recovery_enabled()
+                    && batch.has_batch_sequence()
+                {
+                    self.idempotence_manager
+                        .prevent_writer_id_recovery_for_batch(&batch, "aborted stale table batch");
+                }
                 self.release_idempotence_slot(&batch);
                 self.incomplete_batches.write().remove(&batch.batch_id());
             }
@@ -1868,7 +2039,7 @@ mod tests {
     use std::sync::Arc;
 
     fn disabled_idempotence() -> Arc<IdempotenceManager> {
-        Arc::new(IdempotenceManager::new(false, 5))
+        Arc::new(IdempotenceManager::new(false, 5, false))
     }
 
     #[test]
@@ -1934,14 +2105,14 @@ mod tests {
     }
 
     fn enabled_idempotence() -> Arc<IdempotenceManager> {
-        Arc::new(IdempotenceManager::new(true, 5))
+        Arc::new(IdempotenceManager::new(true, 5, false))
     }
 
     #[tokio::test]
     async fn test_retry_keeps_new_records_in_a_separate_batch() -> Result<()> {
         for idempotent in [false, true] {
             for kv in [false, true] {
-                let idempotence = Arc::new(IdempotenceManager::new(idempotent, 5));
+                let idempotence = Arc::new(IdempotenceManager::new(idempotent, 5, false));
                 idempotence.set_writer_id(42);
                 let accumulator =
                     RecordAccumulator::new(Config::default(), Arc::clone(&idempotence));
@@ -2010,7 +2181,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_retries_drain_before_fresh_batches() -> Result<()> {
-        let idempotence = Arc::new(IdempotenceManager::new(true, 2));
+        let idempotence = Arc::new(IdempotenceManager::new(true, 2, false));
         idempotence.set_writer_id(42);
         let accumulator = RecordAccumulator::new(Config::default(), Arc::clone(&idempotence));
         let table_path = TablePath::new("db".to_string(), "tbl".to_string());
@@ -2148,7 +2319,7 @@ mod tests {
 
     #[test]
     fn test_should_stop_drain_for_fresh_batch_over_limit() {
-        let idempotence = Arc::new(IdempotenceManager::new(true, 2));
+        let idempotence = Arc::new(IdempotenceManager::new(true, 2, false));
         idempotence.set_writer_id(42);
         let config = Config::default();
         let accumulator = RecordAccumulator::new(config, Arc::clone(&idempotence));
@@ -2800,7 +2971,7 @@ mod tests {
     #[tokio::test]
     async fn test_drain_skips_blocked_bucket_continues_others() -> Result<()> {
         // Use max_in_flight=1 so that one in-flight batch blocks further draining
-        let idempotence = Arc::new(IdempotenceManager::new(true, 1));
+        let idempotence = Arc::new(IdempotenceManager::new(true, 1, false));
         idempotence.set_writer_id(42);
         let config = Config::default();
         let accumulator = RecordAccumulator::new(config, Arc::clone(&idempotence));
@@ -3488,27 +3659,48 @@ mod tests {
 
     #[test]
     fn a_recreated_partition_fails_keyed_batches_routed_with_the_old_count() -> Result<()> {
-        let accumulator = RecordAccumulator::new(Config::default(), disabled_idempotence());
-        let (table_info, partition_path) = partitioned_table(8, true);
-        let dropped = partitioned_cluster_with_id(&table_info, &partition_path, 10, Some(4));
-        let recreated = partitioned_cluster_with_id(&table_info, &partition_path, 11, Some(8));
-        let row = partition_row();
-        let record = WriteRecord::for_append(table_info, Arc::clone(&partition_path), 1, &row);
-        let handle = accumulator
-            .append(&record, 1, &dropped, false)?
-            .result_handle
-            .expect("appended");
-        accumulator.ready(&dropped)?;
+        for recover_enabled in [false, true] {
+            let accumulator = if recover_enabled {
+                let manager = Arc::new(IdempotenceManager::new(true, 5, true));
+                manager.set_writer_id(100);
+                RecordAccumulator::new(
+                    Config {
+                        writer_recover_on_out_of_order_sequence: true,
+                        ..Config::default()
+                    },
+                    manager,
+                )
+            } else {
+                RecordAccumulator::new(Config::default(), disabled_idempotence())
+            };
+            let (table_info, partition_path) = partitioned_table(8, true);
+            let dropped = partitioned_cluster_with_id(&table_info, &partition_path, 10, Some(4));
+            let recreated = partitioned_cluster_with_id(&table_info, &partition_path, 11, Some(8));
+            let row = partition_row();
+            let record = WriteRecord::for_append(table_info, Arc::clone(&partition_path), 1, &row);
+            let handle = accumulator
+                .append(&record, 1, &dropped, false)?
+                .result_handle
+                .expect("appended");
+            accumulator.ready(&dropped)?;
 
-        accumulator.ready(&recreated)?;
-        assert!(matches!(
-            handle.wait().now_or_never().expect("failed by ready"),
-            Ok(Err(broadcast::Error::WriteFailed { code: 74, .. }))
-        ));
-        assert_eq!(
-            accumulator.routing_bucket_count(&partition_path, &record.table_info, &recreated)?,
-            8
-        );
+            accumulator.ready(&recreated)?;
+            let result = handle.wait().now_or_never().expect("failed by ready")?;
+            assert_eq!(
+                handle.result(result).unwrap_err().api_error(),
+                Some(FlussError::InvalidBucketRouting)
+            );
+            assert!(!accumulator.has_fatal_error());
+            assert!(!accumulator.has_incomplete());
+            assert_eq!(
+                accumulator.routing_bucket_count(
+                    &partition_path,
+                    &record.table_info,
+                    &recreated
+                )?,
+                8
+            );
+        }
         Ok(())
     }
 
@@ -3840,53 +4032,109 @@ mod tests {
 
     #[tokio::test]
     async fn drain_fails_a_retried_batch_only_once_its_partition_is_re_created() -> Result<()> {
-        let idempotence = enabled_idempotence();
-        idempotence.set_writer_id(42);
-        let accumulator = RecordAccumulator::new(Config::default(), Arc::clone(&idempotence));
-        let (table_info, partition_path) = partitioned_table(1, false);
-        let row = partition_row();
-        let record = WriteRecord::for_append(
-            Arc::clone(&table_info),
-            Arc::clone(&partition_path),
-            1,
-            &row,
-        );
+        for recover_enabled in [false, true] {
+            let idempotence = Arc::new(IdempotenceManager::new(true, 5, recover_enabled));
+            idempotence.set_writer_id(42);
+            let accumulator = RecordAccumulator::new(
+                Config {
+                    writer_recover_on_out_of_order_sequence: recover_enabled,
+                    ..Config::default()
+                },
+                Arc::clone(&idempotence),
+            );
+            let (table_info, partition_path) = partitioned_table(1, false);
+            let row = partition_row();
+            let record = WriteRecord::for_append(
+                Arc::clone(&table_info),
+                Arc::clone(&partition_path),
+                1,
+                &row,
+            );
+            let sequenced = partitioned_cluster_with_id(&table_info, &partition_path, 11, Some(1));
+            let nodes = HashSet::from([sequenced.get_tablet_server(1).expect("server").clone()]);
+            let drain_one = |cluster: &Arc<Cluster>| -> Result<(ReadyWriteBatch, ResultHandle)> {
+                let handle = accumulator
+                    .append(&record, 0, cluster, false)?
+                    .result_handle
+                    .expect("handle");
+                let mut sent = accumulator.drain(Arc::clone(cluster), &nodes, i32::MAX)?;
+                Ok((
+                    sent.remove(&1).expect("drained").pop().expect("batch"),
+                    handle,
+                ))
+            };
+            if recover_enabled {
+                let (first, first_handle) = drain_one(&sequenced)?;
+                idempotence.handle_completed_batch(
+                    &first.table_bucket,
+                    first.write_batch.batch_id(),
+                    42,
+                );
+                first.write_batch.complete(Ok(()));
+                accumulator.remove_incomplete_batches(first.write_batch.batch_id());
+                first_handle.wait().await?.unwrap();
+            }
+            let (retried, retried_handle) = drain_one(&sequenced)?;
+            let old_bucket = retried.table_bucket.clone();
+            if recover_enabled {
+                assert!(idempotence.request_writer_id_recovery(
+                    &retried.table_bucket,
+                    &retried.write_batch,
+                    FlussError::OutOfOrderSequenceException,
+                    "expired".to_string(),
+                ));
+            }
+            accumulator.re_enqueue(retried);
+            if recover_enabled {
+                idempotence.complete_writer_id_recovery(99).unwrap();
+            }
 
-        let sequenced = partitioned_cluster_with_id(&table_info, &partition_path, 11, Some(1));
-        let retried_handle = accumulator
-            .append(&record, 0, &sequenced, false)?
-            .result_handle
-            .expect("handle");
-        let nodes = HashSet::from([sequenced.get_tablet_server(1).expect("server").clone()]);
-        let mut sent = accumulator.drain(Arc::clone(&sequenced), &nodes, i32::MAX)?;
-        accumulator.re_enqueue(sent.remove(&1).expect("drained").pop().expect("batch"));
+            let stale = partitioned_cluster_with_id(&table_info, &partition_path, 10, Some(1));
+            accumulator.ready(&stale)?;
+            assert!(accumulator.drain(stale, &nodes, i32::MAX)?.is_empty());
+            assert!(retried_handle.wait().now_or_never().is_none());
 
-        let stale = partitioned_cluster_with_id(&table_info, &partition_path, 10, Some(1));
-        accumulator.ready(&stale)?;
-        assert!(accumulator.drain(stale, &nodes, i32::MAX)?.is_empty());
-        assert!(retried_handle.wait().now_or_never().is_none());
+            let re_created = partitioned_cluster_with_id(&table_info, &partition_path, 12, Some(1));
+            accumulator.append(&record, 0, &re_created, false)?;
+            accumulator.ready(&re_created)?;
+            assert!(
+                accumulator
+                    .drain(Arc::clone(&re_created), &nodes, i32::MAX)?
+                    .is_empty()
+            );
+            let result = tokio::time::timeout(Duration::from_secs(10), retried_handle.wait())
+                .await
+                .expect("the retried write must be failed")?;
+            assert!(matches!(
+                result,
+                Err(broadcast::Error::WriteFailed { code, .. })
+                    if code == FlussError::PartitionNotExists.code()
+            ));
+            assert_eq!(idempotence.in_flight_count(&old_bucket), 0);
+            assert!(!accumulator.has_fatal_error());
 
-        let re_created = partitioned_cluster_with_id(&table_info, &partition_path, 12, Some(1));
-        accumulator.append(&record, 0, &re_created, false)?;
-        accumulator.ready(&re_created)?;
-        assert!(
-            accumulator
-                .drain(Arc::clone(&re_created), &nodes, i32::MAX)?
-                .is_empty()
-        );
-        let result = tokio::time::timeout(Duration::from_secs(10), retried_handle.wait())
-            .await
-            .expect("the retried write must be failed")?;
-        assert!(matches!(
-            result,
-            Err(broadcast::Error::WriteFailed { code, .. })
-                if code == FlussError::PartitionNotExists.code()
-        ));
-
-        let mut drained = accumulator.drain(re_created, &nodes, i32::MAX)?;
-        let batch = drained.remove(&1).expect("drained").pop().expect("batch");
-        assert_eq!(batch.table_bucket.partition_id(), Some(12));
-        assert_eq!(batch.write_batch.batch_sequence(), 0);
+            let mut drained = accumulator.drain(Arc::clone(&re_created), &nodes, i32::MAX)?;
+            let batch = drained.remove(&1).expect("drained").pop().expect("batch");
+            assert_eq!(batch.table_bucket.partition_id(), Some(12));
+            assert_eq!(batch.write_batch.batch_sequence(), 0);
+            if recover_enabled {
+                assert_eq!(batch.write_batch.writer_id(), 99);
+                idempotence.handle_completed_batch(
+                    &batch.table_bucket,
+                    batch.write_batch.batch_id(),
+                    99,
+                );
+                batch.write_batch.complete(Ok(()));
+                accumulator.remove_incomplete_batches(batch.write_batch.batch_id());
+                let (next, _) = drain_one(&re_created)?;
+                assert!(idempotence.request_writer_id_recovery(
+                    &next.table_bucket,
+                    &next.write_batch,
+                    FlussError::OutOfOrderSequenceException,
+                    "expired again".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 

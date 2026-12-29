@@ -26,6 +26,7 @@ Complete API reference for the Fluss Rust client.
 | `writer_kv_backpressure_max_throttle_ms` | `u64`         | `3000`             | Maximum per-bucket KV backpressure throttle in milliseconds                          |
 | `writer_bucket_no_key_assigner`       | `NoKeyAssigner` | `sticky`           | Bucket assignment strategy for tables without bucket keys: `sticky` or `round_robin` |
 | `writer_dynamic_create_partition_enabled` | `bool`     | `true`             | Create a partition that a write targets but that does not exist yet. When `false`, such writes fail with `PartitionNotExists` |
+| `writer_recover_on_out_of_order_sequence` | `bool`     | `false`            | Recover an idempotent writer with a new writer ID when an idle bucket's state expires (`OutOfOrderSequenceException`); requires idempotence enabled. See [Writer ID Recovery](#writer-id-recovery) |
 | `scanner_remote_log_prefetch_num`     | `usize`         | `4`                | Number of remote log segments to prefetch                                            |
 | `remote_file_download_thread_num`     | `usize`         | `3`                | Number of threads for remote log downloads                                           |
 | `filesystem_security_token_renewal_backoff_ms` | `u64` | `30000` | Positive retry delay in milliseconds after a failed filesystem token renewal. Until the first token is obtained, the delay is capped at 5 seconds for all errors. |
@@ -57,6 +58,43 @@ Complete API reference for the Fluss Rust client.
 | `security_ssl_key_path`                | `Option<String>` | `None`            | PEM file with one unencrypted PKCS#8 client private key (`BEGIN PRIVATE KEY`), for mTLS |
 | `security_ssl_enabled_protocols`       | `String`         | `"TLSv1.2,TLSv1.3"` | Comma-separated TLS versions the client accepts: `TLSv1.2`, `TLSv1.3` or both     |
 | `security_ssl_endpoint_identification_algorithm` | `String` | `"https"`       | `https` checks that the server certificate is valid for the host name or IP address the client connects to. Empty skips that check; the certificate chain is still verified |
+
+### Writer ID Recovery
+
+When `writer_recover_on_out_of_order_sequence` is `true` (and `writer_enable_idempotence` is `true`), the writer can allocate a new writer ID and replay pending batches when the next batch of a previously acknowledged bucket is rejected with `OutOfOrderSequenceException` (for example after idle writer state expires on the server).
+
+- **Recovery requires a known delivery outcome.** Only a bucket-level rejection of the next expected sequence can start recovery. A later batch's acknowledgement cannot confirm an earlier rejected batch. A retriable write RPC that might still reach the server (such as a timeout) continues retrying under the original writer ID, but permanently prevents future writer ID rotation even if a retry succeeds.
+- **Tail sequence reclamation and non-retriable bucket errors.** Pre-send failures, `DiskWriteLocked`, and `HistoricalPartitionThrottled` fail only that batch when the rejected tail sequence can be reclaimed (no prior uncertain attempt and no later batch sequenced on that bucket); if retries are exhausted and tail reclamation is impossible, the shared writer stops fatally. Non-retriable bucket errors without a prior uncertain attempt also fail only that batch: proven pre-append rejections (such as `RecordTooLargeException`) adjust sequences on that bucket, whereas unprovable server errors (such as `UnknownServerError`) do not roll back the sequence.
+- **Dropped tables and replaced partition IDs.** Pending writes aborted for a dropped table fail with `TableNotExist`, and retries targeting a replaced partition ID fail with `PartitionNotExists`. Other writes can continue, but aborting a sequenced batch for a dropped table permanently prevents future writer ID rotation without stopping the writer immediately.
+- **Check where a routing error occurred.** If the client reports `InvalidBucketRouting` before sending fresh records because the bucket count changed, retry those records with the same writer. If the server returns `InvalidBucketRouting`, the shared writer stops.
+- **A fatal error stops writes to every table on the same `FlussConnection`.** Fatal failures include server-side `InvalidBucketRouting`, non-reclaimable exhausted retriable errors, terminal request-level failures other than a reclaimable `DiskWriteLocked` or `HistoricalPartitionThrottled`, failures after an uncertain attempt, and unrecoverable out-of-order errors. Open a new `FlussConnection` to resume writing and avoid blindly replaying records whose delivery outcome is unknown:
+
+| Write state when fatal error occurs | Reported result |
+|---|---|
+| Triggering write, or sequence-rejected write awaiting a failed recovery | Original triggering / recovery error |
+| Explicit acknowledgement in the same response | `Ok(())` |
+| Non-retriable bucket rejection before append, with no earlier uncertain attempt | The bucket's own API error, even if retries remain |
+| `DiskWriteLocked` or `HistoricalPartitionThrottled` with retries exhausted and no earlier uncertain attempt | The write's own API error |
+| Aborted in-flight or previously retried sibling write | Non-retriable `Error::WriterClosed` (cause + delivery outcome unknown) |
+| Unsent queued write or subsequent new write | Non-retriable `Error::WriterClosed` (cause + write was not sent) |
+
+If an earlier attempt timed out, a final rejection cannot rule out an append during that earlier attempt.
+- **Check each write** using the returned future. `flush()` waits for pending batches to finish without reporting individual batch errors.
+
+```rust
+let config = Config {
+    bootstrap_servers: "127.0.0.1:9123".to_string(),
+    writer_enable_idempotence: true,
+    writer_recover_on_out_of_order_sequence: true,
+    ..Default::default()
+};
+let conn = FlussConnection::new(config).await?;
+let table = conn.get_table(&table_path).await?;
+let writer = table.new_append()?.create_writer()?;
+let ack = writer.append(&row)?;
+writer.flush().await?;
+ack.await?;
+```
 
 ## `FlussConnection`
 

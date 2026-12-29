@@ -70,6 +70,7 @@ defmodule Fluss.Config do
             writer_dynamic_batch_size_min: nil,
             writer_dynamic_create_partition_enabled: nil,
             writer_enable_idempotence: nil,
+            writer_recover_on_out_of_order_sequence: nil,
             writer_max_inflight_requests_per_bucket: nil,
             writer_request_max_size: nil,
             writer_retries: nil,
@@ -113,6 +114,7 @@ defmodule Fluss.Config do
           writer_dynamic_batch_size_min: non_neg_integer() | nil,
           writer_dynamic_create_partition_enabled: boolean() | nil,
           writer_enable_idempotence: boolean() | nil,
+          writer_recover_on_out_of_order_sequence: boolean() | nil,
           writer_max_inflight_requests_per_bucket: non_neg_integer() | nil,
           writer_request_max_size: non_neg_integer() | nil,
           writer_retries: non_neg_integer() | nil,
@@ -324,6 +326,50 @@ defmodule Fluss.Config do
   def set_writer_enable_idempotence(%__MODULE__{} = config, enabled)
       when is_boolean(enabled),
       do: %{config | writer_enable_idempotence: enabled}
+
+  @doc """
+  Enables or disables writer ID recovery on `:out_of_order_sequence_exception` after idle writer state
+  expires on the server (default `false`; requires idempotence enabled).
+
+  A retriable write RPC that might still reach the server (such as a timeout) continues retrying
+  under the original writer ID, but permanently prevents future writer ID rotation even if a retry
+  succeeds; aborting a sequenced batch for a dropped table also permanently prevents future
+  rotation without immediately stopping other writes. A later batch's ACK cannot confirm an earlier
+  rejected batch.
+
+  Pre-send failures, `:disk_write_locked`, and `:historical_partition_throttled` fail only that
+  batch when the rejected tail sequence can be reclaimed (no prior uncertain attempt and no later
+  batch sequenced on that bucket); if retries are exhausted and tail reclamation is impossible, the
+  shared writer stops fatally. Non-retriable bucket errors without a prior uncertain attempt fail
+  only that batch (`:record_too_large_exception` and other proven pre-append rejections adjust
+  sequences on that bucket; unprovable errors such as `:unknown_server_error` do not roll back the
+  sequence). Pending writes aborted for a dropped table (`:table_not_exist`) or retries targeting a
+  replaced partition ID (`:partition_not_exists`) fail only the affected batches.
+
+  Client-side `:invalid_bucket_routing` before sending fresh records can be retried with the same
+  writer. Server-side `:invalid_bucket_routing`, non-reclaimable exhausted retriable errors,
+  failures after an uncertain attempt, terminal request-level failures other than a reclaimable
+  `:disk_write_locked` or `:historical_partition_throttled`, and unrecoverable out-of-order errors
+  stop the shared writer across all buckets and tables.
+
+  The triggering batch reports its own error. If recovery fails, batches awaiting replay after
+  a sequence rejection report the recovery error.
+  Explicit acknowledgements in the same response remain successful. With no earlier uncertain
+  attempt, a non-retriable pre-append bucket rejection keeps its own error even if retries remain.
+  `:disk_write_locked` and `:historical_partition_throttled` keep their own errors once retries
+  are exhausted, provided no earlier attempt was uncertain.
+
+  Other aborted writes and new sends fail with a client error (code `-2`). Check the message for
+  the cause of closure and whether the write was unsent or its delivery outcome is unknown.
+  A final rejection cannot rule out an append during an earlier timed-out attempt.
+  Check each write with `Fluss.WriteHandle.wait/1` because `flush/1` does not report individual
+  errors. Avoid blindly replaying writes with unknown outcomes. Open a new connection to resume
+  writing.
+  """
+  @spec set_writer_recover_on_out_of_order_sequence(t(), boolean()) :: t()
+  def set_writer_recover_on_out_of_order_sequence(%__MODULE__{} = config, enabled)
+      when is_boolean(enabled),
+      do: %{config | writer_recover_on_out_of_order_sequence: enabled}
 
   @spec set_writer_max_inflight_requests_per_bucket(t(), non_neg_integer()) :: t()
   def set_writer_max_inflight_requests_per_bucket(%__MODULE__{} = config, n)
