@@ -26,6 +26,7 @@ import org.apache.fluss.lake.committer.LakeCommitter.CommitContext;
 import org.apache.fluss.lake.delta.DeltaConfig;
 import org.apache.fluss.lake.delta.DeltaLakeCatalog;
 import org.apache.fluss.lake.delta.testutils.DeltaTestUtils;
+import org.apache.fluss.lake.delta.testutils.TestingFailingLogStore;
 import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.lake.writer.LakeWriter;
@@ -52,6 +53,7 @@ import io.delta.kernel.Operation;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.utils.CloseableIterable;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -305,6 +307,18 @@ class DeltaTieringTest {
                     ((ObjectNode) fields.get(0).get("metadata")).put("comment", "user id");
                     metadata.put("schemaString", schema.toString());
                 });
+    }
+
+    @Test
+    void testCommitStopsRetrying() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "commit_retries");
+        TableInfo tableInfo = createTable(tablePath, false);
+        configuration.setString(
+                "io.delta.kernel.logStore.file.impl", TestingFailingLogStore.class.getName());
+
+        assertThatThrownBy(() -> commit(tablePath, tableInfo, Collections.emptyList(), "offsets-1"))
+                .isInstanceOf(MaxCommitRetryLimitReachedException.class)
+                .hasMessageContaining("maximum number of retries (3)");
     }
 
     @Test

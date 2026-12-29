@@ -113,6 +113,7 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
         checkTableMatchesFluss(snapshot);
         Transaction transaction =
                 snapshot.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.WRITE)
+                        .withMaxRetries(DeltaConfig.MAX_COMMIT_RETRIES)
                         .build(engine);
         Row transactionState = transaction.getTransactionState(engine);
         StructType schema = transaction.getSchema(engine);

@@ -59,6 +59,12 @@ public class DeltaConfig {
     /** The Delta domain that keeps the snapshot properties of the latest Fluss tiering commit. */
     public static final String FLUSS_DOMAIN = "fluss.tiering";
 
+    /**
+     * The number of times Kernel retries a failed commit. Kernel's default of 200 would block the
+     * caller for a long time when the storage keeps failing.
+     */
+    public static final int MAX_COMMIT_RETRIES = 3;
+
     static final int DEFAULT_WRITE_BATCH_SIZE = 100_000;
 
     private DeltaConfig() {}

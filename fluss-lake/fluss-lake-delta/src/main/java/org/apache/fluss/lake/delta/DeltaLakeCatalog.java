@@ -230,6 +230,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
         snapshot.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.MANUAL_UPDATE)
                 .withTablePropertiesAdded(added)
                 .withTablePropertiesRemoved(removed)
+                .withMaxRetries(DeltaConfig.MAX_COMMIT_RETRIES)
                 .build(engine)
                 .commit(engine, CloseableIterable.emptyIterable());
     }
@@ -259,6 +260,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
                     TableManager.buildCreateTableTransaction(path, schema, DeltaConfig.ENGINE_INFO)
                             .withDataLayoutSpec(layout)
                             .withTableProperties(tableProperties(tableDescriptor))
+                            .withMaxRetries(DeltaConfig.MAX_COMMIT_RETRIES)
                             .build(engine);
         } catch (TableAlreadyExistsException e) {
             // also a KernelException, but handled by createTable

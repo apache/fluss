@@ -23,6 +23,7 @@ import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
+import org.apache.fluss.lake.delta.testutils.TestingFailingLogStore;
 import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
 import org.apache.fluss.lake.lakestorage.TestingLakeCatalogContext;
 import org.apache.fluss.metadata.Schema;
@@ -36,6 +37,7 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.TableManager;
 import io.delta.kernel.Transaction;
 import io.delta.kernel.engine.Engine;
+import io.delta.kernel.exceptions.MaxCommitRetryLimitReachedException;
 import io.delta.kernel.utils.CloseableIterable;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.junit.jupiter.api.BeforeEach;
@@ -411,6 +413,42 @@ class DeltaLakeCatalogTest {
         } finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    void testCreateTableStopsRetrying() {
+        configuration.setString(
+                "io.delta.kernel.logStore.file.impl", TestingFailingLogStore.class.getName());
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "create_retries");
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.createTable(
+                                        tablePath,
+                                        logTableDescriptor(false),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(MaxCommitRetryLimitReachedException.class)
+                .hasMessageContaining("maximum number of retries (3)");
+    }
+
+    @Test
+    void testAlterTableStopsRetrying() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "alter_retries");
+        catalog.createTable(tablePath, logTableDescriptor(false), new TestingLakeCatalogContext());
+        configuration.setString(
+                "io.delta.kernel.logStore.file.impl", TestingFailingLogStore.class.getName());
+
+        assertThatThrownBy(
+                        () ->
+                                catalog.alterTable(
+                                        tablePath,
+                                        Collections.singletonList(
+                                                TableChange.set("owner", "fluss-team")),
+                                        new TestingLakeCatalogContext()))
+                .isInstanceOf(MaxCommitRetryLimitReachedException.class)
+                .hasMessageContaining("maximum number of retries (3)");
     }
 
     @Test
