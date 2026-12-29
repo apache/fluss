@@ -24,6 +24,7 @@ import io.delta.kernel.utils.DataFileStatus;
 import javax.annotation.Nullable;
 
 import java.io.Serializable;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
@@ -70,12 +71,16 @@ public class DeltaDataFile implements Serializable {
                 partitionValues);
     }
 
-    /** Restores the file status, the schema is needed to read back the statistics. */
-    public DataFileStatus toDataFileStatus(StructType schema) {
+    /** Restores the file status to pass to a Delta Kernel commit. */
+    public DataFileStatus toDataFileStatus() {
         Optional<DataFileStatistics> statistics =
                 statisticsJson == null
                         ? Optional.empty()
-                        : DataFileStatistics.deserializeFromJson(statisticsJson, schema);
+                        : DataFileStatistics.getNumRecords(statisticsJson)
+                                .map(
+                                        numRecords ->
+                                                new SerializedStatistics(
+                                                        numRecords, statisticsJson));
         return new DataFileStatus(path, size, modificationTime, statistics);
     }
 
@@ -117,5 +122,28 @@ public class DeltaDataFile implements Serializable {
                 + ", partitionValues="
                 + partitionValues
                 + '}';
+    }
+
+    /**
+     * Statistics that keep the JSON of the writer. Kernel parses the decimals in it as doubles,
+     * which loses digits.
+     */
+    private static class SerializedStatistics extends DataFileStatistics {
+        private final String json;
+
+        SerializedStatistics(long numRecords, String json) {
+            super(
+                    numRecords,
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    Collections.emptyMap(),
+                    Optional.empty());
+            this.json = json;
+        }
+
+        @Override
+        public String serializeAsJson(StructType physicalSchema) {
+            return json;
+        }
     }
 }

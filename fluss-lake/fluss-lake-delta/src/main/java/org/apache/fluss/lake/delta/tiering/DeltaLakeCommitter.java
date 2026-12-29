@@ -124,7 +124,7 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
         for (DeltaDataFile dataFile : committable.dataFiles()) {
             filesByPartition
                     .computeIfAbsent(dataFile.partitionValues(), k -> new ArrayList<>())
-                    .add(dataFile.toDataFileStatus(schema));
+                    .add(dataFile.toDataFileStatus());
         }
         List<Row> actions = new ArrayList<>();
         for (Map.Entry<Map<String, String>, List<DataFileStatus>> entry :

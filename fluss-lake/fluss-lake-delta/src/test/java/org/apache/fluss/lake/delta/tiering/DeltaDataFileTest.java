@@ -19,13 +19,17 @@ package org.apache.fluss.lake.delta.tiering;
 
 import org.apache.fluss.utils.InstantiationUtils;
 
+import io.delta.kernel.expressions.Column;
+import io.delta.kernel.expressions.Literal;
 import io.delta.kernel.statistics.DataFileStatistics;
+import io.delta.kernel.types.DecimalType;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.utils.DataFileStatus;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -53,7 +57,7 @@ class DeltaDataFileTest {
         assertThat(dataFile.path()).isEqualTo("part-0.parquet");
         assertThat(dataFile.partitionValues()).isEqualTo(partition);
 
-        DataFileStatus restored = dataFile.toDataFileStatus(SCHEMA);
+        DataFileStatus restored = dataFile.toDataFileStatus();
         assertThat(restored.getPath()).isEqualTo("part-0.parquet");
         assertThat(restored.getSize()).isEqualTo(100L);
         assertThat(restored.getModificationTime()).isEqualTo(42L);
@@ -62,11 +66,28 @@ class DeltaDataFileTest {
     }
 
     @Test
+    void testRoundTripKeepsDecimalStatistics() {
+        StructType schema = new StructType().add("price", new DecimalType(20, 3));
+        Literal price = Literal.ofDecimal(new BigDecimal("12345678901234567.123"), 20, 3);
+        Map<Column, Literal> bounds = Collections.singletonMap(new Column("price"), price);
+        DataFileStatistics stats =
+                new DataFileStatistics(
+                        1L, bounds, bounds, Collections.emptyMap(), Optional.empty());
+        DataFileStatus status = new DataFileStatus("part-0.parquet", 1L, 1L, Optional.of(stats));
+
+        DeltaDataFile dataFile = DeltaDataFile.of(status, schema, Collections.emptyMap());
+
+        DataFileStatus restored = dataFile.toDataFileStatus();
+        assertThat(restored.getStatistics().get().serializeAsJson(schema))
+                .isEqualTo(stats.serializeAsJson(schema));
+    }
+
+    @Test
     void testRoundTripWithoutStatistics() {
         DataFileStatus status = new DataFileStatus("part-1.parquet", 7L, 8L, Optional.empty());
 
         DeltaDataFile dataFile = DeltaDataFile.of(status, SCHEMA, Collections.emptyMap());
-        DataFileStatus restored = dataFile.toDataFileStatus(SCHEMA);
+        DataFileStatus restored = dataFile.toDataFileStatus();
         assertThat(restored.getPath()).isEqualTo("part-1.parquet");
         assertThat(restored.getSize()).isEqualTo(7L);
         assertThat(restored.getModificationTime()).isEqualTo(8L);
