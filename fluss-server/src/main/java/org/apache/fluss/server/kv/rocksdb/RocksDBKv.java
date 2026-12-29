@@ -50,6 +50,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -84,6 +85,9 @@ public class RocksDBKv implements AutoCloseable {
 
     /** The write options to use in the states. We disable write ahead logging. */
     private final WriteOptions writeOptions;
+
+    /** Shared across concurrent reads; never attach a snapshot or mutate after construction. */
+    private final ReadOptions multiGetReadOptions = new ReadOptions().setAsyncIo(true);
 
     /**
      * We are not using the default column family for KV ops, but we still need to remember this
@@ -211,8 +215,11 @@ public class RocksDBKv implements AutoCloseable {
     }
 
     public List<byte[]> multiGet(List<byte[]> keys) throws IOException {
+        if (keys.isEmpty()) {
+            return Collections.emptyList();
+        }
         try {
-            return db.multiGetAsList(keys);
+            return db.multiGetAsList(multiGetReadOptions, keys);
         } catch (RocksDBException e) {
             throw new IOException("Fail to get keys.", e);
         }
@@ -229,7 +236,7 @@ public class RocksDBKv implements AutoCloseable {
         try {
             snapshot = db.getSnapshot();
             readOptions = new ReadOptions();
-            readOptions.setSnapshot(snapshot);
+            readOptions.setSnapshot(snapshot).setAsyncIo(true);
             return new MultiGetLookup(db, snapshot, readOptions, lease);
         } catch (Throwable t) {
             try {
@@ -261,6 +268,9 @@ public class RocksDBKv implements AutoCloseable {
         public List<byte[]> read(List<byte[]> keys) throws IOException {
             if (closed) {
                 throw new IOException("Multi-get lookup is closed.");
+            }
+            if (keys.isEmpty()) {
+                return Collections.emptyList();
             }
             try {
                 return db.multiGetAsList(readOptions, keys);
@@ -511,6 +521,7 @@ public class RocksDBKv implements AutoCloseable {
         // so that we cannot release the native resources while clients are still working with it in
         // parallel.
         rocksDBResourceGuard.close();
+        IOUtils.closeQuietly(multiGetReadOptions);
 
         try {
             if (closeMode == KvCloseMode.DISCARD_UNPERSISTED_STATE) {

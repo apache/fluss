@@ -92,6 +92,12 @@ public class RocksDBStatistics implements AutoCloseable {
         return 0L;
     }
 
+    /** Returns the number of asynchronous reads, or zero if statistics are unavailable. */
+    public long getAsyncReadCount() {
+        return collectStatistics(
+                stats -> stats.getHistogramData(HistogramType.ASYNC_READ_BYTES).getCount());
+    }
+
     // ==================== Ticker-based Metrics ====================
 
     /**

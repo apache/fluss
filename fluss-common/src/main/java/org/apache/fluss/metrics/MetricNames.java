@@ -267,6 +267,9 @@ public class MetricNames {
     public static final String KV_BACKPRESSURE_REJECTIONS_TOTAL = "kvBackpressureRejectionsTotal";
 
     // Table-level RocksDB metrics (aggregated from all buckets of a table, Sum aggregation)
+    /** Number of asynchronous RocksDB reads across all buckets of this table. */
+    public static final String ROCKSDB_ASYNC_READ_COUNT = "rocksdbAsyncReadCount";
+
     /** Total bytes read across all buckets of this table (Sum aggregation). */
     public static final String ROCKSDB_BYTES_READ_TOTAL = "rocksdbBytesReadTotal";
 

@@ -34,6 +34,9 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -98,10 +101,35 @@ public final class KvStateAccessor {
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
     public KvStateLookupResult lookupLocal(Key key) throws IOException {
         KvStateLookupResult preWriteResult = lookupPreWriteBuffer(key);
-        return filterInvisible(
-                preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
-                        ? lookupRocksDB(key)
-                        : preWriteResult);
+        return preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
+                ? lookupFlushed(key)
+                : filterInvisible(preWriteResult);
+    }
+
+    /** Reads local state in input order, batching only keys absent from the prewrite buffer. */
+    public List<KvStateLookupResult> lookupLocal(List<Key> keys) throws IOException {
+        if (keys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<KvStateLookupResult> results = new ArrayList<>(keys.size());
+        List<Key> misses = new ArrayList<>();
+        int[] positions = new int[keys.size()];
+        for (Key key : keys) {
+            KvStateLookupResult buffered = lookupPreWriteBuffer(key);
+            if (buffered.status() == KvStateLookupResult.Status.NOT_FOUND) {
+                positions[misses.size()] = results.size();
+                misses.add(key);
+            }
+            results.add(filterInvisible(buffered));
+        }
+        if (misses.size() == keys.size()) {
+            return lookupFlushed(misses);
+        }
+        List<KvStateLookupResult> flushed = lookupFlushed(misses);
+        for (int i = 0; i < flushed.size(); i++) {
+            results.set(positions[i], flushed.get(i));
+        }
+        return results;
     }
 
     /**
@@ -187,7 +215,26 @@ public final class KvStateAccessor {
 
     /** Looks up flushed RocksDB state, applying the visibility filter. */
     KvStateLookupResult lookupFlushed(Key key) throws IOException {
-        return filterInvisible(lookupRocksDB(key));
+        return fromFlushedValue(rocksDBKv.get(key.get()));
+    }
+
+    /** Reads flushed state in input order without consulting the prewrite buffer. */
+    List<KvStateLookupResult> lookupFlushed(List<Key> keys) throws IOException {
+        if (keys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        if (keys.size() == 1) {
+            return Collections.singletonList(lookupFlushed(keys.get(0)));
+        }
+        List<byte[]> rawKeys = new ArrayList<>(keys.size());
+        for (Key key : keys) {
+            rawKeys.add(key.get());
+        }
+        List<KvStateLookupResult> results = new ArrayList<>(keys.size());
+        for (byte[] value : rocksDBKv.multiGet(rawKeys)) {
+            results.add(fromFlushedValue(value));
+        }
+        return results;
     }
 
     /** Looks up the prewrite buffer, distinguishing missing keys from pending deletes. */
@@ -200,8 +247,7 @@ public final class KvStateAccessor {
         return value == null ? KvStateLookupResult.deleted() : KvStateLookupResult.present(value);
     }
 
-    private KvStateLookupResult lookupRocksDB(Key key) throws IOException {
-        byte[] value = rocksDBKv.get(key.get());
+    private KvStateLookupResult fromFlushedValue(@Nullable byte[] value) {
         if (value == null) {
             return KvStateLookupResult.notFound();
         }
@@ -209,7 +255,7 @@ public final class KvStateAccessor {
         // does not expose a stale value from lake storage after the buffered delete is flushed.
         return historicalPartition && HistoricalKvTombstone.isTombstone(value)
                 ? KvStateLookupResult.deleted()
-                : KvStateLookupResult.present(value);
+                : filterInvisible(KvStateLookupResult.present(value));
     }
 
     private KvStateLookupResult filterInvisible(KvStateLookupResult result) {

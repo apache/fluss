@@ -2904,6 +2904,16 @@ public class ConfigOptions {
                             "The maximum number of open files (per  bucket of table) that can be used by the DB, `-1` means no limit. "
                                     + "The default value is `-1`.");
 
+    public static final ConfigOption<Boolean> KV_ROCKSDB_IO_URING_ENABLED =
+            key("kv.rocksdb.io-uring.enabled")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Enables Linux io_uring asynchronous I/O for RocksDB MultiGet reads. "
+                                    + "Reads automatically fall back to synchronous I/O if the OS, kernel or container policy does not support io_uring. "
+                                    + "An explicit setting overrides the ROCKSDB_IO_URING_ENABLED environment variable. "
+                                    + "Changes require a TabletServer restart.");
+
     public static final ConfigOption<Boolean> KV_USE_DIRECT_READS =
             key("kv.rocksdb.use-direct-reads")
                     .booleanType()

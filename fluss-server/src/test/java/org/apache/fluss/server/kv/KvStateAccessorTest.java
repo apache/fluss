@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.record.BinaryValue;
 import org.apache.fluss.record.TestingSchemaGetter;
@@ -29,11 +30,17 @@ import org.apache.fluss.server.kv.historical.HistoricalKvTombstone;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.Key;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
+import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
+import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.File;
 import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
@@ -64,6 +71,50 @@ class KvStateAccessorTest {
     private final KvStateValueDecoder localValueDecoder =
             (key, value) -> valueDecoder.decodeValue(value);
     private final Key key = stateAccessor.encodeKey(new byte[] {1}, "20240107");
+
+    @Test
+    void testBatchLookupPreservesBufferPrecedenceAndVisibility(@TempDir File directory)
+            throws Exception {
+        RocksDBResourceContainer container =
+                new RocksDBResourceContainer(new Configuration(), directory);
+        try (RocksDBKv kv =
+                new RocksDBKvBuilder(directory, container, container.getColumnOptions()).build()) {
+            KvStateAccessor accessor =
+                    new KvStateAccessor(
+                            new KvPreWriteBuffer(TestingMetricGroups.TABLET_SERVER_METRICS),
+                            kv,
+                            false,
+                            KvKeyLayout.PLAIN,
+                            value -> value[0] != 0);
+            Key stored = Key.of(new byte[] {1});
+            Key deleted = Key.of(new byte[] {2});
+            Key buffered = Key.of(new byte[] {3});
+            Key missing = Key.of(new byte[] {4});
+            Key hidden = Key.of(new byte[] {5});
+            Key masked = Key.of(new byte[] {6});
+            kv.put(stored.get(), new byte[] {10});
+            kv.put(deleted.get(), new byte[] {20});
+            kv.put(hidden.get(), new byte[] {0});
+            kv.put(masked.get(), new byte[] {60});
+            accessor.delete(deleted, 1L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
+            accessor.update(buffered, new byte[] {30}, 2L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
+            accessor.update(masked, new byte[] {0}, 3L, KvPreWriteBuffer.NO_SUPERSEDED_VERSION);
+            List<KvStateLookupResult> results =
+                    accessor.lookupLocal(
+                            Arrays.asList(
+                                    stored, deleted, missing, buffered, hidden, masked, stored));
+            assertThat(results).hasSize(7);
+            assertThat(results.get(0).value()).containsExactly((byte) 10);
+            assertThat(results.get(1)).isEqualTo(KvStateLookupResult.deleted());
+            assertThat(results.get(2)).isEqualTo(KvStateLookupResult.notFound());
+            assertThat(results.get(3).value()).containsExactly((byte) 30);
+            assertThat(results.get(4)).isEqualTo(KvStateLookupResult.notFound());
+            assertThat(results.get(5)).isEqualTo(KvStateLookupResult.notFound());
+            assertThat(results.get(6).value()).containsExactly((byte) 10);
+            assertThat(accessor.lookupLocal(Arrays.asList(deleted, stored)).get(1).value())
+                    .containsExactly((byte) 10);
+        }
+    }
 
     @Test
     void testReusesSavedValueWithoutRocksDBLookup() throws Exception {

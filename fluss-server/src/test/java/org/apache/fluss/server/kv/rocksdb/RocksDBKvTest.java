@@ -37,7 +37,11 @@ import org.apache.fluss.types.RowType;
 
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
+import io.github.fluss_contrib.rocksdb.HistogramType;
+import io.github.fluss_contrib.rocksdb.ReadOptions;
+import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
+import io.github.fluss_contrib.rocksdb.RocksIterator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -49,11 +53,13 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
@@ -330,15 +336,66 @@ class RocksDBKvTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testIoUringReadAsyncHistogramAndMultiGet(boolean enabled, @TempDir Path tempDir)
+            throws Exception {
+        RocksDB.loadLibrary();
+        assumeTrue(RocksDB.isIoUringSupported());
+        boolean initial = RocksDB.isIoUringEnabled();
+        try {
+            RocksDB.setIoUringEnabled(enabled);
+            File directory = tempDir.toFile();
+            RocksDBResourceContainer container =
+                    new RocksDBResourceContainer(new Configuration(), directory, true);
+            try (RocksDBKv kv =
+                            new RocksDBKvBuilder(directory, container, container.getColumnOptions())
+                                    .build();
+                    FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+                List<byte[]> keys = Arrays.asList(new byte[] {1}, new byte[] {2});
+                byte[] first = new byte[8192];
+                byte[] second = new byte[8192];
+                Arrays.fill(second, (byte) 2);
+                kv.put(keys.get(0), first);
+                kv.put(keys.get(1), second);
+                kv.db.flush(options);
+                kv.getStatistics().reset();
+                try (ReadOptions reads = new ReadOptions().setAsyncIo(true).setFillCache(false);
+                        RocksIterator iterator = kv.db.newIterator(reads)) {
+                    iterator.seek(keys.get(0));
+                    assertThat(iterator.isValid()).isTrue();
+                    iterator.status();
+                }
+                long count =
+                        kv.getStatistics()
+                                .getHistogramData(HistogramType.ASYNC_READ_BYTES)
+                                .getCount();
+                if (enabled) {
+                    assertThat(count).isPositive();
+                } else {
+                    assertThat(count).isZero();
+                }
+                assertThat(kv.multiGet(keys)).containsExactly(first, second);
+                try (RocksDBKv.MultiGetLookup lookup = kv.openMultiGet()) {
+                    assertThat(lookup.read(keys)).containsExactly(first, second);
+                }
+            }
+        } finally {
+            RocksDB.setIoUringEnabled(initial);
+        }
+    }
+
     @Test
     void testMultiGetSnapshotSurvivesFlushCompactionAndDelete(@TempDir Path tempDir)
             throws Exception {
         try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            assertThat(kv.multiGet(Collections.emptyList())).isEmpty();
             byte[] key = new byte[] {1};
             byte[] missing = new byte[] {2};
             kv.put(key, new byte[] {10});
             RocksDBKv.MultiGetLookup lookup = kv.openMultiGet();
             try {
+                assertThat(lookup.read(Collections.emptyList())).isEmpty();
                 assertThat(kv.getResourceGuard().getLeaseCount()).isEqualTo(1);
                 assertThat(kv.db.getLongProperty("rocksdb.num-snapshots")).isEqualTo(1);
                 kv.delete(key);

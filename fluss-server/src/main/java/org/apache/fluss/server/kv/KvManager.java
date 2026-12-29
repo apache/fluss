@@ -86,6 +86,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.Predicate;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -197,6 +200,8 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
             throws IOException {
         super(TabletType.KV, localDiskManager.dataDirs(), conf, recoveryThreadsPerDataDir);
         RocksDBResourceContainer.validateConfiguration(conf);
+        RocksDB.loadLibrary();
+        configureRocksDbIoUring(conf);
         if (RocksDBResourceContainer.isL0MetadataPinningEnabled(conf)
                 && conf.get(ConfigOptions.KV_COMPACTION_STYLE)
                         != ConfigOptions.CompactionStyle.LEVEL) {
@@ -281,6 +286,43 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
                     managedMemory::getWriteBufferUsage,
                     managedMemory::getWriteBufferCapacity,
                     managedMemory::getCacheUsageWithoutWriteBuffer);
+        }
+    }
+
+    static void configureRocksDbIoUring(Configuration conf) {
+        configureRocksDbIoUring(
+                conf, System::getenv, RocksDB::isIoUringSupported, RocksDB::setIoUringEnabled);
+    }
+
+    static void configureRocksDbIoUring(
+            Configuration conf,
+            Function<String, String> envGetter,
+            BooleanSupplier supportProbe,
+            Consumer<Boolean> ioUringSetter) {
+        boolean requested;
+        String source;
+        if (conf.contains(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED)) {
+            requested = conf.get(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED);
+            source = "config";
+        } else {
+            String envValue = envGetter.apply("ROCKSDB_IO_URING_ENABLED");
+            requested =
+                    envValue == null
+                            ? ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED.defaultValue()
+                            : Boolean.parseBoolean(envValue);
+            source = envValue == null ? "default" : "env";
+        }
+
+        boolean enabled = requested && supportProbe.getAsBoolean();
+        ioUringSetter.accept(enabled);
+        if (!requested) {
+            LOG.info("RocksDB io_uring disabled (source={}).", source);
+        } else if (enabled) {
+            LOG.info("RocksDB io_uring enabled (source={}).", source);
+        } else {
+            LOG.warn(
+                    "RocksDB io_uring requested (source={}) but unsupported on this platform/kernel/seccomp policy; falling back to synchronous I/O.",
+                    source);
         }
     }
 

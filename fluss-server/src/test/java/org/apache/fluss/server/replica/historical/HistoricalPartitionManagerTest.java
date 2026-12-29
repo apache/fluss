@@ -383,6 +383,43 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
     }
 
     @Test
+    void testHistoricalBatchReadsOnlyFlushedState() throws Exception {
+        TableInfo tableInfo = registerHistoricalTableAndBecomeLeader(true);
+        Replica replica = replicaManager.getReplicaOrException(TABLE_BUCKET);
+        KvTablet tablet = replica.getKvTablet();
+        RowType rowType = tableInfo.getRowType();
+        byte[] present = key(1, "us");
+        byte[] deleted = key(2, "eu");
+        byte[] missing = key(3, "us");
+        assertThat(tablet.lookupHistoricalLocal(ORIGINAL_PARTITION, Collections.emptyList()))
+                .isEmpty();
+        try (HistoricalPartitionManager manager =
+                createHistoricalPartitionManager(
+                        new TestingHistoricalLakeLookupManager(lookupConfiguration()))) {
+            writeBatch(
+                    manager,
+                    replica,
+                    ORIGINAL_PARTITION,
+                    batch(
+                            rowType,
+                            upsert(1, "us", ORIGINAL_PARTITION, "stored"),
+                            upsert(2, "eu", ORIGINAL_PARTITION, "old")));
+            flushAndWait(tablet, Long.MAX_VALUE);
+            writeBatch(manager, replica, ORIGINAL_PARTITION, batch(rowType, delete(2, "eu")));
+            flushAndWait(tablet, Long.MAX_VALUE);
+            writeBatch(manager, replica, ORIGINAL_PARTITION, batch(rowType, delete(1, "us")));
+            List<KvStateLookupResult> results =
+                    replica.lookupHistoricalLocal(
+                            ORIGINAL_PARTITION, Arrays.asList(deleted, missing, present, deleted));
+            assertThat(results).hasSize(4);
+            assertThat(results.get(0)).isEqualTo(KvStateLookupResult.deleted());
+            assertThat(results.get(1)).isEqualTo(KvStateLookupResult.notFound());
+            assertThat(results.get(2).isPresent()).isTrue();
+            assertThat(results.get(3)).isEqualTo(KvStateLookupResult.deleted());
+        }
+    }
+
+    @Test
     void testHistoricalInsertUpdateAndDelete() throws Exception {
         TableInfo tableInfo = registerHistoricalTableAndBecomeLeader(true);
         Replica replica = replicaManager.getReplicaOrException(TABLE_BUCKET);

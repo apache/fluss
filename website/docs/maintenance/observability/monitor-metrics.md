@@ -1165,8 +1165,13 @@ Block cache hits and misses count this table's own lookups, even when <code>kv.r
   </thead>
   <tbody>
     <tr>
-      <th rowspan="11"><strong>tabletserver</strong></th>
-      <td rowspan="11">table</td>
+      <th rowspan="12"><strong>tabletserver</strong></th>
+      <td rowspan="12">table</td>
+      <td>rocksdbAsyncReadCount</td>
+      <td>Number of successful RocksDB ReadAsync completions across this table's buckets. The ASYNC_READ_BYTES histogram does not count io_uring reads through the separate MultiRead path, so a zero value does not imply that MultiGet used synchronous I/O.</td>
+      <td>Gauge</td>
+    </tr>
+    <tr>
       <td>rocksdbBytesReadTotal</td>
       <td>Total bytes read across all buckets of this table. This includes both user reads and internal reads (e.g., compaction reads).</td>
       <td>Gauge</td>

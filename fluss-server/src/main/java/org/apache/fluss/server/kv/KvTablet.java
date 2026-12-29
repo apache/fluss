@@ -1556,10 +1556,14 @@ public final class KvTablet {
                         kvLock,
                         () -> {
                             rocksDBKv.checkIfRocksDBClosed();
-                            List<byte[]> values = new ArrayList<>(keys.size());
+                            List<KvPreWriteBuffer.Key> lookupKeys = new ArrayList<>(keys.size());
                             for (byte[] key : keys) {
-                                KvPreWriteBuffer.Key lookupKey = KvPreWriteBuffer.Key.of(key);
-                                values.add(kvStateAccessor.lookupLocal(lookupKey).value());
+                                lookupKeys.add(KvPreWriteBuffer.Key.of(key));
+                            }
+                            List<byte[]> values = new ArrayList<>(keys.size());
+                            for (KvStateLookupResult result :
+                                    kvStateAccessor.lookupLocal(lookupKeys)) {
+                                values.add(result.value());
                             }
                             return values;
                         });
@@ -1569,20 +1573,22 @@ public final class KvTablet {
     /** Looks up one key from the flushed local state for an original historical partition. */
     public KvStateLookupResult lookupHistoricalLocal(String originalPartitionName, byte[] key)
             throws IOException {
+        return lookupHistoricalLocal(originalPartitionName, Collections.singletonList(key)).get(0);
+    }
+
+    /** Looks up flushed historical state in input order for the original partition. */
+    public List<KvStateLookupResult> lookupHistoricalLocal(
+            String originalPartitionName, List<byte[]> keys) throws IOException {
         checkState(historicalPartition, "%s is not a historical KV tablet", tableBucket);
         return inReadLock(
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-                    byte[] value =
-                            rocksDBKv.get(
-                                    kvStateAccessor.encodeKey(key, originalPartitionName).get());
-                    if (value == null) {
-                        return KvStateLookupResult.notFound();
+                    List<KvPreWriteBuffer.Key> encodedKeys = new ArrayList<>(keys.size());
+                    for (byte[] key : keys) {
+                        encodedKeys.add(kvStateAccessor.encodeKey(key, originalPartitionName));
                     }
-                    return HistoricalKvTombstone.isTombstone(value)
-                            ? KvStateLookupResult.deleted()
-                            : KvStateLookupResult.present(value);
+                    return kvStateAccessor.lookupFlushed(encodedKeys);
                 });
     }
 
