@@ -16,7 +16,7 @@
 // under the License.
 
 use super::*;
-use crate::client::FlussAdmin;
+use crate::client::{FlussAdmin, FlussConnection};
 use crate::proto::{DatabaseExistsResponse, DropDatabaseResponse, ListPartitionInfosResponse};
 use ApiKey::{DatabaseExists, DropDatabase, ListDatabases, ListPartitionInfos, MetaData};
 use ServerType::{CoordinatorServer, TabletServer};
@@ -153,14 +153,53 @@ async fn node_discovery_skips_a_starting_tablet() {
         coordinator_server: Some(node(&bootstrap)),
         ..server_metadata(&[1], tablet.local_addr().unwrap().port())
     };
-    let admin = admin(nodes.clone(), &bootstrap.local_addr().unwrap().to_string());
+    let addresses = format!(
+        "{},{}",
+        tablet.local_addr().unwrap(),
+        bootstrap.local_addr().unwrap()
+    );
+    let admin = admin(nodes.clone(), &addresses);
     let server = async {
-        let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
-        serve_success(&mut ts, MetaData, &MetadataResponse::default()).await;
+        // Asked as a known server, then as the first bootstrap address.
+        for _ in 0..2 {
+            let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
+            serve_success(&mut ts, MetaData, &MetadataResponse::default()).await;
+        }
         serve_metadata_as(bootstrap, CoordinatorServer, Ok(nodes)).await;
     };
     let discovered = exchange(server, admin.get_server_nodes()).await.unwrap();
     assert_eq!(discovered.len(), 2);
+}
+
+#[tokio::test]
+async fn get_table_retries_a_starting_tablet() {
+    let tablet = listen().await;
+    let nodes = MetadataResponse {
+        coordinator_server: Some(node(&tablet)),
+        ..server_metadata(&[1], tablet.local_addr().unwrap().port())
+    };
+    let table = pb_table_metadata("t", 1, false, vec![]);
+    let cluster = Cluster::from_metadata_response(nodes.clone(), None).unwrap();
+    let metadata = Metadata::new_for_test(Arc::new(cluster));
+    let connection = FlussConnection::new_for_test(Arc::new(metadata));
+    let server = async {
+        let mut ts = accept_handshake(&tablet, TabletServer, &[MetaData]).await;
+        // Until it has started, the tablet knows the table but no servers.
+        let starting = MetadataResponse {
+            table_metadata: vec![table.clone()],
+            ..Default::default()
+        };
+        let started = MetadataResponse {
+            table_metadata: vec![table],
+            ..nodes.clone()
+        };
+        for response in [starting, nodes, started] {
+            serve_success(&mut ts, MetaData, &response).await;
+        }
+    };
+    let path = TablePath::new("db", "t");
+    let table = exchange(server, connection.get_table(&path)).await.unwrap();
+    assert_eq!(table.get_table_info().table_id, 1);
 }
 
 #[tokio::test]

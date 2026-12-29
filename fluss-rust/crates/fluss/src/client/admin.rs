@@ -63,7 +63,7 @@ pub struct FlussAdmin {
     pub(super) offset_request_timeout: std::time::Duration,
     metadata: Arc<Metadata>,
     rpc_client: Arc<RpcClient>,
-    tablet_gateway: RetryableGateway,
+    pub(super) tablet_gateway: RetryableGateway,
     coordinator_gateway: RetryableGateway,
 }
 

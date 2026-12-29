@@ -265,7 +265,10 @@ impl FlussConnection {
     }
 
     pub async fn get_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>> {
-        self.metadata.update_table_metadata(table_path).await?;
+        self.get_admin()?
+            .tablet_gateway
+            .refresh_table_routing(table_path)
+            .await?;
         let table_info = self
             .metadata
             .get_cluster()
