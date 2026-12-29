@@ -482,16 +482,6 @@ public class TableMetricGroup extends AbstractMetricGroup {
         gauge(MetricNames.ROCKSDB_COMPACTION_TIME_MICROS_P99, compactionTime);
         gauge(MetricNames.ROCKSDB_COMPACTION_TIME_MICROS_MAX, compactionTime::getValue);
         gauge(
-                MetricNames.ROCKSDB_ASYNC_READ_COUNT,
-                () ->
-                        collectDistinctStatistics(
-                                        statistics ->
-                                                statistics
-                                                        .getHistogramData(
-                                                                HistogramType.ASYNC_READ_BYTES)
-                                                        .getCount())
-                                .sum());
-        gauge(
                 MetricNames.ROCKSDB_BYTES_READ_TOTAL,
                 () -> tickerValues(TickerType.BYTES_READ).sum());
         gauge(

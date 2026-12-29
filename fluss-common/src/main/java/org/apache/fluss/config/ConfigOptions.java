@@ -2909,10 +2909,10 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "Enables Linux io_uring asynchronous I/O for RocksDB MultiGet reads. "
-                                    + "Reads automatically fall back to synchronous I/O if the OS, kernel or container policy does not support io_uring. "
-                                    + "An explicit setting overrides the ROCKSDB_IO_URING_ENABLED environment variable. "
-                                    + "Changes require a TabletServer restart.");
+                            "Whether to enable Linux io_uring asynchronous I/O for RocksDB MultiGet reads. "
+                                    + "When unsupported by the OS, kernel, or container seccomp policy, reads automatically fall back to synchronous I/O. "
+                                    + "This setting applies process-wide per TabletServer and requires a restart to take effect. "
+                                    + "The default value is `true`.");
 
     public static final ConfigOption<Boolean> KV_USE_DIRECT_READS =
             key("kv.rocksdb.use-direct-reads")

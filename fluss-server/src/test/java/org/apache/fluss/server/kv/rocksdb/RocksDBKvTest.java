@@ -37,11 +37,8 @@ import org.apache.fluss.types.RowType;
 
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
-import io.github.fluss_contrib.rocksdb.HistogramType;
-import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
-import io.github.fluss_contrib.rocksdb.RocksIterator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -338,19 +335,28 @@ class RocksDBKvTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testIoUringReadAsyncHistogramAndMultiGet(boolean enabled, @TempDir Path tempDir)
-            throws Exception {
+    void testAsyncIoMatchesNativeFlag(boolean enabled, @TempDir Path tempDir) throws Exception {
+        RocksDB.loadLibrary();
+        boolean initial = RocksDB.isIoUringEnabled();
+        try {
+            RocksDB.setIoUringEnabled(enabled);
+            try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+                assertThat(kv.isAsyncIoEnabled()).isEqualTo(enabled);
+            }
+        } finally {
+            RocksDB.setIoUringEnabled(initial);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMultiGetWithIoUringSetting(boolean enabled, @TempDir Path tempDir) throws Exception {
         RocksDB.loadLibrary();
         assumeTrue(RocksDB.isIoUringSupported());
         boolean initial = RocksDB.isIoUringEnabled();
         try {
             RocksDB.setIoUringEnabled(enabled);
-            File directory = tempDir.toFile();
-            RocksDBResourceContainer container =
-                    new RocksDBResourceContainer(new Configuration(), directory, true);
-            try (RocksDBKv kv =
-                            new RocksDBKvBuilder(directory, container, container.getColumnOptions())
-                                    .build();
+            try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile());
                     FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
                 List<byte[]> keys = Arrays.asList(new byte[] {1}, new byte[] {2});
                 byte[] first = new byte[8192];
@@ -359,22 +365,6 @@ class RocksDBKvTest {
                 kv.put(keys.get(0), first);
                 kv.put(keys.get(1), second);
                 kv.db.flush(options);
-                kv.getStatistics().reset();
-                try (ReadOptions reads = new ReadOptions().setAsyncIo(true).setFillCache(false);
-                        RocksIterator iterator = kv.db.newIterator(reads)) {
-                    iterator.seek(keys.get(0));
-                    assertThat(iterator.isValid()).isTrue();
-                    iterator.status();
-                }
-                long count =
-                        kv.getStatistics()
-                                .getHistogramData(HistogramType.ASYNC_READ_BYTES)
-                                .getCount();
-                if (enabled) {
-                    assertThat(count).isPositive();
-                } else {
-                    assertThat(count).isZero();
-                }
                 assertThat(kv.multiGet(keys)).containsExactly(first, second);
                 try (RocksDBKv.MultiGetLookup lookup = kv.openMultiGet()) {
                     assertThat(lookup.read(keys)).containsExactly(first, second);

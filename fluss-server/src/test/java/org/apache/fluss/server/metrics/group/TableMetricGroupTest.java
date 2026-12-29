@@ -167,11 +167,6 @@ class TableMetricGroupTest {
             assertThat(statistics.getTickerCount(TickerType.BYTES_WRITTEN)).isPositive();
             assertThat(gaugeValue(group, MetricNames.ROCKSDB_BYTES_WRITTEN_TOTAL))
                     .isEqualTo(statistics.getTickerCount(TickerType.BYTES_WRITTEN));
-            long asyncReads =
-                    statistics.getHistogramData(HistogramType.ASYNC_READ_BYTES).getCount();
-            assertThat(firstStats.getAsyncReadCount()).isEqualTo(asyncReads);
-            assertThat(gaugeValue(group, MetricNames.ROCKSDB_ASYNC_READ_COUNT))
-                    .isEqualTo(asyncReads);
             assertThat(gaugeValue(group, MetricNames.ROCKSDB_BYTES_READ_TOTAL))
                     .isEqualTo(statistics.getTickerCount(TickerType.BYTES_READ));
             assertThat(gaugeValue(group, MetricNames.ROCKSDB_GET_LATENCY_MICROS_P99))

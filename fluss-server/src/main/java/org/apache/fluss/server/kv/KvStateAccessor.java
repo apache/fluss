@@ -122,6 +122,9 @@ public final class KvStateAccessor {
             }
             results.add(filterInvisible(buffered));
         }
+        if (misses.isEmpty()) {
+            return results;
+        }
         if (misses.size() == keys.size()) {
             return lookupFlushed(misses);
         }

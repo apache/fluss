@@ -33,15 +33,14 @@ class KvManagerIoUringTest {
 
     @ParameterizedTest
     @CsvSource({
-        ", , true, true",
-        ", , false, false",
-        ", false, true, false",
-        ", TRUE, false, false",
-        ", TRUE, true, true",
-        "false, true, true, false",
-        "true, false, true, true"
+        ", true, true",
+        ", false, false",
+        "true, true, true",
+        "true, false, false",
+        "false, true, false",
+        "false, false, false"
     })
-    void testConfigureIoUring(Boolean configured, String env, boolean supported, boolean expected) {
+    void testConfigureIoUring(Boolean configured, boolean supported, boolean expected) {
         Configuration conf = new Configuration();
         if (configured != null) {
             conf.set(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED, configured);
@@ -49,16 +48,8 @@ class KvManagerIoUringTest {
         List<Boolean> settings = new ArrayList<>();
         KvManager.configureRocksDbIoUring(
                 conf,
-                name -> {
-                    assertThat(configured).isNull();
-                    assertThat(name).isEqualTo("ROCKSDB_IO_URING_ENABLED");
-                    return env;
-                },
                 () -> {
                     assertThat(configured).isNotEqualTo(Boolean.FALSE);
-                    if (configured == null) {
-                        assertThat(env).isNotEqualTo("false");
-                    }
                     return supported;
                 },
                 settings::add);

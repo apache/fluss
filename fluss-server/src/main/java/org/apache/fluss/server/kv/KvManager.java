@@ -88,7 +88,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
-import java.util.function.Function;
 import java.util.function.Predicate;
 
 import static org.apache.fluss.utils.Preconditions.checkState;
@@ -289,40 +288,28 @@ public final class KvManager extends TabletManagerBase implements ServerReconfig
         }
     }
 
+    /** Configures the JVM-wide native RocksDB io_uring flag before opening any DB instances. */
     static void configureRocksDbIoUring(Configuration conf) {
-        configureRocksDbIoUring(
-                conf, System::getenv, RocksDB::isIoUringSupported, RocksDB::setIoUringEnabled);
+        configureRocksDbIoUring(conf, RocksDB::isIoUringSupported, RocksDB::setIoUringEnabled);
     }
 
     static void configureRocksDbIoUring(
-            Configuration conf,
-            Function<String, String> envGetter,
-            BooleanSupplier supportProbe,
-            Consumer<Boolean> ioUringSetter) {
-        boolean requested;
-        String source;
-        if (conf.contains(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED)) {
-            requested = conf.get(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED);
-            source = "config";
-        } else {
-            String envValue = envGetter.apply("ROCKSDB_IO_URING_ENABLED");
-            requested =
-                    envValue == null
-                            ? ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED.defaultValue()
-                            : Boolean.parseBoolean(envValue);
-            source = envValue == null ? "default" : "env";
-        }
-
+            Configuration conf, BooleanSupplier supportProbe, Consumer<Boolean> ioUringSetter) {
+        boolean explicit = conf.contains(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED);
+        boolean requested = conf.get(ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED);
         boolean enabled = requested && supportProbe.getAsBoolean();
         ioUringSetter.accept(enabled);
         if (!requested) {
-            LOG.info("RocksDB io_uring disabled (source={}).", source);
+            LOG.info("RocksDB io_uring disabled by configuration.");
         } else if (enabled) {
-            LOG.info("RocksDB io_uring enabled (source={}).", source);
-        } else {
+            LOG.info("RocksDB io_uring enabled.");
+        } else if (explicit) {
             LOG.warn(
-                    "RocksDB io_uring requested (source={}) but unsupported on this platform/kernel/seccomp policy; falling back to synchronous I/O.",
-                    source);
+                    "RocksDB io_uring is explicitly enabled via {}, but unsupported on this platform/kernel/seccomp policy; falling back to synchronous I/O.",
+                    ConfigOptions.KV_ROCKSDB_IO_URING_ENABLED.key());
+        } else {
+            LOG.info(
+                    "RocksDB io_uring is unsupported on this platform/kernel/seccomp policy; falling back to synchronous I/O.");
         }
     }
 

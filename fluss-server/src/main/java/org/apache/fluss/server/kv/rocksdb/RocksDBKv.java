@@ -86,8 +86,10 @@ public class RocksDBKv implements AutoCloseable {
     /** The write options to use in the states. We disable write ahead logging. */
     private final WriteOptions writeOptions;
 
+    private final boolean asyncIoEnabled = RocksDB.isIoUringEnabled();
+
     /** Shared across concurrent reads; never attach a snapshot or mutate after construction. */
-    private final ReadOptions multiGetReadOptions = new ReadOptions().setAsyncIo(true);
+    private final ReadOptions multiGetReadOptions = new ReadOptions().setAsyncIo(asyncIoEnabled);
 
     /**
      * We are not using the default column family for KV ops, but we still need to remember this
@@ -236,7 +238,7 @@ public class RocksDBKv implements AutoCloseable {
         try {
             snapshot = db.getSnapshot();
             readOptions = new ReadOptions();
-            readOptions.setSnapshot(snapshot).setAsyncIo(true);
+            readOptions.setSnapshot(snapshot).setAsyncIo(asyncIoEnabled);
             return new MultiGetLookup(db, snapshot, readOptions, lease);
         } catch (Throwable t) {
             try {
@@ -558,6 +560,11 @@ public class RocksDBKv implements AutoCloseable {
             }
             this.closed = true;
         }
+    }
+
+    @VisibleForTesting
+    boolean isAsyncIoEnabled() {
+        return multiGetReadOptions.asyncIo();
     }
 
     @VisibleForTesting
