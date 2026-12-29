@@ -21,6 +21,7 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.AuthorizationException;
+import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
@@ -30,11 +31,13 @@ import org.apache.fluss.rpc.GatewayClientProxy;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
 import org.apache.fluss.rpc.messages.CreateAclsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
@@ -43,11 +46,14 @@ import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbDeletedGroup;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseBucket;
 import org.apache.fluss.rpc.messages.PbGetConsumerOffsetsResponseTable;
 import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.metrics.TestingClientMetricGroup;
 import org.apache.fluss.rpc.netty.client.NettyClient;
+import org.apache.fluss.rpc.protocol.ApiError;
+import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.security.acl.AccessControlEntry;
 import org.apache.fluss.security.acl.AclBinding;
 import org.apache.fluss.security.acl.FlussPrincipal;
@@ -72,6 +78,8 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclInfos;
@@ -188,6 +196,65 @@ class ConsumerGroupManagementAuthorizationITCase {
 
         grant(DESCRIBE, Resource.cluster());
         assertThat(listGroups()).containsExactlyInAnyOrder(FIRST_GROUP, SECOND_GROUP);
+    }
+
+    @Test
+    void testDescribeAndFilteredListRespectGroupVisibility() throws Exception {
+        commitOffset(FIRST_GROUP, 10L);
+        grant(DESCRIBE, Resource.group(FIRST_GROUP));
+        ConsumerGroupHeartbeatRequest join =
+                new ConsumerGroupHeartbeatRequest()
+                        .setGroupId(SECOND_GROUP)
+                        .setMemberId(UUID.randomUUID().toString())
+                        .setMemberEpoch(0);
+        assertThat(
+                        internalGateway
+                                .consumerGroupHeartbeat(join)
+                                .get(30, TimeUnit.SECONDS)
+                                .hasErrorCode())
+                .isFalse();
+
+        DescribeConsumerGroupRequest describe =
+                new DescribeConsumerGroupRequest()
+                        .addAllGroupIds(Arrays.asList(SECOND_GROUP, FIRST_GROUP));
+        List<PbDescribedConsumerGroup> groups =
+                clientGateway
+                        .describeConsumerGroup(describe)
+                        .get(30, TimeUnit.SECONDS)
+                        .getGroupsList();
+        assertThat(groups)
+                .extracting(PbDescribedConsumerGroup::getGroupId)
+                .containsExactlyInAnyOrder(FIRST_GROUP, SECOND_GROUP);
+        for (PbDescribedConsumerGroup group : groups) {
+            if (group.getGroupId().equals(SECOND_GROUP)) {
+                assertThat(ApiError.fromErrorMessage(group).error())
+                        .isEqualTo(Errors.AUTHORIZATION_EXCEPTION);
+                assertThat(group.getMembersList()).isEmpty();
+                assertThat(group.hasAssignorName()).isFalse();
+                assertThat(group.getGroupState()).isEqualTo(ConsumerGroupState.UNKNOWN.getCode());
+            } else {
+                assertThat(group.hasErrorCode()).isFalse();
+                assertThat(group.getGroupState()).isEqualTo(ConsumerGroupState.EMPTY.getCode());
+                assertThat(group.isIsSimpleConsumerGroup()).isTrue();
+            }
+        }
+
+        ListConsumerGroupsRequest stable = new ListConsumerGroupsRequest();
+        stable.addStatesFilter(ConsumerGroupState.STABLE.getCode());
+        assertThat(
+                        clientGateway
+                                .listConsumerGroups(stable)
+                                .get(30, TimeUnit.SECONDS)
+                                .getGroupsList())
+                .isEmpty();
+        grant(DESCRIBE, Resource.group(SECOND_GROUP));
+        assertThat(
+                        clientGateway
+                                .listConsumerGroups(stable)
+                                .get(30, TimeUnit.SECONDS)
+                                .getGroupsList())
+                .extracting(PbListedGroup::getGroupId)
+                .containsExactly(SECOND_GROUP);
     }
 
     @Test

@@ -18,6 +18,7 @@
 package org.apache.fluss.server.tablet;
 
 import org.apache.fluss.cluster.ServerType;
+import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ApiException;
 import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.InvalidRequestException;
@@ -30,6 +31,7 @@ import org.apache.fluss.exception.UnknownScannerIdException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
 import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.fs.FileSystem;
+import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.GroupId;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
@@ -48,10 +50,14 @@ import org.apache.fluss.rpc.gateway.CoordinatorGateway;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
@@ -84,7 +90,9 @@ import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrRequest;
 import org.apache.fluss.rpc.messages.NotifyLeaderAndIsrResponse;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsRequest;
 import org.apache.fluss.rpc.messages.NotifyRemoteLogOffsetsResponse;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
+import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.messages.PbScanReqForBucket;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupResponse;
@@ -137,17 +145,19 @@ import org.apache.fluss.server.metadata.TabletServerMetadataCache;
 import org.apache.fluss.server.metadata.TabletServerMetadataProvider;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaManager;
+import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupCoordinator;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupManager;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetAndMetadata;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.utils.ServerRpcMessageUtils;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.utils.clock.Clock;
+import org.apache.fluss.utils.concurrent.FutureUtils;
 
 import javax.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -186,7 +196,6 @@ import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getTableFilter
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getTableStatsRequestData;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getTargetColumns;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getUpdateMetadataRequestData;
-import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeCommitConsumerOffsetsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeFetchLogResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetDeletionVectorsResponse;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.makeGetTableStatsResponse;
@@ -220,6 +229,7 @@ public final class TabletService extends RpcServiceBase
     private final String interListenerName;
     private final ExecutorService replicaStateChangeExecutor;
     private final ConsumerGroupManager groupManager;
+    private ConsumerGroupCoordinator groupCoordinator;
 
     public TabletService(
             int serverId,
@@ -281,8 +291,27 @@ public final class TabletService extends RpcServiceBase
         return serviceName;
     }
 
+    ConsumerGroupCoordinator startConsumerGroups(
+            int serverId, Configuration conf, Clock clock, ExecutorService ioExecutor) {
+        groupCoordinator =
+                ConsumerGroupCoordinator.start(
+                        serverId,
+                        conf,
+                        groupManager,
+                        replicaManager,
+                        metadataCache,
+                        clock,
+                        ioExecutor);
+        return groupCoordinator;
+    }
+
+    /** {@inheritDoc} */
     @Override
-    public void shutdown() {}
+    public void shutdown() {
+        if (groupCoordinator != null) {
+            groupCoordinator.close();
+        }
+    }
 
     @Override
     public CompletableFuture<ProduceLogResponse> produceLog(ProduceLogRequest request) {
@@ -864,6 +893,27 @@ public final class TabletService extends RpcServiceBase
                 .thenApply(ServerRpcMessageUtils::makeFindConsumerGroupOwnerResponse);
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<ConsumerGroupHeartbeatResponse> consumerGroupHeartbeat(
+            ConsumerGroupHeartbeatRequest request) {
+        GroupId groupId = GroupId.of(request.getGroupId());
+        Session session = currentSession();
+        if (authorizer != null) {
+            authorizer.authorize(session, READ, Resource.group(groupId));
+        }
+        return groupCoordinator.heartbeat(
+                groupId,
+                request,
+                session.getInetAddress().getHostAddress(),
+                authorizer == null
+                        ? null
+                        : path -> {
+                            authorizer.authorize(session, DESCRIBE, Resource.table(path));
+                            authorizer.authorize(session, READ, Resource.table(path));
+                        });
+    }
+
     @Override
     public CompletableFuture<CommitConsumerOffsetsResponse> commitConsumerOffsets(
             CommitConsumerOffsetsRequest request) {
@@ -871,13 +921,9 @@ public final class TabletService extends RpcServiceBase
         if (authorizer != null) {
             authorizer.authorize(currentSession(), READ, Resource.group(groupId));
         }
-        final Replica offsetsReplica = groupManager.validateGroupId(groupId);
+        groupManager.validateGroupId(groupId);
         final Map<TableBucket, ConsumerOffsetAndMetadata> offsets =
                 decodeCommitConsumerOffsetsRequest(request);
-        if (offsets.isEmpty()) {
-            return CompletableFuture.completedFuture(
-                    makeCommitConsumerOffsetsResponse(Collections.emptyMap()));
-        }
 
         // The session is bound to the RPC thread; authorize all sources before starting any write.
         if (authorizer != null) {
@@ -887,8 +933,8 @@ public final class TabletService extends RpcServiceBase
                     .forEach(tableId -> authorizeTable(READ, tableId));
         }
 
-        return groupManager
-                .handleCommitConsumerOffsets(groupId, offsetsReplica, offsets)
+        return groupCoordinator
+                .commitOffsets(groupId, request, offsets)
                 .thenApply(ServerRpcMessageUtils::makeCommitConsumerOffsetsResponse);
     }
 
@@ -952,31 +998,82 @@ public final class TabletService extends RpcServiceBase
         if (authorizer != null) {
             authorizer.authorize(currentSession(), WRITE, Resource.group(groupId));
         }
-        final Replica offsetsReplica = groupManager.validateGroupId(groupId);
+        groupManager.validateGroupId(groupId);
         final List<TableBucket> requestedBuckets = decodeDeleteConsumerOffsetsRequest(request);
         if (requestedBuckets.isEmpty()) {
             return CompletableFuture.completedFuture(new DeleteConsumerOffsetsResponse());
         }
 
-        return groupManager
-                .handleDeleteConsumerOffsets(groupId, offsetsReplica, requestedBuckets)
+        return groupCoordinator
+                .deleteOffsets(groupId, requestedBuckets)
                 .thenApply(ServerRpcMessageUtils::makeDeleteConsumerOffsetsResponse);
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<DescribeConsumerGroupResponse> describeConsumerGroup(
+            DescribeConsumerGroupRequest request) {
+        List<CompletableFuture<PbDescribedConsumerGroup>> groups = new ArrayList<>();
+        for (String id : request.getGroupIdsList()) {
+            try {
+                GroupId groupId = GroupId.of(id);
+                if (authorizer != null) {
+                    authorizer.authorize(currentSession(), DESCRIBE, Resource.group(groupId));
+                }
+                groups.add(
+                        groupCoordinator
+                                .describeGroup(groupId)
+                                .exceptionally(failure -> describeError(id, failure)));
+            } catch (Exception e) {
+                groups.add(CompletableFuture.completedFuture(describeError(id, e)));
+            }
+        }
+        return FutureUtils.combineAll(groups)
+                .thenApply(
+                        descriptions ->
+                                new DescribeConsumerGroupResponse().addAllGroups(descriptions));
+    }
+
+    private static PbDescribedConsumerGroup describeError(String id, Throwable failure) {
+        ApiError error = ApiError.fromThrowable(failure);
+        return new PbDescribedConsumerGroup()
+                .setGroupId(id)
+                .setGroupState(ConsumerGroupState.UNKNOWN.getCode())
+                .setGroupEpoch(-1)
+                .setTargetAssignmentEpoch(-1)
+                .setErrorCode(error.error().code())
+                .setErrorMessage(error.messageWithFallback());
+    }
+
+    /** {@inheritDoc} */
     @Override
     public CompletableFuture<ListConsumerGroupsResponse> listConsumerGroups(
             ListConsumerGroupsRequest request) {
-        List<String> groupIds = groupManager.handleListConsumerGroups();
-        if (authorizer != null) {
-            List<Resource> resources =
-                    groupIds.stream().map(Resource::group).collect(Collectors.toList());
-            groupIds =
-                    authorizer.filterByAuthorized(currentSession(), DESCRIBE, resources).stream()
-                            .map(Resource::getName)
-                            .collect(Collectors.toList());
-        }
-        return CompletableFuture.completedFuture(
-                ServerRpcMessageUtils.makeListConsumerGroupsResponse(groupIds));
+        Session session = currentSession();
+        CompletableFuture<List<PbListedGroup>> listing =
+                session.getApiVersion() >= 1
+                        ? groupCoordinator.listGroups(
+                                () -> groupManager.handleListConsumerGroups(true),
+                                request.getStatesFilters())
+                        : CompletableFuture.completedFuture(
+                                ServerRpcMessageUtils.makeListConsumerGroupsResponse(
+                                                groupManager.handleListConsumerGroups(false))
+                                        .getGroupsList());
+        return listing.thenApply(
+                groups -> {
+                    if (authorizer != null) {
+                        List<Resource> resources =
+                                groups.stream()
+                                        .map(group -> Resource.group(group.getGroupId()))
+                                        .collect(Collectors.toList());
+                        Set<String> visible =
+                                authorizer.filterByAuthorized(session, DESCRIBE, resources).stream()
+                                        .map(Resource::getName)
+                                        .collect(Collectors.toSet());
+                        groups.removeIf(group -> !visible.contains(group.getGroupId()));
+                    }
+                    return new ListConsumerGroupsResponse().addAllGroups(groups);
+                });
     }
 
     @Override
@@ -1003,14 +1100,30 @@ public final class TabletService extends RpcServiceBase
             }
         }
 
-        final Map<GroupId, Replica> offsetsReplicasByGroup = new HashMap<>();
-        for (GroupId groupId : groupIds) {
-            offsetsReplicasByGroup.put(groupId, groupManager.validateGroupId(groupId));
+        Map<String, CompletableFuture<Errors>> deletions = new HashMap<>();
+        for (GroupId id : groupIds) {
+            try {
+                deletions.put(
+                        id.getGroupId(),
+                        groupCoordinator
+                                .deleteGroup(id)
+                                .handle(
+                                        (ignored, error) ->
+                                                error == null
+                                                        ? Errors.NONE
+                                                        : Errors.forException(error)));
+            } catch (Exception e) {
+                deletions.put(
+                        id.getGroupId(), CompletableFuture.completedFuture(Errors.forException(e)));
+            }
         }
-
-        return groupManager
-                .handleDeleteConsumerGroups(offsetsReplicasByGroup)
-                .thenApply(ServerRpcMessageUtils::makeDeleteConsumerGroupsResponse);
+        return CompletableFuture.allOf(deletions.values().toArray(new CompletableFuture[0]))
+                .thenApply(
+                        ignored -> {
+                            Map<String, Errors> results = new HashMap<>();
+                            deletions.forEach((id, deletion) -> results.put(id, deletion.join()));
+                            return ServerRpcMessageUtils.makeDeleteConsumerGroupsResponse(results);
+                        });
     }
 
     @Override

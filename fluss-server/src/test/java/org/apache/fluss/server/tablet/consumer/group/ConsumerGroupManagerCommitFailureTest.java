@@ -109,7 +109,10 @@ class ConsumerGroupManagerCommitFailureTest extends ReplicaTestBase {
             Map<TableBucket, Errors> result =
                     groupManager
                             .handleCommitConsumerOffsets(
-                                    groupId, groupManager.validateGroupId(groupId), offsets)
+                                    groupId,
+                                    groupManager.validateGroupId(groupId),
+                                    offsets,
+                                    ConsumerGroupMetadataRecord.simple(groupId))
                             .get();
 
             assertThat(result)

@@ -58,6 +58,10 @@ public class ScannerMetricGroup extends AbstractMetricGroup {
     private volatile double pollIdleRatio;
     private volatile long lastPollMs;
     private volatile long pollStartMs;
+    private final Counter reconcileTotal = new ThreadSafeSimpleCounter();
+    private final Counter heartbeats = new ThreadSafeSimpleCounter();
+    private volatile double reconcileLatencyAvgMs;
+    private volatile long lastHeartbeatMs = -1L;
 
     public ScannerMetricGroup(ClientMetricGroup parent, TablePath tablePath) {
         super(parent.getMetricRegistry(), makeScope(parent, NAME), parent);
@@ -111,6 +115,37 @@ public class ScannerMetricGroup extends AbstractMetricGroup {
      */
     public void registerRecordsLagGauge(Gauge<Long> recordsLagGauge) {
         gauge(MetricNames.SCANNER_RECORDS_LAG, recordsLagGauge);
+    }
+
+    /** Registers the group metrics when this scanner first enters managed mode. */
+    public void registerConsumerGroupMetrics(Gauge<Integer> assignmentSize) {
+        counter(MetricNames.SCANNER_RECONCILE_TOTAL, reconcileTotal);
+        gauge(MetricNames.SCANNER_RECONCILE_LATENCY_AVG_MS, () -> reconcileLatencyAvgMs);
+        gauge(MetricNames.SCANNER_ASSIGNED_BUCKETS_COUNT, assignmentSize);
+        meter(MetricNames.SCANNER_HEARTBEATS_PER_SECOND, new MeterView(heartbeats));
+        gauge(
+                MetricNames.SCANNER_LAST_HEARTBEAT_SECONDS_AGO,
+                () ->
+                        lastHeartbeatMs < 0
+                                ? -1L
+                                : (System.currentTimeMillis() - lastHeartbeatMs) / 1000L);
+    }
+
+    /** Updates the running mean on the scanner thread. */
+    public void recordReconcile(long elapsedNanos) {
+        reconcileTotal.inc();
+        reconcileLatencyAvgMs +=
+                (elapsedNanos / 1_000_000.0 - reconcileLatencyAvgMs) / reconcileTotal.getCount();
+    }
+
+    /** Counts a heartbeat sent to the group owner. */
+    public void recordHeartbeatSent() {
+        heartbeats.inc();
+    }
+
+    /** Records the last successful response from the group owner. */
+    public void recordHeartbeatSuccess() {
+        lastHeartbeatMs = System.currentTimeMillis();
     }
 
     public void recordPollStart(long pollStartMs) {

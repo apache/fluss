@@ -18,6 +18,7 @@
 package org.apache.fluss.client.table.scanner.log;
 
 import org.apache.fluss.exception.FetchException;
+import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.exception.WakeupException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.LogRecordReadContext;
@@ -38,6 +39,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -47,6 +50,7 @@ import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
 import static org.apache.fluss.record.TestData.TEST_SCHEMA_GETTER;
 import static org.apache.fluss.testutils.DataTestUtils.genMemoryLogRecordsByObject;
+import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -216,6 +220,35 @@ public class LogFetchBufferTest {
     }
 
     @Test
+    void testRebalanceSignalResumesBlockedPollAndPreservesUserWakeup() throws Exception {
+        try (LogFetchBuffer buffer = new LogFetchBuffer()) {
+            FutureTask<Boolean> result =
+                    new FutureTask<>(() -> await(buffer, Duration.ofMinutes(1)));
+            Thread poller = new Thread(result, "blocked-scanner-poll");
+            poller.start();
+            try {
+                waitUntil(
+                        () -> poller.getState() == Thread.State.TIMED_WAITING,
+                        Duration.ofSeconds(10),
+                        "Poll did not block on the empty fetch buffer");
+                buffer.signalRebalance();
+                assertThat(result.get(10, TimeUnit.SECONDS)).isTrue();
+                assertThat(buffer.isEmpty()).isTrue();
+                assertThat(buffer.awaitNotEmpty(System.nanoTime())).isFalse();
+
+                // A rebalance arriving between draining events and waiting must also wake poll.
+                buffer.signalRebalance();
+                assertThat(buffer.awaitNotEmpty(System.nanoTime())).isTrue();
+                buffer.wakeup();
+                assertThatThrownBy(() -> buffer.awaitNotEmpty(System.nanoTime()))
+                        .isInstanceOf(WakeupException.class);
+            } finally {
+                result.cancel(true);
+            }
+        }
+    }
+
+    @Test
     void testWakeup() throws Exception {
         try (LogFetchBuffer logFetchBuffer = new LogFetchBuffer()) {
             AtomicReference<Exception> exception = new AtomicReference<>();
@@ -272,7 +305,7 @@ public class LogFetchBufferTest {
 
             Future<Boolean> signal =
                     service.submit(() -> await(logFetchBuffer, Duration.ofSeconds(1)));
-            logFetchBuffer.tryComplete(pending1.tableBucket(), null);
+            logFetchBuffer.tryComplete(pending1, null);
             // nothing happen, as pending1 is not completed
             assertThat(logFetchBuffer.isEmpty()).isTrue();
             // no condition signal
@@ -280,7 +313,7 @@ public class LogFetchBufferTest {
 
             signal = service.submit(() -> await(logFetchBuffer, Duration.ofMinutes(1)));
             completed1.set(true);
-            logFetchBuffer.tryComplete(pending1.tableBucket(), null);
+            logFetchBuffer.tryComplete(pending1, null);
             assertThat(signal.get()).isTrue();
             assertThat(logFetchBuffer.isEmpty()).isFalse();
             assertThat(logFetchBuffer.poll().tableBucket).isEqualTo(tableBucket1);
@@ -290,15 +323,41 @@ public class LogFetchBufferTest {
 
             signal = service.submit(() -> await(logFetchBuffer, Duration.ofMinutes(1)));
             completed2.set(true);
-            logFetchBuffer.tryComplete(pending2.tableBucket(), null);
+            logFetchBuffer.tryComplete(pending2, null);
             assertThat(signal.get()).isTrue();
             assertThat(logFetchBuffer.isEmpty()).isFalse();
-            logFetchBuffer.tryComplete(pending3.tableBucket(), null);
-            logFetchBuffer.tryComplete(pending4.tableBucket(), null);
+            logFetchBuffer.tryComplete(pending3, null);
+            logFetchBuffer.tryComplete(pending4, null);
             assertThat(logFetchBuffer.poll().tableBucket).isEqualTo(tableBucket2);
             assertThat(logFetchBuffer.poll().tableBucket).isEqualTo(tableBucket3);
             assertThat(logFetchBuffer.poll().tableBucket).isEqualTo(tableBucket3);
             assertThat(logFetchBuffer.isEmpty()).isTrue();
+        }
+    }
+
+    @Test
+    void testRevocationDiscardsRemoteFailuresForRemovedBuckets() throws Exception {
+        try (LogFetchBuffer buffer = new LogFetchBuffer()) {
+            PendingFetch previous = makePendingFetch(tableBucket1, new AtomicBoolean());
+            buffer.pend(previous);
+            buffer.tryComplete(previous, new IOException("failed before revocation"));
+            buffer.retainAll(Collections.singleton(tableBucket2));
+            buffer.pend(makePendingFetch(tableBucket1, new AtomicBoolean()));
+            buffer.tryComplete(previous, new IOException("failed after reassignment"));
+            assertThat(buffer.peek()).isNull();
+        }
+    }
+
+    @Test
+    void testRevocationPreservesScannerFailure() throws Exception {
+        try (LogFetchBuffer buffer = new LogFetchBuffer()) {
+            UnsupportedVersionException failure =
+                    new UnsupportedVersionException("Unsupported read mode");
+            buffer.recordException(failure);
+            buffer.retainAll(Collections.emptySet());
+
+            assertThat(buffer.isEmpty()).isFalse();
+            assertThatThrownBy(buffer::poll).isInstanceOf(FetchException.class).hasCause(failure);
         }
     }
 
@@ -309,7 +368,7 @@ public class LogFetchBufferTest {
             AtomicBoolean completed = new AtomicBoolean(false);
             PendingFetch pendingFetch = makePendingFetch(tableBucket1, completed);
 
-            logFetchBuffer.tryComplete(pendingFetch.tableBucket(), null);
+            logFetchBuffer.tryComplete(pendingFetch, null);
             assertThat(logFetchBuffer.isEmpty()).isTrue();
             logFetchBuffer.pend(pendingFetch);
             assertThat(logFetchBuffer.isEmpty()).isTrue();
@@ -317,8 +376,7 @@ public class LogFetchBufferTest {
             Future<Boolean> signal =
                     service.submit(() -> await(logFetchBuffer, Duration.ofMinutes(1)));
             completed.set(true);
-            logFetchBuffer.tryComplete(
-                    pendingFetch.tableBucket(), new IOException("Test fetch exception"));
+            logFetchBuffer.tryComplete(pendingFetch, new IOException("Test fetch exception"));
             assertThat(signal.get()).isTrue();
             assertThat(logFetchBuffer.isEmpty()).isFalse();
             assertThatThrownBy(logFetchBuffer::poll)

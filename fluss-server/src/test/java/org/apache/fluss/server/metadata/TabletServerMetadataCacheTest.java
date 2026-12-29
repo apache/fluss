@@ -229,6 +229,155 @@ public class TabletServerMetadataCacheTest {
     }
 
     @Test
+    void testTableTopologyChanges() {
+        List<Set<TablePath>> changes = recordTopologyChanges();
+        updateMetadata(tableMetadataList, Collections.emptyList());
+        assertAndClearChanges(changes, DATA1_TABLE_PATH, partitionedTablePath);
+        Map<Long, TableTopologyMeta> original =
+                serverMetadataCache.getSnapshot().getTableTopologyByTableId();
+        assertThat(original.get(DATA1_TABLE_ID).isPartitioned()).isFalse();
+        assertThat(original.get(partitionTableId).isPartitioned()).isTrue();
+        assertThatThrownBy(original::clear).isInstanceOf(UnsupportedOperationException.class);
+
+        TableInfo expanded =
+                TableInfo.of(
+                        partitionedTablePath,
+                        partitionTableId,
+                        0,
+                        DATA1_PARTITIONED_TABLE_DESCRIPTOR.withBucketCount(6),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        100L,
+                        101L,
+                        1L);
+        pushTable(new TableMetadata(expanded, Collections.emptyList()));
+        assertAndClearChanges(changes, partitionedTablePath);
+        pushTable(tableMetadataList.get(1)); // A stale epoch must not undo the expansion.
+        assertThat(changes).isEmpty();
+        TableTopologyMeta topology =
+                serverMetadataCache.getSnapshot().getTableTopologyByTableId().get(partitionTableId);
+        assertThat(topology.getNumBuckets()).isEqualTo(6);
+        assertThat(topology.getBucketCountEpoch()).isEqualTo(1L);
+        assertThat(original.get(partitionTableId).getNumBuckets()).isEqualTo(3);
+        assertThat(original.get(partitionTableId).getBucketCountEpoch()).isZero();
+
+        long replacementId = partitionTableId + 1;
+        TableInfo replacement = partitionTableInfo(replacementId, 0);
+        pushTable(new TableMetadata(replacement, Collections.emptyList()));
+        assertAndClearChanges(changes, partitionedTablePath);
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsOnlyKeys(DATA1_TABLE_ID, replacementId)
+                .containsEntry(replacementId, new TableTopologyMeta(replacement));
+
+        pushTable(new TableMetadata(replacement, Collections.emptyList(), true));
+        assertAndClearChanges(changes, partitionedTablePath);
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsOnlyKeys(DATA1_TABLE_ID);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPartitionTopologyNotifications(boolean deleteById) {
+        pushTable(tableMetadataList.get(1));
+        List<Set<TablePath>> changes = recordTopologyChanges();
+        updateMetadata(Collections.emptyList(), partitionMetadataList);
+        assertAndClearChanges(changes, partitionedTablePath);
+
+        PartitionMetadata expanded =
+                new PartitionMetadata(
+                        partitionTableId, partitionName1, partitionId1, bucketMetadata(6), 6);
+        updateMetadata(Collections.emptyList(), Collections.singletonList(expanded));
+        assertAndClearChanges(changes, partitionedTablePath);
+
+        PartitionMetadata deletion =
+                new PartitionMetadata(
+                        partitionTableId,
+                        deleteById ? DELETED_PARTITION_NAME : partitionName1,
+                        deleteById ? partitionId1 : DELETED_PARTITION_ID,
+                        Collections.emptyList(),
+                        null);
+        updateMetadata(Collections.emptyList(), Collections.singletonList(deletion));
+        assertAndClearChanges(changes, partitionedTablePath);
+        updateMetadata(Collections.emptyList(), Collections.singletonList(deletion));
+        assertThat(changes).isEmpty();
+    }
+
+    @Test
+    void testCacheAsideNotifiesBeforeCoordinatorUpdate() {
+        List<Set<TablePath>> changes = recordTopologyChanges();
+        TableMetadata table = tableMetadataList.get(1);
+        PartitionMetadata partition = partitionMetadataList.get(0);
+        serverMetadataCache.updateTableMetadata(table);
+        assertAndClearChanges(changes, partitionedTablePath);
+        serverMetadataCache.updatePartitionMetadata(partition);
+        assertAndClearChanges(changes, partitionedTablePath);
+
+        updateMetadata(Collections.singletonList(table), Collections.singletonList(partition));
+        assertThat(changes).isEmpty();
+    }
+
+    @Test
+    void testLeaderAndIsrChangesDoNotNotify() {
+        updateMetadata(tableMetadataList, partitionMetadataList);
+        List<Set<TablePath>> changes = recordTopologyChanges();
+        BucketMetadata changed =
+                new BucketMetadata(1, 1, 1, Arrays.asList(1, 0, 2), Arrays.asList(1, 0), 1);
+        List<BucketMetadata> buckets = Collections.singletonList(changed);
+        updateMetadata(
+                Collections.singletonList(new TableMetadata(DATA1_TABLE_INFO, buckets)),
+                Collections.singletonList(
+                        new PartitionMetadata(
+                                partitionTableId, partitionName1, partitionId1, buckets, null)));
+
+        ServerMetadataSnapshot snapshot = serverMetadataCache.getSnapshot();
+        assertThat(snapshot.getBucketMetadataForTable(DATA1_TABLE_ID)).containsEntry(1, changed);
+        assertThat(snapshot.getBucketMetadataForPartition(partitionId1)).containsEntry(1, changed);
+        assertThat(changes).isEmpty();
+    }
+
+    @Test
+    void testMetadataChangeListenerLifecycleAndFailureIsolation() {
+        List<Thread> callers = new ArrayList<>();
+        MetadataChangeListener failing =
+                paths -> {
+                    callers.add(Thread.currentThread());
+                    throw new IllegalStateException("Listener failed");
+                };
+        List<Set<TablePath>> changes = new ArrayList<>();
+        MetadataChangeListener listener = changes::add;
+        serverMetadataCache.registerMetadataChangeListener(failing);
+        serverMetadataCache.registerMetadataChangeListener(listener);
+        serverMetadataCache.registerMetadataChangeListener(listener);
+
+        pushTable(tableMetadataList.get(1));
+        assertThat(callers).containsExactly(Thread.currentThread());
+        assertThat(changes).containsExactly(Collections.singleton(partitionedTablePath));
+        assertThatThrownBy(changes.get(0)::clear).isInstanceOf(UnsupportedOperationException.class);
+        changes.clear();
+
+        serverMetadataCache.unregisterMetadataChangeListener(failing);
+        pushTable(
+                new TableMetadata(
+                        partitionTableInfo(partitionTableId + 1, 0), Collections.emptyList()));
+        assertThat(callers).containsExactly(Thread.currentThread());
+        assertAndClearChanges(changes, partitionedTablePath);
+
+        serverMetadataCache.unregisterMetadataChangeListener(listener);
+        pushTable(tableMetadataList.get(0));
+        assertThat(changes).isEmpty();
+    }
+
+    private List<Set<TablePath>> recordTopologyChanges() {
+        List<Set<TablePath>> changes = new ArrayList<>();
+        serverMetadataCache.registerMetadataChangeListener(changes::add);
+        return changes;
+    }
+
+    private static void assertAndClearChanges(List<Set<TablePath>> changes, TablePath... paths) {
+        assertThat(changes).containsExactly(new HashSet<>(Arrays.asList(paths)));
+        changes.clear();
+    }
+
+    @Test
     void testUpdateClusterMetadataRequest() {
         serverMetadataCache.updateClusterMetadata(
                 new ClusterMetadata(
@@ -760,6 +909,7 @@ public class TabletServerMetadataCacheTest {
     void testDroppedTableRemovesPartitions(boolean byTableId) {
         updateMetadata(tableMetadataList, partitionMetadataList);
         pushTombstone(partitionTableInfo, PartitionTombstone.EMPTY);
+        List<Set<TablePath>> changes = recordTopologyChanges();
         ServerMetadataSnapshot beforeDrop = serverMetadataCache.getSnapshot();
         TablePath deletedTablePath =
                 TablePath.of(
@@ -777,6 +927,7 @@ public class TabletServerMetadataCacheTest {
                         Collections.emptyList());
 
         updateMetadata(Collections.singletonList(tombstone), Collections.emptyList());
+        assertAndClearChanges(changes, partitionedTablePath);
 
         PartitionTombstone bitmap = PartitionTombstone.EMPTY.withDeletedPartition(partitionId1);
         TableMetadata late =
@@ -793,6 +944,7 @@ public class TabletServerMetadataCacheTest {
         pushTable(late);
         serverMetadataCache.updateTableMetadata(tableMetadataList.get(1));
         updateMetadata(Collections.emptyList(), partitionMetadataList);
+        assertThat(changes).isEmpty();
         assertThat(
                         serverMetadataCache
                                 .getMetadataView("CLIENT", path -> true)
@@ -1404,12 +1556,15 @@ public class TabletServerMetadataCacheTest {
 
     @Test
     void testCacheAsideLoadPopulatesPartitionMetadata() {
-        updateMetadata(tableMetadataList, Collections.emptyList());
+        serverMetadataCache.updateTableMetadata(
+                tableMetadataList, serverMetadataCache.getSnapshot());
         PhysicalTablePath partitionPath =
                 PhysicalTablePath.of(partitionedTablePath, partitionName1);
 
         loadPartitionMetadata(() -> {});
 
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsEntry(partitionTableId, new TableTopologyMeta(partitionTableInfo));
         assertThat(serverMetadataCache.getPhysicalTablePath(partitionId1)).hasValue(partitionPath);
         assertThat(serverMetadataCache.getPartitionMetadata(partitionPath))
                 .hasValueSatisfying(

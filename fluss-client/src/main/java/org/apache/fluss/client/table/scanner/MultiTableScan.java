@@ -23,10 +23,8 @@ import org.apache.fluss.client.table.scanner.log.MultiTableLogScanner;
 /**
  * Builder for a multi-table scanner.
  *
- * <p>Phase 1 surface intentionally exposes no per-table builder configuration: tables are
- * registered dynamically on the created {@link MultiTableLogScanner} when {@code subscribe(...)} is
- * first called for a {@code TablePath}. Future phases may add {@code withTable(...)} overloads to
- * pre-declare tables together with projection / filter pushdown.
+ * <p>On the created {@link MultiTableLogScanner}, use {@code subscribe(...)} to select individual
+ * buckets or {@code consume(...)} to have a consumer group assign buckets for the specified tables.
  *
  * @since 0.7
  */
@@ -35,7 +33,7 @@ public interface MultiTableScan {
 
     /**
      * Creates a {@link MultiTableLogScanner} to continuously read log data from multiple tables.
-     * Tables are registered dynamically on first {@code subscribe(...)} call.
+     * The scanner registers each table on its first manual bucket subscription or group assignment.
      */
     MultiTableLogScanner createLogScanner();
 }
