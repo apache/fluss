@@ -25,6 +25,7 @@ import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.delta.DeltaConfig;
 import org.apache.fluss.lake.delta.utils.CloseableIterators;
 import org.apache.fluss.lake.delta.utils.DeltaPartitionLiterals;
+import org.apache.fluss.lake.delta.utils.DeltaSchemas;
 import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.shaded.jackson2.com.fasterxml.jackson.core.type.TypeReference;
@@ -229,7 +230,7 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
      * that don't match the table.
      */
     private void checkTableMatchesFluss(Snapshot snapshot) {
-        StructType schema = snapshot.getSchema();
+        StructType schema = DeltaSchemas.withoutComments(snapshot.getSchema());
         if (!schema.equals(expectedSchema)) {
             throw new IllegalStateException(
                     String.format(

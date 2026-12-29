@@ -278,6 +278,36 @@ class DeltaTieringTest {
     }
 
     @Test
+    void testCommitIgnoresColumnComments() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "column_comments");
+        TableInfo tableInfo = createTable(tablePath, false);
+        String deltaPath = DeltaConfig.tablePath(configuration, tablePath);
+
+        // like ALTER TABLE ... ALTER COLUMN a COMMENT '...' of Spark
+        commentFirstColumn(deltaPath);
+        assertThat(
+                        commit(
+                                tablePath,
+                                tableInfo,
+                                Collections.singletonList(writeOneRow(tablePath, tableInfo)),
+                                "offsets-1"))
+                .isEqualTo(2L);
+        assertThat(DeltaTestUtils.readRows(engine, deltaPath)).hasSize(1);
+    }
+
+    private void commentFirstColumn(String deltaPath) throws IOException {
+        commitMetadataChange(
+                deltaPath,
+                metadata -> {
+                    ObjectNode schema =
+                            (ObjectNode) readTree(metadata.get("schemaString").asText());
+                    ArrayNode fields = (ArrayNode) schema.get("fields");
+                    ((ObjectNode) fields.get(0).get("metadata")).put("comment", "user id");
+                    metadata.put("schemaString", schema.toString());
+                });
+    }
+
+    @Test
     void testCommitFailsWhenOtherEngineChangesPartitionColumns() throws Exception {
         TablePath tablePath = TablePath.of("fluss", "partitioning_changed");
         TableInfo tableInfo = createTable(tablePath, false);
@@ -460,6 +490,19 @@ class DeltaTieringTest {
                 .isEmpty();
 
         assertCreateFlussTableRejected(tablePath);
+    }
+
+    @Test
+    void testCreateFlussTableIgnoresColumnComments() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "create_with_comment");
+        createTable(tablePath, false);
+        String deltaPath = DeltaConfig.tablePath(configuration, tablePath);
+        commentFirstColumn(deltaPath);
+
+        new DeltaLakeCatalog(configuration)
+                .createTable(tablePath, logTableDescriptor(false), creatingFlussTable());
+
+        assertThat(TableManager.loadSnapshot(deltaPath).build(engine).getVersion()).isEqualTo(1L);
     }
 
     private long commit(

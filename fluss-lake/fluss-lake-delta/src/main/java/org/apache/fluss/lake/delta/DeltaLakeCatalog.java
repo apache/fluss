@@ -24,6 +24,7 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.lake.delta.utils.DeltaPartitionLiterals;
+import org.apache.fluss.lake.delta.utils.DeltaSchemas;
 import org.apache.fluss.lake.delta.utils.FlussDataTypeToDeltaDataType;
 import org.apache.fluss.lake.lakestorage.LakeCatalog;
 import org.apache.fluss.metadata.LakeTableUtil;
@@ -295,7 +296,7 @@ public class DeltaLakeCatalog implements LakeCatalog {
             Context context) {
         String path = DeltaConfig.tablePath(options, tablePath);
         Snapshot existing = TableManager.loadSnapshot(path).build(engine);
-        if (!existing.getSchema().equals(schema)
+        if (!DeltaSchemas.withoutComments(existing.getSchema()).equals(schema)
                 || !existing.getPartitionColumnNames().equals(tableDescriptor.getPartitionKeys())) {
             throw new TableAlreadyExistException(
                     String.format(
