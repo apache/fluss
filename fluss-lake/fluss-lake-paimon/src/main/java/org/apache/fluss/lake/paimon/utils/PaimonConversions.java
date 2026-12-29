@@ -410,7 +410,6 @@ public class PaimonConversions {
     public static TableDescriptor toFlussTableDescriptor(
             TablePath tablePath, FileStoreTable table) {
         validateTable(tablePath, table);
-        Map<String, String> properties = deriveTableProperties(table);
         CoreOptions options = new CoreOptions(table.options());
 
         List<DataField> dataFields = table.schema().fields();
@@ -443,11 +442,12 @@ public class PaimonConversions {
             schemaBuilder.primaryKey(table.primaryKeys());
         }
 
+        org.apache.fluss.metadata.Schema schema = schemaBuilder.build();
         TableDescriptor.Builder descriptorBuilder =
                 TableDescriptor.builder()
-                        .schema(schemaBuilder.build())
+                        .schema(schema)
                         .partitionedBy(table.partitionKeys())
-                        .properties(properties)
+                        .properties(deriveTableProperties(table, schema))
                         .comment(table.comment().orElse(null));
         if (!table.primaryKeys().isEmpty()) {
             // Preserve validated native merge settings so enablement and schema changes can
@@ -618,8 +618,10 @@ public class PaimonConversions {
                 });
     }
 
-    private static Map<String, String> deriveTableProperties(FileStoreTable table) {
-        Map<String, String> properties = new HashMap<>(deriveAutoPartitionProperties(table));
+    private static Map<String, String> deriveTableProperties(
+            FileStoreTable table, org.apache.fluss.metadata.Schema schema) {
+        Map<String, String> properties =
+                new HashMap<>(deriveAutoPartitionProperties(table, schema));
         if (!table.primaryKeys().isEmpty()) {
             properties.putAll(derivePrimaryKeyProperties(new CoreOptions(table.options())).toMap());
         }
@@ -1072,7 +1074,8 @@ public class PaimonConversions {
     // Auto-partition inference
     // ------------------------------------------------------------------------
 
-    private static Map<String, String> deriveAutoPartitionProperties(FileStoreTable table) {
+    private static Map<String, String> deriveAutoPartitionProperties(
+            FileStoreTable table, org.apache.fluss.metadata.Schema schema) {
         if (table.partitionKeys().isEmpty()) {
             return Collections.emptyMap();
         }
@@ -1084,18 +1087,15 @@ public class PaimonConversions {
             return Collections.emptyMap();
         }
 
-        AutoPartitionTimeUnit timeUnit = inferTimeUnit(paimonFormatter, coreOptions);
-        if (timeUnit == null) {
-            return Collections.emptyMap();
-        }
-
-        DataType timeKeyType = table.rowType().getTypeAt(table.rowType().getFieldIndex(timeKey));
+        DataTypeRoot keyType = schema.getColumn(timeKey).getDataType().getTypeRoot();
         // Fluss reads DATE partition values as yyyy-MM-dd (for example, 2025-10-13).
         // Auto partitioning with yyyyMMdd would generate 20251013, which cannot be read as DATE.
-        // Keep other DATE formats as regular partitions; inferTimeUnit maps yyyy-MM-dd to DAY.
-        // Other key types may use formats such as yyyyMMdd.
-        if (timeKeyType.getTypeRoot() == org.apache.paimon.types.DataTypeRoot.DATE
-                && !"yyyy-MM-dd".equals(paimonFormatter)) {
+        // Keep other DATE formats as regular partitions, even for equivalent quoted patterns.
+        if (keyType == DataTypeRoot.DATE && !"yyyy-MM-dd".equals(paimonFormatter)) {
+            return Collections.emptyMap();
+        }
+        AutoPartitionTimeUnit timeUnit = inferTimeUnit(paimonFormatter, coreOptions, keyType);
+        if (timeUnit == null) {
             return Collections.emptyMap();
         }
 
@@ -1139,7 +1139,7 @@ public class PaimonConversions {
      */
     @Nullable
     private static AutoPartitionTimeUnit inferTimeUnit(
-            String paimonFormatter, CoreOptions coreOptions) {
+            String paimonFormatter, CoreOptions coreOptions, DataTypeRoot keyType) {
         List<AutoPartitionTimeUnit> compatibleUnits = new ArrayList<>();
         // Find every Fluss time unit that accepts the Paimon formatter. A unique match is required.
         for (AutoPartitionTimeUnit candidate : AutoPartitionTimeUnit.values()) {
@@ -1151,8 +1151,12 @@ public class PaimonConversions {
                     ConfigOptions.TABLE_AUTO_PARTITION_TIMEZONE.key(),
                     coreOptions.sinkProcessTimeZone().getId());
             try {
-                PartitionUtils.validateTimeFormat(candidate, AutoPartitionStrategy.from(options));
-                compatibleUnits.add(candidate);
+                String sample =
+                        PartitionUtils.validateTimeFormatAndGetSample(
+                                candidate, AutoPartitionStrategy.from(options));
+                if (PartitionUtils.isAutoPartitionValueCompatible(sample, keyType)) {
+                    compatibleUnits.add(candidate);
+                }
             } catch (IllegalArgumentException ignored) {
                 // The formatter is not compatible with this Fluss time unit.
             }
