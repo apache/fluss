@@ -26,10 +26,10 @@ use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::{DisplayAs, DisplayFormatType};
 use fluss::TableId;
-use fluss::client::FlussConnection;
+use fluss::client::{FlussConnection, WriteResultFuture};
 use fluss::metadata::TablePath;
 use futures::stream::FuturesUnordered;
-use futures::{FutureExt, StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, select_biased};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
@@ -74,7 +74,7 @@ impl DataSink for FlussAppendSink {
 
     async fn write_all(
         &self,
-        mut data: SendableRecordBatchStream,
+        data: SendableRecordBatchStream,
         _: &Arc<TaskContext>,
     ) -> Result<u64> {
         let table = self
@@ -90,9 +90,19 @@ impl DataSink for FlussAppendSink {
             .and_then(|append| append.create_writer())
             .map_err(external)?;
         let writer = Arc::new(writer);
+        let mut data = data.fuse();
         let mut rows = 0;
-        let mut acks = FuturesUnordered::new();
-        while let Some(batch) = data.try_next().await? {
+        let mut acks = FuturesUnordered::<WriteResultFuture>::new();
+        loop {
+            // Stops at a failed write, even while the input is idle.
+            let batch = select_biased! {
+                ack = acks.select_next_some() => {
+                    ack.map_err(external)?;
+                    continue;
+                }
+                batch = data.try_next() => batch?,
+            };
+            let Some(batch) = batch else { break };
             rows += batch.num_rows() as u64;
             // The append blocks while the write buffer is full, and draining the buffer may need
             // this thread.
@@ -103,10 +113,6 @@ impl DataSink for FlussAppendSink {
                 .map_err(external)?
                 .map_err(external)?;
             acks.push(ack);
-            // Stops at a failed write instead of reading the rest of the input.
-            while let Some(Some(ack)) = acks.next().now_or_never() {
-                ack.map_err(external)?;
-            }
         }
         writer.flush().await.map_err(external)?;
         // flush() waits for the writes but doesn't return their errors.

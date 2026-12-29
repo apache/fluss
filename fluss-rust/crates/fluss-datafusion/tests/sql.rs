@@ -19,11 +19,16 @@
 #[path = "../../fluss-lake/tests/support/mod.rs"]
 mod support;
 
+use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::arrow::record_batch::RecordBatch;
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::catalog::streaming::StreamingTable;
 use datafusion::datasource::MemTable;
 use datafusion::error::Result;
+use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_plan::collect;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
 use fluss::client::FlussConnection;
@@ -32,7 +37,10 @@ use fluss::metadata::{
     TableDescriptor, TablePath,
 };
 use fluss_datafusion::{FlussCatalogProvider, register_fluss};
+use futures::{StreamExt, stream};
 use std::sync::Arc;
+use std::time::Duration;
+use tokio::time::timeout;
 
 async fn session() -> (
     SessionContext,
@@ -297,32 +305,38 @@ async fn a_failed_insert_returns_the_error() {
     assert!(error.to_string().contains("not a partition"), "{error}");
 }
 
+/// Returns one batch and then stays idle.
+#[derive(Debug)]
+struct IdleInput(RecordBatch);
+
+impl PartitionStream for IdleInput {
+    fn schema(&self) -> &SchemaRef {
+        self.0.schema_ref()
+    }
+
+    fn execute(&self, _: Arc<TaskContext>) -> SendableRecordBatchStream {
+        let batches = stream::iter([Ok(self.0.clone())]).chain(stream::pending());
+        Box::pin(RecordBatchStreamAdapter::new(self.0.schema(), batches))
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_write_stops_the_insert() {
     let (ctx, connection, _) = session().await;
-    let schema = Schema::builder()
-        .column("id", DataTypes::bigint())
-        .column("region", DataTypes::string());
-    let descriptor = TableDescriptor::builder()
-        .schema(schema.build().unwrap())
-        .distributed_by(Some(1), vec![])
-        .partitioned_by(vec!["region"])
-        .build()
-        .unwrap();
-    create_table(&connection, "test_df_early_failure", descriptor).await;
+    create_log_table(&connection, "test_df_early_failure").await;
 
-    // Only the first row can't be written.
-    let rows = 50_000_000;
-    let insert = format!(
-        "INSERT INTO fluss.fluss.test_df_early_failure
-         SELECT value, CASE value WHEN 0 THEN 'not a partition' ELSE 'eu' END
-         FROM range(0, {rows})"
-    );
-    let error = query(&ctx, &insert).await.unwrap_err();
+    // Repartitioning would hold the small batch back.
+    let one_partition = "SET datafusion.execution.target_partitions = 1";
+    query(&ctx, one_partition).await.unwrap();
+    let row = "SELECT 1 AS id, 'not a partition' AS region, 1.0 AS price, NULL AS created";
+    let input = IdleInput(query(&ctx, row).await.unwrap().remove(0));
+    let input = StreamingTable::try_new(input.0.schema(), vec![Arc::new(input)]).unwrap();
+    ctx.register_table("idle", Arc::new(input)).unwrap();
+
+    let insert = "INSERT INTO fluss.fluss.test_df_early_failure SELECT * FROM idle";
+    let error = timeout(Duration::from_secs(30), query(&ctx, insert)).await;
+    let error = error.expect("insert waits for the input").unwrap_err();
     assert!(error.to_string().contains("not a partition"), "{error}");
-    let written = query(&ctx, "SELECT id FROM fluss.fluss.test_df_early_failure").await;
-    let written: usize = written.unwrap().iter().map(RecordBatch::num_rows).sum();
-    assert!(written < rows / 2, "{written}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
