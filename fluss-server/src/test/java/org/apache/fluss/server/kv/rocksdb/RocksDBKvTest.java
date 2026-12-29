@@ -41,6 +41,7 @@ import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -56,7 +57,6 @@ import java.util.List;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.spy;
 
@@ -335,29 +335,15 @@ class RocksDBKvTest {
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
-    void testAsyncIoMatchesNativeFlag(boolean enabled, @TempDir Path tempDir) throws Exception {
-        RocksDB.loadLibrary();
-        boolean initial = RocksDB.isIoUringEnabled();
-        try {
-            RocksDB.setIoUringEnabled(enabled);
-            try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
-                assertThat(kv.isAsyncIoEnabled()).isEqualTo(enabled);
-            }
-        } finally {
-            RocksDB.setIoUringEnabled(initial);
-        }
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = {false, true})
+    @ResourceLock("rocksdb-io-uring")
     void testMultiGetWithIoUringSetting(boolean enabled, @TempDir Path tempDir) throws Exception {
         RocksDB.loadLibrary();
-        assumeTrue(RocksDB.isIoUringSupported());
         boolean initial = RocksDB.isIoUringEnabled();
         try {
             RocksDB.setIoUringEnabled(enabled);
             try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile());
                     FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+                assertThat(kv.isAsyncIoEnabled()).isEqualTo(enabled);
                 List<byte[]> keys = Arrays.asList(new byte[] {1}, new byte[] {2});
                 byte[] first = new byte[8192];
                 byte[] second = new byte[8192];

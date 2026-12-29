@@ -89,7 +89,7 @@ public class RocksDBKv implements AutoCloseable {
     private final boolean asyncIoEnabled = RocksDB.isIoUringEnabled();
 
     /** Shared across concurrent reads; never attach a snapshot or mutate after construction. */
-    private final ReadOptions multiGetReadOptions = new ReadOptions().setAsyncIo(asyncIoEnabled);
+    private final ReadOptions multiGetReadOptions;
 
     /**
      * We are not using the default column family for KV ops, but we still need to remember this
@@ -156,6 +156,7 @@ public class RocksDBKv implements AutoCloseable {
         this.db = db;
         this.rocksDBResourceGuard = rocksDBResourceGuard;
         this.writeOptions = optionsContainer.getWriteOptions();
+        this.multiGetReadOptions = optionsContainer.getReadOptions().setAsyncIo(asyncIoEnabled);
         this.defaultColumnFamilyHandle = defaultColumnFamilyHandle;
         this.statistics = statistics;
         this.level0SlowdownWritesTrigger = level0SlowdownWritesTrigger;
@@ -523,7 +524,6 @@ public class RocksDBKv implements AutoCloseable {
         // so that we cannot release the native resources while clients are still working with it in
         // parallel.
         rocksDBResourceGuard.close();
-        IOUtils.closeQuietly(multiGetReadOptions);
 
         try {
             if (closeMode == KvCloseMode.DISCARD_UNPERSISTED_STATE) {

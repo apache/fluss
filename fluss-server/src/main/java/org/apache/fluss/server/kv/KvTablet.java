@@ -1110,7 +1110,7 @@ public final class KvTablet {
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-                    return kvStateAccessor.lookupFlushed(KvPreWriteBuffer.Key.of(physicalKey));
+                    return kvStateAccessor.lookupFlushed(physicalKey);
                 });
     }
 
@@ -1573,7 +1573,15 @@ public final class KvTablet {
     /** Looks up one key from the flushed local state for an original historical partition. */
     public KvStateLookupResult lookupHistoricalLocal(String originalPartitionName, byte[] key)
             throws IOException {
-        return lookupHistoricalLocal(originalPartitionName, Collections.singletonList(key)).get(0);
+        return inReadLock(
+                kvLock,
+                () -> {
+                    checkState(
+                            historicalPartition, "%s is not a historical KV tablet", tableBucket);
+                    rocksDBKv.checkIfRocksDBClosed();
+                    return kvStateAccessor.lookupFlushed(
+                            kvStateAccessor.encodeRawKey(key, originalPartitionName));
+                });
     }
 
     /** Looks up flushed historical state in input order for the original partition. */
@@ -1584,11 +1592,11 @@ public final class KvTablet {
                 kvLock,
                 () -> {
                     rocksDBKv.checkIfRocksDBClosed();
-                    List<KvPreWriteBuffer.Key> encodedKeys = new ArrayList<>(keys.size());
+                    List<byte[]> encodedKeys = new ArrayList<>(keys.size());
                     for (byte[] key : keys) {
-                        encodedKeys.add(kvStateAccessor.encodeKey(key, originalPartitionName));
+                        encodedKeys.add(kvStateAccessor.encodeRawKey(key, originalPartitionName));
                     }
-                    return kvStateAccessor.lookupFlushed(encodedKeys);
+                    return kvStateAccessor.lookupFlushedRaw(encodedKeys);
                 });
     }
 
