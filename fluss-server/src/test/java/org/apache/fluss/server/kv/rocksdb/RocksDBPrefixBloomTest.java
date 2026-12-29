@@ -479,8 +479,8 @@ class RocksDBPrefixBloomTest {
             boolean wholeKey, boolean prefix, boolean partitioned, @TempDir Path dir)
             throws Exception {
         Configuration config = new Configuration();
-        config.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
-        config.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, prefix);
+        config.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, wholeKey);
+        config.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, prefix);
         config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
         config.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
         config.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
@@ -612,7 +612,7 @@ class RocksDBPrefixBloomTest {
                 new CompactedKeyEncoder(rowType, IntStream.range(0, bucketKeys.size()).toArray());
         Configuration config = new Configuration();
         config.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
-        config.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
+        config.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, true);
         byte[] oldKey = encoder.encodeKey(compositeRow("old", 1));
         byte[] midKey = encoder.encodeKey(compositeRow("mid", 0));
         byte[] missingKey = encoder.encodeKey(compositeRow("mid", 1));
@@ -628,7 +628,7 @@ class RocksDBPrefixBloomTest {
                 kv.db.flush(flush);
             }
         }
-        config.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
+        config.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, false);
         for (int reopen = 0; reopen < 2; reopen++) {
             RocksDBResourceContainer resources =
                     new RocksDBResourceContainer(

@@ -997,7 +997,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
 
     @Test
     void testManagerDataQueriesAndWriteViews() throws Exception {
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, true);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, true);
         Schema schema =
                 Schema.newBuilder()
                         .column("a", DataTypes.TINYINT().copy(false))

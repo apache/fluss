@@ -3158,23 +3158,27 @@ public class ConfigOptions {
                             "Capacity of each private RocksDB block cache. "
                                     + "A shared cache takes precedence when enabled through legacy or managed memory settings.");
 
-    public static final ConfigOption<Boolean> KV_USE_BLOOM_FILTER =
-            key("kv.rocksdb.use-bloom-filter")
+    /** Controls whole-key entries in RocksDB SST filters. */
+    public static final ConfigOption<Boolean> KV_FILTER_WHOLE_KEY_ENABLED =
+            key("kv.rocksdb.filter.whole-key.enabled")
                     .booleanType()
                     .defaultValue(true)
+                    .withDeprecatedKeys("kv.rocksdb.use-bloom-filter")
                     .withDescription(
                             "Adds whole-key entries to new SST filters configured by `kv.rocksdb.filter.policy`. "
-                                    + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
+                                    + "This setting is independent of `kv.rocksdb.filter.prefix.enabled`. "
+                                    + "Replaces the deprecated `kv.rocksdb.use-bloom-filter`.");
 
-    public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
-            key("kv.rocksdb.use-prefix-bloom-filter")
+    /** Controls prefix entries in RocksDB SST filters. */
+    public static final ConfigOption<Boolean> KV_FILTER_PREFIX_ENABLED =
+            key("kv.rocksdb.filter.prefix.enabled")
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
                             "Adds prefix entries to SST filters configured by `kv.rocksdb.filter.policy` "
                                     + "for primary-key KV tables whose bucket keys "
                                     + "form a supported strict prefix of the physical primary key. "
-                                    + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
+                                    + "This setting is independent of `kv.rocksdb.filter.whole-key.enabled`. "
                                     + "Unsupported key layouts and historical KV state retain their existing behavior, "
                                     + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
                                     + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
@@ -3212,6 +3216,18 @@ public class ConfigOptions {
                             "Bloom-equivalent bits per key for BLOOM and RIBBON SST filters. Only applies when "
                                     + "whole-key or prefix filtering is enabled, in which case it must be finite and positive. "
                                     + "Replaces the deprecated `kv.rocksdb.bloom-filter.bits-per-key`.");
+
+    /**
+     * @deprecated Since 1.1. Use {@link #KV_FILTER_WHOLE_KEY_ENABLED} instead. Scheduled for
+     *     removal in 2.0.
+     */
+    @Deprecated
+    public static final ConfigOption<Boolean> KV_USE_BLOOM_FILTER =
+            key("kv.rocksdb.use-bloom-filter")
+                    .booleanType()
+                    .defaultValue(true)
+                    .withDescription(
+                            "Deprecated since 1.1. Use `kv.rocksdb.filter.whole-key.enabled` instead. Scheduled for removal in 2.0.");
 
     /**
      * @deprecated Since 1.1. Use {@link #KV_FILTER_BITS_PER_KEY} instead. Scheduled for removal in

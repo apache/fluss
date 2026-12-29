@@ -236,13 +236,14 @@ See [Managed RocksDB Memory](#managed-rocksdb-memory) for the shared pool and it
 | kv.rocksdb.block.cache-index-and-filter-blocks-with-high-priority | Boolean | true | Gives cached index and filter blocks a higher initial eviction countdown. An explicit setting takes precedence in either mode. Takes effect when opening a RocksDB instance. |
 | kv.rocksdb.block.pin-l0-filter-and-index-blocks-in-cache | Boolean | false (legacy), true (managed) | Pins index and filter blocks for eligible L0 SSTs in the block cache, including lower-level partitions. Managed RocksDB memory always pins these blocks regardless of this option. |
 | kv.rocksdb.block.pin-top-level-index-and-filter | Boolean | true | Pins the top-level index and filter blocks of partitioned SSTs in the block cache. Managed memory always enables this option. |
-| kv.rocksdb.use-bloom-filter | Boolean | true | Adds whole-key entries to new SST filters configured by `kv.rocksdb.filter.policy`. Independent of prefix filtering. |
-| kv.rocksdb.use-prefix-bloom-filter | Boolean | false | Adds prefix entries to SST filters configured by `kv.rocksdb.filter.policy` when bucket keys form a supported strict prefix of the physical primary key. Independent of whole-key filtering. Unsupported key layouts and historical KV state retain their existing behavior, with fallback reasons logged at DEBUG. Restart TabletServers to apply the setting to existing KV instances. New SSTs acquire these filters during flush and compaction. Existing SSTs remain readable. |
+| kv.rocksdb.filter.whole-key.enabled | Boolean | true | Adds whole-key entries to new SST filters configured by `kv.rocksdb.filter.policy`. Independent of prefix filtering. |
+| kv.rocksdb.filter.prefix.enabled | Boolean | false | Adds prefix entries to SST filters configured by `kv.rocksdb.filter.policy` when bucket keys form a supported strict prefix of the physical primary key. Independent of whole-key filtering. Unsupported key layouts and historical KV state retain their existing behavior, with fallback reasons logged at DEBUG. |
 | kv.rocksdb.filter.policy | Enum | BLOOM | Use Bloom filters at all levels (`BLOOM`) or select Bloom or Ribbon by output level (`RIBBON`). See [RocksDB SST Filters](#rocksdb-sst-filters). |
 | kv.rocksdb.filter.ribbon.bloom-before-level | Integer | 1 | First level to use Ribbon under `RIBBON`. Set to `-1` to include memtable flushes. Values below `-1` are invalid. |
 | kv.rocksdb.filter.bits-per-key | Double | 10.0 | Bloom-equivalent bits per key for either policy. Must be finite and positive when whole-key or prefix filtering is enabled. |
+| kv.rocksdb.use-bloom-filter | Boolean | true | **Deprecated** since 1.1. Replaced by `kv.rocksdb.filter.whole-key.enabled` and scheduled for removal in `2.0`. |
 | kv.rocksdb.bloom-filter.bits-per-key | Double | 10.0 | **Deprecated** since 1.1. Replaced by `kv.rocksdb.filter.bits-per-key` and scheduled for removal in `2.0`. |
-| kv.rocksdb.bloom-filter.block-based-mode | Boolean | false (ignored) | **Deprecated** and ignored. RocksDB no longer builds block-based Bloom filters. Scheduled for removal in `2.0`. |
+| kv.rocksdb.bloom-filter.block-based-mode | Boolean | false (ignored) | **Deprecated** since 1.1 and ignored. RocksDB no longer builds block-based Bloom filters. Scheduled for removal in `2.0`. |
 | kv.rocksdb.shared-rate-limiter.bytes-per-sec      | MemorySize | Long.MAX_VALUE                | The bytes per second rate limit for RocksDB flush and compaction operations shared across all RocksDB instances on the TabletServer. The rate limiter is always enabled. The default value is Long.MAX_VALUE (effectively unlimited). Set to a lower value (e.g., 100MB) to limit the rate. This configuration can be updated dynamically without server restart. See [Updating Configs](operations/updating-configs.md) for more details.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | kv.backpressure.l0-slowdown-trigger              | Integer    | 8                             | The L0 file count at which Fluss starts emitting proactive backpressure signals to clients. This value should be lower than the underlying storage engine's own L0 slowdown trigger (RocksDB `level0_slowdown_writes_trigger`, default `20`), so that clients begin throttling before the storage engine is forced to throttle itself. The gap between this value and the storage trigger forms the throttle ramp-up window. The default value is `8`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | kv.flush.thread-num                              | Integer    | 10                            | The number of threads that the server uses to asynchronously flush primary-key table writes to RocksDB. The default value is 10. |
@@ -258,10 +259,17 @@ See [Managed RocksDB Memory](#managed-rocksdb-memory) for the shared pool and it
 
 ## RocksDB SST Filters
 
-SST filters help RocksDB skip files that cannot contain a requested key or prefix. Use
-`kv.rocksdb.use-bloom-filter` for whole keys and `kv.rocksdb.use-prefix-bloom-filter` for
-supported bucket-key prefixes. These switches determine what goes into the filter, not which
-algorithm builds it. If both are off, RocksDB builds no SST filters.
+SST filters help RocksDB skip files that cannot contain a requested key or prefix.
+Configure three aspects independently:
+
+* **What to index:** `kv.rocksdb.filter.whole-key.enabled` indexes complete keys and
+  `kv.rocksdb.filter.prefix.enabled` indexes supported bucket-key prefixes. Both switches
+  apply to Bloom and Ribbon alike. If both are off, RocksDB builds no SST filters.
+* **Which policy builds the filter:** `kv.rocksdb.filter.policy` selects Bloom or hybrid
+  Ribbon. For hybrid Ribbon, `kv.rocksdb.filter.ribbon.bloom-before-level` controls where
+  RocksDB switches from Bloom to Ribbon.
+* **False-positive budget:** `kv.rocksdb.filter.bits-per-key` sets the Bloom-equivalent
+  bits per key for either policy. Higher values trade more filter space for fewer false positives.
 
 ### Choosing a policy
 
@@ -299,21 +307,20 @@ Compare disk reads, filter memory and compaction CPU on your workload before cha
 
 ### Compatibility and migration
 
-Restart TabletServers after changing the policy or sizing. Existing SSTs remain readable in
+Restart TabletServers after changing any SST filter setting. Existing SSTs remain readable in
 either direction. Flushes and compactions use the new settings when they write new SSTs;
 restarting does not rebuild existing filters. Both policies work with prefix filtering
-(`kv.rocksdb.use-prefix-bloom-filter`), partitioned indexes and filters
+(`kv.rocksdb.filter.prefix.enabled`), partitioned indexes and filters
 (`kv.rocksdb.block.partitioned-index-filters`), managed memory and `format_version=5` snapshots.
 
 ### Deprecation and retirement plan
 
-* `kv.rocksdb.bloom-filter.bits-per-key` is deprecated in `1.1` and scheduled for removal in
-  `2.0`. It remains a fallback for `kv.rocksdb.filter.bits-per-key`. The new key takes precedence
-  when both are set.
-* `kv.rocksdb.bloom-filter.block-based-mode` is already deprecated and ignored. It is scheduled
-  for removal in `2.0`.
-* `kv.rocksdb.use-bloom-filter` and `kv.rocksdb.use-prefix-bloom-filter` remain active in
-  `1.1` and are not deprecated.
+The following `1.0` options are deprecated in `1.1` and scheduled for removal in `2.0`.
+For each fallback, the new key takes precedence when both are set.
+
+* `kv.rocksdb.use-bloom-filter` remains a fallback for `kv.rocksdb.filter.whole-key.enabled`.
+* `kv.rocksdb.bloom-filter.bits-per-key` remains a fallback for `kv.rocksdb.filter.bits-per-key`.
+* `kv.rocksdb.bloom-filter.block-based-mode` is ignored and has no replacement.
 
 ## Managed RocksDB Memory
 
@@ -427,7 +434,7 @@ raising a node's startup maximum, requires updating `conf/server.yaml` and resta
 
 Managed mode forces the following metadata settings when opening RocksDB, even when the
 standalone options are explicitly set to `false`. SST filter creation still follows
-`kv.rocksdb.use-bloom-filter` and `kv.rocksdb.use-prefix-bloom-filter`. Configure the algorithm
+`kv.rocksdb.filter.whole-key.enabled` and `kv.rocksdb.filter.prefix.enabled`. Configure the algorithm
 and sizing with `kv.rocksdb.filter.policy` and `kv.rocksdb.filter.bits-per-key`, respectively.
 Partitioned metadata sizing uses
 `kv.rocksdb.block.metadata-blocksize`.

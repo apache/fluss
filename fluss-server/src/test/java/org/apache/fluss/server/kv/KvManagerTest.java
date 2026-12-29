@@ -226,8 +226,8 @@ final class KvManagerTest {
             throws Exception {
         kvManager.shutdown();
         ConfigOptions.KvFilterPolicy policy = conf.get(ConfigOptions.KV_FILTER_POLICY);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, false);
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabled);
+        conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, false);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, enabled);
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
         conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, partitioned);
         boolean managed = table == PrefixBloomTable.MANAGED;
@@ -348,7 +348,7 @@ final class KvManagerTest {
         assertPrefixBloomOptions(tabletDir, enabled && supportsPrefixBloom, policy);
         assertStoredKeysReadable(kv, keys, prefix, prefixMatches);
         kvManager.shutdown();
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, enabledOnRecovery);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, enabledOnRecovery);
         kvManager = createKvManager();
         KvTablet recovered =
                 kvManager.loadKv(

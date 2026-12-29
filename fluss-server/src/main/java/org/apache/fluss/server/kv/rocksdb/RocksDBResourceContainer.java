@@ -239,8 +239,8 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     private static void validateConfiguration(
             ReadableConfig configuration, boolean hasPrefixLayout) {
-        if (configuration.get(ConfigOptions.KV_USE_BLOOM_FILTER)
-                || configuration.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)
+        if (configuration.get(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED)
+                || configuration.get(ConfigOptions.KV_FILTER_PREFIX_ENABLED)
                 || hasPrefixLayout) {
             double bitsPerKey = configuration.get(ConfigOptions.KV_FILTER_BITS_PER_KEY);
             checkArgument(
@@ -538,7 +538,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
         boolean managedMemoryEnabled =
                 configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
         boolean partitioning = usePartitionedIndexFilters(configuration, managedMemoryEnabled);
-        boolean wholeKeyFiltering = internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER);
+        boolean wholeKeyFiltering = internalGetOption(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED);
         boolean hasFilter = wholeKeyFiltering || prefixLayout != null;
         blockBasedTableConfig.setIndexType(
                 partitioning ? IndexType.kTwoLevelIndexSearch : IndexType.kBinarySearch);

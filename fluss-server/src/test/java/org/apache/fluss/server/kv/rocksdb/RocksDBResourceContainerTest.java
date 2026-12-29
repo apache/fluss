@@ -257,18 +257,51 @@ class RocksDBResourceContainerTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"false,,false", "false,true,true", "true,false,false"})
+    void testWholeKeyFilterFallbackAndPrecedence(boolean legacy, Boolean current, boolean expected)
+            throws Exception {
+        Configuration conf = new Configuration();
+        conf.setString("kv.rocksdb.use-bloom-filter", Boolean.toString(legacy));
+        if (current != null) {
+            conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, current);
+        }
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer(conf, null)) {
+            BlockBasedTableConfig table =
+                    (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
+            assertThat(table.filterPolicy() != null).isEqualTo(expected);
+        }
+        PrefixLayout layout = PrefixLayout.of(PrefixLayout.fixed(1));
+        try (RocksDBResourceContainer container =
+                new RocksDBResourceContainer(
+                        conf, null, false, KvManager.getDefaultRateLimiter(), null, null, layout)) {
+            BlockBasedTableConfig table =
+                    (BlockBasedTableConfig) container.getColumnOptions().tableFormatConfig();
+            assertThat(table.filterPolicy()).isInstanceOf(BloomFilter.class);
+            assertThat(table.wholeKeyFiltering()).isEqualTo(expected);
+        }
+        conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 0.0);
+        if (expected) {
+            assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining(ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
+        } else {
+            RocksDBResourceContainer.validateConfiguration(conf);
+        }
+    }
+
+    @ParameterizedTest
     @ValueSource(doubles = {0, -1, Double.NaN, Double.POSITIVE_INFINITY})
     void testFilterBitsValidation(double bits) {
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, bits);
         for (boolean wholeKey : new boolean[] {true, false}) {
-            conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
-            conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, !wholeKey);
+            conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, wholeKey);
+            conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, !wholeKey);
             assertThatThrownBy(() -> RocksDBResourceContainer.validateConfiguration(conf))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageContaining(ConfigOptions.KV_FILTER_BITS_PER_KEY.key());
         }
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, false);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, false);
         RocksDBResourceContainer.validateConfiguration(conf);
         PrefixLayout layout = PrefixLayout.of(PrefixLayout.fixed(1));
         assertThatThrownBy(
@@ -312,9 +345,9 @@ class RocksDBResourceContainerTest {
         boolean filterEnabled = wholeKey || prefix;
         Configuration conf = new Configuration();
         conf.set(ConfigOptions.KV_FILTER_POLICY, policy);
-        conf.set(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER, prefix);
+        conf.set(ConfigOptions.KV_FILTER_PREFIX_ENABLED, prefix);
         conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, true);
-        conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, wholeKey);
+        conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, wholeKey);
         conf.set(ConfigOptions.KV_BLOOM_FILTER_BLOCK_BASED_MODE, !filterEnabled);
         PrefixLayout layout = prefix ? PrefixLayout.of(PrefixLayout.fixed(1)) : null;
         try (RocksDBResourceContainer container =
@@ -445,7 +478,7 @@ class RocksDBResourceContainerTest {
                 Configuration conf = new Configuration();
                 conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, phase == 1);
                 conf.set(ConfigOptions.KV_CACHE_INDEX_AND_FILTER_BLOCKS, cacheMetadata);
-                conf.set(ConfigOptions.KV_USE_BLOOM_FILTER, true);
+                conf.set(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED, true);
                 conf.set(ConfigOptions.KV_BLOCK_SIZE, MemorySize.parse("256b"));
                 conf.set(ConfigOptions.KV_METADATA_BLOCK_SIZE, MemorySize.parse("256b"));
                 try (RocksDBResourceContainer container =
@@ -657,7 +690,7 @@ class RocksDBResourceContainerTest {
         configuration.setString(ConfigOptions.KV_BLOCK_SIZE.key(), "4 kb");
         configuration.setString(ConfigOptions.KV_METADATA_BLOCK_SIZE.key(), "8 kb");
         configuration.setString(ConfigOptions.KV_BLOCK_CACHE_SIZE.key(), "512 mb");
-        configuration.setString(ConfigOptions.KV_USE_BLOOM_FILTER.key(), "TRUE");
+        configuration.setString(ConfigOptions.KV_FILTER_WHOLE_KEY_ENABLED.key(), "TRUE");
         configuration.set(
                 ConfigOptions.KV_COMPRESSION_PER_LEVEL,
                 Arrays.asList(
