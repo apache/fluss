@@ -85,6 +85,7 @@ import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.Scheduler;
+import org.apache.fluss.utils.function.FunctionWithException;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
 import io.github.fluss_contrib.rocksdb.Cache;
@@ -219,7 +220,7 @@ public final class KvTablet {
 
     @Nullable private Runnable beforeNativeWrite;
 
-    @GuardedBy("kvLock")
+    // Writes require kvLock; readers and high watermark updates check this flag without it.
     private volatile boolean isClosed = false;
 
     // isClosed stops admission; this future also waits for the native resources to be released.
@@ -909,23 +910,28 @@ public final class KvTablet {
                     // checkpoint lags behind. Waiting for HW could block reads indefinitely below
                     // min ISR, but readers may see restored data before its changelog is visible.
                     // Revisit when recovery can restore a view at HW without waiting for replicas.
-                    KvReadableSnapshot recovered = createMaterializedView(offset, count);
-                    checkState(recovered.tryRetain());
-                    KvReadableSnapshot previousMaterialized;
-                    KvReadableSnapshot previousCommitted;
-                    synchronized (viewLock) {
-                        previousMaterialized = materializedView;
-                        previousCommitted = committedView;
-                        materializedView = recovered;
-                        committedView = recovered;
-                    }
-                    if (previousMaterialized != null) {
-                        previousMaterialized.release();
-                    }
-                    if (previousCommitted != null) {
-                        previousCommitted.release();
-                    }
+                    replaceBothViews(createMaterializedView(offset, count));
                 });
+    }
+
+    private void replaceBothViews(@Nullable KvReadableSnapshot next) {
+        if (next != null) {
+            checkState(next.tryRetain());
+        }
+        KvReadableSnapshot previousMaterialized;
+        KvReadableSnapshot previousCommitted;
+        synchronized (viewLock) {
+            previousMaterialized = materializedView;
+            previousCommitted = committedView;
+            materializedView = next;
+            committedView = next;
+        }
+        if (previousMaterialized != null) {
+            previousMaterialized.release();
+        }
+        if (previousCommitted != null) {
+            previousCommitted.release();
+        }
     }
 
     @GuardedBy("kvLock")
@@ -1636,6 +1642,16 @@ public final class KvTablet {
         return view;
     }
 
+    private <T> T withCommittedView(
+            FunctionWithException<RocksDBKv.ReadView, T, IOException> action) throws IOException {
+        KvReadableSnapshot snapshot = retainCommittedSnapshot();
+        try {
+            return action.apply(snapshot.view());
+        } finally {
+            snapshot.release();
+        }
+    }
+
     /** Reads all keys at one committed offset. */
     public List<ByteArraySlice> multiGet(List<byte[]> keys) throws IOException {
         if (keyLayout == KvKeyLayout.NAMESPACED) {
@@ -1643,13 +1659,7 @@ public final class KvTablet {
                 keyLayout.validateDataKey(key);
             }
         }
-        KvReadableSnapshot snapshot = retainCommittedSnapshot();
-        List<byte[]> values;
-        try {
-            values = snapshot.view().multiGet(keys);
-        } finally {
-            snapshot.release();
-        }
+        List<byte[]> values = withCommittedView(view -> view.multiGet(keys));
         return toValueBodySlices(keys, values, visibilityFilter);
     }
 
@@ -1713,38 +1723,32 @@ public final class KvTablet {
         if (keyLayout == KvKeyLayout.NAMESPACED) {
             keyLayout.validateDataKey(prefixKey);
         }
-        KvReadableSnapshot snapshot = retainCommittedSnapshot();
-        try {
-            KvValueReader reader = valueReaderFactory.get();
-            List<ByteArraySlice> results = new ArrayList<>();
-            snapshot.view()
-                    .forEachPrefix(
+        return withCommittedView(
+                view -> {
+                    KvValueReader reader = valueReaderFactory.get();
+                    List<ByteArraySlice> results = new ArrayList<>();
+                    view.forEachPrefix(
                             prefixKey,
                             maxCandidates,
                             visibilityFilter,
                             (key, value) -> results.add(reader.readValueBody(key, value)));
-            return results;
-        } finally {
-            snapshot.release();
-        }
+                    return results;
+                });
     }
 
     /** Returns up to the requested number of visible rows from one committed snapshot. */
     public List<ByteArraySlice> limitScan(int limit) throws IOException {
-        KvReadableSnapshot snapshot = retainCommittedSnapshot();
-        try {
-            KvValueReader reader = valueReaderFactory.get();
-            List<ByteArraySlice> results = new ArrayList<>();
-            snapshot.view()
-                    .forEachPrefixUpTo(
+        return withCommittedView(
+                view -> {
+                    KvValueReader reader = valueReaderFactory.get();
+                    List<ByteArraySlice> results = new ArrayList<>();
+                    view.forEachPrefixUpTo(
                             keyLayout.dataPrefix(),
                             limit,
                             visibilityFilter,
                             (key, value) -> results.add(reader.readValueBody(key, value)));
-            return results;
-        } finally {
-            snapshot.release();
-        }
+                    return results;
+                });
     }
 
     private List<ByteArraySlice> toValueBodySlices(
@@ -1848,20 +1852,7 @@ public final class KvTablet {
                     if (rocksDBKv != null) {
                         // Close outside kvLock so active reads and async flushes can release
                         // leases.
-                        KvReadableSnapshot materialized;
-                        KvReadableSnapshot committed;
-                        synchronized (viewLock) {
-                            materialized = materializedView;
-                            committed = committedView;
-                            materializedView = null;
-                            committedView = null;
-                        }
-                        if (materialized != null) {
-                            materialized.release();
-                        }
-                        if (committed != null) {
-                            committed.release();
-                        }
+                        replaceBothViews(null);
                         rocksDBKv.close(closeMode);
                     }
                 } finally {

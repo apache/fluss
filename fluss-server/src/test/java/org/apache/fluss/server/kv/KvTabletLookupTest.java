@@ -69,7 +69,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests lookup isolation and resource lifetime while writes and close run concurrently. */
 class KvTabletLookupTest extends ReplicaTestBase {
-    private final ExecutorService executor = Executors.newFixedThreadPool(2);
+    private final ExecutorService executor = Executors.newFixedThreadPool(3);
     private KvTablet kvTablet;
 
     @AfterEach
@@ -140,6 +140,37 @@ class KvTabletLookupTest extends ReplicaTestBase {
     }
 
     @Test
+    void testLookupRejectedWhileDemotionWaitsForFlush() throws Exception {
+        Replica replica = createTablet();
+        kvTablet.putAsLeader(genKvRecordBatch(Tuple2.of("k", new Object[] {1, "value"})), null);
+        CompletableFuture<Void> writing = new CompletableFuture<>();
+        CompletableFuture<Void> resume = new CompletableFuture<>();
+        kvTablet.setBeforeNativeWrite(
+                () -> {
+                    writing.complete(null);
+                    resume.join();
+                });
+        kvTablet.requestFlush(1, writing::completeExceptionally);
+        Future<Boolean> demotion;
+        try {
+            writing.get(10, TimeUnit.SECONDS);
+            NotifyLeaderAndIsrData follower =
+                    assignment(replica.getTableBucket(), TABLET_SERVER_ID + 1, 1);
+            demotion = executor.submit(() -> replica.makeFollower(follower));
+            waitUntil(
+                    () -> !kvManager.getKv(replica.getTableBucket()).isPresent(),
+                    Duration.ofSeconds(10),
+                    "Waiting for demotion to remove the tablet before closing it");
+            assertThat(demotion).isNotDone();
+            assertLookupRejected(replica, "k".getBytes());
+        } finally {
+            resume.complete(null);
+        }
+        assertThat(demotion.get(10, TimeUnit.SECONDS)).isTrue();
+        assertThat(kvTablet.getKvTabletDir()).doesNotExist();
+    }
+
+    @Test
     void testLookupKeepsItsVersionAcrossPublicationAndDemotion() throws Exception {
         Replica replica = createTablet();
         byte[] key = "k".getBytes();
@@ -186,8 +217,7 @@ class KvTabletLookupTest extends ReplicaTestBase {
                     Duration.ofSeconds(10),
                     "Demotion must wait for the lookup before closing RocksDB");
             assertThat(demotion).isNotDone();
-            assertThatThrownBy(() -> replica.lookups(Collections.singletonList(key)))
-                    .isInstanceOf(NotLeaderOrFollowerException.class);
+            assertLookupRejected(replica, key);
         } finally {
             resume.complete(null);
         }
@@ -228,6 +258,9 @@ class KvTabletLookupTest extends ReplicaTestBase {
                         });
 
         assertThatThrownBy(() -> replica.lookups(Collections.singletonList(key)))
+                .isInstanceOf(KvStorageException.class)
+                .hasRootCauseInstanceOf(RocksDBException.class);
+        assertThatThrownBy(() -> replica.limitKvScan(1))
                 .isInstanceOf(KvStorageException.class)
                 .hasRootCauseInstanceOf(RocksDBException.class);
         assertThatThrownBy(() -> scannerManager.createScanner(replica, null))
@@ -275,6 +308,17 @@ class KvTabletLookupTest extends ReplicaTestBase {
         first.get(10, TimeUnit.SECONDS);
         second.get(10, TimeUnit.SECONDS);
         assertThat(kvTablet.getKvTabletDir().exists()).isEqualTo(!drop);
+    }
+
+    private void assertLookupRejected(Replica replica, byte[] key) throws Exception {
+        executor.submit(
+                        () ->
+                                assertThatThrownBy(
+                                                () ->
+                                                        replica.lookups(
+                                                                Collections.singletonList(key)))
+                                        .isInstanceOf(NotLeaderOrFollowerException.class))
+                .get(10, TimeUnit.SECONDS);
     }
 
     private Replica createTablet() throws Exception {

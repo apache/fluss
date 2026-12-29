@@ -384,17 +384,12 @@ public class RocksDBKv implements AutoCloseable {
             @Nullable Snapshot snapshot,
             @Nullable ReadOptions readOptions,
             ResourceGuard.Lease lease) {
-        try {
+        try (ResourceGuard.Lease ignoredLease = lease;
+                Snapshot ignoredSnapshot = snapshot) {
             IOUtils.closeQuietly(readOptions);
-            if (snapshot != null) {
-                try {
-                    db.releaseSnapshot(snapshot);
-                } finally {
-                    snapshot.close();
-                }
+            if (ignoredSnapshot != null) {
+                db.releaseSnapshot(ignoredSnapshot);
             }
-        } finally {
-            lease.close();
         }
     }
 

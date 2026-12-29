@@ -752,13 +752,17 @@ public final class Replica {
                     int requestBucketEpoch = data.getBucketEpoch();
                     validateBucketEpoch(requestBucketEpoch);
 
+                    int requestLeaderEpoch = data.getLeaderEpoch();
+                    boolean isNewLeaderEpoch = requestLeaderEpoch > leaderEpoch;
+                    if (isNewLeaderEpoch) {
+                        leaderReplicaIdOpt.set(null);
+                    }
+
                     coordinatorEpoch = data.getCoordinatorEpoch();
                     updateRoutingState(data);
 
                     clearAssignmentAndIsr();
 
-                    int requestLeaderEpoch = data.getLeaderEpoch();
-                    boolean isNewLeaderEpoch = requestLeaderEpoch > leaderEpoch;
                     if (isNewLeaderEpoch) {
                         LOG.info(
                                 "Follower {} starts at leader epoch {} from end offset {}",
@@ -785,9 +789,9 @@ public final class Replica {
                         throw new FencedLeaderEpochException(errorMessage);
                     }
 
-                    leaderReplicaIdOpt.set(data.getLeader());
                     leaderEpoch = requestLeaderEpoch;
                     bucketEpoch = data.getBucketEpoch();
+                    leaderReplicaIdOpt.set(data.getLeader());
 
                     // We must restart the fetchers when the leader epoch changed regardless of
                     // whether the leader changed as well.
