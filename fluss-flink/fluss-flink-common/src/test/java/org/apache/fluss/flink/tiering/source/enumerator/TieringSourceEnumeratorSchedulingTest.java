@@ -270,6 +270,35 @@ class TieringSourceEnumeratorSchedulingTest {
         }
     }
 
+    @Test
+    void testIgnorePlanAfterTableReassignment() throws Throwable {
+        try (Fixture fixture = Fixture.forRewrite(new TestingLakeTieringFactory())) {
+            fixture.addTable(1, true, true);
+            fixture.requestTable();
+
+            // Reassign the same table before the first planning callback runs.
+            fixture.registerReader(0, 1);
+            fixture.addTable(1, true, true);
+            fixture.tables.element().getTieringTable().setTieringEpoch(102);
+            fixture.requestTable();
+
+            fixture.context.runNextOneTimeCallable();
+            assertThat(fixture.context.getSplitsAssignmentSequence()).isEmpty();
+
+            // The failover heartbeat and the new, empty plan can still complete.
+            fixture.context.runNextOneTimeCallable();
+            fixture.context.runNextOneTimeCallable();
+            fixture.context.runPeriodicCallable(0);
+            assertThat(fixture.finishedTableReports())
+                    .singleElement()
+                    .satisfies(
+                            report ->
+                                    assertThat(report.getFinishedTablesList())
+                                            .extracting(table -> table.getTieringEpoch())
+                                            .containsExactly(102L));
+        }
+    }
+
     private static class RewriteSplitGenerator extends TieringSplitGenerator {
         private boolean planned;
 

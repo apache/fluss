@@ -164,11 +164,26 @@ public class IcebergLakeSource
         try {
             Table table = catalog.loadTable(toIceberg(tablePath));
             Snapshot target = to == null ? table.currentSnapshot() : table.snapshot(to);
-            if (target == null || !SnapshotUtil.isAncestorOf(table, target.snapshotId(), from)) {
+            if (target == null) {
+                String requested = to == null ? "current snapshot" : "snapshot " + to;
                 throw new TableNoLongerTierableException(
-                        "Missing Iceberg history from " + from + " to " + to, from);
+                        "Missing Iceberg " + requested + " for " + tablePath, from);
             }
+
+            // A null 'to' resolves to the current snapshot, which may still be the base.
             long targetId = target.snapshotId();
+            if (targetId == from) {
+                return null;
+            }
+
+            // If registration fails after moving the tag, the base snapshot may expire.
+            // For S -> R1 -> R2 we only need R1 and R2 to compute the changes since S.
+            // Check that the parent chain reaches S's ID without loading S itself.
+            if (!SnapshotUtil.isParentAncestorOf(table, targetId, from)) {
+                throw new TableNoLongerTierableException(
+                        "Missing Iceberg history from " + from + " to " + targetId, from);
+            }
+
             DataFileSet addedFiles = DataFileSet.create();
             DataFileSet removedFiles = DataFileSet.create();
             // Iceberg visits snapshots newest first. For A -> B -> C, we see B removed

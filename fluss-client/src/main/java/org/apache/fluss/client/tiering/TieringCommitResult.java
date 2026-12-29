@@ -39,7 +39,7 @@ public class TieringCommitResult<Committable> {
     /**
      * The target snapshot ID from {@link LakeFileChangeSplit}, or {@code null} for regular tiering.
      */
-    @Nullable private final Long fileChangeTargetSnapshotId;
+    @Nullable private final Long targetLakeSnapshotId;
 
     /** Creates the result of a completed tiering round. */
     public TieringCommitResult(@Nullable Committable committable, @Nullable TieringStats stats) {
@@ -52,7 +52,7 @@ public class TieringCommitResult<Committable> {
             @Nullable Long targetLakeSnapshotId) {
         this.committable = committable;
         this.stats = stats;
-        this.fileChangeTargetSnapshotId = targetLakeSnapshotId;
+        this.targetLakeSnapshotId = targetLakeSnapshotId;
     }
 
     /** Signals that the file changes for this target are complete and tiering can be replanned. */
@@ -62,12 +62,12 @@ public class TieringCommitResult<Committable> {
 
     /** Returns whether this round processed lake file changes and tiering should resume. */
     public boolean hasProcessedLakeFileChanges() {
-        return fileChangeTargetSnapshotId != null;
+        return targetLakeSnapshotId != null;
     }
 
     /** Returns the snapshot targeted by the processed lake file changes. */
     public long getTargetLakeSnapshotId() {
-        return checkNotNull(fileChangeTargetSnapshotId, "No lake file changes were processed.");
+        return checkNotNull(targetLakeSnapshotId, "No lake file changes were processed.");
     }
 
     /** Returns the committable to forward downstream, if any. */

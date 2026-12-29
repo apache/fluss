@@ -72,6 +72,7 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.apache.iceberg.types.Types.NestedField.optional;
@@ -223,6 +224,30 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
                 .containsExactly(Row.of(0L, 100, 10), Row.of(2L, 102, 12), Row.of(3L, 103, 13));
     }
 
+    @Test
+    void testReadWithPosAfterColumnAdded() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DB, "read_with_pos_after_column_added");
+        Schema schema =
+                new Schema(
+                        required(1, "id", Types.IntegerType.get()),
+                        optional(2, "amount", Types.IntegerType.get()));
+        createTable(path, schema, PartitionSpec.builderFor(schema).bucket("id", 1).build());
+        Table table = getTable(path);
+        Record record = createIcebergRecord(schema, 10, 100);
+        writeRecord(table, Collections.singletonList(record), null, 0);
+
+        LakeSource<IcebergSplit> source = lakeStorage.createLakeSource(path, DEFAULT_TABLE_CONFIG);
+        IcebergSplit split = planSplit(table, source);
+        IcebergSplitSerializer serializer = new IcebergSplitSerializer();
+        byte[] saved = serializer.serialize(split);
+        table.updateSchema().addColumn("extra", Types.IntegerType.get()).commit();
+
+        assertThat(readWithPos(source, split)).containsExactly(Row.of(0L, 10, 100));
+        source.withProject(new int[][] {{1}});
+        IcebergSplit restored = serializer.deserialize(serializer.getVersion(), saved);
+        assertThat(readWithPos(source, restored)).containsExactly(Row.of(0L, 100));
+    }
+
     private static IcebergSplit planSplit(Table table, LakeSource<IcebergSplit> lakeSource)
             throws Exception {
         long snapshotId = table.currentSnapshot().snapshotId();
@@ -235,9 +260,9 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
     private static List<Row> readWithPos(LakeSource<IcebergSplit> lakeSource, IcebergSplit split)
             throws Exception {
         List<Row> rows = new ArrayList<>();
-        RecordReader reader = lakeSource.createRecordReader(() -> split);
-        try (CloseableIterator<RowWithPosResult> iterator =
-                ((SupportsRowPositions) reader).readWithPos()) {
+        try (RecordReader reader = lakeSource.createRecordReader(() -> split);
+                CloseableIterator<RowWithPosResult> iterator =
+                        ((SupportsRowPositions) reader).readWithPos()) {
             while (iterator.hasNext()) {
                 RowWithPosResult result = iterator.next();
                 assertThat(split.fileNames()).containsExactly(result.getFileName());

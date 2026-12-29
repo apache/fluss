@@ -40,6 +40,7 @@ import org.apache.fluss.flink.source.reader.RecordAndPos;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.lake.batch.ArrowRecordBatch;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.LakeWriter;
@@ -81,6 +82,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static org.apache.fluss.client.tiering.TableBucketWriteResult.UNKNOWN_BUCKET_OFFSET;
@@ -241,21 +243,34 @@ public class TieringSplitReader<WriteResult>
 
     private TableBucketWriteResultWithSplitIds fetchLakeFileChangeSplit(LakeFileChangeSplit split)
             throws IOException {
+        long startNanos = System.nanoTime();
         TableBucketWriteResult<WriteResult> result;
         try {
             if (split.isEmpty()) {
                 result = TableBucketWriteResult.empty(split);
             } else {
-                result =
-                        TableBucketWriteResult.completed(
-                                split,
-                                PositionIndexDeltaBuilder.buildFromFileChanges(
-                                        writerContext(split),
-                                        lakeStorage,
-                                        split.getAddedFileSplits(),
-                                        split.getRemovedFileNames()));
+                StagedBucketDelta delta =
+                        PositionIndexDeltaBuilder.buildFromFileChanges(
+                                writerContext(split),
+                                lakeStorage,
+                                split.getAddedFileSplits(),
+                                split.getRemovedFileNames());
+                result = TableBucketWriteResult.completed(split, delta);
+                LOG.info(
+                        "Split {} of table {} indexed {} files and removed {} files from the position index in {} ms.",
+                        split.splitId(),
+                        split.getTablePath(),
+                        delta.getFiles().size(),
+                        delta.getRemovedFiles().size(),
+                        TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
             }
         } catch (Exception failure) {
+            LOG.warn(
+                    "Failed to build the position index for split {} of table {} after {} ms.",
+                    split.splitId(),
+                    split.getTablePath(),
+                    TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos),
+                    failure);
             result = TableBucketWriteResult.failed(split, failure);
         }
         currentLakeFileChangeSplit = null;
@@ -927,7 +942,7 @@ public class TieringSplitReader<WriteResult>
             TableBucketWriteResult<WriteResult> writeResult) throws IOException {
         TableBucket tableBucket = writeResult.tableBucket();
         String splitId = currentTableSplitsByBucket.remove(tableBucket).splitId();
-        if (writeResult.failureReason() == null) {
+        if (writeResult.failureReason() == null && !writeResult.isLakeFileChange()) {
             LOG.info(
                     "Finish tier bucket {} for table {}, split: {}.",
                     tableBucket,

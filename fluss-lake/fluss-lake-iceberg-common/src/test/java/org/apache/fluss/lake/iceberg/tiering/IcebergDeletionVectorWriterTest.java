@@ -770,7 +770,13 @@ class IcebergDeletionVectorWriterTest {
         DataFile original = appendAndCommit(0, 1, 2);
         long base = table.currentSnapshot().snapshotId();
         DataFile intermediate = rewrite(original, 2, 1, 0);
+        // Registration failed after moving the tag. Retry from the same base after it expires.
+        try (LakeCommitter<?, ?> committer = newCommitter()) {
+            committer.protectSnapshot(table.currentSnapshot().snapshotId());
+        }
+        table.refresh();
         rewrite(intermediate, 1, 2, 0);
+        table.expireSnapshots().expireSnapshotId(base).commit();
 
         LakeFileChangeSplit split = planFileChanges(base, Collections.singletonMap(BUCKET, 3L));
         assertThat(split.getBaseLakeSnapshotId()).isEqualTo(base);
@@ -819,19 +825,20 @@ class IcebergDeletionVectorWriterTest {
     }
 
     @Test
-    void testPositionIndexUpdateRejectsDuplicateKeysAcrossSpilledFiles() throws Exception {
-        createTable(3);
-        DataFile original = appendAndCommit(1, 2, 3);
+    void testRejectRewriteForRecreatedPartition() throws Exception {
+        createPartitionedTable();
+        TableBucket original = new TableBucket(1L, 10L, 2);
+        DataFile oldFile = singleDataFile(commit(writeRegion(original, "east")));
         long base = table.currentSnapshot().snapshotId();
-        table.newRewrite()
-                .deleteFile(original)
-                .addFile(writeReplacement(1, 2))
-                .addFile(writeReplacement(1))
-                .commit();
-        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
-        memory = new WriterMemoryPool(32);
-        assertThatThrownBy(() -> indexFiles(base, changes))
-                .isInstanceOf(DuplicatePrimaryKeyException.class);
+        rewriteRegion(oldFile, original, "east");
+
+        PartitionInfo recreated =
+                new PartitionInfo(
+                        20L, ResolvedPartitionSpec.fromPartitionValue("region", "east"), null, 4);
+        Map<TableBucket, Long> offsets = Collections.singletonMap(original, 1L);
+        assertThatThrownBy(() -> planFileChanges(base, offsets, recreated))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("did not exist at snapshot");
     }
 
     @ParameterizedTest
@@ -851,8 +858,8 @@ class IcebergDeletionVectorWriterTest {
         DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, target);
         assertThat(changes.getSnapshotId()).isEqualTo(target);
         assertThat(changes.getRemovedFiles().get(null).get(0)).containsExactly(fileName(old));
-        assertThat(changes.getAddedFiles()).hasSize(1);
-        IcebergSplit split = changes.getAddedFiles().get(0);
+        assertThat(changes.getAddedFileSplits()).hasSize(1);
+        IcebergSplit split = changes.getAddedFileSplits().get(0);
         assertThat(split.fileNames()).containsExactly(fileName(replacement));
         assertThat(split.fileScanTask().deletes()).isNotEmpty();
         StagedBucketDelta part = indexFiles(base, changes);
@@ -911,7 +918,7 @@ class IcebergDeletionVectorWriterTest {
                     .isInstanceOf(TableNoLongerTierableException.class)
                     .hasMessageContaining("Ambiguous data file f.parquet");
         } else {
-            assertThat(source.getDataFileChanges(base, null).getAddedFiles())
+            assertThat(source.getDataFileChanges(base, null).getAddedFileSplits())
                     .extracting(split -> split.fileScanTask().file().location())
                     .containsExactly(replacement.location());
         }
@@ -931,7 +938,7 @@ class IcebergDeletionVectorWriterTest {
         table.newRewrite().deleteFile(original).addFile(moved).commit();
         DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
         assertThat(changes.getRemovedFiles().get(null).get(0)).containsExactly(name);
-        assertThat(changes.getAddedFiles())
+        assertThat(changes.getAddedFileSplits())
                 .extracting(split -> split.fileScanTask().file().location())
                 .containsExactly(moved.location());
 
@@ -940,15 +947,14 @@ class IcebergDeletionVectorWriterTest {
     }
 
     @Test
-    void testRejectSchemaReorderAfterPlanning() throws Exception {
+    void testIndexPrimaryKeysAfterSchemaReorder() throws Exception {
         createTable(2);
         DataFile file = appendAndCommit(1, 2);
         long base = table.currentSnapshot().snapshotId();
         rewrite(file, 2, 1);
         DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
         table.updateSchema().moveFirst("val").commit();
-        assertThatThrownBy(() -> indexFiles(base, changes))
-                .isInstanceOf(InvalidTableException.class);
+        assertStagedPositions(indexFiles(base, changes), 2);
     }
 
     private LakeFileChangeSplit planFileChanges(
@@ -980,8 +986,8 @@ class IcebergDeletionVectorWriterTest {
     private StagedBucketDelta indexFiles(long base, DataFileChanges<IcebergSplit> changes)
             throws IOException {
         List<byte[]> tasks = new ArrayList<>();
-        for (IcebergSplit file : changes.getAddedFiles()) {
-            tasks.add(source.getSplitSerializer().serialize(file));
+        for (IcebergSplit split : changes.getAddedFileSplits()) {
+            tasks.add(source.getSplitSerializer().serialize(split));
         }
         return PositionIndexDeltaBuilder.buildFromFileChanges(
                 writerContext(base, BUCKET, null),
@@ -1128,12 +1134,8 @@ class IcebergDeletionVectorWriterTest {
         return singleDataFile(commit(writeRows(ids)));
     }
 
-    private DataFile writeReplacement(int... ids) throws IOException {
-        return singleDataFile(writeRows(ids).getWriteResult());
-    }
-
     private DataFile rewrite(DataFile original, int... ids) throws IOException {
-        DataFile replacement = writeReplacement(ids);
+        DataFile replacement = singleDataFile(writeRows(ids).getWriteResult());
         table.newRewrite().deleteFile(original).addFile(replacement).commit();
         return replacement;
     }

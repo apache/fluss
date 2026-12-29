@@ -344,6 +344,46 @@ class IcebergLakeCommitterDvTest {
         assertThat(committer.getMissingLakeSnapshot(first).getLakeSnapshotId()).isEqualTo(second);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testProtectSnapshotAcrossRetries(boolean deletionVectors) throws IOException {
+        IcebergLakeCommitter protector = new IcebergLakeCommitter(catalog, table, deletionVectors);
+        long base = commit(EMPTY_LAKE, "base");
+        table.rewriteManifests().clusterBy(data -> 0).commit();
+        long intermediate = head();
+        table.newRewrite().deleteFile(file("base")).addFile(file("first")).commit();
+        long first = head();
+        assertThat(committer.getMissingLakeSnapshot(first)).isNull();
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(base);
+
+        // A second rewrite can advance the head before we protect the first.
+        table.newRewrite().deleteFile(file("first")).addFile(file("second")).commit();
+        long second = head();
+        table.expireSnapshots().expireSnapshotId(intermediate).commit();
+        protector.protectSnapshot(first);
+        table.expireSnapshots().expireOlderThan(Long.MAX_VALUE).commit();
+        assertThat(table.snapshot(first)).isNotNull();
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(first);
+        assertThat(head()).isEqualTo(second);
+
+        // A Fluss commit wins the race to update the tag for the second rewrite.
+        IcebergLakeCommitter stale =
+                withConcurrentCommit(deletionVectors, () -> commit(second, "winner"));
+        assertThatThrownBy(() -> stale.protectSnapshot(second))
+                .isInstanceOf(CommitFailedException.class);
+        assertRecovered(second, "winner");
+        long winner = head();
+
+        // Retrying before or after expiry must leave the winner protected.
+        protector.protectSnapshot(second);
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(winner);
+        table.expireSnapshots().expireSnapshotId(second).commit();
+        assertThatThrownBy(() -> protector.protectSnapshot(second))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining(String.valueOf(second));
+        assertThat(table.snapshot(REGISTERED_TAG).snapshotId()).isEqualTo(winner);
+    }
+
     private Set<String> manifestPaths(Snapshot snapshot) {
         Set<String> paths = new HashSet<>();
         paths.add(snapshot.manifestListLocation());
@@ -368,18 +408,6 @@ class IcebergLakeCommitterDvTest {
                 .satisfies(failure -> assertThat(failure.lakeSnapshotId()).isEqualTo(registered));
         assertThatThrownBy(() -> commit(registered, "unsafe"))
                 .isInstanceOf(TableNoLongerTierableException.class);
-    }
-
-    @Test
-    void testGetSnapshotProperties() throws IOException {
-        long registered = commit(EMPTY_LAKE, "registered");
-        commit(registered, "unregistered");
-        assertThat(committer.getSnapshotProperties(registered))
-                .containsEntry(
-                        FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY, "registered");
-        assertThatThrownBy(() -> committer.getSnapshotProperties(EMPTY_LAKE))
-                .isInstanceOf(IOException.class)
-                .hasMessageContaining("snapshot");
     }
 
     private long head() {

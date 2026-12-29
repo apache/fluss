@@ -18,7 +18,6 @@
 
 package org.apache.fluss.lake.iceberg.source;
 
-import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.lake.iceberg.utils.IcebergUtils;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.RowWithPosResult;
@@ -66,7 +65,8 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
 
     public IcebergRecordReader(FileScanTask fileScanTask, Table table, @Nullable int[][] project) {
         this.fileScanTask = fileScanTask;
-        this.tableScan = project == null ? table.newScan() : applyProject(table.newScan(), project);
+        // Column positions refer to the schema captured in the split, even after a restore.
+        this.tableScan = table.newScan().project(applyProject(fileScanTask.schema(), project));
     }
 
     @Override
@@ -78,12 +78,6 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
 
     @Override
     public CloseableIterator<RowWithPosResult> readWithPos() throws IOException {
-        // Projection indices refer to the columns in the planned scan. A reorder can silently
-        // substitute a non-key column for the primary key.
-        if (!fileScanTask.schema().sameSchema(tableScan.table().schema())) {
-            throw new InvalidTableException(
-                    "Iceberg schema changed after planning " + fileScanTask.file().location());
-        }
         List<Types.NestedField> cols = new ArrayList<>(tableScan.schema().columns());
         int posIndex = cols.size();
         cols.add(MetadataColumns.ROW_POSITION);
@@ -93,17 +87,15 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
                 reader.open(fileScanTask), posIndex, IcebergSplit.getFileName(fileScanTask));
     }
 
-    private TableScan applyProject(TableScan tableScan, int[][] projects) {
-        Types.StructType structType = tableScan.schema().asStruct();
-        List<Types.NestedField> cols = new ArrayList<>(projects.length);
-        // The projected column ids reference the user (business) columns; the log offset /
-        // timestamp
-        // are not read from the lake table (a clean table has none, and for a legacy table we no
-        // longer read them), so no system column needs to be projected.
-        for (int[] project : projects) {
-            cols.add(structType.fields().get(project[0]));
+    private static Schema applyProject(Schema schema, @Nullable int[][] projects) {
+        if (projects == null) {
+            return schema;
         }
-        return tableScan.project(new Schema(cols));
+        List<Types.NestedField> cols = new ArrayList<>(projects.length);
+        for (int[] project : projects) {
+            cols.add(schema.columns().get(project[0]));
+        }
+        return new Schema(cols);
     }
 
     /** Base iterator that converts iceberg records to fluss rows of their first fields. */

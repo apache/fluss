@@ -37,6 +37,7 @@ import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
 import org.apache.fluss.flink.tiering.source.TieringTestBase;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.ResolvedPartitionSpec;
@@ -291,7 +292,7 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                             tieringConfig,
                             context,
                             new TestingLakeTieringFactory(),
-                            null,
+                            new TestingValuesLakeStorage(),
                             500);
 
             enumerator.start();
@@ -647,7 +648,12 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
                         new FlussMockSplitEnumeratorContext<>(numSubtasks);
                 TieringSourceEnumerator enumerator =
                         new TieringSourceEnumerator(
-                                flussConf, tieringConfig, context, factory, null, 500)) {
+                                flussConf,
+                                tieringConfig,
+                                context,
+                                factory,
+                                new TestingValuesLakeStorage(),
+                                500)) {
             enumerator.start();
             assertThat(context.getSplitsAssignmentSequence()).isEmpty();
 
@@ -1151,7 +1157,13 @@ class TieringSourceEnumeratorTest extends TieringTestBase {
             Configuration flussConf,
             MockSplitEnumeratorContext<FlinkTieringSplit> context,
             LakeTieringFactory<?, ?> lakeTieringFactory) {
-        return new TieringSourceEnumerator(flussConf, context, lakeTieringFactory, 500);
+        return new TieringSourceEnumerator(
+                flussConf,
+                new Configuration(),
+                context,
+                lakeTieringFactory,
+                new TestingValuesLakeStorage(),
+                500);
     }
 
     @Test

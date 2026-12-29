@@ -194,16 +194,16 @@ public class TieringSplitGenerator {
                 }
             }
         }
-        for (Split file : changes.getAddedFiles()) {
-            String partition = partitionName(file);
+        for (Split split : changes.getAddedFileSplits()) {
+            String partition = partitionName(split);
             TableBucket bucket =
-                    resolveBucket(table, snapshot, partitionsByName, partition, file.bucket());
+                    resolveBucket(table, snapshot, partitionsByName, partition, split.bucket());
             if (bucket != null) {
                 BucketFiles files =
                         filesByBucket.computeIfAbsent(
                                 bucket,
                                 ignored -> new BucketFiles(partition, Collections.emptyList()));
-                files.added.add(serializer.serialize(file));
+                files.added.add(serializer.serialize(split));
             }
         }
 
@@ -273,7 +273,8 @@ public class TieringSplitGenerator {
                 bucketId,
                 table.getTablePath());
         TableBucket bucket = new TableBucket(table.getTableId(), partitionId, bucketId);
-        // A recreated partition may not have been tiered yet.
+        // FIP-31 forbids reusing dropped partition names because their files stay in the lake.
+        // A rewrite cannot introduce a new bucket into a live partition.
         checkState(
                 snapshot.getTableBucketsOffset().containsKey(bucket),
                 "Bucket %s did not exist at snapshot %s.",

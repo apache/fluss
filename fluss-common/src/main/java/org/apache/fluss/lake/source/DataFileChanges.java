@@ -35,23 +35,23 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 public final class DataFileChanges<Split extends LakeSplit> {
 
     private final long snapshotId;
-    private final List<Split> addedFiles;
+    private final List<Split> addedFileSplits;
     private final Map<String, Map<Integer, List<String>>> removedFiles;
 
     /**
      * Creates the result of a comparison.
      *
      * @param snapshotId the snapshot the comparison ended at
-     * @param addedFiles splits covering the added data files
+     * @param addedFileSplits splits covering the added data files
      * @param removedFiles the names of the removed data files by partition name, null for a
      *     non-partitioned table, and bucket
      */
     public DataFileChanges(
             long snapshotId,
-            List<Split> addedFiles,
+            List<Split> addedFileSplits,
             Map<String, Map<Integer, List<String>>> removedFiles) {
         this.snapshotId = snapshotId;
-        this.addedFiles = checkNotNull(addedFiles);
+        this.addedFileSplits = checkNotNull(addedFileSplits);
         this.removedFiles = checkNotNull(removedFiles);
     }
 
@@ -68,8 +68,8 @@ public final class DataFileChanges<Split extends LakeSplit> {
      * bucket and partition. For each row, {@link RowWithPosResult#getFileName()} must return one of
      * the names in {@link LakeSplit#fileNames()}.
      */
-    public List<Split> getAddedFiles() {
-        return addedFiles;
+    public List<Split> getAddedFileSplits() {
+        return addedFileSplits;
     }
 
     /**

@@ -93,6 +93,7 @@ import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnum
 import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator.HeartBeatHelper.heartBeatWithRequestNewTieringTable;
 import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator.HeartBeatHelper.tieringTableHeartBeat;
 import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator.HeartBeatHelper.waitHeartbeatResponse;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * An implementation of {@link SplitEnumerator} used to request {@link TieringSplit} from Fluss
@@ -120,7 +121,7 @@ public class TieringSourceEnumerator
     private final Configuration lakeTieringConfig;
     private final SplitEnumeratorContext<FlinkTieringSplit> context;
     private final LakeTieringFactory<?, ?> lakeTieringFactory;
-    @Nullable private final LakeStorage lakeStorage;
+    private final LakeStorage lakeStorage;
     private final ScheduledExecutorService timerService;
     private final SplitEnumeratorMetricGroup enumeratorMetricGroup;
     private final AutoCloseable tieringMetrics;
@@ -150,26 +151,13 @@ public class TieringSourceEnumerator
     /** Tracks a pending delayed poll, but not an in-flight request. */
     private boolean delayedPollScheduled = false;
 
-    public TieringSourceEnumerator(
-            Configuration flussConf,
-            SplitEnumeratorContext<FlinkTieringSplit> context,
-            LakeTieringFactory<?, ?> lakeTieringFactory,
-            long pollTieringTableIntervalMs) {
-        this(
-                flussConf,
-                new Configuration(),
-                context,
-                lakeTieringFactory,
-                null,
-                pollTieringTableIntervalMs);
-    }
-
+    /** Creates an enumerator that checks the lake for file changes before tiering new logs. */
     public TieringSourceEnumerator(
             Configuration flussConf,
             Configuration lakeTieringConfig,
             SplitEnumeratorContext<FlinkTieringSplit> context,
             LakeTieringFactory<?, ?> lakeTieringFactory,
-            @Nullable LakeStorage lakeStorage,
+            LakeStorage lakeStorage,
             long pollTieringTableIntervalMs) {
         this(
                 flussConf,
@@ -188,14 +176,14 @@ public class TieringSourceEnumerator
             Configuration lakeTieringConfig,
             SplitEnumeratorContext<FlinkTieringSplit> context,
             LakeTieringFactory<?, ?> lakeTieringFactory,
-            @Nullable LakeStorage lakeStorage,
+            LakeStorage lakeStorage,
             long pollTieringTableIntervalMs,
             ScheduledExecutorService timerService) {
         this.flussConf = flussConf;
         this.lakeTieringConfig = lakeTieringConfig;
         this.context = context;
         this.lakeTieringFactory = lakeTieringFactory;
-        this.lakeStorage = lakeStorage;
+        this.lakeStorage = checkNotNull(lakeStorage, "Lake storage is required for tiering.");
         this.timerService = timerService;
         this.enumeratorMetricGroup = context.metricGroup();
         this.pollTieringTableIntervalMs = pollTieringTableIntervalMs;
@@ -547,13 +535,13 @@ public class TieringSourceEnumerator
         LOG.info("Generating tiering splits for table {}.", table.path);
         try {
             TableInfo info = flussAdmin.getTableInfo(table.path).get();
-            if (info.getTableConfig().isDeletionVectorsEnabled() && lakeStorage != null) {
+            if (info.getTableConfig().isDeletionVectorsEnabled()) {
                 if (info.getTableId() != table.id) {
                     throw new IllegalStateException("Table was replaced: " + table.path);
                 }
                 // Reading lake history and planning file scans can block the coordinator thread.
                 context.callAsync(
-                        () -> planSplitsForDeletionVectorTable(info, lakeStorage),
+                        () -> planSplitsForDeletionVectorTable(info),
                         (splits, error) -> {
                             if (!isCurrentAssignment(table)) {
                                 return;
@@ -579,14 +567,14 @@ public class TieringSourceEnumerator
         }
     }
 
-    private List<TieringSplit> planSplitsForDeletionVectorTable(
-            TableInfo table, LakeStorage storage) throws Exception {
+    private List<TieringSplit> planSplitsForDeletionVectorTable(TableInfo table) throws Exception {
         validateTable(table);
         TieringCommitterInitContext initContext =
                 new TieringCommitterInitContext(
                         table.getTablePath(), table, lakeTieringConfig, flussConf);
         try (LakeCommitter<?, ?> committer = lakeTieringFactory.createLakeCommitter(initContext)) {
-            return splitGenerator.generateSplitsForDeletionVectorTable(table, committer, storage);
+            return splitGenerator.generateSplitsForDeletionVectorTable(
+                    table, committer, lakeStorage);
         }
     }
 

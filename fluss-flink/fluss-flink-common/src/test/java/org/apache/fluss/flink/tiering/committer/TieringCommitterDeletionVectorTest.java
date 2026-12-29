@@ -60,7 +60,6 @@ import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -163,6 +162,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         assertThat(lake.latest).isNull();
         LakeSnapshot after = latestSnapshot();
         assertThat(after.getSnapshotId()).isEqualTo(10);
+        assertThat(lake.protectedSnapshotId).isEqualTo(10L);
         assertThat(after.getTableBucketsOffset()).isEqualTo(offsets);
         assertThat(readableOffsets()).isEqualTo(offsets);
         assertIdleLeaderNotified(10);
@@ -179,6 +179,7 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         snapshots.failNextRegistration = true;
         assertThatThrownBy(this::registerRewrite).hasMessageContaining("Failed to register");
         assertThat(latestSnapshot().getSnapshotId()).isOne();
+        assertThat(lake.protectedSnapshotId).isEqualTo(10L);
 
         registerRewrite();
         assertThat(latestSnapshot().getSnapshotId()).isEqualTo(10);
@@ -295,6 +296,21 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
                 .hasMessageContaining("planned on snapshot 1");
         assertThat(lake.latest.getLakeSnapshotId()).isEqualTo(2);
         assertThat(readableOffsets()).containsEntry(bucket, 20L);
+    }
+
+    @Test
+    void testRejectStaleFileChangeWithoutLogProgress() throws Exception {
+        commitBucket(EMPTY_LAKE, 7);
+        // An empty rewrite has neither a log offset nor a staged delta to catch a stale base.
+        TableBucketWriteResult<TestingWriteResult> delayed =
+                new TableBucketWriteResult<>(
+                        defaultTablePath, bucket, null, null, -1, -1, 1, null, 1L, 9L, null);
+        registerRewrite();
+
+        assertThatThrownBy(() -> commit(delayed))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("planned on snapshot 1");
+        assertThat(latestSnapshot().getSnapshotId()).isEqualTo(10);
     }
 
     @Test
@@ -492,9 +508,9 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
     }
 
     private static final class DvLakeCommitter extends TestingLakeCommitter {
-        private final Map<Long, Map<String, String>> snapshotProperties = new HashMap<>();
         private CommitContext context;
         private CommittedLakeSnapshot latest;
+        @Nullable private Long protectedSnapshotId;
         @Nullable private TableNoLongerTierableException tieringFailure;
         private boolean loseNextResponse;
 
@@ -509,7 +525,6 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
             latest =
                     new CommittedLakeSnapshot(
                             result.getCommittedSnapshotId(), context.snapshotProperties());
-            snapshotProperties.put(latest.getLakeSnapshotId(), latest.getSnapshotProperties());
             if (loseNextResponse) {
                 loseNextResponse = false;
                 throw new IOException("Lost commit response");
@@ -518,8 +533,8 @@ class TieringCommitterDeletionVectorTest extends FlinkTestBase {
         }
 
         @Override
-        public Map<String, String> getSnapshotProperties(long snapshotId) {
-            return snapshotProperties.getOrDefault(snapshotId, Collections.emptyMap());
+        public void protectSnapshot(long snapshotId) {
+            protectedSnapshotId = snapshotId;
         }
 
         @Override
