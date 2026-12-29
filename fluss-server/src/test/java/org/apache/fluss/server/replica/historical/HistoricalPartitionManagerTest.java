@@ -334,12 +334,15 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                 null,
                 followerFetch::complete);
         assertThat(followerFetch).isNotDone();
+        CompletableFuture<Integer> delayedWritesAtWakeup =
+                followerFetch.thenApply(
+                        ignored -> replicaManager.getDelayedWriteManager().numDelayed());
 
         // A full-row upsert with the WAL changelog image does not need a lake lookup.
         CompletableFuture<List<PutKvResultForBucket>> putResponse = new CompletableFuture<>();
         replicaManager.putHistoricalRecordsToKv(
-                10_000,
-                1,
+                (int) Duration.ofMinutes(3).toMillis(),
+                -1,
                 Collections.singletonList(
                         new PutKvDataForBucket(
                                 TABLE_BUCKET,
@@ -351,14 +354,32 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
                 MergeMode.DEFAULT,
                 ApiKeys.PUT_KV.highestSupportedVersion,
                 putResponse::complete);
-        assertThat(putResponse.get(10, TimeUnit.SECONDS))
-                .singleElement()
-                .satisfies(result -> assertThat(result.failed()).isFalse());
 
         FetchLogResultForBucket fetchResult =
                 followerFetch.get(10, TimeUnit.SECONDS).get(TABLE_BUCKET);
         assertThat(fetchResult.succeeded()).isTrue();
         assertThat(fetchResult.records().sizeInBytes()).isPositive();
+        assertThat(delayedWritesAtWakeup.get(10, TimeUnit.SECONDS)).isOne();
+        assertThat(putResponse).isNotDone();
+
+        long logEndOffset = replica.getLocalLogEndOffset();
+        assertThat(logEndOffset).isGreaterThan(fetchOffset);
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> acknowledgment =
+                new CompletableFuture<>();
+        replicaManager.fetchLogRecords(
+                new FetchParamsBuilder(followerId, Integer.MAX_VALUE).withMinFetchBytes(0).build(),
+                Collections.singletonMap(
+                        TABLE_BUCKET, new FetchReqInfo(TABLE_ID, logEndOffset, Integer.MAX_VALUE)),
+                null,
+                acknowledgment::complete);
+        assertThat(acknowledgment).isDone();
+        FetchLogResultForBucket ackResult = acknowledgment.join().get(TABLE_BUCKET);
+        assertThat(ackResult.succeeded()).isTrue();
+        assertThat(ackResult.recordsOrEmpty().sizeInBytes()).isZero();
+        assertThat(putResponse.get(1, TimeUnit.MINUTES))
+                .singleElement()
+                .satisfies(result -> assertThat(result.failed()).isFalse());
+        assertThat(replica.getLogHighWatermark()).isEqualTo(logEndOffset);
     }
 
     @Test
