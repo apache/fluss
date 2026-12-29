@@ -156,7 +156,6 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.ThreadLocalRandom;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterDatabaseRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterTableRequest;
@@ -167,6 +166,7 @@ import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeListOffset
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makePbPartitionSpec;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeRegisterProducerOffsetsRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.toConfigEntries;
+import static org.apache.fluss.client.utils.MetadataUtils.getOneAvailableTabletServerNode;
 import static org.apache.fluss.client.utils.MetadataUtils.sendMetadataRequestAndRebuildCluster;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toAclBindings;
 import static org.apache.fluss.rpc.util.CommonRpcMessageUtils.toPbAclBindingFilters;
@@ -248,16 +248,13 @@ public class FlussAdmin implements Admin {
 
         // Refreshed metadata can still advertise the failed address, possibly under another
         // server id, so exclude by address rather than by id.
-        List<ServerNode> alternatives =
-                new ArrayList<>(metadataUpdater.getCluster().getAliveTabletServers().values());
-        alternatives.removeIf(
-                node ->
-                        node.port() == failedNode.port()
-                                && Objects.equals(node.host(), failedNode.host()));
-        // Fall back to the regular selection when the failed address is the only candidate.
-        return alternatives.isEmpty()
-                ? metadataUpdater.getRandomTabletServer()
-                : alternatives.get(ThreadLocalRandom.current().nextInt(alternatives.size()));
+        ServerNode alternative =
+                getOneAvailableTabletServerNode(
+                        metadataUpdater.getCluster(),
+                        node ->
+                                node.port() == failedNode.port()
+                                        && Objects.equals(node.host(), failedNode.host()));
+        return alternative != null ? alternative : metadataUpdater.getRandomTabletServer();
     }
 
     @Override
