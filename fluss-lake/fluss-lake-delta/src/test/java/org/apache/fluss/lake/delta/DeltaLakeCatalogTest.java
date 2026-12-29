@@ -356,6 +356,37 @@ class DeltaLakeCatalogTest {
                 });
     }
 
+    @Test
+    void testCreateTableOnRecreatedTable() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "recreated");
+        TableDescriptor descriptor = logTableDescriptor(false);
+        // the recreated Delta table starts again at version 0
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("recreated");
+    }
+
+    @Test
+    void testCreateTableOnRecreatedTableWithNewCommits() throws Exception {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "recreated");
+        TableDescriptor descriptor = logTableDescriptor(false);
+        catalog.createTable(tablePath, descriptor, creatingFlussTable());
+        // a commit of another engine brings the recreated Delta table to version 1
+        TableManager.loadSnapshot(DeltaConfig.tablePath(configuration, tablePath))
+                .build(engine)
+                .buildUpdateTableTransaction("other-engine", Operation.WRITE)
+                .build(engine)
+                .commit(engine, CloseableIterable.emptyIterable());
+
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("recreated");
+    }
+
     @ParameterizedTest
     @CsvSource({
         "delta.columnMapping.mode, name",
@@ -610,6 +641,15 @@ class DeltaLakeCatalogTest {
                                 .getTableProperties())
                 .containsEntry(
                         "fluss." + ConfigOptions.TABLE_DATALAKE_AUTO_COMPACTION.key(), "false");
+    }
+
+    private static TestingLakeCatalogContext registeredSnapshot(long snapshotId) {
+        return new TestingLakeCatalogContext() {
+            @Override
+            public Optional<Long> getCurrentLakeSnapshotId() {
+                return Optional.of(snapshotId);
+            }
+        };
     }
 
     private static TableDescriptor deltaPropertyDescriptor(String key, String value) {

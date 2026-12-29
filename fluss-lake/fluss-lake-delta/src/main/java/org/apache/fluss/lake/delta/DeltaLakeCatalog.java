@@ -61,6 +61,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.stream.Collectors;
@@ -339,6 +340,16 @@ public class DeltaLakeCatalog implements LakeCatalog {
                             "Delta table %s already exists and is not empty. Drop the Delta table "
                                     + "or use another name for the Fluss table %s.",
                             path, tablePath));
+        }
+        // a recreated Delta table starts again at version 0 and has no Fluss tiering commit
+        Optional<Long> registered = context.getCurrentLakeSnapshotId();
+        if (registered.isPresent()
+                && (registered.get() > existing.getVersion()
+                        || !existing.getDomainMetadata(DeltaConfig.FLUSS_DOMAIN).isPresent())) {
+            throw new TableAlreadyExistException(
+                    String.format(
+                            "Delta table %s was recreated after Fluss registered version %s.",
+                            path, registered.get()));
         }
     }
 
