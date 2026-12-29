@@ -41,6 +41,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.nio.ByteBuffer;
@@ -218,11 +220,16 @@ class RocksIncrementalSnapshotTest {
                 String.valueOf(numRows));
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
     void testSnapshotWithRibbonFilterCanBeReadByFrocksDB(
-            @TempDir File dir, @TempDir Path snapshotBaseDir, @TempDir Path snapshotDownDir)
+            boolean partitioned,
+            @TempDir File dir,
+            @TempDir Path snapshotBaseDir,
+            @TempDir Path snapshotDownDir)
             throws Exception {
         Configuration conf = new Configuration();
+        conf.set(ConfigOptions.KV_PARTITIONED_INDEX_FILTERS, partitioned);
         conf.set(ConfigOptions.KV_FILTER_POLICY, ConfigOptions.KvFilterPolicy.RIBBON);
         conf.set(ConfigOptions.KV_FILTER_BITS_PER_KEY, 16.0);
         conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
@@ -240,10 +247,12 @@ class RocksIncrementalSnapshotTest {
             assertThat(db.getPropertiesOfAllTables().values())
                     .isNotEmpty()
                     .allSatisfy(
-                            table ->
-                                    assertThat(table.getFilterSize() * 8.0 / table.getNumEntries())
-                                            .isPositive()
-                                            .isLessThan(13.0));
+                            table -> {
+                                assertThat(table.getIndexPartitions() > 0).isEqualTo(partitioned);
+                                assertThat(table.getFilterSize() * 8.0 / table.getNumEntries())
+                                        .isPositive()
+                                        .isLessThan(13.0);
+                            });
             assertSnapshotReadableByFrocksDB(
                     db,
                     dir,

@@ -214,11 +214,13 @@ final class KvManagerTest {
         checkPrefixFilters(table, enabled, enabledOnRecovery, partitioned);
     }
 
-    @Test
-    void testRibbonFilterOnCreateAndRecovery() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"true, false", "false, true"})
+    void testRibbonFilterOnCreateAndRecovery(boolean enabledOnRecovery, boolean partitioned)
+            throws Exception {
         conf.set(ConfigOptions.KV_FILTER_POLICY, ConfigOptions.KvFilterPolicy.RIBBON);
         conf.set(ConfigOptions.KV_FILTER_RIBBON_BLOOM_BEFORE_LEVEL, -1);
-        checkPrefixFilters(PrefixBloomTable.COMPACTED, true, true, false);
+        checkPrefixFilters(PrefixBloomTable.COMPACTED, true, enabledOnRecovery, partitioned);
     }
 
     private void checkPrefixFilters(
