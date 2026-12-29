@@ -97,6 +97,7 @@ import java.util.stream.Stream;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertQueryResultExactOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectBatchRows;
+import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsWithTimeout;
 import static org.apache.fluss.flink.utils.FlinkTestBase.createTableWithIndexes;
 import static org.apache.fluss.flink.utils.FlinkTestBase.waitUntilPartitions;
@@ -553,6 +554,37 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                             tuple(RowKind.UPDATE_AFTER, 60),
                             tuple(RowKind.DELETE, 60));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ARROW", "COMPACTED"})
+    void testFilterUnchangedUpdatesWhenColumnAddedAfterPlanning(String logFormat) throws Exception {
+        String tableName = tableNames.tableName("evolved_updates");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + tableName
+                        + " (id INT PRIMARY KEY NOT ENFORCED, name STRING) WITH ("
+                        + "'bucket.num' = '1', 'table.log.format' = '"
+                        + logFormat
+                        + "')");
+        String query =
+                "SELECT * FROM "
+                        + tableName
+                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                        + "'scan.bounded.mode' = 'latest-offset', "
+                        + "'scan.filter-unchanged-row.enabled' = 'true') */";
+
+        // Plan SELECT * with two columns, but open the reader after the third column is added.
+        DataStream<Row> stream = tEnv.toChangelogStream(tEnv.sqlQuery(query));
+        tEnv.executeSql("ALTER TABLE " + tableName + " ADD age INT").await();
+        writeRows(
+                conn,
+                TablePath.of(DEFAULT_DB, tableName),
+                Arrays.asList(row(1, "v1", 10), row(1, "v1", 20), row(1, "v2", 20)),
+                false);
+
+        assertThat(collectRowsUntilEndWithTimeout(stream.executeAndCollect()))
+                .containsExactly("+I[1, v1]", "-U[1, v1]", "+U[1, v2]");
     }
 
     @ParameterizedTest

@@ -165,17 +165,24 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
 
         this.flinkSourceReaderMetrics = flinkSourceReaderMetrics;
         Scan scan = table.newScan();
+        RowType tableRowType = table.getTableInfo().getRowType();
         if (variantProjections == null) {
-            sanityCheck(table.getTableInfo().getRowType(), projectedFields);
-            scan = scan.project(projectedFields);
+            sanityCheck(tableRowType, projectedFields);
+            if (projectedRowEquals != null
+                    && projectedFields == null
+                    && tableRowType.getFieldCount() > sourceOutputType.getFieldCount()) {
+                // Columns added after SELECT * was planned must not affect update comparisons.
+                scan = scan.project(sourceOutputType.getFieldNames());
+            } else {
+                scan = scan.project(projectedFields);
+            }
         } else {
             checkArgument(
                     projectedFields == null
                             && lakeSource == null
                             && !table.getTableInfo().hasPrimaryKey(),
                     "Variant field projection only supports log scans without lake union reads.");
-            validateVariantProjection(
-                    table.getTableInfo().getRowType(), sourceOutputType, variantProjections);
+            validateVariantProjection(tableRowType, sourceOutputType, variantProjections);
             scan = scan.projectFields(variantProjections);
         }
         this.logScanner = scan.filter(logRecordBatchFilter).createLogScanner(readMode);

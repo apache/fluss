@@ -92,11 +92,18 @@ FROM orders /*+ OPTIONS('scan.filter-unchanged-row.enabled' = 'true') */;
 ```
 
 If only `notes` changes, this query skips the matching `UPDATE_BEFORE` and `UPDATE_AFTER`. A change to `status` emits both records.
-With `SELECT *`, the reader compares all columns and skips the pair only if the entire row is unchanged.
+With `SELECT *`, the reader compares all columns in the query plan. If a column is added between planning and reader startup, the reader skips updates that change only that new column.
 The comparison uses decoded values and can add CPU cost for wide rows or large binary or nested values.
 
 Only complete update pairs in the primary-key changelog are eligible. Inserts, deletes, updates without a before image, and the `$changelog` and `$binlog` virtual tables retain their normal behavior.
 The same filtering applies when Flink pushes a watermark strategy into the source. The watermark generator sees only emitted records. If a skipped update carries a later event time than the scan has seen so far, event-time windows may close later.
+
+Filtering in Flink leaves the stored changelog unchanged. To suppress identical upserts for all readers, consider [`table.upsert.skip-unchanged`](/table-design/table-types/pk-table.md#skip-unchanged-upserts).
+When the full row has the same schema ID and serialized bytes as the stored row, the server skips the KV write and emits no changelog records.
+This option requires `FULL` changelog images and is incompatible with `table.merge-engine` and `table.kv.ttl`.
+
+The Flink scan option is useful when only unselected columns change or a merge engine produces the same result.
+For example, on an aggregation table, writing 80 to a `max` column whose value is 100 leaves it at 100. If the other columns read by the source are unchanged, Flink skips the update pair.
 
 ### Partition Pruning
 
