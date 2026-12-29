@@ -23,6 +23,7 @@ import org.apache.fluss.metadata.TablePath;
 import io.delta.kernel.defaults.engine.DefaultEngine;
 import io.delta.kernel.engine.Engine;
 
+import java.io.File;
 import java.util.Map;
 
 /**
@@ -31,7 +32,9 @@ import java.util.Map;
  * <p>The options come from the {@code datalake.delta.*} cluster options with the prefix removed.
  * {@code warehouse} is required. All options are also passed to the Hadoop configuration of the
  * Delta Kernel engine, so file system options such as {@code fs.s3a.endpoint} can be set the same
- * way.
+ * way. The {@code core-site.xml} and {@code hdfs-site.xml} files in {@code HADOOP_HOME} and {@code
+ * HADOOP_CONF_DIR} are loaded too. {@code HADOOP_CONF_DIR} overrides {@code HADOOP_HOME}, and the
+ * options override both.
  *
  * <p>On S3, Delta Kernel commits through {@code S3SingleDriverLogStore} by default, which keeps
  * writers of a table mutually exclusive only within one JVM. The coordinator ({@code ALTER TABLE}),
@@ -97,11 +100,34 @@ public class DeltaConfig {
 
     /** Creates a Delta Kernel engine backed by Hadoop file systems. */
     public static Engine createEngine(Configuration options) {
+        return DefaultEngine.create(hadoopConf(options));
+    }
+
+    static org.apache.hadoop.conf.Configuration hadoopConf(Configuration options) {
         org.apache.hadoop.conf.Configuration hadoopConf =
                 new org.apache.hadoop.conf.Configuration();
+        String hadoopHome = System.getenv("HADOOP_HOME");
+        if (hadoopHome != null) {
+            addHadoopConfDir(hadoopConf, hadoopHome + "/conf");
+            addHadoopConfDir(hadoopConf, hadoopHome + "/etc/hadoop");
+        }
+        String hadoopConfDir = System.getenv("HADOOP_CONF_DIR");
+        if (hadoopConfDir != null) {
+            addHadoopConfDir(hadoopConf, hadoopConfDir);
+        }
         for (Map.Entry<String, String> entry : options.toMap().entrySet()) {
             hadoopConf.set(entry.getKey(), entry.getValue());
         }
-        return DefaultEngine.create(hadoopConf);
+        return hadoopConf;
+    }
+
+    private static void addHadoopConfDir(
+            org.apache.hadoop.conf.Configuration hadoopConf, String dir) {
+        for (String name : new String[] {"core-site.xml", "hdfs-site.xml"}) {
+            File file = new File(dir, name);
+            if (file.isFile()) {
+                hadoopConf.addResource(new org.apache.hadoop.fs.Path(file.toURI()));
+            }
+        }
     }
 }
