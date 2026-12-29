@@ -143,7 +143,21 @@ pub enum MapView<'a> {
     Columnar(ColumnarMap<'a>),
 }
 
-impl MapView<'_> {
+impl<'a> MapView<'a> {
+    /// The key and value arrays as views. O(1), nothing is re-encoded.
+    pub(crate) fn arrays(&self) -> (ArrayView<'a>, ArrayView<'a>) {
+        match self {
+            Self::Binary(m) => (
+                ArrayView::Binary(m.key_array().clone()),
+                ArrayView::Binary(m.value_array().clone()),
+            ),
+            Self::Columnar(m) => (
+                ArrayView::Columnar(*m.keys_slice()),
+                ArrayView::Columnar(*m.values_slice()),
+            ),
+        }
+    }
+
     /// Returns the owned binary [`FlussMap`] form, re-encoding if needed.
     /// See [`ArrayView::try_into_binary`].
     pub fn try_into_binary(self) -> Result<FlussMap> {

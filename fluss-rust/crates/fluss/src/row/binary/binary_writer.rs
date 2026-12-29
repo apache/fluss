@@ -17,10 +17,11 @@
 
 use crate::error::Error::IllegalArgument;
 use crate::error::Result;
-use crate::metadata::{DataType, RowType};
+use crate::metadata::{DataType, MapType, RowType};
 use crate::row::Decimal;
 use crate::row::binary::BinaryRowFormat;
 use crate::row::datum::{TimestampLtz, TimestampNtz};
+use crate::row::not_null::{check_array_not_null, check_map_not_null};
 use crate::row::{Datum, FlussArray, FlussMap};
 
 /// Writer to write a composite data format, like row, array,
@@ -139,8 +140,8 @@ pub enum InnerValueWriter {
     Time(u32),         // precision (not used in wire format, but kept for consistency)
     TimestampNtz(u32), // precision
     TimestampLtz(u32), // precision
-    Array,
-    Map,
+    Array(DataType),   // element type
+    Map(MapType),
     Row(NestedRowWriter),
     Variant,
 }
@@ -211,8 +212,8 @@ impl InnerValueWriter {
                 // Validation is done at TimestampLTzType construction time
                 Ok(InnerValueWriter::TimestampLtz(t.precision()))
             }
-            DataType::Array(_) => Ok(InnerValueWriter::Array),
-            DataType::Map(_) => Ok(InnerValueWriter::Map),
+            DataType::Array(t) => Ok(InnerValueWriter::Array(t.get_element_type().clone())),
+            DataType::Map(t) => Ok(InnerValueWriter::Map(t.clone())),
             DataType::Row(row_type) => Ok(InnerValueWriter::Row(NestedRowWriter::from_row_type(
                 row_type,
             )?)),
@@ -275,10 +276,12 @@ impl InnerValueWriter {
             (InnerValueWriter::TimestampLtz(p), Datum::TimestampLtz(ts)) => {
                 writer.write_timestamp_ltz(ts, *p);
             }
-            (InnerValueWriter::Array, Datum::Array(arr)) => {
+            (InnerValueWriter::Array(element_type), Datum::Array(arr)) => {
+                check_array_not_null(arr, element_type)?;
                 writer.write_array(arr);
             }
-            (InnerValueWriter::Map, Datum::Map(map)) => {
+            (InnerValueWriter::Map(map_type), Datum::Map(map)) => {
+                check_map_not_null(map, map_type)?;
                 writer.write_map(map);
             }
             (InnerValueWriter::Row(nested_writer), Datum::Row(inner_row)) => {
