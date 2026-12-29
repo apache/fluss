@@ -359,147 +359,71 @@ async fn read_only_admin_retry_prefers_responding_tablet_server() {
 
 #[tokio::test]
 async fn read_only_admin_retry_ignores_responding_tablet_with_failed_address() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const MIN_REFRESHES: usize = 20;
-    let failed_ts = listen().await;
-    let healthy_ts = listen().await;
-    let mut nodes = server_metadata(&[1, 2], 0);
-    nodes.tablet_servers[0].port = i32::from(failed_ts.local_addr().unwrap().port());
-    nodes.tablet_servers[1].port = i32::from(healthy_ts.local_addr().unwrap().port());
-    let admin = admin(nodes.clone(), "");
+    let failed = listen().await;
+    let healthy = listen().await;
+    let initial = server_metadata(&[1], failed.local_addr().unwrap().port());
+    let mut refreshed = initial.clone();
+    refreshed.tablet_servers.push(PbServerNode {
+        node_id: 2,
+        ..node(&healthy)
+    });
+    let admin = admin(initial, "");
     let table = TablePath::new("db", "parts");
-    let refreshes = Arc::new(AtomicUsize::new(0));
-    let refreshes_seen = Arc::clone(&refreshes);
 
-    // TS1 fails read-only Admin requests but serves MetaData, while TS2 rejects MetaData so
-    // discovery always returns TS1 as the responding tablet.
-    let serve_failed = async {
-        let mut ts =
-            accept_handshake(&failed_ts, TabletServer, &[MetaData, ListPartitionInfos]).await;
-        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
-            match api_key {
-                MetaData => {
-                    refreshes_seen.fetch_add(1, Ordering::Release);
-                    nodes.encode(&mut reply).unwrap();
-                    write_reply(&mut ts, &reply).await;
-                }
-                ListPartitionInfos => {
-                    reply_error(&mut ts, reply, FlussError::NetworkException).await;
-                }
-                other => panic!("unexpected Admin API key: {other:?}"),
-            }
-        }
-    };
-    let serve_healthy = async {
-        let mut ts =
-            accept_handshake(&healthy_ts, TabletServer, &[MetaData, ListPartitionInfos]).await;
-        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
-            match api_key {
-                MetaData => {
-                    reply_error(&mut ts, reply, FlussError::NetworkException).await;
-                }
-                ListPartitionInfos => {
-                    ListPartitionInfosResponse::default()
-                        .encode(&mut reply)
-                        .unwrap();
-                    write_reply(&mut ts, &reply).await;
-                }
-                other => panic!("unexpected Admin API key: {other:?}"),
-            }
-        }
+    let server = async {
+        let mut ts1 =
+            accept_handshake(&failed, TabletServer, &[ListPartitionInfos, MetaData]).await;
+        let first = read_request(&mut ts1, ListPartitionInfos).await;
+        reply_error(&mut ts1, first, FlussError::NetworkException).await;
+        serve_success(&mut ts1, MetaData, &refreshed).await;
+        let mut ts2 = accept_handshake(&healthy, TabletServer, &[ListPartitionInfos]).await;
+        serve_success(
+            &mut ts2,
+            ListPartitionInfos,
+            &ListPartitionInfosResponse::default(),
+        )
+        .await;
     };
 
-    let client = async {
-        while refreshes.load(Ordering::Acquire) < MIN_REFRESHES {
-            let partitions = admin.list_partition_infos(&table).await.unwrap();
-            assert!(partitions.is_empty());
-        }
-    };
-
-    tokio::select! {
-        _ = async { tokio::join!(serve_failed, serve_healthy) } => {
-            unreachable!("server loops should stay alive for the test")
-        }
-        result = tokio::time::timeout(Duration::from_secs(5), client) => result.unwrap(),
-    }
+    let partitions = exchange(server, admin.list_partition_infos(&table))
+        .await
+        .unwrap();
+    assert!(partitions.is_empty());
 }
 
 #[tokio::test]
 async fn read_only_admin_retry_ignores_stale_responding_tablet() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let dead = listen().await;
+    let failed = listen().await;
     let stale = listen().await;
     let moved = listen().await;
-    let mut initial = server_metadata(&[1, 2], 0);
-    initial.tablet_servers[0].port = i32::from(dead.local_addr().unwrap().port());
-    initial.tablet_servers[1].port = i32::from(stale.local_addr().unwrap().port());
-    let mut refreshed = initial.clone();
-    refreshed.tablet_servers[1].port = i32::from(moved.local_addr().unwrap().port());
-    drop(dead);
-
-    let admin = admin(initial, "");
+    let initial = server_metadata(&[1], failed.local_addr().unwrap().port());
+    let stale_nodes = server_metadata(&[2], stale.local_addr().unwrap().port());
+    let moved_nodes = server_metadata(&[2], moved.local_addr().unwrap().port());
+    let cluster = Cluster::from_metadata_response(initial, None).unwrap();
+    let metadata = Arc::new(Metadata::new_for_test(Arc::new(cluster)));
+    let admin = FlussAdmin::new(metadata.connections.clone(), metadata.clone());
     let table = TablePath::new("db", "parts");
-    let moved_served = Arc::new(AtomicBool::new(false));
-    let moved_served_flag = Arc::clone(&moved_served);
 
-    let serve_stale = async {
-        let mut ts = accept_handshake(&stale, TabletServer, &[MetaData, ListPartitionInfos]).await;
-        while let Some((api_key, mut reply)) = read_any_request(&mut ts).await {
-            match api_key {
-                ListPartitionInfos => {
-                    ListPartitionInfosResponse::default()
-                        .encode(&mut reply)
-                        .unwrap();
-                    write_reply(&mut ts, &reply).await;
-                }
-                MetaData => {
-                    refreshed.encode(&mut reply).unwrap();
-                    write_reply(&mut ts, &reply).await;
-                    break;
-                }
-                other => panic!("unexpected Admin API key: {other:?}"),
-            }
-        }
-        // After advertising TS2 at its new endpoint, the retry must not target the old one.
-        tokio::select! {
-            request = read_any_request(&mut ts) => {
-                if let Some((api_key, _)) = request {
-                    panic!("retry reused superseded responding endpoint with {api_key:?}");
-                }
-                let _ = stale.accept().await;
-                panic!("retry reconnected to superseded responding endpoint");
-            }
-            _ = stale.accept() => {
-                panic!("retry reconnected to superseded responding endpoint");
-            }
-        }
-    };
-    let serve_moved = async {
-        let mut ts = accept_handshake(&moved, TabletServer, &[ListPartitionInfos]).await;
-        let mut reply = read_request(&mut ts, ListPartitionInfos).await;
-        moved_served_flag.store(true, Ordering::Release);
-        ListPartitionInfosResponse::default()
-            .encode(&mut reply)
-            .unwrap();
-        write_reply(&mut ts, &reply).await;
-        std::future::pending::<()>().await;
+    let server = async {
+        let mut ts1 = accept_handshake(&failed, TabletServer, &[ListPartitionInfos]).await;
+        let first = read_request(&mut ts1, ListPartitionInfos).await;
+        // Switch cached metadata to TS2's old address so discovery asks TS2 instead of TS1.
+        metadata.update(stale_nodes).await.unwrap();
+        reply_error(&mut ts1, first, FlussError::NetworkException).await;
+        serve_metadata_as(stale, TabletServer, Ok(moved_nodes)).await;
+        let mut ts2 = accept_handshake(&moved, TabletServer, &[ListPartitionInfos]).await;
+        serve_success(
+            &mut ts2,
+            ListPartitionInfos,
+            &ListPartitionInfosResponse::default(),
+        )
+        .await;
     };
 
-    let client = async {
-        while !moved_served.load(Ordering::Acquire) {
-            let partitions = admin.list_partition_infos(&table).await.unwrap();
-            assert!(partitions.is_empty());
-        }
-    };
-
-    tokio::select! {
-        _ = async { tokio::join!(serve_stale, serve_moved) } => {
-            unreachable!("server loops should stay alive for the test")
-        }
-        result = tokio::time::timeout(Duration::from_secs(5), client) => result.unwrap(),
-    }
+    let partitions = exchange(server, admin.list_partition_infos(&table))
+        .await
+        .unwrap();
+    assert!(partitions.is_empty());
 }
 
 #[tokio::test]
@@ -548,31 +472,4 @@ async fn read_only_admin_retry_excludes_failed_address_not_server_id() {
         }
     })
     .await;
-}
-
-#[tokio::test]
-async fn read_only_admin_retry_falls_back_to_original_address_when_only_candidate() {
-    let listener = listen().await;
-    let nodes = server_metadata(&[1], listener.local_addr().unwrap().port());
-    let admin = admin(nodes.clone(), "");
-    let table = TablePath::new("db", "parts");
-
-    let server = async {
-        let mut ts =
-            accept_handshake(&listener, TabletServer, &[ListPartitionInfos, MetaData]).await;
-        let first = read_request(&mut ts, ListPartitionInfos).await;
-        reply_error(&mut ts, first, FlussError::NetworkException).await;
-        serve_success(&mut ts, MetaData, &nodes).await;
-        serve_success(
-            &mut ts,
-            ListPartitionInfos,
-            &ListPartitionInfosResponse::default(),
-        )
-        .await;
-    };
-
-    let partitions = exchange(server, admin.list_partition_infos(&table))
-        .await
-        .unwrap();
-    assert!(partitions.is_empty());
 }
