@@ -133,19 +133,8 @@ type Extractor<C> = fn(&HttpAuthContext<'_>) -> Result<C, AuthenticationError>;
 pub struct HttpScheme<C> {
     /// HTTP authentication scheme used for the 401 challenge and OpenAPI.
     pub name: &'static str,
-    /// Challenge parameters, such as `realm="catalog"`, or the empty string.
-    pub parameters: &'static str,
+    parameters: &'static str,
     extract: Extractor<C>,
-}
-
-impl<C> HttpScheme<C> {
-    pub const fn new(name: &'static str, parameters: &'static str, extract: Extractor<C>) -> Self {
-        Self {
-            name,
-            parameters,
-            extract,
-        }
-    }
 }
 
 /// HTTP Basic with a non-empty username and password.
@@ -194,6 +183,15 @@ pub(crate) struct HttpAuthState {
 }
 
 impl<C> HttpScheme<C> {
+    /// Use an empty string for schemes without challenge parameters.
+    pub const fn new(name: &'static str, parameters: &'static str, extract: Extractor<C>) -> Self {
+        Self {
+            name,
+            parameters,
+            extract,
+        }
+    }
+
     pub(crate) fn bind(
         self,
         authenticator: impl Authenticator<Credential = C> + 'static,

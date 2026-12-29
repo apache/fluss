@@ -379,13 +379,12 @@ async fn registered_authenticator_is_selected_by_name() {
          gateway.cluster.default.connection.service.account: catalog-reader\n\
          gateway.cluster.default.connection.service.secret: service-secret",
     );
-    let registered = GatewayBuilder::new()
+    let gateway = GatewayBuilder::new()
         .register_authenticator(EXAMPLE, || Ok(Directory))
+        .unwrap()
+        .start_from_sources(Some(&file), &Default::default(), &Default::default())
+        .await
         .unwrap();
-    let config = registered
-        .load_config(Some(&file), &Default::default(), &Default::default())
-        .unwrap();
-    let gateway = registered.start(config).await.unwrap();
     let api = Api::new(format!("http://{}", gateway.local_addr()));
     let caller = |credential| api.auth(EXAMPLE.name, credential);
     let document = caller("valid").get_ok("/v1/openapi.json").await;

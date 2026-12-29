@@ -1552,7 +1552,8 @@ fn apply_pending(
     Ok(config)
 }
 
-/// Loads configuration for the community executable with precedence CLI > env > file > defaults.
+/// Loads and validates built-in modes with precedence CLI > env > file > defaults.
+/// To start from these sources, use [`crate::GatewayBuilder::start_from_sources`].
 pub fn load(
     path: Option<&Path>,
     env: &BTreeMap<String, String>,

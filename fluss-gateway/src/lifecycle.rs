@@ -317,22 +317,17 @@ impl GatewayBuilder {
         Ok(())
     }
 
-    /// Loads and validates configuration without initializing any plugins.
-    pub fn load_config(
-        &self,
+    /// Loads configuration and starts with the built-in or registered authenticator.
+    pub async fn start_from_sources(
+        self,
         path: Option<&Path>,
         env: &BTreeMap<String, String>,
         cli: &CliOverrides,
-    ) -> Result<GatewayConfig, ConfigError> {
-        let config = config::read(path, env, cli)?;
-        config.validate_with(
-            self.authenticators
-                .contains_key(config.security.authentication.as_str()),
-        )?;
-        Ok(config)
+    ) -> Result<RunningGateway, RunError> {
+        self.start(config::read(path, env, cli)?).await
     }
 
-    /// Starts a Gateway with the selected authenticator shared across requests.
+    /// Validates a programmatic configuration and shares the selected authenticator across requests.
     pub async fn start(mut self, config: GatewayConfig) -> Result<RunningGateway, RunError> {
         let factory = self
             .authenticators

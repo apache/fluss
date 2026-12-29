@@ -116,7 +116,7 @@ impl GatewayPrincipal {
     }
 
     /// Only the verified Fluss user may select a connection or be used for impersonation.
-    pub fn verified_name(&self) -> Option<&Arc<str>> {
+    pub(crate) fn verified_name(&self) -> Option<&Arc<str>> {
         match &self.0 {
             Caller::Anonymous | Caller::Unverified(_) => None,
             Caller::Direct(user) | Caller::Mapped { user, .. } => Some(user),

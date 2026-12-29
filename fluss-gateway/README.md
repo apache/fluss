@@ -64,6 +64,10 @@ let gateway = GatewayBuilder::new()
     .register_authenticator(http_auth::bearer(), ExampleAuthenticator::new)?;
 ```
 
+Use `gateway.run_cli().await` for the standard CLI. To supply your own file,
+environment and CLI overrides, call `gateway.start_from_sources(path, &env, &cli).await?`.
+The standalone `config::load` function validates built-in modes only.
+
 Set `gateway.security.authentication` to the authenticator's `NAME`. The
 [example](examples/custom_authenticator.rs) uses `example` for configuration
 and `Bearer` for HTTP. Run it with a disposable test token.
