@@ -48,11 +48,6 @@ class DeletionVectorTestUtils {
 
     /** Returns a lake split that reads the data files. */
     static LakeSplit lakeSplit(int bucket, List<String> partition, String... fileNames) {
-        return new TestingLakeSplit(bucket, partition) {
-            @Override
-            public List<String> fileNames() {
-                return Arrays.asList(fileNames);
-            }
-        };
+        return new TestingLakeSplit(bucket, partition, Arrays.asList(fileNames));
     }
 }

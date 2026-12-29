@@ -20,6 +20,8 @@ package org.apache.fluss.flink.source.reader;
 import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLakeSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
 import org.apache.fluss.client.table.scanner.log.OffsetCommitCallback;
 import org.apache.fluss.client.table.writer.UpsertResult;
 import org.apache.fluss.client.table.writer.UpsertWriter;
@@ -27,6 +29,7 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.flink.FlinkConnectorOptions;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.lake.state.LakeSnapshotAndFlussLogSplitState;
@@ -48,6 +51,8 @@ import org.apache.fluss.flink.utils.FlinkTestBase;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.RecordReader;
+import org.apache.fluss.lake.source.RowWithPosResult;
+import org.apache.fluss.lake.source.SupportsRowPositions;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -71,6 +76,7 @@ import org.apache.flink.connector.base.source.reader.RecordsWithSplitIds;
 import org.apache.flink.connector.base.source.reader.synchronization.FutureCompletingBlockingQueue;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderContext;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderOutput;
+import org.apache.flink.core.io.InputStatus;
 import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.testutils.MetricListener;
 import org.apache.flink.runtime.metrics.MetricNames;
@@ -94,6 +100,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.flink.tiering.source.DeletionVectorTestUtils.bitmap;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -602,6 +609,82 @@ class FlinkSourceReaderTest extends FlinkTestBase {
             assertThat(restoredCheckpointSplit.getRecordsToSkip()).isEqualTo(1L);
             assertThat(restoredCheckpointSplit.getCurrentLakeSplitIndex()).isZero();
         }
+    }
+
+    @Test
+    void testResumeDeletionVectorAwareSplits() throws Exception {
+        TablePath tablePath = tableNames.tablePath(DEFAULT_DB, "resume_deletion_vector_aware");
+        TableDescriptor tableDescriptor =
+                TableDescriptor.builder()
+                        .schema(DEFAULT_PK_TABLE_SCHEMA)
+                        .distributedBy(1, "id")
+                        .build();
+        long tableId = createTable(tablePath, tableDescriptor);
+        TableBucket bucket = new TableBucket(tableId, 0);
+        LakeSource<LakeSplit> lakeSource =
+                new RowPositionsLakeSource(Arrays.asList(row(1, "old"), row(2, "live")));
+        long endOffset = upsert(tablePath, row(1, "new")).getLogEndOffset();
+        // the update of key 1 deletes the row at position 0 of the data file
+        SourceSplitBase lakeSplit =
+                new DeletionVectorAwareSourceSplit(
+                        new DeletionVectorAwareLakeSplit(
+                                bucket,
+                                new TestingLakeSplit(
+                                        0,
+                                        Collections.emptyList(),
+                                        Collections.singletonList("file")),
+                                Collections.singletonMap("file", bitmap(0L))),
+                        null,
+                        0,
+                        0);
+        SourceSplitBase logSplit =
+                new DeletionVectorAwareSourceSplit(
+                        new DeletionVectorAwareLogSplit(bucket, 0L, endOffset, null), null, 1, 0);
+
+        List<SourceSplitBase> checkpoint;
+        try (TestingFlinkSourceReader<RowData> reader = createLakeReader(tablePath, lakeSource)) {
+            reader.addSplits(Arrays.asList(lakeSplit, logSplit));
+            TestingReaderOutput<RowData> output = new TestingReaderOutput<>();
+            retry(
+                    Duration.ofMinutes(1),
+                    () -> {
+                        reader.pollNext(output);
+                        assertThat(output.getEmittedRecords()).hasSize(1);
+                    });
+            checkpoint = reader.snapshotState(1L);
+            assertThat(readNamesToEnd(reader, output)).containsExactly("live", "new");
+        }
+        try (TestingFlinkSourceReader<RowData> restoredReader =
+                createLakeReader(tablePath, lakeSource)) {
+            restoredReader.addSplits(checkpoint);
+            assertThat(readNamesToEnd(restoredReader, new TestingReaderOutput<>()))
+                    .containsExactly("new");
+        }
+    }
+
+    private TestingFlinkSourceReader<RowData> createLakeReader(
+            TablePath tablePath, LakeSource<LakeSplit> lakeSource) throws Exception {
+        return createReader(
+                clientConf,
+                tablePath,
+                DEFAULT_PK_TABLE_SCHEMA.getRowType(),
+                // the metrics are closed once all splits are read
+                new TestingReaderContext(
+                        new org.apache.flink.configuration.Configuration(),
+                        InternalSourceReaderMetricGroup.mock(
+                                new MetricListener().getMetricGroup())),
+                lakeSource);
+    }
+
+    private static List<String> readNamesToEnd(
+            FlinkSourceReader<RowData> reader, TestingReaderOutput<RowData> output) {
+        reader.notifyNoMoreSplits();
+        retry(
+                Duration.ofMinutes(1),
+                () -> assertThat(reader.pollNext(output)).isEqualTo(InputStatus.END_OF_INPUT));
+        return output.getEmittedRecords().stream()
+                .map(row -> row.getString(1).toString())
+                .collect(Collectors.toList());
     }
 
     @Test
@@ -1353,6 +1436,38 @@ class FlinkSourceReaderTest extends FlinkTestBase {
                 return;
             }
             super.commitOffsetsAsync(offsetsToCommit, callback);
+        }
+    }
+
+    /** A lake source whose splits read the rows of a data file named "file". */
+    private static final class RowPositionsLakeSource extends TestingLakeSource {
+
+        private final List<InternalRow> rows;
+
+        private RowPositionsLakeSource(List<InternalRow> rows) {
+            this.rows = rows;
+        }
+
+        @Override
+        public RecordReader createRecordReader(ReaderContext<LakeSplit> context) {
+            return new RowPositionsReader();
+        }
+
+        private final class RowPositionsReader implements RecordReader, SupportsRowPositions {
+
+            @Override
+            public CloseableIterator<LogRecord> read() {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public CloseableIterator<RowWithPosResult> readWithPos() {
+                List<RowWithPosResult> result = new ArrayList<>();
+                for (InternalRow row : rows) {
+                    result.add(new RowWithPosResult().set(row, result.size(), "file"));
+                }
+                return CloseableIterator.wrap(result.iterator());
+            }
         }
     }
 

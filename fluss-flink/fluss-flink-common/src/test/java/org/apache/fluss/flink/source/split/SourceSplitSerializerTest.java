@@ -17,6 +17,10 @@
 
 package org.apache.fluss.flink.source.split;
 
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLakeSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareSplit;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
@@ -26,8 +30,12 @@ import org.apache.flink.core.memory.DataOutputSerializer;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -183,6 +191,65 @@ class SourceSplitSerializerTest {
                                 lakeSerializer.getVersion(), lakeSerializer.serialize(split));
 
         assertLakeSnapshotSplit(deserializedSplit, split, 7L);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDeletionVectorAwareLakeSplitSerde(boolean isPartitioned) throws Exception {
+        TableBucket bucket = isPartitioned ? partitionedTableBucket : tableBucket;
+        TestingLakeSplit lakeSplit =
+                new TestingLakeSplit(2, isPartitioned ? Collections.singletonList("2024") : null);
+        Map<String, byte[]> deletionVectors = new HashMap<>();
+        deletionVectors.put("file-1", new byte[] {1, 2});
+        deletionVectors.put("file-2", new byte[] {3});
+
+        DeletionVectorAwareLakeSplit deserialized =
+                (DeletionVectorAwareLakeSplit)
+                        serializeAndDeserialize(
+                                new DeletionVectorAwareLakeSplit(
+                                        bucket, lakeSplit, deletionVectors),
+                                isPartitioned ? "2024" : null);
+
+        assertThat(deserialized.getLakeSplit().bucket()).isEqualTo(lakeSplit.bucket());
+        assertThat(deserialized.getLakeSplit().partition()).isEqualTo(lakeSplit.partition());
+        assertThat(deserialized.getDeletionVectors())
+                .containsOnlyKeys("file-1", "file-2")
+                .containsEntry("file-1", new byte[] {1, 2})
+                .containsEntry("file-2", new byte[] {3});
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testDeletionVectorAwareLogSplitSerde(boolean hasDeletionVector) throws Exception {
+        byte[] deletionVector = hasDeletionVector ? new byte[] {1, 2} : null;
+
+        DeletionVectorAwareLogSplit deserialized =
+                (DeletionVectorAwareLogSplit)
+                        serializeAndDeserialize(
+                                new DeletionVectorAwareLogSplit(
+                                        tableBucket, 10L, 20L, deletionVector),
+                                null);
+
+        assertThat(deserialized.getStartOffset()).isEqualTo(10L);
+        assertThat(deserialized.getEndOffset()).isEqualTo(20L);
+        assertThat(deserialized.getDeletionVector()).isEqualTo(deletionVector);
+    }
+
+    private static DeletionVectorAwareSplit serializeAndDeserialize(
+            DeletionVectorAwareSplit split, @Nullable String partitionName) throws Exception {
+        DeletionVectorAwareSourceSplit sourceSplit =
+                new DeletionVectorAwareSourceSplit(split, partitionName, 5, 7L);
+
+        DeletionVectorAwareSourceSplit deserialized =
+                (DeletionVectorAwareSourceSplit)
+                        lakeSerializer.deserialize(
+                                lakeSerializer.getVersion(), lakeSerializer.serialize(sourceSplit));
+
+        assertThat(deserialized).isEqualTo(sourceSplit);
+        assertThat(deserialized.splitId()).isEqualTo(sourceSplit.splitId());
+        assertThat(deserialized.getPartitionName()).isEqualTo(partitionName);
+        assertThat(deserialized.getRecordsToSkip()).isEqualTo(7L);
+        return deserialized.getSplit();
     }
 
     @ParameterizedTest

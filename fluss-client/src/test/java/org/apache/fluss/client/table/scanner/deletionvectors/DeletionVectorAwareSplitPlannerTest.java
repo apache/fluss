@@ -63,6 +63,7 @@ class DeletionVectorAwareSplitPlannerTest {
 
     private static final TablePath TABLE_PATH = TablePath.of("db", "t");
     private static final Map<Long, String> NO_PARTITIONS = Collections.emptyMap();
+    private static final Map<Long, List<LakeSplit>> NO_PLANNED_SPLITS = Collections.emptyMap();
     private static final byte[] DV_1 = {1};
     private static final byte[] DV_2 = {2};
 
@@ -128,7 +129,11 @@ class DeletionVectorAwareSplitPlannerTest {
         partitionNames.put(12L, "a$2");
 
         List<DeletionVectorAwareSplit> splits =
-                planner(Duration.ZERO).plan(Arrays.asList(bucketOfP1, bucketOfP2), partitionNames);
+                planner(Duration.ZERO)
+                        .plan(
+                                Arrays.asList(bucketOfP1, bucketOfP2),
+                                partitionNames,
+                                NO_PLANNED_SPLITS);
         assertThat(splits)
                 .extracting(DeletionVectorAwareSplit::getTableBucket)
                 .containsExactly(bucketOfP1, bucketOfP2);
@@ -146,7 +151,10 @@ class DeletionVectorAwareSplitPlannerTest {
 
         assertThat(
                         planner(Duration.ofMinutes(1))
-                                .plan(Arrays.asList(bucket0, bucket1), NO_PARTITIONS))
+                                .plan(
+                                        Arrays.asList(bucket0, bucket1),
+                                        NO_PARTITIONS,
+                                        NO_PLANNED_SPLITS))
                 .isEmpty();
         // only the bucket whose leader was not ready is retried
         assertThat(admin.requests).containsExactly(bucket0, bucket1, bucket0);
@@ -163,7 +171,7 @@ class DeletionVectorAwareSplitPlannerTest {
         }
         DeletionVectorAwareSplitPlanner planner = planner(Duration.ofMinutes(1));
         FutureTask<List<DeletionVectorAwareSplit>> plan =
-                new FutureTask<>(() -> planner.plan(buckets, NO_PARTITIONS));
+                new FutureTask<>(() -> planner.plan(buckets, NO_PARTITIONS, NO_PLANNED_SPLITS));
         new Thread(plan).start();
         DeletionVectors noDeletes = new DeletionVectors(-1L, 0, 0, null, Collections.emptyMap());
         waitForRequests(8);
@@ -198,7 +206,10 @@ class DeletionVectorAwareSplitPlannerTest {
         assertThatThrownBy(
                         () ->
                                 planner(Duration.ofMinutes(1))
-                                        .plan(Arrays.asList(bucket0, bucket1), NO_PARTITIONS))
+                                        .plan(
+                                                Arrays.asList(bucket0, bucket1),
+                                                NO_PARTITIONS,
+                                                NO_PLANNED_SPLITS))
                 .isInstanceOf(IOException.class)
                 .hasMessage("Failed to fetch the deletion vectors of table db.t: too large")
                 .hasCauseInstanceOf(DeletionVectorsTooLargeException.class);
@@ -212,7 +223,10 @@ class DeletionVectorAwareSplitPlannerTest {
             buckets.add(bucket);
             admin.fail(bucket, new DeletionVectorsTooLargeException("too large"));
         }
-        assertThatThrownBy(() -> planner(Duration.ofMinutes(1)).plan(buckets, NO_PARTITIONS))
+        assertThatThrownBy(
+                        () ->
+                                planner(Duration.ofMinutes(1))
+                                        .plan(buckets, NO_PARTITIONS, NO_PLANNED_SPLITS))
                 .hasCauseInstanceOf(DeletionVectorsTooLargeException.class);
         assertThat(admin.requests).hasSize(1);
     }
@@ -226,7 +240,10 @@ class DeletionVectorAwareSplitPlannerTest {
         assertThatThrownBy(
                         () ->
                                 planner(Duration.ofSeconds(1))
-                                        .plan(Collections.singletonList(bucket), NO_PARTITIONS))
+                                        .plan(
+                                                Collections.singletonList(bucket),
+                                                NO_PARTITIONS,
+                                                NO_PLANNED_SPLITS))
                 .isInstanceOf(IOException.class)
                 .hasMessageStartingWith("Timed out after 1 s")
                 .cause()
@@ -244,6 +261,16 @@ class DeletionVectorAwareSplitPlannerTest {
                 .hasMessageContaining("has no data file names");
     }
 
+    @Test
+    void testRejectLakeBucketOutsideOfBucketCount() {
+        TableBucket bucket = new TableBucket(1L, 0);
+        lakeSource.add(5L, lakeSplit(1, "f1"));
+        admin.respond(bucket, new DeletionVectors(5L, 3, 3, null, Collections.emptyMap()));
+        assertThatThrownBy(() -> plan(bucket))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("contains bucket 1 outside the enumerated range [0, 1)");
+    }
+
     private void waitForRequests(int count) {
         waitUntil(
                 () -> admin.requests.size() == count,
@@ -252,7 +279,9 @@ class DeletionVectorAwareSplitPlannerTest {
     }
 
     private List<String> plan(TableBucket... buckets) throws Exception {
-        return describe(planner(Duration.ZERO).plan(Arrays.asList(buckets), NO_PARTITIONS));
+        return describe(
+                planner(Duration.ZERO)
+                        .plan(Arrays.asList(buckets), NO_PARTITIONS, NO_PLANNED_SPLITS));
     }
 
     private DeletionVectorAwareSplitPlanner planner(Duration fetchTimeout) {

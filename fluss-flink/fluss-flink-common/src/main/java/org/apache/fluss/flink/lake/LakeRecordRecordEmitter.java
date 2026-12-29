@@ -18,6 +18,7 @@
 package org.apache.fluss.flink.lake;
 
 import org.apache.fluss.client.table.scanner.ScanRecord;
+import org.apache.fluss.flink.lake.state.DeletionVectorAwareSourceSplitState;
 import org.apache.fluss.flink.lake.state.LakeSnapshotAndFlussLogSplitState;
 import org.apache.fluss.flink.lake.state.LakeSnapshotSplitState;
 import org.apache.fluss.flink.source.reader.RecordAndPos;
@@ -68,6 +69,10 @@ public class LakeRecordRecordEmitter<OUT> {
             if (!recordAndPos.skipEmission()) {
                 sourceOutputFunc.accept(recordAndPos.record(), sourceOutput);
             }
+        } else if (splitState instanceof DeletionVectorAwareSourceSplitState) {
+            ((DeletionVectorAwareSourceSplitState) splitState)
+                    .setRecordsToSkip(recordAndPos.readRecordsCount());
+            sourceOutputFunc.accept(recordAndPos.record(), sourceOutput);
         } else {
             throw new UnsupportedOperationException(
                     "Unknown split state type: " + splitState.getClass());

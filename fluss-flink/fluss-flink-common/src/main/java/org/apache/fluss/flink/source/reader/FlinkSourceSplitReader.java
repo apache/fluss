@@ -450,7 +450,7 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         return currentUnsubscribedTableBuckets;
     }
 
-    private void checkSnapshotSplitOrStartNext() {
+    private void checkSnapshotSplitOrStartNext() throws IOException {
         if (currentBoundedSplitReader != null) {
             return;
         }

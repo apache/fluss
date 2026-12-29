@@ -19,13 +19,19 @@ package org.apache.fluss.flink.lake;
 
 import org.apache.fluss.client.initializer.NoStoppingOffsetsInitializer;
 import org.apache.fluss.client.initializer.OffsetsInitializer;
+import org.apache.fluss.client.metadata.DeletionVectors;
 import org.apache.fluss.client.metadata.LakeSnapshot;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLakeSplit;
+import org.apache.fluss.client.table.scanner.deletionvectors.DeletionVectorAwareLogSplit;
+import org.apache.fluss.config.ConfigOptions;
+import org.apache.fluss.flink.lake.split.DeletionVectorAwareSourceSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotAndFlussLogSplit;
 import org.apache.fluss.flink.lake.split.LakeSnapshotSplit;
 import org.apache.fluss.flink.sink.testutils.TestAdminAdapter;
 import org.apache.fluss.flink.source.split.SourceSplitBase;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.LakeSplit;
+import org.apache.fluss.lake.source.Planner;
 import org.apache.fluss.lake.source.TestingLakeSource;
 import org.apache.fluss.lake.source.TestingLakeSplit;
 import org.apache.fluss.metadata.PartitionInfo;
@@ -43,6 +49,9 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import javax.annotation.Nullable;
+
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
@@ -57,6 +66,7 @@ import static org.apache.fluss.client.table.scanner.log.LogScanner.EARLIEST_OFFS
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 
 /** Tests lake and log split planning for partitioned tables. */
 class LakeSplitGeneratorTest {
@@ -73,7 +83,8 @@ class LakeSplitGeneratorTest {
      * STRING, c STRING; PK a+c) whose single partition "p" has {@code partitionBucketCount}
      * enumerated buckets and a single lake split landing in {@code lakeSplitBucket}.
      */
-    private static LakeSplitGenerator createGenerator(int partitionBucketCount, int lakeSplitBucket)
+    private static LakeSplitGenerator createGenerator(
+            int partitionBucketCount, int lakeSplitBucket, boolean deletionVectors)
             throws Exception {
         TablePath tablePath = TablePath.of("db", "pk_table");
         TableDescriptor descriptor =
@@ -87,6 +98,9 @@ class LakeSplitGeneratorTest {
                                         .build())
                         .distributedBy(TABLE_LEVEL_BUCKET_COUNT, "a")
                         .partitionedBy("c")
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+                                deletionVectors)
                         .build();
         TableInfo tableInfo = TableInfo.of(tablePath, 1L, 1, descriptor, null, 1L, 1L);
 
@@ -100,6 +114,13 @@ class LakeSplitGeneratorTest {
                             TablePath ignored) {
                         return CompletableFuture.completedFuture(
                                 new LakeSnapshot(1L, new HashMap<>()));
+                    }
+
+                    @Override
+                    public CompletableFuture<DeletionVectors> getDeletionVectors(
+                            TablePath ignored, TableBucket bucket, @Nullable Long lakeSnapshotId) {
+                        return CompletableFuture.completedFuture(
+                                new DeletionVectors(1L, 0L, 0L, null, Collections.emptyMap()));
                     }
                 };
         OffsetsInitializer.BucketOffsetsRetriever retriever = new ZeroOffsetsRetriever();
@@ -120,7 +141,8 @@ class LakeSplitGeneratorTest {
                 retriever,
                 OffsetsInitializer.latest(),
                 partitionBucketCount,
-                () -> Collections.singleton(partitionInfo));
+                () -> Collections.singleton(partitionInfo),
+                false);
     }
 
     private static class ZeroOffsetsRetriever implements OffsetsInitializer.BucketOffsetsRetriever {
@@ -157,10 +179,11 @@ class LakeSplitGeneratorTest {
         }
     }
 
-    @Test
-    void testPrimaryKeyOutOfRangeLakeBucketFailsLoud() throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testPrimaryKeyOutOfRangeLakeBucketFailsLoud(boolean deletionVectors) throws Exception {
         // lake split lands in bucket 5, which is outside [0, 2)
-        LakeSplitGenerator generator = createGenerator(2, 5);
+        LakeSplitGenerator generator = createGenerator(2, 5, deletionVectors);
         assertThatThrownBy(generator::generateHybridLakeFlussSplits)
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("outside the enumerated range")
@@ -171,7 +194,7 @@ class LakeSplitGeneratorTest {
     void testPrimaryKeyInRangeLakeBucketSucceeds() throws Exception {
         // lake split lands in bucket 1, which is within [0, 4)
         int partitionBucketCount = 4;
-        LakeSplitGenerator generator = createGenerator(partitionBucketCount, 1);
+        LakeSplitGenerator generator = createGenerator(partitionBucketCount, 1, false);
 
         // no out-of-range bucket: generation succeeds and produces one hybrid lake+log split per
         // bucket of the partition's enumerated range [0, partitionBucketCount)
@@ -242,7 +265,8 @@ class LakeSplitGeneratorTest {
                         retriever,
                         OffsetsInitializer.latest(),
                         2,
-                        () -> Collections.singleton(partition));
+                        () -> Collections.singleton(partition),
+                        false);
 
         List<SourceSplitBase> splits = generator.generateHybridLakeFlussSplits();
 
@@ -358,28 +382,85 @@ class LakeSplitGeneratorTest {
         }
     }
 
+    @Test
+    void testDeletionVectorAwareSplits() throws Exception {
+        List<LakeSplit> lakeSplits =
+                Arrays.asList(
+                        lakeSplit(ACTIVE.getPartitionName(), "file-1"),
+                        lakeSplit("20240101", "file-2"));
+        List<Long> plannedSnapshots = new ArrayList<>();
+        LakeSource<LakeSplit> lakeSource =
+                new TestingLakeSource() {
+                    @Override
+                    public Planner<LakeSplit> createPlanner(PlannerContext context) {
+                        plannedSnapshots.add(context.snapshotId());
+                        return () -> lakeSplits;
+                    }
+                };
+        byte[] deletionVector = {1};
+        TestAdminAdapter admin =
+                new TestAdminAdapter() {
+                    @Override
+                    public CompletableFuture<LakeSnapshot> getReadableLakeSnapshot(
+                            TablePath ignored) {
+                        return CompletableFuture.completedFuture(
+                                new LakeSnapshot(1L, Collections.emptyMap()));
+                    }
+
+                    @Override
+                    public CompletableFuture<DeletionVectors> getDeletionVectors(
+                            TablePath ignored, TableBucket bucket, @Nullable Long lakeSnapshotId) {
+                        // the leader of bucket 1 is already on the next snapshot
+                        return CompletableFuture.completedFuture(
+                                new DeletionVectors(
+                                        bucket.getBucket() == 0 ? 1L : 2L,
+                                        10L,
+                                        bucket.getBucket() == 0 ? 20L : 10L,
+                                        null,
+                                        Collections.singletonMap("file-1", deletionVector)));
+                    }
+                };
+
+        List<SourceSplitBase> splits =
+                new LakeSplitGenerator(
+                                tableInfo(true, true),
+                                admin,
+                                lakeSource,
+                                new ZeroOffsetsRetriever(),
+                                OffsetsInitializer.latest(),
+                                2,
+                                () -> Collections.singleton(ACTIVE),
+                                false)
+                        .generateHybridLakeFlussSplits();
+
+        assertThat(plannedSnapshots).containsExactly(1L, 2L);
+        // the partition that is only in the lake has no leader to ask for deletion vectors
+        assertThat(splits)
+                .extracting(SourceSplitBase::getPartitionName)
+                .containsExactly("20240101", ACTIVE.getPartitionName(), ACTIVE.getPartitionName());
+        assertThat(((LakeSnapshotSplit) splits.get(0)).getLakeSplit()).isSameAs(lakeSplits.get(1));
+        DeletionVectorAwareLakeSplit lakeSplit =
+                (DeletionVectorAwareLakeSplit)
+                        ((DeletionVectorAwareSourceSplit) splits.get(1)).getSplit();
+        assertThat(lakeSplit.getLakeSplit()).isSameAs(lakeSplits.get(0));
+        assertThat(lakeSplit.getDeletionVectors()).containsOnly(entry("file-1", deletionVector));
+        DeletionVectorAwareLogSplit logSplit =
+                (DeletionVectorAwareLogSplit)
+                        ((DeletionVectorAwareSourceSplit) splits.get(2)).getSplit();
+        assertThat(logSplit.getTableBucket())
+                .isEqualTo(new TableBucket(TABLE_ID, ACTIVE.getPartitionId(), 0));
+        assertThat(logSplit.getStartOffset()).isEqualTo(10L);
+        assertThat(logSplit.getEndOffset()).isEqualTo(20L);
+    }
+
+    private static LakeSplit lakeSplit(String partitionName, String fileName) {
+        return new TestingLakeSplit(
+                0, Collections.singletonList(partitionName), Collections.singletonList(fileName));
+    }
+
     private List<SourceSplitBase> generateSplits(
             boolean primaryKey, List<PartitionInfo> lakePartitions, Map<TableBucket, Long> offsets)
             throws Exception {
-        TablePath tablePath = TablePath.of("db", "historical");
-        Schema.Builder schemaBuilder =
-                Schema.newBuilder().column("id", DataTypes.INT()).column("dt", DataTypes.STRING());
-        if (primaryKey) {
-            schemaBuilder.primaryKey("id", "dt");
-        }
-        TableInfo tableInfo =
-                TableInfo.of(
-                        tablePath,
-                        TABLE_ID,
-                        0,
-                        TableDescriptor.builder()
-                                .schema(schemaBuilder.build())
-                                .distributedBy(2, "id")
-                                .partitionedBy("dt")
-                                .build(),
-                        null,
-                        0,
-                        0);
         TestAdminAdapter admin =
                 new TestAdminAdapter() {
                     @Override
@@ -390,14 +471,38 @@ class LakeSplitGeneratorTest {
                 };
         LakeSplitGenerator generator =
                 new LakeSplitGenerator(
-                        tableInfo,
+                        tableInfo(primaryKey, false),
                         admin,
                         new TestingLakeSource(2, lakePartitions),
                         new ZeroOffsetsRetriever(),
                         new NoStoppingOffsetsInitializer(),
                         2,
-                        () -> new HashSet<>(Arrays.asList(ACTIVE, HISTORICAL)));
+                        () -> new HashSet<>(Arrays.asList(ACTIVE, HISTORICAL)),
+                        true);
         return generator.generateHybridLakeFlussSplits();
+    }
+
+    private static TableInfo tableInfo(boolean primaryKey, boolean deletionVectors) {
+        Schema.Builder schemaBuilder =
+                Schema.newBuilder().column("id", DataTypes.INT()).column("dt", DataTypes.STRING());
+        if (primaryKey) {
+            schemaBuilder.primaryKey("id", "dt");
+        }
+        return TableInfo.of(
+                TablePath.of("db", "partitioned"),
+                TABLE_ID,
+                0,
+                TableDescriptor.builder()
+                        .schema(schemaBuilder.build())
+                        .distributedBy(2, "id")
+                        .partitionedBy("dt")
+                        .property(
+                                ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED,
+                                deletionVectors)
+                        .build(),
+                null,
+                0,
+                0);
     }
 
     private static PartitionInfo partition(long id, String value) {

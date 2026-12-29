@@ -17,6 +17,8 @@
 
 package org.apache.fluss.lake.source;
 
+import javax.annotation.Nullable;
+
 import java.util.List;
 
 /** A testing implementation of {@link LakeSplit}. */
@@ -24,10 +26,16 @@ public class TestingLakeSplit implements LakeSplit {
 
     private final int bucket;
     private final List<String> partition;
+    @Nullable private final List<String> fileNames;
 
     public TestingLakeSplit(int bucket, List<String> partition) {
+        this(bucket, partition, null);
+    }
+
+    public TestingLakeSplit(int bucket, List<String> partition, @Nullable List<String> fileNames) {
         this.bucket = bucket;
         this.partition = partition;
+        this.fileNames = fileNames;
     }
 
     @Override
@@ -43,5 +51,11 @@ public class TestingLakeSplit implements LakeSplit {
     @Override
     public List<String> partition() {
         return partition;
+    }
+
+    @Nullable
+    @Override
+    public List<String> fileNames() {
+        return fileNames;
     }
 }
