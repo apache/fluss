@@ -299,6 +299,17 @@ public class DeltaLakeCatalog implements LakeCatalog {
             Context context) {
         String path = DeltaConfig.tablePath(options, tablePath);
         Snapshot existing = TableManager.loadSnapshot(path).build(engine);
+        try {
+            // only checks that Kernel can write to the table, nothing is committed
+            existing.buildUpdateTableTransaction(DeltaConfig.ENGINE_INFO, Operation.MANUAL_UPDATE)
+                    .build(engine);
+        } catch (KernelException e) {
+            throw new TableAlreadyExistException(
+                    String.format(
+                            "Delta table %s already exists, but Delta Kernel can't write to it: %s",
+                            path, e.getMessage()),
+                    e);
+        }
         if (!DeltaSchemas.withoutComments(existing.getSchema()).equals(schema)
                 || !existing.getPartitionColumnNames().equals(tableDescriptor.getPartitionKeys())) {
             throw new TableAlreadyExistException(

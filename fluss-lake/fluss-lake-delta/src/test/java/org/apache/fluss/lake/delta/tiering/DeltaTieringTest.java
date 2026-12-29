@@ -519,6 +519,28 @@ class DeltaTieringTest {
         assertThat(TableManager.loadSnapshot(deltaPath).build(engine).getVersion()).isEqualTo(1L);
     }
 
+    @Test
+    void testCreateFlussTableRejectsUnwritableTable() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "create_unwritable");
+        createTable(tablePath, false);
+        // like ALTER TABLE ... ADD CONSTRAINT positive CHECK (a > 0) of Spark
+        commitMetadataChange(
+                DeltaConfig.tablePath(configuration, tablePath),
+                metadata ->
+                        ((ObjectNode) metadata.get("configuration"))
+                                .put("delta.constraints.positive", "a > 0"));
+
+        assertThatThrownBy(
+                        () ->
+                                new DeltaLakeCatalog(configuration)
+                                        .createTable(
+                                                tablePath,
+                                                logTableDescriptor(false),
+                                                creatingFlussTable()))
+                .isInstanceOf(TableAlreadyExistException.class)
+                .hasMessageContaining("checkConstraints");
+    }
+
     private long commit(
             TablePath tablePath,
             TableInfo tableInfo,
