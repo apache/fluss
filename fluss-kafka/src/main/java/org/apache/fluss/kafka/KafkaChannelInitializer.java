@@ -70,12 +70,12 @@ public class KafkaChannelInitializer extends NettyChannelInitializer {
         addIdleStateHandler(ch);
         ch.pipeline().addLast(prepender);
         addFrameDecoder(ch, maxRequestSize, 4, false);
+        RequestChannel initialWorker =
+                requestChannels[MathUtils.murmurHash(ch.id().hashCode()) % requestChannels.length];
         ch.pipeline()
                 .addLast(
                         new KafkaCommandDecoder(
-                                requestChannels[
-                                        MathUtils.murmurHash(ch.id().hashCode())
-                                                % requestChannels.length],
+                                initialWorker.newConnection(ch),
                                 listenerName,
                                 authenticatorSupplier,
                                 requestMetrics));

@@ -82,20 +82,13 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     private volatile boolean initialized = false;
 
     public NettyServerHandler(
-            RequestChannel requestChannel,
+            RequestChannel.Connection connection,
             ApiManager apiManager,
             String listenerName,
             boolean isInternal,
             RequestsMetrics requestsMetrics,
             ServerAuthenticator authenticator) {
-        this.connection =
-                requestChannel.newConnection(
-                        () -> {
-                            ChannelHandlerContext context = ctx;
-                            if (context != null) {
-                                context.executor().execute(this::reconcileAutoRead);
-                            }
-                        });
+        this.connection = connection;
         this.apiManager = apiManager;
         this.listenerName = listenerName;
         this.isInternal = isInternal;
@@ -118,12 +111,6 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
         if (!closed) {
             closed = true;
             connection.close();
-        }
-    }
-
-    private void reconcileAutoRead() {
-        if (!closed && connection.canResumeReads() && ctx.channel().isActive()) {
-            ctx.channel().config().setAutoRead(true);
         }
     }
 
@@ -181,22 +168,12 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
 
             boolean authenticationFrame = isAuthenticationFrame(apiKey);
             if (!authenticationFrame) {
-                RequestChannel.EnqueueResult result = connection.enqueue(request);
-                if (result == RequestChannel.EnqueueResult.CLOSED) {
+                if (!connection.enqueue(request)) {
                     close();
                     return;
                 }
-                // Most request types are parsed entirely into objects at this point. For those we
-                // can
-                // release the underlying buffer.
-                // However, some (like produce) retain a reference to the buffer. For those requests
-                // we
-                // cannot release the buffer early, but only when request processing is done.
+                // The worker needs the input buffer until it finishes a lazily parsed request.
                 needRelease = !requestMessage.isLazilyParsed();
-                if (result == RequestChannel.EnqueueResult.ACCEPTED_AND_PAUSE
-                        && ctx.channel().config().isAutoRead()) {
-                    ctx.channel().config().setAutoRead(false);
-                }
             }
             future.whenCompleteAsync((r, t) -> sendResponse(ctx, request), ctx.executor());
             if (authenticationFrame) {

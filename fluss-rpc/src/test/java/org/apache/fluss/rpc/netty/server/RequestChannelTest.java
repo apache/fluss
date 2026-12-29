@@ -18,7 +18,15 @@
 package org.apache.fluss.rpc.netty.server;
 
 import org.apache.fluss.rpc.protocol.RequestType;
+import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelConfig;
+import org.apache.fluss.shaded.netty4.io.netty.channel.DefaultChannelConfig;
+import org.apache.fluss.shaded.netty4.io.netty.channel.DefaultEventLoopGroup;
+import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
+import org.apache.fluss.shaded.netty4.io.netty.channel.local.LocalAddress;
+import org.apache.fluss.shaded.netty4.io.netty.channel.local.LocalServerChannel;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -33,24 +41,37 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.FutureTask;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicIntegerArray;
 
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class RequestChannelTest {
+
+    private final List<EmbeddedChannel> channels = new ArrayList<>();
+
+    private EmbeddedChannel newChannel() {
+        EmbeddedChannel channel = new EmbeddedChannel();
+        channels.add(channel);
+        return channel;
+    }
+
+    @AfterEach
+    void closeChannels() {
+        channels.forEach(EmbeddedChannel::finishAndReleaseAll);
+    }
+
     @Test
     void testDequeueDuringPauseRegistration() throws Exception {
         RequestChannel worker = RequestChannel.forGroup(1, 2, 5).workers[0];
         RpcRequest first = new TestRequest();
-        submit(worker.newConnection(() -> {}), first);
-        AtomicInteger resumes = new AtomicInteger();
-        RequestChannel.Connection connection = worker.newConnection(resumes::incrementAndGet);
-        FutureTask<RequestChannel.EnqueueResult> enqueue =
-                new FutureTask<>(() -> connection.enqueue(new TestRequest()));
+        submit(worker.newConnection(newChannel()), first);
+        EmbeddedChannel channel = newChannel();
+        RequestChannel.Connection connection = worker.newConnection(channel);
+        FutureTask<Boolean> enqueue = new FutureTask<>(() -> connection.enqueue(new TestRequest()));
         FutureTask<RpcRequest> claim = new FutureTask<>(() -> worker.pollRequest(0));
         Thread enqueueThread = new Thread(enqueue);
         Thread claimThread = new Thread(claim);
@@ -70,8 +91,7 @@ class RequestChannelTest {
             } finally {
                 worker.group.pauseLock.unlock();
             }
-            assertThat(enqueue.get(5, TimeUnit.SECONDS))
-                    .isEqualTo(RequestChannel.EnqueueResult.ACCEPTED);
+            assertThat(enqueue.get(5, TimeUnit.SECONDS)).isTrue();
             assertThat(claim.get(5, TimeUnit.SECONDS)).isSameAs(first);
         } finally {
             enqueueThread.interrupt();
@@ -79,23 +99,22 @@ class RequestChannelTest {
             enqueueThread.join();
             claimThread.join();
         }
-        assertThat(connection.canResumeReads()).isTrue();
-        assertThat(resumes.get()).isZero();
+        assertThat(channel.config().isAutoRead()).isTrue();
+        assertThat(channel.hasPendingTasks()).isFalse();
         worker.requestFinished();
     }
 
     @Test
     void testRefillBeforeResumeStillWakesOldestPausedConnection() throws Exception {
         RequestChannel worker = RequestChannel.forGroup(1, 2, 10).workers[0];
-        AtomicInteger resumes = new AtomicInteger();
-        RequestChannel.Connection active = worker.newConnection(() -> {});
+        RequestChannel.Connection active = worker.newConnection(newChannel());
         submit(active, new TestRequest());
-        List<RequestChannel.Connection> paused = new ArrayList<>();
+        List<EmbeddedChannel> paused = new ArrayList<>();
         for (int index = 0; index < 3; index++) {
-            RequestChannel.Connection older = worker.newConnection(resumes::incrementAndGet);
-            paused.add(older);
-            assertThat(older.enqueue(new TestRequest()))
-                    .isEqualTo(RequestChannel.EnqueueResult.ACCEPTED_AND_PAUSE);
+            EmbeddedChannel channel = newChannel();
+            paused.add(channel);
+            submit(worker.newConnection(channel), new TestRequest());
+            assertThat(channel.config().isAutoRead()).isFalse();
         }
         while (worker.group.requestsCount() > 2) {
             assertThat(worker.pollRequest(0)).isNotNull();
@@ -122,21 +141,104 @@ class RequestChannelTest {
                 claimThread.join();
             }
             assertThat(worker.group.requestsCount()).isEqualTo(2);
-            assertThat(resumes.get()).isEqualTo(index + 1);
-            assertThat(paused.get(index).canResumeReads()).isTrue();
+            for (int i = 0; i < paused.size(); i++) {
+                EmbeddedChannel channel = paused.get(i);
+                channel.runPendingTasks();
+                assertThat(channel.config().isAutoRead()).isEqualTo(i <= index);
+            }
             worker.requestFinished();
         }
     }
 
     @Test
+    void testResumeOnOriginalChannelRechecksPauseAfterSteal() {
+        RequestChannel[] workers = RequestChannel.forGroup(2, 8, 1).workers;
+        RequestChannel owner = workers[0];
+        RequestChannel thief = workers[1];
+        submit(owner.newConnection(newChannel()), new TestRequest());
+        assertThat(owner.pollRequest(0)).isNotNull();
+
+        EmbeddedChannel channel = newChannel();
+        RequestChannel.Connection connection = owner.newConnection(channel);
+        RpcRequest first = new TestRequest();
+        RpcRequest second = new TestRequest();
+        submit(connection, first);
+        assertThat(channel.config().isAutoRead()).isFalse();
+        assertThat(thief.pollRequest(0)).isSameAs(first);
+        assertThat(channel.hasPendingTasks()).isTrue();
+        assertThat(channel.config().isAutoRead()).isFalse();
+
+        // A second frame from the same socket read arrives before the resume task runs.
+        submit(connection, second);
+        channel.runPendingTasks();
+        assertThat(channel.config().isAutoRead()).isFalse();
+
+        thief.requestFinished();
+        assertThat(thief.pollRequest(0)).isSameAs(second);
+        channel.runPendingTasks();
+        assertThat(channel.config().isAutoRead()).isTrue();
+        thief.requestFinished();
+        owner.requestFinished();
+    }
+
+    @Test
+    void testPauseFailureKeepsRequestWithWorker() throws Exception {
+        RequestChannel worker = new RequestChannel(1);
+        RuntimeException failure = new IllegalStateException("Cannot pause reads");
+        EmbeddedChannel channel =
+                new EmbeddedChannel(false, false) {
+                    private final ChannelConfig config =
+                            new DefaultChannelConfig(this) {
+                                @Override
+                                protected void autoReadCleared() {
+                                    throw failure;
+                                }
+                            };
+
+                    @Override
+                    public ChannelConfig config() {
+                        return config;
+                    }
+                };
+        channels.add(channel);
+        channel.register();
+        RpcRequest request = new TestRequest();
+
+        assertThat(worker.newConnection(channel).enqueue(request)).isTrue();
+        assertThatThrownBy(channel::checkException).isSameAs(failure);
+        assertThat(worker.pollRequest(0)).isSameAs(request);
+        worker.requestFinished();
+    }
+
+    @Test
+    void testPendingResumeSkipsClosedConnection() {
+        RequestChannel worker = RequestChannel.forGroup(1, 8, 1).workers[0];
+        EmbeddedChannel channel = newChannel();
+        RequestChannel.Connection connection = worker.newConnection(channel);
+        submit(connection, new TestRequest());
+        assertThat(channel.config().isAutoRead()).isFalse();
+        assertThat(worker.pollRequest(0)).isNotNull();
+        assertThat(channel.hasPendingTasks()).isTrue();
+
+        // Removing the handler closes the connection while the channel can still be active.
+        connection.close();
+        assertThat(connection.enqueue(new TestRequest())).isFalse();
+        channel.runPendingTasks();
+        assertThat(channel.isActive()).isTrue();
+        assertThat(channel.config().isAutoRead()).isFalse();
+        worker.requestFinished();
+    }
+
+    @Test
     void testConnectionOrderSurvivesShutdownDrain() {
         RequestChannel channel = new RequestChannel(10);
-        RequestChannel.Connection connection = channel.newConnection(() -> {});
+        RequestChannel.Connection connection = channel.newConnection(newChannel());
         RpcRequest first = new TestRequest();
         RpcRequest second = new TestRequest();
         submit(connection, first);
         submit(connection, second);
         channel.group.close();
+        assertThat(connection.enqueue(new TestRequest())).isFalse();
 
         assertThat(channel.pollRequest(0)).isSameAs(first);
         channel.requestFinished();
@@ -150,8 +252,8 @@ class RequestChannelTest {
         RequestChannel.ChannelGroup group = RequestChannel.forGroup(2, 16, 5);
         RequestChannel firstWorker = group.workers[0];
         RequestChannel secondWorker = group.workers[1];
-        RequestChannel.Connection busy = firstWorker.newConnection(() -> {});
-        RequestChannel.Connection transferable = firstWorker.newConnection(() -> {});
+        RequestChannel.Connection busy = firstWorker.newConnection(newChannel());
+        RequestChannel.Connection transferable = firstWorker.newConnection(newChannel());
         RpcRequest first = new TestRequest();
         RpcRequest second = new TestRequest();
         RpcRequest third = new TestRequest();
@@ -191,11 +293,11 @@ class RequestChannelTest {
         RpcRequest oldestEligible = new TestRequest();
         RpcRequest newer = new TestRequest();
 
-        submit(busy.newConnection(() -> {}), running);
+        submit(busy.newConnection(newChannel()), running);
         assertThat(busy.pollRequest(0)).isSameAs(running);
-        submit(donor.newConnection(() -> {}), reserved);
-        submit(donor.newConnection(() -> {}), oldestEligible);
-        submit(busy.newConnection(() -> {}), newer);
+        submit(donor.newConnection(newChannel()), reserved);
+        submit(donor.newConnection(newChannel()), oldestEligible);
+        submit(busy.newConnection(newChannel()), newer);
 
         assertThat(idle.pollRequest(0)).isSameAs(oldestEligible);
         idle.requestFinished();
@@ -211,8 +313,8 @@ class RequestChannelTest {
         RequestChannel[] workers = RequestChannel.forGroup(2, 16, 3).workers;
         RequestChannel busyWorker = workers[0];
         RequestChannel waitingWorker = workers[1];
-        RequestChannel.Connection busy = busyWorker.newConnection(() -> {});
-        RequestChannel.Connection next = busyWorker.newConnection(() -> {});
+        RequestChannel.Connection busy = busyWorker.newConnection(newChannel());
+        RequestChannel.Connection next = busyWorker.newConnection(newChannel());
         RpcRequest first = new TestRequest();
         RpcRequest second = new TestRequest();
         submit(busy, first);
@@ -244,7 +346,7 @@ class RequestChannelTest {
         RpcRequest running = new TestRequest();
         RpcRequest shared = new TestRequest();
         RpcRequest local = new TestRequest();
-        submit(donor.newConnection(() -> {}), running);
+        submit(donor.newConnection(newChannel()), running);
         assertThat(donor.pollRequest(0)).isSameAs(running);
         FutureTask<RpcRequest> first = new FutureTask<>(() -> thief.pollRequest(30_000));
         FutureTask<RpcRequest> second = new FutureTask<>(() -> idle.pollRequest(30_000));
@@ -262,8 +364,8 @@ class RequestChannelTest {
             // Make local work available before the thief can act on the steal wakeup.
             thief.lock.lock();
             try {
-                submit(donor.newConnection(() -> {}), shared);
-                submit(thief.newConnection(() -> {}), local);
+                submit(donor.newConnection(newChannel()), shared);
+                submit(thief.newConnection(newChannel()), local);
             } finally {
                 thief.lock.unlock();
             }
@@ -283,18 +385,22 @@ class RequestChannelTest {
     @ValueSource(ints = {1, 4})
     void testOneWakeupPerDequeueUntilDrain(int capacity) {
         RequestChannel worker = RequestChannel.forGroup(1, capacity, 5).workers[0];
-        AtomicInteger resumes = new AtomicInteger();
         int requests = 10;
+        List<EmbeddedChannel> paused = new ArrayList<>();
         for (int index = 0; index < requests; index++) {
-            submit(worker.newConnection(resumes::incrementAndGet), new TestRequest());
+            EmbeddedChannel channel = newChannel();
+            submit(worker.newConnection(channel), new TestRequest());
+            if (!channel.config().isAutoRead()) {
+                paused.add(channel);
+            }
         }
+        assertThat(paused).hasSize(requests - capacity + 1);
         for (int remaining = requests - 1; remaining >= 0; remaining--) {
             assertThat(worker.pollRequest(0)).isNotNull();
-            assertThat(resumes.get())
-                    .isEqualTo(
-                            remaining == 0
-                                    ? requests - capacity + 1
-                                    : Math.max(0, capacity - remaining));
+            paused.forEach(EmbeddedChannel::runPendingTasks);
+            long resumed = paused.stream().filter(ch -> ch.config().isAutoRead()).count();
+            assertThat(resumed)
+                    .isEqualTo(remaining == 0 ? paused.size() : Math.max(0, capacity - remaining));
             worker.requestFinished();
         }
     }
@@ -319,25 +425,31 @@ class RequestChannelTest {
                     }
                 };
         List<Future<?>> readers = new ArrayList<>();
+        // EmbeddedEventLoop's task queue is not safe for concurrent submissions by workers.
+        DefaultEventLoopGroup loops = new DefaultEventLoopGroup(4);
         try {
             for (int i = 0; i < producers; i++) {
                 int id = i;
-                Semaphore resume = new Semaphore(0);
-                RequestChannel.Connection connection = home.newConnection(resume::release);
-                submit(connection, new SequencedRequest(id, 0));
+                Channel channel = new LocalServerChannel();
+                loops.register(channel).sync();
+                channel.bind(LocalAddress.ANY).sync();
+                RequestChannel.Connection connection = home.newConnection(channel);
+                enqueueOnEventLoop(channel, connection, new SequencedRequest(id, 0));
                 submitTask(
                         pool,
                         drained,
                         () -> {
                             assertThat(stolen.await(5, TimeUnit.SECONDS)).isTrue();
                             for (int sequence = 1; sequence < requests; sequence++) {
-                                while (!connection.canResumeReads()) {
-                                    assertThat(resume.tryAcquire(5, TimeUnit.SECONDS)).isTrue();
-                                }
-                                assertThat(connection.enqueue(new SequencedRequest(id, sequence)))
-                                        .isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
+                                waitUntil(
+                                        channel.config()::isAutoRead,
+                                        Duration.ofSeconds(5),
+                                        "Reads did not resume");
+                                enqueueOnEventLoop(
+                                        channel, connection, new SequencedRequest(id, sequence));
                             }
                             connection.close();
+                            channel.close().sync();
                             assertThat(connection.canResumeReads()).isFalse();
                             finishRequestOrWriter.run();
                             return null;
@@ -380,7 +492,14 @@ class RequestChannelTest {
             }
         } finally {
             pool.shutdownNow();
+            loops.shutdownGracefully(0, 5, TimeUnit.SECONDS).sync();
         }
+    }
+
+    private static void enqueueOnEventLoop(
+            Channel channel, RequestChannel.Connection connection, RpcRequest request)
+            throws Exception {
+        channel.eventLoop().submit(() -> submit(connection, request)).get(5, TimeUnit.SECONDS);
     }
 
     private static Future<?> submitTask(
@@ -397,7 +516,7 @@ class RequestChannelTest {
     }
 
     private static void submit(RequestChannel.Connection connection, RpcRequest request) {
-        assertThat(connection.enqueue(request)).isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
+        assertThat(connection.enqueue(request)).isTrue();
     }
 
     private static final class SequencedRequest extends TestRequest {

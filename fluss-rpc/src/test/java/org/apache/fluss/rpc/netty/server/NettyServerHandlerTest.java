@@ -84,8 +84,6 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
@@ -112,9 +110,6 @@ import static org.mockito.Mockito.when;
 
 /** Test for {@link NettyServerHandler}. */
 final class NettyServerHandlerTest {
-
-    private static final InetSocketAddress REMOTE_ADDRESS =
-            new InetSocketAddress("127.0.0.1", 9092);
 
     private NettyServerHandler serverHandler;
     private TestingRequestChannel requestChannel;
@@ -153,8 +148,8 @@ final class NettyServerHandlerTest {
     @Test
     void testInactiveLazyRequestIsRejectedBeforeQueuing() throws Exception {
         RequestChannel channel = new RequestChannel(100);
-        NettyServerHandler handler = newServerHandler(channel);
-        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        EmbeddedChannel embeddedChannel = new TestingFlussChannel(channel);
+        NettyServerHandler handler = embeddedChannel.pipeline().get(NettyServerHandler.class);
         ByteBuf requestBuffer = encodeProduceLogRequest();
 
         try {
@@ -172,8 +167,8 @@ final class NettyServerHandlerTest {
     @Test
     void testActiveLazyRequestRetainsBufferUntilProcessed() throws Exception {
         TestingRequestChannel channel = new TestingRequestChannel(100);
-        NettyServerHandler handler = newServerHandler(channel);
-        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        EmbeddedChannel embeddedChannel = new TestingFlussChannel(channel);
+        NettyServerHandler handler = embeddedChannel.pipeline().get(NettyServerHandler.class);
         ByteBuf requestBuffer = encodeProduceLogRequest();
 
         try {
@@ -200,8 +195,8 @@ final class NettyServerHandlerTest {
         AtomicReference<Boolean> validBeforeRelease = new AtomicReference<>();
         AtomicReference<Throwable> appendFailure = new AtomicReference<>();
         RequestChannel channel = new RequestChannel(100);
-        NettyServerHandler handler = newServerHandler(channel);
-        TestEmbeddedChannel embeddedChannel = new TestEmbeddedChannel(handler);
+        EmbeddedChannel embeddedChannel = new TestingFlussChannel(channel);
+        NettyServerHandler handler = embeddedChannel.pipeline().get(NettyServerHandler.class);
         ChannelHandlerContext context = embeddedChannel.pipeline().context(handler);
         ByteBuf requestBuffer = encodeProduceLogRequest();
 
@@ -571,21 +566,11 @@ final class NettyServerHandlerTest {
 
     private static HandlerFixture createTabletServerHandler(MetricGroup metricGroup) {
         TestingRequestChannel requestChannel = new TestingRequestChannel(100);
-        NettyServerHandler handler =
-                new NettyServerHandler(
-                        requestChannel,
-                        new ApiManager(ServerType.TABLET_SERVER),
-                        "FLUSS",
-                        true,
-                        RequestsMetrics.createTabletServerRequestMetrics(metricGroup),
-                        new PlainTextAuthenticationPlugin.PlainTextServerAuthenticator());
         EmbeddedChannel channel =
-                new EmbeddedChannel(handler) {
-                    @Override
-                    public SocketAddress remoteAddress() {
-                        return REMOTE_ADDRESS;
-                    }
-                };
+                new TestingFlussChannel(
+                        requestChannel,
+                        true,
+                        RequestsMetrics.createTabletServerRequestMetrics(metricGroup));
         return new HandlerFixture(channel, requestChannel);
     }
 
@@ -805,8 +790,8 @@ final class NettyServerHandlerTest {
     @ValueSource(booleans = {true, false})
     void testReadsResumeOnlyAfterBothThresholdsClear(boolean groupFirst) {
         RequestChannel worker = RequestChannel.forGroup(1, groupFirst ? 3 : 2, 2).workers[0];
-        TestEmbeddedChannel target = new TestEmbeddedChannel(newServerHandler(worker));
-        TestEmbeddedChannel other = new TestEmbeddedChannel(newServerHandler(worker));
+        EmbeddedChannel target = new TestingFlussChannel(worker);
+        EmbeddedChannel other = new TestingFlussChannel(worker);
         try {
             if (groupFirst) {
                 other.writeInbound(apiVersionsFrame(0));
@@ -834,7 +819,7 @@ final class NettyServerHandlerTest {
     void testShutdownRejectsLazyRequest() throws Exception {
         RequestChannel worker = new RequestChannel(1);
         worker.group.close();
-        TestEmbeddedChannel channel = new TestEmbeddedChannel(newServerHandler(worker));
+        EmbeddedChannel channel = new TestingFlussChannel(worker);
         ByteBuf frame = encodeProduceLogRequest();
         try {
             channel.writeInbound(frame);
@@ -849,7 +834,7 @@ final class NettyServerHandlerTest {
     @Test
     void testFramingFailureLeavesQueuedLazyRequestWithWorker() throws Exception {
         RequestChannel worker = new RequestChannel(1);
-        TestEmbeddedChannel channel = new TestEmbeddedChannel(newServerHandler(worker));
+        EmbeddedChannel channel = new TestingFlussChannel(worker);
         ByteBuf frame = encodeProduceLogRequest();
         try {
             channel.writeInbound(apiVersionsFrame(1), frame);
@@ -885,17 +870,6 @@ final class NettyServerHandlerTest {
                         .setClientSoftwareVersion("1"));
     }
 
-    private static NettyServerHandler newServerHandler(RequestChannel requestChannel) {
-        MetricGroup metricGroup = NOPMetricsGroup.newInstance();
-        return new NettyServerHandler(
-                requestChannel,
-                new ApiManager(ServerType.TABLET_SERVER),
-                "FLUSS",
-                true,
-                RequestsMetrics.createCoordinatorServerRequestMetrics(metricGroup),
-                new PlainTextAuthenticationPlugin.PlainTextServerAuthenticator());
-    }
-
     private static ByteBuf encodeProduceLogRequest() throws Exception {
         MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
         PbProduceLogReqForBucket bucketRequest =
@@ -923,15 +897,15 @@ final class NettyServerHandlerTest {
     private void initializeLegacyFixture() throws Exception {
         requestChannel = new TestingRequestChannel(100);
         MetricGroup metricGroup = NOPMetricsGroup.newInstance();
+        ctx = mockChannelHandlerContext();
         serverHandler =
                 new NettyServerHandler(
-                        requestChannel,
+                        requestChannel.newConnection(ctx.channel()),
                         new ApiManager(ServerType.TABLET_SERVER),
                         "FLUSS",
                         true,
                         RequestsMetrics.createCoordinatorServerRequestMetrics(metricGroup),
                         new PlainTextAuthenticationPlugin.PlainTextServerAuthenticator());
-        ctx = mockChannelHandlerContext();
         serverHandler.channelActive(ctx);
     }
 
@@ -967,26 +941,6 @@ final class NettyServerHandlerTest {
             throw new AssertionError("Interrupted while waiting for " + operation, e);
         } catch (Exception e) {
             throw new AssertionError("Failed while waiting for " + operation, e);
-        }
-    }
-
-    private static final class TestEmbeddedChannel extends EmbeddedChannel {
-
-        private static final InetSocketAddress REMOTE_ADDRESS =
-                new InetSocketAddress("127.0.0.1", 8080);
-
-        private TestEmbeddedChannel(NettyServerHandler serverHandler) {
-            super(serverHandler);
-        }
-
-        @Override
-        protected SocketAddress remoteAddress0() {
-            return REMOTE_ADDRESS;
-        }
-
-        @Override
-        protected SocketAddress localAddress0() {
-            return new InetSocketAddress("127.0.0.1", 18080);
         }
     }
 

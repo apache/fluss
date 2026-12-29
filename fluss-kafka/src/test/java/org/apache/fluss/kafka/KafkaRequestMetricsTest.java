@@ -256,8 +256,7 @@ class KafkaRequestMetricsTest {
         private final RequestsMetrics requestMetrics = createRequestMetrics();
         private final RequestChannel requests = new RequestChannel(100);
         private final EmbeddedChannel channel =
-                new EmbeddedChannel(
-                        new KafkaCommandDecoder(requests, "KAFKA", null, requestMetrics));
+                new TestingKafkaChannel(requests, "KAFKA", requestMetrics);
 
         private KafkaRequest receive(AbstractRequest request) {
             RequestHeader header =

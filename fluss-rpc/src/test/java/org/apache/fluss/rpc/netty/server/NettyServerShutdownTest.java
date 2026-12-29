@@ -29,6 +29,7 @@ import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandler;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInitializer;
+import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 
 import org.junit.jupiter.api.Test;
 
@@ -66,13 +67,15 @@ class NettyServerShutdownTest {
         TestingRequest first = new TestingRequest();
         TestingRequest second = new TestingRequest();
         TestingRequest follower = new TestingRequest();
+        EmbeddedChannel firstChannel = new EmbeddedChannel();
+        EmbeddedChannel secondChannel = new EmbeddedChannel();
         try {
             server.start();
             assertThat(channels).hasSize(2);
             RequestChannel firstGroup = channels.get(0)[0];
             RequestChannel secondGroup = channels.get(1)[0];
-            RequestChannel.Connection firstConnection = firstGroup.newConnection(() -> {});
-            RequestChannel.Connection secondConnection = secondGroup.newConnection(() -> {});
+            RequestChannel.Connection firstConnection = firstGroup.newConnection(firstChannel);
+            RequestChannel.Connection secondConnection = secondGroup.newConnection(secondChannel);
             firstConnection.enqueue(first);
             firstConnection.enqueue(follower);
             secondConnection.enqueue(second);
@@ -100,6 +103,8 @@ class NettyServerShutdownTest {
             server.closeAsync().get(10, TimeUnit.SECONDS);
             assertThat(handler.closeCalls).hasValue(1);
         } finally {
+            firstChannel.finishAndReleaseAll();
+            secondChannel.finishAndReleaseAll();
             first.release.complete(null);
             second.release.complete(null);
             follower.release.complete(null);

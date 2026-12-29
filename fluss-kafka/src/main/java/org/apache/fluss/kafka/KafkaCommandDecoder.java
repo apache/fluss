@@ -80,19 +80,12 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
 
     /** Creates a decoder with listener metrics and optional SASL authentication. */
     public KafkaCommandDecoder(
-            RequestChannel requestChannel,
+            RequestChannel.Connection connection,
             String listenerName,
             @Nullable Supplier<ServerAuthenticator> authenticatorSupplier,
             RequestsMetrics requestMetrics) {
         super(false);
-        this.connection =
-                requestChannel.newConnection(
-                        () -> {
-                            ChannelHandlerContext context = ctx;
-                            if (context != null) {
-                                context.executor().execute(this::reconcileAutoRead);
-                            }
-                        });
+        this.connection = connection;
         this.listenerName = listenerName;
         this.requestMetrics = requestMetrics;
         this.saslConnection =
@@ -115,12 +108,6 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
         if (!closed) {
             closed = true;
             connection.close();
-        }
-    }
-
-    private void reconcileAutoRead() {
-        if (!closed && connection.canResumeReads() && ctx.channel().isActive()) {
-            ctx.channel().config().setAutoRead(true);
         }
     }
 
@@ -153,17 +140,12 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
                     parseRequest(
                             ctx, future, buffer, listenerName, saslConnection, header, nioBuffer);
             request.setMetrics(resolveMetrics(request.apiKey()));
-            RequestChannel.EnqueueResult result = connection.enqueue(request);
-            if (result == RequestChannel.EnqueueResult.CLOSED) {
+            enqueued = connection.enqueue(request);
+            if (!enqueued) {
                 request.cancel();
                 request.releaseBuffer();
                 close();
                 return;
-            }
-            enqueued = true;
-            if (result == RequestChannel.EnqueueResult.ACCEPTED_AND_PAUSE
-                    && ctx.channel().config().isAutoRead()) {
-                ctx.channel().config().setAutoRead(false);
             }
             inflightResponses.addLast(request);
             future.whenCompleteAsync((r, t) -> sendResponse(ctx), ctx.executor());

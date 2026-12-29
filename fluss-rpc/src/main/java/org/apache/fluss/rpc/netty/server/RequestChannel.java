@@ -19,6 +19,7 @@ package org.apache.fluss.rpc.netty.server;
 
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 
 import javax.annotation.concurrent.ThreadSafe;
 
@@ -41,7 +42,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
  *
  * <p>Workers share a {@link ChannelGroup} for backpressure. Each worker locks its own ready queue,
  * running connection and owned FIFOs. Steals take both locks in worker index order. The group pause
- * lock and resume callbacks are used only outside worker locks.
+ * lock and changes to auto-read are handled outside worker locks.
  *
  * <ul>
  *   <li>Each TCP {@link Connection} has its own FIFO and at most one synchronous request in flight
@@ -156,10 +157,10 @@ public class RequestChannel {
         return queued;
     }
 
-    /** Creates a FIFO whose resume callback schedules a read check on the EventLoop. */
+    /** Creates a request FIFO bound to the channel for the lifetime of the connection. */
     @Internal
-    public Connection newConnection(Runnable onResume) {
-        return new Connection(this, onResume);
+    public Connection newConnection(Channel channel) {
+        return new Connection(this, channel);
     }
 
     private boolean makeReady(Connection connection) {
@@ -290,30 +291,22 @@ public class RequestChannel {
         available.signal();
     }
 
-    /** Indicates whether the FIFO took ownership and whether socket reads should pause. */
-    @Internal
-    public enum EnqueueResult {
-        ACCEPTED,
-        ACCEPTED_AND_PAUSE,
-        CLOSED
-    }
-
     /** The FIFO and current worker assignment for one TCP connection. */
     @Internal
     public static final class Connection {
         private final ChannelGroup group;
         private final ArrayDeque<RpcRequest> pending = new ArrayDeque<>(1);
-        private final Runnable onResume;
+        private final Channel channel;
         private volatile RequestChannel owner;
         private volatile int pendingCount;
         private long readyOrder;
         private volatile boolean groupPaused;
         private volatile boolean closed;
 
-        Connection(RequestChannel owner, Runnable onResume) {
+        Connection(RequestChannel owner, Channel channel) {
             this.group = owner.group;
             this.owner = owner;
-            this.onResume = onResume;
+            this.channel = channel;
         }
 
         private RequestChannel lockOwner() {
@@ -327,15 +320,20 @@ public class RequestChannel {
             }
         }
 
-        /** Accepts a decoded request unless closed and reports backpressure to the EventLoop. */
-        public EnqueueResult enqueue(RpcRequest request) {
+        /**
+         * Enqueues a decoded request and pauses reads if needed. Must be called from the channel's
+         * EventLoop so that a queued resume cannot run before the pause.
+         *
+         * @return true if the queue took ownership, or false if the connection or group is closed
+         */
+        public boolean enqueue(RpcRequest request) {
             RequestChannel current = lockOwner();
             int localSize;
             int total;
             boolean wake;
             try {
                 if (closed || group.closed) {
-                    return EnqueueResult.CLOSED;
+                    return false;
                 }
                 pending.addLast(request);
                 localSize = pending.size();
@@ -352,13 +350,25 @@ public class RequestChannel {
             if (!groupPaused && total >= group.capacity) {
                 group.pauseIfFull(this);
             }
-            return localSize >= group.maxPendingPerConnection || groupPaused
-                    ? EnqueueResult.ACCEPTED_AND_PAUSE
-                    : EnqueueResult.ACCEPTED;
+            if (localSize >= group.maxPendingPerConnection || groupPaused) {
+                pauseReads();
+            }
+            return true;
+        }
+
+        private void pauseReads() {
+            try {
+                if (channel.config().isAutoRead()) {
+                    channel.config().setAutoRead(false);
+                }
+            } catch (RuntimeException failure) {
+                // Throwing here would let the caller release a buffer already owned by the worker.
+                channel.pipeline().fireExceptionCaught(failure);
+            }
         }
 
         /** Returns whether both the group and this FIFO permit socket reads. */
-        public boolean canResumeReads() {
+        boolean canResumeReads() {
             return !closed
                     && !group.closed
                     && !groupPaused
@@ -498,8 +508,16 @@ public class RequestChannel {
         }
 
         private void scheduleResume(Connection connection) {
+            Channel channel = connection.channel;
             try {
-                connection.onResume.run();
+                // A new frame may have triggered another pause before this task runs.
+                channel.eventLoop()
+                        .execute(
+                                () -> {
+                                    if (connection.canResumeReads() && channel.isActive()) {
+                                        channel.config().setAutoRead(true);
+                                    }
+                                });
             } catch (RejectedExecutionException ignored) {
                 connection.close();
             }

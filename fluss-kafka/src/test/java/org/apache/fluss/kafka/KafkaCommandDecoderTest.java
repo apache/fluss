@@ -17,15 +17,12 @@
 
 package org.apache.fluss.kafka;
 
-import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.kafka.mapping.KafkaTopicMapper;
 import org.apache.fluss.rpc.netty.server.FlussRequest;
-import org.apache.fluss.rpc.netty.server.NettyServerHandler;
 import org.apache.fluss.rpc.netty.server.RequestChannel;
-import org.apache.fluss.rpc.protocol.ApiManager;
+import org.apache.fluss.rpc.netty.server.TestingFlussChannel;
 import org.apache.fluss.rpc.protocol.MessageCodec;
-import org.apache.fluss.security.auth.PlainTextAuthenticationPlugin;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
@@ -49,8 +46,6 @@ import org.apache.kafka.common.requests.RequestUtils;
 import org.apache.kafka.common.requests.ResponseHeader;
 import org.junit.jupiter.api.Test;
 
-import java.net.InetSocketAddress;
-import java.net.SocketAddress;
 import java.nio.ByteBuffer;
 import java.util.Collections;
 
@@ -65,9 +60,7 @@ class KafkaCommandDecoderTest {
             throws Exception {
         RequestChannel requestChannel = new RequestChannel(1);
         EmbeddedChannel channel =
-                new EmbeddedChannel(
-                        new KafkaCommandDecoder(
-                                requestChannel, "KAFKA_EXTERNAL", null, createRequestMetrics()));
+                new TestingKafkaChannel(requestChannel, "KAFKA_EXTERNAL", createRequestMetrics());
         short unsupportedVersion = (short) (ApiKeys.API_VERSIONS.latestVersion() + 1);
         RequestHeader header =
                 new RequestHeader(ApiKeys.API_VERSIONS, unsupportedVersion, "client", 42);
@@ -125,10 +118,7 @@ class KafkaCommandDecoderTest {
     @Test
     void testDisconnectKeepsProduceRecordsReadableUntilWorkerRelease() {
         RequestChannel requestChannel = new RequestChannel(100);
-        EmbeddedChannel channel =
-                new EmbeddedChannel(
-                        new KafkaCommandDecoder(
-                                requestChannel, "KAFKA", null, createRequestMetrics()));
+        EmbeddedChannel channel = new TestingKafkaChannel(requestChannel);
         short produceVersion = ApiKeys.PRODUCE.latestVersion();
         byte[] value = {1, 2, 3};
         MemoryRecords records =
@@ -184,10 +174,7 @@ class KafkaCommandDecoderTest {
     @Test
     public void testAcksZeroSuppressesResponseAndUnblocksFollowingResponse() {
         RequestChannel requestChannel = new RequestChannel(100);
-        EmbeddedChannel channel =
-                new EmbeddedChannel(
-                        new KafkaCommandDecoder(
-                                requestChannel, "KAFKA", null, createRequestMetrics()));
+        EmbeddedChannel channel = new TestingKafkaChannel(requestChannel);
         short produceVersion = ApiKeys.PRODUCE.latestVersion();
         ProduceRequest produceRequest =
                 new ProduceRequest(
@@ -256,22 +243,9 @@ class KafkaCommandDecoderTest {
     @Test
     void testFlussAndKafkaShareBackpressureAndDrainDisconnectedRequests() {
         RequestChannel worker = new RequestChannel(2);
-        EmbeddedChannel fluss =
-                new EmbeddedChannel(
-                        new NettyServerHandler(
-                                worker,
-                                new ApiManager(ServerType.TABLET_SERVER),
-                                "FLUSS",
-                                false,
-                                createRequestMetrics(),
-                                new PlainTextAuthenticationPlugin.PlainTextServerAuthenticator())) {
-                    @Override
-                    protected SocketAddress remoteAddress0() {
-                        return new InetSocketAddress("127.0.0.1", 8000);
-                    }
-                };
-        EmbeddedChannel firstKafka = kafkaConnection(worker);
-        EmbeddedChannel secondKafka = kafkaConnection(worker);
+        EmbeddedChannel fluss = new TestingFlussChannel(worker, false, createRequestMetrics());
+        EmbeddedChannel firstKafka = new TestingKafkaChannel(worker);
+        EmbeddedChannel secondKafka = new TestingKafkaChannel(worker);
         org.apache.fluss.rpc.protocol.ApiKeys versions =
                 org.apache.fluss.rpc.protocol.ApiKeys.API_VERSIONS;
         ByteBuf firstKafkaFrame = kafkaVersionsFrame(1);
@@ -322,11 +296,6 @@ class KafkaCommandDecoderTest {
             firstKafka.finishAndReleaseAll();
             secondKafka.finishAndReleaseAll();
         }
-    }
-
-    private static EmbeddedChannel kafkaConnection(RequestChannel worker) {
-        return new EmbeddedChannel(
-                new KafkaCommandDecoder(worker, "KAFKA", null, createRequestMetrics()));
     }
 
     private static ByteBuf kafkaVersionsFrame(int correlationId) {

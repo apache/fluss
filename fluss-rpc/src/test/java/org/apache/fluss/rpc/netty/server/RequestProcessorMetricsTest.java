@@ -29,6 +29,7 @@ import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
+import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
@@ -97,7 +98,8 @@ class RequestProcessorMetricsTest {
                         0, channel, new TestingTabletGatewayService(), handlers, clock);
         CompletableFuture<ApiMessage> pendingResponse = new CompletableFuture<>();
         CompletableFuture<ApiMessage> failedResponse = new CompletableFuture<>();
-        RequestChannel.Connection connection = channel.newConnection(() -> {});
+        EmbeddedChannel transport = new EmbeddedChannel();
+        RequestChannel.Connection connection = channel.newConnection(transport);
         submit(
                 connection,
                 newRequest(
@@ -139,11 +141,12 @@ class RequestProcessorMetricsTest {
             assertRecordedTime(registry, KAFKA_PRODUCE_REQUEST_NAME, 4L);
         } finally {
             executor.shutdownNow();
+            transport.finishAndReleaseAll();
         }
     }
 
     private static void submit(RequestChannel.Connection connection, RpcRequest request) {
-        assertThat(connection.enqueue(request)).isNotEqualTo(RequestChannel.EnqueueResult.CLOSED);
+        assertThat(connection.enqueue(request)).isTrue();
     }
 
     private static FlussRequest newRequest(
