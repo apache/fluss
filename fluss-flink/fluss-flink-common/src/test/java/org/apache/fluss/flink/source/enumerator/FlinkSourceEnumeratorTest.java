@@ -499,6 +499,36 @@ class FlinkSourceEnumeratorTest extends FlinkTestBase {
     }
 
     @Test
+    void testDefaultSplitAssignmentBatchSize() throws Throwable {
+        createTable(defaultTablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        try (MockSplitEnumeratorContext<SourceSplitBase> context =
+                        new MockSplitEnumeratorContext<>(1);
+                FlinkSourceEnumerator enumerator =
+                        new FlinkSourceEnumerator(
+                                defaultTablePath,
+                                flussConf,
+                                true,
+                                false,
+                                context,
+                                OffsetsInitializer.full(),
+                                DEFAULT_SCAN_PARTITION_DISCOVERY_INTERVAL_MS,
+                                streaming,
+                                null,
+                                null,
+                                LeaseContext.DEFAULT,
+                                false)) {
+            enumerator.start();
+            registerReader(context, enumerator, 0);
+            context.runNextOneTimeCallable();
+
+            assertThat(context.getSplitsAssignmentSequence())
+                    .hasSize(DEFAULT_BUCKET_NUM)
+                    .allSatisfy(
+                            assignment -> assertThat(assignment.assignment().get(0)).hasSize(1));
+        }
+    }
+
+    @Test
     void testInvalidSplitAssignmentBatchSize() throws Exception {
         try (MockSplitEnumeratorContext<SourceSplitBase> context =
                 new MockSplitEnumeratorContext<>(1)) {
