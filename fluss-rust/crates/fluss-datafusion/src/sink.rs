@@ -114,7 +114,10 @@ impl DataSink for FlussAppendSink {
                 .map_err(external)?;
             acks.push(ack);
         }
-        writer.flush().await.map_err(external)?;
+        // flush() also sends other tables' rows, so skip it when no write is left.
+        if !acks.is_empty() {
+            writer.flush().await.map_err(external)?;
+        }
         // flush() waits for the writes but doesn't return their errors.
         while let Some(ack) = acks.next().await {
             ack.map_err(external)?;
