@@ -54,17 +54,21 @@ import org.apache.flink.table.data.GenericRowData;
 import org.apache.flink.table.data.RowData;
 import org.apache.flink.table.data.StringData;
 import org.apache.flink.types.RowKind;
+import org.apache.flink.util.CloseableIterator;
 import org.apache.flink.util.Collector;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.stream.Collectors;
 
+import static org.apache.fluss.flink.FlinkConnectorOptions.SCAN_FILTER_UNCHANGED_ROW_ENABLED;
 import static org.apache.fluss.flink.source.testutils.MockDataUtils.binaryRowToGenericRow;
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.tuple;
 
 /** Integration tests for the {@link FlussSource} class with PK tables. */
 public class FlussSourceITCase extends FlinkTestBase {
@@ -114,6 +118,50 @@ public class FlussSourceITCase extends FlinkTestBase {
 
         // Assert result size and elements match
         assertThat(collectedElements).hasSameElementsAs(ORDERS);
+    }
+
+    @Test
+    void testSharedConfigurationDoesNotLeakTableOptionsBetweenSources() throws Exception {
+        String filterKey = SCAN_FILTER_UNCHANGED_ROW_ENABLED.key();
+        TablePath filteredTable = tableNames.tablePath(DEFAULT_DB, "filtered");
+        createTable(
+                filteredTable,
+                TableDescriptor.builder(DEFAULT_PK_TABLE_DESCRIPTOR)
+                        .customProperty(filterKey, "true")
+                        .build());
+        createTable(defaultTablePath, DEFAULT_PK_TABLE_DESCRIPTOR);
+        writeRows(conn, filteredTable, Arrays.asList(row(1, "a"), row(1, "b")), false);
+        writeRows(conn, defaultTablePath, Arrays.asList(row(2, "a"), row(2, "b")), false);
+
+        Configuration shared = new Configuration();
+        shared.setBoolean(filterKey, false);
+        FlussSourceBuilder<RowData> builder =
+                FlussSource.<RowData>builder()
+                        .setBootstrapServers(bootstrapServers)
+                        .setFlussConfig(shared)
+                        .setDatabase(DEFAULT_DB)
+                        .setProjectedFields("id")
+                        .setStartingOffsets(OffsetsInitializer.earliest())
+                        .setStoppingOffsets(OffsetsInitializer.latest())
+                        .setDeserializationSchema(new RowDataDeserializationSchema());
+        FlussSource<RowData> filtered = builder.setTable(filteredTable.getTableName()).build();
+        FlussSource<RowData> unfiltered = builder.setTable(defaultTablePath.getTableName()).build();
+
+        WatermarkStrategy<RowData> watermarks = WatermarkStrategy.noWatermarks();
+        try (CloseableIterator<RowData> rows =
+                env.fromSource(filtered, watermarks, "filtered")
+                        .union(env.fromSource(unfiltered, watermarks, "unfiltered"))
+                        .executeAndCollect()) {
+            assertThat(rows)
+                    .toIterable()
+                    .extracting(row -> row.getInt(0), RowData::getRowKind)
+                    .containsExactlyInAnyOrder(
+                            tuple(1, RowKind.INSERT),
+                            tuple(2, RowKind.INSERT),
+                            tuple(2, RowKind.UPDATE_BEFORE),
+                            tuple(2, RowKind.UPDATE_AFTER));
+        }
+        assertThat(shared.toMap()).isEqualTo(Collections.singletonMap(filterKey, "false"));
     }
 
     @Test

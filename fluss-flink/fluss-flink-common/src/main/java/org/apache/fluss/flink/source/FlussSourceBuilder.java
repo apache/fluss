@@ -84,7 +84,7 @@ import static org.apache.fluss.utils.Preconditions.checkArgument;
 public class FlussSourceBuilder<OUT> {
     private static final Logger LOG = LoggerFactory.getLogger(FlussSourceBuilder.class);
 
-    private Configuration flussConf;
+    @Nullable private Configuration userConfig;
 
     private int[] projectedFields;
     private String[] projectedFieldNames;
@@ -319,15 +319,15 @@ public class FlussSourceBuilder<OUT> {
     /**
      * Sets custom Fluss configuration properties for the source connector.
      *
-     * <p>If not specified, an empty configuration will be created and populated with required
-     * properties. Any configuration set through this method will be merged with table-specific
-     * properties retrieved from the Fluss system.
+     * <p>Each call to {@link #build()} starts with a copy of the supplied configuration, or an
+     * empty configuration if none was supplied. The builder applies the bootstrap servers and table
+     * properties to this copy.
      *
      * @param flussConf the configuration to use
      * @return this builder
      */
     public FlussSourceBuilder<OUT> setFlussConfig(Configuration flussConf) {
-        this.flussConf = flussConf;
+        this.userConfig = flussConf;
         return this;
     }
 
@@ -383,16 +383,15 @@ public class FlussSourceBuilder<OUT> {
                     FlinkConnectorOptions.SCAN_SPLIT_ASSIGNMENT_BATCH_SIZE.defaultValue();
         }
 
-        if (this.flussConf == null) {
-            this.flussConf = new Configuration();
-        }
+        Configuration flussConf =
+                userConfig == null ? new Configuration() : new Configuration(userConfig);
         boolean effectiveCommitOffsetOnCheckpoint =
                 commitOffsetOnCheckpoint != null
                         ? commitOffsetOnCheckpoint
                         : FlinkConnectorOptionsUtils.commitOffsetsOnCheckpoint(flussConf);
 
         TablePath tablePath = new TablePath(this.database, this.tableName);
-        this.flussConf.setString(ConfigOptions.BOOTSTRAP_SERVERS.key(), bootstrapServers);
+        flussConf.setString(ConfigOptions.BOOTSTRAP_SERVERS.key(), bootstrapServers);
         TableInfo tableInfo;
         try (Connection connection = ConnectionFactory.createConnection(flussConf);
                 Admin admin = connection.getAdmin()) {

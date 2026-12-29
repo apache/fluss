@@ -281,9 +281,11 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
     @Test
     public void testEmptyBootstrapServers() {
         // Given
+        Configuration config = new Configuration();
         Executable executable =
                 () ->
                         FlussSource.<TestRecord>builder()
+                                .setFlussConfig(config)
                                 .setBootstrapServers("")
                                 .setDatabase(DEFAULT_DB)
                                 .setTable(defaultTablePath.getTableName())
@@ -296,6 +298,7 @@ public class FlussSourceBuilderTest extends FlinkTestBase {
                 .isInstanceOf(RuntimeException.class)
                 .hasMessage(
                         "Failed to initialize FlussSource admin connection: No resolvable bootstrap urls given in bootstrap.servers");
+        assertThat(config.contains(ConfigOptions.BOOTSTRAP_SERVERS)).isFalse();
     }
 
     @Test
