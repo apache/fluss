@@ -154,7 +154,8 @@ public class LakeSplitGenerator {
             }
             // no leader has deletion vectors for the partitions that are only in the lake
             splits.addAll(
-                    generateLakeOnlySplits(getLakeOnlyPartitions(lakeSplits, partitionInfos)));
+                    generateLakeOnlySplits(
+                            getLakeOnlySplitsByPartition(lakeSplits, partitionInfos)));
         } else {
             tableBuckets.addAll(getTableBuckets(null, bucketCount));
         }
@@ -177,25 +178,27 @@ public class LakeSplitGenerator {
                 .collect(Collectors.toList());
     }
 
-    /** Returns the lake splits of the partitions that are not in {@code partitionInfos}. */
-    private static Map<String, Map<Integer, List<LakeSplit>>> getLakeOnlyPartitions(
+    /** Returns the lake splits of the partitions that are not in {@code partitionsToExclude}. */
+    private static Map<String, Map<Integer, List<LakeSplit>>> getLakeOnlySplitsByPartition(
             Map<String, Map<Integer, List<LakeSplit>>> lakeSplits,
-            Set<PartitionInfo> partitionInfos) {
-        Map<String, Map<Integer, List<LakeSplit>>> lakeOnlyPartitions = new HashMap<>(lakeSplits);
-        partitionInfos.forEach(
-                partitionInfo -> lakeOnlyPartitions.remove(partitionInfo.getPartitionName()));
-        return lakeOnlyPartitions;
+            Set<PartitionInfo> partitionsToExclude) {
+        Map<String, Map<Integer, List<LakeSplit>>> lakeOnlySplitsByPartition =
+                new HashMap<>(lakeSplits);
+        partitionsToExclude.forEach(
+                partitionInfo ->
+                        lakeOnlySplitsByPartition.remove(partitionInfo.getPartitionName()));
+        return lakeOnlySplitsByPartition;
     }
 
     private List<SourceSplitBase> generateLakeOnlySplits(
-            Map<String, Map<Integer, List<LakeSplit>>> lakeOnlyPartitions) {
+            Map<String, Map<Integer, List<LakeSplit>>> lakeOnlySplitsByPartition) {
         List<SourceSplitBase> splits = new ArrayList<>();
         // now, we can't get partition id for the partition only in lake, set them to a arbitrary
         // partition id, but make sure different partition have different partition id to enable
         // different partition can be distributed to different tasks
         long lakeSplitPartitionId = -1L;
         for (Map.Entry<String, Map<Integer, List<LakeSplit>>> partition :
-                lakeOnlyPartitions.entrySet()) {
+                lakeOnlySplitsByPartition.entrySet()) {
             splits.addAll(
                     toLakeSnapshotSplits(
                             partition.getValue(), partition.getKey(), lakeSplitPartitionId--));
@@ -223,8 +226,8 @@ public class LakeSplitGenerator {
             Map<TableBucket, Long> tableBucketSnapshotLogOffset,
             Set<PartitionInfo> partitionInfos) {
         List<SourceSplitBase> splits = new ArrayList<>();
-        Map<String, Map<Integer, List<LakeSplit>>> lakeOnlyPartitions =
-                getLakeOnlyPartitions(lakeSplits, partitionInfos);
+        Map<String, Map<Integer, List<LakeSplit>>> lakeOnlySplitsByPartition =
+                getLakeOnlySplitsByPartition(lakeSplits, partitionInfos);
         // Primary-key tables must emit a key's snapshot row before its later updates/deletes.
         // Group their lake splits with the historical log to preserve this order.
         // Log tables only append records, so their lake splits can be read independently.
@@ -240,7 +243,7 @@ public class LakeSplitGenerator {
             // same bucket IDs, so collect all expired partitions' lake splits for each bucket.
             // A single hybrid split will read these snapshots before that bucket's log.
             for (Map<Integer, List<LakeSplit>> lakeSplitsOfPartition :
-                    lakeOnlyPartitions.values()) {
+                    lakeOnlySplitsByPartition.values()) {
                 lakeSplitsOfPartition.forEach(
                         (bucket, bucketSplits) ->
                                 historicalLakeSplits
@@ -248,7 +251,7 @@ public class LakeSplitGenerator {
                                         .addAll(bucketSplits));
             }
         } else {
-            splits.addAll(generateLakeOnlySplits(lakeOnlyPartitions));
+            splits.addAll(generateLakeOnlySplits(lakeOnlySplitsByPartition));
         }
 
         for (PartitionInfo flussPartition : partitionInfos) {
