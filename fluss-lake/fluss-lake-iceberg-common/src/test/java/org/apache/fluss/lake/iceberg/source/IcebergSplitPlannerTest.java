@@ -40,6 +40,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -183,6 +184,36 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
         assertThat(icebergSplits).hasSize(1);
         assertThat(icebergSplits.get(0).fileScanTask().file().lowerBounds().keySet())
                 .containsOnly(1);
+    }
+
+    @Test
+    void testFilterOnAddedColumn() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "test_filter_added_column");
+        Schema schema = new Schema(optional(1, "c1", Types.IntegerType.get()));
+        createTable(tablePath, schema, PartitionSpec.builderFor(schema).bucket("c1", 2).build());
+
+        Table table = getTable(tablePath);
+        for (int value : new int[] {10, 20}) {
+            GenericRecord record = createIcebergRecord(schema, value);
+            writeRecord(table, Collections.singletonList(record), null, 0);
+        }
+        table.refresh();
+        Snapshot snapshot = table.currentSnapshot();
+        table.updateSchema().addColumn("c2", Types.IntegerType.get()).commit();
+
+        PredicateBuilder builder = new PredicateBuilder(RowType.of(new IntType(), new IntType()));
+        LakeSource<IcebergSplit> lakeSource =
+                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
+
+        // The condition on c1 still prunes files.
+        lakeSource.withFilters(Arrays.asList(builder.greaterThan(0, 10), builder.isNull(1)));
+        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(1);
+
+        // Either side of an OR may match, so it can't prune any file.
+        lakeSource.withFilters(
+                Collections.singletonList(
+                        PredicateBuilder.or(builder.greaterThan(0, 10), builder.isNull(1))));
+        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(2);
     }
 
     @Test

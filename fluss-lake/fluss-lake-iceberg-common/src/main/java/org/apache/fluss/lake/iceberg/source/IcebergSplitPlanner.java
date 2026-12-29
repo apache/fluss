@@ -29,13 +29,16 @@ import org.apache.fluss.utils.types.Tuple2;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
+import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.BoundPredicate;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ExpressionVisitors;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.io.CloseableIterable;
 
@@ -73,16 +76,34 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
         Table table = catalog.loadTable(toIceberg(tablePath));
         TableScan tableScan = table.newScan().useSnapshot(snapshotId);
         if (filter != null) {
-            Set<String> filterColumns = referencedColumns(filter);
+            Expression snapshotFilter = removeMissingColumns(filter, tableScan.schema());
+            Set<String> filterColumns = referencedColumns(snapshotFilter);
             if (!filterColumns.isEmpty()) {
                 tableScan = tableScan.includeColumnStats(filterColumns);
             }
-            tableScan = tableScan.filter(filter);
+            tableScan = tableScan.filter(snapshotFilter);
         }
         try (CloseableIterable<FileScanTask> tasks = tableScan.planFiles()) {
             tasks.forEach(task -> splits.add(toSplit(task)));
         }
         return splits;
+    }
+
+    /**
+     * Removes the conditions on columns added after the snapshot, because Iceberg can't evaluate
+     * them. This only prunes fewer files, since the engine filters the rows again.
+     */
+    private Expression removeMissingColumns(Expression expression, Schema snapshotSchema) {
+        if (expression instanceof And) {
+            And and = (And) expression;
+            return Expressions.and(
+                    removeMissingColumns(and.left(), snapshotSchema),
+                    removeMissingColumns(and.right(), snapshotSchema));
+        }
+        boolean hasAllColumns =
+                referencedColumns(expression).stream()
+                        .allMatch(column -> snapshotSchema.findField(column) != null);
+        return hasAllColumns ? expression : Expressions.alwaysTrue();
     }
 
     @VisibleForTesting
