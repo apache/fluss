@@ -20,6 +20,7 @@ package org.apache.fluss.server.coordinator;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.TableNotExistException;
@@ -121,31 +122,52 @@ class MetadataManagerTest {
     }
 
     @Test
-    void testAlterUnrelatedPropertyWithLegacySequenceGroupOption() {
-        String legacyKey = "sequence-group.g.columns";
+    void testAlterPropertiesWithLegacySequenceGroupOptions() {
+        String reservedKey = "sequence-group.g.columns";
+        String legacyKey = "fields.id.sequence-group";
         // Simulate metadata persisted before the option was reserved.
         TablePath path = TablePath.of(TABLE_PATH.getDatabaseName(), "legacy_options");
         TableDescriptor legacy =
                 TableDescriptor.builder(TABLE_DESCRIPTOR)
                         .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .customProperty(reservedKey, "dt")
                         .customProperty(legacyKey, "dt")
                         .build();
         metadataManager.createTable(path, remoteDataDir, legacy, null, false);
         TablePropertyChanges.Builder changes = TablePropertyChanges.builder();
         changes.setCustomProperty("owner", "new-owner");
+        alterProperties(path, changes.build());
+        assertThat(metadataManager.getTableRegistration(path).customProperties)
+                .containsEntry(reservedKey, "dt")
+                .containsEntry(legacyKey, "dt")
+                .containsEntry("owner", "new-owner");
+
+        TablePropertyChanges.Builder set = TablePropertyChanges.builder();
+        set.setCustomProperty(legacyKey, "other");
+        assertThatThrownBy(() -> alterProperties(path, set.build()))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining(legacyKey)
+                .hasMessageContaining("sequence-group.<name>.*");
+
+        TablePropertyChanges.Builder reset = TablePropertyChanges.builder();
+        reset.resetCustomProperty(legacyKey);
+        alterProperties(path, reset.build());
+        assertThat(metadataManager.getTableRegistration(path).customProperties)
+                .doesNotContainKey(legacyKey)
+                .containsEntry(reservedKey, "dt")
+                .containsEntry("owner", "new-owner");
+    }
+
+    private void alterProperties(TablePath path, TablePropertyChanges changes) {
         metadataManager.alterTableProperties(
                 path,
                 Collections.emptyList(),
-                changes.build(),
+                changes,
                 false,
                 null,
                 (current, updated) -> {},
                 (current, updated) -> {},
                 ZkVersion.MATCH_ANY_VERSION.getVersion());
-
-        assertThat(metadataManager.getTableRegistration(path).customProperties)
-                .containsEntry(legacyKey, "dt")
-                .containsEntry("owner", "new-owner");
     }
 
     @Test

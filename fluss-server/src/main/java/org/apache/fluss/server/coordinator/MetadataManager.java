@@ -986,13 +986,15 @@ public class MetadataManager {
         TableInfo tableInfo = tableReg.toTableInfo(tablePath, schemaInfo);
 
         // validate the changes
-        for (String key : tablePropertyChanges.customKeysToChange()) {
+        for (String key : tablePropertyChanges.customPropertiesToSet.keySet()) {
             if (isLegacySequenceGroupOption(key)) {
                 throw new InvalidAlterTableException(
                         "Unsupported legacy sequence group option '"
                                 + key
                                 + "'. Sequence groups must be declared at table creation using 'sequence-group.<name>.*' options.");
             }
+        }
+        for (String key : tablePropertyChanges.customKeysToChange()) {
             if (isSequenceGroupOption(key)) {
                 throw new InvalidAlterTableException(
                         "The option '" + key + "' is not supported to alter yet.");
