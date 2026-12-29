@@ -558,7 +558,13 @@ public class ServerConnectionTest {
             connection.validateVersionCompatibility(ApiKeys.CREATE_TABLE, (short) 0, request);
             request.setTableJson(
                     TableDescriptor.builder()
-                            .schema(schema.sequenceGroup("ts", "v").build())
+                            .schema(
+                                    schema.sequenceGroup(
+                                                    Schema.SequenceGroup.builder("g")
+                                                            .sequenceBy("ts")
+                                                            .columns("v")
+                                                            .build())
+                                            .build())
                             .build()
                             .toJsonBytes());
             for (short version : new short[] {0, ApiKeys.CREATE_TABLE_INDEXES_MIN_VERSION}) {

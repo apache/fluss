@@ -572,55 +572,15 @@ public final class Schema implements Serializable {
         }
 
         /**
-         * Declares a group ordered by one sequence column.
+         * Adds a named sequence group to the schema.
          *
-         * @param sequenceColumn the column ordering the group
-         * @param protectedColumns the columns held under that order
+         * @param sequenceGroup the sequence group to add
          * @return this builder
          * @since 1.1
          */
         @PublicEvolving
-        public Builder sequenceGroup(String sequenceColumn, String... protectedColumns) {
-            checkNotNull(sequenceColumn, "Sequence column must not be null.");
-            checkNotNull(protectedColumns, "Protected columns must not be null.");
-            return sequenceGroup(
-                    Collections.singletonList(sequenceColumn), Arrays.asList(protectedColumns));
-        }
-
-        /**
-         * Declares a sequence group, relating an ordered list of sequence columns to the columns
-         * they protect. A protected column then only takes an incoming value when the sequence
-         * columns are not older than the stored ones, and every group is arbitrated on its own.
-         *
-         * <p>Passing more than one sequence column declares a composite sequence key, where the
-         * columns are compared in the given order and the first unequal one decides.
-         *
-         * @param sequenceColumns the columns ordering the group, in comparison order
-         * @param protectedColumns the columns held under that order
-         * @return this builder
-         * @since 1.1
-         */
-        @PublicEvolving
-        public Builder sequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
-            return sequenceGroup(sequenceColumns, protectedColumns, false);
-        }
-
-        /**
-         * Adds a group that can optionally remove the entire record on an accepted delete.
-         *
-         * @param sequenceColumns the columns ordering the group, in comparison order
-         * @param protectedColumns the columns held under that order
-         * @param removeRecordOnDelete whether an accepted delete removes the entire record
-         * @return this builder
-         * @since 1.1
-         */
-        @PublicEvolving
-        public Builder sequenceGroup(
-                List<String> sequenceColumns,
-                List<String> protectedColumns,
-                boolean removeRecordOnDelete) {
-            sequenceGroups.add(
-                    new SequenceGroup(sequenceColumns, protectedColumns, removeRecordOnDelete));
+        public Builder sequenceGroup(SequenceGroup sequenceGroup) {
+            sequenceGroups.add(checkNotNull(sequenceGroup, "Sequence group must not be null."));
             return this;
         }
 
@@ -797,54 +757,64 @@ public final class Schema implements Serializable {
     /**
      * A sequence group, relating an ordered list of sequence columns to the columns they protect.
      *
-     * <p>{@code sequenceColumnNames} defines the composite comparison key in declaration order.
-     * Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration order,
-     * which matters for equality and hashing.
+     * <p>Fluss evaluates each group independently. A protected column takes an incoming value only
+     * when the incoming sequence is not older than the stored sequence. Multiple sequence columns
+     * form a composite key compared in declaration order. The first unequal column decides the
+     * order.
+     *
+     * <p>Both {@code sequenceColumnNames} and {@code protectedColumnNames} preserve declaration
+     * order, which matters for equality and hashing.
      *
      * @since 1.1
      */
     @PublicEvolving
     public static final class SequenceGroup implements Serializable {
         private static final long serialVersionUID = 1L;
+        private final String name;
         private final List<String> sequenceColumnNames;
         private final List<String> protectedColumnNames;
         private final boolean removeRecordOnDelete;
 
-        /** Creates a group ordered by the given sequence columns. */
-        public SequenceGroup(List<String> sequenceColumns, List<String> protectedColumns) {
-            this(sequenceColumns, protectedColumns, false);
-        }
-
-        /**
-         * Creates a group with the specified whole-record deletion policy.
-         *
-         * @param sequenceColumns the columns ordering the group, in comparison order
-         * @param protectedColumns the columns held under that order
-         * @param removeRecordOnDelete whether an accepted delete removes the entire record
-         * @since 1.1
-         */
-        public SequenceGroup(
+        private SequenceGroup(
+                String name,
                 List<String> sequenceColumns,
                 List<String> protectedColumns,
                 boolean removeRecordOnDelete) {
+            this.name = name;
             this.removeRecordOnDelete = removeRecordOnDelete;
             checkNotNull(sequenceColumns, "Sequence columns must not be null.");
             checkNotNull(protectedColumns, "Protected columns must not be null.");
             checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
             checkArgument(!protectedColumns.isEmpty(), "Protected columns must not be empty.");
             Set<String> assignedColumns = new HashSet<>();
-            for (String name : sequenceColumns) {
-                checkNotNull(name, "A sequence column name must not be null.");
-                checkUniqueAssignment(assignedColumns, name);
+            for (String column : sequenceColumns) {
+                checkNotNull(column, "A sequence column name must not be null.");
+                checkUniqueAssignment(assignedColumns, column);
             }
-            for (String name : protectedColumns) {
-                checkNotNull(name, "A protected column name must not be null.");
-                checkUniqueAssignment(assignedColumns, name);
+            for (String column : protectedColumns) {
+                checkNotNull(column, "A protected column name must not be null.");
+                checkUniqueAssignment(assignedColumns, column);
             }
             this.sequenceColumnNames =
                     Collections.unmodifiableList(new ArrayList<>(sequenceColumns));
             this.protectedColumnNames =
                     Collections.unmodifiableList(new ArrayList<>(protectedColumns));
+        }
+
+        /** Creates a builder for a group whose name is unique within the table. */
+        public static Builder builder(String name) {
+            return new Builder(name);
+        }
+
+        /** Returns whether the name follows the same naming rules as an index. */
+        @Internal
+        public static boolean isValidName(@Nullable String name) {
+            return Index.isValidIndexName(name);
+        }
+
+        /** Returns the sequence group name. */
+        public String getName() {
+            return name;
         }
 
         /** The columns defining the comparison key, in comparison order. */
@@ -857,11 +827,7 @@ public final class Schema implements Serializable {
             return protectedColumnNames;
         }
 
-        /**
-         * Whether an accepted conditional delete removes the entire record.
-         *
-         * @since 1.1
-         */
+        /** Whether an accepted conditional delete removes the entire record. */
         public boolean isRemoveRecordOnDelete() {
             return removeRecordOnDelete;
         }
@@ -876,25 +842,92 @@ public final class Schema implements Serializable {
             }
             SequenceGroup that = (SequenceGroup) o;
             return removeRecordOnDelete == that.removeRecordOnDelete
+                    && name.equals(that.name)
                     && Objects.equals(sequenceColumnNames, that.sequenceColumnNames)
                     && Objects.equals(protectedColumnNames, that.protectedColumnNames);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(sequenceColumnNames, protectedColumnNames, removeRecordOnDelete);
+            return Objects.hash(
+                    name, sequenceColumnNames, protectedColumnNames, removeRecordOnDelete);
         }
 
         @Override
         public String toString() {
             return "SequenceGroup{"
-                    + "sequenceColumnNames="
+                    + "name='"
+                    + name
+                    + "', sequenceColumnNames="
                     + sequenceColumnNames
                     + ", protectedColumnNames="
                     + protectedColumnNames
                     + ", removeRecordOnDelete="
                     + removeRecordOnDelete
                     + '}';
+        }
+
+        /** Builder for a named sequence group. */
+        @PublicEvolving
+        public static final class Builder {
+            private final String name;
+            private List<String> sequenceColumns = Collections.emptyList();
+            private List<String> protectedColumns = Collections.emptyList();
+            private boolean removeRecordOnDelete;
+
+            private Builder(String name) {
+                this.name = checkNotNull(name, "Sequence group name must not be null.");
+                checkArgument(
+                        isValidName(name),
+                        "Invalid sequence group name '%s'. Use ASCII letters, digits and underscores, without leading or consecutive underscores.",
+                        name);
+            }
+
+            /** Sets the sequence columns in comparison order. */
+            public Builder sequenceBy(String... sequenceColumns) {
+                return sequenceBy(
+                        Arrays.asList(
+                                checkNotNull(
+                                        sequenceColumns, "Sequence columns must not be null.")));
+            }
+
+            /** Sets the sequence columns in comparison order. */
+            public Builder sequenceBy(List<String> sequenceColumns) {
+                this.sequenceColumns =
+                        new ArrayList<>(
+                                checkNotNull(
+                                        sequenceColumns, "Sequence columns must not be null."));
+                return this;
+            }
+
+            /** Sets the columns protected by this group. */
+            public Builder columns(String... protectedColumns) {
+                return columns(
+                        Arrays.asList(
+                                checkNotNull(
+                                        protectedColumns, "Protected columns must not be null.")));
+            }
+
+            /** Sets the columns protected by this group. */
+            public Builder columns(List<String> protectedColumns) {
+                this.protectedColumns =
+                        new ArrayList<>(
+                                checkNotNull(
+                                        protectedColumns, "Protected columns must not be null."));
+                return this;
+            }
+
+            /** Sets whether an accepted delete removes the whole record (default: false). */
+            public Builder removeRecordOnDelete(boolean removeRecordOnDelete) {
+                this.removeRecordOnDelete = removeRecordOnDelete;
+                return this;
+            }
+
+            /** Builds the group, requiring non-empty, disjoint lists of distinct columns. */
+            public SequenceGroup build() {
+                return new SequenceGroup(
+                        name, sequenceColumns, protectedColumns, removeRecordOnDelete);
+            }
         }
     }
 
@@ -1315,7 +1348,12 @@ public final class Schema implements Serializable {
         Set<String> primaryKeySet = new HashSet<>(primaryKey.getColumnNames());
 
         Set<String> assignedColumns = new HashSet<>();
+        Set<String> groupNames = new HashSet<>();
         for (SequenceGroup group : sequenceGroups) {
+            checkArgument(
+                    groupNames.add(group.getName()),
+                    "Duplicate sequence group name '%s'.",
+                    group.getName());
             boolean canSkipOnFirstWrite = true;
             for (String sequenceColumn : group.getSequenceColumnNames()) {
                 Column column =
@@ -1335,9 +1373,9 @@ public final class Schema implements Serializable {
                 checkUniqueAssignment(assignedColumns, protectedColumn);
                 checkArgument(
                         !canSkipOnFirstWrite || column.getDataType().isNullable(),
-                        "Protected column '%s' must be nullable because all sequence columns of group %s are nullable.",
+                        "Protected column '%s' must be nullable because all sequence columns of group '%s' are nullable.",
                         protectedColumn,
-                        group.getSequenceColumnNames());
+                        group.getName());
             }
         }
     }

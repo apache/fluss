@@ -36,10 +36,7 @@ public class FlussConfigUtils {
 
     public static final Map<String, ConfigOption<?>> TABLE_OPTIONS;
     public static final Map<String, ConfigOption<?>> CLIENT_OPTIONS;
-    public static final String SEQUENCE_GROUP_OPTION_PREFIX = "fields.";
-    public static final String SEQUENCE_GROUP_OPTION_SUFFIX = ".sequence-group";
-    public static final String SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX =
-            ".sequence-group.remove-record-on-delete";
+    public static final String SEQUENCE_GROUP_OPTION_PREFIX = "sequence-group.";
     public static final String TABLE_PREFIX = "table.";
     public static final String CLIENT_PREFIX = "client.";
     public static final String CLIENT_SECURITY_PREFIX = "client.security.";
@@ -76,14 +73,19 @@ public class FlussConfigUtils {
 
     /** Returns whether the option configures a sequence group. */
     public static boolean isSequenceGroupOption(String key) {
-        return key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX)
-                && (matchesSequenceGroupSuffix(key, SEQUENCE_GROUP_OPTION_SUFFIX)
-                        || matchesSequenceGroupSuffix(key, SEQUENCE_GROUP_REMOVE_ON_DELETE_SUFFIX));
+        return key.startsWith(SEQUENCE_GROUP_OPTION_PREFIX);
     }
 
-    private static boolean matchesSequenceGroupSuffix(String key, String suffix) {
-        return key.length() >= SEQUENCE_GROUP_OPTION_PREFIX.length() + suffix.length()
-                && key.endsWith(suffix);
+    /** Identifies unsupported field-based sequence group options for server-side rejection. */
+    public static boolean isLegacySequenceGroupOption(String key) {
+        return key.startsWith("fields.")
+                && (matchesLegacySequenceGroupSuffix(key, ".sequence-group")
+                        || matchesLegacySequenceGroupSuffix(
+                                key, ".sequence-group.remove-record-on-delete"));
+    }
+
+    private static boolean matchesLegacySequenceGroupSuffix(String key, String suffix) {
+        return key.length() > "fields.".length() + suffix.length() && key.endsWith(suffix);
     }
 
     public static boolean isTableStorageConfig(String key) {

@@ -92,6 +92,7 @@ import java.util.concurrent.locks.Lock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.BiConsumer;
 
+import static org.apache.fluss.config.FlussConfigUtils.isLegacySequenceGroupOption;
 import static org.apache.fluss.config.FlussConfigUtils.isSequenceGroupOption;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableSchema;
@@ -985,6 +986,14 @@ public class MetadataManager {
         TableInfo tableInfo = tableReg.toTableInfo(tablePath, schemaInfo);
 
         // validate the changes
+        for (String key : tablePropertyChanges.customPropertiesToSet.keySet()) {
+            if (isLegacySequenceGroupOption(key)) {
+                throw new InvalidAlterTableException(
+                        "Unsupported legacy sequence group option '"
+                                + key
+                                + "'. Sequence groups must be declared at table creation using 'sequence-group.<name>.*' options.");
+            }
+        }
         for (String key : tablePropertyChanges.customKeysToChange()) {
             if (isSequenceGroupOption(key)) {
                 throw new InvalidAlterTableException(

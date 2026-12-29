@@ -93,25 +93,63 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
 
     @Test
     void testRejectRawSequenceGroupOptions() throws Exception {
-        String key = "fields.ts.sequence-group";
+        String key = "sequence-group.g.sequence-by";
         TablePath path = tableNames.tablePath("test_db", "raw_groups");
         createTable(path, DATA1_TABLE_DESCRIPTOR_PK, false);
         TableDescriptor raw =
-                TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK).customProperty(key, "v").build();
+                TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK)
+                        .customProperty(key, "ts")
+                        .build();
         TablePath other = tableNames.tablePath("test_db", "raw_create");
         assertThatThrownBy(() -> admin.createTable(other, raw, false).get())
                 .cause()
                 .isInstanceOf(InvalidTableException.class)
                 .hasMessageContaining(key);
-        for (TableChange change :
-                Arrays.asList(TableChange.set(key, "v"), TableChange.reset(key))) {
+        for (String legacyKey :
+                Arrays.asList(
+                        "fields.ts.sequence-group",
+                        "fields.ts.sequence-group.remove-record-on-delete")) {
+            String value = legacyKey.endsWith("remove-record-on-delete") ? "true" : "v";
+            TableDescriptor legacy =
+                    TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK)
+                            .customProperty(legacyKey, value)
+                            .build();
+            assertThatThrownBy(() -> admin.createTable(other, legacy, false).get())
+                    .cause()
+                    .isInstanceOf(InvalidTableException.class)
+                    .hasMessageContaining(legacyKey)
+                    .hasMessageContaining("sequence-group.<name>");
             assertThatThrownBy(
                             () ->
-                                    admin.alterTable(path, Collections.singletonList(change), false)
+                                    admin.alterTable(
+                                                    path,
+                                                    Collections.singletonList(
+                                                            TableChange.set(legacyKey, value)),
+                                                    false)
                                             .get())
                     .cause()
                     .isInstanceOf(InvalidAlterTableException.class)
-                    .hasMessageContaining(key);
+                    .hasMessageContaining(legacyKey)
+                    .hasMessageContaining("sequence-group.<name>");
+        }
+        for (String option :
+                Arrays.asList(
+                        key,
+                        "sequence-group.g.columns",
+                        "sequence-group.g.remove-record-on-delete")) {
+            for (TableChange change :
+                    Arrays.asList(TableChange.set(option, "v"), TableChange.reset(option))) {
+                assertThatThrownBy(
+                                () ->
+                                        admin.alterTable(
+                                                        path,
+                                                        Collections.singletonList(change),
+                                                        false)
+                                                .get())
+                        .cause()
+                        .isInstanceOf(InvalidAlterTableException.class)
+                        .hasMessageContaining(option);
+            }
         }
     }
 

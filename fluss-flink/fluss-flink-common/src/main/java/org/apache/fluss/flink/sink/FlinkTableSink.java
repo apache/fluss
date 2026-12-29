@@ -239,8 +239,8 @@ public class FlinkTableSink
                     if (incomplete != null) {
                         throw new ValidationException(
                                 String.format(
-                                        "The target write columns must cover the sequence group ordered by %s entirely or not at all.",
-                                        incomplete.getSequenceColumnNames()));
+                                        "The target write columns must cover the sequence group '%s' (ordered by %s) entirely or not at all.",
+                                        incomplete.getName(), incomplete.getSequenceColumnNames()));
                     }
                 }
             }
@@ -428,10 +428,10 @@ public class FlinkTableSink
                             || group.getProtectedColumnNames().contains(name)) {
                         throw new UnsupportedOperationException(
                                 String.format(
-                                        "Cannot UPDATE column '%s' in table %s because it belongs to a sequence group. "
+                                        "Cannot UPDATE column '%s' in table %s because it belongs to sequence group '%s'. "
                                                 + "Use INSERT INTO with the primary key, all columns of the group "
                                                 + "and an equal or newer sequence instead.",
-                                        name, tablePath));
+                                        name, tablePath, group.getName()));
                     }
                 }
             }

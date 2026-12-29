@@ -1152,7 +1152,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .column("b", DataTypes.INT())
                         .column("other", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup(Arrays.asList("ts", "tie"), Arrays.asList("a", "b"))
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts", "tie")
+                                        .columns("a", "b")
+                                        .build())
                         .build();
         createTable(
                 data1TablePathPk,
@@ -1212,7 +1216,11 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .column("ts", DataTypes.INT().copy(false))
                         .column("v", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup("ts", "v")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
                         .build();
         createTable(
                 data1TablePathPk,
@@ -1241,8 +1249,17 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .column("ts2", DataTypes.INT())
                         .column("v2", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup("ts", "v")
-                        .sequenceGroup(Arrays.asList("ts2"), Arrays.asList("v2"), true)
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("first")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("second")
+                                        .sequenceBy("ts2")
+                                        .columns("v2")
+                                        .removeRecordOnDelete(true)
+                                        .build())
                         .build();
         createTable(
                 data1TablePathPk,

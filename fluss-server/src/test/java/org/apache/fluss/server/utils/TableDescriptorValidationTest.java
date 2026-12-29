@@ -77,7 +77,11 @@ class TableDescriptorValidationTest {
                         .column("v", DataTypes.STRING())
                         .column("ts", DataTypes.INT())
                         .primaryKey("k")
-                        .sequenceGroup("ts", "v")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
                         .build();
         TableDescriptor.Builder builder =
                 TableDescriptor.builder()
@@ -115,9 +119,11 @@ class TableDescriptorValidationTest {
                         .column("v", DataTypes.STRING().copy(nullable))
                         .primaryKey("k")
                         .sequenceGroup(
-                                Collections.singletonList("ts"),
-                                Collections.singletonList("v"),
-                                removeRecordOnDelete)
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .removeRecordOnDelete(removeRecordOnDelete)
+                                        .build())
                         .build();
         TableDescriptor.Builder builder =
                 TableDescriptor.builder()
@@ -134,7 +140,7 @@ class TableDescriptorValidationTest {
             assertThatThrownBy(() -> validate(descriptor, null))
                     .isInstanceOf(InvalidConfigException.class)
                     .hasMessageContaining(
-                            "Protected column 'v' in a sequence group must be nullable");
+                            "Protected column 'v' in sequence group 'g' must be nullable");
         }
     }
 

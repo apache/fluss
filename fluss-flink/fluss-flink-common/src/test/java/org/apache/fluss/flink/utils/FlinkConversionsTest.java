@@ -451,59 +451,76 @@ public class FlinkConversionsTest {
     @Test
     void testSequenceGroupsRoundTrip() {
         Map<String, String> options = new LinkedHashMap<>();
-        options.put("fields. g3 , g2 .sequence-group", " b , a ");
-        options.put("fields.g1.sequence-group", "c");
+        options.put("sequence-group.ship.sequence-by", "g1");
+        options.put("sequence-group.ship.columns", "c");
+        options.put("sequence-group.ship.remove-record-on-delete", "FALSE");
+        options.put("sequence-group.pay.sequence-by", " g3 , g2 ");
+        options.put("sequence-group.pay.columns", " b , a ");
+        options.put("sequence-group.pay.remove-record-on-delete", "TrUe");
         TableDescriptor table = toFlussTableWithOptions(options);
         List<SequenceGroup> groups = table.getSchema().getSequenceGroups();
         assertThat(FlinkConversions.parseSequenceGroups(Collections.emptyMap())).isEmpty();
         assertThat(FlinkConversions.parseSequenceGroups(options)).containsExactlyElementsOf(groups);
-        assertThat(groups).hasSize(2);
-        assertThat(groups.get(0).getSequenceColumnNames()).containsExactly("g1");
-        assertThat(groups.get(1).getSequenceColumnNames()).containsExactly("g3", "g2");
-        assertThat(groups.get(1).getProtectedColumnNames()).containsExactly("b", "a");
+        assertThat(groups)
+                .containsExactly(
+                        SequenceGroup.builder("pay")
+                                .sequenceBy("g3", "g2")
+                                .columns("b", "a")
+                                .removeRecordOnDelete(true)
+                                .build(),
+                        SequenceGroup.builder("ship").sequenceBy("g1").columns("c").build());
         assertThat(table.getCustomProperties()).isEmpty();
 
         Map<String, String> normalized = toFlinkOptions(table);
         assertThat(normalized)
-                .containsEntry("fields.g1.sequence-group", "c")
-                .containsEntry("fields.g3,g2.sequence-group", "b,a")
-                .doesNotContainKey("fields. g3 , g2 .sequence-group");
+                .containsEntry("sequence-group.ship.sequence-by", "g1")
+                .containsEntry("sequence-group.ship.columns", "c")
+                .doesNotContainKey("sequence-group.ship.remove-record-on-delete")
+                .containsEntry("sequence-group.pay.sequence-by", "g3,g2")
+                .containsEntry("sequence-group.pay.columns", "b,a")
+                .containsEntry("sequence-group.pay.remove-record-on-delete", "true");
         assertThat(toFlussTableWithOptions(normalized).getSchema().getSequenceGroups())
                 .isEqualTo(groups);
     }
 
     @Test
     void testInvalidSequenceGroupOptions() {
-        Map<String, String> policies = new LinkedHashMap<>();
-        policies.put("fields.g1.sequence-group", "a");
-        policies.put("fields.g1.sequence-group.remove-record-on-delete", "yes");
-        assertRejected(policies, "expected true or false");
+        for (String key :
+                Arrays.asList(
+                        "sequence-group.pay",
+                        "sequence-group..columns",
+                        "sequence-group.pay.",
+                        "sequence-group.pay.update-on-equal",
+                        "sequence-group.pay.columns.extra")) {
+            assertRejected(Collections.singletonMap(key, "a"), key);
+        }
+        Map<String, String> invalidName = new HashMap<>();
+        invalidName.put("sequence-group.pay-1.sequence-by", "g1");
+        invalidName.put("sequence-group.pay-1.columns", "a");
+        assertRejected(invalidName, "Invalid sequence group name");
+
+        String sequence = "sequence-group.pay.sequence-by";
+        String columns = "sequence-group.pay.columns";
         assertRejected(
-                Collections.singletonMap(
-                        "fields.g2.sequence-group.remove-record-on-delete", "false"),
-                "Missing matching sequence-group");
-        assertThatThrownBy(
-                        () ->
-                                FlinkConversions.parseSequenceGroups(
-                                        Collections.singletonMap("fields.g1.sequence-group", null)))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("fields.g1.sequence-group")
-                .hasMessageContaining("protected columns");
-        assertThatThrownBy(
-                        () ->
-                                FlinkConversions.parseSequenceGroups(
-                                        Collections.singletonMap("fields.g1,.sequence-group", "a")))
-                .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("sequence columns");
-        assertRejected(Collections.singletonMap("fields..sequence-group", "a"), "sequence columns");
-        assertRejected(
-                Collections.singletonMap("fields.g1,.sequence-group", "a"), "sequence columns");
-        assertRejected(
-                Collections.singletonMap("fields.g1.sequence-group", "a, ,b"), "protected columns");
+                Collections.singletonMap("sequence-group.pay.remove-record-on-delete", "true"),
+                sequence);
+        assertRejected(Collections.singletonMap(sequence, "g1"), columns);
+        assertRejected(Collections.singletonMap(columns, "a"), sequence);
         Map<String, String> options = new HashMap<>();
-        options.put("fields.g1.sequence-group", "a");
-        options.put("fields. g1 .sequence-group", "b");
-        assertRejected(options, "g1");
+        options.put(sequence, "g1");
+        options.put(columns, "a");
+        for (String key : Arrays.asList(sequence, columns)) {
+            String original = options.get(key);
+            for (String value : Arrays.asList(null, "", "a, ,b", "g1,")) {
+                options.put(key, value);
+                assertThatThrownBy(() -> FlinkConversions.parseSequenceGroups(options))
+                        .isInstanceOf(IllegalArgumentException.class)
+                        .hasMessageContaining(key);
+            }
+            options.put(key, original);
+        }
+        options.put("sequence-group.pay.remove-record-on-delete", "yes");
+        assertRejected(options, "expected true or false");
     }
 
     private static void assertRejected(Map<String, String> options, String message) {
@@ -517,13 +534,14 @@ public class FlinkConversionsTest {
         TableDescriptor descriptor =
                 TableDescriptor.builder(toFlussTableWithOptions(Collections.emptyMap()))
                         .customProperty("fields.g1.sequence-group", "a")
-                        .customProperty("fields.sequence-group", "custom")
-                        .customProperty("fields.sequence-group.remove-record-on-delete", "custom")
+                        .customProperty("sequence-group.pay.sequence-by", "g1")
+                        .customProperty("sequence-group.pay.columns", "a")
                         .build();
-        assertThat(toFlinkOptions(descriptor))
-                .containsEntry("fields.sequence-group", "custom")
-                .containsEntry("fields.sequence-group.remove-record-on-delete", "custom")
-                .doesNotContainKey("fields.g1.sequence-group");
+        Map<String, String> options = toFlinkOptions(descriptor);
+        assertThat(options)
+                .containsEntry("fields.g1.sequence-group", "a")
+                .doesNotContainKeys("sequence-group.pay.sequence-by", "sequence-group.pay.columns");
+        assertThat(FlinkConversions.parseSequenceGroups(options)).isEmpty();
     }
 
     @Test
@@ -536,7 +554,11 @@ public class FlinkConversionsTest {
                                         .column("g", DataTypes.INT())
                                         .column("a,b", DataTypes.INT())
                                         .primaryKey("k")
-                                        .sequenceGroup("g", "a,b")
+                                        .sequenceGroup(
+                                                SequenceGroup.builder("pay")
+                                                        .sequenceBy("g")
+                                                        .columns("a,b")
+                                                        .build())
                                         .build())
                         .distributedBy(1, "k")
                         .build();

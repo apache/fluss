@@ -896,10 +896,13 @@ public class TableDescriptorValidation {
                 if (!rowType.getTypeAt(rowType.getFieldIndex(protectedCol)).isNullable()) {
                     throw new InvalidConfigException(
                             String.format(
-                                    "Protected column '%s' in a sequence group must be nullable when '%s' is 'allow' "
+                                    "Protected column '%s' in sequence group '%s' must be nullable when '%s' is 'allow' "
                                             + "and 'remove-record-on-delete' is not enabled; make the column nullable, "
                                             + "enable 'remove-record-on-delete', or set '%s' to 'ignore' or 'disable'.",
-                                    protectedCol, deleteBehaviorKey, deleteBehaviorKey));
+                                    protectedCol,
+                                    group.getName(),
+                                    deleteBehaviorKey,
+                                    deleteBehaviorKey));
                 }
             }
         }

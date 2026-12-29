@@ -386,25 +386,33 @@ abstract class FlinkCatalogITCase {
         }
 
         String name = tableNames.tableName("delete_policy");
-        String key = "fields.ts.sequence-group.remove-record-on-delete";
+        String key = "sequence-group.g.remove-record-on-delete";
         String columns = " (id INT NOT NULL PRIMARY KEY NOT ENFORCED, ts BIGINT, b INT)";
-        String options = " WITH ('fields.ts.sequence-group' = 'b', '" + key + "' = 'true')";
+        String options =
+                " WITH ('sequence-group.g.sequence-by' = 'ts', 'sequence-group.g.columns' = 'b', '"
+                        + key
+                        + "' = 'true')";
         tEnv.executeSql("CREATE TABLE " + name + columns + options);
         try (CloseableIterator<Row> rows = tEnv.executeSql("SHOW CREATE TABLE " + name).collect()) {
             assertThat(rows.next().getField(0).toString())
-                    .contains("'fields.ts.sequence-group' = 'b'", "'" + key + "' = 'true'");
+                    .contains(
+                            "'sequence-group.g.sequence-by' = 'ts'",
+                            "'sequence-group.g.columns' = 'b'",
+                            "'" + key + "' = 'true'");
         }
         for (String change :
                 Arrays.asList(
-                        "set ('fields.ts.sequence-group' = 'b')",
-                        "reset ('fields.ts.sequence-group')",
+                        "set ('sequence-group.g.sequence-by' = 'ts')",
+                        "reset ('sequence-group.g.sequence-by')",
+                        "set ('sequence-group.g.columns' = 'b')",
+                        "reset ('sequence-group.g.columns')",
                         "set ('" + key + "' = 'false')",
                         "reset ('" + key + "')")) {
             String target = change.contains(key) ? name : "test_alter_table_append_only";
             assertThatThrownBy(() -> tEnv.executeSql("alter table " + target + " " + change))
                     .rootCause()
                     .isInstanceOf(CatalogException.class)
-                    .hasMessageContaining(change.contains(key) ? key : "fields.ts.sequence-group");
+                    .hasMessageContaining("sequence-group.g.");
         }
     }
 

@@ -144,7 +144,11 @@ class BulkLoadAuthorizationITCase {
                         .column("v", DataTypes.INT())
                         .column("ts", DataTypes.INT())
                         .primaryKey("id")
-                        .sequenceGroup("ts", "v")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .columns("v")
+                                        .build())
                         .build();
         TableDescriptor descriptor =
                 TableDescriptor.builder()
