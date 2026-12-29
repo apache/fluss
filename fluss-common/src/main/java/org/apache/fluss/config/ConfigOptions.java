@@ -2885,10 +2885,16 @@ public class ConfigOptions {
     public static final ConfigOption<Integer> KV_MAX_BACKGROUND_THREADS =
             key("kv.rocksdb.thread.num")
                     .intType()
-                    .defaultValue(2)
+                    .defaultValue(-1)
                     .withDescription(
-                            "The maximum number of concurrent background flush and compaction jobs (per bucket of table). "
-                                    + "The default value is `2`.");
+                            "`max_background_jobs` sizes RocksDB's global `Env::Default()` background thread pools "
+                                    + "shared by all KV bucket RocksDB instances on a TabletServer and limits "
+                                    + "concurrent flush and compaction jobs across the TabletServer. "
+                                    + "The default (`-1`) uses the CPU count available to the JVM: "
+                                    + "`clamp(floor(3 * vCPUs / 4), 2, 16)` (2 cores: 2, 4 cores: 3, "
+                                    + "8 cores: 6, 16 cores: 12, 22 or more cores: 16). "
+                                    + "Any positive integer overrides automatic sizing. "
+                                    + "This requires a TabletServer restart to take effect.");
 
     public static final ConfigOption<Integer> KV_MAX_OPEN_FILES =
             key("kv.rocksdb.files.open")

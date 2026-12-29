@@ -82,6 +82,9 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     private static final int FROCKSDB_COMPATIBLE_FORMAT_VERSION = 5;
 
+    private static final int MIN_AUTO_BACKGROUND_JOBS = 2;
+    private static final int MAX_AUTO_BACKGROUND_JOBS = 16;
+
     @Nullable private final File instanceRocksDBPath;
 
     /** The configurations from file. */
@@ -230,8 +233,9 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return container;
     }
 
-    /** Validates metadata options before allocating RocksDB resources. */
+    /** Validates RocksDB options before allocating RocksDB resources. */
     public static void validateConfiguration(ReadableConfig configuration) {
+        validateMaxBackgroundJobs(configuration.get(ConfigOptions.KV_MAX_BACKGROUND_THREADS));
         boolean managedMemoryEnabled =
                 configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
         if (managedMemoryEnabled) {
@@ -391,11 +395,32 @@ public class RocksDBResourceContainer implements AutoCloseable {
         return configuration.get(option);
     }
 
+    @VisibleForTesting
+    static int resolveMaxBackgroundJobs(int configuredThreads, int availableProcessors) {
+        validateMaxBackgroundJobs(configuredThreads);
+        if (configuredThreads == -1) {
+            return Math.max(
+                    MIN_AUTO_BACKGROUND_JOBS,
+                    Math.min(MAX_AUTO_BACKGROUND_JOBS, (availableProcessors * 3) / 4));
+        }
+        return configuredThreads;
+    }
+
+    private static void validateMaxBackgroundJobs(int configuredThreads) {
+        checkArgument(
+                configuredThreads == -1 || configuredThreads > 0,
+                "Invalid value %s for %s: must be a positive integer or -1 for auto-sizing.",
+                configuredThreads,
+                ConfigOptions.KV_MAX_BACKGROUND_THREADS.key());
+    }
+
     @SuppressWarnings("ConstantConditions")
     private DBOptions setDBOptionsFromConfigurableOptions(DBOptions currentOptions)
             throws IOException {
         currentOptions.setMaxBackgroundJobs(
-                internalGetOption(ConfigOptions.KV_MAX_BACKGROUND_THREADS));
+                resolveMaxBackgroundJobs(
+                        internalGetOption(ConfigOptions.KV_MAX_BACKGROUND_THREADS),
+                        Runtime.getRuntime().availableProcessors()));
 
         currentOptions.setMaxOpenFiles(internalGetOption(ConfigOptions.KV_MAX_OPEN_FILES));
 
