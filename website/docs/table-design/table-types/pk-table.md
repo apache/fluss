@@ -204,8 +204,14 @@ CREATE TABLE T (
   protects.
 - In WAL mode, a full-row write with sequence groups still reads the previous value to compare sequences.
   The first accepted write for a new key emits an INSERT.
-- `ALTER TABLE ADD COLUMN` is supported. Newly added columns do not belong to a sequence group.
-  A full-row upsert from a writer using an older schema sets newly added columns to `NULL`, even if
+- `ALTER TABLE ADD COLUMN` is supported. Newly added columns do not belong to a sequence group by
+  default. The Java/Admin API can explicitly add a column to an existing group with
+  `TableChange.addColumnToSequenceGroup(...)`, passing that group's ordered sequence-column list.
+  Ordinary Flink SQL `ALTER TABLE ADD COLUMN` remains ungrouped.
+- Writers using a schema from before a group was expanded must refresh their schema before writing
+  any member of that group. Both full-row and partial writes from an older schema are rejected when
+  they target only part of the expanded group; writes to unrelated columns remain valid. For an
+  ungrouped added column, a full-row upsert from an older schema still sets it to `NULL`, even if
   every sequence group rejects the update. For a new key, this can insert a row with all non-key
   columns set to `NULL`. Use a partial update to preserve columns outside the writer's target list.
 

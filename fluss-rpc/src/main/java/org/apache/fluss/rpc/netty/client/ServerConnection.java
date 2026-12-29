@@ -566,6 +566,22 @@ final class ServerConnection {
                                 + '.');
             }
         }
+
+        if (apiKey == ApiKeys.ALTER_TABLE
+                && version < ApiKeys.ALTER_TABLE_SEQUENCE_GROUPS_MIN_VERSION) {
+            AlterTableRequest alterTableRequest = (AlterTableRequest) rawRequest;
+            if (alterTableRequest.getAddColumnsList().stream()
+                    .anyMatch(addColumn -> addColumn.getSequenceGroupSequenceColumnsCount() > 0)) {
+                throw new UnsupportedVersionException(
+                        "Adding a column to a sequence group requires ALTER_TABLE version "
+                                + ApiKeys.ALTER_TABLE_SEQUENCE_GROUPS_MIN_VERSION
+                                + " or newer, but server "
+                                + node
+                                + " negotiated version "
+                                + version
+                                + '.');
+            }
+        }
     }
 
     private void handleApiVersionsResponse(ApiMessage response, Throwable cause) {

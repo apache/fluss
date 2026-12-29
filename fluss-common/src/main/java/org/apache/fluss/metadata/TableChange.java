@@ -21,6 +21,9 @@ import org.apache.fluss.types.DataType;
 
 import javax.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -45,7 +48,7 @@ public interface TableChange {
             DataType dataType,
             @Nullable String comment,
             ColumnPosition position) {
-        return new AddColumn(columnName, dataType, comment, position, null);
+        return new AddColumn(columnName, dataType, comment, position, null, null);
     }
 
     /**
@@ -59,7 +62,43 @@ public interface TableChange {
             @Nullable String comment,
             ColumnPosition position,
             @Nullable AggFunction aggFunction) {
-        return new AddColumn(columnName, dataType, comment, position, aggFunction);
+        return new AddColumn(columnName, dataType, comment, position, aggFunction, null);
+    }
+
+    /**
+     * A table change to add a column to the sequence group identified by its ordered sequence
+     * columns.
+     *
+     * @param columnName column name
+     * @param dataType column data type
+     * @param comment optional column comment
+     * @param position column position
+     * @param sequenceColumns the sequence columns identifying the existing group, in comparison
+     *     order
+     * @return a TableChange representing the modification
+     */
+    static AddColumn addColumnToSequenceGroup(
+            String columnName,
+            DataType dataType,
+            @Nullable String comment,
+            ColumnPosition position,
+            List<String> sequenceColumns) {
+        return addColumnToSequenceGroup(
+                columnName, dataType, comment, position, null, sequenceColumns);
+    }
+
+    /** A table change to add a column with an aggregation function to a sequence group. */
+    static AddColumn addColumnToSequenceGroup(
+            String columnName,
+            DataType dataType,
+            @Nullable String comment,
+            ColumnPosition position,
+            @Nullable AggFunction aggFunction,
+            List<String> sequenceColumns) {
+        checkArgument(
+                sequenceColumns != null && !sequenceColumns.isEmpty(),
+                "Sequence group columns must not be null or empty.");
+        return new AddColumn(columnName, dataType, comment, position, aggFunction, sequenceColumns);
     }
 
     /**
@@ -304,6 +343,7 @@ public interface TableChange {
         private final DataType dataType;
         private final @Nullable String comment;
         private final @Nullable AggFunction aggFunction;
+        private final @Nullable List<String> sequenceGroupSequenceColumns;
 
         private final ColumnPosition position;
 
@@ -312,12 +352,18 @@ public interface TableChange {
                 DataType dataType,
                 @Nullable String comment,
                 ColumnPosition position,
-                @Nullable AggFunction aggFunction) {
+                @Nullable AggFunction aggFunction,
+                @Nullable List<String> sequenceGroupSequenceColumns) {
             this.name = name;
             this.dataType = dataType;
             this.comment = comment;
             this.position = position;
             this.aggFunction = aggFunction;
+            this.sequenceGroupSequenceColumns =
+                    sequenceGroupSequenceColumns == null
+                            ? null
+                            : Collections.unmodifiableList(
+                                    new ArrayList<>(sequenceGroupSequenceColumns));
         }
 
         public String getName() {
@@ -341,6 +387,11 @@ public interface TableChange {
             return Optional.ofNullable(aggFunction);
         }
 
+        /** Returns the ordered sequence columns identifying the group to extend, if any. */
+        public Optional<List<String>> getSequenceGroupSequenceColumns() {
+            return Optional.ofNullable(sequenceGroupSequenceColumns);
+        }
+
         @Override
         public String toString() {
             String result =
@@ -355,6 +406,9 @@ public interface TableChange {
                             + '\'';
             if (aggFunction != null) {
                 result += ", aggFunction=" + aggFunction;
+            }
+            if (sequenceGroupSequenceColumns != null) {
+                result += ", sequenceGroupSequenceColumns=" + sequenceGroupSequenceColumns;
             }
             return result + ", position=" + position + '}';
         }

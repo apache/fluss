@@ -106,7 +106,8 @@ public enum ApiKeys {
     LAKE_TIERING_HEARTBEAT(1042, 0, 0, PRIVATE),
     CONTROLLED_SHUTDOWN(1043, 0, 0, PRIVATE),
     // Version 1: supports modifying the table distribution's bucket count.
-    ALTER_TABLE(1044, 0, 1, PUBLIC),
+    // Version 2: supports adding columns to existing sequence groups.
+    ALTER_TABLE(1044, 0, 2, PUBLIC),
     DESCRIBE_CLUSTER_CONFIGS(1045, 0, 0, PUBLIC),
     ALTER_CLUSTER_CONFIGS(1046, 0, 0, PUBLIC),
     ADD_SERVER_TAG(1047, 0, 0, PUBLIC),
@@ -158,6 +159,9 @@ public enum ApiKeys {
 
     /** First CREATE_TABLE version supporting sequence groups. */
     public static final short CREATE_TABLE_SEQUENCE_GROUPS_MIN_VERSION = 2;
+
+    /** First ALTER_TABLE version supporting additions to existing sequence groups. */
+    public static final short ALTER_TABLE_SEQUENCE_GROUPS_MIN_VERSION = 2;
 
     /** First FETCH_LOG version supporting explicit read_mode. */
     public static final short FETCH_LOG_READ_MODE_VERSION = 2;

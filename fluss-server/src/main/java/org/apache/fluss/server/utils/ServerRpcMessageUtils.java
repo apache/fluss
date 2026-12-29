@@ -29,15 +29,11 @@ import org.apache.fluss.config.cluster.AlterConfigOpType;
 import org.apache.fluss.config.cluster.ColumnPositionType;
 import org.apache.fluss.config.cluster.ConfigEntry;
 import org.apache.fluss.exception.InvalidColumnProjectionException;
-import org.apache.fluss.exception.InvalidConfigException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.fs.token.ObtainedSecurityToken;
 import org.apache.fluss.lake.committer.LakeCommitResult;
-import org.apache.fluss.metadata.AggFunction;
-import org.apache.fluss.metadata.AggFunctionType;
-import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseSummary;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -472,37 +468,11 @@ public class ServerRpcMessageUtils {
                 .filter(Objects::nonNull)
                 .map(
                         pbAddColumn -> {
-                            AggFunction aggFunction = toAggFunction(pbAddColumn);
-                            return TableChange.addColumn(
-                                    pbAddColumn.getColumnName(),
-                                    JsonSerdeUtils.readValue(
-                                            pbAddColumn.getDataTypeJson(),
-                                            DataTypeJsonSerde.INSTANCE),
-                                    pbAddColumn.hasComment() ? pbAddColumn.getComment() : null,
-                                    toColumnPosition(pbAddColumn.getColumnPositionType()),
-                                    aggFunction);
+                            return ServerTableChangeUtils.toAddColumn(
+                                    pbAddColumn,
+                                    toColumnPosition(pbAddColumn.getColumnPositionType()));
                         })
                 .collect(Collectors.toList());
-    }
-
-    private static AggFunction toAggFunction(PbAddColumn pbAddColumn) {
-        if (!pbAddColumn.hasAggFunctionType()) {
-            return null;
-        }
-
-        AggFunctionType type = AggFunctionType.fromString(pbAddColumn.getAggFunctionType());
-        if (type == null) {
-            throw new InvalidConfigException(
-                    String.format(
-                            "Unknown aggregation function type: %s",
-                            pbAddColumn.getAggFunctionType()));
-        }
-
-        Map<String, String> parameters = new HashMap<>();
-        for (PbKeyValue parameter : pbAddColumn.getAggFunctionParamsList()) {
-            parameters.put(parameter.getKey(), parameter.getValue());
-        }
-        return AggFunctions.of(type, parameters);
     }
 
     public static List<TableChange.SchemaChange> toDropColumns(List<PbDropColumn> dropColumns) {

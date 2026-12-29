@@ -95,6 +95,18 @@ public class SchemaUpdate {
             builder.withComment(comment);
         }
 
+        addColumn
+                .getSequenceGroupSequenceColumns()
+                .ifPresent(
+                        sequenceColumns -> {
+                            try {
+                                builder.addColumnToSequenceGroup(
+                                        sequenceColumns, addColumn.getName());
+                            } catch (IllegalArgumentException e) {
+                                throw new InvalidAlterTableException(e.getMessage(), e);
+                            }
+                        });
+
         return this;
     }
 

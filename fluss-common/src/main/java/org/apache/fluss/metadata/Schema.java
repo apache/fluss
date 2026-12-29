@@ -585,6 +585,40 @@ public final class Schema implements Serializable {
         }
 
         /**
+         * Adds a protected column to an existing sequence group identified by its ordered sequence
+         * columns.
+         *
+         * @param sequenceColumns the group's sequence columns, in comparison order
+         * @param protectedColumn the new protected column
+         * @return this builder
+         * @throws IllegalArgumentException if the group does not exist
+         */
+        @Internal
+        public Builder addColumnToSequenceGroup(
+                List<String> sequenceColumns, String protectedColumn) {
+            for (int i = 0; i < sequenceGroups.size(); i++) {
+                SequenceGroup group = sequenceGroups.get(i);
+                if (group.getSequenceColumnNames().equals(sequenceColumns)) {
+                    List<String> protectedColumns =
+                            new ArrayList<>(group.getProtectedColumnNames());
+                    protectedColumns.add(protectedColumn);
+                    sequenceGroups.set(
+                            i,
+                            new SequenceGroup(
+                                    group.getName(),
+                                    group.getSequenceColumnNames(),
+                                    protectedColumns,
+                                    group.isRemoveRecordOnDelete()));
+                    return this;
+                }
+            }
+            throw new IllegalArgumentException(
+                    String.format(
+                            "Sequence group with sequence columns %s does not exist.",
+                            sequenceColumns));
+        }
+
+        /**
          * Declares a primary key constraint for a set of given columns. Primary key uniquely
          * identify a row in a table. Neither of columns in a primary can be nullable. Adding a
          * primary key will force the column(s) to be marked {@code NOT NULL}. A table can have at

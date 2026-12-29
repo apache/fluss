@@ -22,6 +22,7 @@ import org.apache.fluss.compression.ArrowCompressionInfo;
 import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.InvalidTargetColumnException;
 import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -71,6 +72,7 @@ import javax.annotation.Nullable;
 import javax.annotation.concurrent.NotThreadSafe;
 
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
@@ -359,6 +361,8 @@ public final class KvWriteProcessor {
         Schema latestSchema = schemaInfo.getSchema();
         short latestSchemaId = (short) schemaInfo.getSchemaId();
         validateSchemaId(kvRecords.schemaId(), latestSchemaId);
+        validateSequenceGroupTargets(
+                kvRecords.schemaId(), latestSchemaId, latestSchema, targetColumns);
 
         AutoIncrementUpdater autoIncrementUpdater =
                 autoIncrementManager.getUpdaterForSchema(kvFormat, latestSchemaId);
@@ -373,6 +377,52 @@ public final class KvWriteProcessor {
                                 targetColumns, latestSchemaId, latestSchema);
         return new WriteContext(
                 latestSchema, latestSchemaId, autoIncrementUpdater, configuredRowMerger);
+    }
+
+    private void validateSequenceGroupTargets(
+            short inputSchemaId,
+            short latestSchemaId,
+            Schema latestSchema,
+            @Nullable int[] targetColumns) {
+        if (inputSchemaId == latestSchemaId || latestSchema.getSequenceGroups().isEmpty()) {
+            return;
+        }
+
+        Schema inputSchema = schemaGetter.getSchema(inputSchemaId);
+        Set<Integer> targetedColumnIds = new HashSet<>();
+        if (targetColumns == null) {
+            inputSchema.getColumns().forEach(column -> targetedColumnIds.add(column.getColumnId()));
+        } else {
+            for (int targetColumn : targetColumns) {
+                if (targetColumn < 0 || targetColumn >= inputSchema.getColumns().size()) {
+                    throw new InvalidTargetColumnException(
+                            String.format(
+                                    "Target column index %s is not present in schema %s.",
+                                    targetColumn, inputSchemaId));
+                }
+                targetedColumnIds.add(inputSchema.getColumns().get(targetColumn).getColumnId());
+            }
+        }
+
+        for (Schema.SequenceGroup group : latestSchema.getSequenceGroups()) {
+            List<String> groupColumns = new ArrayList<>();
+            groupColumns.addAll(group.getSequenceColumnNames());
+            groupColumns.addAll(group.getProtectedColumnNames());
+
+            boolean targetsGroup = false;
+            boolean coversGroup = true;
+            for (String columnName : groupColumns) {
+                int columnId = latestSchema.getColumn(columnName).getColumnId();
+                targetsGroup |= targetedColumnIds.contains(columnId);
+                coversGroup &= targetedColumnIds.contains(columnId);
+            }
+            if (targetsGroup && !coversGroup) {
+                throw new InvalidTargetColumnException(
+                        String.format(
+                                "The target write columns must cover the sequence group ordered by %s entirely or not at all.",
+                                group.getSequenceColumnNames()));
+            }
+        }
     }
 
     private void validateSchemaId(short schemaIdOfNewData, short latestSchemaId) {

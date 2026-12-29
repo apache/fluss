@@ -54,6 +54,7 @@ import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
+import org.apache.fluss.rpc.messages.PbAddColumn;
 import org.apache.fluss.rpc.messages.PbApiVersion;
 import org.apache.fluss.rpc.messages.PbFetchLogReqForTable;
 import org.apache.fluss.rpc.messages.PbLookupReqForBucket;
@@ -106,6 +107,7 @@ import java.net.Socket;
 import java.nio.channels.ClosedChannelException;
 import java.time.Duration;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -618,6 +620,40 @@ public class ServerConnectionTest {
                     .isInstanceOf(UnsupportedVersionException.class)
                     .hasMessageContaining("requires ALTER_TABLE version 1 or newer")
                     .hasMessageContaining("negotiated version 0");
+        } finally {
+            connection.close().get();
+        }
+    }
+
+    @Test
+    void testRejectSequenceGroupColumnAdditionForOldServer() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            AlterTableRequest request = new AlterTableRequest();
+            request.addAllAddColumns(
+                    Collections.singletonList(
+                            new PbAddColumn()
+                                    .addAllSequenceGroupSequenceColumns(
+                                            Collections.singletonList("pay_time"))));
+
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.ALTER_TABLE, (short) 1, request))
+                    .isInstanceOf(UnsupportedVersionException.class)
+                    .hasMessageContaining(
+                            "requires ALTER_TABLE version "
+                                    + ApiKeys.ALTER_TABLE_SEQUENCE_GROUPS_MIN_VERSION);
+            connection.validateVersionCompatibility(ApiKeys.ALTER_TABLE, (short) 2, request);
         } finally {
             connection.close().get();
         }
