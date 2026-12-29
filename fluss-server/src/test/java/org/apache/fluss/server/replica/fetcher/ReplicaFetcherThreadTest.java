@@ -476,6 +476,79 @@ public class ReplicaFetcherThreadTest {
     }
 
     @Test
+    void testFollowerResyncsWhenLogsDivergeBelowLeaderEndOffsetSnapshot() throws Exception {
+        Replica leaderReplica = leaderRM.getReplicaOrException(tb);
+        Replica followerReplica = followerRM.getReplicaOrException(tb);
+
+        // 1. leader and follower share five batches of writer 100.
+        CompletableFuture<List<ProduceLogResultForBucket>> future;
+        for (int i = 0; i < 5; i++) {
+            future = new CompletableFuture<>();
+            leaderRM.appendRecordsToLog(
+                    1000,
+                    1,
+                    Collections.singletonMap(
+                            tb, genMemoryLogRecordsWithWriterId(DATA1, 100L, i, i * 10L)),
+                    null,
+                    future::complete);
+            assertThat(future.get())
+                    .containsOnly(new ProduceLogResultForBucket(tb, i * 10L, i * 10L + 10L));
+            followerReplica.appendRecordsToFollower(
+                    genMemoryLogRecordsWithWriterId(DATA1, 100L, i, i * 10L));
+        }
+
+        // 2. offsets 50 to 60 diverge: the follower kept a batch of writer 101 from an old leader,
+        // while the new leader wrote the next batch of writer 100 there.
+        followerReplica.appendRecordsToFollower(
+                genMemoryLogRecordsWithWriterId(DATA1, 101L, 0, 50L));
+        future = new CompletableFuture<>();
+        leaderRM.appendRecordsToLog(
+                1000,
+                1,
+                Collections.singletonMap(tb, genMemoryLogRecordsWithWriterId(DATA1, 100L, 5, 50L)),
+                null,
+                future::complete);
+        assertThat(future.get()).containsOnly(new ProduceLogResultForBucket(tb, 50L, 60L));
+
+        // 3. the leader takes over again with an end offset snapshot equal to the follower's log
+        // end offset, so truncating to the snapshot cannot remove the divergent batch.
+        leaderReplica.updateLeaderEndOffsetSnapshot();
+        assertThat(followerReplica.getLocalLogEndOffset()).isEqualTo(60L);
+        followerFetcher.addBuckets(
+                Collections.singletonMap(
+                        tb,
+                        new InitialFetchStatus(
+                                DATA1_TABLE_ID, DATA1_TABLE_PATH, leader.id(), 60L)));
+        followerFetcher.start();
+
+        // 4. the next batch of writer 100 is out of order on the follower (seq 6 after seq 4).
+        future = new CompletableFuture<>();
+        leaderRM.appendRecordsToLog(
+                1000,
+                1,
+                Collections.singletonMap(tb, genMemoryLogRecordsWithWriterId(DATA1, 100L, 6, 60L)),
+                null,
+                future::complete);
+        assertThat(future.get()).containsOnly(new ProduceLogResultForBucket(tb, 60L, 70L));
+
+        // 5. the follower copies the leader's log again and drops the divergent batch.
+        retry(
+                Duration.ofSeconds(20),
+                () -> {
+                    assertThat(followerReplica.getLocalLogEndOffset()).isEqualTo(70L);
+                    assertThat(followerReplica.getLogTablet().writerStateManager().activeWriters())
+                            .containsOnlyKeys(100L);
+                    assertThat(
+                                    followerReplica
+                                            .getLogTablet()
+                                            .writerStateManager()
+                                            .lastEntry(100L)
+                                            .map(WriterStateEntry::lastBatchSequence))
+                            .hasValue(6);
+                });
+    }
+
+    @Test
     void testAppendAsFollowerThrowOutOfOrderSequenceException() throws Exception {
         Replica followerReplica = followerRM.getReplicaOrException(tb);
 

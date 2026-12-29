@@ -415,20 +415,33 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                 leader.fetchLeaderEndOffsetSnapshot(tableBucket).get();
         long localLogEndOffset =
                 replicaManager.getReplicaOrException(tableBucket).getLocalLogEndOffset();
+        long nextFetchOffset;
         if (leaderLocalEndOffsetWhileBecomeLeader != 0L
                 && leaderLocalEndOffsetWhileBecomeLeader < localLogEndOffset) {
             // truncate to leaderEndOffsetSnapshot to reset follower's WriterState and fetch offset.
             truncate(tableBucket, leaderLocalEndOffsetWhileBecomeLeader);
-
-            // update fetch status.
-            BucketFetchStatus bucketFetchStatus =
-                    new BucketFetchStatus(
-                            tableBucket.getTableId(),
-                            tablePath,
-                            leaderLocalEndOffsetWhileBecomeLeader,
-                            null);
-            fairBucketStatusMap.updateAndMoveToEnd(tableBucket, bucketFetchStatus);
+            nextFetchOffset = leaderLocalEndOffsetWhileBecomeLeader;
+        } else {
+            // The logs diverge below the snapshot, so truncating to it would change nothing and
+            // the same batch would fail forever. Copy the leader's local log again instead.
+            long leaderStartOffset =
+                    leader.fetchLocalLogStartOffset(tableBucket)
+                            .get(timeoutSeconds, TimeUnit.SECONDS);
+            LOG.warn(
+                    "Leader end offset snapshot {} of bucket {} is not below the follower's log end "
+                            + "offset {}, truncating fully and fetching again from the leader's "
+                            + "start offset {}",
+                    leaderLocalEndOffsetWhileBecomeLeader,
+                    tableBucket,
+                    localLogEndOffset,
+                    leaderStartOffset);
+            truncateFullyAndStartAt(tableBucket, leaderStartOffset);
+            nextFetchOffset = leaderStartOffset;
         }
+
+        BucketFetchStatus bucketFetchStatus =
+                new BucketFetchStatus(tableBucket.getTableId(), tablePath, nextFetchOffset, null);
+        fairBucketStatusMap.updateAndMoveToEnd(tableBucket, bucketFetchStatus);
     }
 
     private boolean handleOutOfRangeError(TableBucket tableBucket, BucketFetchStatus fetchStatus) {
