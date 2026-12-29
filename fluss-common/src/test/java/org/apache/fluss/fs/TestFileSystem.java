@@ -29,6 +29,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -51,6 +52,8 @@ public class TestFileSystem extends LocalFileSystem {
 
     // number of upcoming create() calls that throw an IOException
     private static final AtomicInteger createFailuresRemaining = new AtomicInteger(0);
+
+    private static final Set<FsPath> failNextDeleteDirectories = ConcurrentHashMap.newKeySet();
 
     // creates and deletes recorded since recordWrites was turned on, in call order
     private static final List<String> recordedWrites = new ArrayList<>();
@@ -92,6 +95,11 @@ public class TestFileSystem extends LocalFileSystem {
     /** Makes the next {@code failures} calls to {@link #create} throw an {@link IOException}. */
     public static void failNextCreates(int failures) {
         createFailuresRemaining.set(failures);
+    }
+
+    /** Makes the next delete of a direct child of this directory throw an IOException. */
+    public static void failNextDeleteUnder(FsPath directory) {
+        failNextDeleteDirectories.add(directory);
     }
 
     /**
@@ -145,6 +153,10 @@ public class TestFileSystem extends LocalFileSystem {
 
     @Override
     public boolean delete(final FsPath f, final boolean recursive) throws IOException {
+        FsPath parent = f.getParent();
+        if (parent != null && failNextDeleteDirectories.remove(parent)) {
+            throw new IOException("Injected delete failure for " + f);
+        }
         boolean deleted = super.delete(f, recursive);
         record("delete " + (recursive ? "-r " : "") + f.getPath() + " " + deleted);
         return deleted;

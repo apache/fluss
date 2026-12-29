@@ -134,6 +134,19 @@ public class RebalanceTaskJsonSerdeTest extends JsonSerdeTestBase<RebalanceTask>
     }
 
     @Test
+    void testWithStateReusesGroupedPlan() {
+        RebalanceTask task = createObjects()[0];
+        RebalanceTask updated =
+                task.withState(COMPLETED, false, Collections.emptySet(), 1_000L, 2_000L);
+
+        assertThat(updated.getPlanForBuckets()).isSameAs(task.getPlanForBuckets());
+        assertThat(updated.getPlanForBucketsOfPartitionedTable())
+                .isSameAs(task.getPlanForBucketsOfPartitionedTable());
+        assertThat(updated.getRebalanceStatus()).isEqualTo(COMPLETED);
+        assertThat(task.getRebalanceStatus()).isEqualTo(NOT_STARTED);
+    }
+
+    @Test
     void testDeserializeLegacyTaskWithoutCancelRequested() throws IOException {
         String legacyJson =
                 expectedJsons()[0]

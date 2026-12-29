@@ -61,6 +61,7 @@ import org.apache.fluss.server.zk.data.LeaderAndIsr;
 import org.apache.fluss.server.zk.data.PartitionAssignment;
 import org.apache.fluss.server.zk.data.PartitionRegistration;
 import org.apache.fluss.server.zk.data.RebalanceTask;
+import org.apache.fluss.server.zk.data.RebalanceTaskZNodeData;
 import org.apache.fluss.server.zk.data.RecoverySnapshot;
 import org.apache.fluss.server.zk.data.RemoteLogManifestHandle;
 import org.apache.fluss.server.zk.data.ResourceAcl;
@@ -2357,10 +2358,11 @@ public class ZooKeeperClient implements AutoCloseable {
         deletePath(ServerTagsZNode.path());
     }
 
+    /** Creates or replaces a legacy inline rebalance task for tests. */
+    @VisibleForTesting
     public void registerRebalanceTask(RebalanceTask rebalanceTask) throws Exception {
         String path = RebalanceZNode.path();
-        Stat stat = zkClient.checkExists().forPath(path);
-        if (stat == null) {
+        if (zkClient.checkExists().forPath(path) == null) {
             zkClient.create()
                     .creatingParentsIfNeeded()
                     .withMode(CreateMode.PERSISTENT)
@@ -2370,9 +2372,39 @@ public class ZooKeeperClient implements AutoCloseable {
         }
     }
 
+    /** Reads a legacy inline rebalance task for tests. */
+    @VisibleForTesting
     public Optional<RebalanceTask> getRebalanceTask() throws Exception {
+        return getOrEmpty(RebalanceZNode.path()).map(RebalanceZNode::decode);
+    }
+
+    /** Gets the rebalance znode data together with the ZK version captured by the same read. */
+    public Optional<VersionedData<RebalanceTaskZNodeData>> getRebalanceTaskDataWithVersion()
+            throws Exception {
+        return getVersionedData(RebalanceZNode.path(), RebalanceZNode::decodeData);
+    }
+
+    /** Writes the rebalance znode with coordinator-epoch fencing and znode CAS. */
+    public void upsertRebalanceTaskData(
+            RebalanceTaskZNodeData data,
+            int expectedRebalanceZkVersion,
+            int expectedCoordinatorEpochZkVersion)
+            throws Exception {
         String path = RebalanceZNode.path();
-        return getOrEmpty(path).map(RebalanceZNode::decode);
+        byte[] encoded = RebalanceZNode.encode(data);
+        if (expectedRebalanceZkVersion == ZkVersion.UNKNOWN_VERSION.getVersion()) {
+            createRecursiveWithEpochCheck(path, encoded, expectedCoordinatorEpochZkVersion, true);
+            return;
+        }
+        CuratorOp op = zkOp.updateOp(path, encoded, expectedRebalanceZkVersion);
+        zkClient.transaction()
+                .forOperations(wrapRequestWithEpochCheck(op, expectedCoordinatorEpochZkVersion));
+    }
+
+    /** Fences rebalance write confirmation on the observed znode version and coordinator epoch. */
+    public void checkRebalanceTaskVersion(int zkVersion, int epochVersion) throws Exception {
+        CuratorOp op = zkOp.checkOp(RebalanceZNode.path(), zkVersion);
+        zkClient.transaction().forOperations(wrapRequestWithEpochCheck(op, epochVersion));
     }
 
     /** Deletes the rebalance task from ZooKeeper. Only for testing propose now */
@@ -2767,7 +2799,7 @@ public class ZooKeeperClient implements AutoCloseable {
      *
      * @param path the path to create
      * @param data the data to write
-     * @param throwIfPathExists whether to throw exception if path exist
+     * @param throwIfPathExists whether to throw if the target node already exists
      * @throws Exception if any error occurs
      */
     public void createRecursiveWithEpochCheck(
@@ -2802,8 +2834,7 @@ public class ZooKeeperClient implements AutoCloseable {
             } else {
                 // indexOfLastSlash > 0
                 String parentPath = path.substring(0, indexOfLastSlash);
-                createRecursiveWithEpochCheck(
-                        parentPath, null, expectedZkVersion, throwIfPathExists);
+                createRecursiveWithEpochCheck(parentPath, null, expectedZkVersion, false);
                 // After creating parent (or if parent is root), retry creating the original path
                 zkClient.transaction().forOperations(ops);
             }
