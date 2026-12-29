@@ -43,6 +43,7 @@ import org.apache.fluss.exception.LeaderNotAvailableException;
 import org.apache.fluss.exception.NotCoordinatorLeaderException;
 import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.BucketInfo;
 import org.apache.fluss.metadata.DatabaseChange;
@@ -821,6 +822,40 @@ public class FlussAdmin implements Admin {
     }
 
     @Override
+    public ListOffsetsResult listOffsets(
+            TablePath tablePath,
+            long tableId,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
+        checkNotNull(tablePath, "tablePath must not be null");
+        checkNotNull(buckets, "buckets must not be null");
+        checkNotNull(offsetSpec, "offsetSpec must not be null");
+
+        TableInfo tableInfo = getTableInfo(tablePath).join();
+        if (tableInfo.getTableId() != tableId) {
+            throw new TableNotExistException(
+                    String.format(
+                            "Table '%s' with ID %d no longer exists. The current table ID is %d.",
+                            tablePath, tableId, tableInfo.getTableId()));
+        }
+        checkArgument(
+                tableInfo.isPartitioned() == (partitionId != null),
+                "A partition ID must be specified for a partitioned table "
+                        + "and must be null for a non-partitioned table.");
+        if (buckets.isEmpty()) {
+            return new ListOffsetsResult(Collections.emptyMap());
+        }
+
+        // Invalidation also removes the bucket count needed by concurrent lookups. Refresh the
+        // whole table or partition once on a private snapshot via leaderFor.
+        MetadataUpdater routing = metadataUpdater.copy();
+        routing.invalidBucketMeta(
+                tablePath, new TableBucket(tableId, partitionId, buckets.iterator().next()));
+        return listOffsets(routing, tableInfo, partitionId, buckets, offsetSpec);
+    }
+
+    @Override
     public AlterConsumerGroupOffsetsResult alterConsumerGroupOffsets(
             String groupId, Map<TableBucket, OffsetMetadata> newOffsets) {
         checkNotNull(groupId, "groupId must not be null");
@@ -1096,6 +1131,15 @@ public class FlussAdmin implements Admin {
             metadataUpdater.updatePhysicalTableMetadata(Collections.singleton(physicalTablePath));
             partitionId = metadataUpdater.getPartitionIdOrElseThrow(physicalTablePath);
         }
+        return listOffsets(metadataUpdater, tableInfo, partitionId, buckets, offsetSpec);
+    }
+
+    private static ListOffsetsResult listOffsets(
+            MetadataUpdater metadataUpdater,
+            TableInfo tableInfo,
+            @Nullable Long partitionId,
+            Collection<Integer> buckets,
+            OffsetSpec offsetSpec) {
         Map<Integer, ListOffsetsRequest> requestMap =
                 prepareListOffsetsRequests(
                         metadataUpdater,

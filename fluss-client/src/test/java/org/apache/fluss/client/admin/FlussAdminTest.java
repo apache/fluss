@@ -29,6 +29,8 @@ import org.apache.fluss.exception.AuthorizationException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
+import org.apache.fluss.exception.LeaderNotAvailableException;
+import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleMetadataException;
 import org.apache.fluss.exception.UnsupportedVersionException;
@@ -37,6 +39,7 @@ import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.metadata.TableOrPartition;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.rpc.gateway.TabletServerGateway;
@@ -48,7 +51,9 @@ import org.apache.fluss.rpc.messages.DescribeClusterResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerResponse;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsRequest;
 import org.apache.fluss.rpc.messages.GetDeletionVectorsResponse;
+import org.apache.fluss.rpc.messages.GetTableInfoResponse;
 import org.apache.fluss.rpc.messages.ListConsumerGroupsResponse;
+import org.apache.fluss.rpc.messages.ListOffsetsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
 import org.apache.fluss.rpc.messages.MetadataResponse;
@@ -73,6 +78,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -83,6 +89,91 @@ class FlussAdminTest {
             new ServerNode(0, "old-coordinator", 9123, ServerType.COORDINATOR);
     private static final ServerNode TABLET_SERVER =
             new ServerNode(1, "tablet", 9124, ServerType.TABLET_SERVER);
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testListOffsetsByIdPreservesSharedRoutingDuringRetries(boolean retrySucceeds)
+            throws Exception {
+        TablePath path = TablePath.of("db", "table");
+        byte[] tableJson = DATA1_PARTITIONED_TABLE_DESCRIPTOR.toJsonBytes();
+        GetTableInfoResponse info =
+                new GetTableInfoResponse()
+                        .setTableId(1)
+                        .setSchemaId(1)
+                        .setTableJson(tableJson)
+                        .setBucketCountEpoch(1)
+                        .setCreatedTime(0)
+                        .setModifiedTime(0);
+        MetadataResponse metadata = new MetadataResponse();
+        metadata.addTabletServer().setNodeId(1).setHost("tablet").setPort(9124);
+        metadata.addTabletServer().setNodeId(2).setHost("other").setPort(9125);
+        metadata.addTabletServer().setNodeId(3).setHost("third").setPort(9126);
+        metadata.addTableMetadata()
+                .setTableId(1)
+                .setTableJson(tableJson)
+                .setBucketCountEpoch(1)
+                .setTablePath()
+                .setDatabaseName(path.getDatabaseName())
+                .setTableName(path.getTableName());
+        metadata.addPartitionMetadata()
+                .setTableId(1)
+                .setPartitionId(2)
+                .setPartitionName("2026")
+                .setBucketCount(1)
+                .addBucketMetadata()
+                .setBucketId(0)
+                .setLeaderId(1);
+
+        TableOrPartition partition = TableOrPartition.ofPartition(2L);
+        AtomicReference<MetadataUpdater> shared = new AtomicReference<>();
+        List<ServerNode> refreshes = new ArrayList<>();
+        TestingRpcClient client =
+                new TestingRpcClient(
+                        (node, api) -> {
+                            if (api == ApiKeys.GET_TABLE_INFO) {
+                                return CompletableFuture.completedFuture(info);
+                            }
+                            if (api == ApiKeys.GET_METADATA) {
+                                if (shared.get() == null) {
+                                    return CompletableFuture.completedFuture(metadata);
+                                }
+                                // A concurrent lookup must still see the old partition's layout.
+                                assertThat(shared.get().getCluster().getBucketCount(partition))
+                                        .contains(1);
+                                refreshes.add(node);
+                                if (refreshes.size() == 1 || !retrySucceeds) {
+                                    return failed(
+                                            new NetworkException("Tablet server unavailable"));
+                                }
+                                return CompletableFuture.completedFuture(metadata);
+                            }
+                            assertThat(api).isEqualTo(ApiKeys.LIST_OFFSETS);
+                            assertThat(node.id()).isEqualTo(2);
+                            ListOffsetsResponse response = new ListOffsetsResponse();
+                            response.addBucketsResp().setBucketId(0).setOffset(42L);
+                            return CompletableFuture.completedFuture(response);
+                        });
+        MetadataUpdater updater = createMetadataUpdater(client, TABLET_SERVER);
+        updater.updateTableOrPartitionMetadata(path, 2L);
+        shared.set(updater);
+        metadata.getPartitionMetadataAt(0).getBucketMetadataAt(0).setLeaderId(2);
+        try (FlussAdmin admin = new FlussAdmin(client, updater)) {
+            List<Integer> buckets = Collections.singletonList(0);
+            OffsetSpec spec = new OffsetSpec.LatestSpec();
+            if (retrySucceeds) {
+                assertThat(
+                                admin.listOffsets(path, 1L, 2L, buckets, spec)
+                                        .all()
+                                        .get(10, TimeUnit.SECONDS))
+                        .containsEntry(0, 42L);
+            } else {
+                assertThatThrownBy(() -> admin.listOffsets(path, 1L, 2L, buckets, spec))
+                        .isInstanceOf(LeaderNotAvailableException.class);
+            }
+            assertThat(refreshes).hasSize(retrySucceeds ? 2 : 3).doesNotHaveDuplicates();
+            assertThat(updater.getCluster().getBucketCount(partition)).contains(1);
+        }
+    }
 
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
@@ -586,6 +677,11 @@ class FlussAdminTest {
     }
 
     private static FlussAdmin createAdmin(TestingRpcClient client, ServerNode cachedServer) {
+        return new FlussAdmin(client, createMetadataUpdater(client, cachedServer));
+    }
+
+    private static MetadataUpdater createMetadataUpdater(
+            TestingRpcClient client, ServerNode cachedServer) {
         Cluster cluster =
                 new Cluster(
                         Collections.singletonMap(cachedServer.id(), cachedServer),
@@ -595,7 +691,7 @@ class FlussAdminTest {
                         Collections.emptyMap(),
                         Collections.emptyMap(),
                         Collections.emptyMap());
-        return new FlussAdmin(client, new MetadataUpdater(client, new Configuration(), cluster));
+        return new MetadataUpdater(client, new Configuration(), cluster);
     }
 
     private static CompletableFuture<ApiMessage> foundOwner(ServerNode owner) {

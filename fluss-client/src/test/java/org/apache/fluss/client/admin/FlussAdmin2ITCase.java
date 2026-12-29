@@ -20,6 +20,8 @@
 package org.apache.fluss.client.admin;
 
 import org.apache.fluss.client.FlussConnection;
+import org.apache.fluss.client.table.Table;
+import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.utils.ClientRpcMessageUtils;
 import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.rebalance.ServerTag;
@@ -30,6 +32,8 @@ import org.apache.fluss.exception.InvalidAlterTableException;
 import org.apache.fluss.exception.InvalidPartitionException;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.PartitionAlreadyExistsException;
+import org.apache.fluss.exception.PartitionNotExistException;
+import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.PartitionSpec;
@@ -72,7 +76,10 @@ import java.util.Map;
 
 import static org.apache.fluss.metadata.DataLakeFormat.PAIMON;
 import static org.apache.fluss.record.TestData.DATA1_PARTITIONED_TABLE_DESCRIPTOR;
+import static org.apache.fluss.record.TestData.DATA1_SCHEMA;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
+import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
@@ -634,6 +641,87 @@ class FlussAdmin2ITCase extends ClientToServerITCaseBase {
             ((FlussConnection) conn).getMetadataUpdater().refreshClusterUntilAvailable();
             admin.removeServerTag(Collections.singletonList(0), ServerTag.TEMPORARY_OFFLINE).get();
         }
+    }
+
+    @Test
+    void testListOffsetsByTableId() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "offsets_by_table_id");
+        long tableId = createTable(path, DATA1_TABLE_DESCRIPTOR, true);
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+        List<Integer> buckets = Arrays.asList(0, 1, 2);
+        OffsetSpec latest = new OffsetSpec.LatestSpec();
+        for (OffsetSpec spec :
+                Arrays.asList(
+                        new OffsetSpec.EarliestSpec(), latest, new OffsetSpec.TimestampSpec(0))) {
+            assertThat(admin.listOffsets(path, tableId, null, buckets, spec).all().get())
+                    .isEqualTo(admin.listOffsets(path, buckets, spec).all().get());
+        }
+        assertThatThrownBy(() -> admin.listOffsets(path, tableId, 1L, buckets, latest))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        admin.dropTable(path, false).get();
+        admin.createTable(path, DATA1_TABLE_DESCRIPTOR, false).get();
+        long newTableId = admin.getTableInfo(path).get().getTableId();
+        FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(newTableId);
+        assertThatThrownBy(() -> admin.listOffsets(path, tableId, null, buckets, latest))
+                .isInstanceOf(TableNotExistException.class);
+        assertThat(admin.listOffsets(path, newTableId, null, buckets, latest).all().get())
+                .containsOnlyKeys(buckets);
+    }
+
+    @Test
+    void testListOffsetsByPartitionId() throws Exception {
+        TablePath path = tableNames.tablePath("test_db", "offsets_by_partition_id");
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(DATA1_SCHEMA)
+                        .distributedBy(1)
+                        .partitionedBy("b")
+                        .build();
+        long tableId = createTable(path, descriptor, true);
+        PartitionSpec partition = newPartitionSpec("b", "east");
+        long partitionId = createPartitionAndWait(path, tableId, partition);
+        List<Integer> buckets = Collections.singletonList(0);
+        OffsetSpec latest = new OffsetSpec.LatestSpec();
+        assertThatThrownBy(() -> admin.listOffsets(path, tableId, null, buckets, latest))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        long start =
+                admin.listOffsets(path, tableId, partitionId, buckets, latest)
+                        .bucketResult(0)
+                        .get();
+        try (Table table = conn.getTable(path)) {
+            AppendWriter writer = table.newAppend().createWriter();
+            writer.append(row(1, "east"));
+            writer.flush();
+        }
+        assertThat(admin.listOffsets(path, tableId, partitionId, buckets, latest).all().get())
+                .isEqualTo(admin.listOffsets(path, "east", buckets, latest).all().get())
+                .containsEntry(0, start + 1);
+
+        admin.dropPartition(path, partition, false).get();
+        long newPartitionId = createPartitionAndWait(path, tableId, partition);
+        assertThat(newPartitionId).isNotEqualTo(partitionId);
+        retry(
+                Duration.ofMinutes(1),
+                () -> {
+                    for (TabletServer server : FLUSS_CLUSTER_EXTENSION.getTabletServers()) {
+                        assertThat(server.getMetadataCache().getPhysicalTablePath(partitionId))
+                                .isEmpty();
+                    }
+                });
+        assertThatThrownBy(() -> admin.listOffsets(path, tableId, partitionId, buckets, latest))
+                .isInstanceOf(PartitionNotExistException.class);
+        assertThat(admin.listOffsets(path, tableId, newPartitionId, buckets, latest).all().get())
+                .isEqualTo(admin.listOffsets(path, "east", buckets, latest).all().get());
+    }
+
+    private long createPartitionAndWait(TablePath path, long tableId, PartitionSpec partition)
+            throws Exception {
+        admin.createPartition(path, partition, false).get();
+        long partitionId = admin.listPartitionInfos(path).get().get(0).getPartitionId();
+        FLUSS_CLUSTER_EXTENSION.waitUntilTablePartitionReady(tableId, partitionId);
+        return partitionId;
     }
 
     private static ListPartitionInfosRequest requestFor(

@@ -97,6 +97,16 @@ public class MetadataUpdater {
         return cluster;
     }
 
+    /**
+     * Shares the RPC client and current cluster snapshot, but keeps subsequent metadata refreshes
+     * and invalidations local to the copy.
+     */
+    public MetadataUpdater copy() {
+        MetadataUpdater copy = new MetadataUpdater(rpcClient, conf, cluster);
+        copy.unavailableTabletServerIds.addAll(unavailableTabletServerIds);
+        return copy;
+    }
+
     public @Nullable ServerNode getCoordinatorServer() {
         return cluster.getCoordinatorServer();
     }
