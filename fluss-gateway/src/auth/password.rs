@@ -17,6 +17,7 @@
 
 //! Password credentials and built-in password verification.
 
+use super::AuthenticationError::{Internal, ResourceExhausted, Unauthenticated};
 use super::{
     AuthenticationError, Authenticator, GatewayPrincipal, MAX_PASSWORD_CREDENTIAL_BYTES, Secret,
     valid_principal,
@@ -110,30 +111,32 @@ impl PasswordAuthenticator {
                 return Err(format!("at most {MAX_USERS} users are supported"));
             }
         }
-        let cache_key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
-            .map_err(|_| "could not generate password cache key")?;
-        let workers = std::thread::available_parallelism().map_or(2, |cores| cores.get().max(2));
         Ok(Self {
             users,
             fallback,
-            bcrypt: Box::new(BcryptVerifier {
-                cache_key,
-                requests: Semaphore::new(workers + queue_capacity as usize),
-                workers: Arc::new(Semaphore::new(workers)),
-            }),
+            bcrypt: Box::new(BcryptVerifier::new(queue_capacity)?),
         })
     }
 }
 
 impl BcryptVerifier {
+    fn new(queue_capacity: u32) -> Result<Self, String> {
+        let cache_key = hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new())
+            .map_err(|_| "could not generate password cache key")?;
+        let workers = std::thread::available_parallelism().map_or(2, |cores| cores.get().max(2));
+        Ok(Self {
+            cache_key,
+            requests: Semaphore::new(workers + queue_capacity as usize),
+            workers: Arc::new(Semaphore::new(workers)),
+        })
+    }
+
     async fn verify(
         &self,
         hash: &Secret,
         password: Secret,
         cache: Option<&OnceCell<hmac::Tag>>,
-    ) -> Result<bool, AuthenticationError> {
-        use AuthenticationError::{ResourceExhausted, Unauthenticated};
-
+    ) -> Result<(), AuthenticationError> {
         let bytes = password.expose().as_bytes();
         if bytes.len() > 72 {
             return Err(Unauthenticated);
@@ -141,7 +144,7 @@ impl BcryptVerifier {
         let matches = |tag: &hmac::Tag| hmac::verify(&self.cache_key, bytes, tag.as_ref()).is_ok();
         let cached = cache.and_then(OnceCell::get);
         if cached.is_some_and(matches) {
-            return Ok(true);
+            return Ok(());
         }
 
         // Bound waiters for both a user's first check and a free bcrypt worker.
@@ -151,23 +154,19 @@ impl BcryptVerifier {
         {
             let tag = cache
                 .get_or_try_init(|| async {
-                    if !self.check(hash, password.clone()).await? {
-                        return Err(Unauthenticated);
-                    }
+                    self.check(hash, password.clone()).await?;
                     Ok(hmac::sign(&self.cache_key, bytes))
                 })
                 .await?;
             // Waiters may have supplied a different password from the initializer.
             if matches(tag) {
-                return Ok(true);
+                return Ok(());
             }
         }
         self.check(hash, password).await
     }
 
-    async fn check(&self, hash: &Secret, password: Secret) -> Result<bool, AuthenticationError> {
-        use AuthenticationError::Internal;
-
+    async fn check(&self, hash: &Secret, password: Secret) -> Result<(), AuthenticationError> {
         let permit = self
             .workers
             .clone()
@@ -175,13 +174,17 @@ impl BcryptVerifier {
             .await
             .map_err(|_| Internal)?;
         let hash = hash.clone();
-        tokio::task::spawn_blocking(move || {
+        let result = tokio::task::spawn_blocking(move || {
             // Cancelling the request cannot stop a running bcrypt computation.
             let _permit = permit;
-            bcrypt::verify(password.expose(), hash.expose()).map_err(|_| Internal)
+            bcrypt::verify(password.expose(), hash.expose())
         })
-        .await
-        .map_err(|_| Internal)?
+        .await;
+        match result {
+            Ok(Ok(true)) => Ok(()),
+            Ok(Ok(false)) => Err(Unauthenticated),
+            _ => Err(Internal),
+        }
     }
 }
 
@@ -195,22 +198,21 @@ impl Authenticator for PasswordAuthenticator {
     ) -> Result<GatewayPrincipal, AuthenticationError> {
         let PasswordCredentials { username, password } = credentials;
         let record = self.users.get(username.as_ref());
-        let valid = match record.unwrap_or(&self.fallback) {
+        match record.unwrap_or(&self.fallback) {
             Password::Plain(expected) => {
                 let actual = digest(&SHA256, password.expose().as_bytes());
-                bool::from(actual.as_ref().ct_eq(expected.as_ref()))
+                if !bool::from(actual.as_ref().ct_eq(expected.as_ref())) {
+                    return Err(Unauthenticated);
+                }
             }
             Password::Bcrypt(hash, verified) => {
                 self.bcrypt
                     .verify(hash, password, record.map(|_| verified))
-                    .await?
+                    .await?;
             }
-        };
-        if valid && record.is_some() {
-            GatewayPrincipal::verified(username)
-        } else {
-            Err(AuthenticationError::Unauthenticated)
         }
+        record.ok_or(Unauthenticated)?;
+        GatewayPrincipal::verified(username)
     }
 }
 
@@ -239,6 +241,7 @@ mod tests {
                 .err()
                 .expect("invalid user table");
             assert!(!error.contains("private"), "{error}");
+            assert!(!error.contains(&high_cost), "{error}");
         }
     }
 
@@ -261,7 +264,6 @@ mod tests {
     #[tokio::test]
     async fn concurrent_bcrypt_requests_share_the_check_but_verify_each_password() {
         use crate::config::{GatewayConfig, PASSWORD_MODE, ResolvedAuthentication};
-        use AuthenticationError::{ResourceExhausted, Unauthenticated};
 
         let hash = bcrypt::hash("secret", 4).unwrap();
         let mut config = GatewayConfig::default();
@@ -292,19 +294,22 @@ mod tests {
         }
         assert_eq!(wrong, Err(Unauthenticated));
 
-        let workers = auth.bcrypt.workers.available_permits() as u32;
-        let busy = auth.bcrypt.workers.try_acquire_many(workers).unwrap();
-        let _active = auth.bcrypt.requests.try_acquire_many(workers).unwrap();
+        let bcrypt = &auth.bcrypt;
+        let workers = bcrypt.workers.available_permits() as u32;
+        let busy = bcrypt.workers.try_acquire_many(workers).unwrap();
+        let _active = bcrypt.requests.try_acquire_many(workers).unwrap();
         let mut pending = std::pin::pin!(futures_util::future::join_all(
             (0..8).map(|_| check("bob", "secret"))
         ));
         assert!(futures_util::poll!(&mut pending).is_pending());
-        assert_eq!(auth.bcrypt.requests.available_permits(), 0);
+        assert_eq!(bcrypt.requests.available_permits(), 0);
         assert!(check("alice", "secret").await.is_ok());
         assert_eq!(check("alice", "wrong").await, Err(ResourceExhausted));
         assert_eq!(check("bob", "secret").await, Err(ResourceExhausted));
         assert_eq!(check("unknown", "secret").await, Err(ResourceExhausted));
         drop(busy);
+        // Only one of Bob's requests should have claimed a worker.
+        assert_eq!(bcrypt.workers.available_permits(), workers as usize - 1);
         assert!(pending.await.iter().all(Result::is_ok));
     }
 
