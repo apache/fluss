@@ -197,8 +197,6 @@ public class KafkaRequest implements RpcRequest {
         } catch (Throwable t) {
             AbstractResponse response = request.getErrorResponse(t);
             return serialize(response);
-        } finally {
-            releaseBuffer();
         }
     }
 

@@ -70,7 +70,6 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
-import static org.apache.fluss.rpc.netty.server.KafkaMetricsTestUtils.createRequestMetrics;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.tuple;
@@ -791,10 +790,7 @@ class KafkaProduceProtocolTest {
     void testAcksZeroSuccessAndFailureReleaseBufferWithoutSendingResponse() {
         for (boolean failure : Arrays.asList(false, true)) {
             RequestChannel requests = new RequestChannel(100);
-            EmbeddedChannel channel =
-                    new EmbeddedChannel(
-                            new KafkaCommandDecoder(
-                                    requests, "KAFKA", null, createRequestMetrics()));
+            EmbeddedChannel channel = new TestingKafkaChannel(requests);
             ProduceRequest body = request((short) 11, (short) 0, partition(0, records()));
             RequestHeader header = new RequestHeader(ApiKeys.PRODUCE, (short) 11, "producer", 1);
             ByteBuf buffer =
@@ -871,6 +867,7 @@ class KafkaProduceProtocolTest {
                         new CompletableFuture<>());
         buffer.release();
         request.complete(dispatcher(backend).dispatch(request).join());
+        request.releaseBuffer();
         ByteBuf response = request.responseBuffer();
         try {
             ByteBuffer bytes = response.nioBuffer();

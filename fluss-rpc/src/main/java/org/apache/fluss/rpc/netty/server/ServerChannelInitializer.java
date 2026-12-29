@@ -123,13 +123,13 @@ final class ServerChannelInitializer extends NettyChannelInitializer {
                 endpointListenerName,
                 serverAuthenticator.protocol());
         // TODO: we can introduce a smarter and dynamic strategy to distribute requests to channels
+        RequestChannel initialWorker =
+                requestChannels[MathUtils.murmurHash(ch.id().hashCode()) % requestChannels.length];
         ch.pipeline()
                 .addLast(
                         "handler",
                         new NettyServerHandler(
-                                requestChannels[
-                                        MathUtils.murmurHash(ch.id().hashCode())
-                                                % requestChannels.length],
+                                initialWorker.newConnection(ch),
                                 apiManager,
                                 endpointListenerName,
                                 isInternal,

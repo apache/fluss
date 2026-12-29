@@ -730,26 +730,26 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
       <th rowspan="2"><strong>coordinator</strong></th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
-      <td>The CoordinatorServer node network waiting queue size.</td>
+      <td>The approximate number of requests queued for processing on this CoordinatorServer. A sustained increase may indicate that requests are arriving faster than the server can process them.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td rowspan="1">request_processor_index</td>
       <td>requestQueueSize</td>
-      <td>The CoordinatorServer node network waiting queue size labeled with <code>processor_index</code>.</td>
+      <td>The number of requests currently queued for the worker identified by <code>processor_index</code>.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <th rowspan="12">tabletserver</th>
       <td rowspan="1">request</td>
       <td>requestQueueSize</td>
-      <td>The TabletServer node network waiting queue size.</td>
+      <td>The approximate number of requests queued for processing on this TabletServer. A sustained increase may indicate that requests are arriving faster than the server can process them.</td>
       <td>Gauge</td>
     </tr>
     <tr>
       <td rowspan="1">request_processor_index</td>
       <td>requestQueueSize</td>
-      <td>The TabletServer node network waiting queue size labeled with <code>processor_index</code>.</td>
+      <td>The number of requests currently queued for the worker identified by <code>processor_index</code>.</td>
       <td>Gauge</td>
     </tr>
     <tr>

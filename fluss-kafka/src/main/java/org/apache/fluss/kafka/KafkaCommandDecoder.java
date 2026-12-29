@@ -31,7 +31,6 @@ import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleState;
 import org.apache.fluss.shaded.netty4.io.netty.handler.timeout.IdleStateEvent;
 import org.apache.fluss.shaded.netty4.io.netty.util.ReferenceCountUtil;
 
-import org.apache.kafka.common.errors.LeaderNotAvailableException;
 import org.apache.kafka.common.message.ApiVersionsRequestData;
 import org.apache.kafka.common.protocol.ApiKeys;
 import org.apache.kafka.common.requests.AbstractRequest;
@@ -64,7 +63,8 @@ import static org.apache.kafka.common.protocol.ApiKeys.PRODUCE;
 public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     private static final Logger LOG = LoggerFactory.getLogger(KafkaCommandDecoder.class);
 
-    private final RequestChannel requestChannel;
+    private final RequestChannel.Connection connection;
+    private boolean closed;
     private final String listenerName;
     private final KafkaSaslConnection saslConnection;
     private final RequestsMetrics requestMetrics;
@@ -80,12 +80,12 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
 
     /** Creates a decoder with listener metrics and optional SASL authentication. */
     public KafkaCommandDecoder(
-            RequestChannel requestChannel,
+            RequestChannel.Connection connection,
             String listenerName,
             @Nullable Supplier<ServerAuthenticator> authenticatorSupplier,
             RequestsMetrics requestMetrics) {
         super(false);
-        this.requestChannel = requestChannel;
+        this.connection = connection;
         this.listenerName = listenerName;
         this.requestMetrics = requestMetrics;
         this.saslConnection =
@@ -95,10 +95,31 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     }
 
     @Override
+    public void handlerAdded(ChannelHandlerContext ctx) {
+        this.ctx = ctx;
+    }
+
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        closeConnection();
+    }
+
+    private void closeConnection() {
+        if (!closed) {
+            closed = true;
+            connection.close();
+        }
+    }
+
+    @Override
     public void channelRead0(ChannelHandlerContext ctx, ByteBuf buffer) throws Exception {
         CompletableFuture<AbstractResponse> future = new CompletableFuture<>();
         KafkaRequest request = null;
+        boolean enqueued = false;
         try {
+            if (closed || !isActive.get()) {
+                return;
+            }
             if (saslConnection.isAuthenticatingWithRawTokens()) {
                 // Handshake v0 tokens have only the length prefix removed by the frame decoder;
                 // their contents must never be parsed as a Kafka request header.
@@ -119,25 +140,25 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
                     parseRequest(
                             ctx, future, buffer, listenerName, saslConnection, header, nioBuffer);
             request.setMetrics(resolveMetrics(request.apiKey()));
+            enqueued = connection.enqueue(request);
+            if (!enqueued) {
+                request.cancel();
+                request.releaseBuffer();
+                close();
+                return;
+            }
             inflightResponses.addLast(request);
             future.whenCompleteAsync((r, t) -> sendResponse(ctx), ctx.executor());
-            requestChannel.putRequest(request);
-
-            if (!isActive.get()) {
-                LOG.warn("Received a request on an inactive channel: {}", remoteAddress);
-                request.fail(new LeaderNotAvailableException("Channel is inactive"));
-            }
         } catch (Throwable t) {
             if (request != null) {
                 request.cancel();
-                request.releaseBuffer();
+                if (!enqueued) {
+                    request.releaseBuffer();
+                }
             }
             LOG.error("Error handling request", t);
             close();
         } finally {
-            // KafkaRequest retains the buffer to transfer ownership to request processing. Release
-            // the decoder's ownership on every path. KafkaRequest.releaseBuffer() is idempotent
-            // because worker cleanup and response completion can both release that ownership.
             ReferenceCountUtil.release(buffer);
         }
     }
@@ -161,7 +182,6 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         super.channelActive(ctx);
-        this.ctx = ctx;
         this.remoteAddress = ctx.channel().remoteAddress();
         isActive.set(true);
         LOG.info("New connection from {}", ctx.channel().remoteAddress());
@@ -171,6 +191,7 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
     @Override
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         LOG.info("Connection closed from {}", ctx.channel().remoteAddress());
+        closeConnection();
         deactivate();
         super.channelInactive(ctx);
         // TODO Channel metrics
@@ -214,14 +235,12 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
                     if (!cancelled) {
                         updateRequestMetrics(request);
                     }
-                    request.releaseBuffer();
                     continue;
                 }
             }
 
             if (cancelled) {
                 inflightResponses.pollFirst();
-                request.releaseBuffer();
                 continue;
             }
 
@@ -232,13 +251,17 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
             inflightResponses.pollFirst();
             if (isActive.get()) {
                 ByteBuf buffer = request.responseBuffer();
+                boolean closeAfterResponse = request.shouldCloseConnectionAfterResponse();
+                if (closeAfterResponse) {
+                    isActive.set(false);
+                    closeConnection();
+                    saslConnection.close();
+                }
                 ChannelFuture responseFuture =
                         ctx.writeAndFlush(buffer)
                                 .addListener(ChannelFutureListener.CLOSE_ON_FAILURE);
                 updateRequestMetrics(request);
-                if (request.shouldCloseConnectionAfterResponse()) {
-                    isActive.set(false);
-                    saslConnection.close();
+                if (closeAfterResponse) {
                     responseFuture.addListener(
                             ignored -> {
                                 releasePendingRequests();
@@ -248,12 +271,12 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
                 }
             } else {
                 request.cancel();
-                request.releaseBuffer();
             }
         }
     }
 
     protected void close() {
+        closeConnection();
         deactivate();
         if (ctx != null) {
             ctx.close();
@@ -303,7 +326,6 @@ public class KafkaCommandDecoder extends SimpleChannelInboundHandler<ByteBuf> {
         KafkaRequest request;
         while ((request = inflightResponses.pollFirst()) != null) {
             request.cancel();
-            request.releaseBuffer();
         }
     }
 

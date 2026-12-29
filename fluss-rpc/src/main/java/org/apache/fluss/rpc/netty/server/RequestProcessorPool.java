@@ -41,8 +41,11 @@ final class RequestProcessorPool {
     private static final Logger LOG = LoggerFactory.getLogger(RequestProcessorPool.class);
 
     private static final String PROCESSOR_INDEX = "processor_index";
+    // Limit how much of the group quota one connection can occupy while keeping requests
+    // ready for the worker until the EventLoop resumes reads.
+    private static final int MAX_PENDING_REQUESTS_PER_CONNECTION = 5;
 
-    private final RequestChannel[] requestChannels;
+    private final RequestChannel.ChannelGroup group;
     private final RequestProcessor[] processors;
     private final String threadName;
 
@@ -58,14 +61,13 @@ final class RequestProcessorPool {
             int processorIndexOffset,
             String threadName) {
         this.processors = new RequestProcessor[numProcessors];
-        this.requestChannels = new RequestChannel[numProcessors];
+        this.group =
+                RequestChannel.forGroup(
+                        numProcessors, totalQueueCapacity, MAX_PENDING_REQUESTS_PER_CONNECTION);
         this.threadName = threadName;
 
         for (int i = 0; i < numProcessors; i++) {
-            RequestChannel requestChannel = new RequestChannel(totalQueueCapacity / numProcessors);
-            requestChannels[i] = requestChannel;
-            // bind processor to a single channel to make requests from the
-            // same channel processed serializable
+            RequestChannel requestChannel = group.workers[i];
             int processorIndex = processorIndexOffset + i;
             processors[i] =
                     new RequestProcessor(processorIndex, requestChannel, service, requestHandlers);
@@ -78,15 +80,11 @@ final class RequestProcessorPool {
     }
 
     public int getRequestQueueSize() {
-        // sum all the requests in all the requestChannels
-        return Arrays.stream(requestChannels)
-                .map(RequestChannel::requestsCount)
-                .reduce(Integer::sum)
-                .orElse(0);
+        return group.requestsCount();
     }
 
     public RequestChannel[] getRequestChannels() {
-        return requestChannels;
+        return group.workers;
     }
 
     public synchronized void start() {
@@ -106,8 +104,8 @@ final class RequestProcessorPool {
         LOG.info("Shutting down Fluss request processor pool.");
         List<CompletableFuture<Void>> shutdownFutures = new ArrayList<>();
         if (workerPool != null) {
+            group.close();
             for (RequestProcessor processor : processors) {
-                processor.initiateShutdown();
                 shutdownFutures.add(processor.getShutdownFuture());
             }
         }
@@ -120,7 +118,6 @@ final class RequestProcessorPool {
                             }
                         });
         return closeFuture;
-        // service and requestChannel shutdown is handled outside.
     }
 
     static RequestHandler<?>[] createRequestHandlers(

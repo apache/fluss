@@ -24,6 +24,19 @@ is unchanged.
 Explicit settings remain effective. To retain the previous behavior, set
 `log.retention.roll-active-segment.enabled: false` before upgrading.
 
+### Request Queue Capacity Is Now Shared per Listener Resource Group
+
+In v1.1, all workers in a listener resource group share one soft backpressure threshold for
+queued requests. Previously, the server divided `netty.server.max-queued-requests` among
+workers and applied each worker's threshold independently. The default remains `500`.
+
+When the group reaches the threshold, connections that enqueue requests pause socket reads
+until workers free up capacity. Already decoded frames and requests from other readable
+connections can temporarily push `requestQueueSize` above the threshold.
+
+On both CoordinatorServer and TabletServer, all external listeners, including Fluss and Kafka
+listeners, share one threshold. A separate internal listener has its own threshold.
+
 ## Helm Chart Changes
 
 ### Readiness Probes Need a Credential When Client SASL Is Enabled

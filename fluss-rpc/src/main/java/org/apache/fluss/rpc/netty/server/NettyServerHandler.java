@@ -67,7 +67,8 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
 
     private static final Logger LOG = LoggerFactory.getLogger(NettyServerHandler.class);
 
-    private final RequestChannel requestChannel;
+    private final RequestChannel.Connection connection;
+    private boolean closed;
     private final ApiManager apiManager;
     private final boolean isInternal;
     private final String listenerName;
@@ -81,13 +82,13 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     private volatile boolean initialized = false;
 
     public NettyServerHandler(
-            RequestChannel requestChannel,
+            RequestChannel.Connection connection,
             ApiManager apiManager,
             String listenerName,
             boolean isInternal,
             RequestsMetrics requestsMetrics,
             ServerAuthenticator authenticator) {
-        this.requestChannel = requestChannel;
+        this.connection = connection;
         this.apiManager = apiManager;
         this.listenerName = listenerName;
         this.isInternal = isInternal;
@@ -97,34 +98,50 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     @Override
-    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
-        CompletableFuture<ApiMessage> future = new CompletableFuture<>();
-        ByteBuf buffer = (ByteBuf) msg;
-        int frameLength = buffer.readInt();
-        short apiKey = buffer.readShort();
-        short apiVersion = buffer.readShort();
-        int requestId = buffer.readInt();
-        int messageSize = frameLength - MessageCodec.REQUEST_HEADER_LENGTH;
+    public void handlerAdded(ChannelHandlerContext ctx) {
+        this.ctx = ctx;
+    }
 
-        boolean needRelease = false;
+    @Override
+    public void handlerRemoved(ChannelHandlerContext ctx) {
+        closeConnection();
+    }
+
+    private void closeConnection() {
+        if (!closed) {
+            closed = true;
+            connection.close();
+        }
+    }
+
+    private boolean isAuthenticationFrame(short apiKey) {
+        return apiKey == ApiKeys.AUTHENTICATE.id
+                || (state.isAuthenticating() && apiKey != ApiKeys.API_VERSIONS.id);
+    }
+
+    @Override
+    public void channelRead(ChannelHandlerContext ctx, Object msg) throws Exception {
+        ByteBuf buffer = (ByteBuf) msg;
+        if (closed) {
+            buffer.release();
+            return;
+        }
+        CompletableFuture<ApiMessage> future = new CompletableFuture<>();
+        boolean needRelease = true;
         try {
+            int frameLength = buffer.readInt();
+            short apiKey = buffer.readShort();
+            short apiVersion = buffer.readShort();
+            int requestId = buffer.readInt();
+            int messageSize = frameLength - MessageCodec.REQUEST_HEADER_LENGTH;
             ApiMethod api = apiManager.getApi(apiKey);
             if (api == null) {
                 LOG.warn("Received unknown API key {}.", apiKey);
-                needRelease = true;
                 return;
             }
 
             ApiMessage requestMessage = api.getRequestConstructor().get();
             requestMessage.parseFrom(buffer, messageSize);
-            // Most request types are parsed entirely into objects at this point. For those we can
-            // release the underlying buffer.
-            // However, some (like produce) retain a reference to the buffer. For those requests we
-            // cannot release the buffer early, but only when request processing is done.
-            if (!requestMessage.isLazilyParsed()) {
-                needRelease = true;
-            }
-
             FlussRequest request =
                     new FlussRequest(
                             apiKey,
@@ -146,24 +163,28 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
             if (!state.isActive()) {
                 LOG.warn("Received a request on an inactive channel: {}", remoteAddress);
                 request.fail(new NetworkException("Channel is inactive"));
-                needRelease = true;
                 return;
             }
 
+            boolean authenticationFrame = isAuthenticationFrame(apiKey);
+            if (!authenticationFrame) {
+                if (!connection.enqueue(request)) {
+                    close();
+                    return;
+                }
+                // The worker needs the input buffer until it finishes a lazily parsed request.
+                needRelease = !requestMessage.isLazilyParsed();
+            }
             future.whenCompleteAsync((r, t) -> sendResponse(ctx, request), ctx.executor());
-            if (apiKey == ApiKeys.AUTHENTICATE.id
-                    || (state.isAuthenticating() && apiKey != ApiKeys.API_VERSIONS.id)) {
+            if (authenticationFrame) {
                 // handle to authentication for 3 cases:
                 // 1. the channel is in authing state, and the request is auth request, normal case
                 // 2. the channel is in authentication state, but receive non-auth request, error
                 // 3. the channel is complete, but receive auth request (PLAINTEXT case)
                 handleAuthenticateRequest(apiKey, requestMessage, future);
-            } else {
-                requestChannel.putRequest(request);
             }
 
         } catch (Throwable t) {
-            needRelease = true;
             LOG.error("Error while parsing request.", t);
             future.completeExceptionally(t);
         } finally {
@@ -176,16 +197,11 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     @Override
     public void channelActive(ChannelHandlerContext ctx) throws Exception {
         super.channelActive(ctx);
-        this.ctx = ctx;
         this.remoteAddress = ctx.channel().remoteAddress();
         switchState(
                 authenticator.isCompleted()
                         ? ConnectionState.READY
                         : ConnectionState.AUTHENTICATING);
-
-        // Register this channel with its RequestChannel. The RequestChannel will manage this
-        // channel's lifecycle and backpressure state.
-        requestChannel.registerChannel(ctx.channel());
 
         // TODO: connection metrics (count, client tags, receive request avg idle time, etc.)
     }
@@ -194,10 +210,8 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     public void channelInactive(ChannelHandlerContext ctx) throws Exception {
         try {
             IOUtils.closeQuietly(authenticator);
-            // Unregister this channel from its RequestChannel. The RequestChannel will clean up
-            // both the association and any paused state.
-            requestChannel.unregisterChannel(ctx.channel());
         } finally {
+            closeConnection();
             super.channelInactive(ctx);
         }
     }
@@ -231,6 +245,7 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
     }
 
     private void close() {
+        closeConnection();
         switchState(ConnectionState.CLOSE);
         IOUtils.closeQuietly(authenticator);
         ctx.close();
@@ -250,8 +265,6 @@ public final class NettyServerHandler extends ChannelInboundHandlerAdapter {
                 ExceptionUtils.rethrowIfFatalErrorOrOOM(t);
                 sendError(ctx, request, t);
             }
-        } else {
-            request.releaseBuffer();
         }
     }
 

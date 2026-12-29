@@ -1461,14 +1461,13 @@ public class ConfigOptions {
                     .intType()
                     .defaultValue(500)
                     .withDescription(
-                            "The queued-request backpressure threshold per listener resource group, "
-                                    + "divided among its worker threads. When a worker queue reaches its "
-                                    + "threshold, reads are paused on its associated connections. Queues "
-                                    + "are unbounded; this is not a hard limit on queued requests. When "
-                                    + "the server binds both the listener selected by internal.listener.name "
-                                    + "and external listeners, the internal listener uses a dedicated "
-                                    + "group and all external listeners share another group. Otherwise, "
-                                    + "all listeners share one group.");
+                            "The soft backpressure threshold for queued requests shared by all workers "
+                                    + "in a listener resource group. At or above this threshold, connections "
+                                    + "that enqueue requests pause socket reads until capacity becomes "
+                                    + "available. Already decoded frames and other readable connections "
+                                    + "can temporarily push the queue above the threshold. "
+                                    + "A separate internal listener has its own threshold. All external "
+                                    + "listeners share one threshold.");
 
     public static final ConfigOption<Integer> NETTY_SERVER_MAX_QUEUED_HISTORICAL_REQUESTS =
             key("netty.server.max-queued-historical-requests")
