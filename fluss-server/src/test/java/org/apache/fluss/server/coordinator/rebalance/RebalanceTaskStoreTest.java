@@ -27,6 +27,7 @@ import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.NOPErrorHandler;
 import org.apache.fluss.server.zk.ZkEpoch;
 import org.apache.fluss.server.zk.ZooKeeperClient;
+import org.apache.fluss.server.zk.ZooKeeperClient.VersionedData;
 import org.apache.fluss.server.zk.ZooKeeperExtension;
 import org.apache.fluss.server.zk.data.RebalanceTask;
 import org.apache.fluss.server.zk.data.RebalanceTaskHandle;
@@ -53,9 +54,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -176,6 +181,84 @@ class RebalanceTaskStoreTest {
         assertThat(RebalanceZNode.decode(Files.readAllBytes(Paths.get(path.toUri().getPath()))))
                 .isEqualTo(new RebalanceTask("remote-plan", NOT_STARTED, plan));
         assertThat(store.load()).contains(task);
+    }
+
+    @Test
+    void testUploadRetryUsesNewPlanPath(@TempDir Path tempDir) throws Exception {
+        String remoteDataDir = TestFileSystem.SCHEME + "://" + tempDir.toAbsolutePath();
+        store = new RebalanceTaskStore(zkClient, remoteDataDir, cleanupExecutor, clock);
+        FsPath dir = FlussPaths.remoteRebalanceDir(remoteDataDir);
+        List<FsPath> uploadPaths = new ArrayList<>();
+        RebalanceTask task = task("retry-upload", REBALANCING);
+        TestFileSystem.beforeCreate(
+                path -> {
+                    if (dir.equals(path.getParent())) {
+                        uploadPaths.add(path);
+                        if (uploadPaths.size() == 1) {
+                            Files.write(Paths.get(path.toUri().getPath()), new byte[] {1});
+                            throw new IOException("Injected failure after creating the plan file");
+                        }
+                    }
+                });
+        try {
+            store.persist(task, zkEpoch.getCoordinatorEpochZkVersion());
+        } finally {
+            TestFileSystem.beforeCreate(null);
+        }
+
+        assertThat(uploadPaths).hasSize(2).doesNotHaveDuplicates();
+        FsPath failedPath = uploadPaths.get(0);
+        assertThat(getRemoteHandle().getTaskPath()).isEqualTo(uploadPaths.get(1));
+        assertThat(Files.readAllBytes(Paths.get(failedPath.toUri().getPath())))
+                .containsExactly((byte) 1);
+        assertThat(store.load()).contains(task);
+
+        advancePastRetention(failedPath);
+        cleanupExecutor.triggerAll();
+        assertThat(failedPath.getFileSystem().exists(failedPath)).isFalse();
+        assertThat(store.load()).contains(task);
+    }
+
+    @Test
+    void testCancellationBitmapWireFormat() throws Exception {
+        TableBucket unpartitioned = new TableBucket(1L, 7);
+        TableBucket partitioned = new TableBucket(1L, 2L, 9);
+        Set<TableBucket> canceled = new HashSet<>(Arrays.asList(unpartitioned, partitioned));
+        Map<TableBucket, RebalancePlanForBucket> plans = new LinkedHashMap<>();
+        for (TableBucket bucket :
+                Arrays.asList(
+                        new TableBucket(2L, 0),
+                        new TableBucket(1L, 8L, 1),
+                        partitioned,
+                        new TableBucket(1L, 2L, 3),
+                        unpartitioned)) {
+            plans.put(bucket, planFor(bucket));
+        }
+        String rebalanceId = "bitmap-wire-format";
+        int epochVersion = zkEpoch.getCoordinatorEpochZkVersion();
+        store.persist(
+                new RebalanceTask(rebalanceId, REBALANCING, plans, true, canceled), epochVersion);
+
+        VersionedData<RebalanceTaskZNodeData> stored =
+                zkClient.getRebalanceTaskDataWithVersion().get();
+        RebalanceTaskHandle handle = stored.data().getRemoteTaskHandle();
+        // The first and third positions in the v4 ordering are canceled: bits 0 and 2.
+        String expectedBitmap = "BQ==";
+        assertThat(handle.getCanceledBucketBitmap()).isEqualTo(expectedBitmap);
+
+        zkClient.upsertRebalanceTaskData(
+                RebalanceTaskZNodeData.remote(
+                        new RebalanceTaskHandle(
+                                rebalanceId,
+                                handle.getTaskPath(),
+                                REBALANCING,
+                                true,
+                                expectedBitmap,
+                                -1L,
+                                -1L)),
+                stored.zkVersion(),
+                epochVersion);
+        assertThat(store.load().get().getCanceledBuckets()).isEqualTo(canceled);
     }
 
     @Test
@@ -353,10 +436,12 @@ class RebalanceTaskStoreTest {
     private static RebalanceTask task(String rebalanceId, RebalanceStatus rebalanceStatus) {
         TableBucket tableBucket = new TableBucket(1L, 0);
         Map<TableBucket, RebalancePlanForBucket> plans = new LinkedHashMap<>();
-        plans.put(
-                tableBucket,
-                new RebalancePlanForBucket(
-                        tableBucket, 0, 1, Arrays.asList(0, 1, 2), Arrays.asList(1, 2, 3)));
+        plans.put(tableBucket, planFor(tableBucket));
         return new RebalanceTask(rebalanceId, rebalanceStatus, plans);
+    }
+
+    private static RebalancePlanForBucket planFor(TableBucket bucket) {
+        return new RebalancePlanForBucket(
+                bucket, 0, 1, Arrays.asList(0, 1, 2), Arrays.asList(1, 2, 3));
     }
 }

@@ -28,15 +28,12 @@ import org.apache.fluss.utils.json.JsonSerializer;
 
 import java.io.IOException;
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-
-import static org.apache.fluss.cluster.rebalance.RebalanceStatus.NOT_STARTED;
 
 /** Json serializer and deserializer for {@link RebalanceTask}. */
 public class RebalanceTaskJsonSerde
@@ -68,30 +65,14 @@ public class RebalanceTaskJsonSerde
 
     @Override
     public void serialize(RebalanceTask rebalanceTask, JsonGenerator generator) throws IOException {
-        serialize(rebalanceTask, generator, false);
-    }
-
-    /** Writes the immutable plan in the inline format with default task state. */
-    public void serializePlan(RebalanceTask rebalanceTask, JsonGenerator generator)
-            throws IOException {
-        serialize(rebalanceTask, generator, true);
-    }
-
-    private void serialize(RebalanceTask rebalanceTask, JsonGenerator generator, boolean planOnly)
-            throws IOException {
-        Set<TableBucket> canceledBuckets =
-                planOnly ? Collections.emptySet() : rebalanceTask.getCanceledBuckets();
+        Set<TableBucket> canceledBuckets = rebalanceTask.getCanceledBuckets();
         generator.writeStartObject();
         generator.writeNumberField(VERSION_KEY, VERSION);
         generator.writeStringField(REBALANCE_ID, rebalanceTask.getRebalanceId());
-        generator.writeNumberField(
-                REBALANCE_STATUS,
-                (planOnly ? NOT_STARTED : rebalanceTask.getRebalanceStatus()).getCode());
-        generator.writeBooleanField(
-                CANCEL_REQUESTED, !planOnly && rebalanceTask.isCancelRequested());
-        generator.writeNumberField(STARTED_AT_MS, planOnly ? -1L : rebalanceTask.getStartedAtMs());
-        generator.writeNumberField(
-                COMPLETED_AT_MS, planOnly ? -1L : rebalanceTask.getCompletedAtMs());
+        generator.writeNumberField(REBALANCE_STATUS, rebalanceTask.getRebalanceStatus().getCode());
+        generator.writeBooleanField(CANCEL_REQUESTED, rebalanceTask.isCancelRequested());
+        generator.writeNumberField(STARTED_AT_MS, rebalanceTask.getStartedAtMs());
+        generator.writeNumberField(COMPLETED_AT_MS, rebalanceTask.getCompletedAtMs());
 
         generator.writeArrayFieldStart(REBALANCE_PLAN);
         // first to write none-partitioned tables.

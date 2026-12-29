@@ -57,6 +57,7 @@ import java.util.UUID;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 
+import static org.apache.fluss.cluster.rebalance.RebalanceStatus.NOT_STARTED;
 import static org.apache.fluss.utils.FlussPaths.REBALANCE_TASK_FILE_SUFFIX;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
@@ -157,14 +158,12 @@ public final class RebalanceTaskStore {
             newData = remoteData(task, previousHandle.getTaskPath());
         } else {
             // Reuse the inline plan codec, but keep all mutable state exclusively in ZooKeeper.
+            RebalanceTask immutablePlan =
+                    task.withState(NOT_STARTED, false, Collections.emptySet(), -1L, -1L);
             byte[] bytes =
                     JsonSerdeUtils.writeValueAsBytes(
-                            task, RebalanceTaskJsonSerde.INSTANCE::serializePlan);
-            FsPath path =
-                    FlussPaths.remoteRebalanceTaskPath(
-                            remoteDataDir, task.getRebalanceId(), UUID.randomUUID());
-            newData = remoteData(task, path);
-            writeTask(path, bytes, task.getRebalanceId());
+                            immutablePlan, RebalanceTaskJsonSerde.INSTANCE);
+            newData = remoteData(task, writeTask(bytes, task.getRebalanceId()));
         }
 
         try {
@@ -283,19 +282,23 @@ public final class RebalanceTaskStore {
                 && expectedTask.getExecutePlan().equals(actualTask.getExecutePlan());
     }
 
-    private void writeTask(FsPath path, byte[] bytes, String rebalanceId) throws IOException {
-        RetryUtils.executeIOWithRetry(
+    private FsPath writeTask(byte[] bytes, String rebalanceId) throws IOException {
+        return RetryUtils.executeIOWithRetry(
                 () -> {
+                    // Never overwrite a path that may already contain a partial write.
+                    FsPath path =
+                            FlussPaths.remoteRebalanceTaskPath(
+                                    remoteDataDir, rebalanceId, UUID.randomUUID());
                     FileSystem fileSystem = path.getFileSystem();
                     FsPath parent = path.getParent();
                     if (parent != null && !fileSystem.exists(parent)) {
                         fileSystem.mkdirs(parent);
                     }
                     try (FSDataOutputStream output =
-                            fileSystem.create(path, FileSystem.WriteMode.OVERWRITE)) {
+                            fileSystem.create(path, FileSystem.WriteMode.NO_OVERWRITE)) {
                         output.write(bytes);
                     }
-                    return null;
+                    return path;
                 },
                 "write rebalance task " + rebalanceId,
                 MAX_RETRIES,
