@@ -498,8 +498,9 @@ impl Metadata {
                     None,
                 )
                 .await?;
-                let cluster = Cluster::from_metadata_response(nodes, None)?;
-                self.replace_cluster(&self.changing.lock(), cluster);
+                // The response lists only servers, so keep the cached tables: writers look them up
+                // on every record.
+                self.update(nodes).await?;
                 return Ok(None);
             }
         };
@@ -719,8 +720,10 @@ mod tests {
 
     use super::*;
     use crate::error::ApiError;
-    use crate::metadata::{TableBucket, TablePath};
-    use crate::proto::{ApiVersionsResponse, ErrorResponse, PbApiVersion, PbServerNode};
+    use crate::metadata::{TableBucket, TableOrPartition, TablePath};
+    use crate::proto::{
+        ApiVersionsResponse, ErrorResponse, PbApiVersion, PbPartitionMetadata, PbServerNode,
+    };
     use crate::rpc::ApiKey;
     use crate::test_utils::{
         build_cluster_arc, build_cluster_with_tables, pb_bucket, pb_metadata_response,
@@ -1119,6 +1122,62 @@ mod tests {
         }
         assert!(changes.has_changed().unwrap());
         assert_eq!(*changes.borrow_and_update(), 1);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_refresh_keeps_cached_tables() {
+        let table_path = TablePath::new("db", "t");
+        let partition_path = Arc::new(PhysicalTablePath::of_partitioned(
+            Arc::new(table_path.clone()),
+            Some("p1".to_string()),
+        ));
+        let cached = pb_metadata_response(
+            vec![pb_table_metadata("t", 1, true, vec![])],
+            vec![PbPartitionMetadata {
+                table_id: 1,
+                partition_name: "p1".to_string(),
+                partition_id: 10,
+                bucket_metadata: vec![pb_bucket(0)],
+                bucket_count: Some(4),
+            }],
+        );
+        let same_address = cached.tablet_servers.clone();
+        let new_address = server_metadata(&[1], 1).tablet_servers;
+        // (tablet servers in the bootstrap response, leader afterwards)
+        let cases = [(vec![], None), (new_address, None), (same_address, Some(1))];
+
+        for (tablet_servers, expected_leader) in cases {
+            let cluster = Cluster::from_metadata_response(cached.clone(), None).unwrap();
+            let failed = cluster.get_tablet_server(1).unwrap().clone();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut metadata = Metadata::new_for_test(Arc::new(cluster));
+            metadata.bootstrap = listener.local_addr().unwrap().to_string().into();
+            metadata.unavailable_tablet_servers.write().insert(failed);
+            let response = MetadataResponse {
+                tablet_servers,
+                ..Default::default()
+            };
+            let server = tokio::spawn(serve_metadata(listener, Ok(response)));
+
+            metadata
+                .update_physical_table_metadata(&[Arc::clone(&partition_path)])
+                .await
+                .unwrap();
+            server.await.unwrap();
+
+            let cluster = metadata.get_cluster();
+            assert_eq!(cluster.get_table(&table_path).unwrap().table_id, 1);
+            assert_eq!(cluster.get_partition_id(&partition_path), Some(10));
+            assert_eq!(
+                cluster.bucket_count(TableOrPartition::Partition(10)),
+                Some(4)
+            );
+            let bucket = TableBucket::new_with_partition(1, Some(10), 0);
+            assert_eq!(
+                cluster.leader_for(&bucket).map(ServerNode::id),
+                expected_leader
+            );
+        }
     }
 
     #[tokio::test]

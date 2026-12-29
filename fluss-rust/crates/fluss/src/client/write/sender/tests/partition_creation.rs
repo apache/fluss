@@ -143,6 +143,7 @@ impl PartitionServer {
                     ApiKey::MetaData,
                     ApiKey::CreatePartition,
                     ApiKey::ProduceLog,
+                    ApiKey::GetTable,
                 ]
                 .into_iter()
                 .filter(|api_key| {
@@ -167,6 +168,14 @@ impl PartitionServer {
                         .iter()
                         .any(|path| path.table_name == "parts")
                 {
+                    return Some(Err(FlussError::UnknownServerError));
+                }
+                if request.table_path.iter().any(|path| {
+                    matches!(
+                        path.table_name.as_str(),
+                        "dropped" | "existing" | "unreadable"
+                    )
+                }) {
                     return Some(Err(FlussError::UnknownServerError));
                 }
                 if request.partitions_path.is_empty()
@@ -269,6 +278,19 @@ impl PartitionServer {
                 }
                 .encode_to_vec()))
             }
+            ApiKey::GetTable => {
+                let request =
+                    crate::proto::GetTableInfoRequest::decode(body).expect("get table request");
+                Some(match request.table_path.table_name.as_str() {
+                    "dropped" => Err(FlussError::TableNotExist),
+                    "existing" => Ok(crate::proto::GetTableInfoResponse {
+                        table_id: 3,
+                        ..Default::default()
+                    }
+                    .encode_to_vec()),
+                    _ => Err(FlussError::UnknownServerError),
+                })
+            }
             _ => Some(Err(FlussError::UnknownServerError)),
         }
     }
@@ -310,8 +332,8 @@ fn table_metadata(
     }
 }
 
-fn plain_table_metadata() -> crate::proto::PbTableMetadata {
-    let descriptor = TableDescriptor::builder()
+fn plain_table_descriptor() -> TableDescriptor {
+    TableDescriptor::builder()
         .schema(
             Schema::builder()
                 .column("id", DataTypes::int())
@@ -320,14 +342,17 @@ fn plain_table_metadata() -> crate::proto::PbTableMetadata {
         )
         .distributed_by(Some(1), vec![])
         .build()
-        .expect("descriptor");
+        .expect("descriptor")
+}
+
+fn plain_table_metadata() -> crate::proto::PbTableMetadata {
     crate::proto::PbTableMetadata {
         bucket_metadata: vec![crate::proto::PbBucketMetadata {
             bucket_id: 0,
             leader_id: Some(1),
             ..Default::default()
         }],
-        ..table_metadata("plain", PLAIN_TABLE_ID, descriptor)
+        ..table_metadata("plain", PLAIN_TABLE_ID, plain_table_descriptor())
     }
 }
 
@@ -588,6 +613,52 @@ async fn write_to_a_dropped_table_fails_without_blocking_other_tables() {
 
         server_task.abort();
     }
+}
+
+#[tokio::test]
+async fn unsent_writes_fail_only_if_their_table_was_dropped() -> Result<()> {
+    for (table_name, dropped) in [
+        ("dropped", true),
+        ("existing", false),
+        ("unreadable", false),
+    ] {
+        let (server, server_task) = PartitionServer::start(&[], CreateReply::Create).await;
+        let (sender, metadata, _) = partition_write_stack(server.port, true);
+        let mut response = metadata_response(server.port, vec![]);
+        response.table_metadata = vec![table_metadata(table_name, 3, plain_table_descriptor())];
+        metadata.update(response).await?;
+        let table_path = TablePath::new("db", table_name);
+        let table_info = Arc::new(metadata.get_cluster().get_table(&table_path)?.clone());
+        let path = Arc::new(PhysicalTablePath::of(Arc::new(table_path.clone())));
+        let row = GenericRow {
+            values: vec![Datum::Int32(1)],
+        };
+        let record = WriteRecord::for_append(table_info, Arc::clone(&path), 1, &row);
+        let handle = sender
+            .accumulator
+            .append(&record, 0, &metadata.get_cluster(), false)?
+            .result_handle
+            .expect("result handle");
+
+        refresh_and_create(&sender, &HashSet::from([path])).await;
+
+        if dropped {
+            assert_eq!(
+                write_error_code(&handle).await,
+                FlussError::TableNotExist.code()
+            );
+        } else {
+            assert!(handle.wait().now_or_never().is_none());
+        }
+        assert_eq!(sender.accumulator.has_undrained(), !dropped);
+        assert_eq!(
+            metadata.get_cluster().get_table_id(&table_path),
+            (!dropped).then_some(3)
+        );
+
+        server_task.abort();
+    }
+    Ok(())
 }
 
 #[tokio::test]
