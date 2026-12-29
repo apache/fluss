@@ -971,6 +971,14 @@
                                         <exclude>META-INF/LICENSE.txt</exclude>
                                     </excludes>
                                 </filter>
+                                <!-- fluss-rocksdbjni places LICENSE.liburing at the JAR root;
+                                     Fluss modules bundle it under META-INF/licenses/LICENSE.liburing. -->
+                                <filter>
+                                    <artifact>io.github.fluss-contrib:fluss-rocksdbjni</artifact>
+                                    <excludes>
+                                        <exclude>LICENSE.liburing</exclude>
+                                    </excludes>
+                                </filter>
                             </filters>
                         </configuration>
                     </execution>
