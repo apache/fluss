@@ -37,9 +37,11 @@ import org.apache.fluss.types.RowType;
 
 import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
+import io.github.fluss_contrib.rocksdb.RocksDB;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -49,6 +51,7 @@ import java.io.IOException;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -330,15 +333,45 @@ class RocksDBKvTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    @ResourceLock("rocksdb-io-uring")
+    void testMultiGetWithIoUringSetting(boolean enabled, @TempDir Path tempDir) throws Exception {
+        RocksDB.loadLibrary();
+        boolean initial = RocksDB.isIoUringEnabled();
+        try {
+            RocksDB.setIoUringEnabled(enabled);
+            try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile());
+                    FlushOptions options = new FlushOptions().setWaitForFlush(true)) {
+                assertThat(kv.isAsyncIoEnabled()).isEqualTo(enabled);
+                List<byte[]> keys = Arrays.asList(new byte[] {1}, new byte[] {2});
+                byte[] first = new byte[8192];
+                byte[] second = new byte[8192];
+                Arrays.fill(second, (byte) 2);
+                kv.put(keys.get(0), first);
+                kv.put(keys.get(1), second);
+                kv.db.flush(options);
+                assertThat(kv.multiGet(keys)).containsExactly(first, second);
+                try (RocksDBKv.MultiGetLookup lookup = kv.openMultiGet()) {
+                    assertThat(lookup.read(keys)).containsExactly(first, second);
+                }
+            }
+        } finally {
+            RocksDB.setIoUringEnabled(initial);
+        }
+    }
+
     @Test
     void testMultiGetSnapshotSurvivesFlushCompactionAndDelete(@TempDir Path tempDir)
             throws Exception {
         try (RocksDBKv kv = buildRocksDBKv(tempDir.toFile())) {
+            assertThat(kv.multiGet(Collections.emptyList())).isEmpty();
             byte[] key = new byte[] {1};
             byte[] missing = new byte[] {2};
             kv.put(key, new byte[] {10});
             RocksDBKv.MultiGetLookup lookup = kv.openMultiGet();
             try {
+                assertThat(lookup.read(Collections.emptyList())).isEmpty();
                 assertThat(kv.getResourceGuard().getLeaseCount()).isEqualTo(1);
                 assertThat(kv.db.getLongProperty("rocksdb.num-snapshots")).isEqualTo(1);
                 kv.delete(key);

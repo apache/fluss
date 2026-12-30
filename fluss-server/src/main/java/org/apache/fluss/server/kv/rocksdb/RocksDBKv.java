@@ -50,6 +50,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
@@ -84,6 +85,11 @@ public class RocksDBKv implements AutoCloseable {
 
     /** The write options to use in the states. We disable write ahead logging. */
     private final WriteOptions writeOptions;
+
+    private final boolean asyncIoEnabled = RocksDB.isIoUringEnabled();
+
+    /** Shared across concurrent reads; never attach a snapshot or mutate after construction. */
+    private final ReadOptions multiGetReadOptions;
 
     /**
      * We are not using the default column family for KV ops, but we still need to remember this
@@ -150,6 +156,7 @@ public class RocksDBKv implements AutoCloseable {
         this.db = db;
         this.rocksDBResourceGuard = rocksDBResourceGuard;
         this.writeOptions = optionsContainer.getWriteOptions();
+        this.multiGetReadOptions = optionsContainer.getReadOptions().setAsyncIo(asyncIoEnabled);
         this.defaultColumnFamilyHandle = defaultColumnFamilyHandle;
         this.statistics = statistics;
         this.level0SlowdownWritesTrigger = level0SlowdownWritesTrigger;
@@ -211,8 +218,11 @@ public class RocksDBKv implements AutoCloseable {
     }
 
     public List<byte[]> multiGet(List<byte[]> keys) throws IOException {
+        if (keys.isEmpty()) {
+            return Collections.emptyList();
+        }
         try {
-            return db.multiGetAsList(keys);
+            return db.multiGetAsList(multiGetReadOptions, keys);
         } catch (RocksDBException e) {
             throw new IOException("Fail to get keys.", e);
         }
@@ -229,7 +239,7 @@ public class RocksDBKv implements AutoCloseable {
         try {
             snapshot = db.getSnapshot();
             readOptions = new ReadOptions();
-            readOptions.setSnapshot(snapshot);
+            readOptions.setSnapshot(snapshot).setAsyncIo(asyncIoEnabled);
             return new MultiGetLookup(db, snapshot, readOptions, lease);
         } catch (Throwable t) {
             try {
@@ -261,6 +271,9 @@ public class RocksDBKv implements AutoCloseable {
         public List<byte[]> read(List<byte[]> keys) throws IOException {
             if (closed) {
                 throw new IOException("Multi-get lookup is closed.");
+            }
+            if (keys.isEmpty()) {
+                return Collections.emptyList();
             }
             try {
                 return db.multiGetAsList(readOptions, keys);
@@ -547,6 +560,11 @@ public class RocksDBKv implements AutoCloseable {
             }
             this.closed = true;
         }
+    }
+
+    @VisibleForTesting
+    boolean isAsyncIoEnabled() {
+        return multiGetReadOptions.asyncIo();
     }
 
     @VisibleForTesting

@@ -393,6 +393,7 @@ class KvTabletTest {
         initLogTabletAndKvTablet(
                 DATA1_SCHEMA_PK, kvTtlProcessTimeConfig(), new ManualClock(123456789L));
 
+        assertThat(kvTablet.multiGetFromBufferOrKv(Collections.emptyList())).isEmpty();
         byte[] key = "slice-key".getBytes();
         kvTablet.putAsLeader(
                 kvRecordBatchFactory.ofRecords(

@@ -1767,11 +1767,7 @@ public final class Replica {
 
                     KvTablet kv = this.kvTablet;
                     checkNotNull(kv, "KvTablet for the historical replica shouldn't be null.");
-                    List<KvStateLookupResult> results = new ArrayList<>(keys.size());
-                    for (byte[] key : keys) {
-                        results.add(kv.lookupHistoricalLocal(originalPartitionName, key));
-                    }
-                    return results;
+                    return kv.lookupHistoricalLocal(originalPartitionName, keys);
                 });
     }
 

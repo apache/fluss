@@ -34,6 +34,9 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -71,17 +74,21 @@ public final class KvStateAccessor {
      * normal state and must be present for historical state.
      */
     public Key encodeKey(byte[] primaryKey, @Nullable String originalPartitionName) {
+        return Key.of(encodeRawKey(primaryKey, originalPartitionName));
+    }
+
+    byte[] encodeRawKey(byte[] primaryKey, @Nullable String originalPartitionName) {
         if (!historicalPartition) {
             checkArgument(
                     originalPartitionName == null,
                     "A normal KV state key must not carry an original partition name");
-            return Key.of(keyLayout.encode(KvNamespace.DATA, primaryKey));
+            return keyLayout.encode(KvNamespace.DATA, primaryKey);
         }
 
         String partitionName =
                 checkNotNull(originalPartitionName, "originalPartitionName must not be null");
         checkArgument(!partitionName.isEmpty(), "originalPartitionName must not be empty");
-        return Key.of(HistoricalKvKeyEncoder.encode(partitionName, primaryKey));
+        return HistoricalKvKeyEncoder.encode(partitionName, primaryKey);
     }
 
     /** Encodes the remaining bytes of the logical primary key into a physical state key. */
@@ -98,10 +105,45 @@ public final class KvStateAccessor {
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
     public KvStateLookupResult lookupLocal(Key key) throws IOException {
         KvStateLookupResult preWriteResult = lookupPreWriteBuffer(key);
-        return filterInvisible(
-                preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
-                        ? lookupRocksDB(key)
-                        : preWriteResult);
+        return preWriteResult.status() == KvStateLookupResult.Status.NOT_FOUND
+                ? lookupFlushed(key)
+                : filterInvisible(preWriteResult);
+    }
+
+    /** Reads local state in input order, batching only keys absent from the prewrite buffer. */
+    public List<KvStateLookupResult> lookupLocal(List<Key> keys) throws IOException {
+        if (keys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        List<KvStateLookupResult> results = new ArrayList<>(keys.size());
+        List<byte[]> missKeys = null;
+        int[] missPositions = null;
+        int missCount = 0;
+        for (Key key : keys) {
+            KvStateLookupResult buffered = lookupPreWriteBuffer(key);
+            if (buffered.status() == KvStateLookupResult.Status.NOT_FOUND) {
+                if (missKeys == null) {
+                    int remaining = keys.size() - results.size();
+                    missKeys = new ArrayList<>(remaining);
+                    missPositions = new int[remaining];
+                }
+                missPositions[missCount++] = results.size();
+                missKeys.add(key.get());
+            }
+            results.add(filterInvisible(buffered));
+        }
+        if (missCount == 0) {
+            return results;
+        }
+        if (missCount == 1) {
+            results.set(missPositions[0], lookupFlushed(missKeys.get(0)));
+        } else {
+            List<byte[]> flushedValues = rocksDBKv.multiGet(missKeys);
+            for (int j = 0; j < missCount; j++) {
+                results.set(missPositions[j], fromFlushedValue(flushedValues.get(j)));
+            }
+        }
+        return results;
     }
 
     /**
@@ -187,7 +229,26 @@ public final class KvStateAccessor {
 
     /** Looks up flushed RocksDB state, applying the visibility filter. */
     KvStateLookupResult lookupFlushed(Key key) throws IOException {
-        return filterInvisible(lookupRocksDB(key));
+        return lookupFlushed(key.get());
+    }
+
+    KvStateLookupResult lookupFlushed(byte[] physicalKey) throws IOException {
+        return fromFlushedValue(rocksDBKv.get(physicalKey));
+    }
+
+    /** Reads flushed state in input order without consulting the prewrite buffer. */
+    List<KvStateLookupResult> lookupFlushedRaw(List<byte[]> physicalKeys) throws IOException {
+        if (physicalKeys.isEmpty()) {
+            return Collections.emptyList();
+        }
+        if (physicalKeys.size() == 1) {
+            return Collections.singletonList(lookupFlushed(physicalKeys.get(0)));
+        }
+        List<KvStateLookupResult> results = new ArrayList<>(physicalKeys.size());
+        for (byte[] value : rocksDBKv.multiGet(physicalKeys)) {
+            results.add(fromFlushedValue(value));
+        }
+        return results;
     }
 
     /** Looks up the prewrite buffer, distinguishing missing keys from pending deletes. */
@@ -200,8 +261,7 @@ public final class KvStateAccessor {
         return value == null ? KvStateLookupResult.deleted() : KvStateLookupResult.present(value);
     }
 
-    private KvStateLookupResult lookupRocksDB(Key key) throws IOException {
-        byte[] value = rocksDBKv.get(key.get());
+    private KvStateLookupResult fromFlushedValue(@Nullable byte[] value) {
         if (value == null) {
             return KvStateLookupResult.notFound();
         }
@@ -209,7 +269,7 @@ public final class KvStateAccessor {
         // does not expose a stale value from lake storage after the buffered delete is flushed.
         return historicalPartition && HistoricalKvTombstone.isTombstone(value)
                 ? KvStateLookupResult.deleted()
-                : KvStateLookupResult.present(value);
+                : filterInvisible(KvStateLookupResult.present(value));
     }
 
     private KvStateLookupResult filterInvisible(KvStateLookupResult result) {
