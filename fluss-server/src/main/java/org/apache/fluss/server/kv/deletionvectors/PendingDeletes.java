@@ -25,7 +25,7 @@ import org.roaringbitmap.longlong.Roaring64Bitmap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.annotation.concurrent.NotThreadSafe;
+import javax.annotation.concurrent.ThreadSafe;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -40,9 +40,9 @@ import java.util.List;
  * its position goes into the lake deletion vector.
  *
  * <p>The pending deletes stay in the {@link PendingDeletesStore} until a newer lake snapshot holds
- * them. Only the log deletion vector is on the heap.
+ * them.
  */
-@NotThreadSafe
+@ThreadSafe
 final class PendingDeletes {
 
     private static final Logger LOG = LoggerFactory.getLogger(PendingDeletes.class);
@@ -72,13 +72,7 @@ final class PendingDeletes {
 
     static final int BATCH_SIZE = 4096;
 
-    // the log offsets of the superseded versions at or after the readable offset
-    private final Roaring64Bitmap logDeletionVector = new Roaring64Bitmap();
     private final PendingDeletesStore store;
-    // the lake snapshot holds the changes before it
-    private long readableOffset = 0;
-    // the next log offset to scan for pending deletes
-    private long nextOffsetToApply = 0;
 
     PendingDeletes(PendingDeletesStore store) {
         this.store = store;
@@ -97,15 +91,19 @@ final class PendingDeletes {
                                 entry.getKey().get()));
             }
         }
-        store.write(pendingDeletes);
+        // the KV flush holds the KV lock, so it must not wait for RocksDB
+        store.write(pendingDeletes, /* noSlowdown= */ true);
     }
 
-    /** Reads the next pending deletes below {@code highWatermark} that are not applied yet. */
-    Batch readNextBatch(long highWatermark) throws IOException {
+    /**
+     * Reads the pending deletes in [{@code startOffset}, {@code highWatermark}), at most {@link
+     * #BATCH_SIZE}. Versions before {@code readableOffset} are in the lake.
+     */
+    Batch readBatch(long startOffset, long highWatermark, long readableOffset) throws IOException {
         Batch batch = new Batch();
         boolean full =
                 store.read(
-                        nextOffsetToApply,
+                        startOffset,
                         highWatermark,
                         BATCH_SIZE,
                         (offset, supersededVersionOffset, key) -> {
@@ -117,25 +115,16 @@ final class PendingDeletes {
                             batch.endOffset = offset + 1;
                         });
         if (!full) {
-            batch.endOffset = Math.max(nextOffsetToApply, highWatermark);
+            batch.endOffset = Math.max(startOffset, highWatermark);
         }
         return batch;
     }
 
-    void apply(Batch batch) {
-        logDeletionVector.or(batch.offsetsInLog);
-        nextOffsetToApply = batch.endOffset;
-    }
-
     /**
-     * Moves to a newer lake snapshot's readable offset. The pending deletes from there on are
-     * applied again, since more of the versions they supersede are in the lake now. The earlier
-     * ones are not read anymore, so it is fine if removing them fails.
+     * Removes the pending deletes that a newer lake snapshot holds. They are not read anymore, so
+     * it is fine if removing them fails.
      */
-    void advanceReadableOffset(long readableOffset) {
-        this.readableOffset = readableOffset;
-        logDeletionVector.clear();
-        nextOffsetToApply = readableOffset;
+    void cleanupBefore(long readableOffset) {
         try {
             store.deleteBelow(readableOffset);
         } catch (IOException e) {
@@ -145,24 +134,5 @@ final class PendingDeletes {
                     readableOffset,
                     e);
         }
-    }
-
-    /** Clears the pending deletes, so they can be built again from the log. */
-    void reset() throws IOException {
-        logDeletionVector.clear();
-        nextOffsetToApply = readableOffset;
-        store.reset();
-    }
-
-    long readableOffset() {
-        return readableOffset;
-    }
-
-    long nextOffsetToApply() {
-        return nextOffsetToApply;
-    }
-
-    Roaring64Bitmap logDeletionVector() {
-        return logDeletionVector;
     }
 }

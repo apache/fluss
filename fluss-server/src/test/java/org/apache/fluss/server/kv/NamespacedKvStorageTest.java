@@ -287,6 +287,7 @@ class NamespacedKvStorageTest extends RemoteLogTestBase {
                         replica.getTableInfo(),
                         replica.getSchemaGetter(),
                         null,
+                        null,
                         tagSpec);
         holdableKvFlushScheduler.holdFlushes();
         tablet.putAsLeader(data(replica, 1, new Object[] {1, 10L}, new Object[] {2, 20L}), null);

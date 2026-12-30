@@ -19,10 +19,16 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.utils.BytesUtils;
 
+import org.roaringbitmap.longlong.Roaring64Bitmap;
+
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 /** Helpers for tests of the deletion vector state of primary key buckets. */
 final class DeletionVectorsTestUtils {
@@ -49,12 +55,13 @@ final class DeletionVectorsTestUtils {
         return stored;
     }
 
-    /** Applies the next batch and returns its keys whose superseded versions are in the lake. */
-    static List<byte[]> applyNextBatch(PendingDeletes pendingDeletes, long highWatermark)
+    /** Returns the rows of {@code keys} in {@code index}, by data file. */
+    static Map<String, Roaring64Bitmap> lookup(PositionIndex index, String... keys)
             throws IOException {
-        PendingDeletes.Batch batch = pendingDeletes.readNextBatch(highWatermark);
-        pendingDeletes.apply(batch);
-        return batch.keysInLake;
+        return index.lookup(
+                Arrays.stream(keys)
+                        .map(key -> key.getBytes(StandardCharsets.UTF_8))
+                        .collect(Collectors.toList()));
     }
 
     /** Returns {@code key@offset supersedes supersededVersionOffset}. */

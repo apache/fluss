@@ -55,7 +55,6 @@ final class PendingDeletesStore implements Closeable {
     private final RocksDB db;
     private final ColumnFamilyHandle cfHandle;
     private final WriteOptions writeOptions = new WriteOptions().setDisableWAL(true);
-    // for the writes of a KV flush, which holds the KV lock and must not wait for RocksDB
     private final WriteOptions noSlowdownWriteOptions =
             new WriteOptions().setDisableWAL(true).setNoSlowdown(true);
     private final ResourceGuard guard = new ResourceGuard();
@@ -75,13 +74,19 @@ final class PendingDeletesStore implements Closeable {
                 RocksDBInstance.openEmpty(dir, blockCache, writeBufferManager));
     }
 
-    /**
-     * Writes the pending deletes of a KV flush in one batch.
-     *
-     * @throws StorageBackpressureException if RocksDB would delay or stall the write; nothing is
-     *     written
-     */
+    /** Writes {@code pendingDeletes} in one batch. It waits if RocksDB delays or stalls writes. */
     void write(List<PendingDeletes.PendingDelete> pendingDeletes) throws IOException {
+        write(pendingDeletes, false);
+    }
+
+    /**
+     * Writes {@code pendingDeletes} in one batch.
+     *
+     * @throws StorageBackpressureException if {@code noSlowdown} is set and RocksDB would delay or
+     *     stall the write; nothing is written
+     */
+    void write(List<PendingDeletes.PendingDelete> pendingDeletes, boolean noSlowdown)
+            throws IOException {
         if (pendingDeletes.isEmpty()) {
             return;
         }
@@ -90,12 +95,12 @@ final class PendingDeletesStore implements Closeable {
             for (PendingDeletes.PendingDelete pendingDelete : pendingDeletes) {
                 batch.put(cfHandle, key(pendingDelete.offset), value(pendingDelete));
             }
-            db.write(noSlowdownWriteOptions, batch);
+            db.write(noSlowdown ? noSlowdownWriteOptions : writeOptions, batch);
         } catch (RocksDBException e) {
             if (RocksDBWriteBatchWrapper.isNoSlowdownRejection(e)) {
                 throw new StorageBackpressureException(
-                        "RocksDB rejected the pending deletes of a KV flush because writes are"
-                                + " delayed or stalled.");
+                        "RocksDB rejected the pending deletes because writes are delayed or"
+                                + " stalled.");
             }
             throw new IOException("Failed to write pending deletes", e);
         }
@@ -110,10 +115,6 @@ final class PendingDeletesStore implements Closeable {
         } catch (RocksDBException e) {
             throw new IOException("Failed to remove pending deletes", e);
         }
-    }
-
-    void reset() throws IOException {
-        deleteBelow(Long.MAX_VALUE);
     }
 
     /** Receives pending deletes in offset order; {@code key} is positioned at the key. */

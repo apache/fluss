@@ -900,11 +900,15 @@ public final class LogTablet {
      * according to the local log TTL.
      *
      * <p>When remote log tiering is enabled, segment deletion is bounded by the highest offset
-     * copied to remote storage. Otherwise, segment deletion is bounded by the high watermark.
-     * Active-segment rolling does not require previous uploads.
+     * copied to remote storage. Otherwise, segment deletion is bounded by the high watermark, and
+     * for a lake table also by the log end offset in the lake. Active-segment rolling does not
+     * require previous uploads.
      */
     public void deleteExpiredSegments() {
         long cleanupToOffset = remoteLogEnabled ? highestCopiedEndOffset : getHighWatermark();
+        if (!remoteLogEnabled && isDataLakeEnabled) {
+            cleanupToOffset = Math.min(cleanupToOffset, lakeLogEndOffset);
+        }
         cleanupSegments(cleanupToOffset, this::cleanupExpiredSegments);
     }
 

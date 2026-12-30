@@ -1581,6 +1581,7 @@ public class ReplicaManager implements ServerReconfigurable {
                             }
                         });
         lakeBucketOffset.getMaxTimestamp().ifPresent(logTablet::updateLakeMaxTimestamp);
+        replica.requestLoadLatestLakeSnapshot();
     }
 
     /**
@@ -1637,6 +1638,7 @@ public class ReplicaManager implements ServerReconfigurable {
                     indexes = activationTables.getOrLoadIndexes(replica.getTableInfo());
                 }
                 replica.makeLeader(data, indexes);
+                replica.requestLoadLatestLakeSnapshot();
                 // start the remote log tiering tasks for leaders
                 remoteLogManager.startLogTiering(replica);
                 result.put(tb, new NotifyLeaderAndIsrResultForBucket(tb));

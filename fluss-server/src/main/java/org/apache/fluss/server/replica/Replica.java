@@ -67,12 +67,12 @@ import org.apache.fluss.server.entity.PutIndexDataForBucket;
 import org.apache.fluss.server.index.IndexReplicationManager;
 import org.apache.fluss.server.index.IndexReplicator;
 import org.apache.fluss.server.kv.IndexReplicationApplier;
+import org.apache.fluss.server.kv.KvLogReader;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.KvRecoverHelper;
 import org.apache.fluss.server.kv.KvStateLookupResult;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.kv.KvValueTagSpec;
-import org.apache.fluss.server.kv.RemoteLogFetcher;
 import org.apache.fluss.server.kv.autoinc.AutoIncIDRange;
 import org.apache.fluss.server.kv.deletionvectors.BucketDeletionVectors;
 import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
@@ -1159,6 +1159,15 @@ public final class Replica {
                                 () -> metadataCache.getPartitionTombstone(index.getMainTableId()));
             }
 
+            KvLogReader kvLogReader =
+                    new KvLogReader(
+                            logTablet,
+                            remoteLogManager,
+                            schemaGetter,
+                            tableConfig,
+                            snapshotContext.maxFetchLogSizeInRecoverKv(),
+                            snapshotContext.remoteLogPrefetchNumInRecoverKv(),
+                            snapshotContext.remoteLogDownloadThreadsInRecoverKv());
             Long rowCount;
             AutoIncIDRange autoIncIDRange;
             if (recovery.snapshot.isPresent()) {
@@ -1168,6 +1177,7 @@ public final class Replica {
                                 tabletDir,
                                 recoveryTableInfo,
                                 schemaGetter,
+                                kvLogReader,
                                 this::onKvFlushComplete,
                                 valueTagSpec);
 
@@ -1193,6 +1203,7 @@ public final class Replica {
                                 logTablet,
                                 recoveryTableInfo,
                                 schemaGetter,
+                                kvLogReader,
                                 this::onKvFlushComplete,
                                 valueTagSpec);
 
@@ -1215,7 +1226,8 @@ public final class Replica {
                 checkNotNull(kvTablet, "kv tablet should not be null.")
                         .advanceHistoricalCleanupOffset(restoreStartOffset);
             }
-            recoverKvTablet(recoveryTableInfo, restoreStartOffset, rowCount, autoIncIDRange);
+            recoverKvTablet(
+                    recoveryTableInfo, kvLogReader, restoreStartOffset, rowCount, autoIncIDRange);
             DeletionVectorManager deletionVectorManager = kvTablet.getDeletionVectorManager();
             if (deletionVectorManager != null) {
                 deletionVectorManager.setBatchAppliedListener(
@@ -1347,38 +1359,25 @@ public final class Replica {
 
     private void recoverKvTablet(
             TableInfo recoveryTableInfo,
+            KvLogReader kvLogReader,
             long startRecoverLogOffset,
             @Nullable Long rowCount,
             @Nullable AutoIncIDRange autoIncIDRange) {
         long start = clock.milliseconds();
         checkNotNull(kvTablet, "kv tablet should not be null.");
         try {
-            // Temp directory is created lazily on first fetch().
-            RemoteLogFetcher remoteLogFetcher =
-                    new RemoteLogFetcher(
-                            remoteLogManager,
-                            tableBucket,
-                            logTablet.getLogDir(),
-                            snapshotContext.remoteLogPrefetchNumInRecoverKv(),
-                            snapshotContext.remoteLogDownloadThreadsInRecoverKv());
-
-            try {
-                KvRecoverHelper kvRecoverHelper =
-                        new KvRecoverHelper(
-                                kvTablet,
-                                logTablet,
-                                startRecoverLogOffset,
-                                rowCount,
-                                autoIncIDRange,
-                                snapshotContext.maxFetchLogSizeInRecoverKv(),
-                                recoveryTableInfo,
-                                schemaGetter,
-                                remoteLogFetcher,
-                                isHistoricalPartition());
-                kvRecoverHelper.recover();
-            } finally {
-                remoteLogFetcher.close();
-            }
+            KvRecoverHelper kvRecoverHelper =
+                    new KvRecoverHelper(
+                            kvTablet,
+                            logTablet,
+                            kvLogReader,
+                            startRecoverLogOffset,
+                            rowCount,
+                            autoIncIDRange,
+                            recoveryTableInfo,
+                            schemaGetter,
+                            isHistoricalPartition());
+            kvRecoverHelper.recover();
         } catch (Exception e) {
             throw new KvStorageException(
                     String.format(
@@ -2071,19 +2070,18 @@ public final class Replica {
             throw new InvalidTableException(
                     String.format("Table %s has no deletion vectors.", getTablePath()));
         }
+        return checkNotNull(requireLeaderKvTablet().getDeletionVectorManager())
+                .getDeletionVectors(requestedSnapshotId);
+    }
+
+    /** Loads the latest lake snapshot in the background, if this leader has deletion vectors. */
+    public void requestLoadLatestLakeSnapshot() {
+        KvTablet currentKv = kvTablet;
         DeletionVectorManager deletionVectorManager =
-                inReadLock(
-                        leaderIsrUpdateLock,
-                        () -> {
-                            if (!isLeader()) {
-                                throw new NotLeaderOrFollowerException(
-                                        String.format(
-                                                "Leader not local for bucket %s on tabletServer %d",
-                                                tableBucket, localTabletServerId));
-                            }
-                            return checkNotNull(kvTablet).getDeletionVectorManager();
-                        });
-        return checkNotNull(deletionVectorManager).getDeletionVectors(requestedSnapshotId);
+                currentKv == null ? null : currentKv.getDeletionVectorManager();
+        if (deletionVectorManager != null) {
+            deletionVectorManager.requestLoadLatestSnapshot();
+        }
     }
 
     /** Reads up to the given number of committed KV rows. */

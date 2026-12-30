@@ -343,6 +343,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         KvManager.getTableInfo(zkClient, tablePath),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, 0)),
                         null,
+                        null,
                         null);
         KvTablet kvTablet2 =
                 kvManager.getOrCreateKv(
@@ -351,6 +352,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log2,
                         KvManager.getTableInfo(zkClient, tablePath),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, 0)),
+                        null,
                         null,
                         null);
 
@@ -430,6 +432,7 @@ final class DroppedTableRecoveryTest extends LogTestBase {
                         log,
                         KvManager.getTableInfo(zkClient, partitionedTablePath.getTablePath()),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA, 0)),
+                        null,
                         null,
                         null);
 

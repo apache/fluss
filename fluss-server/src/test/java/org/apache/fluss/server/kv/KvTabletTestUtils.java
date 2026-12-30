@@ -28,6 +28,7 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.server.kv.autoinc.AutoIncrementManager;
 import org.apache.fluss.server.kv.autoinc.TestingSequenceGeneratorFactory;
+import org.apache.fluss.server.kv.deletionvectors.DeletionVectorManager;
 import org.apache.fluss.server.kv.rowmerger.RowMerger;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.LogTestUtils;
@@ -36,6 +37,8 @@ import org.apache.fluss.shaded.arrow.org.apache.arrow.memory.RootAllocator;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
+
+import javax.annotation.Nullable;
 
 import java.io.File;
 import java.time.Duration;
@@ -80,8 +83,8 @@ public class KvTabletTestUtils {
         }
     }
 
-    static LogTablet createLogTablet(File tempDir, Configuration conf, PhysicalTablePath path)
-            throws Exception {
+    public static LogTablet createLogTablet(
+            File tempDir, Configuration conf, PhysicalTablePath path) throws Exception {
         return LogTablet.create(
                 tempDir,
                 path,
@@ -98,6 +101,25 @@ public class KvTabletTestUtils {
                 true,
                 SystemClock.getInstance(),
                 true);
+    }
+
+    /** Creates deletion vectors without background tasks, or returns null if the table has none. */
+    @Nullable
+    public static DeletionVectorManager.Factory createDeletionVectorManagerFactory(
+            TableConfig tableConfig, LogTablet log, File kvTabletDir) {
+        if (!tableConfig.isDeletionVectorsEnabled()) {
+            return null;
+        }
+        return (blockCache, writeBufferManager) ->
+                DeletionVectorManager.open(
+                        log.getTableBucket(),
+                        kvTabletDir,
+                        blockCache,
+                        writeBufferManager,
+                        log::getHighWatermark,
+                        null,
+                        null,
+                        null);
     }
 
     static KvTablet createKvTablet(

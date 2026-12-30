@@ -28,6 +28,9 @@ expiration based on this TTL.
 - For **primary key tables**, this controls changelog history available to consumers. Current KV
   rows remain governed by [KV Retention](#kv-retention).
 
+For tables with `table.datalake.enabled = true`, expired logs are kept until they are tiered to the
+lake.
+
 ### Local Log TTL
 
 With [remote log storage](../../maintenance/tiered-storage/remote-storage.md#remote-log) enabled

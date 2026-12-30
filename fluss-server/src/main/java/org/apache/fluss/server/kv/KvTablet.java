@@ -84,7 +84,6 @@ import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
-import org.apache.fluss.utils.concurrent.Scheduler;
 import org.apache.fluss.utils.function.FunctionWithException;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
@@ -415,7 +414,7 @@ public final class KvTablet {
             RocksDBStatisticsRegistry statisticsRegistry,
             @Nullable RocksDBMemoryManager managedMemory,
             KvFlushScheduler kvFlushScheduler,
-            Scheduler deletionVectorScheduler,
+            @Nullable DeletionVectorManager.Factory deletionVectorManagerFactory,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
@@ -457,7 +456,7 @@ public final class KvTablet {
                         : null,
                 kvFlushScheduler,
                 false,
-                deletionVectorScheduler,
+                deletionVectorManagerFactory,
                 managedMemory,
                 flushCompleteListener,
                 autoIncrementManager,
@@ -542,7 +541,7 @@ public final class KvTablet {
             @Nullable KeyExcludedValueCodec projectedValueCodec,
             KvFlushScheduler kvFlushScheduler,
             boolean closeFlushScheduler,
-            @Nullable Scheduler deletionVectorScheduler,
+            @Nullable DeletionVectorManager.Factory deletionVectorManagerFactory,
             @Nullable RocksDBMemoryManager managedMemory,
             @Nullable Runnable flushCompleteListener,
             AutoIncrementManager autoIncrementManager,
@@ -582,8 +581,7 @@ public final class KvTablet {
         checkArgument(
                 valueTagSpec == null || (!historicalPartition && !rowTtl.isPresent()),
                 "A value tag specification cannot be combined with historical offsets or row TTL");
-        boolean deletionVectors = tableConfig.isDeletionVectorsEnabled();
-        if (deletionVectors) {
+        if (deletionVectorManagerFactory != null) {
             checkState(
                     !historicalPartition,
                     "Table %s has deletion vectors, which its historical partition cannot keep.",
@@ -652,17 +650,11 @@ public final class KvTablet {
                         prefixLayout);
 
         DeletionVectorManager deletionVectorManager = null;
-        if (deletionVectors) {
+        if (deletionVectorManagerFactory != null) {
             try {
-                // shares the KV's block cache and write buffer manager
                 deletionVectorManager =
-                        DeletionVectorManager.open(
-                                tableBucket,
-                                kvTabletDir,
-                                kv.getBlockCache(),
-                                kv.getWriteBufferManager(),
-                                logTablet::getHighWatermark,
-                                deletionVectorScheduler);
+                        deletionVectorManagerFactory.create(
+                                kv.getBlockCache(), kv.getWriteBufferManager());
             } catch (Throwable t) {
                 // the tablet wasn't created, so its RocksDB must not keep the directory locked
                 IOUtils.closeQuietly(kv);
@@ -739,6 +731,7 @@ public final class KvTablet {
             SchemaGetter schemaGetter,
             ChangelogImage changelogImage,
             RateLimiter sharedRateLimiter,
+            @Nullable DeletionVectorManager.Factory deletionVectorManagerFactory,
             AutoIncrementManager autoIncrementManager,
             Clock clock,
             TableConfig tableConfig)
@@ -764,7 +757,7 @@ public final class KvTablet {
                 null,
                 new KvFlushScheduler(serverConf),
                 true,
-                null,
+                deletionVectorManagerFactory,
                 null,
                 null,
                 autoIncrementManager,

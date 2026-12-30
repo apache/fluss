@@ -55,6 +55,7 @@ import org.apache.fluss.exception.SchemaNotExistException;
 import org.apache.fluss.exception.ServerNotExistException;
 import org.apache.fluss.exception.ServerTagAlreadyExistException;
 import org.apache.fluss.exception.ServerTagNotExistException;
+import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.TableAlreadyExistException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.exception.TableNotPartitionedException;
@@ -692,6 +693,7 @@ public interface Admin extends AutoCloseable {
      * <ul>
      *   <li>{@link DeletionVectorsNotReadyException}: If the leader cannot serve them yet, for
      *       example while it rebuilds its position index.
+     *   <li>{@link StaleSnapshotException}: If the leader is on a newer lake snapshot.
      *   <li>{@link InvalidTableException}: If the table has no deletion vectors.
      *   <li>{@link LeaderNotAvailableException}: If the bucket's leader is unknown.
      * </ul>

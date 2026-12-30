@@ -285,6 +285,7 @@ final class KvManagerTest {
                         KvManager.getTableInfo(zkClient, path),
                         getter,
                         null,
+                        null,
                         null);
         KeyEncoder keyEncoder =
                 KeyEncoder.ofPrimaryKeyEncoder(
@@ -339,7 +340,12 @@ final class KvManagerTest {
         kvManager = createKvManager();
         KvTablet recovered =
                 kvManager.loadKv(
-                        tabletDir, KvManager.getTableInfo(zkClient, path), getter, null, null);
+                        tabletDir,
+                        KvManager.getTableInfo(zkClient, path),
+                        getter,
+                        null,
+                        null,
+                        null);
         assertPrefixBloomOptions(tabletDir, enabledOnRecovery && supportsPrefixBloom);
         assertStoredKeysReadable(recovered.getRocksDBKv(), keys, prefix, prefixMatches);
     }
@@ -793,6 +799,7 @@ final class KvManagerTest {
                         secondKvDir,
                         KvManager.getTableInfo(zkClient, tablePath2),
                         new TestingSchemaGetter(new SchemaInfo(DATA1_SCHEMA_PK, schemaId)),
+                        null,
                         null,
                         null);
         loadedKv.getRocksDBKv().put("loaded-key".getBytes(), value);
@@ -1375,6 +1382,7 @@ final class KvManagerTest {
                         0L,
                         0L),
                 schemaGetter,
+                null,
                 null,
                 null);
     }

@@ -22,6 +22,7 @@ import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.server.zk.data.ZkData;
 import org.apache.fluss.utils.IOUtils;
@@ -36,6 +37,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.metrics.registry.MetricRegistry.LOG;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -54,6 +56,9 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
  * @see LakeTableJsonSerde for JSON serialization and deserialization
  */
 public class LakeTable {
+
+    /** A lake table without snapshots. */
+    public static final LakeTable EMPTY = new LakeTable(Collections.emptyList());
 
     // Version 2 (current):
     // a list of lake snapshot metadata, record the metadata for different lake snapshots
@@ -123,6 +128,16 @@ public class LakeTable {
     @Nullable
     public List<LakeSnapshotMetadata> getLakeSnapshotMetadatas() {
         return lakeSnapshotMetadatas;
+    }
+
+    /**
+     * Returns the position index deltas of the lake snapshots of a table with deletion vectors, in
+     * registration order.
+     */
+    public List<RegisteredIndexDelta> getRegisteredIndexDeltas() {
+        return checkNotNull(lakeSnapshotMetadatas).stream()
+                .map(LakeSnapshotMetadata::toRegisteredIndexDelta)
+                .collect(Collectors.toList());
     }
 
     @Nullable
@@ -274,6 +289,14 @@ public class LakeTable {
         @Nullable
         public LakeIndexRegistration getIndexRegistration() {
             return indexRegistration;
+        }
+
+        /** Returns the registered position index delta of a table with deletion vectors. */
+        public RegisteredIndexDelta toRegisteredIndexDelta() {
+            return new RegisteredIndexDelta(
+                    checkNotNull(indexRegistration).getBaseSnapshotId(),
+                    snapshotId,
+                    indexRegistration.getManifest());
         }
 
         /**

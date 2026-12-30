@@ -127,6 +127,7 @@ import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
+import static org.apache.fluss.server.kv.KvTabletTestUtils.createDeletionVectorManagerFactory;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.NO_SUPERSEDED_VERSION;
 import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
@@ -334,6 +335,7 @@ class KvTabletTest {
                     schemaGetter,
                     tableConf.getChangelogImage(),
                     KvManager.getDefaultRateLimiter(),
+                    createDeletionVectorManagerFactory(tableConf, logTablet, tmpKvDir),
                     autoIncrementManager,
                     clock,
                     tableConf);
@@ -1733,12 +1735,13 @@ class KvTabletTest {
         long endOffset = logTablet.localLogEndOffset();
 
         // Verify inserts produce +U (optimization in WAL mode with default merge engine and full
-        // row update)
+        // row update), or +I with deletion vectors, which look up the previous version
+        ChangeType insert = deletionVectors ? ChangeType.INSERT : ChangeType.UPDATE_AFTER;
         LogRecords actualLogRecords = readLogRecords();
         MemoryLogRecords expectedLogs =
                 logRecords(
                         0L,
-                        Arrays.asList(ChangeType.UPDATE_AFTER, ChangeType.UPDATE_AFTER),
+                        Arrays.asList(insert, insert),
                         Arrays.asList(new Object[] {1, "v11"}, new Object[] {2, "v21"}));
         checkEqual(actualLogRecords, Collections.singletonList(expectedLogs));
 
