@@ -407,6 +407,13 @@ class FlinkSourceSplitReaderTest extends FlinkTestBase {
             assertThat(actual)
                     .extracting(record -> record.record().logOffset())
                     .containsExactly(0L, 2L, 4L);
+        } else if (enabled) {
+            assertThat(actual)
+                    .extracting(RecordAndPos::skipEmission)
+                    .containsExactly(false, false, false, true);
+            assertThat(actual)
+                    .extracting(record -> record.record().logOffset())
+                    .containsExactly(0L, 1L, 2L, 4L);
         } else {
             assertThat(actual).hasSize(5).allMatch(record -> !record.skipEmission());
             assertThat(actual)

@@ -63,6 +63,7 @@ import org.apache.flink.table.types.logical.LogicalType;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.test.util.AbstractTestBase;
 import org.apache.flink.types.Row;
+import org.apache.flink.types.RowKind;
 import org.apache.flink.util.CloseableIterator;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
@@ -96,6 +97,7 @@ import java.util.stream.Stream;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertQueryResultExactOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.assertResultsIgnoreOrder;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectBatchRows;
+import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsUntilEndWithTimeout;
 import static org.apache.fluss.flink.source.testutils.FlinkRowAssertionsUtils.collectRowsWithTimeout;
 import static org.apache.fluss.flink.utils.FlinkTestBase.createTableWithIndexes;
 import static org.apache.fluss.flink.utils.FlinkTestBase.waitUntilPartitions;
@@ -106,6 +108,7 @@ import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.assertj.core.api.Assumptions.assumeThat;
 
 /** IT case for using flink sql to read fluss table. */
@@ -485,7 +488,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
 
     @ParameterizedTest
     @ValueSource(strings = {"ARROW", "COMPACTED"})
-    void testSkipUpdatesToNonProjectedColumns(String logFormat) throws Exception {
+    void testFilterUnchangedUpdatesWithAndWithoutProjection(String logFormat) throws Exception {
         String tableName = tableNames.tableName("projected_updates");
         tEnv.executeSql(
                 "CREATE TABLE "
@@ -502,6 +505,7 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                 tablePath,
                 Arrays.asList(
                         row(1, oneEntry, 10),
+                        row(1, oneEntry, 10),
                         row(1, oneEntry, 20),
                         row(1, null, 30),
                         row(1, null, 40),
@@ -513,15 +517,14 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
             writer.delete(row(1, twoEntries, 60));
             writer.flush();
         }
+        String source =
+                tableName
+                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                        + "'scan.bounded.mode' = 'latest-offset', "
+                        + "'scan.filter-unchanged-row.enabled' = 'true', "
+                        + "'client.scanner.log.max-poll-records' = '1') */";
         try (CloseableIterator<Row> rows =
-                tEnv.executeSql(
-                                "SELECT CARDINALITY(b), a FROM "
-                                        + tableName
-                                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
-                                        + "'scan.bounded.mode' = 'latest-offset', "
-                                        + "'scan.filter-unchanged-row.enabled' = 'true', "
-                                        + "'client.scanner.log.max-poll-records' = '1') */")
-                        .collect()) {
+                tEnv.executeSql("SELECT CARDINALITY(b), a FROM " + source).collect()) {
             assertThat(collectBatchRows(rows))
                     .containsExactly(
                             "+I[1, 1]",
@@ -531,6 +534,57 @@ abstract class FlinkTableSourceITCase extends AbstractTestBase {
                             "+U[2, 1]",
                             "-D[2, 1]");
         }
+
+        // Reading all columns must retain changes to c but skip the identical update.
+        try (CloseableIterator<Row> rows = tEnv.executeSql("SELECT * FROM " + source).collect()) {
+            assertThat(rows)
+                    .toIterable()
+                    .extracting(Row::getKind, row -> row.getField(2))
+                    .containsExactly(
+                            tuple(RowKind.INSERT, 10),
+                            tuple(RowKind.UPDATE_BEFORE, 10),
+                            tuple(RowKind.UPDATE_AFTER, 20),
+                            tuple(RowKind.UPDATE_BEFORE, 20),
+                            tuple(RowKind.UPDATE_AFTER, 30),
+                            tuple(RowKind.UPDATE_BEFORE, 30),
+                            tuple(RowKind.UPDATE_AFTER, 40),
+                            tuple(RowKind.UPDATE_BEFORE, 40),
+                            tuple(RowKind.UPDATE_AFTER, 50),
+                            tuple(RowKind.UPDATE_BEFORE, 50),
+                            tuple(RowKind.UPDATE_AFTER, 60),
+                            tuple(RowKind.DELETE, 60));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"ARROW", "COMPACTED"})
+    void testFilterUnchangedUpdatesWhenColumnAddedAfterPlanning(String logFormat) throws Exception {
+        String tableName = tableNames.tableName("evolved_updates");
+        tEnv.executeSql(
+                "CREATE TABLE "
+                        + tableName
+                        + " (id INT PRIMARY KEY NOT ENFORCED, name STRING) WITH ("
+                        + "'bucket.num' = '1', 'table.log.format' = '"
+                        + logFormat
+                        + "')");
+        String query =
+                "SELECT * FROM "
+                        + tableName
+                        + " /*+ OPTIONS('scan.startup.mode' = 'earliest', "
+                        + "'scan.bounded.mode' = 'latest-offset', "
+                        + "'scan.filter-unchanged-row.enabled' = 'true') */";
+
+        // Plan SELECT * with two columns, but open the reader after the third column is added.
+        DataStream<Row> stream = tEnv.toChangelogStream(tEnv.sqlQuery(query));
+        tEnv.executeSql("ALTER TABLE " + tableName + " ADD age INT").await();
+        writeRows(
+                conn,
+                TablePath.of(DEFAULT_DB, tableName),
+                Arrays.asList(row(1, "v1", 10), row(1, "v1", 20), row(1, "v2", 20)),
+                false);
+
+        assertThat(collectRowsUntilEndWithTimeout(stream.executeAndCollect()))
+                .containsExactly("+I[1, v1]", "-U[1, v1]", "+U[1, v2]");
     }
 
     @ParameterizedTest
