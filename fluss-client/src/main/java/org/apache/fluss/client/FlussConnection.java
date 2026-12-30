@@ -83,11 +83,8 @@ public final class FlussConnection implements Connection {
         this.conf = conf;
         FlussConfigUtils.validateClientConfigs(conf);
         // init Filesystem with configuration from FlussConnection,
-        // only pass options with 'client.fs.' prefix
-        FileSystem.initialize(
-                Configuration.fromMap(
-                        extractAndRemovePrefix(new HashMap<>(conf.toMap()), CLIENT_PREFIX + "fs.")),
-                null);
+        // only pass options with 'client.fs.' prefix (plus security-token toggle when disabled)
+        FileSystem.initialize(buildFileSystemConfig(conf), null);
         // for client metrics.
         setupClientMetricsConfiguration();
         String clientId = conf.getString(ConfigOptions.CLIENT_ID);
@@ -185,7 +182,9 @@ public final class FlussConnection implements Connection {
                                     conf.getInt(ConfigOptions.REMOTE_FILE_DOWNLOAD_THREAD_NUM));
                 }
                 // access remote files requires setting up filesystem security token manager
-                if (securityTokenManager == null) {
+                // unless disabled so clients authenticate with ambient/local credentials directly
+                if (securityTokenManager == null
+                        && conf.getBoolean(ConfigOptions.FILESYSTEM_SECURITY_TOKEN_ENABLED)) {
                     // prepare security token manager
                     // create the admin read only gateway
                     // todo: may add retry logic when no any available tablet server?
@@ -217,6 +216,16 @@ public final class FlussConnection implements Connection {
             }
         }
         return remoteFileDownloader;
+    }
+
+    static Configuration buildFileSystemConfig(Configuration conf) {
+        Configuration fsConfig =
+                Configuration.fromMap(
+                        extractAndRemovePrefix(new HashMap<>(conf.toMap()), CLIENT_PREFIX + "fs."));
+        if (!conf.getBoolean(ConfigOptions.FILESYSTEM_SECURITY_TOKEN_ENABLED)) {
+            fsConfig.set(ConfigOptions.FILESYSTEM_SECURITY_TOKEN_ENABLED, false);
+        }
+        return fsConfig;
     }
 
     @Override

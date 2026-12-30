@@ -18,6 +18,7 @@
 package org.apache.fluss.fs.gs;
 
 import org.apache.fluss.config.ConfigBuilder;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FileSystemPlugin;
@@ -58,10 +59,15 @@ public class GSFileSystemPlugin implements FileSystemPlugin {
     @Override
     public FileSystem create(URI fsUri, Configuration flussConfig) throws IOException {
         org.apache.hadoop.conf.Configuration hadoopConfig = getHadoopConfiguration(flussConfig);
-        // Use the token received from the Fluss server only when no credentials are configured.
-        // The gate is on an already received token: servers never receive one, and a client
-        // whose server cannot issue tokens keeps its ambient credentials as before.
-        if (GSSecurityTokenReceiver.getAccessToken() != null
+        // Use the token received from the Fluss server only when token delegation is enabled
+        // and no credentials are configured. The gate is on an already received token: servers
+        // never receive one, and a client whose server cannot issue tokens (or that disables
+        // security tokens) keeps its ambient credentials as before.
+        boolean securityTokenEnabled =
+                flussConfig == null
+                        || flussConfig.getBoolean(ConfigOptions.FILESYSTEM_SECURITY_TOKEN_ENABLED);
+        if (securityTokenEnabled
+                && GSSecurityTokenReceiver.getAccessToken() != null
                 && !hasConfiguredCredentials(hadoopConfig)) {
             GSSecurityTokenReceiver.updateHadoopConfig(hadoopConfig);
         }
