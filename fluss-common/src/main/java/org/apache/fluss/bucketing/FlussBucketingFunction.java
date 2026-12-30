@@ -38,6 +38,11 @@ public class FlussBucketingFunction implements BucketingFunction {
     public static int bucketForRowKey(final byte[] key, final int numBuckets) {
         checkArgument(key.length != 0, "Assigned key must not be empty!");
         int keyHash = MurmurHashUtils.hashUnsafeBytes(key, BYTE_ARRAY_BASE_OFFSET, key.length);
+        return bucketForKeyHash(keyHash, numBuckets);
+    }
+
+    /** Assigns a bucket from the MurmurHash of the serialized bucket key. */
+    public static int bucketForKeyHash(int keyHash, int numBuckets) {
         return MathUtils.murmurHash(keyHash) % numBuckets;
     }
 }

@@ -21,8 +21,14 @@ import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
+import org.apache.fluss.exception.CorruptMessageException;
 import org.apache.fluss.exception.FlussRuntimeException;
+import org.apache.fluss.exception.InvalidTableException;
+import org.apache.fluss.exception.KvStorageException;
+import org.apache.fluss.exception.OutOfOrderSequenceException;
+import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DataLakeFormat;
+import org.apache.fluss.metadata.KvFormat;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.Schema;
@@ -33,15 +39,21 @@ import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.metrics.Gauge;
+import org.apache.fluss.metrics.Meter;
 import org.apache.fluss.metrics.MetricNames;
 import org.apache.fluss.metrics.registry.NOPMetricRegistry;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.ChangeTypeVector;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.KvRecord;
 import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.KvRecordTestUtils;
+import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.record.TestData;
 import org.apache.fluss.record.TestingSchemaGetter;
 import org.apache.fluss.row.BinaryString;
 import org.apache.fluss.row.GenericRow;
+import org.apache.fluss.row.encode.CompactedKeyEncoder;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.row.encode.ValueEncoder;
 import org.apache.fluss.server.exception.KvBuildingException;
@@ -49,6 +61,7 @@ import org.apache.fluss.server.kv.historical.HistoricalKvKeyEncoder;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
+import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.storage.LocalDiskManager;
@@ -60,10 +73,12 @@ import org.apache.fluss.server.zk.data.TableRegistration;
 import org.apache.fluss.testutils.common.AllCallbackWrapper;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.types.variant.Variant;
 import org.apache.fluss.utils.ByteArraySlice;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.FlussScheduler;
+import org.apache.fluss.utils.crc.Crc32C;
 
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import org.junit.jupiter.api.AfterEach;
@@ -100,9 +115,16 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
+import static org.apache.fluss.record.LogRecordBatch.CURRENT_LOG_MAGIC_VALUE;
+import static org.apache.fluss.record.LogRecordBatchFormat.crcOffset;
+import static org.apache.fluss.record.LogRecordBatchFormat.lastOffsetDeltaOffset;
+import static org.apache.fluss.record.LogRecordBatchFormat.schemaIdOffset;
 import static org.apache.fluss.record.TestData.DATA1_SCHEMA_PK;
 import static org.apache.fluss.record.TestData.DATA2_SCHEMA;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
+import static org.apache.fluss.testutils.DataTestUtils.createBasicMemoryLogRecords;
+import static org.apache.fluss.testutils.DataTestUtils.createRecordsWithoutBaseLogOffset;
 import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.apache.fluss.utils.PartitionUtils.HISTORICAL_PARTITION_VALUE;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -193,6 +215,296 @@ final class KvManagerTest {
         if (localDiskManager != null) {
             localDiskManager.close();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testRecoverDedupArrowWal(boolean partitionedAndEvolved) throws Exception {
+        Schema.Builder schemaBuilder = Schema.newBuilder();
+        if (partitionedAndEvolved) {
+            schemaBuilder.column("pt", DataTypes.STRING().copy(false));
+        }
+        Schema sourceSchema =
+                schemaBuilder
+                        .column(
+                                "payload",
+                                partitionedAndEvolved ? DataTypes.STRING() : DataTypes.VARIANT())
+                        .column("key_id", DataTypes.INT().copy(false))
+                        .build();
+        Schema targetSchema =
+                partitionedAndEvolved
+                        ? Schema.newBuilder()
+                                .fromSchema(sourceSchema)
+                                .column("extra", DataTypes.INT())
+                                .build()
+                        : sourceSchema;
+        int targetSchemaId = partitionedAndEvolved ? schemaId + 1 : schemaId;
+        TablePath path = TablePath.of("db1", "dedup_wal_recovery_" + partitionedAndEvolved);
+        String partitionName = partitionedAndEvolved ? "p1" : null;
+        TableBucket bucket = new TableBucket(15003L, partitionedAndEvolved ? 12L : null, 0);
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(targetSchema)
+                        .property(
+                                ConfigOptions.TABLE_DEDUP_KEYS,
+                                partitionedAndEvolved ? "pt, key_id" : "key_id")
+                        .kvFormat(partitionedAndEvolved ? KvFormat.COMPACTED : KvFormat.INDEXED)
+                        .partitionedBy(
+                                partitionedAndEvolved
+                                        ? Collections.singletonList("pt")
+                                        : Collections.emptyList())
+                        .distributedBy(1)
+                        .build();
+        zkClient.registerSchema(path, sourceSchema, schemaId);
+        if (partitionedAndEvolved) {
+            zkClient.registerSchema(path, targetSchema, targetSchemaId);
+        }
+        zkClient.registerTable(
+                path,
+                new TableRegistration(
+                        bucket.getTableId(),
+                        null,
+                        descriptor.getPartitionKeys(),
+                        descriptor.getTableDistribution().get(),
+                        descriptor.getProperties(),
+                        Collections.emptyMap(),
+                        null,
+                        0L,
+                        0L),
+                false);
+        TestingSchemaGetter getter = new TestingSchemaGetter(schemaId, sourceSchema);
+        getter.updateLatestSchemaInfo(new SchemaInfo(targetSchema, targetSchemaId));
+        TableInfo table = KvManager.getTableInfo(zkClient, path);
+        PhysicalTablePath physicalPath = PhysicalTablePath.of(path, partitionName);
+        LogTablet log =
+                logManager.getOrCreateLog(tempDir, physicalPath, bucket, LogFormat.ARROW, 1, true);
+        Variant payload = Variant.fromJson("{\"name\":\"event\"}");
+        Object[] row =
+                partitionedAndEvolved
+                        ? new Object[] {partitionName, "payload", 42}
+                        : new Object[] {payload, 42};
+        Object[] skippedRow = row.clone();
+        skippedRow[skippedRow.length - 1] = 43;
+        MemoryLogRecords batch =
+                createRecordsWithoutBaseLogOffset(
+                        sourceSchema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        Arrays.asList(skippedRow, row),
+                        LogFormat.ARROW,
+                        true);
+        DefaultLogRecordBatch input = (DefaultLogRecordBatch) batch.batchIterator().next();
+        input.ensureValid();
+        log.appendDedupAsLeader(
+                batch,
+                input,
+                new byte[] {ChangeTypeVector.SKIPPED_BYTE, ChangeType.APPEND_ONLY.toByteValue()},
+                1);
+        log.updateHighWatermark(2L);
+        KvTablet tablet =
+                kvManager.getOrCreateKv(physicalPath, bucket, log, table, getter, null, null);
+        try (RemoteLogFetcher remoteFetcher =
+                new RemoteLogFetcher(null, bucket, log.getLogDir(), 1, 1)) {
+            new KvRecoverHelper(
+                            tablet,
+                            log,
+                            0L,
+                            null,
+                            null,
+                            1024 * 1024,
+                            table,
+                            getter,
+                            remoteFetcher,
+                            false)
+                    .recover();
+        }
+
+        KeyEncoder keyEncoder =
+                CompactedKeyEncoder.createKeyEncoder(
+                        targetSchema.getRowType(), table.getPhysicalDedupKeys());
+        GenericRow targetRow =
+                partitionedAndEvolved
+                        ? GenericRow.of(
+                                BinaryString.fromString(partitionName),
+                                BinaryString.fromString("payload"),
+                                42,
+                                null)
+                        : GenericRow.of(payload, 42);
+        assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNotNull();
+        targetRow.setField(partitionedAndEvolved ? 2 : 1, 43);
+        assertThat(tablet.getRocksDBKv().get(keyEncoder.encodeKey(targetRow))).isNull();
+    }
+
+    @ParameterizedTest
+    @CsvSource({", 16, 10", "10, 10, 10", "12, 12, 12"})
+    void testBloomFilterBitsPerKey(Double configured, int dedupBits, int primaryKeyBits)
+            throws Exception {
+        if (configured != null) {
+            conf.set(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY, configured);
+        }
+        initTableBuckets(null);
+        TableBucket bucket = new TableBucket(15004L, 0);
+        TableInfo table = dedupTableInfo(tablePath1, bucket);
+        LogTablet log =
+                logManager.getOrCreateLog(
+                        tempDir,
+                        PhysicalTablePath.of(tablePath1),
+                        bucket,
+                        LogFormat.ARROW,
+                        1,
+                        true);
+        KvTablet dedup = createDedupTablet(table, log);
+        KvTablet primaryKey = getOrCreateKv(tablePath2, null, tableBucket2);
+        assertThat(readRocksDBOptions(dedup.getKvTabletDir()))
+                .contains("filter_policy=bloomfilter:" + dedupBits + ":");
+        assertThat(readRocksDBOptions(primaryKey.getKvTabletDir()))
+                .contains("filter_policy=bloomfilter:" + primaryKeyBits + ":");
+    }
+
+    private KvTablet createDedupTablet(TableInfo table, LogTablet log) throws Exception {
+        return kvManager.getOrCreateKv(
+                PhysicalTablePath.of(table.getTablePath()),
+                log.getTableBucket(),
+                log,
+                table,
+                new TestingSchemaGetter(schemaId, table.getSchema()),
+                null,
+                null);
+    }
+
+    private TableInfo dedupTableInfo(TablePath path, TableBucket bucket) {
+        Schema schema = Schema.newBuilder().column("id", DataTypes.INT().copy(false)).build();
+        return TableInfo.of(
+                path,
+                bucket.getTableId(),
+                schemaId,
+                TableDescriptor.builder()
+                        .schema(schema)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_DEDUP_KEYS, "id")
+                        .build(),
+                null,
+                0L,
+                0L);
+    }
+
+    @Test
+    void testDedupAppendGuards() throws Exception {
+        TablePath path = TablePath.of("db1", "dedup_append_guards");
+        TableBucket bucket = new TableBucket(15004L, 0);
+        TableInfo table = dedupTableInfo(path, bucket);
+        Schema schema = table.getSchema();
+        LogTablet log =
+                logManager.getOrCreateLog(
+                        tempDir, PhysicalTablePath.of(path), bucket, LogFormat.ARROW, 1, true);
+        KvTablet tablet = createDedupTablet(table, log);
+        TableMetricGroup metrics =
+                new TableMetricGroup(
+                        NOPMetricRegistry.INSTANCE,
+                        path,
+                        true,
+                        TestingMetricGroups.TABLET_SERVER_METRICS);
+        metrics.registerDedupMetrics();
+        MemoryLogRecords records =
+                createRecordsWithoutBaseLogOffset(
+                        schema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        Arrays.asList(new Object[] {1}, new Object[] {2}),
+                        LogFormat.ARROW,
+                        true);
+        byte magic = CURRENT_LOG_MAGIC_VALUE;
+        byte[] bytes = new byte[records.sizeInBytes()];
+        records.getMemorySegment().get(records.getPosition(), bytes);
+        MemorySegment segment = MemorySegment.wrap(bytes);
+        segment.putInt(crcOffset(magic), ~segment.getInt(crcOffset(magic)));
+        assertThatThrownBy(
+                        () ->
+                                tablet.appendDedupLog(
+                                        MemoryLogRecords.pointToBytes(bytes), table, 1, metrics))
+                .isInstanceOf(CorruptMessageException.class);
+        assertThat(log.localLogEndOffset()).isZero();
+
+        segment.putInt(lastOffsetDeltaOffset(magic), 0);
+        int crcStart = schemaIdOffset(magic);
+        segment.putInt(
+                crcOffset(magic), (int) Crc32C.compute(bytes, crcStart, bytes.length - crcStart));
+        MemoryLogRecords malformed = MemoryLogRecords.pointToBytes(bytes);
+        malformed.batchIterator().next().ensureValid();
+
+        assertThatThrownBy(() -> tablet.appendDedupLog(malformed, table, 1, metrics))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessage("ProduceLog batch lastOffsetDelta must match record count.");
+        assertThat(log.localLogEndOffset()).isZero();
+
+        tablet.appendDedupLog(records, table, 1, metrics);
+        KeyEncoder encoder =
+                CompactedKeyEncoder.createKeyEncoder(
+                        schema.getRowType(), table.getPhysicalDedupKeys());
+        tablet.getRocksDBKv().put(encoder.encodeKey(GenericRow.of(4)), new byte[] {1});
+        MemoryLogRecords mixed =
+                createBasicMemoryLogRecords(
+                        schema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        42L,
+                        0,
+                        Collections.nCopies(5, ChangeType.APPEND_ONLY),
+                        Arrays.asList(
+                                new Object[] {2},
+                                new Object[] {4},
+                                new Object[] {3},
+                                new Object[] {3},
+                                new Object[] {5}),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
+        tablet.appendDedupLog(mixed, table, 1, metrics);
+        assertThat(tablet.appendDedupLog(mixed, table, 1, metrics).duplicated()).isTrue();
+        MemoryLogRecords outOfOrder =
+                createBasicMemoryLogRecords(
+                        schema.getRowType(),
+                        schemaId,
+                        0L,
+                        0L,
+                        CURRENT_LOG_MAGIC_VALUE,
+                        42L,
+                        10,
+                        Collections.nCopies(2, ChangeType.APPEND_ONLY),
+                        Arrays.asList(new Object[] {6}, new Object[] {7}),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
+        assertThatThrownBy(() -> tablet.appendDedupLog(outOfOrder, table, 1, metrics))
+                .isInstanceOf(OutOfOrderSequenceException.class);
+        assertThat(log.localLogEndOffset()).isEqualTo(7L);
+        assertThat(tablet.getKvPreWriteBuffer().getAllKvEntries())
+                .extracting(entry -> entry.getLogSequenceNumber())
+                .containsExactly(0L, 1L, 4L, 6L);
+        // A fully skipped batch still contributes its original input count.
+        tablet.appendDedupLog(records, table, 1, metrics);
+        assertThat(
+                        ((Meter) metrics.getMetrics().get(MetricNames.DEDUP_INPUT_RECORDS_RATE))
+                                .getCount())
+                .isEqualTo(9);
+        assertThat(
+                        ((Meter) metrics.getMetrics().get(MetricNames.DEDUP_SKIPPED_RECORDS_RATE))
+                                .getCount())
+                .isEqualTo(5);
+        long logEndOffset = log.localLogEndOffset();
+        tablet.close();
+
+        assertThatThrownBy(() -> tablet.appendDedupLog(records, table, 1, metrics))
+                .isInstanceOf(KvStorageException.class)
+                .hasMessage("KV tablet " + log.getTableBucket() + " is already closed.");
+        assertThat(log.localLogEndOffset()).isEqualTo(logEndOffset);
+        assertThat(kvManager.getArrowBufferAllocator().getAllocatedMemory()).isZero();
     }
 
     @ParameterizedTest
@@ -364,19 +676,23 @@ final class KvManagerTest {
 
     private static void assertPrefixBloomOptions(File tabletDir, boolean expected)
             throws IOException {
+        String options = readRocksDBOptions(tabletDir);
+        if (expected) {
+            assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
+            assertThat(options).contains("filter_policy=bloomfilter");
+        } else {
+            assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
+            assertThat(options).doesNotContain("filter_policy=bloomfilter");
+        }
+    }
+
+    private static String readRocksDBOptions(File tabletDir) throws IOException {
         try (Stream<Path> files = Files.walk(tabletDir.toPath())) {
             Path latest =
                     files.filter(p -> p.getFileName().toString().startsWith("OPTIONS-"))
                             .max(Comparator.comparing(p -> p.getFileName().toString()))
                             .get();
-            String options = new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
-            if (expected) {
-                assertThat(options).contains("prefix_extractor=rocksdb.LayoutPrefix.v1:v32");
-                assertThat(options).contains("filter_policy=bloomfilter");
-            } else {
-                assertThat(options).doesNotContain("prefix_extractor=rocksdb.LayoutPrefix");
-                assertThat(options).doesNotContain("filter_policy=bloomfilter");
-            }
+            return new String(Files.readAllBytes(latest), StandardCharsets.UTF_8);
         }
     }
 

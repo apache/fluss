@@ -17,15 +17,21 @@
 
 package org.apache.fluss.record.bytesview;
 
+import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.record.send.WritableOutput;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.Unpooled;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.channels.GatheringByteChannel;
 import java.util.ArrayList;
 import java.util.List;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /** A {@link BytesView} that is consisted of multiple {@link BytesView}s. */
 public class MultiBytesView implements BytesView {
@@ -63,6 +69,42 @@ public class MultiBytesView implements BytesView {
     @Override
     public int getZeroCopyLength() {
         return zeroCopyLength;
+    }
+
+    /**
+     * Writes all memory segments to a blocking gathering channel. Each call uses fresh buffers, so
+     * repeated writes leave the view unchanged.
+     *
+     * @return the number of bytes written
+     * @throws UnsupportedOperationException if any child is not a {@link MemorySegmentBytesView}
+     * @throws IOException if the write fails or makes no progress
+     */
+    @Internal
+    public int writeFullyTo(GatheringByteChannel channel) throws IOException {
+        ByteBuffer[] buffers = new ByteBuffer[views.length];
+        long total = 0L;
+        for (int i = 0; i < views.length; i++) {
+            if (!(views[i] instanceof MemorySegmentBytesView)) {
+                throw new UnsupportedOperationException(
+                        "writeFullyTo only supports MemorySegmentBytesView segments.");
+            }
+            buffers[i] = ((MemorySegmentBytesView) views[i]).getByteBuffer();
+            total += buffers[i].remaining();
+        }
+        checkArgument(
+                total == bytesLength,
+                "Invalid aggregate bytes length: expected %s, actual %s",
+                bytesLength,
+                total);
+        long written = 0L;
+        while (written < total) {
+            long count = channel.write(buffers);
+            if (count == 0) {
+                throw new IOException("Gathering write made no progress.");
+            }
+            written += count;
+        }
+        return (int) written;
     }
 
     /** Serialize all the bytes into the given {@link WritableOutput}. */

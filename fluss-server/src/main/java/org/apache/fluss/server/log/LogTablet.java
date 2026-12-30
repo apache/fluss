@@ -41,12 +41,15 @@ import org.apache.fluss.record.FileLogRecords;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
+import org.apache.fluss.record.bytesview.MemorySegmentBytesView;
+import org.apache.fluss.record.bytesview.MultiBytesView;
 import org.apache.fluss.server.log.LocalLog.SegmentDeletionReason;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.utils.FlussPaths;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.concurrent.Scheduler;
+import org.apache.fluss.utils.function.ThrowingRunnable;
 import org.apache.fluss.utils.types.Either;
 
 import org.slf4j.Logger;
@@ -545,6 +548,52 @@ public final class LogTablet {
         return append(records, true);
     }
 
+    /**
+     * Appends the single batch validated by the dedup writer. The original records must remain
+     * unchanged since validation. Rewritten batches compute their CRC while building the header.
+     */
+    public LogAppendInfo appendDedupAsLeader(
+            MemoryLogRecords records,
+            DefaultLogRecordBatch batch,
+            @Nullable byte[] changeTypes,
+            int retained)
+            throws Exception {
+        if (retained == 0) {
+            MemoryLogRecords empty = batch.toEmptyRecordBatch();
+            return appendValidated(singleBatchInfo(empty.batchIterator().next()), empty, true);
+        }
+        if (changeTypes == null) {
+            return appendValidated(singleBatchInfo(batch), records, true);
+        }
+        MultiBytesView view = batch.withChangeTypeVector(changeTypes);
+        MemorySegmentBytesView prefix = (MemorySegmentBytesView) view.getBytesView(0);
+        DefaultLogRecordBatch header = new DefaultLogRecordBatch();
+        header.pointTo(prefix.getMemorySegment(), prefix.getPosition());
+        LogAppendInfo appendInfo = singleBatchInfo(header);
+        return appendValidated(
+                appendInfo,
+                Collections.singletonList(header),
+                view.getBytesLength(),
+                true,
+                () ->
+                        localLog.append(
+                                appendInfo.lastOffset(),
+                                appendInfo.maxTimestamp(),
+                                appendInfo.startOffsetOfMaxTimestamp(),
+                                view));
+    }
+
+    private static LogAppendInfo singleBatchInfo(LogRecordBatch headerBatch) {
+        return new LogAppendInfo(
+                headerBatch.baseLogOffset(),
+                headerBatch.lastLogOffset(),
+                headerBatch.commitTimestamp(),
+                headerBatch.baseLogOffset(),
+                1,
+                headerBatch.sizeInBytes(),
+                true);
+    }
+
     /** Append this message set to the active segment of the local log without assigning offsets. */
     public LogAppendInfo appendAsFollower(MemoryLogRecords records) throws Exception {
         return append(records, false);
@@ -1004,8 +1053,32 @@ public final class LogTablet {
         }
 
         // trim any invalid bytes or partial messages before appending it to the on-disk log.
-        MemoryLogRecords validRecords = trimInvalidBytes(records, appendInfo);
+        return appendValidated(appendInfo, trimInvalidBytes(records, appendInfo), appendAsLeader);
+    }
 
+    private LogAppendInfo appendValidated(
+            LogAppendInfo appendInfo, MemoryLogRecords validRecords, boolean appendAsLeader)
+            throws Exception {
+        return appendValidated(
+                appendInfo,
+                validRecords.batches(),
+                validRecords.sizeInBytes(),
+                appendAsLeader,
+                () ->
+                        localLog.append(
+                                appendInfo.lastOffset(),
+                                appendInfo.maxTimestamp(),
+                                appendInfo.startOffsetOfMaxTimestamp(),
+                                validRecords));
+    }
+
+    private LogAppendInfo appendValidated(
+            LogAppendInfo appendInfo,
+            Iterable<LogRecordBatch> batches,
+            int sizeInBytes,
+            boolean appendAsLeader,
+            ThrowingRunnable<IOException> appender)
+            throws Exception {
         synchronized (lock) {
             localLog.checkIfMemoryMappedBufferClosed();
             if (appendAsLeader) {
@@ -1015,7 +1088,7 @@ public final class LogTablet {
 
                 AssignResult result =
                         assignOffsetAndTimestamp(
-                                validRecords,
+                                batches,
                                 offset,
                                 Math.max(localLog.getLocalMaxTimestamp(), clock.milliseconds()));
                 appendInfo.setLastOffset(result.lastOffset);
@@ -1028,12 +1101,12 @@ public final class LogTablet {
             }
 
             // maybe roll the log if this segment is full.
-            maybeRoll(validRecords.sizeInBytes(), appendInfo);
+            maybeRoll(sizeInBytes, appendInfo);
 
             // now that we have valid records, offsets assigned, we need to validate the idempotent
             // state of the writers and collect some metadata.
             Either<WriterStateEntry.BatchMetadata, Collection<WriterAppendInfo>> validateResult =
-                    analyzeAndValidateWriterState(validRecords, appendAsLeader);
+                    analyzeAndValidateWriterState(batches, appendAsLeader);
 
             if (validateResult.isLeft()) {
                 // have duplicated batch metadata, skip the append and update append info.
@@ -1061,11 +1134,7 @@ public final class LogTablet {
                 // Append the records, and increment the local log end offset immediately after
                 // append because write to the transaction index below may fail, and we want to
                 // ensure that the offsets of future appends still grow monotonically.
-                localLog.append(
-                        appendInfo.lastOffset(),
-                        appendInfo.maxTimestamp(),
-                        appendInfo.startOffsetOfMaxTimestamp(),
-                        validRecords);
+                appender.run();
                 updateHighWatermarkWithLogEndOffset();
 
                 // update the writer state.
@@ -1080,11 +1149,11 @@ public final class LogTablet {
 
                 LOG.trace(
                         "Appended message set with last offset: {}, first offset {}, next offset: {} "
-                                + "and messages {} for bucket {}",
+                                + "and size {} bytes for bucket {}",
                         appendInfo.lastOffset(),
                         appendInfo.firstOffset(),
                         localLog.getLocalLogEndOffset(),
-                        validRecords,
+                        sizeInBytes,
                         getTableBucket());
 
                 if (localLog.unflushedMessages() >= logFlushIntervalMessages) {
@@ -1105,9 +1174,9 @@ public final class LogTablet {
     }
 
     private AssignResult assignOffsetAndTimestamp(
-            MemoryLogRecords records, long baseLogOffset, long commitTimestamp) {
+            Iterable<LogRecordBatch> batches, long baseLogOffset, long commitTimestamp) {
         long initialOffset = baseLogOffset;
-        for (LogRecordBatch batch : records.batches()) {
+        for (LogRecordBatch batch : batches) {
             if (batch instanceof DefaultLogRecordBatch) {
                 DefaultLogRecordBatch defaultLogRecordBatch = (DefaultLogRecordBatch) batch;
                 defaultLogRecordBatch.setBaseLogOffset(initialOffset);
@@ -1423,10 +1492,11 @@ public final class LogTablet {
 
     /** Returns either the duplicated batch metadata (left) or the updated writers (right). */
     private Either<WriterStateEntry.BatchMetadata, Collection<WriterAppendInfo>>
-            analyzeAndValidateWriterState(MemoryLogRecords records, boolean isAppendAsLeader) {
+            analyzeAndValidateWriterState(
+                    Iterable<LogRecordBatch> batches, boolean isAppendAsLeader) {
         Map<Long, WriterAppendInfo> updatedWriters = new HashMap<>();
 
-        for (LogRecordBatch batch : records.batches()) {
+        for (LogRecordBatch batch : batches) {
             if (batch.hasWriterId()) {
                 // if this is a write request, there will be up to 5 batches which could
                 // have been duplicated. If we find a duplicate, we return the metadata of the

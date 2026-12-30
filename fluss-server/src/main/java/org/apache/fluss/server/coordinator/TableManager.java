@@ -174,7 +174,7 @@ public class TableManager {
                 tableBuckets,
                 coordinatorContext.getTablePathById(tableId));
         TableInfo tableInfo = coordinatorContext.getTableInfoById(tableId);
-        if (tableInfo != null && tableInfo.hasPrimaryKey()) {
+        if (tableInfo != null && tableInfo.hasKvState()) {
             coordinatorContext.addKvBuckets(tableBuckets);
             updateObservedKvLeaderReplicaCount();
         }
@@ -404,7 +404,7 @@ public class TableManager {
                 remoteStorageCleaner.asyncDeletePartitionRemoteDir(
                         partitionInfo.getRemoteDataDir(),
                         PhysicalTablePath.of(tableInfo.getTablePath(), partitionName),
-                        tableInfo.hasPrimaryKey(),
+                        tableInfo.hasKvState(),
                         tablePartition);
             }
         }

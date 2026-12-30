@@ -31,11 +31,19 @@ import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueEncoding;
 import org.apache.fluss.utils.AutoPartitionStrategy;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.stream.Collectors;
+
+import static org.apache.fluss.utils.Preconditions.checkArgument;
 
 /**
  * Helper class to get table configs (prefixed with "table.*" properties).
@@ -129,9 +137,48 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_LOG_TTL).toMillis();
     }
 
-    /** Gets the row-level TTL of the table. */
+    /** Gets the configured row TTL of a primary-key table. */
     public Optional<Duration> getKvTTL() {
         return config.getOptional(ConfigOptions.TABLE_KV_TTL);
+    }
+
+    /** Gets the retention used by the KV store for rows or deduplication markers. */
+    @Internal
+    public Optional<Duration> getKvStateTTL() {
+        return hasDedupKeys() ? getDedupTTL() : getKvTTL();
+    }
+
+    /** Gets the deduplication key columns in declared order, including partition columns. */
+    public List<String> getDedupKeys() {
+        return parseDedupKeys(config.getOptional(ConfigOptions.TABLE_DEDUP_KEYS).orElse(null));
+    }
+
+    /** Parses deduplication key columns in declared order. */
+    @Internal
+    public static List<String> parseDedupKeys(@Nullable String value) {
+        if (value == null) {
+            return Collections.emptyList();
+        }
+        List<String> parsed = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String entry : value.split(",", -1)) {
+            String column = entry.trim();
+            checkArgument(
+                    !column.isEmpty(), "table.dedup.keys must not contain blank column names.");
+            checkArgument(seen.add(column), "Duplicate deduplication key column '%s'.", column);
+            parsed.add(column);
+        }
+        return Collections.unmodifiableList(parsed);
+    }
+
+    /** Returns whether deduplication keys are configured. */
+    public boolean hasDedupKeys() {
+        return config.contains(ConfigOptions.TABLE_DEDUP_KEYS);
+    }
+
+    /** Gets the retention of deduplication keys in a log table. */
+    public Optional<Duration> getDedupTTL() {
+        return config.getOptional(ConfigOptions.TABLE_DEDUP_TTL);
     }
 
     /** Gets the optional row-level TTL time column of the table. */
@@ -247,7 +294,14 @@ public class TableConfig {
         return config.get(ConfigOptions.TABLE_AUTO_INCREMENT_CACHE_SIZE);
     }
 
-    /** Gets whether statistics collection is enabled for the table. */
+    /** Returns the statistics available to writers and query planners. */
+    @Internal
+    public StatisticsColumnsConfig getEffectiveStatisticsColumns() {
+        // Statistics computed before deduplication would include skipped records.
+        return hasDedupKeys() ? StatisticsColumnsConfig.disabled() : getStatisticsColumns();
+    }
+
+    /** Gets whether statistics collection is configured for the table. */
     public boolean isStatisticsEnabled() {
         return getStatisticsColumns().isEnabled();
     }

@@ -34,6 +34,7 @@ import javax.annotation.Nullable;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.function.Supplier;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -95,6 +96,15 @@ public final class KvStateAccessor {
         return encodeKey(BytesUtils.toArray(primaryKey), originalPartitionName);
     }
 
+    /** Dedup markers are insert-only, so a buffered miss can be checked on disk. */
+    boolean containsInPreWriteBuffer(Key key) {
+        return preWriteBuffer.get(key) != null;
+    }
+
+    boolean[] containsKeysInRocksDB(List<byte[]> keys) throws IOException {
+        return rocksDBKv.containsKeys(keys);
+    }
+
     /** Looks up local state, preserving the distinction between missing keys and deletes. */
     public KvStateLookupResult lookupLocal(Key key) throws IOException {
         KvStateLookupResult preWriteResult = lookupPreWriteBuffer(key);
@@ -154,8 +164,12 @@ public final class KvStateAccessor {
 
     /** Adds an insert mutation to the prewrite buffer. */
     public void insert(Key key, byte[] value, long logOffset) {
+        insert(key, KvPreWriteBuffer.Value.of(value), logOffset);
+    }
+
+    void insert(Key key, KvPreWriteBuffer.Value value, long logOffset) {
         if (historicalPartition) {
-            checkArgument(value.length > 0, "Historical KV insert value must not be empty");
+            checkArgument(value.get().length > 0, "Historical KV insert value must not be empty");
         }
         preWriteBuffer.insert(key, value, logOffset);
     }

@@ -343,6 +343,10 @@ public final class Replica {
     }
 
     private void registerMetrics() {
+        if (tableInfo.hasDedupKeys()) {
+            tableMetrics().registerDedupMetrics();
+        }
+
         // get root metric in the reference: bucket -> table -> tabletServer
         TabletServerMetricGroup serverMetrics =
                 bucketMetricGroup.getTableMetricGroup().getServerMetricGroup();
@@ -1201,11 +1205,7 @@ public final class Replica {
                                 valueTagSpec);
 
                 rowCount =
-                        isHistoricalPartition()
-                                        || tableConfig.getChangelogImage() == ChangelogImage.WAL
-                                        || tableConfig.getKvTTL().isPresent()
-                                ? null
-                                : 0L;
+                        !isHistoricalPartition() && supportsExactRowCount(tableConfig) ? 0L : null;
                 // TODO: it is possible that this is a recovered kv tablet without kv snapshot but
                 //  with changelogs, in this case, the kv tablet should also have the
                 //  autoIncIDRange, we may need to get it from the changelog in the future.
@@ -1515,19 +1515,35 @@ public final class Replica {
                                         "Leader not local for bucket %s on tabletServer %d",
                                         tableBucket, localTabletServerId));
                     }
-                    // Primary-key writes must go through PUT_KV so the log and local KV state are
-                    // updated together. PRODUCE_LOG is only valid for append-only tables.
-                    if (isKvTable()) {
+                    TableInfo tableInfo = getTableInfo();
+                    if (tableInfo.hasPrimaryKey()) {
                         throw new InvalidPartitionException(
                                 "Produce-log request must not target a primary-key table.");
                     }
-
                     validateInSyncReplicaSize(requiredAcks);
 
-                    // TODO WRITE a leader epoch.
                     LogAppendInfo appendInfo;
                     try {
-                        appendInfo = logTablet.appendAsLeader(memoryLogRecords);
+                        if (tableInfo.hasDedupKeys()) {
+                            KvTablet kv =
+                                    checkNotNull(kvTablet, "Deduplication tablet is not ready");
+                            Integer bucketCount = getRoutingBucketCount();
+                            if (bucketCount == null && tableBucket.getPartitionId() != null) {
+                                throw new InvalidPartitionException(
+                                        "Partition routing metadata is not ready for "
+                                                + tableBucket);
+                            }
+                            appendInfo =
+                                    kv.appendDedupLog(
+                                            memoryLogRecords,
+                                            tableInfo,
+                                            bucketCount == null
+                                                    ? tableInfo.getNumBuckets()
+                                                    : bucketCount,
+                                            tableMetrics());
+                        } else {
+                            appendInfo = logTablet.appendAsLeader(memoryLogRecords);
+                        }
                     } catch (IOException e) {
                         LOG.error("Error while appending records to {}", tableBucket, e);
                         fatalErrorHandler.onFatalError(e);
@@ -1999,7 +2015,7 @@ public final class Replica {
     }
 
     public List<ByteArraySlice> lookups(List<byte[]> keys) {
-        if (!isKvTable()) {
+        if (!getTableInfo().hasPrimaryKey()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
         }
@@ -2036,7 +2052,7 @@ public final class Replica {
      * DATA physical-key contract validated by the external lookup entry point.
      */
     public List<ByteArraySlice> lookupsFromBufferOrKv(List<byte[]> keys) {
-        if (!isKvTable()) {
+        if (!getTableInfo().hasPrimaryKey()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
         }
@@ -2070,7 +2086,7 @@ public final class Replica {
 
     /** Returns the local prefix matches subject to the candidate limit. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates) {
-        if (!isKvTable()) {
+        if (!getTableInfo().hasPrimaryKey()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
         }
@@ -2125,7 +2141,7 @@ public final class Replica {
     }
 
     public DefaultValueRecordBatch limitKvScan(int limit) {
-        if (!isKvTable()) {
+        if (!getTableInfo().hasPrimaryKey()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
         }
@@ -2174,7 +2190,7 @@ public final class Replica {
     public OpenScanResult openScan(
             ScannerManager scannerManager, String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
-        if (!isKvTable()) {
+        if (!getTableInfo().hasPrimaryKey()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
         }
@@ -2277,6 +2293,10 @@ public final class Replica {
     }
 
     public long getRowCount() {
+        if (getTableInfo().hasDedupKeys()) {
+            throw new InvalidTableException(
+                    "Exact row-count statistics are unavailable for deduplicating log tables.");
+        }
         return inReadLock(
                 leaderIsrUpdateLock,
                 () -> {
@@ -2293,6 +2313,7 @@ public final class Replica {
 
     private static boolean supportsExactRowCount(TableConfig tableConfig) {
         return tableConfig.getChangelogImage() != ChangelogImage.WAL
+                && !tableConfig.hasDedupKeys()
                 && !tableConfig.getKvTTL().isPresent();
     }
 

@@ -44,6 +44,7 @@ import org.apache.fluss.shaded.guava32.com.google.common.collect.Iterables;
 import org.apache.fluss.utils.AbstractIterator;
 import org.apache.fluss.utils.FileUtils;
 import org.apache.fluss.utils.FlussPaths;
+import org.apache.fluss.utils.function.ThrowingSupplier;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -258,29 +259,55 @@ public final class LogSegment {
             long startOffsetOfMaxTimestamp,
             MemoryLogRecords records)
             throws IOException {
-        if (records.sizeInBytes() > 0) {
+        append(
+                largestOffset,
+                maxTimestampMs,
+                startOffsetOfMaxTimestamp,
+                records.sizeInBytes(),
+                () -> fileLogRecords.append(records));
+    }
+
+    /** Appends a memory-backed batch and updates the segment indexes. */
+    public void append(
+            long largestOffset,
+            long maxTimestampMs,
+            long startOffsetOfMaxTimestamp,
+            MultiBytesView bytesView)
+            throws IOException {
+        append(
+                largestOffset,
+                maxTimestampMs,
+                startOffsetOfMaxTimestamp,
+                bytesView.getBytesLength(),
+                () -> fileLogRecords.append(bytesView));
+    }
+
+    private void append(
+            long largestOffset,
+            long maxTimestampMs,
+            long startOffsetOfMaxTimestamp,
+            int sizeInBytes,
+            ThrowingSupplier<Integer, IOException> appender)
+            throws IOException {
+        if (sizeInBytes > 0) {
             if (LOG.isTraceEnabled()) {
                 LOG.trace(
-                        "Inserting "
-                                + records.sizeInBytes()
-                                + " bytes at end offset "
-                                + largestOffset
-                                + " at position "
-                                + fileLogRecords.sizeInBytes());
+                        "Inserting {} bytes at end offset {} at position {}",
+                        sizeInBytes,
+                        largestOffset,
+                        fileLogRecords.sizeInBytes());
             }
 
             int physicalPosition = fileLogRecords.sizeInBytes();
             ensureOffsetInRange(largestOffset);
-            int appendedBytes = fileLogRecords.append(records);
+            int appendedBytes = appender.get();
 
             if (LOG.isTraceEnabled()) {
                 LOG.trace(
-                        "Appended "
-                                + appendedBytes
-                                + " to "
-                                + fileLogRecords.file()
-                                + " at end offset "
-                                + largestOffset);
+                        "Appended {} to {} at end offset {}",
+                        appendedBytes,
+                        fileLogRecords.file(),
+                        largestOffset);
             }
 
             // Update the in memory max timestamp and corresponding start offset.
@@ -294,7 +321,7 @@ public final class LogSegment {
                 timeIndex().maybeAppend(maxTimestampSoFar(), startOffsetOfMaxTimestampSoFar());
                 bytesSinceLastIndexEntry = 0;
             }
-            bytesSinceLastIndexEntry += records.sizeInBytes();
+            bytesSinceLastIndexEntry += sizeInBytes;
         }
     }
 

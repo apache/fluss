@@ -24,12 +24,16 @@ import org.apache.fluss.exception.OutOfOrderSequenceException;
 import org.apache.fluss.metadata.LogFormat;
 import org.apache.fluss.metadata.PhysicalTablePath;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.record.ChangeTypeVector;
+import org.apache.fluss.record.DefaultLogRecordBatch;
 import org.apache.fluss.record.LogRecord;
 import org.apache.fluss.record.LogRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogTestBase;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
+import org.apache.fluss.testutils.DataTestUtils;
 import org.apache.fluss.testutils.common.ManuallyTriggeredScheduledExecutorService;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.CloseableIterator;
@@ -63,7 +67,9 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
 import static org.apache.fluss.record.TestData.DATA1;
+import static org.apache.fluss.record.TestData.DATA1_ROW_TYPE;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH;
 import static org.apache.fluss.record.TestData.DEFAULT_SCHEMA_ID;
@@ -753,6 +759,57 @@ final class LogTabletTest extends LogTestBase {
         log = createLogTablet(conf, clock, directory);
         try {
             assertThat(log.activeWriters()).isEmpty();
+        } finally {
+            log.close();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(bytes = {0, 1, 2})
+    void testAppendSegmentedBatch(byte magic) throws Exception {
+        MemoryLogRecords records =
+                DataTestUtils.createBasicMemoryLogRecords(
+                        DATA1_ROW_TYPE,
+                        DEFAULT_SCHEMA_ID,
+                        0L,
+                        0L,
+                        magic,
+                        42L,
+                        0,
+                        Collections.nCopies(2, ChangeType.APPEND_ONLY),
+                        DATA1.subList(0, 2),
+                        LogFormat.ARROW,
+                        DEFAULT_COMPRESSION,
+                        true);
+        DefaultLogRecordBatch batch = (DefaultLogRecordBatch) records.batchIterator().next();
+        batch.ensureValid();
+        byte[] changeTypes = {ChangeTypeVector.SKIPPED_BYTE, ChangeType.APPEND_ONLY.toByteValue()};
+        int outputSize = records.sizeInBytes() - batch.getStatisticsLength() + changeTypes.length;
+        MemoryLogRecords first = genMemoryLogRecordsWithWriterId(DATA1.subList(0, 1), 1L, 0, 0L);
+        conf.set(
+                ConfigOptions.LOG_SEGMENT_FILE_SIZE,
+                new MemorySize(first.sizeInBytes() + outputSize - 1L));
+        LogTablet log = createLogTablet(conf);
+        try {
+            log.appendAsLeader(first);
+            LogAppendInfo info = log.appendDedupAsLeader(records, batch, changeTypes, 1);
+            assertThat(log.logSegments()).hasSize(2);
+            assertThat(log.activeLogSegment().getBaseOffset()).isEqualTo(1L);
+            LogRecordBatch persisted =
+                    readLog(log, 1L, outputSize, FetchIsolation.LOG_END, true)
+                            .getRecords()
+                            .batches()
+                            .iterator()
+                            .next();
+            persisted.ensureValid();
+            assertThat(persisted.magic()).isEqualTo(magic);
+            assertThat(persisted.baseLogOffset()).isEqualTo(1L);
+            assertThat(persisted.commitTimestamp()).isPositive().isEqualTo(info.maxTimestamp());
+            LogAppendInfo retry = log.appendDedupAsLeader(records, batch, changeTypes, 1);
+            assertThat(retry.duplicated()).isTrue();
+            assertThat(retry.firstOffset()).isEqualTo(1L);
+            assertThat(retry.lastOffset()).isEqualTo(2L);
+            assertThat(log.localLogEndOffset()).isEqualTo(3L);
         } finally {
             log.close();
         }
