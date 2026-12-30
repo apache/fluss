@@ -824,6 +824,42 @@ async def test_all_supported_datatypes(connection, admin):
     await admin.drop_table(table_path, ignore_if_not_exists=False)
 
 
+async def test_datetime_before_epoch(connection, admin):
+    """Test that datetimes before 1970 keep their microseconds."""
+    table_path = fluss.TablePath("fluss", "py_test_kv_datetime_before_epoch")
+    await admin.drop_table(table_path, ignore_if_not_exists=True)
+
+    schema = fluss.Schema(
+        pa.schema(
+            [
+                pa.field("id", pa.int32()),
+                pa.field("ntz", pa.timestamp("us")),
+                pa.field("ltz", pa.timestamp("us", tz="UTC")),
+            ]
+        ),
+        primary_keys=["id"],
+    )
+    await admin.create_table(table_path, fluss.TableDescriptor(schema))
+
+    table = await connection.get_table(table_path)
+    writer = table.new_upsert().create_writer()
+    lookuper = table.new_lookup().create_lookuper()
+
+    values = [
+        datetime(1969, 12, 31, 23, 59, 59, 999999),
+        datetime(1969, 12, 31, 23, 59, 59, 999000),
+        datetime(1969, 12, 31, 23, 59, 59, 500),
+        datetime(1, 1, 1, 0, 0, 0, 1),
+    ]
+    for i, value in enumerate(values):
+        await _upsert_and_wait(writer, {"id": i, "ntz": value, "ltz": value})
+        result = await lookuper.lookup({"id": i})
+        assert result["ntz"] == value
+        assert result["ltz"] == value.replace(tzinfo=timezone.utc)
+
+    await admin.drop_table(table_path, ignore_if_not_exists=False)
+
+
 async def test_prefix_lookup_partitioned(connection, admin):
     """Test ordered prefix results and key isolation across populated partitions."""
     table_path = fluss.TablePath("fluss", "py_test_prefix_lookup_partitioned")

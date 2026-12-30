@@ -2230,7 +2230,7 @@ fn extract_datetime_components_ntz(value: &Bound<PyAny>) -> PyResult<(i64, i32)>
         }
         // Naive pandas Timestamp: .value is nanoseconds since epoch (wall-clock as UTC)
         let nanos: i64 = value.getattr("value")?.extract()?;
-        return Ok(nanos_to_millis_and_submillis(nanos));
+        return Ok(nanos_to_millis_and_submillis(nanos.into()));
     }
 
     // Try to_pydatetime() for objects that support it
@@ -2273,7 +2273,7 @@ fn extract_datetime_components_ltz(value: &Bound<PyAny>) -> PyResult<(i64, i32)>
     if is_pandas_timestamp(value) {
         // pandas Timestamp.value is always nanoseconds since UTC epoch
         let nanos: i64 = value.getattr("value")?.extract()?;
-        return Ok(nanos_to_millis_and_submillis(nanos));
+        return Ok(nanos_to_millis_and_submillis(nanos.into()));
     }
 
     // Try to_pydatetime()
@@ -2317,10 +2317,7 @@ fn datetime_to_epoch_millis_as_utc(dt: &Bound<'_, PyDateTime>) -> PyResult<(i64,
         .to_timestamp(civil_dt)
         .map_err(|e| FlussError::new_err(format!("Invalid datetime: {e}")))?;
 
-    let millis = timestamp.as_millisecond();
-    let nano_of_milli = (timestamp.subsec_nanosecond() % NANOS_PER_MILLI as i32) as i32;
-
-    Ok((millis, nano_of_milli))
+    Ok(nanos_to_millis_and_submillis(timestamp.as_nanosecond()))
 }
 
 /// Convert timezone-aware datetime to epoch milliseconds using Python's timedelta.
@@ -2355,16 +2352,13 @@ fn datetime_to_epoch_millis_utc_aware(dt: &Bound<'_, PyDateTime>) -> PyResult<(i
 }
 
 /// Convert nanoseconds to (milliseconds, nano_of_millisecond)
-fn nanos_to_millis_and_submillis(nanos: i64) -> (i64, i32) {
-    let millis = nanos / NANOS_PER_MILLI;
-    let nano_of_milli = (nanos % NANOS_PER_MILLI) as i32;
-
-    // Handle negative nanoseconds correctly (Euclidean remainder)
-    if nano_of_milli < 0 {
-        (millis - 1, nano_of_milli + NANOS_PER_MILLI as i32)
-    } else {
-        (millis, nano_of_milli)
-    }
+fn nanos_to_millis_and_submillis(nanos: i128) -> (i64, i32) {
+    let nanos_per_milli = NANOS_PER_MILLI as i128;
+    // Euclidean division keeps the remainder non-negative before the epoch
+    (
+        nanos.div_euclid(nanos_per_milli) as i64,
+        nanos.rem_euclid(nanos_per_milli) as i32,
+    )
 }
 
 /// Check if value is a pandas Timestamp by examining its type.
