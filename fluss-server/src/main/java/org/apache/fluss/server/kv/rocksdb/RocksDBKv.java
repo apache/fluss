@@ -333,7 +333,10 @@ public class RocksDBKv implements AutoCloseable {
             if (bound != null) {
                 iteratorBoundSlice = new Slice(bound);
             }
-            readOptions = new ReadOptions().setTotalOrderSeek(true).setPrefixSameAsStart(!reverse && startKey == null);
+            readOptions =
+                    new ReadOptions()
+                            .setTotalOrderSeek(true)
+                            .setPrefixSameAsStart(!reverse && startKey == null);
             if (iteratorBoundSlice != null) {
                 if (reverse) {
                     readOptions.setIterateLowerBound(iteratorBoundSlice);

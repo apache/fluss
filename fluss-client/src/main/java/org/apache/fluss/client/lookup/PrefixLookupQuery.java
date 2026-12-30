@@ -76,6 +76,7 @@ public class PrefixLookupQuery extends AbstractLookupQuery<List<byte[]>> {
         this.maxCandidates = maxCandidates;
         this.startKey = null;
         this.endKey = null;
+        this.direction = null;
     }
 
     @VisibleForTesting

@@ -68,7 +68,8 @@ public class KvWriteBatch extends WriteBatch {
             @Nullable int[] targetColumns,
             MergeMode mergeMode,
             boolean isHistoricalPartition,
-            boolean hasMutationType, long createdMs,
+            boolean hasMutationType,
+            long createdMs,
             boolean orderedKeys) {
         super(
                 tableId,

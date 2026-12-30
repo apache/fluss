@@ -118,14 +118,10 @@ class PrefixKeyLookuper extends AbstractLookuper implements Lookuper {
         // Compacted and ordered encodings preserve every complete-field primary key prefix;
         // otherwise (e.g. Paimon on legacy tables) the keys after the bucket key are
         // client-filtered
-        KeyEncoder primaryEncoder =
-                KeyEncoder.ofPrimaryKeyEncoder(
-                        lookupRowType,
-                        bucketKeys,
-                        tableInfo.getTableConfig(),
-                        tableInfo.isDefaultBucketKey());
+        KeyEncoder primaryEncoder = createKeyEncoder(lookupRowType, bucketKeys);
         boolean prefixPreserving =
-                primaryEncoder instanceof CompactedKeyEncoder
+                tableInfo.isIndexTable()
+                        || primaryEncoder instanceof CompactedKeyEncoder
                         || primaryEncoder instanceof OrderedKeyEncoder;
         List<String> clientFilterKeys =
                 prefixPreserving

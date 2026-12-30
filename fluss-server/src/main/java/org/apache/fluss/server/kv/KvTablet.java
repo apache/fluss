@@ -1601,17 +1601,14 @@ public final class KvTablet {
 
     /** Reads a bounded prefix using a request-local iterator view. */
     public List<ByteArraySlice> prefixLookup(
-            byte[] prefixKey, @Nullable byte[] startKey, @Nullable byte[] endKey, boolean reverse, int maxCandidates)
+            byte[] prefixKey,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey,
+            boolean reverse,
+            int maxCandidates)
             throws IOException {
         try (RocksDBKv.PrefixLookup lookup =
-                inReadLock(
-                        kvLock,
-                        () -> {
-                            if (isClosed) {
-                                throw new IOException("KV tablet is closing: " + tableBucket);
-                            }
-                            return rocksDBKv.openPrefixLookup(prefixKey, startKey, endKey, reverse);
-                        })) {
+                openPrefixLookup(prefixKey, startKey, endKey, reverse)) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEach(
@@ -1623,7 +1620,8 @@ public final class KvTablet {
     }
 
     public List<ByteArraySlice> limitScan(int limit) throws IOException {
-        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(keyLayout.dataPrefix())) {
+        try (RocksDBKv.PrefixLookup lookup =
+                openPrefixLookup(keyLayout.dataPrefix(), null, null, false)) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEachUpTo(
@@ -1634,14 +1632,16 @@ public final class KvTablet {
         }
     }
 
-    private RocksDBKv.PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
+    private RocksDBKv.PrefixLookup openPrefixLookup(
+            byte[] prefixKey, @Nullable byte[] startKey, @Nullable byte[] endKey, boolean reverse)
+            throws IOException {
         return inReadLock(
                 kvLock,
                 () -> {
                     if (isClosed) {
                         throw new IOException("KV tablet is closing: " + tableBucket);
                     }
-                    return rocksDBKv.openPrefixLookup(prefixKey);
+                    return rocksDBKv.openPrefixLookup(prefixKey, startKey, endKey, reverse);
                 });
     }
 
@@ -1701,7 +1701,10 @@ public final class KvTablet {
                         long capturedLogOffset = flushedLogOffset;
                         readOptions =
                                 new ReadOptions().setSnapshot(snapshot).setTotalOrderSeek(true);
-                        byte[] bound = reverse ? startKey : endKey == null ? keyLayout.dataUpperBound() : endKey;
+                        byte[] bound =
+                                reverse
+                                        ? startKey
+                                        : endKey == null ? keyLayout.dataUpperBound() : endKey;
                         if (bound != null) {
                             iteratorBound = new Slice(bound);
                             if (reverse) {
@@ -1751,7 +1754,8 @@ public final class KvTablet {
                                         capturedLogOffset,
                                         initialAccessTimeMs,
                                         valueReaderFactory.get(),
-                                        iteratorBound, reverse,
+                                        iteratorBound,
+                                        reverse,
                                         visibilityFilter);
                         if (!context.isValid()) {
                             context.checkIteratorStatus();

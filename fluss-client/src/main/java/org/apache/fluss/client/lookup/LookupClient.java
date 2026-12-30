@@ -173,12 +173,17 @@ public class LookupClient {
             byte[] keyBytes,
             int bucketCount,
             int maxCandidates) {
-        PrefixLookupQuery prefixLookup = new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
+        PrefixLookupQuery prefixLookup =
+                new PrefixLookupQuery(tablePath, tableBucket, keyBytes, bucketCount, maxCandidates);
         lookupQueue.appendLookup(prefixLookup);
         return prefixLookup.future();
     }
 
-    public CompletableFuture<List<byte[]>> prefixLookup(TablePath tablePath, TableBucket tableBucket, byte[] keyBytes, int bucketCount,
+    public CompletableFuture<List<byte[]>> prefixLookup(
+            TablePath tablePath,
+            TableBucket tableBucket,
+            byte[] keyBytes,
+            int bucketCount,
             @Nullable byte[] startKey,
             @Nullable byte[] endKey,
             @Nullable ReadDirection direction) {

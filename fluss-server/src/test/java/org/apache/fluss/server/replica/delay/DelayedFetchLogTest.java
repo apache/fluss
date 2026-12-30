@@ -359,6 +359,7 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
                 Collections.singletonMap(tableBucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ApiKeys.PUT_KV,
                 ApiKeys.PUT_KV.highestSupportedVersion,
                 putResponse::complete);
 

@@ -70,7 +70,7 @@ class OrderedKeyProtocolTest extends ReplicaTestBase {
                         key,
                         new PbPrefixLookupKey().setPrefixKey(new byte[] {1}).setReverse(false),
                         new PbPrefixLookupKey().setPrefixKey(new byte[] {1}).setReverse(true))) {
-            for (short version : new short[] {1, 2}) {
+            for (short version : new short[] {1, 2, 3}) {
                 CompletableFuture<Map<TableBucket, PrefixLookupResultForBucket>> response =
                         new CompletableFuture<>();
                 replicaManager.prefixLookups(
@@ -78,7 +78,7 @@ class OrderedKeyProtocolTest extends ReplicaTestBase {
                         version,
                         response::complete);
                 PrefixLookupResultForBucket result = response.get(10, TimeUnit.SECONDS).get(bucket);
-                if (ordered && version == 2) {
+                if (ordered && version == 3) {
                     assertThat(result.failed()).isFalse();
                     assertThat(result.prefixLookupValues()).hasSize(1);
                     assertThat(result.prefixLookupValues().get(0)).isEmpty();
@@ -110,7 +110,7 @@ class OrderedKeyProtocolTest extends ReplicaTestBase {
                 null,
                 MergeMode.DEFAULT,
                 ApiKeys.PUT_KV,
-                (short) 3,
+                (short) 4,
                 response::complete);
         PutKvResultForBucket result = response.get(10, TimeUnit.SECONDS).get(0);
         assertThat(result.getError().error()).isEqualTo(Errors.UNSUPPORTED_VERSION);

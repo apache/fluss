@@ -24,13 +24,14 @@ import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.TypedLogScanner;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.predicate.Predicate;
-import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.utils.Range;
 
 import javax.annotation.Nullable;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.List;
 
 /**

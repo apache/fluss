@@ -551,12 +551,13 @@ final class ServerConnection {
                         "Ordered or bounded scans require SCAN_KV version 1 or newer.");
             }
         }
-        if (apiKey == ApiKeys.PREFIX_LOOKUP && version < 2) {
+        if (apiKey == ApiKeys.PREFIX_LOOKUP
+                && version < ApiKeys.ORDERED_KEYS_PREFIX_LOOKUP_MIN_VERSION) {
             PrefixLookupRequest lookup = (PrefixLookupRequest) rawRequest;
             if (lookup.getBucketsReqsList().stream()
                     .anyMatch(bucket -> bucket.getLookupsCount() > 0)) {
                 throw new UnsupportedVersionException(
-                        "Ordered or bounded prefix lookups require PREFIX_LOOKUP version 2 or newer.");
+                        "Ordered or bounded prefix lookups require PREFIX_LOOKUP version 3 or newer.");
             }
         }
         if (apiKey == ApiKeys.PRODUCE_LOG && version < HISTORICAL_PRODUCE_LOG_MIN_VERSION) {

@@ -24,6 +24,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.entity.ProduceLogResultForBucket;
 import org.apache.fluss.rpc.entity.PutKvResultForBucket;
+import org.apache.fluss.rpc.protocol.ApiKeys;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
@@ -79,6 +80,7 @@ final class DelayedWriteTest extends ReplicaTestBase {
                 Collections.singletonMap(bucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                 null,
                 MergeMode.DEFAULT,
+                ApiKeys.PUT_KV,
                 (short) 1,
                 result::complete);
         waitUntil(
@@ -130,6 +132,7 @@ final class DelayedWriteTest extends ReplicaTestBase {
                     Collections.singletonMap(bucket, genKvRecordBatch(DATA_1_WITH_KEY_AND_VALUE)),
                     null,
                     MergeMode.DEFAULT,
+                    ApiKeys.PUT_KV,
                     (short) 1,
                     result::complete);
             waitUntil(

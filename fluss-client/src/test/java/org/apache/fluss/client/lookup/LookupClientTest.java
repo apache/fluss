@@ -20,6 +20,7 @@ package org.apache.fluss.client.lookup;
 import org.apache.fluss.bucketing.BucketingFunction;
 import org.apache.fluss.client.metadata.MetadataUpdater;
 import org.apache.fluss.client.metadata.TestingMetadataUpdater;
+import org.apache.fluss.client.table.ReadDirection;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.metadata.KvFormat;
@@ -81,7 +82,13 @@ class LookupClientTest {
                 Lookuper lookuper =
                         prefix
                                 ? new PrefixKeyLookuper(
-                                        info, schemaGetter, metadataUpdater, client, buckets)
+                                        info,
+                                        schemaGetter,
+                                        metadataUpdater,
+                                        client,
+                                        buckets,
+                                        null,
+                                        null)
                                 : new PrimaryKeyLookuper(
                                         info, schemaGetter, metadataUpdater, client, false, true);
                 for (byte leading : new byte[] {0, 1}) {
@@ -123,7 +130,8 @@ class LookupClientTest {
                 byte[] key,
                 boolean insert,
                 String partitionName,
-                int count) {
+                int count,
+                boolean orderedKeys) {
             lastBucket = bucket;
             lastKey = key;
             return CompletableFuture.completedFuture(null);
@@ -131,7 +139,13 @@ class LookupClientTest {
 
         @Override
         public CompletableFuture<List<byte[]>> prefixLookup(
-                TablePath path, TableBucket bucket, byte[] key, int count) {
+                TablePath path,
+                TableBucket bucket,
+                byte[] key,
+                int count,
+                byte[] startKey,
+                byte[] endKey,
+                ReadDirection direction) {
             lastBucket = bucket;
             lastKey = key;
             return CompletableFuture.completedFuture(Collections.emptyList());

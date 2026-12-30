@@ -20,7 +20,6 @@ package org.apache.fluss.server.replica;
 import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
-import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.config.cluster.ServerReconfigurable;
 import org.apache.fluss.exception.ConfigException;
 import org.apache.fluss.exception.FencedLeaderEpochException;
@@ -40,7 +39,6 @@ import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.exception.UnknownTableOrBucketException;
-import org.apache.fluss.exception.UnsupportedVersionException;
 import org.apache.fluss.memory.LazyMemorySegmentPool;
 import org.apache.fluss.metadata.IndexTableInfo;
 import org.apache.fluss.metadata.LogFormat;
@@ -175,7 +173,6 @@ import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
-import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.TabletManagerBase.getPartitionRegistration;
 import static org.apache.fluss.utils.ExceptionUtils.firstOrSuppressed;
 import static org.apache.fluss.utils.Preconditions.checkArgument;
@@ -1333,11 +1330,6 @@ public class ReplicaManager implements ServerReconfigurable {
         return lookupResultForBucketMap;
     }
 
-    /**
-     * Lookup multi prefixKeys by prefix scan on kv store.
-     *
-     * @param apiVersion the client API version for backward compatibility validation
-     */
     @VisibleForTesting
     public void prefixLookups(
             Map<TableBucket, List<PbPrefixLookupKey>> entriesPerBucket,
@@ -1348,7 +1340,7 @@ public class ReplicaManager implements ServerReconfigurable {
 
     /** Looks up prefixes with a per-prefix candidate limit and bucket-scoped errors. */
     public void prefixLookups(
-            Map<TableBucket, List<byte[]>> entriesPerBucket,
+            Map<TableBucket, List<PbPrefixLookupKey>> entriesPerBucket,
             int maxCandidates,
             short apiVersion,
             Consumer<Map<TableBucket, PrefixLookupResultForBucket>> responseCallback) {
@@ -1364,19 +1356,14 @@ public class ReplicaManager implements ServerReconfigurable {
                 tableMetrics = replica.tableMetrics();
                 tableMetrics.totalPrefixLookupRequests().inc();
                 for (PbPrefixLookupKey key : entry.getValue()) {
-                    if (key.hasStartKey() || key.hasEndKey() || key.hasReverse()) {
-                        if (apiVersion < 2
-                                || !replica.getTableInfo().getTableConfig().isOrderedKeyEnabled()) {
-                            throw new UnsupportedVersionException(
-                                    "Ordered or bounded prefix lookups require PREFIX_LOOKUP v2 and ordered keys.");
-                        }
-                    }
+                    KvRequestValidator.validatePrefix(key, replica.getTableInfo());
                     List<ByteArraySlice> resultForPerKey =
                             replica.prefixLookup(
                                     key.getPrefixKey(),
                                     key.hasStartKey() ? key.getStartKey() : null,
                                     key.hasEndKey() ? key.getEndKey() : null,
-                                    key.hasReverse() && key.isReverse(), maxCandidates);
+                                    key.hasReverse() && key.isReverse(),
+                                    maxCandidates);
                     resultForBucket.add(resultForPerKey);
                 }
                 result.put(tb, new PrefixLookupResultForBucket(tb, resultForBucket));
@@ -2977,37 +2964,14 @@ public class ReplicaManager implements ServerReconfigurable {
         checkpointHighWatermarks();
     }
 
-    /** Validates whether a client API version can access this primary-key table. */
+    /** Validates the legacy KV format independently of the requested operation. */
+    public static void validateClientVersionForPkTable(int apiVersion, TableInfo tableInfo) {
+        KvRequestValidator.validateKvFormatVersion(apiVersion, tableInfo);
+    }
+
     public static void validateClientVersionForPkTable(
             ApiKeys apiKey, int apiVersion, TableInfo tableInfo) {
-        if (tableInfo.getTableConfig().isOrderedKeyEnabled()) {
-            int minimum =
-                    apiKey == ApiKeys.PUT_KV
-                            ? ApiKeys.ORDERED_KEYS_PUT_KV_MIN_VERSION
-                            : ApiKeys.ORDERED_KEYS_LOOKUP_MIN_VERSION;
-            if (apiVersion < minimum) {
-                throw new UnsupportedVersionException(
-                        "Ordered keys require " + apiKey + " version " + minimum + " or newer.");
-            }
-        }
-        if (apiVersion >= 1) {
-            return;
-        }
-
-        TableConfig tableConfig = tableInfo.getTableConfig();
-        Optional<Integer> kvFormatVersion = tableConfig.getKvFormatVersion();
-        if (apiVersion < 1
-                && tableConfig.getDataLakeFormat().isPresent()
-                && kvFormatVersion.isPresent()
-                && kvFormatVersion.get() == KV_FORMAT_VERSION_2
-                && !tableInfo.isDefaultBucketKey()) {
-            throw new UnsupportedVersionException(
-                    String.format(
-                            "Client API version %d is not supported for table '%s'. "
-                                    + "This table uses new key encoding strategy (kv format version %d). "
-                                    + "Please upgrade your Fluss client to a newer version.",
-                            apiVersion, tableInfo.getTablePath(), kvFormatVersion.get()));
-        }
+        KvRequestValidator.validateClientVersionForPkTable(apiKey, apiVersion, tableInfo);
     }
 
     /** The result of reading log. */

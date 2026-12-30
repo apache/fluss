@@ -640,7 +640,7 @@ public class ServerConnectionTest {
                                             for (PbApiVersion version :
                                                     response.getApiVersionsList()) {
                                                 if (version.getApiKey() == ApiKeys.PUT_KV.id) {
-                                                    version.setMaxVersion(3);
+                                                    version.setMaxVersion(4);
                                                 } else if (version.getApiKey()
                                                         == ApiKeys.LOOKUP.id) {
                                                     version.setMaxVersion(1);
@@ -668,6 +668,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             assertThat(connection.send(ApiKeys.PUT_KV, putKvRequest(null)).get())
@@ -709,6 +712,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             org.apache.fluss.rpc.messages.ScanKvRequest request =
@@ -756,6 +762,9 @@ public class ServerConnectionTest {
                         serverNode,
                         TestingClientMetricGroup.newInstance(),
                         clientAuthenticator,
+                        null,
+                        null,
+                        null,
                         (con, ignore) -> {});
         try {
             org.apache.fluss.rpc.messages.PrefixLookupRequest request =
@@ -775,9 +784,9 @@ public class ServerConnectionTest {
                 assertThatThrownBy(
                                 () ->
                                         connection.validateVersionCompatibility(
-                                                ApiKeys.PREFIX_LOOKUP, (short) 1, directed))
+                                                ApiKeys.PREFIX_LOOKUP, (short) 2, directed))
                         .isInstanceOf(UnsupportedVersionException.class);
-                connection.validateVersionCompatibility(ApiKeys.PREFIX_LOOKUP, (short) 2, directed);
+                connection.validateVersionCompatibility(ApiKeys.PREFIX_LOOKUP, (short) 3, directed);
             }
 
             bucket.clearKeys();
@@ -787,8 +796,8 @@ public class ServerConnectionTest {
                                     connection.validateVersionCompatibility(
                                             ApiKeys.PREFIX_LOOKUP, (short) 1, request))
                     .isInstanceOf(UnsupportedVersionException.class)
-                    .hasMessageContaining("PREFIX_LOOKUP version 2");
-            connection.validateVersionCompatibility(ApiKeys.PREFIX_LOOKUP, (short) 2, request);
+                    .hasMessageContaining("PREFIX_LOOKUP version 3");
+            connection.validateVersionCompatibility(ApiKeys.PREFIX_LOOKUP, (short) 3, request);
         } finally {
             connection.close().get();
         }

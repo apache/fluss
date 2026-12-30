@@ -60,8 +60,8 @@ public enum ApiKeys {
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
     // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
     //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
-    // Version 4: Supports ordered primary keys.
-    PUT_KV(1016, 0, 4, PUBLIC),
+    // Version 5: Supports ordered primary keys.
+    PUT_KV(1016, 0, 5, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
@@ -92,8 +92,8 @@ public enum ApiKeys {
     // Version 1: Uses CompactedKeyEncoder for prefix key encoding when bucket key differs from
     //            primary key, ensuring encoded bucket key bytes are a prefix of primary key bytes.
     // Version 2: Supports an optional per-prefix max_candidates limit.
-    // Version 2: Supports ordered primary-key prefixes and per-lookup range bounds and direction.
-    PREFIX_LOOKUP(1034, 0, 2, PUBLIC),
+    // Version 3: Supports ordered primary-key prefixes and per-lookup range bounds and direction.
+    PREFIX_LOOKUP(1034, 0, 3, PUBLIC),
 
     GET_DATABASE_INFO(1035, 0, 0, PUBLIC),
     CREATE_PARTITION(1036, 0, 0, PUBLIC),
@@ -174,13 +174,16 @@ public enum ApiKeys {
             Arrays.stream(ApiKeys.values())
                     .collect(Collectors.toMap(key -> (int) key.id, Function.identity()));
 
-    /** the permanent and immutable id of an API - this can't change ever. */
     /** First PUT_KV version that supports ordered primary keys. */
-    public static final short ORDERED_KEYS_PUT_KV_MIN_VERSION = 4;
+    public static final short ORDERED_KEYS_PUT_KV_MIN_VERSION = 5;
+
+    /** First PREFIX_LOOKUP version that supports ordered primary keys. */
+    public static final short ORDERED_KEYS_PREFIX_LOOKUP_MIN_VERSION = 3;
 
     /** First LOOKUP version that supports ordered primary keys. */
     public static final short ORDERED_KEYS_LOOKUP_MIN_VERSION = 2;
 
+    /** the permanent and immutable id of an API - this can't change ever. */
     public final short id;
 
     public final short lowestSupportedVersion;

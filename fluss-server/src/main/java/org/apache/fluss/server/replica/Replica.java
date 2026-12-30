@@ -2075,7 +2075,11 @@ public final class Replica {
 
     /** Looks up a prefix intersected with inclusive start and exclusive end keys. */
     public List<ByteArraySlice> prefixLookup(
-            byte[] prefixKey, @Nullable byte[] startKey, @Nullable byte[] endKey, boolean reverse, int maxCandidates) {
+            byte[] prefixKey,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey,
+            boolean reverse,
+            int maxCandidates) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -2094,7 +2098,8 @@ public final class Replica {
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
                         kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
-                        return kvTablet.prefixLookup(prefixKey, startKey, endKey, reverse, maxCandidates);
+                        return kvTablet.prefixLookup(
+                                prefixKey, startKey, endKey, reverse, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(

@@ -19,9 +19,9 @@ package org.apache.fluss.client.lookup;
 
 import org.apache.fluss.client.FlussConnection;
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.client.table.ReadDirection;
 import org.apache.fluss.metadata.IndexType;
 import org.apache.fluss.metadata.IndexVisibility;
-import org.apache.fluss.client.table.ReadDirection;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.SchemaGetter;
 import org.apache.fluss.metadata.TableInfo;
@@ -63,7 +63,9 @@ public class TableLookup implements Lookup {
                 connection,
                 null,
                 false,
-                true, null, null);
+                true,
+                null,
+                null);
     }
 
     private TableLookup(
@@ -99,8 +101,10 @@ public class TableLookup implements Lookup {
                 schemaGetter,
                 metadataUpdater,
                 lookupClient,
+                connection,
                 lookupColumnNames,
                 insertIfNotExists,
+                historicalPartitionFallbackEnabled,
                 rangeColumn,
                 checkNotNull(direction, "direction"));
     }
@@ -115,7 +119,9 @@ public class TableLookup implements Lookup {
                 connection,
                 lookupColumnNames,
                 true,
-                historicalPartitionFallbackEnabled, rangeColumn, direction);
+                historicalPartitionFallbackEnabled,
+                rangeColumn,
+                direction);
     }
 
     @Override
@@ -128,7 +134,9 @@ public class TableLookup implements Lookup {
                 connection,
                 lookupColumnNames,
                 insertIfNotExists,
-                false, rangeColumn, direction);
+                false,
+                rangeColumn,
+                direction);
     }
 
     @Override
@@ -141,7 +149,9 @@ public class TableLookup implements Lookup {
                 connection,
                 lookupColumnNames,
                 insertIfNotExists,
-                historicalPartitionFallbackEnabled, rangeColumn, direction);
+                historicalPartitionFallbackEnabled,
+                rangeColumn,
+                direction);
     }
 
     @Override
@@ -150,10 +160,13 @@ public class TableLookup implements Lookup {
                 tableInfo,
                 schemaGetter,
                 metadataUpdater,
-                lookupClient, connection,
+                lookupClient,
+                connection,
                 lookupColumnNames,
                 insertIfNotExists,
-                historicalPartitionFallbackEnabled, checkNotNull(columnName, "columnName"), direction);
+                historicalPartitionFallbackEnabled,
+                checkNotNull(columnName, "columnName"),
+                direction);
     }
 
     @Override
@@ -220,6 +233,9 @@ public class TableLookup implements Lookup {
             Schema.Index index =
                     findMatchingSecondaryIndex(tableInfo.getSchema(), lookupColumnNames);
             if (index != null && !isPrimaryKeyPrefix()) {
+                checkArgument(
+                        rangeColumn == null && direction == null,
+                        "Secondary index lookups do not support range bounds or read direction.");
                 return SecondaryIndexLookuper.create(
                         tableInfo, schemaGetter, index, lookupColumnNames, connection);
             }

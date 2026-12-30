@@ -92,7 +92,8 @@ public class ScannerContext implements Closeable {
             long logOffset,
             long initialAccessTimeMs,
             KvValueReader valueReader,
-            @Nullable Slice iteratorBound, boolean reverse,
+            @Nullable Slice iteratorBound,
+            boolean reverse,
             @Nullable KvVisibilityFilter visibilityFilter) {
         this.valueReader = valueReader;
         this.scannerId = scannerId;
@@ -146,13 +147,17 @@ public class ScannerContext implements Closeable {
         valueReader.appendValueBody(iterator::key, currentValue(), builder);
     }
 
-    /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */
-    public void advance() {
+    private void advanceIterator() {
         if (reverse) {
             iterator.prev();
         } else {
             iterator.next();
         }
+    }
+
+    /** Advances the cursor; must be called only when {@link #isValid()} is {@code true}. */
+    public void advance() {
+        advanceIterator();
         if (remainingLimit > 0) {
             remainingLimit--;
         }
@@ -170,7 +175,7 @@ public class ScannerContext implements Closeable {
                 currentValue = value;
                 return;
             }
-            iterator.next();
+            advanceIterator();
         }
     }
 

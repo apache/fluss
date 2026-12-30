@@ -1406,17 +1406,25 @@ class HistoricalPartitionManagerTest extends ReplicaTestBase {
     private TableInfo registerHistoricalTableAndBecomeLeader(
             ChangelogImage changelogImage, boolean rowTtlEnabled, List<Integer> replicas)
             throws Exception {
-        return registerHistoricalTableAndBecomeLeader(changelogImage, rowTtlEnabled, replicas, false);
+        return registerHistoricalTableAndBecomeLeader(
+                changelogImage, rowTtlEnabled, replicas, false);
     }
 
     private TableInfo registerHistoricalTableAndBecomeLeader(
             ChangelogImage changelogImage, boolean rowTtlEnabled, boolean orderedKeys)
             throws Exception {
-        return registerHistoricalTableAndBecomeLeader(changelogImage, rowTtlEnabled, Collections.singletonList(TABLET_SERVER_ID), orderedKeys);
+        return registerHistoricalTableAndBecomeLeader(
+                changelogImage,
+                rowTtlEnabled,
+                Collections.singletonList(TABLET_SERVER_ID),
+                orderedKeys);
     }
 
     private TableInfo registerHistoricalTableAndBecomeLeader(
-            ChangelogImage changelogImage, boolean rowTtlEnabled, List<Integer> replicas, boolean orderedKeys)
+            ChangelogImage changelogImage,
+            boolean rowTtlEnabled,
+            List<Integer> replicas,
+            boolean orderedKeys)
             throws Exception {
         replicaManager.getDiskUsageMonitor().update(0.10);
         Schema schema =

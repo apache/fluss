@@ -60,7 +60,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.stream.Stream;
 
-import static org.apache.fluss.config.ConfigOptions.KV_FORMAT_VERSION_2;
 import static org.apache.fluss.server.utils.TableDescriptorValidation.validateAlterTableProperties;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -1127,7 +1126,10 @@ class TableDescriptorValidationTest {
                         org.apache.fluss.rpc.protocol.ApiKeys.PUT_KV,
                         org.apache.fluss.rpc.protocol.ApiKeys.LOOKUP,
                         org.apache.fluss.rpc.protocol.ApiKeys.PREFIX_LOOKUP)) {
-            int minimum = api == org.apache.fluss.rpc.protocol.ApiKeys.PUT_KV ? 4 : 2;
+            int minimum =
+                    api == org.apache.fluss.rpc.protocol.ApiKeys.PUT_KV
+                            ? 5
+                            : api == org.apache.fluss.rpc.protocol.ApiKeys.PREFIX_LOOKUP ? 3 : 2;
             org.apache.fluss.server.replica.ReplicaManager.validateClientVersionForPkTable(
                     api, minimum, info);
             assertThatThrownBy(

@@ -47,7 +47,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
-import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.row.encode.OrderedKeyEncoder;
 import org.apache.fluss.rpc.protocol.ReadMode;
 import org.apache.fluss.types.RowType;
@@ -60,6 +59,7 @@ import javax.annotation.Nullable;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
@@ -94,7 +94,7 @@ public class TableScan implements Scan {
     @Nullable private final ReadDirection direction;
 
     public TableScan(FlussConnection conn, TableInfo tableInfo, SchemaGetter schemaGetter) {
-        this(conn, tableInfo, schemaGetter, null, null, null, null, null, null, null, null);
+        this(conn, tableInfo, schemaGetter, null, null, null, null, null, null, null, null, null);
     }
 
     private TableScan(
@@ -136,6 +136,7 @@ public class TableScan implements Scan {
                 projectedColumns,
                 limit,
                 recordBatchFilter,
+                variantProjection,
                 equalityColumns,
                 equalityKey,
                 rangeColumn,
@@ -168,6 +169,7 @@ public class TableScan implements Scan {
                 projectedColumns,
                 limit,
                 recordBatchFilter,
+                null,
                 equalityColumns,
                 equalityKey,
                 rangeColumn,
@@ -187,7 +189,12 @@ public class TableScan implements Scan {
                     variant.getColumns(),
                     limit,
                     recordBatchFilter,
-                    variant);
+                    variant,
+                    equalityColumns,
+                    equalityKey,
+                    rangeColumn,
+                    rangeBounds,
+                    direction);
         }
         int[] columnIndexes = new int[projectedColumnNames.size()];
         RowType rowType = tableInfo.getRowType();
@@ -292,6 +299,7 @@ public class TableScan implements Scan {
                 projectedColumns,
                 limit,
                 recordBatchFilter,
+                variantProjection,
                 columnNames,
                 copiedValues,
                 rangeColumn,
@@ -313,6 +321,7 @@ public class TableScan implements Scan {
                 projectedColumns,
                 limit,
                 recordBatchFilter,
+                variantProjection,
                 equalityColumns,
                 equalityKey,
                 columnName,

@@ -144,6 +144,6 @@ less than U and stop below L. Prefix lookup intersects supplied bounds with its
 encoded prefix interval before iterating.
 
 SCAN_KV v1 carries optional direction on the open request. Continuations use the
-session direction. PREFIX_LOOKUP v2 carries optional direction per query. Both
+session direction. PREFIX_LOOKUP v3 carries optional direction per query. Both
 explicit forward and reverse requests require support for their protocol version
 and ordered keys. An unsupported server fails the request before data is read.
