@@ -41,11 +41,14 @@ public class ConfigDocUtils {
         // Handle Duration: Convert ISO-8601 (PT15M) to human-readable (15 min).
         if (value instanceof Duration) {
             Duration d = (Duration) value;
-            long seconds = d.getSeconds(); // Use Java 8 compatible method.
-
-            if (seconds == 0) {
-                return "0 s";
+            long millis = d.toMillis();
+            if (millis == 0) {
+                return "0 ms";
             }
+            if (millis % 1000 != 0) {
+                return millis + " ms";
+            }
+            long seconds = d.getSeconds();
             if (seconds >= 3600 && seconds % 3600 == 0) {
                 return (seconds / 3600) + " hours";
             }

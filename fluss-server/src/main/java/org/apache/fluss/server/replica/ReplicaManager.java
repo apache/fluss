@@ -117,8 +117,8 @@ import org.apache.fluss.server.metrics.UserMetrics;
 import org.apache.fluss.server.metrics.group.BucketMetricGroup;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
+import org.apache.fluss.server.replica.delay.DelayedFetchLingerTimer;
 import org.apache.fluss.server.replica.delay.DelayedFetchLog;
-import org.apache.fluss.server.replica.delay.DelayedFetchLog.FetchBucketStatus;
 import org.apache.fluss.server.replica.delay.DelayedOperationManager;
 import org.apache.fluss.server.replica.delay.DelayedTableBucketKey;
 import org.apache.fluss.server.replica.delay.DelayedWrite;
@@ -227,6 +227,11 @@ public class ReplicaManager implements ServerReconfigurable {
      * is up.
      */
     private final DelayedOperationManager<DelayedFetchLog> delayedFetchLogManager;
+
+    /** Timer for partial-data follower fetch linger tasks. */
+    private final DelayedFetchLingerTimer delayedFetchLingerTimer;
+
+    private final long replicaFetchLingerMs;
 
     private final ReplicaFetcherManager replicaFetcherManager;
     // The manager used to manager the replica alter, especially the isr expand and shrink.
@@ -353,6 +358,9 @@ public class ReplicaManager implements ServerReconfigurable {
                         "delay fetch log",
                         serverId,
                         conf.getInt(ConfigOptions.LOG_REPLICA_FETCH_OPERATION_PURGE_NUMBER));
+        this.delayedFetchLingerTimer = new DelayedFetchLingerTimer(serverId);
+        this.replicaFetchLingerMs =
+                conf.get(ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME).toMillis();
         this.internalListenerName = conf.get(ConfigOptions.INTERNAL_LISTENER_NAME);
 
         this.replicaFetcherManager =
@@ -1960,6 +1968,19 @@ public class ReplicaManager implements ServerReconfigurable {
             FetchParams fetchParams,
             Map<TableBucket, FetchReqInfo> bucketFetchInfo,
             @Nullable UserContext userContext) {
+        return readFromLog(fetchParams, bucketFetchInfo, userContext, true);
+    }
+
+    /**
+     * Reads log records for the given buckets. Callers re-reading a delayed fetch pass {@code
+     * recordRequestMetrics=false} so request counters are not incremented twice.
+     */
+    public Map<TableBucket, LogReadResult> readFromLog(
+            FetchParams fetchParams,
+            Map<TableBucket, FetchReqInfo> bucketFetchInfo,
+            @Nullable UserContext userContext,
+            boolean recordRequestMetrics) {
+        fetchParams.resetForNewReadPass();
         // Delayed fetches must retry in the same order as the original request.
         Map<TableBucket, LogReadResult> logReadResult = new LinkedHashMap<>();
         boolean isFromFollower = fetchParams.isFromFollower();
@@ -1980,7 +2001,9 @@ public class ReplicaManager implements ServerReconfigurable {
                             "Client log fetch is not supported for namespaced KV tables.");
                 }
                 tableMetrics = replica.tableMetrics();
-                tableMetrics.totalFetchLogRequests().inc();
+                if (recordRequestMetrics) {
+                    tableMetrics.totalFetchLogRequests().inc();
+                }
                 LOG.trace(
                         "Fetching log record for replica {}, offset {}",
                         tb,
@@ -2043,14 +2066,6 @@ public class ReplicaManager implements ServerReconfigurable {
                 logReadResult.put(
                         tb,
                         new LogReadResult(fetchLogResult, fetchedData.getFetchOffsetMetadata()));
-
-                // update metrics
-                if (isFromFollower) {
-                    serverMetricGroup.replicationBytesOut().inc(recordBatchSize);
-                } else {
-                    tableMetrics.incLogBytesOut(recordBatchSize);
-                    userMetrics.incBytesOut(userContext, replica.getTablePath(), recordBatchSize);
-                }
             } catch (Exception e) {
                 if (isUnexpectedException(e)) {
                     LOG.error("Error processing log fetch operation on replica {}", tb, e);
@@ -2073,6 +2088,37 @@ public class ReplicaManager implements ServerReconfigurable {
             }
         }
         return logReadResult;
+    }
+
+    /**
+     * Records outbound fetch response bytes once when a fetch response is emitted.
+     */
+    public void recordFetchResponseMetrics(
+            FetchParams params,
+            Map<TableBucket, FetchLogResultForBucket> results,
+            @Nullable UserContext userContext) {
+        boolean isFromFollower = params.isFromFollower();
+        for (Map.Entry<TableBucket, FetchLogResultForBucket> entry : results.entrySet()) {
+            FetchLogResultForBucket result = entry.getValue();
+            if (result.failed() || result.fetchFromRemote()) {
+                continue;
+            }
+            int recordBatchSize = result.recordsOrEmpty().sizeInBytes();
+            if (recordBatchSize == 0) {
+                continue;
+            }
+            if (isFromFollower) {
+                serverMetricGroup.replicationBytesOut().inc(recordBatchSize);
+            } else {
+                try {
+                    Replica replica = getReplicaOrException(entry.getKey());
+                    replica.tableMetrics().incLogBytesOut(recordBatchSize);
+                    userMetrics.incBytesOut(userContext, replica.getTablePath(), recordBatchSize);
+                } catch (Exception e) {
+                    LOG.trace("Unable to resolve replica for fetch metrics {}", entry.getKey(), e);
+                }
+            }
+        }
     }
 
     private @Nullable FetchLogResultForBucket tryFetchRemoteFirst(
@@ -2311,96 +2357,17 @@ public class ReplicaManager implements ServerReconfigurable {
             Map<TableBucket, LogReadResult> logReadResults,
             @Nullable UserContext userContext,
             Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
-        long bytesReadable = 0;
-        boolean errorReadingData = false;
-        boolean hasFetchFromLocal = false;
-        Map<TableBucket, FetchBucketStatus> fetchBucketStatusMap = new LinkedHashMap<>();
-        Map<TableBucket, FetchLogResultForBucket> expectedErrorBuckets = new HashMap<>();
-        for (Map.Entry<TableBucket, LogReadResult> logReadResultEntry : logReadResults.entrySet()) {
-            TableBucket tb = logReadResultEntry.getKey();
-            LogReadResult logReadResult = logReadResultEntry.getValue();
-            FetchLogResultForBucket fetchLogResultForBucket =
-                    logReadResult.getFetchLogResultForBucket();
-            if (fetchLogResultForBucket.failed()) {
-                // Check if this is an expected error (like NOT_LEADER_OR_FOLLOWER,
-                // UNKNOWN_TABLE_OR_BUCKET) which should not
-                // short-circuit the entire fetch request.
-                Errors error = fetchLogResultForBucket.getError().error();
-                if (isNonCriticalFetchError(error)) {
-                    // Expected errors should not prevent other buckets from being delayed.
-                    // Save the error bucket to be returned later, and continue processing others.
-                    expectedErrorBuckets.put(tb, fetchLogResultForBucket);
-                    continue;
-                } else {
-                    // Severe/unexpected error - short-circuit and return immediately
-                    errorReadingData = true;
-                    break;
-                }
-            }
-
-            if (!fetchLogResultForBucket.fetchFromRemote()) {
-                hasFetchFromLocal = true;
-                bytesReadable += fetchLogResultForBucket.recordsOrEmpty().sizeInBytes();
-            }
-
-            fetchBucketStatusMap.put(
-                    tb,
-                    new FetchBucketStatus(
-                            bucketFetchInfo.get(tb),
-                            logReadResult.getLogOffsetMetadata(),
-                            fetchLogResultForBucket));
-        }
-
-        if (!hasFetchFromLocal
-                || params.maxWaitMs() <= 0
-                || bucketFetchInfo.isEmpty()
-                || bytesReadable >= params.minFetchBytes()
-                || errorReadingData) {
-            responseCallback.accept(
-                    logReadResults.entrySet().stream()
-                            .collect(
-                                    Collectors.toMap(
-                                            Map.Entry::getKey,
-                                            entry ->
-                                                    entry.getValue()
-                                                            .getFetchLogResultForBucket())));
-        } else {
-            // need to put the fetch log request into delayed fetch log manager.
-            DelayedFetchLog delayedFetchLog =
-                    new DelayedFetchLog(
-                            params,
-                            this,
-                            fetchBucketStatusMap,
-                            delayedResponse -> {
-                                // Merge expected error buckets with delayed response
-                                delayedResponse.putAll(expectedErrorBuckets);
-                                responseCallback.accept(delayedResponse);
-                            },
-                            serverMetricGroup,
-                            userContext);
-
-            // try to complete the request immediately, otherwise put it into the
-            // delayedFetchLogManager; this is because while the delayed fetch log operation is
-            // being created, new requests may arrive and hence make this operation completable.
-            delayedFetchLogManager.tryCompleteElseWatch(
-                    delayedFetchLog,
-                    fetchBucketStatusMap.keySet().stream()
-                            .map(DelayedTableBucketKey::new)
-                            .collect(Collectors.toList()));
-        }
-    }
-
-    /**
-     * Check if the error is an expected fetch error that should not short-circuit the entire fetch
-     * request. These errors are common during normal operations (e.g., leader changes, bucket
-     * migrations) and should not prevent other buckets from being delayed.
-     *
-     * @param error the error to check
-     * @return true if the error is expected and should not short-circuit
-     */
-    private boolean isNonCriticalFetchError(Errors error) {
-        return error == Errors.NOT_LEADER_OR_FOLLOWER
-                || error == Errors.UNKNOWN_TABLE_OR_BUCKET_EXCEPTION;
+        DelayedFetchLogHandler.maybeAddDelayedFetchLog(
+                this,
+                delayedFetchLogManager,
+                serverMetricGroup,
+                replicaFetchLingerMs,
+                delayedFetchLingerTimer,
+                params,
+                bucketFetchInfo,
+                logReadResults,
+                userContext,
+                responseCallback);
     }
 
     private void completeDelayedFetches(
@@ -2943,6 +2910,7 @@ public class ReplicaManager implements ServerReconfigurable {
         replicaFetcherManager.shutdown();
         delayedWriteManager.shutdown();
         delayedFetchLogManager.shutdown();
+        delayedFetchLingerTimer.shutdown();
 
         // Checkpoint highWatermark.
         checkpointHighWatermarks();

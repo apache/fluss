@@ -1353,12 +1353,31 @@ public class ConfigOptions {
     public static final ConfigOption<MemorySize> LOG_REPLICA_FETCH_MIN_BYTES =
             key("log.replica.fetch.min-bytes")
                     .memoryType()
-                    .defaultValue(MemorySize.parse("1b"))
+                    .defaultValue(MemorySize.parse("16kb"))
                     .withDescription(
                             "The minimum bytes expected for each fetch log request from follower to response. "
-                                    + "If not enough bytes, wait up to "
+                                    + "If not enough bytes, idle fetches wait up to "
                                     + LOG_REPLICA_FETCH_WAIT_MAX_TIME.key()
-                                    + " time to return.");
+                                    + ", while partial fetches accumulate for up to "
+                                    + "`log.replica.fetch.linger-time` before returning.");
+
+    public static final ConfigOption<Duration> LOG_REPLICA_FETCH_LINGER_TIME =
+            key("log.replica.fetch.linger-time")
+                    .durationType()
+                    .defaultValue(Duration.ofMillis(5))
+                    .withDescription(
+                            "The maximum time to wait for additional data to accumulate up to `"
+                                    + LOG_REPLICA_FETCH_MIN_BYTES.key()
+                                    + "` once some data (less than `min-bytes`) is available for a "
+                                    + "follower fetch log request. Completely idle follower fetches "
+                                    + "with no available data still wait up to `"
+                                    + LOG_REPLICA_FETCH_WAIT_MAX_TIME.key()
+                                    + "`. Set to `0ms` to complete immediately as soon as any bytes "
+                                    + "are available; values greater than or equal to `"
+                                    + LOG_REPLICA_FETCH_WAIT_MAX_TIME.key()
+                                    + "` are capped at `"
+                                    + LOG_REPLICA_FETCH_WAIT_MAX_TIME.key()
+                                    + "`.");
 
     public static final ConfigOption<Integer> LOG_REPLICA_MIN_IN_SYNC_REPLICAS_NUMBER =
             key("log.replica.min-in-sync-replicas-number")

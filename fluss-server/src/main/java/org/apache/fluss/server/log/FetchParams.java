@@ -51,11 +51,16 @@ public final class FetchParams {
      */
     public static final long DEFAULT_MAX_WAIT_MS_WHEN_MIN_BYTES_ENABLE = 100L;
 
+    /** Default linger ms, which means the linger is not explicitly configured. */
+    public static final long DEFAULT_LINGER_MS = -1L;
+
     private final int replicaId;
     // Currently, FetchOnlyLeader can be set to false only for test,
     // which indicate that the client can read log data from follower.
     private final boolean fetchOnlyLeader;
     private final FetchIsolation fetchIsolation;
+    private final int requestMaxFetchBytes;
+    private final long lingerMs;
 
     // need to read at least one message
     private boolean minOneMessage;
@@ -82,10 +87,13 @@ public final class FetchParams {
             long maxWaitMs,
             @Nullable Map<Long, FilterInfo> tableFilterInfoMap,
             FetchLogReadPreference readPreference,
-            ReadMode readMode) {
+            ReadMode readMode,
+            long lingerMs) {
         this.replicaId = replicaId;
         this.fetchOnlyLeader = fetchOnlyLeader;
+        this.requestMaxFetchBytes = maxFetchBytes;
         this.maxFetchBytes = maxFetchBytes;
+        this.lingerMs = lingerMs;
         this.fetchIsolation =
                 readMode == ReadMode.SYNC_INDEX_WATERMARK && replicaId < 0
                         ? FetchIsolation.SYNC_INDEX_WATERMARK
@@ -120,6 +128,17 @@ public final class FetchParams {
         } else {
             projectionEnabled = false;
         }
+    }
+
+    /**
+     * Resets the mutable per-bucket read state so the params can be reused for another read pass
+     * of the same fetch request, e.g. when a delayed fetch re-reads after completion.
+     */
+    public void resetForNewReadPass() {
+        this.maxFetchBytes = this.requestMaxFetchBytes;
+        this.minOneMessage = true;
+        this.fetchOffset = -1;
+        this.projectionEnabled = false;
     }
 
     /**
@@ -168,6 +187,16 @@ public final class FetchParams {
         return maxFetchBytes;
     }
 
+    /** Returns the request-level max fetch bytes, unaffected by per-bucket fetches. */
+    public int requestMaxFetchBytes() {
+        return requestMaxFetchBytes;
+    }
+
+    /** Returns the configured linger in milliseconds, or {@link #DEFAULT_LINGER_MS} if unset. */
+    public long lingerMs() {
+        return lingerMs;
+    }
+
     public int minFetchBytes() {
         return minFetchBytes;
     }
@@ -210,9 +239,10 @@ public final class FetchParams {
         }
         FetchParams that = (FetchParams) o;
         return replicaId == that.replicaId
-                && maxFetchBytes == that.maxFetchBytes
+                && requestMaxFetchBytes == that.requestMaxFetchBytes
                 && minFetchBytes == that.minFetchBytes
                 && maxWaitMs == that.maxWaitMs
+                && lingerMs == that.lingerMs
                 && fetchIsolation == that.fetchIsolation
                 && readPreference == that.readPreference
                 && Objects.equals(tableFilterInfoMap, that.tableFilterInfoMap);
@@ -223,9 +253,10 @@ public final class FetchParams {
         return Objects.hash(
                 fetchIsolation,
                 replicaId,
-                maxFetchBytes,
+                requestMaxFetchBytes,
                 minFetchBytes,
                 maxWaitMs,
+                lingerMs,
                 tableFilterInfoMap,
                 readPreference);
     }
@@ -236,11 +267,13 @@ public final class FetchParams {
                 + "replicaId="
                 + replicaId
                 + ", maxFetchBytes="
-                + maxFetchBytes
+                + requestMaxFetchBytes
                 + ", minFetchBytes="
                 + minFetchBytes
                 + ", maxWaitMs="
                 + maxWaitMs
+                + ", lingerMs="
+                + lingerMs
                 + ", tableFilterInfoMap="
                 + tableFilterInfoMap
                 + ", readPreference="

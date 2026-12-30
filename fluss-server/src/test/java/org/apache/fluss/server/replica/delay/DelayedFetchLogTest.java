@@ -30,12 +30,16 @@ import org.apache.fluss.server.log.FetchParamsBuilder;
 import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.metrics.group.TestingMetricGroups;
 import org.apache.fluss.server.replica.Replica;
+import org.apache.fluss.server.replica.ReplicaManager.LogReadResult;
 import org.apache.fluss.server.replica.ReplicaTestBase;
 import org.apache.fluss.server.replica.delay.DelayedFetchLog.FetchBucketStatus;
+import org.apache.fluss.server.utils.timer.DefaultTimer;
+import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -43,6 +47,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
@@ -61,6 +66,621 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test for {@link DelayedFetchLog}. */
 public class DelayedFetchLogTest extends ReplicaTestBase {
+
+    @Test
+    void testIdleFollowerFetchWaitsFullMaxWaitTime() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 3);
+        makeFollowerLogLeader(tb, 2);
+        long followerExpiresBefore = followerExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 500, 5, timers, response::complete);
+            assertThat(
+                            timers.manager.tryCompleteElseWatch(
+                                    op, Collections.singletonList(new DelayedTableBucketKey(tb))))
+                    .isFalse();
+            timers.advance(5);
+            assertThat(response).isNotDone();
+            assertThat(timers.manager.numDelayed()).isEqualTo(1);
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            timers.advance(95);
+            assertThat(response).isNotDone();
+            timers.advance(399);
+            assertThat(response).isNotDone();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes()).isZero();
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore + 1);
+        }
+    }
+
+    @Test
+    void testInitialPartialDataArmsLingerTimerImmediately() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 1);
+        makeLogTableAsLeader(
+                tb,
+                Arrays.asList(TABLET_SERVER_ID, 2),
+                Arrays.asList(TABLET_SERVER_ID, 2),
+                false);
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+        replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+        long followerExpiresBefore =
+                TestingMetricGroups.TABLET_SERVER_METRICS
+                        .delayedFetchFromFollowerExpireCount()
+                        .getCount();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 500, 5, timers, response::complete);
+            assertThat(
+                            timers.manager.tryCompleteElseWatch(
+                                    op, Collections.singletonList(new DelayedTableBucketKey(tb))))
+                    .isFalse();
+            assertThat(timers.manager.numDelayed()).isEqualTo(1);
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+
+            timers.advance(4);
+            assertThat(response).isNotDone();
+            assertThat(timers.manager.numDelayed()).isEqualTo(1);
+
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(records.sizeInBytes());
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            assertThat(
+                            TestingMetricGroups.TABLET_SERVER_METRICS
+                                    .delayedFetchFromFollowerExpireCount()
+                                    .getCount())
+                    .isEqualTo(followerExpiresBefore);
+        }
+    }
+
+    @Test
+    void testDelayedFirstWriteTransitionsFromMaxWaitToLinger() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 4);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+        long followerExpiresBefore = followerExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 500, 5, timers, response::complete);
+            assertThat(
+                            timers.manager.tryCompleteElseWatch(
+                                    op, Collections.singletonList(new DelayedTableBucketKey(tb))))
+                    .isFalse();
+
+            timers.advance(200);
+            assertThat(response).isNotDone();
+            assertThat(timers.manager.numDelayed()).isEqualTo(1);
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+
+            replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+            assertThat(timers.manager.checkAndComplete(new DelayedTableBucketKey(tb))).isZero();
+            assertThat(response).isNotDone();
+            assertThat(timers.manager.numDelayed()).isEqualTo(1);
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+
+            timers.advance(4);
+            assertThat(response).isNotDone();
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(records.sizeInBytes());
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+        }
+    }
+
+    @Test
+    void testTrickleWritesDoNotResetLingerDeadline() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 5);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 500, 5, timers, response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(tb)));
+
+            timers.advance(10);
+            appendAndWake(tb, records, timers);
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+            timers.advance(2);
+            appendAndWake(tb, records, timers);
+            timers.advance(2);
+            appendAndWake(tb, records, timers);
+            assertThat(response).isNotDone();
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo((long) records.sizeInBytes() * 3);
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+        }
+    }
+
+    @Test
+    void testAccumulatedBytesReachingMinBytesCompletesBeforeLingerExpires() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 6);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords initial = repeatedData(1);
+        MemoryLogRecords added = repeatedDataAtLeast(16384);
+        replicaManager.getReplicaOrException(tb).appendRecordsToLeader(initial, 1);
+        long followerExpiresBefore = followerExpires();
+        AtomicInteger callbackCount = new AtomicInteger();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb,
+                            2,
+                            16384,
+                            500,
+                            5,
+                            timers,
+                            results -> {
+                                callbackCount.incrementAndGet();
+                                response.complete(results);
+                            });
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(tb)));
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+
+            timers.advance(2);
+            assertThat(appendAndWake(tb, added, timers)).isEqualTo(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(initial.sizeInBytes() + added.sizeInBytes());
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+
+            timers.advance(10);
+            assertThat(callbackCount).hasValue(1);
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+        }
+    }
+
+    @Test
+    void testRemainingMaxWaitCapsLingerDeadline() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 7);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+        long followerExpiresBefore = followerExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 500, 20, timers, response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(tb)));
+            timers.advance(490);
+
+            replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+            assertThat(timers.manager.checkAndComplete(new DelayedTableBucketKey(tb))).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+
+            timers.advance(9);
+            assertThat(response).isNotDone();
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(records.sizeInBytes());
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore + 1);
+        }
+    }
+
+    @Test
+    void testZeroLingerMsCompletesImmediatelyOnFirstBytes() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 8);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+        long followerExpiresBefore = followerExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 500, 0, timers, response::complete);
+            assertThat(
+                            timers.manager.tryCompleteElseWatch(
+                                    op, Collections.singletonList(new DelayedTableBucketKey(tb))))
+                    .isFalse();
+            timers.advance(50);
+            assertThat(response).isNotDone();
+
+            replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+            assertThat(timers.manager.checkAndComplete(new DelayedTableBucketKey(tb)))
+                    .isEqualTo(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(records.sizeInBytes());
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+        }
+
+        TableBucket initialDataBucket = new TableBucket(DATA1_TABLE_ID, 9);
+        makeFollowerLogLeader(initialDataBucket, 2);
+        replicaManager.getReplicaOrException(initialDataBucket).appendRecordsToLeader(records, 1);
+        int delayedBefore = replicaManager.getDelayedFetchLogManager().numDelayed();
+        CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> immediate =
+                new CompletableFuture<>();
+        FetchParams immediateParams =
+                new FetchParamsBuilder(2, 1024 * 1024)
+                        .withMinFetchBytes(16384)
+                        .withMaxWaitMs(500)
+                        .withLingerMs(0)
+                        .build();
+        replicaManager.fetchLogRecords(
+                immediateParams,
+                Collections.singletonMap(
+                        initialDataBucket,
+                        new FetchReqInfo(initialDataBucket.getTableId(), 0L, Integer.MAX_VALUE)),
+                null,
+                immediate::complete);
+        assertThat(immediate).isDone();
+        assertThat(immediate.get().get(initialDataBucket).recordsOrEmpty().sizeInBytes())
+                .isEqualTo(records.sizeInBytes());
+        assertThat(replicaManager.getDelayedFetchLogManager().numDelayed()).isEqualTo(delayedBefore);
+    }
+
+    @Test
+    void testLingerGreaterThanOrEqualMaxWaitClampedToMaxWait() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 10);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+        replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+        long followerExpiresBefore = followerExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createLingeringDelayedFetchLog(
+                            tb, 2, 16384, 50, 200, timers, response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(tb)));
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+
+            timers.advance(49);
+            assertThat(response).isNotDone();
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(records.sizeInBytes());
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore + 1);
+        }
+    }
+
+    @Test
+    void testClientFetchIsolationIgnoresFollowerLinger() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 11);
+        makeLogTableAsLeader(tb.getBucket());
+        MemoryLogRecords records = genMemoryLogRecordsByObject(DATA1);
+        long followerExpiresBefore = followerExpires();
+        long clientExpiresBefore = clientExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            FetchParams params =
+                    new FetchParamsBuilder(-1, 1024 * 1024)
+                            .withMinFetchBytes(16384)
+                            .withMaxWaitMs(500)
+                            .build();
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createDelayedFetchLog(
+                            params,
+                            Collections.singletonMap(tb, localEmptyStatus(tb, Integer.MAX_VALUE)),
+                            FetchParams.DEFAULT_LINGER_MS,
+                            timers,
+                            response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(tb)));
+            timers.advance(10);
+            replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+            assertThat(timers.manager.checkAndComplete(new DelayedTableBucketKey(tb))).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+
+            timers.advance(5);
+            assertThat(response).isNotDone();
+            timers.advance(85);
+            assertThat(response).isNotDone();
+            timers.advance(399);
+            assertThat(response).isNotDone();
+            assertThat(clientExpires()).isEqualTo(clientExpiresBefore);
+            timers.advance(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(tb).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(records.sizeInBytes());
+            assertThat(clientExpires()).isEqualTo(clientExpiresBefore + 1);
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+        }
+    }
+
+    @Test
+    void testMultiBucketRefetchPreservesFullMaxBytesAndMinOneMessage() throws Exception {
+        TableBucket b0 = new TableBucket(DATA1_TABLE_ID, 12);
+        TableBucket b1 = new TableBucket(DATA1_TABLE_ID, 13);
+        TableBucket b2 = new TableBucket(DATA1_TABLE_ID, 14);
+        for (TableBucket tb : Arrays.asList(b0, b1, b2)) {
+            makeFollowerLogLeader(tb, 2);
+        }
+        MemoryLogRecords initialB0 = repeatedData(1);
+        MemoryLogRecords addB0 =
+                repeatedDataBetween(3 * 1024 - initialB0.sizeInBytes(), 4096 - initialB0.sizeInBytes());
+        MemoryLogRecords addB1 = repeatedDataBetween(3 * 1024, 4096);
+        replicaManager.getReplicaOrException(b0).appendRecordsToLeader(initialB0, 1);
+        FetchParams params =
+                new FetchParamsBuilder(2, 8 * 1024)
+                        .withMinFetchBytes(6 * 1024)
+                        .withMaxWaitMs(500)
+                        .withLingerMs(5)
+                        .build();
+        Map<TableBucket, FetchReqInfo> fetches = new LinkedHashMap<>();
+        for (TableBucket tb : Arrays.asList(b0, b1, b2)) {
+            fetches.put(tb, new FetchReqInfo(tb.getTableId(), 0L, 4 * 1024));
+        }
+        Map<TableBucket, LogReadResult> initialRead =
+                replicaManager.readFromLog(params, fetches, null);
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            Map<TableBucket, FetchBucketStatus> statuses = new LinkedHashMap<>();
+            for (Map.Entry<TableBucket, LogReadResult> entry : initialRead.entrySet()) {
+                statuses.put(
+                        entry.getKey(),
+                        new FetchBucketStatus(
+                                fetches.get(entry.getKey()),
+                                entry.getValue().getLogOffsetMetadata(),
+                                entry.getValue().getFetchLogResultForBucket()));
+            }
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createDelayedFetchLog(params, statuses, 5, timers, response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op,
+                    statuses.keySet().stream()
+                            .map(DelayedTableBucketKey::new)
+                            .collect(java.util.stream.Collectors.toList()));
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+
+            timers.advance(1);
+            replicaManager.getReplicaOrException(b0).appendRecordsToLeader(addB0, 1);
+            replicaManager.getReplicaOrException(b1).appendRecordsToLeader(addB1, 1);
+            timers.manager.checkAndComplete(new DelayedTableBucketKey(b0));
+            assertThat(response).isNotDone();
+            timers.manager.checkAndComplete(new DelayedTableBucketKey(b1));
+            assertThat(response).isDone();
+            assertThat(response.get().get(b0).succeeded()).isTrue();
+            assertThat(response.get().get(b1).succeeded()).isTrue();
+            assertThat(response.get().get(b0).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(initialB0.sizeInBytes() + addB0.sizeInBytes());
+            assertThat(response.get().get(b1).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(addB1.sizeInBytes());
+        }
+
+        TableBucket oversized = new TableBucket(DATA1_TABLE_ID, 15);
+        makeFollowerLogLeader(oversized, 2);
+        MemoryLogRecords bigBatch = repeatedDataAtLeast(1024);
+        assertThat(bigBatch.sizeInBytes()).isGreaterThan(256);
+        replicaManager.getReplicaOrException(oversized).appendRecordsToLeader(bigBatch, 1);
+        FetchParams oversizedParams =
+                new FetchParamsBuilder(2, 8 * 1024)
+                        .withMinFetchBytes(16384)
+                        .withMaxWaitMs(500)
+                        .withLingerMs(5)
+                        .build();
+        Map<TableBucket, FetchReqInfo> oversizedFetches =
+                Collections.singletonMap(
+                        oversized, new FetchReqInfo(oversized.getTableId(), 0L, 256));
+        Map<TableBucket, LogReadResult> oversizedRead =
+                replicaManager.readFromLog(oversizedParams, oversizedFetches, null);
+        assertThat(oversizedRead.get(oversized).getFetchLogResultForBucket().succeeded())
+                .isTrue();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createDelayedFetchLog(
+                            oversizedParams,
+                            Collections.singletonMap(
+                                    oversized,
+                                    new FetchBucketStatus(
+                                            oversizedFetches.get(oversized),
+                                            oversizedRead.get(oversized).getLogOffsetMetadata(),
+                                            oversizedRead
+                                                    .get(oversized)
+                                                    .getFetchLogResultForBucket())),
+                            5,
+                            timers,
+                            response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(oversized)));
+            timers.advance(5);
+            assertThat(response).isDone();
+            FetchLogResultForBucket result = response.get().get(oversized);
+            assertThat(result.succeeded()).isTrue();
+            assertThat(result.recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(bigBatch.sizeInBytes());
+        }
+    }
+
+    @Test
+    void testMetricsSingleCountOnDelayedPartialFetch() throws Exception {
+        TableBucket tb = new TableBucket(DATA1_TABLE_ID, 16);
+        makeFollowerLogLeader(tb, 2);
+        MemoryLogRecords initial = repeatedData(4);
+        MemoryLogRecords added = repeatedData(7);
+        replicaManager.getReplicaOrException(tb).appendRecordsToLeader(initial, 1);
+        Replica replica = replicaManager.getReplicaOrException(tb);
+        long requestsBefore = replica.tableMetrics().totalFetchLogRequests().getCount();
+        long bytesOutBefore =
+                replicaManager.getServerMetricGroup().replicationBytesOut().getCount();
+        FetchParams params =
+                new FetchParamsBuilder(2, 1024 * 1024)
+                        .withMinFetchBytes(16384)
+                        .withMaxWaitMs(500)
+                        .withLingerMs(5)
+                        .build();
+        FetchReqInfo reqInfo = new FetchReqInfo(tb.getTableId(), 0L, Integer.MAX_VALUE);
+        Map<TableBucket, LogReadResult> initialRead =
+                replicaManager.readFromLog(params, Collections.singletonMap(tb, reqInfo), null);
+        assertThat(replica.tableMetrics().totalFetchLogRequests().getCount())
+                .isEqualTo(requestsBefore + 1);
+        assertThat(replicaManager.getServerMetricGroup().replicationBytesOut().getCount())
+                .isEqualTo(bytesOutBefore);
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createDelayedFetchLog(
+                            params,
+                            Collections.singletonMap(
+                                    tb,
+                                    new FetchBucketStatus(
+                                            reqInfo,
+                                            initialRead.get(tb).getLogOffsetMetadata(),
+                                            initialRead.get(tb).getFetchLogResultForBucket())),
+                            5,
+                            timers,
+                            response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op, Collections.singletonList(new DelayedTableBucketKey(tb)));
+            timers.advance(2);
+            replicaManager.getReplicaOrException(tb).appendRecordsToLeader(added, 1);
+            timers.manager.checkAndComplete(new DelayedTableBucketKey(tb));
+            timers.advance(3);
+            assertThat(response).isDone();
+            int returnedBytes = response.get().get(tb).recordsOrEmpty().sizeInBytes();
+            assertThat(returnedBytes).isEqualTo(initial.sizeInBytes() + added.sizeInBytes());
+            assertThat(replica.tableMetrics().totalFetchLogRequests().getCount())
+                    .isEqualTo(requestsBefore + 1);
+            assertThat(replicaManager.getServerMetricGroup().replicationBytesOut().getCount())
+                    .isEqualTo(bytesOutBefore + returnedBytes);
+        }
+    }
+
+    @Test
+    void testKeyAwareWakeupAcrossManyBucketsAndCaseCImmediateBypass() throws Exception {
+        List<TableBucket> buckets = new ArrayList<>();
+        for (int i = 0; i < 16; i++) {
+            TableBucket tb = new TableBucket(DATA1_TABLE_ID, 100 + i);
+            makeFollowerLogLeader(tb, 2);
+            buckets.add(tb);
+        }
+        MemoryLogRecords partial = repeatedData(2);
+        MemoryLogRecords enough = repeatedDataAtLeast(16384);
+        long followerExpiresBefore = followerExpires();
+
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            FetchParams params =
+                    new FetchParamsBuilder(2, 1024 * 1024)
+                            .withMinFetchBytes(16384)
+                            .withMaxWaitMs(500)
+                            .withLingerMs(5)
+                            .build();
+            Map<TableBucket, FetchBucketStatus> statuses = new LinkedHashMap<>();
+            for (TableBucket tb : buckets) {
+                statuses.put(tb, localEmptyStatus(tb, Integer.MAX_VALUE));
+            }
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createDelayedFetchLog(params, statuses, 5, timers, response::complete);
+            timers.manager.tryCompleteElseWatch(
+                    op,
+                    buckets.stream()
+                            .map(DelayedTableBucketKey::new)
+                            .collect(java.util.stream.Collectors.toList()));
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+
+            TableBucket first = buckets.get(0);
+            replicaManager.getReplicaOrException(first).appendRecordsToLeader(partial, 1);
+            assertThat(timers.manager.checkAndComplete(new DelayedTableBucketKey(first)))
+                    .isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isEqualTo(1);
+
+            // Keyed wakeup for an unwatched bucket is a no-op.
+            TableBucket unwatched = new TableBucket(DATA1_TABLE_ID, 999);
+            assertThat(op.tryComplete(new DelayedTableBucketKey(unwatched))).isFalse();
+            assertThat(response).isNotDone();
+
+            TableBucket second = buckets.get(1);
+            replicaManager.getReplicaOrException(second).appendRecordsToLeader(enough, 1);
+            assertThat(timers.manager.checkAndComplete(new DelayedTableBucketKey(second)))
+                    .isEqualTo(1);
+            assertThat(response).isDone();
+            assertThat(response.get().get(first).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(partial.sizeInBytes());
+            assertThat(response.get().get(second).recordsOrEmpty().sizeInBytes())
+                    .isEqualTo(enough.sizeInBytes());
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+            assertThat(followerExpires()).isEqualTo(followerExpiresBefore);
+        }
+
+        TableBucket unknown = new TableBucket(DATA1_TABLE_ID, 998);
+        try (ManualFetchTimers timers = new ManualFetchTimers()) {
+            FetchParams params =
+                    new FetchParamsBuilder(2, 1024 * 1024)
+                            .withMinFetchBytes(16384)
+                            .withMaxWaitMs(500)
+                            .withLingerMs(5)
+                            .build();
+            CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> response =
+                    new CompletableFuture<>();
+            DelayedFetchLog op =
+                    createDelayedFetchLog(
+                            params,
+                            Collections.singletonMap(
+                                    unknown, localEmptyStatus(unknown, Integer.MAX_VALUE)),
+                            5,
+                            timers,
+                            response::complete);
+            assertThat(
+                            timers.manager.tryCompleteElseWatch(
+                                    op,
+                                    Collections.singletonList(
+                                            new DelayedTableBucketKey(unknown))))
+                    .isTrue();
+            assertThat(response).isDone();
+            assertThat(timers.manager.numDelayed()).isZero();
+            assertThat(timers.lingerTimer.numPendingTasks()).isZero();
+        }
+    }
 
     @Test
     void testRefetchRespectsBucketOrderWithSmallBudget() throws Exception {
@@ -432,6 +1052,147 @@ public class DelayedFetchLogTest extends ReplicaTestBase {
                     assertThat(resultForBucket.getHighWatermark()).isEqualTo(0L);
                     assertThat(resultForBucket.recordsOrEmpty()).isEqualTo(MemoryLogRecords.EMPTY);
                 });
+    }
+
+    private void makeFollowerLogLeader(TableBucket tb, int followerId) {
+        List<Integer> replicas = Arrays.asList(TABLET_SERVER_ID, followerId);
+        makeLogTableAsLeader(tb, replicas, replicas, false);
+    }
+
+    private long followerExpires() {
+        return TestingMetricGroups.TABLET_SERVER_METRICS
+                .delayedFetchFromFollowerExpireCount()
+                .getCount();
+    }
+
+    private long clientExpires() {
+        return TestingMetricGroups.TABLET_SERVER_METRICS
+                .delayedFetchFromClientExpireCount()
+                .getCount();
+    }
+
+    private static FetchBucketStatus localEmptyStatus(TableBucket tb, int maxBytes) {
+        return new FetchBucketStatus(
+                new FetchReqInfo(tb.getTableId(), 0L, maxBytes),
+                new LogOffsetMetadata(0L, 0L, 0),
+                FetchLogResultForBucket.records(tb, MemoryLogRecords.EMPTY, 0L, -1L, -1L));
+    }
+
+    private DelayedFetchLog createDelayedFetchLog(
+            FetchParams params,
+            Map<TableBucket, FetchBucketStatus> statuses,
+            long lingerMs,
+            ManualFetchTimers timers,
+            Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
+        return new DelayedFetchLog(
+                params,
+                replicaManager,
+                statuses,
+                responseCallback,
+                TestingMetricGroups.TABLET_SERVER_METRICS,
+                null,
+                lingerMs,
+                timers.lingerTimer);
+    }
+
+    private int appendAndWake(
+            TableBucket tb, MemoryLogRecords records, ManualFetchTimers timers)
+            throws Exception {
+        replicaManager.getReplicaOrException(tb).appendRecordsToLeader(records, 1);
+        return timers.manager.checkAndComplete(new DelayedTableBucketKey(tb));
+    }
+
+    private static MemoryLogRecords repeatedData(int copies) throws Exception {
+        List<Object[]> rows = new ArrayList<>();
+        for (int i = 0; i < copies; i++) {
+            rows.addAll(DATA1);
+        }
+        return genMemoryLogRecordsByObject(rows);
+    }
+
+    private static MemoryLogRecords repeatedDataBetween(int minBytes, int maxBytes)
+            throws Exception {
+        MemoryLogRecords best = null;
+        for (int copies = 1; ; copies++) {
+            MemoryLogRecords records = repeatedData(copies);
+            if (records.sizeInBytes() > maxBytes) {
+                return best;
+            }
+            if (records.sizeInBytes() >= minBytes) {
+                return records;
+            }
+            best = records;
+        }
+    }
+
+    private static MemoryLogRecords repeatedDataAtLeast(int minBytes) throws Exception {
+        int copies = 1;
+        while (true) {
+            MemoryLogRecords records = repeatedData(copies);
+            if (records.sizeInBytes() >= minBytes) {
+                return records;
+            }
+            copies *= 2;
+        }
+    }
+
+    private DelayedFetchLog createLingeringDelayedFetchLog(
+            TableBucket tb,
+            int replicaId,
+            int minFetchBytes,
+            long maxWaitMs,
+            long lingerMs,
+            ManualFetchTimers timers,
+            Consumer<Map<TableBucket, FetchLogResultForBucket>> responseCallback) {
+        FetchParams params =
+                new FetchParamsBuilder(replicaId, 1024 * 1024)
+                        .withMinFetchBytes(minFetchBytes)
+                        .withMaxWaitMs(maxWaitMs)
+                        .withLingerMs(lingerMs)
+                        .build();
+        FetchBucketStatus status =
+                new FetchBucketStatus(
+                        new FetchReqInfo(tb.getTableId(), 0L, Integer.MAX_VALUE),
+                        new LogOffsetMetadata(0L, 0L, 0),
+                        FetchLogResultForBucket.records(
+                                tb, MemoryLogRecords.EMPTY, 0L, -1L, -1L));
+        return new DelayedFetchLog(
+                params,
+                replicaManager,
+                Collections.singletonMap(tb, status),
+                responseCallback,
+                TestingMetricGroups.TABLET_SERVER_METRICS,
+                null,
+                lingerMs,
+                timers.lingerTimer);
+    }
+
+    private static final class ManualFetchTimers implements AutoCloseable {
+        private final ManualClock clock = new ManualClock(1_000_000L);
+        private final DefaultTimer maxWaitTimer =
+                new DefaultTimer("test-max-wait", 1, 20, clock, Runnable::run);
+        private final DefaultTimer lingerUnderlying =
+                new DefaultTimer("test-linger", 1, 20, clock, Runnable::run);
+        private final DelayedFetchLingerTimer lingerTimer =
+                new DelayedFetchLingerTimer(lingerUnderlying, clock, false);
+        private final DelayedOperationManager<DelayedFetchLog> manager =
+                new DelayedOperationManager<>("test-fetch", 0, 1000, maxWaitTimer, false);
+
+        private void advance(long millis) throws InterruptedException {
+            for (long i = 0; i < millis; i++) {
+                clock.advanceTime(1, TimeUnit.MILLISECONDS);
+                maxWaitTimer.advanceClock(0);
+                lingerUnderlying.advanceClock(0);
+            }
+        }
+
+        @Override
+        public void close() {
+            manager.shutdown();
+            lingerTimer.shutdown();
+            maxWaitTimer.shutdown();
+            lingerUnderlying.shutdown();
+        }
     }
 
     private CompletableFuture<Map<TableBucket, FetchLogResultForBucket>> fetchLog(

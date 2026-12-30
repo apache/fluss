@@ -123,6 +123,9 @@ public class TabletServer extends ServerBase {
     private RpcServer rpcServer;
 
     @GuardedBy("lock")
+    private RequestsMetrics requestsMetrics;
+
+    @GuardedBy("lock")
     private RpcClient rpcClient;
 
     @GuardedBy("lock")
@@ -330,7 +333,7 @@ public class TabletServer extends ServerBase {
                             interListenerName,
                             ConsumerOffsetTableConfig.from(conf));
 
-            RequestsMetrics requestsMetrics =
+            requestsMetrics =
                     RequestsMetrics.createTabletServerRequestMetrics(tabletServerMetricGroup);
             this.rpcServer =
                     RpcServer.create(
@@ -704,5 +707,10 @@ public class TabletServer extends ServerBase {
     @VisibleForTesting
     public RpcServer getRpcServer() {
         return rpcServer;
+    }
+
+    @VisibleForTesting
+    public RequestsMetrics getRequestsMetrics() {
+        return requestsMetrics;
     }
 }

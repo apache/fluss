@@ -17,6 +17,7 @@
 
 package org.apache.fluss.server.utils.timer;
 
+import org.apache.fluss.annotation.VisibleForTesting;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
@@ -24,6 +25,7 @@ import org.apache.fluss.utils.concurrent.ExecutorThreadFactory;
 import javax.annotation.concurrent.ThreadSafe;
 
 import java.util.concurrent.DelayQueue;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -44,7 +46,8 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inReadLock;
  */
 @ThreadSafe
 public class DefaultTimer implements Timer {
-    private final ExecutorService taskExecutor;
+    private final Executor taskExecutor;
+    private final boolean shutdownExecutor;
     private final DelayQueue<TimerTaskList> delayQueue;
     private final AtomicInteger taskCounter;
     private final TimingWheel timingWheel;
@@ -52,8 +55,37 @@ public class DefaultTimer implements Timer {
     private final Clock clock;
 
     public DefaultTimer(String executorName, long tickMs, int wheelSize, Clock clock) {
-        this.taskExecutor =
-                Executors.newFixedThreadPool(1, new ExecutorThreadFactory(executorName));
+        this(
+                tickMs,
+                wheelSize,
+                clock,
+                Executors.newFixedThreadPool(1, new ExecutorThreadFactory(executorName)),
+                true);
+    }
+
+    @VisibleForTesting
+    public DefaultTimer(
+            String executorName,
+            long tickMs,
+            int wheelSize,
+            Clock clock,
+            Executor taskExecutor) {
+        this(
+                tickMs,
+                wheelSize,
+                clock,
+                taskExecutor,
+                taskExecutor instanceof ExecutorService);
+    }
+
+    private DefaultTimer(
+            long tickMs,
+            int wheelSize,
+            Clock clock,
+            Executor taskExecutor,
+            boolean shutdownExecutor) {
+        this.taskExecutor = taskExecutor;
+        this.shutdownExecutor = shutdownExecutor;
         this.delayQueue = new DelayQueue<>();
         this.taskCounter = new AtomicInteger(0);
         this.clock = clock;
@@ -115,14 +147,20 @@ public class DefaultTimer implements Timer {
 
     @Override
     public void shutdown() {
-        taskExecutor.shutdown();
+        if (shutdownExecutor) {
+            ((ExecutorService) taskExecutor).shutdown();
+        }
+    }
+
+    public Clock clock() {
+        return clock;
     }
 
     private void addTimerTaskEntry(TimerTaskEntry timerTaskEntry) {
         if (!timingWheel.add(timerTaskEntry)) {
             // Already expired or cancelled.
             if (!timerTaskEntry.isCancelled()) {
-                taskExecutor.submit(timerTaskEntry.getTimerTask());
+                taskExecutor.execute(timerTaskEntry.getTimerTask());
             }
         }
     }

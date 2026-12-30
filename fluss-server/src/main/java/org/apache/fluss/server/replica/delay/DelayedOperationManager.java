@@ -27,6 +27,8 @@ import org.apache.fluss.utils.concurrent.ShutdownableThread;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Iterator;
@@ -64,11 +66,21 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
     private final List<WatcherList> watcherLists;
     // the number of estimated total operations in the manager.
     private final AtomicInteger estimatedTotalOperations = new AtomicInteger(0);
-    private final ExpiredOperationReaper expirationReaper;
+    @Nullable private final ExpiredOperationReaper expirationReaper;
 
     public DelayedOperationManager(String managerName, int serverId, int purgeInterval) {
+        this(managerName, serverId, purgeInterval, new DefaultTimer(managerName), true);
+    }
+
+    @VisibleForTesting
+    public DelayedOperationManager(
+            String managerName,
+            int serverId,
+            int purgeInterval,
+            Timer timeoutTimer,
+            boolean startExpirationReaper) {
         this.managerName = managerName;
-        this.timeoutTimer = new DefaultTimer(managerName);
+        this.timeoutTimer = timeoutTimer;
         this.serverId = serverId;
         this.purgeInterval = purgeInterval;
         this.watcherLists = new ArrayList<>(DEFAULT_SHARDS);
@@ -76,8 +88,12 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
             watcherLists.add(new WatcherList());
         }
 
-        this.expirationReaper = new ExpiredOperationReaper();
-        expirationReaper.start();
+        if (startExpirationReaper) {
+            this.expirationReaper = new ExpiredOperationReaper();
+            expirationReaper.start();
+        } else {
+            this.expirationReaper = null;
+        }
     }
 
     /**
@@ -240,18 +256,21 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
     /** Stops the expiration reaper and timer. */
     public void shutdown() {
         closed = true;
-        expirationReaper.initiateShutdown();
-        // improve shutdown time by waking up any ShutdownableThread(s) blocked on poll by
-        // sending a no-op.
-        timeoutTimer.add(
-                new TimerTask(0) {
-                    @Override
-                    public void run() {}
-                });
-        try {
-            expirationReaper.awaitShutdown();
-        } catch (InterruptedException e) {
-            throw new FlussRuntimeException("Error while shutdown delayed operation manager", e);
+        if (expirationReaper != null) {
+            expirationReaper.initiateShutdown();
+            // improve shutdown time by waking up any ShutdownableThread(s) blocked on poll by
+            // sending a no-op.
+            timeoutTimer.add(
+                    new TimerTask(0) {
+                        @Override
+                        public void run() {}
+                    });
+            try {
+                expirationReaper.awaitShutdown();
+            } catch (InterruptedException e) {
+                throw new FlussRuntimeException(
+                        "Error while shutdown delayed operation manager", e);
+            }
         }
 
         timeoutTimer.shutdown();
@@ -311,7 +330,7 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
                 T curr = iter.next();
                 if (curr.isCompleted()) {
                     iter.remove();
-                } else if (curr.safeTryComplete()) {
+                } else if (curr.safeTryComplete(key)) {
                     iter.remove();
                     completed++;
                 }

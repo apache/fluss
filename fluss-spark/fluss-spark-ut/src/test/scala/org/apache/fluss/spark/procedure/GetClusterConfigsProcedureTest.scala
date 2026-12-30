@@ -206,9 +206,12 @@ class GetClusterConfigsProcedureTest extends FlussSparkTestBase {
   }
 
   test("get_cluster_configs: subsecond duration default keeps millisecond precision") {
-    val formatted =
-      GetClusterConfigsProcedure.formatDefaultValue(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME)
-    assert(formatted == "500 ms")
+    assert(
+      GetClusterConfigsProcedure.formatDefaultValue(
+        ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME) == "500 ms")
+    assert(
+      GetClusterConfigsProcedure.formatDefaultValue(
+        ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME) == "5 ms")
   }
 
   test("get_cluster_configs: list and map defaults use configuration string format") {

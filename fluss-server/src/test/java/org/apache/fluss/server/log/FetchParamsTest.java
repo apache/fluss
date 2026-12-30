@@ -29,6 +29,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Collections;
 
 import static org.apache.fluss.compression.ArrowCompressionInfo.DEFAULT_COMPRESSION;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 
 /** Tests for {@link org.apache.fluss.server.log.FetchParams}. */
@@ -118,5 +119,43 @@ class FetchParamsTest {
     void testBuilderWithoutFilterInfo() {
         FetchParams fetchParams = new FetchParamsBuilder(-1, 100).build();
         assertThat(fetchParams.getFilterInfo(1L)).isNull();
+    }
+
+    @Test
+    void testResetForNewReadPassRestoresReadState() {
+        ProjectionPushdownCache projectionCache = new ProjectionPushdownCache();
+        FetchParams fetchParams = new FetchParamsBuilder(1, 8 * 1024).withLingerMs(5).build();
+        assertThat(fetchParams.requestMaxFetchBytes()).isEqualTo(8 * 1024);
+        assertThat(fetchParams.lingerMs()).isEqualTo(5L);
+
+        fetchParams.setCurrentFetch(
+                2L,
+                30L,
+                512,
+                new TestingSchemaGetter(new SchemaInfo(TestData.DATA2_SCHEMA, (short) 1)),
+                DEFAULT_COMPRESSION,
+                new int[] {0, 2},
+                projectionCache,
+                Collections.emptyMap());
+        fetchParams.markReadOneMessage();
+        assertThat(fetchParams.maxFetchBytes()).isEqualTo(512);
+        assertThat(fetchParams.minOneMessage()).isFalse();
+        assertThat(fetchParams.projection()).isNotNull();
+
+        fetchParams.resetForNewReadPass();
+        assertThat(fetchParams.maxFetchBytes()).isEqualTo(8 * 1024);
+        assertThat(fetchParams.minOneMessage()).isTrue();
+        assertThat(fetchParams.fetchOffset()).isEqualTo(-1L);
+        assertThat(fetchParams.projection()).isNull();
+        assertThat(fetchParams.requestMaxFetchBytes()).isEqualTo(8 * 1024);
+    }
+
+    @Test
+    void testLingerMsBuilder() {
+        assertThat(new FetchParamsBuilder(1, 100).build().lingerMs())
+                .isEqualTo(FetchParams.DEFAULT_LINGER_MS);
+        assertThat(new FetchParamsBuilder(1, 100).withLingerMs(0).build().lingerMs()).isZero();
+        assertThatThrownBy(() -> new FetchParamsBuilder(1, 100).withLingerMs(-2))
+                .isInstanceOf(IllegalArgumentException.class);
     }
 }

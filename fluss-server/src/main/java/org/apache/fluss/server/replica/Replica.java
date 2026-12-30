@@ -841,6 +841,25 @@ public final class Replica {
                 });
     }
 
+    /**
+     * Returns the end offset metadata visible to {@code params} without materializing a full {@link
+     * LogOffsetSnapshot}. For {@link FetchIsolation#LOG_END} this avoids reading the high watermark
+     * and any KV index lookup.
+     */
+    public LogOffsetMetadata fetchEndOffsetMetadata(FetchParams params) throws IOException {
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    LogTablet logTablet = localLogOrThrow(params.fetchOnlyLeader());
+                    if (params.isolation() == FetchIsolation.LOG_END) {
+                        return logTablet.getLocalEndOffsetMetadata();
+                    }
+                    return logTablet.fetchOffsetSnapshot(
+                                    fetchVisibleEndOffset(params, logTablet.getHighWatermark()))
+                            .highWatermark;
+                });
+    }
+
     // -------------------------------------------------------------------------------------------
 
     private void onBecomeNewLeader(

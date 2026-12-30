@@ -271,6 +271,32 @@ class FlussConfigUtilsTest {
     }
 
     @Test
+    void testValidateReplicaFetchConfigs() {
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.REMOTE_DATA_DIR, "s3://bucket/path");
+
+        conf.set(ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME, Duration.ofMillis(-1));
+        assertThatThrownBy(() -> validateCoordinatorConfigs(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME.key())
+                .hasMessageContaining("must be greater than or equal 0 ms");
+
+        conf.set(ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME, Duration.ZERO);
+        conf.set(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES, MemorySize.parse("2gb"));
+        assertThatThrownBy(() -> validateCoordinatorConfigs(conf))
+                .isInstanceOf(IllegalConfigurationException.class)
+                .hasMessageContaining(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES.key())
+                .hasMessageContaining("less than or equal");
+
+        conf.set(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES, MemorySize.parse("16kb"));
+        validateCoordinatorConfigs(conf);
+        assertThat(ConfigOptions.LOG_REPLICA_FETCH_MIN_BYTES.defaultValue())
+                .isEqualTo(MemorySize.parse("16kb"));
+        assertThat(ConfigOptions.LOG_REPLICA_FETCH_LINGER_TIME.defaultValue())
+                .isEqualTo(Duration.ofMillis(5));
+    }
+
+    @Test
     void testValidateClientConfigs() {
         // valid defaults should pass
         Configuration validConf = new Configuration();
