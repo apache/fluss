@@ -713,6 +713,21 @@ The server reports these metrics for each listener in `security.ssl.enabled.list
   </tbody>
 </table>
 
+#### Consumer groups
+
+The `tabletserver.consumerGroups` scope aggregates managed groups across all local leaders of `sys.consumer_offsets`.
+
+| Metric | Type | Description |
+| --- | --- | --- |
+| consumerGroupCountEmpty | Gauge | Loaded groups with no members. |
+| consumerGroupCountAssigning | Gauge | Groups computing a new target assignment. |
+| consumerGroupCountReconciling | Gauge | Groups with members still converging on the target assignment. |
+| consumerGroupCountStable | Gauge | Groups whose members have reached the target assignment epoch. |
+| consumerGroupMemberCount | Gauge | Members in all locally owned groups. |
+| groupEpochTransitionsPerSecond | Meter | Group epoch changes per second. |
+| assignmentComputeLatencyMs | Histogram | Time to compute a target assignment, in milliseconds. |
+| groupLoadTimeMs | Histogram | Time to load the managed groups of one offsets bucket, in milliseconds. |
+
 ### Request
 
 <table class="table table-bordered">

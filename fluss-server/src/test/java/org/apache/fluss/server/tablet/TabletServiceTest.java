@@ -36,10 +36,13 @@ import org.apache.fluss.row.encode.ValueDecoder;
 import org.apache.fluss.rpc.entity.LookupResultForBucket;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
+import org.apache.fluss.rpc.messages.DeleteConsumerGroupsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.GetConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ListConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetRequest;
 import org.apache.fluss.rpc.messages.NotifyLakeTableOffsetResponse;
 import org.apache.fluss.rpc.messages.PbCommitConsumerOffsetsResponseBucket;
@@ -57,6 +60,7 @@ import org.apache.fluss.server.metadata.SystemTables;
 import org.apache.fluss.server.metadata.TableMetadata;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.replica.ReplicaTestBase;
+import org.apache.fluss.server.tablet.consumer.group.ConsumerGroupCoordinator;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetSchema;
 import org.apache.fluss.server.tablet.consumer.group.ConsumerOffsetTableConfig;
 import org.apache.fluss.server.zk.data.TableRegistration;
@@ -81,6 +85,7 @@ import java.util.concurrent.TimeUnit;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getNotifyLakeTableOffset;
+import static org.apache.fluss.server.zk.data.LeaderAndIsr.INITIAL_LEADER_EPOCH;
 import static org.apache.fluss.testutils.common.CommonTestUtils.retry;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -95,6 +100,7 @@ class TabletServiceTest extends ReplicaTestBase {
 
     private LakeCatalogDynamicLoader lakeCatalogLoader;
     private MetadataManager metadataManager;
+    private TabletService tabletService;
     private final ManuallyTriggeredScheduledExecutorService executor =
             new ManuallyTriggeredScheduledExecutorService();
 
@@ -106,6 +112,9 @@ class TabletServiceTest extends ReplicaTestBase {
 
     @AfterEach
     void closeLakeCatalogLoader() throws Exception {
+        if (tabletService != null) {
+            tabletService.shutdown();
+        }
         if (lakeCatalogLoader != null) {
             lakeCatalogLoader.close();
         }
@@ -169,32 +178,65 @@ class TabletServiceTest extends ReplicaTestBase {
         // The test clock does not advance, so the follower remains in the ISR.
         FetchParams followerFetch =
                 new FetchParamsBuilder(TABLET_SERVER_ID + 1, Integer.MAX_VALUE).build();
-        followerFetch.setCurrentFetch(
-                OFFSETS_TABLE_ID,
-                initialLogEnd,
-                Integer.MAX_VALUE,
-                null,
-                null,
-                null,
-                null,
-                Collections.emptyMap());
-        replica.fetchRecords(followerFetch);
+        catchUpFollower(replica, followerFetch);
 
         CompletableFuture<CommitConsumerOffsetsResponse> first =
                 service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 20L));
+        awaitAppend(replica, initialLogEnd);
         long firstLogEnd = replica.getLogTablet().localLogEndOffset();
         assertThat(firstLogEnd).isGreaterThan(initialLogEnd);
         assertThat(first).isNotDone();
 
         CompletableFuture<CommitConsumerOffsetsResponse> second =
                 service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 10L));
-        assertThat(executor.numQueuedRunnables()).isZero();
+        awaitAppend(replica, firstLogEnd);
         assertThat(replica.getLogTablet().localLogEndOffset())
                 .as("The second commit must append while the first is awaiting replication")
                 .isGreaterThan(firstLogEnd);
         assertThat(first).isNotDone();
         assertThat(second).isNotDone();
 
+        // The deletion's prefix scan must wait until those appends are visible in the KV store.
+        CompletableFuture<DeleteConsumerGroupsResponse> deletion =
+                service.deleteConsumerGroups(
+                        new DeleteConsumerGroupsRequest()
+                                .addAllGroups(Collections.singletonList(GROUP_ID)));
+        retry(WAIT_TIMEOUT, () -> assertThat(executor.numQueuedRunnables()).isPositive());
+        executor.triggerAll();
+        catchUpFollower(replica, followerFetch);
+        assertCommitResult(first, Errors.NONE);
+        assertCommitResult(second, Errors.NONE);
+        assertStoredOffset(GROUP_ID, 10L);
+
+        retry(
+                WAIT_TIMEOUT,
+                () -> {
+                    executor.triggerAll();
+                    catchUpFollower(replica, followerFetch);
+                    assertThat(deletion).isCompleted();
+                });
+        assertThat(deletion.join().getGroupAt(0).hasErrorCode()).isFalse();
+        assertThat(
+                        service.getConsumerOffsets(
+                                        new GetConsumerOffsetsRequest()
+                                                .setGroupId(GROUP_ID)
+                                                .setAllOffsets(true))
+                                .get(10, TimeUnit.SECONDS)
+                                .getTablesList())
+                .isEmpty();
+    }
+
+    private void awaitAppend(Replica replica, long previous) {
+        retry(
+                WAIT_TIMEOUT,
+                () -> {
+                    executor.triggerAll();
+                    assertThat(replica.getLogTablet().localLogEndOffset()).isGreaterThan(previous);
+                });
+    }
+
+    private static void catchUpFollower(Replica replica, FetchParams followerFetch)
+            throws Exception {
         followerFetch.setCurrentFetch(
                 OFFSETS_TABLE_ID,
                 replica.getLogTablet().localLogEndOffset(),
@@ -205,9 +247,6 @@ class TabletServiceTest extends ReplicaTestBase {
                 null,
                 Collections.emptyMap());
         replica.fetchRecords(followerFetch);
-        assertCommitResult(first, Errors.NONE);
-        assertCommitResult(second, Errors.NONE);
-        assertStoredOffset(GROUP_ID, 10L);
     }
 
     @Test
@@ -307,6 +346,26 @@ class TabletServiceTest extends ReplicaTestBase {
         assertCommitResult(
                 service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 0L)), Errors.NONE);
         assertStoredOffset(GROUP_ID, 0L);
+    }
+
+    @Test
+    void testVersionZeroListReturnsOnlyGroupIds() throws Exception {
+        registerOffsetsTable();
+        TabletService service = createInitializedService();
+        assertCommitResult(
+                service.commitConsumerOffsets(newCommitRequest(GROUP_ID, 10L)), Errors.NONE);
+
+        assertThat(
+                        service.listConsumerGroups(new ListConsumerGroupsRequest())
+                                .get(WAIT_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS)
+                                .getGroupsList())
+                .singleElement()
+                .satisfies(
+                        group -> {
+                            assertThat(group.getGroupId()).isEqualTo(GROUP_ID);
+                            assertThat(group.hasGroupState()).isFalse();
+                            assertThat(group.hasIsSimpleConsumerGroup()).isFalse();
+                        });
     }
 
     @Test
@@ -438,6 +497,18 @@ class TabletServiceTest extends ReplicaTestBase {
                         testCoordinatorGateway,
                         "CLIENT",
                         ConsumerOffsetTableConfig.from(conf));
+        tabletService = service;
+        // The fixture can create the leader before the service registers its listener.
+        ConsumerGroupCoordinator coordinator =
+                service.startConsumerGroups(TABLET_SERVER_ID, conf, manualClock, executor);
+        coordinator.onBecomeLeader(new TableBucket(OFFSETS_TABLE_ID, 0), INITIAL_LEADER_EPOCH);
+        retry(
+                WAIT_TIMEOUT,
+                () -> {
+                    executor.triggerAll();
+                    assertThat(coordinator.listGroups(Collections::emptyList, new int[0]))
+                            .succeedsWithin(WAIT_TIMEOUT);
+                });
         service.setCurrentSession(
                 new Session(
                         (short) 0,
@@ -485,8 +556,14 @@ class TabletServiceTest extends ReplicaTestBase {
         return request;
     }
 
-    private static void assertCommitResult(
+    private void assertCommitResult(
             CompletableFuture<CommitConsumerOffsetsResponse> response, Errors expectedError) {
+        retry(
+                WAIT_TIMEOUT,
+                () -> {
+                    executor.triggerAll();
+                    assertThat(response).isDone();
+                });
         assertThat(response)
                 .succeedsWithin(WAIT_TIMEOUT)
                 .satisfies(

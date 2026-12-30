@@ -45,6 +45,7 @@ import org.apache.fluss.exception.PartitionNotExistException;
 import org.apache.fluss.exception.RetriableException;
 import org.apache.fluss.exception.TableNotPartitionedException;
 import org.apache.fluss.metadata.BucketInfo;
+import org.apache.fluss.metadata.ConsumerGroupState;
 import org.apache.fluss.metadata.DatabaseChange;
 import org.apache.fluss.metadata.DatabaseDescriptor;
 import org.apache.fluss.metadata.DatabaseInfo;
@@ -88,6 +89,7 @@ import org.apache.fluss.rpc.messages.DeleteProducerOffsetsRequest;
 import org.apache.fluss.rpc.messages.DescribeBucketsRequest;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.DescribeClusterRequest;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
 import org.apache.fluss.rpc.messages.DropAclsRequest;
 import org.apache.fluss.rpc.messages.DropDatabaseRequest;
 import org.apache.fluss.rpc.messages.DropTableRequest;
@@ -118,9 +120,9 @@ import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
 import org.apache.fluss.rpc.messages.ListTablesRequest;
 import org.apache.fluss.rpc.messages.ListTablesResponse;
 import org.apache.fluss.rpc.messages.PbAlterConfig;
+import org.apache.fluss.rpc.messages.PbDescribedConsumerGroup;
 import org.apache.fluss.rpc.messages.PbKeyValue;
 import org.apache.fluss.rpc.messages.PbListOffsetsRespForBucket;
-import org.apache.fluss.rpc.messages.PbListedGroup;
 import org.apache.fluss.rpc.messages.PbPartitionInfo;
 import org.apache.fluss.rpc.messages.PbTableStatsRespForBucket;
 import org.apache.fluss.rpc.messages.RebalanceRequest;
@@ -147,6 +149,7 @@ import java.util.Collection;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -155,6 +158,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterDatabaseRequest;
 import static org.apache.fluss.client.utils.ClientRpcMessageUtils.makeAlterTableRequest;
@@ -884,43 +888,133 @@ public class FlussAdmin implements Admin {
                 .thenApply(ClientRpcMessageUtils::toConsumerOffsets);
     }
 
+    /** {@inheritDoc} */
     @Override
     public CompletableFuture<Collection<String>> listConsumerGroups() {
-        return getServerNodes().thenCompose(this::listConsumerGroupsOnServers);
+        return listConsumerGroups(new ListConsumerGroupsOptions())
+                .thenApply(
+                        groups ->
+                                groups.stream()
+                                        .map(ConsumerGroupListing::getGroupId)
+                                        .collect(Collectors.toSet()));
     }
 
-    private CompletableFuture<Collection<String>> listConsumerGroupsOnServers(
-            List<ServerNode> serverNodes) {
-        List<CompletableFuture<List<String>>> requests = new ArrayList<>();
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<Collection<ConsumerGroupListing>> listConsumerGroups(
+            ListConsumerGroupsOptions options) {
+        Set<ConsumerGroupState> states = checkNotNull(options).states();
+        return getServerNodes()
+                .thenCompose(servers -> listConsumerGroupsOnServers(servers, states));
+    }
+
+    private CompletableFuture<Collection<ConsumerGroupListing>> listConsumerGroupsOnServers(
+            List<ServerNode> serverNodes, Set<ConsumerGroupState> states) {
+        List<CompletableFuture<List<ConsumerGroupListing>>> requests = new ArrayList<>();
         for (ServerNode server : serverNodes) {
             if (server.serverType() != ServerType.TABLET_SERVER) {
                 continue;
             }
-            TabletServerGateway tabletServer = metadataUpdater.newTabletServerClientForNode(server);
+            ListConsumerGroupsRequest request = new ListConsumerGroupsRequest();
+            states.forEach(state -> request.addStatesFilter(state.getCode()));
             requests.add(
-                    tabletServer
-                            .listConsumerGroups(new ListConsumerGroupsRequest())
-                            .thenApply(
-                                    response -> {
-                                        List<String> groups = new ArrayList<>();
-                                        for (PbListedGroup group : response.getGroupsList()) {
-                                            groups.add(group.getGroupId());
-                                        }
-                                        return groups;
+                    tabletGateway(server)
+                            .listConsumerGroups(request)
+                            .thenApply(ClientRpcMessageUtils::toConsumerGroupListings));
+        }
+        return FutureUtils.combineAll(requests)
+                .thenApply(
+                        responses -> {
+                            Map<String, ConsumerGroupListing> groups = new HashMap<>();
+                            for (List<ConsumerGroupListing> response : responses) {
+                                for (ConsumerGroupListing group : response) {
+                                    groups.put(group.getGroupId(), group);
+                                }
+                            }
+                            return new ArrayList<>(groups.values());
+                        });
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public DescribeConsumerGroupsResult describeConsumerGroups(Collection<String> groupIds) {
+        Map<String, CompletableFuture<ConsumerGroupDescription>> results = new LinkedHashMap<>();
+        for (String id : checkNotNull(groupIds)) {
+            results.computeIfAbsent(
+                    GroupId.of(id).getGroupId(), ignored -> new CompletableFuture<>());
+        }
+        // Discovery also checks group permissions. Keep failures local to the requested ID.
+        Map<String, CompletableFuture<ServerNode>> owners = new HashMap<>();
+        for (String id : results.keySet()) {
+            owners.put(
+                    id,
+                    findGroupOwner(id)
+                            .exceptionally(
+                                    failure -> {
+                                        results.get(id).completeExceptionally(failure);
+                                        return null;
                                     }));
         }
-        if (requests.isEmpty()) {
-            return CompletableFuture.completedFuture(Collections.emptyList());
-        }
-        return CompletableFuture.allOf(requests.toArray(new CompletableFuture[0]))
-                .thenApply(
-                        ignored -> {
-                            Set<String> groups = new HashSet<>();
-                            for (CompletableFuture<List<String>> request : requests) {
-                                groups.addAll(request.join());
-                            }
-                            return groups;
+        FutureUtils.completeAll(owners.values())
+                .thenRun(
+                        () -> {
+                            Map<ServerNode, List<String>> batches = new HashMap<>();
+                            owners.forEach(
+                                    (id, discovery) -> {
+                                        ServerNode owner = discovery.join();
+                                        if (owner != null) {
+                                            batches.computeIfAbsent(
+                                                            owner, ignored -> new ArrayList<>())
+                                                    .add(id);
+                                        }
+                                    });
+                            batches.forEach((owner, ids) -> describeOnOwner(owner, ids, results));
                         });
+        return new DescribeConsumerGroupsResult(results);
+    }
+
+    private void describeOnOwner(
+            ServerNode owner,
+            List<String> ids,
+            Map<String, CompletableFuture<ConsumerGroupDescription>> results) {
+        DescribeConsumerGroupRequest request =
+                new DescribeConsumerGroupRequest().addAllGroupIds(ids);
+        CompletableFuture<Map<String, PbDescribedConsumerGroup>> response =
+                CompletableFuture.completedFuture(owner)
+                        .thenCompose(node -> tabletGateway(node).describeConsumerGroup(request))
+                        .thenApply(
+                                reply -> {
+                                    Map<String, PbDescribedConsumerGroup> groups = new HashMap<>();
+                                    for (PbDescribedConsumerGroup group : reply.getGroupsList()) {
+                                        groups.put(group.getGroupId(), group);
+                                    }
+                                    return groups;
+                                });
+        for (String id : ids) {
+            CompletableFuture<ConsumerGroupDescription> result = results.get(id);
+            response.thenApply(
+                            groups -> {
+                                PbDescribedConsumerGroup group = groups.get(id);
+                                if (group == null) {
+                                    throw new FlussRuntimeException(
+                                            "DescribeConsumerGroup response is missing group "
+                                                    + id);
+                                }
+                                ApiError error = ApiError.fromErrorMessage(group);
+                                if (error.isFailure()) {
+                                    throw error.exception();
+                                }
+                                return ClientRpcMessageUtils.toConsumerGroupDescription(group);
+                            })
+                    .whenComplete(
+                            (description, failure) -> {
+                                if (failure == null) {
+                                    result.complete(description);
+                                } else {
+                                    result.completeExceptionally(failure);
+                                }
+                            });
+        }
     }
 
     @Override
@@ -999,6 +1093,19 @@ public class FlussAdmin implements Admin {
     }
 
     private CompletableFuture<TabletServerGateway> groupOwnerGateway(String groupId) {
+        return findGroupOwner(groupId).thenApply(this::tabletGateway);
+    }
+
+    private TabletServerGateway tabletGateway(ServerNode node) {
+        TabletServerGateway tablet = metadataUpdater.newTabletServerClientForNode(node);
+        if (tablet == null) {
+            throw new ConsumerGroupOwnerNotAvailableException(
+                    "No gateway is available for tablet server " + node.id());
+        }
+        return tablet;
+    }
+
+    private CompletableFuture<ServerNode> findGroupOwner(String groupId) {
         ServerNode discoveryNode = metadataUpdater.getRandomTabletServer();
         if (discoveryNode == null) {
             return failedFuture(
@@ -1014,26 +1121,7 @@ public class FlussAdmin implements Admin {
         }
         return discoveryGateway
                 .findConsumerGroupOwner(new FindConsumerGroupOwnerRequest().setGroupId(groupId))
-                .thenApply(
-                        response -> {
-                            if (response == null || !response.hasOwner()) {
-                                throw new ConsumerGroupOwnerNotAvailableException(
-                                        "FindConsumerGroupOwner returned no owner for " + groupId);
-                            }
-                            ServerNode owner =
-                                    new ServerNode(
-                                            response.getOwner().getNodeId(),
-                                            response.getOwner().getHost(),
-                                            response.getOwner().getPort(),
-                                            ServerType.TABLET_SERVER);
-                            TabletServerGateway gateway =
-                                    metadataUpdater.newTabletServerClientForNode(owner);
-                            if (gateway == null) {
-                                throw new ConsumerGroupOwnerNotAvailableException(
-                                        "No gateway is available for group owner " + owner.id());
-                            }
-                            return gateway;
-                        });
+                .thenApply(ClientRpcMessageUtils::toConsumerGroupOwner);
     }
 
     private static <T> CompletableFuture<T> failedFuture(Throwable failure) {

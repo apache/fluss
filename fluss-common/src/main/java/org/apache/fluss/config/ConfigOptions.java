@@ -2791,6 +2791,39 @@ public class ConfigOptions {
     //  ConfigOptions for Consumer Offsets
     // ------------------------------------------------------------------------
 
+    public static final ConfigOption<Duration> CONSUMER_GROUP_SESSION_TIMEOUT =
+            key("server.consumer-group.session-timeout")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(45))
+                    .withDescription("Time without a valid heartbeat before a member is evicted.");
+
+    public static final ConfigOption<Duration> CONSUMER_GROUP_HEARTBEAT_INTERVAL =
+            key("server.consumer-group.heartbeat-interval")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(5))
+                    .withDescription(
+                            "Heartbeat interval advertised to members. Must be shorter than the session timeout.");
+
+    public static final ConfigOption<Duration> CONSUMER_GROUP_MAX_REBALANCE_TIMEOUT =
+            key("server.consumer-group.max-rebalance-timeout")
+                    .durationType()
+                    .defaultValue(Duration.ofMinutes(30))
+                    .withDescription(
+                            "Upper bound on the time a member may take to release revoked buckets.");
+
+    public static final ConfigOption<Duration> CONSUMER_GROUP_MIN_REBALANCE_TIMEOUT =
+            key("server.consumer-group.min-rebalance-timeout")
+                    .durationType()
+                    .defaultValue(Duration.ofSeconds(6))
+                    .withDescription(
+                            "Lower bound on the revocation timeout. Must not exceed the maximum.");
+
+    public static final ConfigOption<Integer> CONSUMER_GROUP_MAX_SIZE =
+            key("server.consumer-group.max-size")
+                    .intType()
+                    .defaultValue(Integer.MAX_VALUE)
+                    .withDescription("Maximum number of members in a managed consumer group.");
+
     public static final ConfigOption<MemorySize> OFFSET_METADATA_MAX_BYTES =
             key("server.consumer-offsets.metadata.max-size")
                     .memoryType()

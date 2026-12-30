@@ -81,6 +81,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     private final Counter isrExpands;
     private final Counter failedIsrUpdates;
     private final Counter indexReplicationRetries;
+    private final ConsumerGroupMetricGroup consumerGroups;
 
     /** Suppliers for shared block cache usage, set by KvManager when shared cache is enabled. */
     private volatile LongSupplier sharedBlockCacheUsageSupplier = () -> 0L;
@@ -106,6 +107,7 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
         this.rack = rack;
         this.hostname = hostname;
         this.serverId = serverId;
+        consumerGroups = new ConsumerGroupMetricGroup(addGroup("consumerGroups"));
 
         replicationBytesIn = new ThreadSafeSimpleCounter();
         meter(MetricNames.REPLICATION_IN_RATE, new MeterView(replicationBytesIn));
@@ -288,6 +290,11 @@ public class TabletServerMetricGroup extends AbstractMetricGroup {
     @Override
     protected String getGroupName(CharacterFilter filter) {
         return NAME;
+    }
+
+    /** Returns the metrics of the local consumer group coordinator. */
+    public ConsumerGroupMetricGroup consumerGroups() {
+        return consumerGroups;
     }
 
     public Counter replicationBytesIn() {

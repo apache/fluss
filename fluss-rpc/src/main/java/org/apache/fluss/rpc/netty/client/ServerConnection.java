@@ -34,9 +34,11 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.AuthenticateRequest;
 import org.apache.fluss.rpc.messages.AuthenticateResponse;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
+import org.apache.fluss.rpc.messages.ListConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.PrefixLookupRequest;
 import org.apache.fluss.rpc.messages.ProduceLogRequest;
 import org.apache.fluss.rpc.messages.PutKvRequest;
@@ -459,6 +461,24 @@ final class ServerConnection {
 
     @VisibleForTesting
     void validateVersionCompatibility(ApiKeys apiKey, short version, ApiMessage rawRequest) {
+        if (apiKey == ApiKeys.COMMIT_CONSUMER_OFFSETS && version == 0) {
+            CommitConsumerOffsetsRequest commit = (CommitConsumerOffsetsRequest) rawRequest;
+            if (commit.hasMemberEpoch() && commit.getMemberEpoch() >= 0) {
+                throw new UnsupportedVersionException(
+                        "Managed commits require COMMIT_CONSUMER_OFFSETS version 1 or newer, but server "
+                                + node
+                                + " negotiated version 0.");
+            }
+        }
+        if (apiKey == ApiKeys.LIST_CONSUMER_GROUPS
+                && version == 0
+                && ((ListConsumerGroupsRequest) rawRequest).getStatesFiltersCount() > 0) {
+            throw new UnsupportedVersionException(
+                    "State filters require LIST_CONSUMER_GROUPS version 1 or newer, but server "
+                            + node
+                            + " negotiated version 0.");
+        }
+
         if (apiKey == ApiKeys.CREATE_TABLE
                 && version < ApiKeys.CREATE_TABLE.highestSupportedVersion) {
             // Older coordinators silently discard unknown fields in the schema JSON.
