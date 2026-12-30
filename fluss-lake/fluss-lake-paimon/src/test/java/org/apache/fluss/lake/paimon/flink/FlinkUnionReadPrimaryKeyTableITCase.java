@@ -555,7 +555,7 @@ class FlinkUnionReadPrimaryKeyTableITCase extends FlinkUnionReadTestBase {
                                 3, BinaryString.fromString("v31"), BinaryString.fromString("v32"))),
                 false);
 
-        // Delete a missing key in a seperate batch so the log ends with an empty batch.
+        // Delete a missing key in a separate batch so the log ends with an empty batch.
         try (Table table = conn.getTable(t1)) {
             UpsertWriter writer = table.newUpsert().createWriter();
             writer.delete(row(4, null, null));
