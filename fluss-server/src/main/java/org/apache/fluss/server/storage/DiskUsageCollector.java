@@ -18,6 +18,8 @@
 package org.apache.fluss.server.storage;
 
 import org.apache.fluss.annotation.Internal;
+import org.apache.fluss.annotation.VisibleForTesting;
+import org.apache.fluss.utils.function.FunctionWithException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -48,8 +50,17 @@ public final class DiskUsageCollector {
     private static final Logger LOG = LoggerFactory.getLogger(DiskUsageCollector.class);
 
     private final List<File> dataDirs;
+    private final FunctionWithException<FileStore, Double, IOException> usageReader;
 
     public DiskUsageCollector(List<File> dataDirs) {
+        this(dataDirs, DiskUsageCollector::readUsage);
+    }
+
+    @VisibleForTesting
+    DiskUsageCollector(
+            List<File> dataDirs,
+            FunctionWithException<FileStore, Double, IOException> usageReader) {
+        this.usageReader = checkNotNull(usageReader, "usageReader");
         checkNotNull(dataDirs, "dataDirs");
         this.dataDirs = Collections.unmodifiableList(dataDirs);
     }
@@ -71,16 +82,12 @@ public final class DiskUsageCollector {
         for (File dir : dataDirs) {
             try {
                 FileStore fs = Files.getFileStore(dir.toPath());
-                if (counted.add(fs)) {
-                    long total = fs.getTotalSpace();
-                    if (total <= 0L) {
-                        continue;
-                    }
-                    double ratio = (double) (total - fs.getUsableSpace()) / total;
-                    if (ratio > maxRatio) {
-                        maxRatio = ratio;
-                    }
+                if (counted.contains(fs)) {
+                    continue;
                 }
+                maxRatio = Math.max(maxRatio, usageReader.apply(fs));
+                // A failed sample must not prevent another directory on this store from retrying.
+                counted.add(fs);
             } catch (IOException e) {
                 LOG.warn("Failed to stat FileStore for data directory {}; skipping.", dir, e);
                 failures++;
@@ -90,5 +97,10 @@ public final class DiskUsageCollector {
             throw new IOException("All " + failures + " data directories failed FileStore lookup.");
         }
         return maxRatio;
+    }
+
+    private static double readUsage(FileStore fs) throws IOException {
+        long total = fs.getTotalSpace();
+        return total <= 0L ? 0.0 : (double) (total - fs.getUsableSpace()) / total;
     }
 }
