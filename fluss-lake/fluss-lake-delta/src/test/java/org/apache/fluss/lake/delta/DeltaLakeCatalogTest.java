@@ -387,6 +387,19 @@ class DeltaLakeCatalogTest {
                 .hasMessageContaining("recreated");
     }
 
+    @Test
+    void testCreateTableOnDeletedTable() {
+        DeltaLakeCatalog catalog = new DeltaLakeCatalog(configuration);
+        TablePath tablePath = TablePath.of("fluss", "deleted");
+        TableDescriptor descriptor = logTableDescriptor(false);
+
+        // Fluss has a registered snapshot, but Delta table doesn't exist
+        assertThatThrownBy(() -> catalog.createTable(tablePath, descriptor, registeredSnapshot(1L)))
+                .isInstanceOf(InvalidAlterTableException.class)
+                .hasMessageContaining("deleted");
+        assertThat(tempWarehouseDir).isEmptyDirectory();
+    }
+
     @ParameterizedTest
     @CsvSource({
         "delta.columnMapping.mode, name",

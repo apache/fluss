@@ -154,8 +154,16 @@ public class DeltaLakeCatalog implements LakeCatalog {
 
         Engine engine = DeltaConfig.createEngine(options);
         try {
-            buildCreateTransaction(tablePath, tableDescriptor, schema, engine)
-                    .commit(engine, CloseableIterable.emptyIterable());
+            Transaction transaction =
+                    buildCreateTransaction(tablePath, tableDescriptor, schema, engine);
+            if (context.getCurrentLakeSnapshotId().isPresent()) {
+                throw new InvalidAlterTableException(
+                        String.format(
+                                "Fluss has already tiered table %s to Delta Lake, but the Delta "
+                                        + "table doesn't exist anymore.",
+                                tablePath));
+            }
+            transaction.commit(engine, CloseableIterable.emptyIterable());
         } catch (TableAlreadyExistsException | ConcurrentWriteException e) {
             // The Delta table is left by an earlier attempt to create the same Fluss table, or a
             // concurrent CREATE TABLE IF NOT EXISTS has just created it.
