@@ -31,8 +31,8 @@ public enum MergeMode {
     /**
      * Default merge mode: Data is merged through the server-side merge engine.
      *
-     * <p>This is the normal mode for tables with merge engines. The behavior depends on the
-     * configured merge engine type:
+     * <p>This is the normal mode for tables with a configured merge engine or sequence groups. The
+     * behavior depends on the configured merge engine type:
      *
      * <ul>
      *   <li>For the default merge engine with sequence groups: compares sequences on upserts and

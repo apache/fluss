@@ -383,11 +383,17 @@ class KvTabletSequenceGroupTest {
 
         byte[] newKey = "k2".getBytes();
         Object[] missingSequences = {2, 8, null, 9, null};
+        offset = logTablet.localLogEndOffset();
         kvTablet.putAsLeader(
                 batches.ofRecords(records.ofRecord(newKey, missingSequences)),
                 null,
                 MergeMode.OVERWRITE);
         assertOrder(newKey, missingSequences);
+        assertChanges(
+                type,
+                offset,
+                Collections.singletonList(wal ? UPDATE_AFTER : INSERT),
+                missingSequences);
     }
 
     private void assertUpdate(boolean wal, long offset, Object[] before, Object[] after)
