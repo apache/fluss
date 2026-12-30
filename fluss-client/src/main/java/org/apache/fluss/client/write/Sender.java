@@ -1353,6 +1353,7 @@ public class Sender implements Runnable {
         /** Errors the server only returns before appending any batch of the request. */
         private static boolean isRejectedBeforeAppend(Errors error) {
             return error == Errors.DISK_WRITE_LOCKED
+                    || error == Errors.AUTHORIZATION_EXCEPTION
                     || error == Errors.INVALID_REQUIRED_ACKS
                     || error == Errors.UNSUPPORTED_VERSION
                     || error == Errors.CORRUPT_MESSAGE

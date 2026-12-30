@@ -1687,6 +1687,38 @@ final class SenderTest {
     }
 
     @ParameterizedTest
+    @CsvSource({"false, false, 0", "true, false, 0", "false, true, 1"})
+    void testSequenceAfterRequestAuthorizationFailure(
+            boolean recover, boolean appendedBeforeRetry, int expectedSequence) throws Exception {
+        startIdempotentSender(recover);
+        CompletableFuture<Exception> first = sendLogRecord(tb1, 1);
+        long writerId = writerIdInRequest();
+        if (appendedBeforeRetry) {
+            finishIdempotentProduceLogRequest(
+                    0,
+                    tb1,
+                    0,
+                    createProduceLogResponse(
+                            tb1, Errors.NOT_ENOUGH_REPLICAS_AFTER_APPEND_EXCEPTION));
+            assertThat(first).isNotDone();
+            sender.runOnce();
+        }
+        assertBatchSequenceEquals(tb1, (ProduceLogRequest) getRequest(tb1, 0), 0);
+        failRequest(tb1, 0, Errors.AUTHORIZATION_EXCEPTION.exception());
+        assertThat(first.getNow(null)).isInstanceOf(AuthorizationException.class);
+        assertThat(sender.getFatalError()).isNull();
+
+        CompletableFuture<Exception> second = sendLogRecord(tb1, 2);
+        assertThat(writerIdInRequest()).isEqualTo(writerId);
+        finishIdempotentProduceLogRequest(
+                expectedSequence,
+                tb1,
+                0,
+                createProduceLogResponse(tb1, expectedSequence, expectedSequence + 1L));
+        assertThat(second).isCompletedWithValue(null);
+    }
+
+    @ParameterizedTest
     @CsvSource({"UNKNOWN_SERVER_ERROR, 1, 1", "NOT_ENOUGH_REPLICAS_EXCEPTION, 0, 0"})
     void testSequenceAfterFailedLogAppend(Errors error, int retries, int expectedSequence)
             throws Exception {
