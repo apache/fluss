@@ -285,8 +285,7 @@ A successful two-row batch returns:
 - The entry `id` must be unique within a request. It correlates outcomes but is
   not an idempotency key across requests.
 - HTTP 200 can contain failed entries, even when all writes were denied.
-  Check both `successes` and `failures`. If the client cannot identify a denial,
-  a write can surface as `backend` or `timeout`.
+  Check both `successes` and `failures`.
 - A schema validation error rejects the whole batch with HTTP 400 before any
   row is submitted.
 - Delivery is at least once from the caller's perspective. Retrying can

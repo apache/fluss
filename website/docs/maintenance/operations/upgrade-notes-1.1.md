@@ -9,6 +9,13 @@ sidebar_position: 4
 
 Rust log scanners configured with a consumer group now enable automatic commits by default. After five seconds, the next poll queues the current positions without waiting for acknowledgment. If you use explicit commits to track completed work, set `ConsumerGroupOptions::auto_commit_enabled = false` before creating the scanner. In particular, do this if another worker is still processing records when you poll again. Scanners without a group and the existing C++ group scanner factories keep their previous behavior.
 
+## Gateway Authentication Changes
+
+In v1.0, the Gateway ignored `Authorization` headers. In v1.1, the default
+`trust` mode returns HTTP 401 for `/v1` requests with a Bearer token, malformed
+credentials, or multiple `Authorization` headers. Before upgrading,
+[check which headers your ingress forwards](../../install-deploy/deploying-gateway.md#graceful-shutdown-and-upgrades).
+
 ## Server Configuration Changes
 
 ### Active Segment Retention Rolling Enabled by Default
