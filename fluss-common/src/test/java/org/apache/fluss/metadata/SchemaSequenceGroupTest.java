@@ -20,6 +20,7 @@ package org.apache.fluss.metadata;
 import org.apache.fluss.metadata.Schema.SequenceGroup;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.SchemaUtil;
 
 import org.junit.jupiter.api.Test;
 
@@ -31,6 +32,49 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests schema constraints for sequence groups. */
 class SchemaSequenceGroupTest {
+    @Test
+    void testWholeRow() {
+        SequenceGroup whole = SequenceGroup.builder("row").sequenceBy("g").allColumns().build();
+        Schema table =
+                schema().column("serial", DataTypes.BIGINT())
+                        .enableAutoIncrement("serial")
+                        .sequenceGroup(whole)
+                        .build();
+        assertThat(whole.getProtectedColumnNames()).isEmpty();
+        assertThat(SchemaUtil.resolveProtectedColumnNames(table, whole)).containsExactly("a", "b");
+        assertInvalid(
+                schema().column("required", DataTypes.INT().copy(false)).sequenceGroup(whole),
+                "must be nullable");
+    }
+
+    @Test
+    void testWholeRowMustBeOnlyGroup() {
+        SequenceGroup whole = SequenceGroup.builder("row").sequenceBy("g").allColumns().build();
+        SequenceGroup explicit = group("other", "a", "b");
+        SequenceGroup another =
+                SequenceGroup.builder("second").sequenceBy("a").allColumns().build();
+        assertInvalid(schema().sequenceGroup(explicit).sequenceGroup(whole), "whole-row");
+        assertInvalid(schema().sequenceGroup(whole).sequenceGroup(explicit), "whole-row");
+        assertInvalid(schema().sequenceGroup(whole).sequenceGroup(another), "whole-row");
+    }
+
+    @Test
+    void testProtectionModeSelection() {
+        assertThat(group("row", "g", "*").isAllColumns()).isFalse();
+        assertThatThrownBy(() -> SequenceGroup.builder("row").columns().allColumns())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot combine");
+        assertThatThrownBy(() -> SequenceGroup.builder("row").allColumns().columns("a"))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Cannot combine");
+        assertThatThrownBy(() -> SequenceGroup.builder("row").sequenceBy("g").build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Protected columns must not be empty.");
+        assertThatThrownBy(() -> SequenceGroup.builder("row").sequenceBy("g").columns().build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Protected columns must not be empty.");
+    }
+
     @Test
     void testProtectedColumnNullability() {
         assertInvalid(requiredValue(DataTypes.INT()), "group 'payment'");

@@ -46,6 +46,7 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
     private static final String REMOVE_RECORD_ON_DELETE = "remove_record_on_delete";
     private static final String SEQUENCE_COLUMN_NAMES = "sequence_column_names";
     private static final String PROTECTED_COLUMN_NAMES = "protected_column_names";
+    private static final String ALL_COLUMNS = "all_columns";
     private static final String VERSION_KEY = "version";
     private static final String HIGHEST_FIELD_ID = "highest_field_id";
     private static final String INDEXES = "indexes";
@@ -118,11 +119,15 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
                     generator.writeString(column);
                 }
                 generator.writeEndArray();
-                generator.writeArrayFieldStart(PROTECTED_COLUMN_NAMES);
-                for (String column : group.getProtectedColumnNames()) {
-                    generator.writeString(column);
+                if (group.isAllColumns()) {
+                    generator.writeBooleanField(ALL_COLUMNS, true);
+                } else {
+                    generator.writeArrayFieldStart(PROTECTED_COLUMN_NAMES);
+                    for (String column : group.getProtectedColumnNames()) {
+                        generator.writeString(column);
+                    }
+                    generator.writeEndArray();
                 }
-                generator.writeEndArray();
                 if (group.isRemoveRecordOnDelete()) {
                     generator.writeBooleanField(REMOVE_RECORD_ON_DELETE, true);
                 }
@@ -180,12 +185,24 @@ public class SchemaJsonSerde implements JsonSerializer<Schema>, JsonDeserializer
                         remove == null || remove.isBoolean(),
                         "'%s' must be a boolean.",
                         REMOVE_RECORD_ON_DELETE);
-                builder.sequenceGroup(
+                JsonNode all = group.get(ALL_COLUMNS);
+                checkArgument(
+                        all == null || all.isBoolean(), "'%s' must be a boolean.", ALL_COLUMNS);
+                Schema.SequenceGroup.Builder sequenceGroup =
                         Schema.SequenceGroup.builder(name.textValue())
                                 .sequenceBy(readColumnNames(group, SEQUENCE_COLUMN_NAMES))
-                                .columns(readColumnNames(group, PROTECTED_COLUMN_NAMES))
-                                .removeRecordOnDelete(remove != null && remove.booleanValue())
-                                .build());
+                                .removeRecordOnDelete(remove != null && remove.booleanValue());
+                if (all != null && all.booleanValue()) {
+                    checkArgument(
+                            !group.has(PROTECTED_COLUMN_NAMES),
+                            "'%s' must not be set when '%s' is true.",
+                            PROTECTED_COLUMN_NAMES,
+                            ALL_COLUMNS);
+                    sequenceGroup.allColumns();
+                } else {
+                    sequenceGroup.columns(readColumnNames(group, PROTECTED_COLUMN_NAMES));
+                }
+                builder.sequenceGroup(sequenceGroup.build());
             }
         }
 

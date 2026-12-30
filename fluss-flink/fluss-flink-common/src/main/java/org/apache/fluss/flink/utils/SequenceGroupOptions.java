@@ -70,12 +70,22 @@ final class SequenceGroupOptions {
                     "true".equalsIgnoreCase(remove) || "false".equalsIgnoreCase(remove),
                     "Invalid option '%s': expected true or false.",
                     prefix + REMOVE_RECORD_ON_DELETE);
-            groups.add(
+            Schema.SequenceGroup.Builder builder =
                     Schema.SequenceGroup.builder(name)
                             .sequenceBy(splitColumns(fields.get(SEQUENCE_BY), prefix + SEQUENCE_BY))
-                            .columns(splitColumns(fields.get(COLUMNS), prefix + COLUMNS))
-                            .removeRecordOnDelete(Boolean.parseBoolean(remove))
-                            .build());
+                            .removeRecordOnDelete(Boolean.parseBoolean(remove));
+            String columns = fields.get(COLUMNS);
+            if (columns != null && "*".equals(columns.trim())) {
+                builder.allColumns();
+            } else {
+                List<String> names = splitColumns(columns, prefix + COLUMNS);
+                checkArgument(
+                        !names.contains("*"),
+                        "Invalid option '%s': '*' cannot be combined with explicit column names.",
+                        prefix + COLUMNS);
+                builder.columns(names);
+            }
+            groups.add(builder.build());
         }
         return groups;
     }
@@ -90,18 +100,27 @@ final class SequenceGroupOptions {
         options.keySet().removeIf(FlussConfigUtils::isSequenceGroupOption);
         for (Schema.SequenceGroup group : schema.getSequenceGroups()) {
             String prefix = SEQUENCE_GROUP_OPTION_PREFIX + group.getName() + ".";
-            options.put(prefix + SEQUENCE_BY, formatGroupColumns(group.getSequenceColumnNames()));
-            options.put(prefix + COLUMNS, formatGroupColumns(group.getProtectedColumnNames()));
+            options.put(
+                    prefix + SEQUENCE_BY,
+                    formatGroupColumns(group.getSequenceColumnNames(), false));
+            options.put(
+                    prefix + COLUMNS,
+                    group.isAllColumns()
+                            ? "*"
+                            : formatGroupColumns(group.getProtectedColumnNames(), true));
             if (group.isRemoveRecordOnDelete()) {
                 options.put(prefix + REMOVE_RECORD_ON_DELETE, "true");
             }
         }
     }
 
-    private static String formatGroupColumns(List<String> columns) {
+    private static String formatGroupColumns(List<String> columns, boolean forbidWildcard) {
         for (String column : columns) {
             checkArgument(
-                    !column.isEmpty() && !column.contains(",") && column.equals(column.trim()),
+                    !column.isEmpty()
+                            && !(forbidWildcard && column.equals("*"))
+                            && !column.contains(",")
+                            && column.equals(column.trim()),
                     "Column '%s' cannot be represented in a Flink sequence group option.",
                     column);
         }

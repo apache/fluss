@@ -141,7 +141,8 @@ public class PartialUpdater {
                         new ResolvedSequenceGroup(
                                 fieldDataTypes,
                                 sequenceFields,
-                                schema.getColumnIndexes(group.getProtectedColumnNames()),
+                                schema.getColumnIndexes(
+                                        SchemaUtil.resolveProtectedColumnNames(schema, group)),
                                 group.isRemoveRecordOnDelete());
                 groups.add(resolved);
                 sequenceGroupCols.or(resolved.members);

@@ -72,7 +72,7 @@ public interface Upsert {
      *         <li>For aggregation merge engine: applies aggregation functions (e.g., SUM, MAX,
      *             MIN).
      *         <li>For first-row merge engine: retains the first observed row.
-     *         <li>For versioned merge engine: keeps the row with the highest version.
+     *         <li>For versioned merge engine (deprecated): keeps the row with the highest version.
      *       </ul>
      *   <li>{@link MergeMode#OVERWRITE}: Data directly overwrites values, bypassing the merge
      *       engine. This is useful for undo/recovery operations to restore exact historical values.

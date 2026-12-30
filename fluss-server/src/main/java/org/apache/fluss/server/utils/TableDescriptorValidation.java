@@ -47,6 +47,7 @@ import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.AutoPartitionStrategy;
+import org.apache.fluss.utils.SchemaUtil;
 import org.apache.fluss.utils.StringUtils;
 
 import javax.annotation.Nullable;
@@ -164,6 +165,10 @@ public class TableDescriptorValidation {
     public static void validateAlterTableSchema(TableInfo table, Schema newSchema) {
         checkSystemColumns(newSchema.getRowType());
         checkVariantStorageFormat(table.getProperties(), newSchema);
+        validateSequenceGroups(
+                table.getTableConfig().getMergeEngineType().orElse(null),
+                table.getTableConfig().getDeleteBehavior().orElse(null),
+                newSchema);
         if (table.getTableConfig()
                 .getMergeEngineType()
                 .map(MergeEngineType.AGGREGATION::equals)
@@ -892,7 +897,7 @@ public class TableDescriptorValidation {
             if (group.isRemoveRecordOnDelete()) {
                 continue;
             }
-            for (String protectedCol : group.getProtectedColumnNames()) {
+            for (String protectedCol : SchemaUtil.resolveProtectedColumnNames(schema, group)) {
                 if (!rowType.getTypeAt(rowType.getFieldIndex(protectedCol)).isNullable()) {
                     throw new InvalidConfigException(
                             String.format(

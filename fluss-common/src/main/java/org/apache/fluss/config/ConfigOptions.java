@@ -2673,7 +2673,7 @@ public class ConfigOptions {
                             "Defines the merge engine for the primary key table. By default, primary key table doesn't have merge engine. "
                                     + "The supported merge engines are `first_row`, `versioned`, and `aggregation`. "
                                     + "The `first_row` merge engine will keep the first row of the same primary key. "
-                                    + "The `versioned` merge engine will keep the row with the largest version of the same primary key. "
+                                    + "The `versioned` merge engine keeps the highest version per key and is deprecated. Use the default merge engine with a whole-row sequence group instead. "
                                     + "The `aggregation` merge engine will aggregate rows with the same primary key using field-level aggregate functions.");
 
     public static final ConfigOption<Boolean> TABLE_UPSERT_SKIP_UNCHANGED =
@@ -2686,6 +2686,10 @@ public class ConfigOptions {
                                     + "It requires FULL changelog image mode and cannot be combined with row-level KV TTL or a merge engine. As with other tables without a merge engine, OVERWRITE writes are unsupported. "
                                     + "FULL changelog image mode already reads the previous value for every upsert. Comparing it with the complete candidate row adds comparison costs.");
 
+    /**
+     * @deprecated Since 1.1, use a whole-row sequence group with the default merge engine.
+     */
+    @Deprecated
     public static final ConfigOption<String> TABLE_MERGE_ENGINE_VERSION_COLUMN =
             // we may need to introduce "del-column" in the future to support delete operation
             key("table.merge-engine.versioned.ver-column")
@@ -2693,7 +2697,8 @@ public class ConfigOptions {
                     .noDefaultValue()
                     .withDescription(
                             "The column name of the version column for the `versioned` merge engine. "
-                                    + "If the merge engine is set to `versioned`, the version column must be set.");
+                                    + "If the merge engine is set to `versioned`, the version column must be set. "
+                                    + "Deprecated since 1.1. Use a whole-row sequence group with the default merge engine instead.");
 
     public static final ConfigOption<DeleteBehavior> TABLE_DELETE_BEHAVIOR =
             key("table.delete.behavior")

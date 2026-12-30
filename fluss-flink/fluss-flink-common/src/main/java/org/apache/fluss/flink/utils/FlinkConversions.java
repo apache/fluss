@@ -40,6 +40,7 @@ import org.apache.fluss.utils.StringUtils;
 import org.apache.fluss.utils.TimeUtils;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.configuration.ReadableConfig;
 import org.apache.flink.table.catalog.CatalogBaseTable;
 import org.apache.flink.table.catalog.CatalogDatabase;
 import org.apache.flink.table.catalog.CatalogMaterializedTable;
@@ -139,6 +140,13 @@ public class FlinkConversions {
         }
 
         Schema schema = tableInfo.getSchema();
+        if (schema.getAutoIncrementColumnNames().isEmpty()) {
+            newOptions.remove(AUTO_INCREMENT_FIELDS.key());
+        } else {
+            newOptions.put(
+                    AUTO_INCREMENT_FIELDS.key(),
+                    String.join(",", schema.getAutoIncrementColumnNames()));
+        }
         SecondaryIndexOptions.write(schema, newOptions);
         SequenceGroupOptions.write(schema, newOptions);
 
@@ -271,12 +279,7 @@ public class FlinkConversions {
         SequenceGroupOptions.addToSchema(catalogBaseTable.getOptions(), schemBuilder);
 
         // Configure auto-increment columns based on the 'auto-increment.fields' option.
-        if (flinkTableConf.containsKey(AUTO_INCREMENT_FIELDS.key())) {
-            for (String autoIncrementColumn :
-                    flinkTableConf.get(AUTO_INCREMENT_FIELDS).split(",")) {
-                schemBuilder.enableAutoIncrement(autoIncrementColumn.trim());
-            }
-        }
+        getAutoIncrementColumns(flinkTableConf).forEach(schemBuilder::enableAutoIncrement);
 
         // convert some flink options to fluss table configs.
         Map<String, String> storageProperties =
@@ -826,6 +829,20 @@ public class FlinkConversions {
      */
     public static List<Schema.SequenceGroup> parseSequenceGroups(Map<String, String> options) {
         return SequenceGroupOptions.parse(options);
+    }
+
+    /** Returns auto-increment column names in declaration order. */
+    public static List<String> getAutoIncrementColumns(ReadableConfig tableOptions) {
+        List<String> names = new ArrayList<>();
+        tableOptions
+                .getOptional(AUTO_INCREMENT_FIELDS)
+                .ifPresent(
+                        fields -> {
+                            for (String field : fields.split(",")) {
+                                names.add(field.trim());
+                            }
+                        });
+        return names;
     }
 
     /**

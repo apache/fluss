@@ -79,11 +79,19 @@ follows:
 
 ## Sequence Groups
 
-When multiple writers update the same primary-key row, the default merge engine keeps the last value written
-to each column. If writes arrive out of order, both full-row upserts and partial-column updates can silently
-overwrite newer data.
+A **Sequence Group** decides *whether* its columns accept an incoming write. The **Merge Engine**
+decides *how* to merge accepted values. Only the default merge engine supports sequence groups.
+Without a group, the default engine applies writes in arrival order.
 
-A **sequence group** protects a set of columns by comparing the incoming and stored values of one or more
+| Feature | Role in a primary key table |
+| --- | --- |
+| Primary Key | Identifies the row. |
+| Secondary Index | Supports lookups by other columns. |
+| Auto Increment | Generates column values on insert. |
+| Sequence Group | Compares sequences to reject stale writes for a set of columns. |
+| Merge Engine | Combines accepted values with the stored row. |
+
+Each group protects a set of columns by comparing the incoming and stored values of one or more
 sequence columns. Fluss evaluates each group independently. For example, a single write can update the payment
 status of an order while leaving a newer shipping status intact.
 
@@ -97,8 +105,8 @@ underscores. In Java, start with `Schema.SequenceGroup.builder(name)` and pass t
 | Flink SQL Option | Type | Default | Java API | Description |
 | --- | --- | --- | --- | --- |
 | `sequence-group.<name>.sequence-by` | String | Required | `sequenceBy(...)` | Comma-separated sequence columns in comparison order. |
-| `sequence-group.<name>.columns` | String | Required | `columns(...)` | Comma-separated columns protected by this group. |
-| `sequence-group.<name>.remove-record-on-delete` | Boolean | `false` | `removeRecordOnDelete(true)` | When `true`, an accepted conditional delete on this group physically removes the entire row instead of clearing only this group's protected columns. |
+| `sequence-group.<name>.columns` | String | Required | `columns(...)` or `allColumns()` | Comma-separated protected columns or `'*'` for the whole row. |
+| `sequence-group.<name>.remove-record-on-delete` | Boolean | `false` | `removeRecordOnDelete(true)` | An accepted delete clears protected columns by default, even for `'*'`. Set to `true` to remove the entire row. |
 
 In this example, `pay_time` protects `pay_status`, and `ship_time` protects `ship_status`:
 
@@ -189,6 +197,43 @@ CREATE TABLE T (
     'sequence-group.events.columns' = 'v'
 );
 ```
+
+### Whole-Row Sequence Group
+
+Use one group when all values for a key advance together. `'*'` protects every column except the
+primary key, auto-increment columns and the sequence columns themselves. The sequence advances
+with each accepted update. A table can start with just a key and a sequence column.
+
+```sql title="Flink SQL"
+CREATE TABLE orders (
+    id BIGINT PRIMARY KEY NOT ENFORCED, ts BIGINT, status STRING
+) WITH (
+    'sequence-group.events.sequence-by' = 'ts',
+    'sequence-group.events.columns' = '*'
+);
+ALTER TABLE orders ADD region STRING;
+```
+
+```java title="Java API"
+Schema schema = Schema.newBuilder()
+        .column("id", DataTypes.BIGINT())
+        .column("ts", DataTypes.BIGINT())
+        .column("status", DataTypes.STRING())
+        .primaryKey("id")
+        .sequenceGroup(Schema.SequenceGroup.builder("events")
+                .sequenceBy("ts").allColumns().build())
+        .build();
+```
+
+The whole-row group must be the table's only group. `ALTER TABLE ADD COLUMN` automatically
+includes new business columns. In this example, a stale write from a writer using the old schema
+leaves `region` unchanged. An accepted full-row write from that writer sets `region` to `NULL`.
+An explicit partial write that includes `ts` must also include `status` and `region`.
+
+By default, `table.delete.behavior = 'allow'` and `remove-record-on-delete = false`. An accepted
+delete clears `status` and `region` but retains the key and sequence. To match the `versioned`
+default, set `'table.delete.behavior' = 'ignore'`. To physically remove the row and its sequence,
+keep `allow` and set `'sequence-group.events.remove-record-on-delete' = 'true'`.
 
 ### Update Behavior
 
@@ -315,7 +360,10 @@ configuration. `ENABLE FLUSS ON LAKE TABLE` does not yet support adopting existi
 configured with `sequence-group`.
 
 Flink SQL uses comma-separated lists for sequence and protected columns. The Flink catalog cannot
-load a table if any of these column names contain commas or have leading or trailing whitespace.
+represent names containing a comma or leading or trailing whitespace. The literal name `*` is
+valid in `sequence-by` but cannot be listed as an explicit protected column in `columns`.
+Use `'*'` alone for a whole-row group and do not declare other groups alongside it.
+In Java, `columns("*")` names a literal column; use `allColumns()` for whole-row protection.
 
 A table is rejected at creation when:
 
@@ -358,7 +406,7 @@ The following merge engines are supported:
 
 1. [Default Merge Engine (LastRow)](/table-design/merge-engines/default.md)
 2. [FirstRow Merge Engine](/table-design/merge-engines/first-row.md)
-3. [Versioned Merge Engine](/table-design/merge-engines/versioned.md)
+3. [Versioned Merge Engine](/table-design/merge-engines/versioned.md) (Deprecated) — use a [whole-row sequence group](#whole-row-sequence-group).
 4. [Aggregation Merge Engine](/table-design/merge-engines/aggregation.md)
 
 ## Skip Unchanged Upserts

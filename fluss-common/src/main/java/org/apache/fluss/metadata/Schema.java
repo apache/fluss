@@ -29,6 +29,7 @@ import org.apache.fluss.types.ReassignFieldId;
 import org.apache.fluss.types.RowType;
 import org.apache.fluss.utils.EncodingUtils;
 import org.apache.fluss.utils.InternalRowUtils;
+import org.apache.fluss.utils.SchemaUtil;
 import org.apache.fluss.utils.StringUtils;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 import org.apache.fluss.utils.json.SchemaJsonSerde;
@@ -773,19 +774,24 @@ public final class Schema implements Serializable {
         private final String name;
         private final List<String> sequenceColumnNames;
         private final List<String> protectedColumnNames;
+        private final boolean allColumns;
         private final boolean removeRecordOnDelete;
 
         private SequenceGroup(
                 String name,
                 List<String> sequenceColumns,
                 List<String> protectedColumns,
+                boolean allColumns,
                 boolean removeRecordOnDelete) {
+            this.allColumns = allColumns;
             this.name = name;
             this.removeRecordOnDelete = removeRecordOnDelete;
             checkNotNull(sequenceColumns, "Sequence columns must not be null.");
             checkNotNull(protectedColumns, "Protected columns must not be null.");
             checkArgument(!sequenceColumns.isEmpty(), "Sequence columns must not be empty.");
-            checkArgument(!protectedColumns.isEmpty(), "Protected columns must not be empty.");
+            checkArgument(
+                    allColumns || !protectedColumns.isEmpty(),
+                    "Protected columns must not be empty.");
             Set<String> assignedColumns = new HashSet<>();
             for (String column : sequenceColumns) {
                 checkNotNull(column, "A sequence column name must not be null.");
@@ -798,7 +804,9 @@ public final class Schema implements Serializable {
             this.sequenceColumnNames =
                     Collections.unmodifiableList(new ArrayList<>(sequenceColumns));
             this.protectedColumnNames =
-                    Collections.unmodifiableList(new ArrayList<>(protectedColumns));
+                    allColumns
+                            ? Collections.emptyList()
+                            : Collections.unmodifiableList(new ArrayList<>(protectedColumns));
         }
 
         /** Creates a builder for a group whose name is unique within the table. */
@@ -822,9 +830,16 @@ public final class Schema implements Serializable {
             return sequenceColumnNames;
         }
 
-        /** The columns held under this order. */
+        /**
+         * The explicitly protected columns, or an empty list when {@link #isAllColumns()} is true.
+         */
         public List<String> getProtectedColumnNames() {
             return protectedColumnNames;
+        }
+
+        /** Whether this group protects all business columns in the current schema. */
+        public boolean isAllColumns() {
+            return allColumns;
         }
 
         /** Whether an accepted conditional delete removes the entire record. */
@@ -842,6 +857,7 @@ public final class Schema implements Serializable {
             }
             SequenceGroup that = (SequenceGroup) o;
             return removeRecordOnDelete == that.removeRecordOnDelete
+                    && allColumns == that.allColumns
                     && name.equals(that.name)
                     && Objects.equals(sequenceColumnNames, that.sequenceColumnNames)
                     && Objects.equals(protectedColumnNames, that.protectedColumnNames);
@@ -850,7 +866,11 @@ public final class Schema implements Serializable {
         @Override
         public int hashCode() {
             return Objects.hash(
-                    name, sequenceColumnNames, protectedColumnNames, removeRecordOnDelete);
+                    name,
+                    sequenceColumnNames,
+                    protectedColumnNames,
+                    allColumns,
+                    removeRecordOnDelete);
         }
 
         @Override
@@ -862,6 +882,8 @@ public final class Schema implements Serializable {
                     + sequenceColumnNames
                     + ", protectedColumnNames="
                     + protectedColumnNames
+                    + ", allColumns="
+                    + allColumns
                     + ", removeRecordOnDelete="
                     + removeRecordOnDelete
                     + '}';
@@ -872,7 +894,8 @@ public final class Schema implements Serializable {
         public static final class Builder {
             private final String name;
             private List<String> sequenceColumns = Collections.emptyList();
-            private List<String> protectedColumns = Collections.emptyList();
+            @Nullable private List<String> protectedColumns;
+            private boolean allColumns;
             private boolean removeRecordOnDelete;
 
             private Builder(String name) {
@@ -910,10 +933,27 @@ public final class Schema implements Serializable {
 
             /** Sets the columns protected by this group. */
             public Builder columns(List<String> protectedColumns) {
+                checkArgument(
+                        !allColumns,
+                        "Cannot combine columns(...) with allColumns() in sequence group '%s'.",
+                        name);
                 this.protectedColumns =
                         new ArrayList<>(
                                 checkNotNull(
                                         protectedColumns, "Protected columns must not be null."));
+                return this;
+            }
+
+            /**
+             * Protects all current and future columns except keys, sequences and auto-increment
+             * columns.
+             */
+            public Builder allColumns() {
+                checkArgument(
+                        protectedColumns == null,
+                        "Cannot combine columns(...) with allColumns() in sequence group '%s'.",
+                        name);
+                allColumns = true;
                 return this;
             }
 
@@ -923,10 +963,14 @@ public final class Schema implements Serializable {
                 return this;
             }
 
-            /** Builds the group, requiring non-empty, disjoint lists of distinct columns. */
+            /** Builds the group with either explicit columns or whole-row protection. */
             public SequenceGroup build() {
                 return new SequenceGroup(
-                        name, sequenceColumns, protectedColumns, removeRecordOnDelete);
+                        name,
+                        sequenceColumns,
+                        protectedColumns == null ? Collections.emptyList() : protectedColumns,
+                        allColumns,
+                        removeRecordOnDelete);
             }
         }
     }
@@ -1351,6 +1395,9 @@ public final class Schema implements Serializable {
         Set<String> groupNames = new HashSet<>();
         for (SequenceGroup group : sequenceGroups) {
             checkArgument(
+                    !group.isAllColumns() || sequenceGroups.size() == 1,
+                    "A whole-row sequence group cannot be combined with other sequence groups.");
+            checkArgument(
                     groupNames.add(group.getName()),
                     "Duplicate sequence group name '%s'.",
                     group.getName());
@@ -1367,7 +1414,7 @@ public final class Schema implements Serializable {
                 checkUniqueAssignment(assignedColumns, sequenceColumn);
                 canSkipOnFirstWrite &= columnType.isNullable();
             }
-            for (String protectedColumn : group.getProtectedColumnNames()) {
+            for (String protectedColumn : SchemaUtil.resolveProtectedColumnNames(this, group)) {
                 Column column =
                         validateSequenceGroupColumn(protectedColumn, columnsByName, primaryKeySet);
                 checkUniqueAssignment(assignedColumns, protectedColumn);

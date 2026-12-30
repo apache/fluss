@@ -272,6 +272,7 @@ public class FlinkTableFactory implements DynamicTableSourceFactory, DynamicTabl
                                 .getOptional(FlinkConnectorOptions.SINK_PRODUCER_ID)
                                 .orElse(null),
                         enableRetract,
+                        new HashSet<>(FlinkConversions.getAutoIncrementColumns(tableOptions)),
                         sequenceGroups);
         if (isStreamingMode
                 && enableRetract

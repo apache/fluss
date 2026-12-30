@@ -69,19 +69,17 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 /** Tests for {@link TableDescriptorValidation}. */
 class TableDescriptorValidationTest {
 
-    @Test
-    void testSequenceGroupsRequireDefaultMergeEngine() {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testSequenceGroupsRequireDefaultMergeEngine(boolean whole) {
+        Schema.SequenceGroup.Builder group = Schema.SequenceGroup.builder("g").sequenceBy("ts");
         Schema schema =
                 Schema.newBuilder()
                         .column("k", DataTypes.INT())
                         .column("v", DataTypes.STRING())
                         .column("ts", DataTypes.INT())
                         .primaryKey("k")
-                        .sequenceGroup(
-                                Schema.SequenceGroup.builder("g")
-                                        .sequenceBy("ts")
-                                        .columns("v")
-                                        .build())
+                        .sequenceGroup((whole ? group.allColumns() : group.columns("v")).build())
                         .build();
         TableDescriptor.Builder builder =
                 TableDescriptor.builder()
@@ -112,18 +110,31 @@ class TableDescriptorValidationTest {
             boolean removeRecordOnDelete,
             DeleteBehavior behavior,
             boolean valid) {
+        Schema.SequenceGroup.Builder group =
+                Schema.SequenceGroup.builder("g")
+                        .sequenceBy("ts")
+                        .removeRecordOnDelete(removeRecordOnDelete);
+        validateProtectedColumn(nullable, behavior, valid, group.columns("v").build());
+        validateProtectedColumn(
+                nullable,
+                behavior,
+                valid,
+                Schema.SequenceGroup.builder("g")
+                        .sequenceBy("ts")
+                        .allColumns()
+                        .removeRecordOnDelete(removeRecordOnDelete)
+                        .build());
+    }
+
+    private static void validateProtectedColumn(
+            boolean nullable, DeleteBehavior behavior, boolean valid, Schema.SequenceGroup group) {
         Schema schema =
                 Schema.newBuilder()
                         .column("k", DataTypes.INT())
                         .column("ts", DataTypes.INT().copy(false))
                         .column("v", DataTypes.STRING().copy(nullable))
                         .primaryKey("k")
-                        .sequenceGroup(
-                                Schema.SequenceGroup.builder("g")
-                                        .sequenceBy("ts")
-                                        .columns("v")
-                                        .removeRecordOnDelete(removeRecordOnDelete)
-                                        .build())
+                        .sequenceGroup(group)
                         .build();
         TableDescriptor.Builder builder =
                 TableDescriptor.builder()
@@ -142,6 +153,58 @@ class TableDescriptorValidationTest {
                     .hasMessageContaining(
                             "Protected column 'v' in sequence group 'g' must be nullable");
         }
+    }
+
+    @Test
+    void testDeprecatedVersionedMergeEngineStillAllowed() {
+        Schema.Builder schema =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("ts", DataTypes.BIGINT().copy(false))
+                        .primaryKey("k");
+        TableDescriptor.Builder builder =
+                TableDescriptor.builder()
+                        .schema(schema.build())
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1);
+        TableDescriptor versioned =
+                builder.property(ConfigOptions.TABLE_MERGE_ENGINE, MergeEngineType.VERSIONED)
+                        .property(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN, "ts")
+                        .build();
+        assertThatCode(() -> validate(versioned, null)).doesNotThrowAnyException();
+    }
+
+    @Test
+    void testWholeRowAddRequiredColumn() {
+        Schema original =
+                Schema.newBuilder()
+                        .column("k", DataTypes.INT())
+                        .column("ts", DataTypes.BIGINT().copy(false))
+                        .primaryKey("k")
+                        .sequenceGroup(
+                                Schema.SequenceGroup.builder("g")
+                                        .sequenceBy("ts")
+                                        .allColumns()
+                                        .build())
+                        .build();
+        TableDescriptor descriptor =
+                TableDescriptor.builder()
+                        .schema(original)
+                        .distributedBy(1)
+                        .property(ConfigOptions.TABLE_REPLICATION_FACTOR, 1)
+                        .build();
+        assertThatCode(() -> validate(descriptor, null)).doesNotThrowAnyException();
+        TableInfo table =
+                TableInfo.of(
+                        TablePath.of("db", "orders"), 1L, 1, descriptor, "file://remote", 1L, 1L);
+        Schema evolved =
+                Schema.newBuilder()
+                        .fromSchema(original)
+                        .column("added", DataTypes.INT().copy(false))
+                        .build();
+        assertThatThrownBy(() -> TableDescriptorValidation.validateAlterTableSchema(table, evolved))
+                .isInstanceOf(InvalidConfigException.class)
+                .hasMessageContaining("Protected column 'added'");
     }
 
     @Test
