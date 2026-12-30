@@ -56,6 +56,7 @@ import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.server.entity.DatabasePropertyChanges;
 import org.apache.fluss.server.entity.TablePropertyChanges;
 import org.apache.fluss.server.utils.TableDescriptorValidation;
+import org.apache.fluss.server.zk.ZkIndexOperations;
 import org.apache.fluss.server.zk.ZooKeeperClient;
 import org.apache.fluss.server.zk.data.DatabaseRegistration;
 import org.apache.fluss.server.zk.data.IndexRegistration;
@@ -678,8 +679,8 @@ public class MetadataManager {
                 Map<String, Integer> versions = new HashMap<>();
                 for (String name : indexNames) {
                     ZooKeeperClient.VersionedData<IndexRegistration> index =
-                            zookeeperClient
-                                    .getIndexRegistrationWithVersion(tablePath, name)
+                            ZkIndexOperations.getIndexRegistrationWithVersion(
+                                            zookeeperClient, tablePath, name)
                                     .orElseThrow(
                                             () ->
                                                     new KeeperException.NoNodeException(
@@ -691,7 +692,8 @@ public class MetadataManager {
                     }
                     versions.put(name, index.zkVersion());
                 }
-                zookeeperClient.dropIndexes(
+                ZkIndexOperations.dropIndexes(
+                        zookeeperClient,
                         tablePath,
                         table.zkVersion(),
                         current.getSchemaId() + 1,

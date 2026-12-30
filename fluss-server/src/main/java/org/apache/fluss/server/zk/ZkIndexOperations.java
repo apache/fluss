@@ -49,9 +49,10 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /** Stateless ZooKeeper helpers for physical index registration transactions and batch reads. */
-final class ZkIndexOperations {
+public final class ZkIndexOperations {
     private ZkIndexOperations() {}
 
     static void registerTableWithIndexes(
@@ -161,9 +162,16 @@ final class ZkIndexOperations {
         }
     }
 
-    static void dropIndexes(
+    /** Reads an index registration and its ZooKeeper version together. */
+    public static Optional<ZooKeeperClient.VersionedData<IndexRegistration>>
+            getIndexRegistrationWithVersion(ZooKeeperClient client, TablePath path, String name)
+                    throws Exception {
+        return client.getVersionedData(IndexZNode.path(path, name), IndexZNode::decode);
+    }
+
+    /** Publishes a schema and removes its dropped index registrations atomically. */
+    public static void dropIndexes(
             ZooKeeperClient client,
-            ZooKeeperOp zkOp,
             TablePath tablePath,
             int expectedTableZkVersion,
             int nextSchemaId,
@@ -172,14 +180,16 @@ final class ZkIndexOperations {
             int coordinatorEpochVersion)
             throws Exception {
         List<CuratorOp> ops = new ArrayList<>();
-        ops.add(zkOp.checkOp(TableZNode.path(tablePath), expectedTableZkVersion));
+        ops.add(client.zkOp.checkOp(TableZNode.path(tablePath), expectedTableZkVersion));
         ops.add(
-                zkOp.createOp(
+                client.zkOp.createOp(
                         SchemaZNode.path(tablePath, nextSchemaId),
                         SchemaZNode.encode(nextSchema),
                         CreateMode.PERSISTENT));
         for (Map.Entry<String, Integer> entry : indexZkVersions.entrySet()) {
-            ops.add(zkOp.deleteOp(IndexZNode.path(tablePath, entry.getKey()), entry.getValue()));
+            ops.add(
+                    client.zkOp.deleteOp(
+                            IndexZNode.path(tablePath, entry.getKey()), entry.getValue()));
         }
         List<CuratorOp> requests = client.wrapRequestsWithEpochCheck(ops, coordinatorEpochVersion);
         try {
