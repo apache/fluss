@@ -249,10 +249,13 @@ keep `allow` and set `'sequence-group.events.remove-record-on-delete' = 'true'`.
   protects.
 - In WAL mode, a full-row write with sequence groups still reads the previous value to compare sequences.
   The first accepted write for a new key emits an INSERT.
-- `ALTER TABLE ADD COLUMN` is supported. Newly added columns do not belong to a sequence group.
-  A full-row upsert from a writer using an older schema sets newly added columns to `NULL`, even if
-  every sequence group rejects the update. For a new key, this can insert a row with all non-key
-  columns set to `NULL`. Use a partial update to preserve columns outside the writer's target list.
+- `ALTER TABLE ADD COLUMN` is supported. With explicit column lists, newly added columns do not
+  belong to a sequence group: a full-row upsert from a writer using an older schema sets newly added
+  columns to `NULL`, even if every sequence group rejects the update (and for a new key, this can
+  insert a row with all non-key columns set to `NULL`); use a partial update to preserve columns
+  outside the writer's target list. With a whole-row sequence group (`columns = '*'`), newly added
+  business columns are protected automatically, so stale writes leave them unchanged while accepted
+  full-row writes from an older schema set them to `NULL`.
 
 ### Delete Behavior
 
