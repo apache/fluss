@@ -65,9 +65,7 @@ public class ServerMetadataSnapshot {
     // Coordinator always sends the field.
     private final Map<TablePartition, Integer> partitionBucketCounts;
 
-    // tableId -> bucketCountEpoch; a TabletServer keeps the latest value and ignores a lower
-    // epoch to prevent an older bucket layout (ALTER bucket.num) from replacing a newer one.
-    private final Map<Long, Long> bucketCountEpochByTableId;
+    private final Map<Long, TableTopologyMeta> tableTopologyByTableId;
 
     private final Map<Long, PartitionTombstone> partitionTombstones;
     private final Map<Long, IndexMetadataEntry> indexes;
@@ -111,6 +109,7 @@ public class ServerMetadataSnapshot {
         }
     }
 
+    /** Takes ownership of the routing maps for one immutable snapshot. */
     public ServerMetadataSnapshot(
             @Nullable ServerInfo coordinatorServer,
             Map<Integer, ServerInfo> aliveTabletServers,
@@ -120,7 +119,7 @@ public class ServerMetadataSnapshot {
             Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForTables,
             Map<Long, Map<Integer, BucketMetadata>> bucketMetadataMapForPartitions,
             Map<TablePartition, Integer> partitionBucketCounts,
-            Map<Long, Long> bucketCountEpochByTableId,
+            Map<Long, TableTopologyMeta> tableTopologyByTableId,
             Map<Long, PartitionTombstone> partitionTombstones,
             Map<Long, IndexMetadataEntry> indexes) {
         if (indexes.isEmpty()) {
@@ -155,7 +154,7 @@ public class ServerMetadataSnapshot {
         this.bucketMetadataMapForPartitions =
                 Collections.unmodifiableMap(bucketMetadataMapForPartitions);
         this.partitionBucketCounts = Collections.unmodifiableMap(partitionBucketCounts);
-        this.bucketCountEpochByTableId = Collections.unmodifiableMap(bucketCountEpochByTableId);
+        this.tableTopologyByTableId = Collections.unmodifiableMap(tableTopologyByTableId);
     }
 
     /** Create an empty cluster instance with no nodes and no table-buckets. */
@@ -269,12 +268,15 @@ public class ServerMetadataSnapshot {
      * without the field, read as 0).
      */
     public OptionalLong getBucketCountEpoch(long tableId) {
-        Long epoch = bucketCountEpochByTableId.get(tableId);
-        return epoch == null ? OptionalLong.empty() : OptionalLong.of(epoch);
+        TableTopologyMeta topology = tableTopologyByTableId.get(tableId);
+        return topology == null
+                ? OptionalLong.empty()
+                : OptionalLong.of(topology.getBucketCountEpoch());
     }
 
-    public Map<Long, Long> getBucketCountEpochByTableId() {
-        return bucketCountEpochByTableId;
+    /** Returns table layouts by generation, including tables without any partitions. */
+    public Map<Long, TableTopologyMeta> getTableTopologyByTableId() {
+        return tableTopologyByTableId;
     }
 
     public Map<PhysicalTablePath, Long> getPartitionIdByPath() {
