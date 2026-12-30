@@ -21,7 +21,7 @@ import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.record.ChangeType;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import javax.annotation.Nullable;
 
@@ -35,7 +35,7 @@ import static org.apache.fluss.utils.Preconditions.checkState;
 public final class DeletionVectorLogFilter {
 
     private final TableBucket bucket;
-    private final Roaring64Bitmap maskedOffsets;
+    private final Roaring64NavigableMap maskedOffsets;
     // masked versions the split has read
     private long actualMaskedOffsetCount;
     private long lastOffset = -1;

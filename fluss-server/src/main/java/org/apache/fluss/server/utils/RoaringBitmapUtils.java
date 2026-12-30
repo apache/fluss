@@ -20,6 +20,7 @@ package org.apache.fluss.server.utils;
 
 import org.roaringbitmap.RoaringBitmap;
 import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -70,5 +71,19 @@ public final class RoaringBitmapUtils {
     public static void deserializeRoaringBitmap64(Roaring64Bitmap bitmap, byte[] bytes)
             throws IOException {
         bitmap.deserialize(ByteBuffer.wrap(bytes));
+    }
+
+    /**
+     * Serializes a 64-bit bitmap in the portable format, which other languages can read too, unlike
+     * the one of {@link #serializeRoaringBitmap64}.
+     */
+    public static byte[] serializePortableRoaringBitmap64(Roaring64NavigableMap bitmap)
+            throws IOException {
+        bitmap.runOptimize();
+        try (ByteArrayOutputStream output = new ByteArrayOutputStream();
+                DataOutputStream dataOutput = new DataOutputStream(output)) {
+            bitmap.serializePortable(dataOutput);
+            return output.toByteArray();
+        }
     }
 }

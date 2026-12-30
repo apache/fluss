@@ -20,7 +20,7 @@ package org.apache.fluss.client.table.scanner.deletionvectors;
 import org.apache.fluss.lake.source.LakeSplit;
 import org.apache.fluss.lake.source.TestingLakeSplit;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.io.ByteArrayOutputStream;
 import java.io.DataOutputStream;
@@ -37,7 +37,7 @@ class DeletionVectorTestUtils {
     /** Returns a serialized bitmap of the values. */
     static byte[] bitmap(long... values) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        Roaring64Bitmap.bitmapOf(values).serialize(new DataOutputStream(out));
+        Roaring64NavigableMap.bitmapOf(values).serializePortable(new DataOutputStream(out));
         return out.toByteArray();
     }
 

@@ -55,7 +55,6 @@ import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.replica.Replica;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
-import org.apache.fluss.server.utils.RoaringBitmapUtils;
 import org.apache.fluss.server.zk.data.BucketAssignment;
 import org.apache.fluss.server.zk.data.TableAssignment;
 import org.apache.fluss.server.zk.data.lake.LakeTable.LakeSnapshotMetadata;
@@ -65,10 +64,12 @@ import org.apache.fluss.utils.json.TableBucketOffsets;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import javax.annotation.Nullable;
 
+import java.io.ByteArrayInputStream;
+import java.io.DataInputStream;
 import java.io.IOException;
 import java.time.Duration;
 import java.util.Arrays;
@@ -472,9 +473,9 @@ class DeletionVectorTableITCase {
                 .containsExactly(logDeletionVector);
     }
 
-    private static Roaring64Bitmap deserialize(byte[] bytes) throws IOException {
-        Roaring64Bitmap bitmap = new Roaring64Bitmap();
-        RoaringBitmapUtils.deserializeRoaringBitmap64(bitmap, bytes);
+    private static Roaring64NavigableMap deserialize(byte[] bytes) throws IOException {
+        Roaring64NavigableMap bitmap = new Roaring64NavigableMap();
+        bitmap.deserializePortable(new DataInputStream(new ByteArrayInputStream(bytes)));
         return bitmap;
     }
 

@@ -19,7 +19,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.utils.BytesUtils;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -56,7 +56,7 @@ final class DeletionVectorsTestUtils {
     }
 
     /** Returns the rows of {@code keys} in {@code index}, by data file. */
-    static Map<String, Roaring64Bitmap> lookup(PositionIndex index, String... keys)
+    static Map<String, Roaring64NavigableMap> lookup(PositionIndex index, String... keys)
             throws IOException {
         return index.lookup(
                 Arrays.stream(keys)

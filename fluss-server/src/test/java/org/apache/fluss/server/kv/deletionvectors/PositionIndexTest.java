@@ -28,7 +28,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.io.File;
 import java.io.IOException;
@@ -45,7 +45,7 @@ import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
-import static org.roaringbitmap.longlong.Roaring64Bitmap.bitmapOf;
+import static org.roaringbitmap.longlong.Roaring64NavigableMap.bitmapOf;
 
 /** Tests for {@link PositionIndex}. */
 class PositionIndexTest {
@@ -284,7 +284,7 @@ class PositionIndexTest {
         return delta;
     }
 
-    private Map<String, Roaring64Bitmap> lookup(String... keys) throws IOException {
+    private Map<String, Roaring64NavigableMap> lookup(String... keys) throws IOException {
         return DeletionVectorsTestUtils.lookup(index, keys);
     }
 }

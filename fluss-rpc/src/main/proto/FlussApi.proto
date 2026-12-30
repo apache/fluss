@@ -1117,7 +1117,7 @@ message GetDeletionVectorsRequest {
 
 message GetDeletionVectorsResponse {
   repeated PbLakeDvEntry lake_dv_entries = 1;
-  // Serialized Roaring64Bitmap of the masked log offsets; unset if none.
+  // 64-bit Roaring bitmap of the masked log offsets, in the portable format; unset if none.
   optional bytes log_dv_bitmap = 2;
   // Exclusive end offset of the masked log range.
   required int64 log_end_offset = 3;
@@ -2000,6 +2000,6 @@ message PbUnionReadLogRange {
 
 message PbLakeDvEntry {
   required string file_path = 1;
-  // Serialized Roaring64Bitmap of the masked row positions.
+  // 64-bit Roaring bitmap of the masked row positions, in the portable format.
   required bytes deleted_positions_bitmap = 2;
 }

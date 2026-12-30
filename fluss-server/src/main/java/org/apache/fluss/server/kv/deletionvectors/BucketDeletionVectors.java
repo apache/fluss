@@ -19,7 +19,7 @@ package org.apache.fluss.server.kv.deletionvectors;
 
 import org.apache.fluss.annotation.Internal;
 
-import org.roaringbitmap.longlong.Roaring64Bitmap;
+import org.roaringbitmap.longlong.Roaring64NavigableMap;
 
 import java.util.Map;
 
@@ -33,15 +33,15 @@ public final class BucketDeletionVectors {
     private final long lakeSnapshotId;
     private final long logStartOffset;
     private final long logEndOffset;
-    private final Roaring64Bitmap logDeletionVector;
-    private final Map<String, Roaring64Bitmap> lakeDeletionVectors;
+    private final Roaring64NavigableMap logDeletionVector;
+    private final Map<String, Roaring64NavigableMap> lakeDeletionVectors;
 
     BucketDeletionVectors(
             long lakeSnapshotId,
             long logStartOffset,
             long logEndOffset,
-            Roaring64Bitmap logDeletionVector,
-            Map<String, Roaring64Bitmap> lakeDeletionVectors) {
+            Roaring64NavigableMap logDeletionVector,
+            Map<String, Roaring64NavigableMap> lakeDeletionVectors) {
         this.lakeSnapshotId = lakeSnapshotId;
         this.logStartOffset = logStartOffset;
         this.logEndOffset = logEndOffset;
@@ -65,12 +65,12 @@ public final class BucketDeletionVectors {
     }
 
     /** Returns the log offsets of superseded versions. */
-    public Roaring64Bitmap getLogDeletionVector() {
+    public Roaring64NavigableMap getLogDeletionVector() {
         return logDeletionVector;
     }
 
     /** Returns the lake deletion vectors by data file. */
-    public Map<String, Roaring64Bitmap> getLakeDeletionVectors() {
+    public Map<String, Roaring64NavigableMap> getLakeDeletionVectors() {
         return lakeDeletionVectors;
     }
 }

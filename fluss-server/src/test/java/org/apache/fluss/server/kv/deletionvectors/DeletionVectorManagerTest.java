@@ -39,7 +39,7 @@ import static org.apache.fluss.server.kv.deletionvectors.PendingDeletes.BATCH_SI
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
-import static org.roaringbitmap.longlong.Roaring64Bitmap.bitmapOf;
+import static org.roaringbitmap.longlong.Roaring64NavigableMap.bitmapOf;
 
 /** Tests for {@link DeletionVectorManager}. */
 class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
