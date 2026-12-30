@@ -40,7 +40,6 @@ import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
 import io.github.fluss_contrib.rocksdb.PlainTableConfig;
-import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.Statistics;
@@ -89,8 +88,6 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** The configurations from file. */
     private final ReadableConfig configuration;
-
-    @Nullable private final PrefixLayout prefixLayout;
 
     private final boolean enableStatistics;
 
@@ -172,27 +169,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
             RateLimiter sharedRateLimiter,
             @Nullable Cache sharedBlockCache,
             @Nullable WriteBufferManager sharedWriteBufferManager) {
-        this(
-                configuration,
-                instanceBasePath,
-                enableStatistics,
-                sharedRateLimiter,
-                sharedBlockCache,
-                sharedWriteBufferManager,
-                null);
-    }
-
-    /** Creates RocksDB options with a matching prefix extractor and Bloom filter policy. */
-    public RocksDBResourceContainer(
-            ReadableConfig configuration,
-            @Nullable File instanceBasePath,
-            boolean enableStatistics,
-            RateLimiter sharedRateLimiter,
-            @Nullable Cache sharedBlockCache,
-            @Nullable WriteBufferManager sharedWriteBufferManager,
-            @Nullable PrefixLayout prefixLayout) {
         validateConfiguration(configuration);
-        this.prefixLayout = prefixLayout;
         this.configuration = configuration;
 
         this.instanceRocksDBPath =
@@ -218,8 +195,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
             @Nullable File instanceBasePath,
             boolean enableStatistics,
             RateLimiter sharedRateLimiter,
-            RocksDBMemoryManager.Lease lease,
-            @Nullable PrefixLayout prefixLayout) {
+            RocksDBMemoryManager.Lease lease) {
         RocksDBResourceContainer container =
                 new RocksDBResourceContainer(
                         configuration,
@@ -227,8 +203,7 @@ public class RocksDBResourceContainer implements AutoCloseable {
                         enableStatistics,
                         sharedRateLimiter,
                         lease.getCache(),
-                        lease.getWriteBufferManager(),
-                        prefixLayout);
+                        lease.getWriteBufferManager());
         container.managedMemoryLease = lease;
         return container;
     }
@@ -340,9 +315,6 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
         // load configurable options on top of pre-defined profile
         setColumnFamilyOptionsFromConfigurableOptions(opt, handlesToClose);
-        if (prefixLayout != null) {
-            opt.useLayoutPrefixExtractor(prefixLayout);
-        }
         return opt;
     }
 
@@ -540,11 +512,10 @@ public class RocksDBResourceContainer implements AutoCloseable {
         boolean managedMemoryEnabled =
                 configuration.get(ConfigOptions.KV_ROCKSDB_MANAGED_MEMORY_MAX_SIZE).getBytes() > 0;
         boolean partitioning = usePartitionedIndexFilters(configuration, managedMemoryEnabled);
-        boolean wholeKeyFiltering = internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER);
-        boolean hasBloomFilter = wholeKeyFiltering || prefixLayout != null;
+        boolean useBloomFilter = internalGetOption(ConfigOptions.KV_USE_BLOOM_FILTER);
         blockBasedTableConfig.setIndexType(
                 partitioning ? IndexType.kTwoLevelIndexSearch : IndexType.kBinarySearch);
-        blockBasedTableConfig.setPartitionFilters(partitioning && hasBloomFilter);
+        blockBasedTableConfig.setPartitionFilters(partitioning && useBloomFilter);
 
         // Configure index and filter blocks caching
         blockBasedTableConfig.setCacheIndexAndFilterBlocks(
@@ -559,11 +530,11 @@ public class RocksDBResourceContainer implements AutoCloseable {
                 managedMemoryEnabled
                         || internalGetOption(ConfigOptions.KV_PIN_TOP_LEVEL_INDEX_AND_FILTER));
 
-        if (hasBloomFilter) {
+        if (useBloomFilter) {
             final double bitsPerKey = internalGetOption(ConfigOptions.KV_BLOOM_FILTER_BITS_PER_KEY);
             BloomFilter bloomFilter = new BloomFilter(bitsPerKey);
             handlesToClose.add(bloomFilter);
-            blockBasedTableConfig.setWholeKeyFiltering(wholeKeyFiltering);
+            blockBasedTableConfig.setWholeKeyFiltering(true);
             blockBasedTableConfig.setFilterPolicy(bloomFilter);
         }
 

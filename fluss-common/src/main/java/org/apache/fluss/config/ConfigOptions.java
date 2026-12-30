@@ -3168,20 +3168,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(true)
                     .withDescription(
-                            "Adds whole-key entries to Bloom filters in new SST files. "
-                                    + "This setting is independent of `kv.rocksdb.use-prefix-bloom-filter`.");
-
-    public static final ConfigOption<Boolean> KV_USE_PREFIX_BLOOM_FILTER =
-            key("kv.rocksdb.use-prefix-bloom-filter")
-                    .booleanType()
-                    .defaultValue(false)
-                    .withDescription(
-                            "Adds prefix entries to Bloom filters for primary-key KV tables whose bucket keys "
-                                    + "form a supported strict prefix of the physical primary key. "
-                                    + "This setting is independent of `kv.rocksdb.use-bloom-filter`. "
-                                    + "Unsupported key layouts and historical KV state retain their existing behavior, "
-                                    + "with fallback reasons logged at DEBUG. Restart TabletServers to apply to existing KV instances. "
-                                    + "New SST files acquire these filters during flush and compaction. Existing SSTs remain readable.");
+                            "If true, every newly created SST file will contain a Bloom filter. "
+                                    + "It is enabled by default.");
 
     public static final ConfigOption<Double> KV_BLOOM_FILTER_BITS_PER_KEY =
             key("kv.rocksdb.bloom-filter.bits-per-key")
@@ -3219,8 +3207,8 @@ public class ConfigOptions {
                     .booleanType()
                     .defaultValue(false)
                     .withDescription(
-                            "Enables partitioned indexes and partitions any whole-key or prefix Bloom filters "
-                                    + "enabled for the table. Managed RocksDB memory always enables partitioning. "
+                            "Enables partitioned indexes and, when Bloom filters are enabled, partitioned filters. "
+                                    + "Managed RocksDB memory always enables partitioning. "
                                     + "Requires a positive `kv.rocksdb.block.metadata-blocksize`. "
                                     + "Only newly generated SSTs "
                                     + "use this format; existing SSTs remain readable when this option is enabled or disabled. "
