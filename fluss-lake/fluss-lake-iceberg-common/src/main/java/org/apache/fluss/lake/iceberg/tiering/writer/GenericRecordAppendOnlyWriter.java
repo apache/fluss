@@ -18,6 +18,8 @@
 
 package org.apache.fluss.lake.iceberg.tiering.writer;
 
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexBuffer.RowPositionProvider;
+
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
@@ -31,7 +33,8 @@ import java.io.IOException;
 import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toPartition;
 
 /** Writes data files without generating deletes, even for tables with identifier fields. */
-public class GenericRecordAppendOnlyWriter extends BaseTaskWriterAdapter {
+public class GenericRecordAppendOnlyWriter extends BaseTaskWriterAdapter
+        implements RowPositionProvider {
 
     private final RollingFileWriter currentWriter;
 
@@ -47,12 +50,12 @@ public class GenericRecordAppendOnlyWriter extends BaseTaskWriterAdapter {
         currentWriter = new RollingFileWriter(toPartition(icebergTable, partitionName, bucket));
     }
 
-    /** Returns the path that will receive the next record. */
+    @Override
     public CharSequence currentPath() {
         return currentWriter.currentPath();
     }
 
-    /** Returns the zero-based position of the next record in the current file. */
+    @Override
     public long currentRows() {
         return currentWriter.currentRows();
     }

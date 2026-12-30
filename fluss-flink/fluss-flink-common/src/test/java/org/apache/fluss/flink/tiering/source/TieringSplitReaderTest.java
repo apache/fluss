@@ -23,6 +23,7 @@ import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.AppendWriter;
 import org.apache.fluss.client.table.writer.TableWriter;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSnapshotSplit;
@@ -33,6 +34,7 @@ import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.lake.writer.LakeWriter;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.metadata.MergeEngineType;
@@ -70,6 +72,89 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** UT for {@link TieringSplitReader}. */
 class TieringSplitReaderTest extends FlinkTestBase {
+
+    @Test
+    void testUpdatePositionIndexesBeforeSwitchingTables() throws Exception {
+        TablePath path = tableNames.tablePath("fluss", "index_update");
+        TablePath other = tableNames.tablePath("fluss", "other_index_update");
+        long first = createTable(path, DEFAULT_PK_TABLE_DESCRIPTOR);
+        long second = createTable(other, DEFAULT_PK_TABLE_DESCRIPTOR);
+        TestingLakeTieringFactory factory = new TestingLakeTieringFactory();
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                TieringSplitReader<TestingWriteResult> reader =
+                        createTieringReader(connection, factory)) {
+            List<FlinkTieringSplit> splits = new ArrayList<>();
+            for (int i = 0; i < 3; i++) {
+                splits.add(
+                        new FlinkTieringSplit(
+                                new LakeFileChangeSplit(
+                                        i < 2 ? path : other,
+                                        new TableBucket(i < 2 ? first : second, i % 2),
+                                        null,
+                                        i < 2 ? 2 : 1,
+                                        i % 2,
+                                        123,
+                                        10,
+                                        11,
+                                        Collections.emptyList(),
+                                        Collections.singletonList("file"))));
+            }
+            reader.handleSplitsChanges(new SplitsAddition<>(splits));
+            for (long id : new long[] {first, first, second}) {
+                RecordsWithSplitIds<TableBucketWriteResult<TestingWriteResult>> records =
+                        reader.fetch();
+                assertThat(records.nextSplit()).isNotNull();
+                TableBucketWriteResult<TestingWriteResult> result = records.nextRecordFromSplit();
+                assertThat(result.tableBucket().getTableId()).isEqualTo(id);
+                assertThat(result.targetLakeSnapshotId()).isEqualTo(11);
+                assertThat(result.logEndOffset()).isNegative();
+                assertThat(result.failureReason()).isNull();
+                assertThat(result.writeResult()).isNull();
+                assertThat(result.positionIndexDelta().getBucket()).isEqualTo(result.tableBucket());
+                assertThat(result.positionIndexDelta().getBaseSnapshotId()).isEqualTo(10);
+                assertThat(result.positionIndexDelta().getRemovedFiles()).containsExactly("file");
+            }
+            assertThat(factory.getCreatedLakeWriters()).isEmpty();
+        }
+    }
+
+    @Test
+    void testFailedPositionIndexBuildFailsSplit() throws Exception {
+        TablePath path = tableNames.tablePath("fluss", "failed_index_update");
+        long tableId = createTable(path, DEFAULT_PK_TABLE_DESCRIPTOR);
+        LakeFileChangeSplit split =
+                new LakeFileChangeSplit(
+                        path,
+                        new TableBucket(tableId, 0),
+                        null,
+                        1,
+                        0,
+                        123,
+                        10,
+                        11,
+                        Collections.singletonList(new byte[] {1}),
+                        Collections.singletonList("old"));
+        try (Connection connection =
+                        ConnectionFactory.createConnection(
+                                FLUSS_CLUSTER_EXTENSION.getClientConfig());
+                TieringSplitReader<TestingWriteResult> reader =
+                        createTieringReader(connection, new TestingLakeTieringFactory())) {
+            reader.handleSplitsChanges(
+                    new SplitsAddition<>(Collections.singletonList(new FlinkTieringSplit(split))));
+            RecordsWithSplitIds<TableBucketWriteResult<TestingWriteResult>> records =
+                    reader.fetch();
+            assertThat(records.nextSplit()).isEqualTo(split.splitId());
+            TableBucketWriteResult<TestingWriteResult> result = records.nextRecordFromSplit();
+            // The values lake cannot open the added file. No partial delta may be published.
+            assertThat(result.failureReason()).contains("UnsupportedOperationException");
+            assertThat(result.positionIndexDelta()).isNull();
+            assertThat(result.baseLakeSnapshotId()).isEqualTo(10);
+            assertThat(result.targetLakeSnapshotId()).isEqualTo(11);
+            assertThat(records.finishedSplits()).containsExactly(split.splitId());
+        }
+    }
 
     @Test
     void testTieringTable() throws Exception {
@@ -542,15 +627,7 @@ class TieringSplitReaderTest extends FlinkTestBase {
     }
 
     private TieringSplitReader<TestingWriteResult> createTieringReader(Connection connection) {
-        final TieringMetrics tieringMetrics =
-                new TieringMetrics(
-                        InternalSourceReaderMetricGroup.mock(
-                                new MetricListener().getMetricGroup()));
-        return new TieringSplitReader<>(
-                connection,
-                new TestingLakeTieringFactory(),
-                Thread.currentThread().getContextClassLoader(),
-                tieringMetrics);
+        return createTieringReader(connection, new TestingLakeTieringFactory());
     }
 
     private TieringSplitReader<TestingWriteResult> createTieringReader(
@@ -563,7 +640,10 @@ class TieringSplitReaderTest extends FlinkTestBase {
                 connection,
                 lakeTieringFactory,
                 Thread.currentThread().getContextClassLoader(),
-                tieringMetrics);
+                TieringSplitReader.DEFAULT_POLL_TIMEOUT,
+                tieringMetrics,
+                null,
+                new TestingValuesLakeStorage());
     }
 
     private void verifyTieringRows(

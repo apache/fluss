@@ -150,14 +150,15 @@ public interface LakeCommitter<WriteResult, CommittableT> extends AutoCloseable 
     void abort(CommittableT committable) throws IOException;
 
     /**
-     * Returns the properties of the specified snapshot. Required for tables with deletion vectors.
+     * Protects a snapshot from expiration.
      *
-     * @throws IOException if the snapshot is unavailable
-     * @throws UnsupportedOperationException if the lake cannot read snapshot properties
+     * <p>Repeated calls must be safe and must not remove protection from newer snapshots.
+     *
+     * @param snapshotId the ID of the snapshot to protect
+     * @throws IOException if the snapshot cannot be protected
+     * @since 1.1
      */
-    default Map<String, String> getSnapshotProperties(long snapshotId) throws IOException {
-        throw new UnsupportedOperationException("Reading snapshot properties is not supported.");
-    }
+    default void protectSnapshot(long snapshotId) throws IOException {}
 
     /**
      * Get missing lake snapshot that has been committed to lake but didn't commit to fluss.

@@ -62,7 +62,6 @@ import org.slf4j.LoggerFactory;
 import javax.annotation.Nullable;
 
 import java.io.IOException;
-import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -251,7 +250,7 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
 
                     @Override
                     public void commit(TableMetadata base, TableMetadata update) {
-                        update = withRegisteredTag(update);
+                        update = withRegisteredTag(update, update.currentSnapshot());
                         try {
                             ops.commit(base, update);
                         } catch (CommitFailedException e) {
@@ -265,26 +264,34 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
         return Transactions.newTransaction(icebergTable.name(), transactionOps);
     }
 
-    // The next DV round needs this snapshot to resolve position deletes.
-    private static TableMetadata withRegisteredTag(TableMetadata metadata) {
-        SnapshotRef existing = metadata.ref(REGISTERED_TAG);
-        ValidationException.check(
-                existing == null || existing.isTag(), "%s is a branch", REGISTERED_TAG);
-        SnapshotRef tag =
-                SnapshotRef.tagBuilder(metadata.currentSnapshot().snapshotId())
-                        .maxRefAgeMs(Long.MAX_VALUE)
-                        .build();
-        return TableMetadata.buildFrom(metadata).setRef(REGISTERED_TAG, tag).build();
-    }
-
     @Override
-    public Map<String, String> getSnapshotProperties(long snapshotId) throws IOException {
-        Snapshot snapshot = icebergTable.snapshot(snapshotId);
+    public void protectSnapshot(long snapshotId) throws IOException {
+        TableOperations ops = ((HasTableOperations) icebergTable).operations();
+        TableMetadata metadata = ops.refresh();
+        Snapshot snapshot = metadata.snapshot(snapshotId);
         if (snapshot == null) {
             throw new IOException("Missing Iceberg snapshot " + snapshotId);
         }
-        Map<String, String> summary = snapshot.summary();
-        return summary == null ? Collections.emptyMap() : summary;
+        TableMetadata update = withRegisteredTag(metadata, snapshot);
+        if (update != metadata) {
+            // Commit against the checked metadata so a concurrent commit cannot lose its tag.
+            ops.commit(metadata, update);
+        }
+    }
+
+    private static TableMetadata withRegisteredTag(TableMetadata metadata, Snapshot snapshot) {
+        SnapshotRef existing = metadata.ref(REGISTERED_TAG);
+        if (existing != null) {
+            ValidationException.check(existing.isTag(), "%s is a branch", REGISTERED_TAG);
+            // A delayed retry must not move the tag back to an older snapshot.
+            Snapshot tagged = metadata.snapshot(existing.snapshotId());
+            if (tagged.sequenceNumber() >= snapshot.sequenceNumber()) {
+                return metadata;
+            }
+        }
+        SnapshotRef tag =
+                SnapshotRef.tagBuilder(snapshot.snapshotId()).maxRefAgeMs(Long.MAX_VALUE).build();
+        return TableMetadata.buildFrom(metadata).setRef(REGISTERED_TAG, tag).build();
     }
 
     @Nullable
@@ -353,8 +360,13 @@ public class IcebergLakeCommitter implements LakeCommitter<IcebergWriteResult, I
                 throw new IOException(
                         "Missing position index delta manifest path for snapshot " + id);
             }
-        } else if (!DataOperations.REPLACE.equals(snapshot.operation())
-                && changesFiles(snapshot, icebergTable.io())) {
+        } else if (DataOperations.REPLACE.equals(snapshot.operation())) {
+            FileIO io = icebergTable.io();
+            if (snapshot.addedDataFiles(io).iterator().hasNext()
+                    && !snapshot.removedDataFiles(io).iterator().hasNext()) {
+                throw stopped(base, current, "rewrite only added data files at snapshot " + id);
+            }
+        } else if (changesFiles(snapshot, icebergTable.io())) {
             throw stopped(base, current, "another engine changed rows at snapshot " + id);
         }
     }

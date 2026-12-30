@@ -20,12 +20,12 @@ package org.apache.fluss.flink.tiering.source;
 import org.apache.fluss.annotation.Internal;
 import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
-import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.flink.adapter.SingleThreadMultiplexSourceReaderBaseAdapter;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.tiering.source.state.TieringSplitState;
+import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 
 import org.apache.flink.api.connector.source.SourceEvent;
@@ -60,6 +60,7 @@ public final class TieringSourceReader<WriteResult>
             SourceReaderContext context,
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
+            LakeStorage lakeStorage,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
             String[] ioTmpDirs) {
@@ -70,6 +71,7 @@ public final class TieringSourceReader<WriteResult>
                         context,
                         connection,
                         lakeTieringFactory,
+                        lakeStorage,
                         tieringMetrics,
                         pollTimeout,
                         ioTmpDirs),
@@ -85,6 +87,7 @@ public final class TieringSourceReader<WriteResult>
             SourceReaderContext context,
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
+            LakeStorage lakeStorage,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
             String[] ioTmpDirs) {
@@ -98,7 +101,8 @@ public final class TieringSourceReader<WriteResult>
                                 userClassLoader,
                                 pollTimeout,
                                 tieringMetrics,
-                                ioTmpDirs),
+                                ioTmpDirs,
+                                lakeStorage),
                 context.getConfiguration(),
                 (ignore) -> {});
     }
@@ -124,12 +128,7 @@ public final class TieringSourceReader<WriteResult>
 
     @Override
     protected TieringSplitState initializedState(FlinkTieringSplit split) {
-        TieringSplit tieringSplit = split.unwrap();
-        if (tieringSplit.isTieringSnapshotSplit() || tieringSplit.isTieringLogSplit()) {
-            return new TieringSplitState(tieringSplit);
-        } else {
-            throw new UnsupportedOperationException("Unsupported split type: " + split);
-        }
+        return new TieringSplitState(split.unwrap());
     }
 
     @Override

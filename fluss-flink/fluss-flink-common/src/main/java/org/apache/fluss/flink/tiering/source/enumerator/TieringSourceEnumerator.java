@@ -22,6 +22,8 @@ import org.apache.fluss.client.Connection;
 import org.apache.fluss.client.ConnectionFactory;
 import org.apache.fluss.client.admin.Admin;
 import org.apache.fluss.client.metadata.MetadataUpdater;
+import org.apache.fluss.client.tiering.LakeFileChangeSplit;
+import org.apache.fluss.client.tiering.TieringCommitterInitContext;
 import org.apache.fluss.client.tiering.TieringLogSplit;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.client.tiering.TieringSplitGenerator;
@@ -30,11 +32,14 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.metrics.FlinkMetricRegistry;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
 import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
+import org.apache.fluss.flink.tiering.event.LakeFileChangesProcessedEvent;
 import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.tiering.source.state.TieringSourceEnumeratorState;
+import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.committer.TieringStats;
+import org.apache.fluss.lake.lakestorage.LakeStorage;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
 import org.apache.fluss.lake.writer.TieringTableValidator;
 import org.apache.fluss.metadata.TableBucket;
@@ -56,7 +61,6 @@ import org.apache.flink.api.connector.source.ReaderInfo;
 import org.apache.flink.api.connector.source.SourceEvent;
 import org.apache.flink.api.connector.source.SplitEnumerator;
 import org.apache.flink.api.connector.source.SplitEnumeratorContext;
-import org.apache.flink.api.java.tuple.Tuple3;
 import org.apache.flink.metrics.groups.SplitEnumeratorMetricGroup;
 import org.apache.flink.util.FlinkRuntimeException;
 import org.slf4j.Logger;
@@ -72,6 +76,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CompletableFuture;
@@ -88,6 +93,7 @@ import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnum
 import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator.HeartBeatHelper.heartBeatWithRequestNewTieringTable;
 import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator.HeartBeatHelper.tieringTableHeartBeat;
 import static org.apache.fluss.flink.tiering.source.enumerator.TieringSourceEnumerator.HeartBeatHelper.waitHeartbeatResponse;
+import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
  * An implementation of {@link SplitEnumerator} used to request {@link TieringSplit} from Fluss
@@ -115,6 +121,7 @@ public class TieringSourceEnumerator
     private final Configuration lakeTieringConfig;
     private final SplitEnumeratorContext<FlinkTieringSplit> context;
     private final LakeTieringFactory<?, ?> lakeTieringFactory;
+    private final LakeStorage lakeStorage;
     private final ScheduledExecutorService timerService;
     private final SplitEnumeratorMetricGroup enumeratorMetricGroup;
     private final AutoCloseable tieringMetrics;
@@ -123,12 +130,11 @@ public class TieringSourceEnumerator
     private final Deque<TieringSplit> pendingSplits;
     private final Set<Integer> readersAwaitingSplit;
 
-    private final Map<Long, Long> tieringTableEpochs;
+    private final Map<Long, TieringTable> tieringTables = new ConcurrentHashMap<>();
     // table id -> epoch of the coordinator that assigned it; the coordinator fences reports by it
     private final Map<Long, Integer> tableCoordinatorEpochs;
     private final Map<Long, Long> failedTableEpochs;
     private final Map<Long, TieringFinishInfo> finishedTables;
-    private final Set<Long> tieringReachMaxDurationsTables;
 
     // lazily instantiated
     private RpcClient rpcClient;
@@ -145,30 +151,20 @@ public class TieringSourceEnumerator
     /** Tracks a pending delayed poll, but not an in-flight request. */
     private boolean delayedPollScheduled = false;
 
-    public TieringSourceEnumerator(
-            Configuration flussConf,
-            SplitEnumeratorContext<FlinkTieringSplit> context,
-            LakeTieringFactory<?, ?> lakeTieringFactory,
-            long pollTieringTableIntervalMs) {
-        this(
-                flussConf,
-                new Configuration(),
-                context,
-                lakeTieringFactory,
-                pollTieringTableIntervalMs);
-    }
-
+    /** Creates an enumerator that checks the lake for file changes before tiering new logs. */
     public TieringSourceEnumerator(
             Configuration flussConf,
             Configuration lakeTieringConfig,
             SplitEnumeratorContext<FlinkTieringSplit> context,
             LakeTieringFactory<?, ?> lakeTieringFactory,
+            LakeStorage lakeStorage,
             long pollTieringTableIntervalMs) {
         this(
                 flussConf,
                 lakeTieringConfig,
                 context,
                 lakeTieringFactory,
+                lakeStorage,
                 pollTieringTableIntervalMs,
                 Executors.newSingleThreadScheduledExecutor(
                         r -> new Thread(r, "Tiering-Timer-Thread")));
@@ -180,22 +176,22 @@ public class TieringSourceEnumerator
             Configuration lakeTieringConfig,
             SplitEnumeratorContext<FlinkTieringSplit> context,
             LakeTieringFactory<?, ?> lakeTieringFactory,
+            LakeStorage lakeStorage,
             long pollTieringTableIntervalMs,
             ScheduledExecutorService timerService) {
         this.flussConf = flussConf;
         this.lakeTieringConfig = lakeTieringConfig;
         this.context = context;
         this.lakeTieringFactory = lakeTieringFactory;
+        this.lakeStorage = checkNotNull(lakeStorage, "Lake storage is required for tiering.");
         this.timerService = timerService;
         this.enumeratorMetricGroup = context.metricGroup();
         this.pollTieringTableIntervalMs = pollTieringTableIntervalMs;
         this.pendingSplits = new ConcurrentLinkedDeque<>();
         this.readersAwaitingSplit = Collections.synchronizedSet(new TreeSet<>());
-        this.tieringTableEpochs = new ConcurrentHashMap<>();
         this.tableCoordinatorEpochs = new ConcurrentHashMap<>();
         this.finishedTables = new ConcurrentHashMap<>();
         this.failedTableEpochs = new ConcurrentHashMap<>();
-        this.tieringReachMaxDurationsTables = Collections.synchronizedSet(new TreeSet<>());
         this.tieringMetrics =
                 TieringMetrics.registerReadersAwaitingSplitRatio(
                         enumeratorMetricGroup,
@@ -264,7 +260,7 @@ public class TieringSourceEnumerator
             // Here we block to request a tiering table synchronously to avoid multiple threads
             // requesting tiering tables concurrently, which would cause the enumerator to contain
             // multiple tiering tables simultaneously. This is not optimal for tiering performance.
-            Tuple3<Long, Long, TablePath> tieringTable = null;
+            TieringTable tieringTable = null;
             Throwable throwable = null;
             try {
                 tieringTable = this.requestTieringTableSplitsViaHeartBeat();
@@ -338,40 +334,52 @@ public class TieringSourceEnumerator
 
     @Override
     public void handleSourceEvent(int subtaskId, SourceEvent sourceEvent) {
+        if (sourceEvent instanceof LakeFileChangesProcessedEvent) {
+            LakeFileChangesProcessedEvent event = (LakeFileChangesProcessedEvent) sourceEvent;
+            TieringTable table = tieringTables.get(event.getTableId());
+            if (!closed
+                    && table != null
+                    && table.completeFileChanges(event.getTargetLakeSnapshotId())) {
+                generateTieringSplits(table);
+            }
+            return;
+        }
+
         if (sourceEvent instanceof FinishedTieringEvent) {
             FinishedTieringEvent finishedTieringEvent = (FinishedTieringEvent) sourceEvent;
             long finishedTableId = finishedTieringEvent.getTableId();
-            Long tieringEpoch = tieringTableEpochs.remove(finishedTableId);
+            TieringTable table = tieringTables.remove(finishedTableId);
             LOG.info("Got FinishedTieringEvent for tiering table {}. ", finishedTableId);
-            if (tieringEpoch == null) {
+            if (table == null) {
                 // shouldn't happen, warn it
                 LOG.warn(
                         "The finished table {} is not in tiering table, won't report it to Fluss to mark as finished.",
                         finishedTableId);
             } else {
-                boolean isForceFinished = tieringReachMaxDurationsTables.remove(finishedTableId);
                 finishedTables.put(
                         finishedTableId,
                         TieringFinishInfo.from(
-                                tieringEpoch, isForceFinished, finishedTieringEvent.getStats()));
+                                table.epoch,
+                                table.reachedMaxDuration,
+                                finishedTieringEvent.getStats()));
             }
         }
 
         if (sourceEvent instanceof FailedTieringEvent) {
             FailedTieringEvent failedEvent = (FailedTieringEvent) sourceEvent;
             long failedTableId = failedEvent.getTableId();
-            Long tieringEpoch = tieringTableEpochs.remove(failedTableId);
+            TieringTable table = tieringTables.remove(failedTableId);
             LOG.info(
                     "Tiering table {} is failed, fail reason is {}.",
                     failedTableId,
                     failedEvent.failReason());
-            if (tieringEpoch == null) {
+            if (table == null) {
                 // shouldn't happen, warn it
                 LOG.warn(
                         "The failed table {} is not in tiering table, won't report it to Fluss to mark as failed.",
                         failedTableId);
             } else {
-                failedTableEpochs.put(failedTableId, tieringEpoch);
+                failedTableEpochs.put(failedTableId, table.epoch);
             }
         }
 
@@ -383,52 +391,49 @@ public class TieringSourceEnumerator
     }
 
     private void handleSourceReaderFailOver() {
-        LOG.info(
-                "Handling source reader fail over, mark current tiering table epoch {} as failed.",
-                tieringTableEpochs);
-        // we need to make all as failed
-        failedTableEpochs.putAll(new HashMap<>(tieringTableEpochs));
-        tieringTableEpochs.clear();
-        tieringReachMaxDurationsTables.clear();
-        // also clean all pending splits since we mark all as failed
+        // Any active table may have lost split results when the readers restarted.
+        Map<Long, Long> activeTableEpochs = new HashMap<>();
+        tieringTables.forEach((id, table) -> activeTableEpochs.put(id, table.epoch));
+        LOG.info("Marking table epochs {} as failed on reader failover.", activeTableEpochs);
+        failedTableEpochs.putAll(activeTableEpochs);
+
+        // Discard the failed assignments and their splits. Late timers and planning callbacks
+        // will no longer match the current assignment.
+        tieringTables.clear();
         pendingSplits.clear();
         if (!failedTableEpochs.isEmpty()) {
-            // call one round of heartbeat to notify table has been finished or failed
+            // Report failures immediately so the coordinator can reschedule these tables.
             requestTableAndAssign(0);
         }
     }
 
-    @VisibleForTesting
-    protected void handleTableTieringReachMaxDuration(
-            TablePath tablePath, long tableId, long tieringEpoch) {
-        Long currentEpoch = tieringTableEpochs.get(tableId);
-        if (currentEpoch != null && currentEpoch.equals(tieringEpoch)) {
-            LOG.info("Table {}-{} reached max duration. Force completing.", tablePath, tableId);
-            tieringReachMaxDurationsTables.add(tableId);
+    private void handleTableTieringReachMaxDuration(TieringTable table) {
+        // A timer from an earlier assignment must not force-finish a retry of the same table.
+        if (!isCurrentAssignment(table)) {
+            return;
+        }
+        LOG.info("Table {}-{} reached max duration. Force completing.", table.path, table.id);
+        table.reachedMaxDuration = true;
 
-            for (TieringSplit tieringSplit : pendingSplits) {
-                if (tieringSplit.getTableBucket().getTableId() == tableId) {
-                    // mark this tiering split to skip the current round since the tiering for
-                    // this table has timed out, so the tiering source reader can skip them directly
-                    tieringSplit.skipCurrentRound();
-                }
+        // The committer expects a result for every split. Keep pending splits in the queue
+        // so readers can return empty results without reading the data.
+        for (TieringSplit split : pendingSplits) {
+            if (split.getTableBucket().getTableId() == table.id) {
+                split.skipCurrentRound();
             }
+        }
 
-            // broadcast the tiering reach max duration event to all readers,
-            // we broadcast all for simplicity
-            Set<Integer> readers = new HashSet<>(context.registeredReaders().keySet());
-            for (int reader : readers) {
-                TieringReachMaxDurationEvent tieringReachMaxDurationEvent =
-                        new TieringReachMaxDurationEvent(tableId);
-                LOG.info("Send {} to reader {}", tieringReachMaxDurationEvent, reader);
-                context.sendEventToSourceReader(reader, tieringReachMaxDurationEvent);
-            }
+        // Broadcast to all readers because we do not track which ones still hold table splits.
+        Set<Integer> readers = new HashSet<>(context.registeredReaders().keySet());
+        TieringReachMaxDurationEvent event = new TieringReachMaxDurationEvent(table.id);
+        for (int reader : readers) {
+            LOG.info("Send {} to reader {}", event, reader);
+            context.sendEventToSourceReader(reader, event);
         }
     }
 
     @VisibleForTesting
-    void generateAndAssignSplits(
-            @Nullable Tuple3<Long, Long, TablePath> tieringTable, Throwable throwable) {
+    void generateAndAssignSplits(@Nullable TieringTable tieringTable, Throwable throwable) {
         if (throwable != null) {
             ExceptionUtils.rethrow(throwable);
         }
@@ -460,7 +465,7 @@ public class TieringSourceEnumerator
         }
     }
 
-    private @Nullable Tuple3<Long, Long, TablePath> requestTieringTableSplitsViaHeartBeat() {
+    private @Nullable TieringTable requestTieringTableSplitsViaHeartBeat() {
         if (closed) {
             return null;
         }
@@ -469,18 +474,18 @@ public class TieringSourceEnumerator
         LakeTieringHeartbeatRequest tieringHeartbeatRequest =
                 tieringTableHeartBeat(
                         basicHeartBeat(),
-                        this.tieringTableEpochs,
+                        tieringTables,
                         currentFinishedTables,
                         currentFailedTableEpochs,
                         this::coordinatorEpochOfTable);
 
-        Tuple3<Long, Long, TablePath> lakeTieringInfo = null;
+        TieringTable lakeTieringInfo = null;
         // report heartbeat with request table to fluss coordinator
         LOG.info(
-                "currentFinishedTables: {}, currentFailedTableEpochs: {}, tieringTableEpochs: {}",
+                "currentFinishedTables: {}, currentFailedTableEpochs: {}, tieringTables: {}",
                 currentFinishedTables,
                 currentFailedTableEpochs,
-                tieringTableEpochs);
+                tieringTables.values());
 
         if (pendingSplits.isEmpty() && !readersAwaitingSplit.isEmpty()) {
             LakeTieringHeartbeatResponse heartbeatResponse =
@@ -490,16 +495,16 @@ public class TieringSourceEnumerator
             if (heartbeatResponse.hasTieringTable()) {
                 PbLakeTieringTableInfo tieringTable = heartbeatResponse.getTieringTable();
                 lakeTieringInfo =
-                        Tuple3.of(
+                        new TieringTable(
                                 tieringTable.getTableId(),
                                 tieringTable.getTieringEpoch(),
                                 TablePath.of(
                                         tieringTable.getTablePath().getDatabaseName(),
                                         tieringTable.getTablePath().getTableName()));
-                tieringTableEpochs.put(lakeTieringInfo.f0, lakeTieringInfo.f1);
+                tieringTables.put(lakeTieringInfo.id, lakeTieringInfo);
                 tableCoordinatorEpochs.put(
-                        lakeTieringInfo.f0, heartbeatResponse.getCoordinatorEpoch());
-                LOG.info("Tiering table {} has been requested.", lakeTieringInfo);
+                        lakeTieringInfo.id, heartbeatResponse.getCoordinatorEpoch());
+                LOG.info("Requested tiering table {}.", lakeTieringInfo);
             } else {
                 LOG.info("No available Tiering table found, will poll later.");
             }
@@ -516,79 +521,125 @@ public class TieringSourceEnumerator
         Stream.concat(
                         currentFinishedTables.keySet().stream(),
                         currentFailedTableEpochs.keySet().stream())
-                .filter(tableId -> !tieringTableEpochs.containsKey(tableId))
+                .filter(tableId -> !tieringTables.containsKey(tableId))
                 .forEach(tableCoordinatorEpochs::remove);
         return lakeTieringInfo;
     }
 
-    private void generateTieringSplits(Tuple3<Long, Long, TablePath> tieringTable)
-            throws FlinkRuntimeException {
-        if (tieringTable == null) {
-            return;
-        }
+    private boolean isCurrentAssignment(TieringTable table) {
+        return !closed && tieringTables.get(table.id) == table;
+    }
+
+    private void generateTieringSplits(TieringTable table) {
         long start = System.currentTimeMillis();
-        LOG.info("Generate Tiering splits for table {}.", tieringTable.f2);
+        LOG.info("Generating tiering splits for table {}.", table.path);
         try {
-            TablePath tablePath = tieringTable.f2;
-            final TableInfo tableInfo = flussAdmin.getTableInfo(tablePath).get();
-            if (lakeTieringFactory instanceof TieringTableValidator) {
-                ((TieringTableValidator) lakeTieringFactory).validateTable(tableInfo);
-            }
-            List<TieringSplit> tieringSplits = splitGenerator.generateTableSplits(tableInfo);
-            if (tieringSplits.isEmpty()
-                    && lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_PARTITION_MARK_DONE_ENABLED)
-                    && lakeTieringFactory.supportsPartitionMarkDone()
-                    && tableInfo.isPartitioned()) {
-                // Let the committer check the lake table options without lake I/O here.
-                tieringSplits = new ArrayList<>();
-                tieringSplits.add(
-                        new TieringLogSplit(
-                                tablePath,
-                                new TableBucket(tableInfo.getTableId(), 0),
-                                null,
-                                0L,
-                                0L,
-                                1,
-                                true));
-            }
-            // shuffle tiering split to avoid splits tiering skew
-            // after introduce tiering max duration
-            Collections.shuffle(tieringSplits);
-            List<TieringSplit> splitsWithMetadata = populateTieringRoundMetadata(tieringSplits);
-            LOG.info(
-                    "Generate Tiering {} splits for table {} with cost {}ms.",
-                    splitsWithMetadata.size(),
-                    tieringTable.f2,
-                    System.currentTimeMillis() - start);
-            if (splitsWithMetadata.isEmpty()) {
-                LOG.info(
-                        "Generate Tiering splits for table {} is empty, no need to tier data.",
-                        tieringTable.f2.getTableName());
-                tieringTableEpochs.remove(tieringTable.f0);
-                finishedTables.put(tieringTable.f0, TieringFinishInfo.from(tieringTable.f1));
-                // An empty round has no split or completion event to drive the next table.
-                requestTableAndAssign(EMPTY_TABLE_POLL_DELAY_MS);
+            TableInfo info = flussAdmin.getTableInfo(table.path).get();
+            if (info.getTableConfig().isDeletionVectorsEnabled()) {
+                if (info.getTableId() != table.id) {
+                    throw new IllegalStateException("Table was replaced: " + table.path);
+                }
+                // Reading lake history and planning file scans can block the coordinator thread.
+                context.callAsync(
+                        () -> planSplitsForDeletionVectorTable(info),
+                        (splits, error) -> {
+                            if (!isCurrentAssignment(table)) {
+                                return;
+                            }
+                            if (error != null) {
+                                planningFailed(table, error);
+                                return;
+                            }
+                            enqueueSplits(table, info, splits, start);
+                            assignSplits();
+                        });
             } else {
-                pendingSplits.addAll(splitsWithMetadata);
-
-                timerService.schedule(
-                        () ->
-                                context.runInCoordinatorThread(
-                                        () ->
-                                                handleTableTieringReachMaxDuration(
-                                                        tablePath,
-                                                        tieringTable.f0,
-                                                        tieringTable.f1)),
-
-                        // for simplicity, we use the freshness as
-                        tableInfo.getTableConfig().getDataLakeFreshness().toMillis(),
-                        TimeUnit.MILLISECONDS);
+                enqueueSplits(table, info, planTieringSplits(info), start);
             }
         } catch (Exception e) {
-            LOG.warn("Fail to generate Tiering splits for table {}.", tieringTable.f2, e);
-            failedTableEpochs.put(tieringTable.f0, tieringTable.f1);
-            tieringTableEpochs.remove(tieringTable.f0);
+            planningFailed(table, e);
         }
+    }
+
+    private void validateTable(TableInfo table) throws IOException {
+        if (lakeTieringFactory instanceof TieringTableValidator) {
+            ((TieringTableValidator) lakeTieringFactory).validateTable(table);
+        }
+    }
+
+    private List<TieringSplit> planSplitsForDeletionVectorTable(TableInfo table) throws Exception {
+        validateTable(table);
+        TieringCommitterInitContext initContext =
+                new TieringCommitterInitContext(
+                        table.getTablePath(), table, lakeTieringConfig, flussConf);
+        try (LakeCommitter<?, ?> committer = lakeTieringFactory.createLakeCommitter(initContext)) {
+            return splitGenerator.generateSplitsForDeletionVectorTable(
+                    table, committer, lakeStorage);
+        }
+    }
+
+    private List<TieringSplit> planTieringSplits(TableInfo table) throws Exception {
+        validateTable(table);
+        List<TieringSplit> splits = splitGenerator.generateTableSplits(table);
+        if (splits.isEmpty()
+                && lakeTieringConfig.get(ConfigOptions.LAKE_TIERING_PARTITION_MARK_DONE_ENABLED)
+                && lakeTieringFactory.supportsPartitionMarkDone()
+                && table.isPartitioned()) {
+            // Let the committer check the lake table options without lake I/O here.
+            return Collections.singletonList(
+                    new TieringLogSplit(
+                            table.getTablePath(),
+                            new TableBucket(table.getTableId(), 0),
+                            null,
+                            0L,
+                            0L,
+                            1,
+                            true));
+        }
+        return splits;
+    }
+
+    private void planningFailed(TieringTable table, Throwable error) {
+        LOG.warn("Failed to generate tiering splits for table {}.", table.path, error);
+        failedTableEpochs.put(table.id, table.epoch);
+        tieringTables.remove(table.id, table);
+    }
+
+    private void enqueueSplits(
+            TieringTable table, TableInfo info, List<TieringSplit> splits, long start) {
+        LOG.info(
+                "Generated {} tiering splits for table {} in {} ms.",
+                splits.size(),
+                table.path,
+                System.currentTimeMillis() - start);
+        if (splits.isEmpty()) {
+            tieringTables.remove(table.id, table);
+            finishedTables.put(table.id, TieringFinishInfo.from(table.epoch));
+            // An empty round has no split or completion event to drive the next table.
+            requestTableAndAssign(EMPTY_TABLE_POLL_DELAY_MS);
+            return;
+        }
+
+        // Shuffle so a timeout does not always skip the same buckets.
+        Collections.shuffle(splits);
+        pendingSplits.addAll(populateTieringRoundMetadata(splits));
+        if (info.getTableConfig().isDeletionVectorsEnabled()) {
+            TieringSplit first = splits.get(0);
+            if (first instanceof LakeFileChangeSplit) {
+                table.pendingFileChangeSnapshotId =
+                        ((LakeFileChangeSplit) first).getTargetLakeSnapshotId();
+            }
+            // Never force-finish a table with deletion vectors. A rewrite must update all
+            // affected buckets, and a log deletion vector is valid only at the split's end offset.
+            return;
+        }
+
+        timerService.schedule(
+                () ->
+                        context.runInCoordinatorThread(
+                                () -> handleTableTieringReachMaxDuration(table)),
+                info.getTableConfig().getDataLakeFreshness().toMillis(),
+                TimeUnit.MILLISECONDS);
     }
 
     /** Requests a tiering table and assigns its splits, immediately or after a delay. */
@@ -620,9 +671,6 @@ public class TieringSourceEnumerator
 
     private List<TieringSplit> populateTieringRoundMetadata(List<TieringSplit> tieringSplits) {
         int numberOfSplits = tieringSplits.size();
-        if (numberOfSplits == 0) {
-            return Collections.emptyList();
-        }
         long tieringRoundTimestamp = System.currentTimeMillis();
         List<TieringSplit> splitsWithMetadata = new ArrayList<>(numberOfSplits);
         for (int splitIndex = 0; splitIndex < numberOfSplits; splitIndex++) {
@@ -653,14 +701,14 @@ public class TieringSourceEnumerator
             if (coordinatorGateway != null) {
                 // The finished tables have to be flushed here: a table that produced no splits is
                 // removed from the in-flight epochs as soon as it is marked as finished, so it is
-                // neither part of tieringTableEpochs nor of failedTableEpochs at close time.
+                // neither part of tieringTables nor of failedTableEpochs at close time.
                 // Without flushing it explicitly, its completion would never reach the coordinator
                 // and the table remains in the Tiering state until the tiering service timeout
                 // expires. Tables that are still in flight are reported as failed so that the
                 // coordinator reschedules them.
                 Map<Long, TieringFinishInfo> currentFinishedTables = new HashMap<>(finishedTables);
                 Map<Long, Long> currentFailedTableEpochs = new HashMap<>(failedTableEpochs);
-                currentFailedTableEpochs.putAll(tieringTableEpochs);
+                tieringTables.forEach((id, table) -> currentFailedTableEpochs.put(id, table.epoch));
                 if (!currentFinishedTables.isEmpty() || !currentFailedTableEpochs.isEmpty()) {
                     waitHeartbeatResponse(
                             coordinatorGateway.lakeTieringHeartbeat(
@@ -696,13 +744,16 @@ public class TieringSourceEnumerator
 
         static LakeTieringHeartbeatRequest tieringTableHeartBeat(
                 LakeTieringHeartbeatRequest heartbeatRequest,
-                Map<Long, Long> tieringTableEpochs,
+                Map<Long, TieringTable> tieringTables,
                 Map<Long, TieringFinishInfo> finishedTables,
                 Map<Long, Long> failedTableEpochs,
                 Function<Long, Integer> coordinatorEpoch) {
-            if (!tieringTableEpochs.isEmpty()) {
-                heartbeatRequest.addAllTieringTables(
-                        toPbHeartbeatReqForTable(tieringTableEpochs, coordinatorEpoch));
+            for (TieringTable table : tieringTables.values()) {
+                heartbeatRequest
+                        .addTieringTable()
+                        .setTableId(table.id)
+                        .setCoordinatorEpoch(coordinatorEpoch.apply(table.id))
+                        .setTieringEpoch(table.epoch);
             }
             if (!finishedTables.isEmpty()) {
                 Set<Long> forceFinishedTables = new HashSet<>();
@@ -780,15 +831,41 @@ public class TieringSourceEnumerator
         }
     }
 
+    /** One assignment, retained across file changes and the subsequent tiering round. */
+    static final class TieringTable {
+        private final long id;
+        private final long epoch;
+        private final TablePath path;
+
+        // Consume only the first completion event for the snapshot we are waiting for.
+        @Nullable private Long pendingFileChangeSnapshotId;
+        private boolean reachedMaxDuration;
+
+        TieringTable(long id, long epoch, TablePath path) {
+            this.id = id;
+            this.epoch = epoch;
+            this.path = path;
+        }
+
+        private boolean completeFileChanges(long snapshotId) {
+            if (!Objects.equals(pendingFileChangeSnapshotId, snapshotId)) {
+                return false;
+            }
+            pendingFileChangeSnapshotId = null;
+            return true;
+        }
+
+        @Override
+        public String toString() {
+            return path + " (tableId=" + id + ", epoch=" + epoch + ")";
+        }
+    }
+
     private static class TieringFinishInfo {
         /** The epoch of the tiering operation for this table. */
         final long tieringEpoch;
 
-        /**
-         * Whether this table was force finished due to reaching the maximum tiering duration. When
-         * a table's tiering operation exceeds the max duration (data lake freshness), it will be
-         * force finished to prevent it from blocking other tables' tiering operations.
-         */
+        /** Whether tiering was cut short because the table reached its maximum tiering duration. */
         final boolean isForceFinished;
 
         /** Stats collected during this tiering round. */

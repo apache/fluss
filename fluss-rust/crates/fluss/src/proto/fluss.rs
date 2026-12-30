@@ -930,6 +930,20 @@ pub struct ListKvSnapshotsResponse {
     #[prost(message, repeated, tag = "3")]
     pub active_snapshots: ::prost::alloc::vec::Vec<PbKvSnapshot>,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListPositionIndexDeltaManifestsRequest {
+    #[prost(int64, required, tag = "1")]
+    pub table_id: i64,
+    /// If omitted, return the manifests of all retained lake snapshots.
+    #[prost(int64, optional, tag = "2")]
+    pub snapshot_id: ::core::option::Option<i64>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ListPositionIndexDeltaManifestsResponse {
+    /// Registration order, oldest first. A snapshot-specific request returns exactly one path.
+    #[prost(string, repeated, tag = "1")]
+    pub manifest_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
 /// create partition request and response
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct CreatePartitionRequest {

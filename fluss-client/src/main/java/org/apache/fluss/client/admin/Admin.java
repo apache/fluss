@@ -1136,4 +1136,13 @@ public interface Admin extends AutoCloseable {
      * @return per-bucket active snapshot ids grouped by bucket
      */
     CompletableFuture<ActiveKvSnapshots> listKvSnapshots(long tableId, @Nullable Long partitionId);
+
+    /**
+     * Returns the position index delta manifest registered for the given lake snapshot.
+     *
+     * @throws LakeTableSnapshotNotExistException through the future if the snapshot has no
+     *     registered position index delta
+     * @since 1.1
+     */
+    CompletableFuture<String> getPositionIndexDeltaManifestPath(long tableId, long snapshotId);
 }

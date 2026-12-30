@@ -26,7 +26,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-/** Tests Java serialization and copying of engine-agnostic tiering splits. */
+/** Tests engine-agnostic tiering splits. */
 class TieringSplitTest {
 
     @ParameterizedTest

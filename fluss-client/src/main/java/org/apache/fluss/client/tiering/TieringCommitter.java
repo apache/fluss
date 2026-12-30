@@ -35,7 +35,6 @@ import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDelta
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
-import org.apache.fluss.lake.writer.StagedBucketProvider;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -52,6 +51,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY;
 import static org.apache.fluss.lake.committer.LakeCommitter.FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY;
@@ -272,7 +272,8 @@ public class TieringCommitter<WriteResult, Committable> {
         PositionIndexStore store = new FlussPositionIndexStore(lakeTableSnapshotDir);
         String offsets = null;
         String manifest = null;
-        LakeCommitter.CommitContext context;
+        PositionIndexDeltaBase base;
+        Long targetLakeSnapshotId;
         try {
             LakeSnapshot previous = getLatestLakeSnapshot(path);
             Long baseSnapshotId = previous == null ? null : previous.getSnapshotId();
@@ -284,21 +285,31 @@ public class TieringCommitter<WriteResult, Committable> {
             if (firstSplitFailure != null) {
                 throw firstSplitFailure;
             }
-            if (tieredLogEndOffsets.isEmpty()) {
+            targetLakeSnapshotId = getTargetLakeSnapshotId(results, path);
+            if (targetLakeSnapshotId != null) {
+                checkState(
+                        tieredLogEndOffsets.isEmpty(),
+                        "Unexpected log progress while updating the position index of %s.",
+                        path);
+                // Recovery or another tiering instance may have already registered the target.
+                if (missing != null || targetLakeSnapshotId.equals(baseSnapshotId)) {
+                    return TieringCommitResult.lakeFileChangesProcessed(targetLakeSnapshotId);
+                }
+            } else if (tieredLogEndOffsets.isEmpty()) {
                 return new TieringCommitResult<>(null, null);
-            }
-            if (missing != null) {
+            } else if (missing != null) {
                 throw new IllegalStateException(
                         String.format(
                                 "Recovered a lake snapshot for table %s (previousSnapshotId=%s,"
-                                        + " recoveredSnapshotId=%s)."
-                                        + " Replan the tiering splits from the recovered snapshot.",
+                                        + " recoveredSnapshotId=%s). Replan the tiering splits.",
                                 path, baseSnapshotId, missing.getLakeSnapshotId()));
             }
-            // A split can advance through empty WAL batches without staging an index delta.
+
             long registeredBase = baseSnapshotId == null ? EMPTY_LAKE : baseSnapshotId;
             for (TableBucketWriteResult<WriteResult> result : results) {
-                if (result.logEndOffset() < 0) {
+                // Lake file changes have no log offset, but skipping the base check could let
+                // a delayed result roll back the registered snapshot.
+                if (!result.isLakeFileChange() && result.logEndOffset() < 0) {
                     continue;
                 }
                 checkState(
@@ -309,17 +320,15 @@ public class TieringCommitter<WriteResult, Committable> {
                         result.baseLakeSnapshotId(),
                         registeredBase);
             }
-            PositionIndexDeltaBase base = loadPositionIndexDeltaBase(lake, store, baseSnapshotId);
+            base = loadPositionIndexDeltaBase(tableId, store, baseSnapshotId);
             offsets =
                     flussTableLakeSnapshotCommitter.prepareLakeSnapshot(
                             tableId, path, tieredLogEndOffsets);
             manifest = publishPositionIndexDelta(store, base, results);
-            Map<String, String> properties = new HashMap<>();
-            properties.put(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, offsets);
-            properties.put(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY, manifest);
-            context =
-                    new LakeCommitter.CommitContext(
-                            properties, tieredLogEndOffsets, base.getSnapshotId());
+            if (targetLakeSnapshotId != null) {
+                // A rewrite has no lake commit here to protect it from expiration.
+                lake.protectSnapshot(targetLakeSnapshotId);
+            }
         } catch (Exception failure) {
             abortDeletionVectorCommit(lake, committable, path, store, offsets, manifest, failure);
             throw failure;
@@ -328,6 +337,17 @@ public class TieringCommitter<WriteResult, Committable> {
             deleteStagedPositionIndexDeltas(tableId, store, results);
         }
 
+        if (targetLakeSnapshotId != null) {
+            registerExistingLakeSnapshot(tableId, targetLakeSnapshotId, offsets, manifest);
+            return TieringCommitResult.lakeFileChangesProcessed(targetLakeSnapshotId);
+        }
+
+        Map<String, String> properties = new HashMap<>();
+        properties.put(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY, offsets);
+        properties.put(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY, manifest);
+        LakeCommitter.CommitContext context =
+                new LakeCommitter.CommitContext(
+                        properties, tieredLogEndOffsets, base.getSnapshotId());
         // Only a definite rejection makes it safe to undo files after entering commit.
         LakeCommitResult committed;
         try {
@@ -347,6 +367,20 @@ public class TieringCommitter<WriteResult, Committable> {
                 timestamps,
                 LakeCommitResult.KEEP_ALL_PREVIOUS);
         return new TieringCommitResult<>(committable, committed.getTieringStats());
+    }
+
+    @Nullable
+    private static Long getTargetLakeSnapshotId(
+            List<? extends TableBucketWriteResult<?>> results, TablePath path) {
+        Long targetLakeSnapshotId =
+                results.isEmpty() ? null : results.get(0).targetLakeSnapshotId();
+        for (TableBucketWriteResult<?> result : results) {
+            checkState(
+                    Objects.equals(targetLakeSnapshotId, result.targetLakeSnapshotId()),
+                    "Mixed target lake snapshots for %s.",
+                    path);
+        }
+        return targetLakeSnapshotId;
     }
 
     private void abortDeletionVectorCommit(
@@ -381,7 +415,7 @@ public class TieringCommitter<WriteResult, Committable> {
             List<TableBucketWriteResult<WriteResult>> results) {
         for (TableBucketWriteResult<WriteResult> result : results) {
             try {
-                StagedBucketDelta part = stagedBucket(result);
+                StagedBucketDelta part = result.positionIndexDelta();
                 if (part != null && part.getBucket().getTableId() == tableId) {
                     store.deleteStaged(part);
                 }
@@ -398,35 +432,32 @@ public class TieringCommitter<WriteResult, Committable> {
             throws IOException {
         try (IndexDeltaWriter writer = store.newDelta(base)) {
             for (TableBucketWriteResult<WriteResult> result : results) {
-                if (result.writeResult() != null) {
-                    StagedBucketDelta part = stagedBucket(result);
+                StagedBucketDelta part = result.positionIndexDelta();
+                if (part != null) {
                     checkState(
-                            part != null && result.tableBucket().equals(part.getBucket()),
-                            "Missing or mismatched staged index for %s.",
+                            result.tableBucket().equals(part.getBucket()),
+                            "Mismatched staged index for %s.",
                             result.tableBucket());
                     writer.addStagedBucket(part);
+                } else {
+                    // A split can advance past empty WAL batches without staging an index delta.
+                    checkState(
+                            result.writeResult() == null,
+                            "Missing staged index for %s.",
+                            result.tableBucket());
                 }
             }
             return writer.finish().getManifest();
         }
     }
 
-    @Nullable
-    private static StagedBucketDelta stagedBucket(TableBucketWriteResult<?> result) {
-        return result.writeResult() instanceof StagedBucketProvider
-                ? ((StagedBucketProvider) result.writeResult()).stagedBucket()
-                : null;
-    }
-
-    private static PositionIndexDeltaBase loadPositionIndexDeltaBase(
-            LakeCommitter<?, ?> lake, PositionIndexStore store, @Nullable Long baseSnapshotId)
-            throws IOException {
+    private PositionIndexDeltaBase loadPositionIndexDeltaBase(
+            long tableId, PositionIndexStore store, @Nullable Long baseSnapshotId)
+            throws Exception {
         if (baseSnapshotId == null) {
             return PositionIndexDeltaBase.EMPTY_LAKE;
         }
-        String manifest =
-                positionIndexDeltaManifestPath(
-                        lake.getSnapshotProperties(baseSnapshotId), baseSnapshotId);
+        String manifest = admin.getPositionIndexDeltaManifestPath(tableId, baseSnapshotId).get();
         long maxFileId = store.readDeltaManifest(manifest).getMaxFileId();
         checkState(
                 maxFileId >= NO_FILE_ID,
@@ -436,21 +467,11 @@ public class TieringCommitter<WriteResult, Committable> {
         return new PositionIndexDeltaBase(baseSnapshotId, maxFileId);
     }
 
-    private static String positionIndexDeltaManifestPath(
-            Map<String, String> properties, long snapshotId) {
-        String manifest = properties.get(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY);
-        checkState(
-                manifest != null && !manifest.isEmpty(),
-                "Missing position index manifest for snapshot %s.",
-                snapshotId);
-        return manifest;
-    }
-
     private void registerMissingLakeSnapshot(
             long tableId, FsPath lakeTableSnapshotDir, CommittedLakeSnapshot missing)
             throws IOException {
-        String offsets =
-                missing.getSnapshotProperties().get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY);
+        Map<String, String> properties = missing.getSnapshotProperties();
+        String offsets = properties.get(FLUSS_LAKE_SNAP_BUCKET_OFFSET_PROPERTY);
         checkState(
                 offsets != null
                         && new FsPath(lakeTableSnapshotDir, "metadata")
@@ -459,13 +480,22 @@ public class TieringCommitter<WriteResult, Committable> {
                 "Missing or invalid offsets for snapshot %s of table %s.",
                 missing.getLakeSnapshotId(),
                 tableId);
+        String manifest = properties.get(FLUSS_LAKE_SNAP_POSITION_INDEX_DELTA_MANIFEST_PROPERTY);
+        checkState(
+                manifest != null && !manifest.isEmpty(),
+                "Missing position index manifest for snapshot %s.",
+                missing.getLakeSnapshotId());
+        registerExistingLakeSnapshot(tableId, missing.getLakeSnapshotId(), offsets, manifest);
+    }
+
+    private void registerExistingLakeSnapshot(
+            long tableId, long snapshotId, String offsets, String manifest) throws IOException {
         flussTableLakeSnapshotCommitter.commit(
                 tableId,
-                missing.getLakeSnapshotId(),
+                snapshotId,
                 offsets,
                 offsets,
-                positionIndexDeltaManifestPath(
-                        missing.getSnapshotProperties(), missing.getLakeSnapshotId()),
+                manifest,
                 Collections.emptyMap(),
                 Collections.emptyMap(),
                 LakeCommitResult.KEEP_ALL_PREVIOUS);

@@ -25,9 +25,8 @@ import java.util.Map;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
 
 /**
- * The changes to the data files of a lake table between two snapshots: the added files, one split
- * per file, and the names of the removed files, as returned by {@link
- * SupportsDataFileChangeDetection#getDataFileChanges}.
+ * The splits for added data files and the names of removed data files between two lake snapshots,
+ * as returned by {@link SupportsDataFileChangeDetection#getDataFileChanges}.
  *
  * @param <Split> the type of data split
  * @since 1.1
@@ -36,23 +35,23 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 public final class DataFileChanges<Split extends LakeSplit> {
 
     private final long snapshotId;
-    private final List<Split> addedFiles;
+    private final List<Split> addedFileSplits;
     private final Map<String, Map<Integer, List<String>>> removedFiles;
 
     /**
      * Creates the result of a comparison.
      *
      * @param snapshotId the snapshot the comparison ended at
-     * @param addedFiles the added data files, one split each
+     * @param addedFileSplits splits covering the added data files
      * @param removedFiles the names of the removed data files by partition name, null for a
      *     non-partitioned table, and bucket
      */
     public DataFileChanges(
             long snapshotId,
-            List<Split> addedFiles,
+            List<Split> addedFileSplits,
             Map<String, Map<Integer, List<String>>> removedFiles) {
         this.snapshotId = snapshotId;
-        this.addedFiles = checkNotNull(addedFiles);
+        this.addedFileSplits = checkNotNull(addedFileSplits);
         this.removedFiles = checkNotNull(removedFiles);
     }
 
@@ -64,9 +63,13 @@ public final class DataFileChanges<Split extends LakeSplit> {
         return snapshotId;
     }
 
-    /** Returns the added data files, one split each. */
-    public List<Split> getAddedFiles() {
-        return addedFiles;
+    /**
+     * Returns the splits for the added data files. A split may cover multiple files in the same
+     * bucket and partition. For each row, {@link RowWithPosResult#getFileName()} must return one of
+     * the names in {@link LakeSplit#fileNames()}.
+     */
+    public List<Split> getAddedFileSplits() {
+        return addedFileSplits;
     }
 
     /**

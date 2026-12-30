@@ -710,6 +710,17 @@ message ListKvSnapshotsResponse {
   repeated PbKvSnapshot active_snapshots = 3;
 }
 
+message ListPositionIndexDeltaManifestsRequest {
+  required int64 table_id = 1;
+  // If omitted, return the manifests of all retained lake snapshots.
+  optional int64 snapshot_id = 2;
+}
+
+message ListPositionIndexDeltaManifestsResponse {
+  // Registration order, oldest first. A snapshot-specific request returns exactly one path.
+  repeated string manifest_paths = 1;
+}
+
 // create partition request and response
 message CreatePartitionRequest {
   required PbTablePath table_path = 1;

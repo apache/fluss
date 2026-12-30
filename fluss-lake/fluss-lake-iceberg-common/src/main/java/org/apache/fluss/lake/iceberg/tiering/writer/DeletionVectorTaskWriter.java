@@ -22,6 +22,7 @@ import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.TableNoLongerTierableException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexBuffer;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketWriter;
@@ -61,13 +62,12 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Predicate;
 
+import static org.apache.fluss.lake.deletionvectors.index.PositionIndexBuffer.memoryPool;
+import static org.apache.fluss.lake.deletionvectors.index.PositionIndexBuffer.tempDirectory;
 import static org.apache.fluss.utils.Preconditions.checkState;
 
 /** Streams surviving rows to Iceberg and stages their primary-key positions for the committer. */
 public final class DeletionVectorTaskWriter extends RecordWriter {
-
-    // Per-writer index sort budget when the task supplies no shared memory pool.
-    private static final long DEFAULT_BUFFER_BYTES = 128L << 20;
 
     // Identifies the bucket and base snapshot used for both deletes and index staging.
     private final WriterInitContext context;
@@ -150,17 +150,9 @@ public final class DeletionVectorTaskWriter extends RecordWriter {
         this.deleteWriter = new PositionDeletesWriter(table, context);
         this.keyEncoder = encoder;
         this.compactionExecutor = compactionExecutor;
-        String[] ioTmpDirs = context.ioTmpDirs();
-        File localTmpDir =
-                new File(
-                        ioTmpDirs == null || ioTmpDirs.length == 0
-                                ? System.getProperty("java.io.tmpdir")
-                                : ioTmpDirs[0]);
+        File localTmpDir = tempDirectory(context);
         this.store = new FlussPositionIndexStore(positionIndexBaseDir, localTmpDir);
-        WriterMemoryPool pool = context.writerMemoryPool();
-        if (pool == null) {
-            pool = new WriterMemoryPool(DEFAULT_BUFFER_BYTES);
-        }
+        WriterMemoryPool pool = memoryPool(context);
         this.positionIndexBuffer = new PositionIndexBuffer(pool, localTmpDir);
         this.compactionBufferBytes = Math.max(1, pool.capacity() / 2);
     }

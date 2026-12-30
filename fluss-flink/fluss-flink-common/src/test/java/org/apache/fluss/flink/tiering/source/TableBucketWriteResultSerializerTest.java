@@ -20,6 +20,7 @@ package org.apache.fluss.flink.tiering.source;
 import org.apache.fluss.client.tiering.TableBucketWriteResult;
 import org.apache.fluss.client.tiering.TieringSplit;
 import org.apache.fluss.flink.tiering.TestingWriteResult;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.StagedBucketDelta;
 import org.apache.fluss.lake.serializer.SimpleVersionedSerializer;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
@@ -32,6 +33,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -81,6 +83,8 @@ class TableBucketWriteResultSerializerTest {
                 .isEqualTo(testingWriteResult.getWriteResult());
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(20);
         assertThat(deserialized.baseLakeSnapshotId()).isEqualTo(TieringSplit.NO_LAKE_SNAPSHOT_ID);
+        assertThat(deserialized.targetLakeSnapshotId()).isNull();
+        assertThat(deserialized.positionIndexDelta()).isNull();
 
         // verify when writeResult is null
         tableBucketWriteResult =
@@ -186,6 +190,8 @@ class TableBucketWriteResultSerializerTest {
         assertThat(deserialized.maxTimestamp()).isEqualTo(30L);
         assertThat(deserialized.numberOfWriteResults()).isEqualTo(3);
         assertThat(deserialized.baseLakeSnapshotId()).isEqualTo(TieringSplit.NO_LAKE_SNAPSHOT_ID);
+        assertThat(deserialized.targetLakeSnapshotId()).isNull();
+        assertThat(deserialized.positionIndexDelta()).isNull();
         if (withWriteResult) {
             // VERSION_1 passed its own version to the lake serializer
             assertThat(lakeSerializer.deserializedVersions).containsExactly(1);
@@ -194,6 +200,34 @@ class TableBucketWriteResultSerializerTest {
             assertThat(lakeSerializer.deserializedVersions).isEmpty();
             assertThat(deserialized.writeResult()).isNull();
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testLakeFileChangeResult(boolean withIndexDelta) throws IOException {
+        TableBucket bucket = new TableBucket(1, 0);
+        StagedBucketDelta delta =
+                withIndexDelta
+                        ? new StagedBucketDelta(
+                                bucket,
+                                15,
+                                2,
+                                1,
+                                Collections.emptyList(),
+                                Collections.emptyMap(),
+                                Collections.singletonList("old.parquet"))
+                        : null;
+        TablePath path = TablePath.of("db", "t");
+        TableBucketWriteResult<TestingWriteResult> result =
+                new TableBucketWriteResult<>(
+                        path, bucket, null, null, -1, -1, 1, null, 15, 17L, delta);
+
+        byte[] bytes = tableBucketWriteResultSerializer.serialize(result);
+        TableBucketWriteResult<TestingWriteResult> restored =
+                tableBucketWriteResultSerializer.deserialize(2, bytes);
+        assertThat(restored.baseLakeSnapshotId()).isEqualTo(15L);
+        assertThat(restored.targetLakeSnapshotId()).isEqualTo(17L);
+        assertThat(restored.positionIndexDelta()).usingRecursiveComparison().isEqualTo(delta);
     }
 
     @ParameterizedTest

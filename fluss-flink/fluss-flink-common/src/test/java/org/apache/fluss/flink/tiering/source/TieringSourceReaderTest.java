@@ -30,6 +30,7 @@ import org.apache.fluss.flink.tiering.event.TieringReachMaxDurationEvent;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
@@ -60,7 +61,10 @@ class TieringSourceReaderTest extends FlinkTestBase {
     void testRejectNullReaderMetricsRegistrar() {
         TieringSource.Builder<TestingWriteResult> builder =
                 new TieringSource.Builder<>(
-                        new Configuration(), new Configuration(), new TestingLakeTieringFactory());
+                        new Configuration(),
+                        new Configuration(),
+                        new TestingLakeTieringFactory(),
+                        TestingValuesLakeStorage::new);
 
         assertThatThrownBy(() -> builder.addReaderMetricsRegistrar(null))
                 .isInstanceOf(NullPointerException.class);
@@ -73,7 +77,8 @@ class TieringSourceReaderTest extends FlinkTestBase {
                 new TieringSource.Builder<>(
                         FLUSS_CLUSTER_EXTENSION.getClientConfig(),
                         new Configuration(),
-                        new TestingLakeTieringFactory());
+                        new TestingLakeTieringFactory(),
+                        TestingValuesLakeStorage::new);
         builder.addReaderMetricsRegistrar(group -> registrations.add("first"));
         builder.addReaderMetricsRegistrar(group -> registrations.add("second"));
         TieringSource<TestingWriteResult> source = builder.build();
@@ -91,7 +96,8 @@ class TieringSourceReaderTest extends FlinkTestBase {
                 new TieringSource.Builder<>(
                                 FLUSS_CLUSTER_EXTENSION.getClientConfig(),
                                 new Configuration(),
-                                new TestingLakeTieringFactory())
+                                new TestingLakeTieringFactory(),
+                                TestingValuesLakeStorage::new)
                         .addReaderMetricsRegistrar(
                                 group -> {
                                     throw failure;
@@ -120,6 +126,7 @@ class TieringSourceReaderTest extends FlinkTestBase {
                             readerContext,
                             connection,
                             new TestingLakeTieringFactory(),
+                            new TestingValuesLakeStorage(),
                             new TieringMetrics(readerContext.metricGroup()),
                             Duration.ofMillis(500),
                             new String[0])) {

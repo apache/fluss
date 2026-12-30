@@ -111,8 +111,16 @@ public class LakeTieringJobBuilder {
         }
 
         // build tiering source
+        String format = dataLakeFormat;
+        Configuration config = dataLakeConfig;
         TieringSource.Builder<?> tieringSourceBuilder =
-                new TieringSource.Builder<>(flussConfig, lakeTieringConfig, lakeTieringFactory);
+                new TieringSource.Builder<>(
+                        flussConfig,
+                        lakeTieringConfig,
+                        lakeTieringFactory,
+                        () ->
+                                LakeStoragePluginSetUp.fromDataLakeFormat(format, null)
+                                        .createLakeStorage(config));
         readerMetricsRegistrars.forEach(tieringSourceBuilder::addReaderMetricsRegistrar);
         if (flussConfig.get(POLL_TIERING_TABLE_INTERVAL) != null) {
             tieringSourceBuilder.withPollTieringTableIntervalMs(

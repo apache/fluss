@@ -3248,6 +3248,8 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                         CommitLakeTableSnapshotResponse response =
                                 new CommitLakeTableSnapshotResponse();
                         Set<Long> failedTableIds = new HashSet<>();
+                        Map<Long, LakeTableSnapshot> snapshotsToNotify =
+                                commitLakeTableSnapshotsData.getLakeTableSnapshot();
                         for (Map.Entry<Long, CommitLakeTableSnapshotsData.CommitLakeTableSnapshot>
                                 entry : commitLakeTableSnapshotByTableId.entrySet()) {
                             PbCommitLakeTableSnapshotRespForTable tableResp =
@@ -3280,6 +3282,16 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                                                     FlussPaths.remoteLakeTableSnapshotDir(
                                                             tableInfo, conf)),
                                             deltaManifest);
+                                    // A rewrite can advance the position index without new offsets.
+                                    // DV buckets still need the registered snapshot ID.
+                                    if (!snapshotsToNotify.containsKey(tableId)) {
+                                        long snapshotId =
+                                                snapshot.getLakeSnapshotMetadata().getSnapshotId();
+                                        snapshotsToNotify.put(
+                                                tableId,
+                                                new LakeTableSnapshot(
+                                                        snapshotId, Collections.emptyMap()));
+                                    }
                                 } else if (tableInfo.getTableConfig().isDeletionVectorsEnabled()) {
                                     throw missingPositionIndexManifestException(tableId);
                                 } else {
@@ -3295,7 +3307,7 @@ public class CoordinatorEventProcessor implements EventProcessor, RebalanceExecu
                             }
                         }
                         notifyLakeTableOffsets(
-                                commitLakeTableSnapshotsData.getLakeTableSnapshot(),
+                                snapshotsToNotify,
                                 commitLakeTableSnapshotsData.getTableMaxTieredTimestamps(),
                                 failedTableIds);
                         callback.complete(response);

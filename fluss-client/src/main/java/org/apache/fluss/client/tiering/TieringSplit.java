@@ -32,6 +32,7 @@ public abstract class TieringSplit implements Serializable {
 
     public static final byte TIERING_SNAPSHOT_SPLIT_FLAG = 1;
     public static final byte TIERING_LOG_SPLIT_FLAG = 2;
+    public static final byte LAKE_FILE_CHANGE_SPLIT_FLAG = 3;
     public static final int UNKNOWN_SPLIT_INDEX = -1;
     public static final long UNKNOWN_TIERING_ROUND_TIMESTAMP = -1L;
     public static final long NO_LAKE_SNAPSHOT_ID = -1L;
@@ -142,6 +143,8 @@ public abstract class TieringSplit implements Serializable {
             return TIERING_SNAPSHOT_SPLIT_FLAG;
         } else if (isTieringLogSplit()) {
             return TIERING_LOG_SPLIT_FLAG;
+        } else if (this instanceof LakeFileChangeSplit) {
+            return LAKE_FILE_CHANGE_SPLIT_FLAG;
         } else {
             throw new IllegalArgumentException("Unsupported split kind for " + getClass());
         }

@@ -120,6 +120,8 @@ import org.apache.fluss.rpc.messages.ListKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.ListKvSnapshotsResponse;
 import org.apache.fluss.rpc.messages.ListPartitionInfosRequest;
 import org.apache.fluss.rpc.messages.ListPartitionInfosResponse;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsRequest;
+import org.apache.fluss.rpc.messages.ListPositionIndexDeltaManifestsResponse;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressRequest;
 import org.apache.fluss.rpc.messages.ListRebalanceProgressResponse;
 import org.apache.fluss.rpc.messages.ListRemoteLogManifestsRequest;
@@ -316,6 +318,12 @@ public class TestCoordinatorGateway implements CoordinatorGateway {
     @Override
     public CompletableFuture<ListKvSnapshotsResponse> listKvSnapshots(
             ListKvSnapshotsRequest request) {
+        return null;
+    }
+
+    @Override
+    public CompletableFuture<ListPositionIndexDeltaManifestsResponse>
+            listPositionIndexDeltaManifests(ListPositionIndexDeltaManifestsRequest request) {
         return null;
     }
 

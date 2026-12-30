@@ -28,6 +28,7 @@ import org.apache.fluss.client.tiering.TieringCommitter;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.flink.tiering.event.FailedTieringEvent;
 import org.apache.fluss.flink.tiering.event.FinishedTieringEvent;
+import org.apache.fluss.flink.tiering.event.LakeFileChangesProcessedEvent;
 import org.apache.fluss.flink.tiering.source.TieringSource;
 import org.apache.fluss.lake.committer.LakeCommitter;
 import org.apache.fluss.lake.writer.LakeTieringFactory;
@@ -221,7 +222,7 @@ public class TieringCommitOperator<WriteResult, Committable>
                         postCompletion(tableId, () -> reportFailed(tableId, tablePath, e));
                         return;
                     }
-                    postCompletion(tableId, () -> reportFinished(tableId, result));
+                    postCompletion(tableId, () -> reportCommitSuccess(tableId, result));
                 };
         commitExecutor.execute(
                 withUncaughtExceptionHandler(
@@ -254,8 +255,19 @@ public class TieringCommitOperator<WriteResult, Committable>
         return consecutiveCommitFailures.getFailures(tableId);
     }
 
-    private void reportFinished(long tableId, TieringCommitResult<Committable> result) {
+    private void reportCommitSuccess(long tableId, TieringCommitResult<Committable> result) {
         consecutiveCommitFailures.recordSuccess(tableId);
+        if (result.hasProcessedLakeFileChanges()) {
+            operatorEventGateway.sendEventToCoordinator(
+                    new SourceEventWrapper(
+                            new LakeFileChangesProcessedEvent(
+                                    tableId, result.getTargetLakeSnapshotId())));
+        } else {
+            reportFinished(tableId, result);
+        }
+    }
+
+    private void reportFinished(long tableId, TieringCommitResult<Committable> result) {
         if (result.getCommittable() != null) {
             output.collect(new StreamRecord<>(new CommittableMessage<>(result.getCommittable())));
         }
