@@ -17,9 +17,13 @@
 
 package org.apache.fluss.server.kv;
 
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.exception.KvStorageException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableDescriptor;
+import org.apache.fluss.metadata.TableInfo;
+import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.server.entity.NotifyLeaderAndIsrData;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
@@ -33,6 +37,7 @@ import org.apache.fluss.utils.types.Tuple2;
 
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.RocksDBException;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -56,7 +61,11 @@ import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.apache.fluss.record.TestData.DATA1_PHYSICAL_TABLE_PATH_PK;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_DESCRIPTOR_PK;
 import static org.apache.fluss.record.TestData.DATA1_TABLE_ID_PK;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_INFO_PK;
+import static org.apache.fluss.record.TestData.DATA1_TABLE_PATH_PK;
+import static org.apache.fluss.record.TestData.DEFAULT_REMOTE_DATA_DIR;
 import static org.apache.fluss.server.coordinator.CoordinatorContext.INITIAL_COORDINATOR_EPOCH;
 import static org.apache.fluss.server.kv.KvTabletTestUtils.flushAndWait;
 import static org.apache.fluss.testutils.DataTestUtils.genKvRecordBatch;
@@ -153,8 +162,8 @@ class KvTabletLookupTest extends ReplicaTestBase {
     }
 
     @Test
-    void testLookupRejectedWhileDemotionWaitsForFlush() throws Exception {
-        Replica replica = createTablet();
+    void testReadsRejectedWhileDemotionWaitsForFlush() throws Exception {
+        Replica replica = createTablet(deletionVectorTable());
         kvTablet.putAsLeader(genKvRecordBatch(Tuple2.of("k", new Object[] {1, "value"})), null);
         CompletableFuture<Void> writing = new CompletableFuture<>();
         CompletableFuture<Void> resume = new CompletableFuture<>();
@@ -175,7 +184,8 @@ class KvTabletLookupTest extends ReplicaTestBase {
                     Duration.ofSeconds(10),
                     "Waiting for demotion to remove the tablet before closing it");
             assertThat(demotion).isNotDone();
-            assertLookupRejected(replica, "k".getBytes());
+            assertRejected(() -> replica.lookups(Collections.singletonList("k".getBytes())));
+            assertRejected(() -> replica.getDeletionVectors(null));
         } finally {
             resume.complete(null);
         }
@@ -230,7 +240,7 @@ class KvTabletLookupTest extends ReplicaTestBase {
                     Duration.ofSeconds(10),
                     "Demotion must wait for the lookup before closing RocksDB");
             assertThat(demotion).isNotDone();
-            assertLookupRejected(replica, key);
+            assertRejected(() -> replica.lookups(Collections.singletonList(key)));
         } finally {
             resume.complete(null);
         }
@@ -323,23 +333,42 @@ class KvTabletLookupTest extends ReplicaTestBase {
         assertThat(kvTablet.getKvTabletDir().exists()).isEqualTo(!drop);
     }
 
-    private void assertLookupRejected(Replica replica, byte[] key) throws Exception {
+    private void assertRejected(ThrowingCallable read) throws Exception {
         executor.submit(
                         () ->
-                                assertThatThrownBy(
-                                                () ->
-                                                        replica.lookups(
-                                                                Collections.singletonList(key)))
+                                assertThatThrownBy(read)
                                         .isInstanceOf(NotLeaderOrFollowerException.class))
                 .get(10, TimeUnit.SECONDS);
     }
 
     private Replica createTablet() throws Exception {
+        return createTablet(DATA1_TABLE_INFO_PK);
+    }
+
+    private Replica createTablet(TableInfo tableInfo) throws Exception {
         TableBucket bucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
-        Replica replica = makeKvReplica(DATA1_PHYSICAL_TABLE_PATH_PK, bucket);
+        Replica replica = makeReplica(DATA1_PHYSICAL_TABLE_PATH_PK, bucket, true, null, tableInfo);
         replica.makeLeader(assignment(bucket, TABLET_SERVER_ID, 0));
         kvTablet = replica.getKvTablet();
         return replica;
+    }
+
+    private static TableInfo deletionVectorTable() {
+        TableDescriptor descriptor =
+                TableDescriptor.builder(DATA1_TABLE_DESCRIPTOR_PK)
+                        .property(ConfigOptions.TABLE_DATALAKE_DELETION_VECTORS_ENABLED, true)
+                        .property(
+                                ConfigOptions.TABLE_KV_VALUE_LAYOUT_VERSION,
+                                KvValueLayout.TAGGED.version())
+                        .build();
+        return TableInfo.of(
+                DATA1_TABLE_PATH_PK,
+                DATA1_TABLE_ID_PK,
+                1,
+                descriptor,
+                DEFAULT_REMOTE_DATA_DIR,
+                0,
+                0);
     }
 
     private static NotifyLeaderAndIsrData assignment(TableBucket bucket, int leader, int epoch) {

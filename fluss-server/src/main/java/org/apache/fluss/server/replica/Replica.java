@@ -2070,19 +2070,8 @@ public final class Replica {
             throw new InvalidTableException(
                     String.format("Table %s has no deletion vectors.", getTablePath()));
         }
-        DeletionVectorManager deletionVectorManager =
-                inReadLock(
-                        leaderIsrUpdateLock,
-                        () -> {
-                            if (!isLeader()) {
-                                throw new NotLeaderOrFollowerException(
-                                        String.format(
-                                                "Leader not local for bucket %s on tabletServer %d",
-                                                tableBucket, localTabletServerId));
-                            }
-                            return checkNotNull(kvTablet).getDeletionVectorManager();
-                        });
-        return checkNotNull(deletionVectorManager).getDeletionVectors(requestedSnapshotId);
+        return checkNotNull(requireLeaderKvTablet().getDeletionVectorManager())
+                .getDeletionVectors(requestedSnapshotId);
     }
 
     /** Loads the latest lake snapshot in the background, if this leader has deletion vectors. */
