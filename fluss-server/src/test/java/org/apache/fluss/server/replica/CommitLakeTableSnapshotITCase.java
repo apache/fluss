@@ -346,8 +346,11 @@ class CommitLakeTableSnapshotITCase {
                         .distributedBy(1)
                         .property(ConfigOptions.TABLE_DATALAKE_ENABLED.key(), "true");
         if (!deletionVectors) {
-            return RpcMessageTestUtils.createTable(
-                    FLUSS_CLUSTER_EXTENSION, tablePath, builder.build());
+            long tableId =
+                    RpcMessageTestUtils.createTable(
+                            FLUSS_CLUSTER_EXTENSION, tablePath, builder.build());
+            FLUSS_CLUSTER_EXTENSION.waitUntilTableReady(tableId);
+            return tableId;
         }
         // the API refuses tables with deletion vectors until they are turned on
         TableDescriptor descriptor =
