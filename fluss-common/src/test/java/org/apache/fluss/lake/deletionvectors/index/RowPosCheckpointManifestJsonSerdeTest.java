@@ -18,7 +18,7 @@
 
 package org.apache.fluss.lake.deletionvectors.index;
 
-import org.apache.fluss.lake.deletionvectors.index.RowPosPartitionManifest.SstFileEntry;
+import org.apache.fluss.lake.deletionvectors.index.RowPosCheckpointManifest.CheckpointFileEntry;
 import org.apache.fluss.utils.json.JsonSerdeTestBase;
 import org.apache.fluss.utils.json.JsonSerdeUtils;
 
@@ -49,7 +49,8 @@ class RowPosCheckpointManifestJsonSerdeTest extends JsonSerdeTestBase<RowPosChec
             new RowPosCheckpointManifest(Collections.emptyList(), Collections.emptyMap()),
             new RowPosCheckpointManifest(
                     Arrays.asList(
-                            new SstFileEntry("000001.sst", 10), new SstFileEntry("000002.sst", 20)),
+                            new CheckpointFileEntry("000001.sst", "x", 10),
+                            new CheckpointFileEntry("CURRENT", "y", 20)),
                     files)
         };
     }
@@ -57,11 +58,12 @@ class RowPosCheckpointManifestJsonSerdeTest extends JsonSerdeTestBase<RowPosChec
     @Override
     protected String[] expectedJsons() {
         return new String[] {
-            "{\"version\":1,\"sst_value_version\":1,\"sst_files\":[],\"files\":[]}",
+            "{\"version\":1,\"sst_value_version\":1,\"checkpoint_files\":[],\"data_files\":[]}",
             "{\"version\":1,\"sst_value_version\":1,"
-                    + "\"sst_files\":[{\"name\":\"000001.sst\",\"size\":10},"
-                    + "{\"name\":\"000002.sst\",\"size\":20}],"
-                    + "\"files\":[{\"file_id\":0,\"name\":\"data-0.parquet\"},"
+                    + "\"checkpoint_files\":["
+                    + "{\"local_name\":\"000001.sst\",\"remote_name\":\"x\",\"size\":10},"
+                    + "{\"local_name\":\"CURRENT\",\"remote_name\":\"y\",\"size\":20}],"
+                    + "\"data_files\":[{\"file_id\":0,\"name\":\"data-0.parquet\"},"
                     + "{\"file_id\":3,\"name\":\"data-3.parquet\"}]}"
         };
     }
@@ -70,10 +72,10 @@ class RowPosCheckpointManifestJsonSerdeTest extends JsonSerdeTestBase<RowPosChec
     @ParameterizedTest
     @ValueSource(
             strings = {
-                "\"sst_files\":null,\"files\":[]",
-                "\"sst_files\":[],\"files\":null",
-                "\"files\":[]",
-                "\"sst_files\":[]"
+                "\"checkpoint_files\":null,\"data_files\":[]",
+                "\"checkpoint_files\":[],\"data_files\":null",
+                "\"data_files\":[]",
+                "\"checkpoint_files\":[]"
             })
     void testManifestWithoutItsListsIsRefused(String lists) {
         byte[] json =
@@ -84,6 +86,6 @@ class RowPosCheckpointManifestJsonSerdeTest extends JsonSerdeTestBase<RowPosChec
                                 JsonSerdeUtils.readValue(
                                         json, RowPosCheckpointManifestJsonSerde.INSTANCE))
                 .isInstanceOf(IllegalArgumentException.class)
-                .hasMessageContaining("must list its SSTs and data files");
+                .hasMessageContaining("must list its own files and the data files");
     }
 }

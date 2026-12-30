@@ -20,6 +20,7 @@ package org.apache.fluss.fs.utils;
 
 import org.apache.fluss.fs.FSDataInputStream;
 import org.apache.fluss.fs.FSDataOutputStream;
+import org.apache.fluss.fs.FileStatus;
 import org.apache.fluss.fs.FileSystem;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.utils.IOUtils;
@@ -63,6 +64,20 @@ public final class FileSystemUtils {
             return readBytes(path);
         } catch (FileNotFoundException e) {
             return null;
+        }
+    }
+
+    /** Lists a directory, or returns an empty array if it does not exist. */
+    public static FileStatus[] listStatusIfExists(FsPath dir) throws IOException {
+        FileSystem fs = dir.getFileSystem();
+        try {
+            FileStatus[] statuses = fs.listStatus(dir);
+            if (statuses == null && fs.exists(dir)) {
+                throw new IOException("Could not list " + dir + ".");
+            }
+            return statuses == null ? new FileStatus[0] : statuses;
+        } catch (FileNotFoundException e) {
+            return new FileStatus[0];
         }
     }
 

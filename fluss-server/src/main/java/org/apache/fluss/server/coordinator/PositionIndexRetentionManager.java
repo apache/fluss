@@ -19,7 +19,6 @@
 package org.apache.fluss.server.coordinator;
 
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore;
-import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -40,6 +39,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
+import java.util.stream.Collectors;
 
 import static org.apache.fluss.lake.committer.LakeCommitResult.KEEP_ALL_PREVIOUS;
 
@@ -51,8 +51,9 @@ import static org.apache.fluss.lake.committer.LakeCommitResult.KEEP_ALL_PREVIOUS
  * from primary keys to data files and row positions.
  *
  * <p>A checkpoint holds one bucket's full index after applying a particular delta. Its manifest
- * lists the index SSTs and maps file IDs to data files. Recovery locates the checkpoint by bucket
- * and delta ID, then replays that bucket's changes from later deltas in registration order.
+ * lists the files of the bucket's RocksDB, whose SSTs later checkpoints can share, and maps file
+ * IDs to data files. Recovery locates the checkpoint by bucket and delta ID, then replays that
+ * bucket's changes from later deltas in registration order.
  *
  * <p>The delta manifest path registered in ZooKeeper supplies the same {@code deltaId} used in the
  * checkpoint path. This lets us look up a bucket's checkpoint without listing directories, even if
@@ -214,18 +215,19 @@ final class PositionIndexRetentionManager {
     private static void deleteFilesForDroppedSnapshots(
             PositionIndexStore store, SnapshotRetention result) {
         result.discardUnusedOffsets();
-        Set<String> retained = new HashSet<>();
-        result.kept.forEach(record -> retained.add(record.getIndexRegistration().getManifest()));
-        for (LakeSnapshotMetadata record : result.dropped) {
-            RegisteredIndexDelta delta = record.toRegisteredIndexDelta();
-            if (retained.contains(delta.getManifest())) {
-                continue;
-            }
-            try {
-                store.deleteDelta(delta.getManifest());
-            } catch (IOException e) {
-                LOG.warn("Failed to delete index delta {}.", delta, e);
-            }
+        Set<String> kept = deltaManifestsOf(result.kept);
+        Set<String> dropped = deltaManifestsOf(result.dropped);
+        dropped.removeAll(kept);
+        try {
+            store.deleteDroppedDeltas(dropped, kept);
+        } catch (IOException e) {
+            LOG.warn("Failed to delete some files of the index deltas {}.", dropped, e);
         }
+    }
+
+    private static Set<String> deltaManifestsOf(List<LakeSnapshotMetadata> history) {
+        return history.stream()
+                .map(record -> record.getIndexRegistration().getManifest())
+                .collect(Collectors.toSet());
     }
 }

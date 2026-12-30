@@ -454,6 +454,56 @@ class DeletionVectorManagerTest extends DeletionVectorManagerTestBase {
         assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isTrue();
     }
 
+    /** The other checkpoint can be incomplete. */
+    @Test
+    void testCheckpointAlreadyExists() throws Exception {
+        registerSnapshot("file1", 0, "a");
+        loadLatestSnapshot();
+        lakeIndex.writeEmptyCheckpoint(lakeIndex.latestDelta(), Collections.emptyMap());
+        checkpointScheduler.runNext();
+
+        registerSnapshot("file2", 0);
+        loadLatestSnapshot();
+        assertThat(checkpointScheduler.delays).containsExactly(0L);
+    }
+
+    @Test
+    void testCheckpointReusesSsts() throws Exception {
+        registerSnapshot("file1", 0, "a");
+        loadLatestSnapshot();
+        checkpointScheduler.runNext();
+        assertThat(lakeIndex.sharedSsts()).hasSize(1);
+        registerSnapshot("file2", 0, "b");
+        loadLatestSnapshot();
+        manager.writeCheckpoint();
+        assertThat(lakeIndex.sharedSsts()).hasSize(2);
+
+        // the reused SST stays when the first checkpoint is deleted
+        assertThat(lakeIndex.dropSnapshotsBeforeTheLatestCheckpoint()).isEqualTo(1);
+        changeLeader();
+        loadLatestSnapshot();
+        assertThat(DeletionVectorsTestUtils.lookup(manager.positionIndex(), "a", "b"))
+                .containsOnly(entry("file1", bitmapOf(0)), entry("file2", bitmapOf(0)));
+    }
+
+    /** A new leader has written a later checkpoint, so the files of the first one get deleted. */
+    @Test
+    void testCheckpointOfReplacedLeader() throws Exception {
+        registerSnapshot("file1", 0, "a");
+        loadLatestSnapshot();
+        checkpointScheduler.runNext();
+        registerSnapshot("file2", 0, "b");
+        loadLatestSnapshot();
+        lakeIndex.dropOldestSnapshot();
+
+        registerSnapshot("file3", 0, "c");
+        loadLatestSnapshot();
+        manager.writeCheckpoint();
+        assertThat(lakeIndex.hasCheckpoint(lakeIndex.latestDelta())).isTrue();
+        // one of the first checkpoint, and three new ones
+        assertThat(lakeIndex.sharedSsts()).hasSize(4);
+    }
+
     /** A new leader applies nothing, and serves no reads, until its pending deletes are rebuilt. */
     @Test
     void testNewLeaderWaitsForRebuild() throws Exception {

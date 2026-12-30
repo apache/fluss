@@ -32,6 +32,7 @@ import java.util.Collections;
 import java.util.TreeMap;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests for {@link PositionIndexLoader}. */
 class PositionIndexLoaderTest {
@@ -96,7 +97,10 @@ class PositionIndexLoaderTest {
     @Test
     void testLoadAllDeltasWithoutCheckpoint() throws Exception {
         // the bucket is not in the lake yet
-        lakeIndex.register(new TreeMap<>(), Collections.emptyList(), Collections.emptyList(), 0);
+        for (int i = 0; i < 2; i++) {
+            lakeIndex.register(
+                    new TreeMap<>(), Collections.emptyList(), Collections.emptyList(), 0);
+        }
         register("file1", 10);
         register("file2", 20);
         lakeIndex.dropOldestSnapshot();
@@ -110,6 +114,18 @@ class PositionIndexLoaderTest {
                 .containsExactly("file1", "file2");
     }
 
+    /** The checkpoint can be lost, or in a format of a later release. */
+    @Test
+    void testDroppedDeltasWithoutCheckpoint() throws Exception {
+        register("file1", 10);
+        register("file2", 20);
+        lakeIndex.dropOldestSnapshot();
+
+        assertThatThrownBy(() -> loader.loadLatestSnapshot(EMPTY_LAKE, localDir))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("has no readable checkpoint");
+    }
+
     /** Registers a snapshot with one data file, which has one row. */
     private RegisteredIndexDelta register(String dataFile, long readableOffset) throws IOException {
         TreeMap<String, FilePos> rows = new TreeMap<>();
@@ -119,6 +135,6 @@ class PositionIndexLoaderTest {
     }
 
     private void writeCheckpoint(RegisteredIndexDelta delta, String dataFile) throws IOException {
-        lakeIndex.writeCheckpoint(delta, null, Collections.singletonMap(0L, dataFile));
+        lakeIndex.writeEmptyCheckpoint(delta, Collections.singletonMap(0L, dataFile));
     }
 }

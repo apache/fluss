@@ -22,7 +22,7 @@ import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucke
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketDelta;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.server.kv.deletionvectors.PositionIndex.CheckpointWriter;
+import org.apache.fluss.server.kv.deletionvectors.PositionIndex.PendingCheckpoint;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
@@ -33,15 +33,13 @@ import org.roaringbitmap.longlong.Roaring64Bitmap;
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
-import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.concurrent.CompletableFuture;
+import java.util.UUID;
 
-import static org.apache.fluss.testutils.common.CommonTestUtils.waitUntil;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.entry;
@@ -128,9 +126,7 @@ class PositionIndexTest {
     @Test
     void testNeedsCheckpoint() throws Exception {
         assertThat(index.needsCheckpoint()).isTrue();
-        for (int i = 0; i < 2000; i++) {
-            rows.put("key" + i, new FilePos(0, i));
-        }
+        putRows(2000);
         ingest("file2", Collections.emptyList());
         writeCheckpoint();
         assertThat(index.needsCheckpoint()).isFalse();
@@ -138,9 +134,7 @@ class PositionIndexTest {
         rows.put("a", new FilePos(0, 0));
         ingest("file3", Collections.emptyList());
         assertThat(index.needsCheckpoint()).isFalse();
-        for (int i = 0; i < 2000; i++) {
-            rows.put("key" + i, new FilePos(0, i));
-        }
+        putRows(4000);
         ingest("file4", Collections.emptyList());
         assertThat(index.needsCheckpoint()).isTrue();
         writeCheckpoint();
@@ -154,18 +148,13 @@ class PositionIndexTest {
         assertThat(index.needsCheckpoint()).isTrue();
     }
 
-    /** A new leader counts from the checkpoint it loads. */
+    /** A new leader counts from the checkpoint it loads, but doesn't reuse its SSTs. */
     @Test
     void testNeedsCheckpointOnNewLeader() throws Exception {
-        for (int i = 0; i < 2000; i++) {
-            rows.put("key" + i, new FilePos(0, i));
-        }
+        putRows(2000);
         ingest("file2", Collections.emptyList());
         RegisteredIndexDelta checkpointedDelta = lakeIndex.latestDelta();
-        try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            lakeIndex.writeCheckpoint(
-                    checkpointedDelta, writer.writeSst(tempDir), writer.dataFileNamesById);
-        }
+        writeCheckpoint();
 
         rows.put("a", new FilePos(0, 0));
         try (PositionIndex newIndex = PositionIndex.open(new File(tempDir, "new"), null, null);
@@ -173,6 +162,7 @@ class PositionIndexTest {
                 LocalBucketDelta delta = next("file3", Collections.emptyList())) {
             newIndex.initialize(checkpoint, Collections.singletonList(delta));
             assertThat(newIndex.needsCheckpoint()).isFalse();
+            assertThat(newIndex.getPreviousCheckpoint()).isNull();
             assertThat(DeletionVectorsTestUtils.lookup(newIndex, "a", "b"))
                     .containsOnly(entry("file1", bitmapOf(1)), entry("file3", bitmapOf(0)));
         }
@@ -184,17 +174,13 @@ class PositionIndexTest {
         rows.put("a", null);
         ingest("file2", Collections.emptyList());
         RegisteredIndexDelta checkpointedDelta = lakeIndex.latestDelta();
-        try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            rows.put("a", new FilePos(0, 0));
-            rows.put("b", null);
-            rows.put("c", new FilePos(0, 1));
-            ingest("file3", Collections.singletonList("file1"));
-
-            File sst = writer.writeSst(tempDir);
-            index.completeCheckpoint(writer);
-            assertThat(writer.dataFileNamesById).containsValues("file1", "file2").hasSize(2);
-            lakeIndex.writeCheckpoint(checkpointedDelta, sst, writer.dataFileNamesById);
-        }
+        PendingCheckpoint checkpointed = index.createCheckpoint(new File(tempDir, "checkpoint"));
+        rows.put("a", new FilePos(0, 0));
+        rows.put("b", null);
+        rows.put("c", new FilePos(0, 1));
+        putRows(4000);
+        ingest("file3", Collections.singletonList("file1"));
+        store(checkpointed, checkpointedDelta);
         assertThat(index.needsCheckpoint()).isTrue();
         assertThat(lookup("a", "c")).containsOnly(entry("file3", bitmapOf(0, 1)));
 
@@ -208,66 +194,89 @@ class PositionIndexTest {
         }
     }
 
-    /** Only an index without rows can be initialized, as its old rows would stay. */
+    @Test
+    void testInitializeWithIncompleteCheckpoint() throws Exception {
+        deleteAllRows();
+        File emptyDir = Files.createDirectory(new File(tempDir, "incomplete").toPath()).toFile();
+        LocalBucketCheckpoint checkpoint =
+                new LocalBucketCheckpoint(emptyDir, Collections.emptyMap());
+
+        assertThatThrownBy(() -> index.initialize(checkpoint, Collections.emptyList()))
+                .isInstanceOf(IOException.class);
+    }
+
+    /** Only an index without rows can be initialized. */
     @Test
     void testInitializeUsedIndex() throws Exception {
         assertThatThrownBy(() -> index.initialize(null, Collections.emptyList()))
                 .isInstanceOf(IllegalStateException.class)
                 .hasMessageContaining("index with rows");
 
-        rows.put("a", null);
-        rows.put("b", null);
-        rows.put("c", null);
-        ingest("file2", Collections.singletonList("file1"));
+        deleteAllRows();
         index.initialize(null, Collections.emptyList());
-        try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            assertThat(writer.dataFileNamesById).isEmpty();
-        }
+        PendingCheckpoint checkpoint = index.createCheckpoint(new File(tempDir, "checkpoint"));
+        assertThat(checkpoint.localCheckpoint.getDataFileNamesById()).isEmpty();
+        // the files of the previous RocksDB instance are deleted
+        assertThat(new File(tempDir, "index").list()).hasSize(1);
+    }
+
+    /** SSTs of two RocksDB instances can have the same names, so they never share checkpoints. */
+    @Test
+    void testInitializeDuringCheckpoint() throws Exception {
+        deleteAllRows();
+        writeCheckpoint();
+        ingest("file3", Collections.emptyList());
+        PendingCheckpoint checkpoint = index.createCheckpoint(new File(tempDir, "checkpoint"));
+        index.initialize(null, Collections.emptyList());
+        assertThat(index.getPreviousCheckpoint()).isNull();
+        store(checkpoint, lakeIndex.latestDelta());
+        assertThat(index.getPreviousCheckpoint()).isNull();
     }
 
     @Test
-    void testCheckpointOfEmptyIndex() throws Exception {
+    void testFailedInitialize() throws Exception {
+        deleteAllRows();
+        rows.put("a", new FilePos(0, 0));
+        try (LocalBucketDelta delta = next("file3", Collections.emptyList())) {
+            File sst = new File(delta.getLocalSsts().get(0));
+            File hidden = new File(tempDir, "hidden");
+            Files.move(sst.toPath(), hidden.toPath());
+            assertThatThrownBy(() -> index.initialize(null, Collections.singletonList(delta)))
+                    .isInstanceOf(IOException.class);
+            assertThat(new File(tempDir, "index").list()).hasSize(1);
+
+            Files.move(hidden.toPath(), sst.toPath());
+            index.initialize(null, Collections.singletonList(delta));
+        }
+        assertThat(lookup("a")).containsOnly(entry("file3", bitmapOf(0)));
+    }
+
+    private void deleteAllRows() throws IOException {
         rows.put("a", null);
         rows.put("b", null);
         rows.put("c", null);
         ingest("file2", Collections.singletonList("file1"));
-
-        try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            assertThat(writer.writeSst(tempDir)).isNull();
-            assertThat(writer.dataFileNamesById).containsValues("file2").hasSize(1);
-            index.completeCheckpoint(writer);
-        }
-        assertThat(index.needsCheckpoint()).isFalse();
     }
 
-    /** A close waits for a running checkpoint, which ends early. */
-    @Test
-    void testCloseDuringCheckpoint() throws Exception {
-        CompletableFuture<Void> close;
-        try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            close = CompletableFuture.runAsync(index::close);
-            waitUntil(this::isClosing, Duration.ofMinutes(1), "The index is not closing.");
-            assertThatThrownBy(() -> writer.writeSst(tempDir))
-                    .isInstanceOf(IllegalStateException.class)
-                    .hasMessageContaining("closing");
-            assertThat(close).isNotDone();
-        }
-        close.get();
-    }
-
-    private boolean isClosing() {
-        try (CheckpointWriter ignored = index.newCheckpointWriter()) {
-            return false;
-        } catch (IOException e) {
-            return true;
+    /** The size of a checkpoint includes RocksDB's own files, which only many rows outweigh. */
+    private void putRows(int count) {
+        for (int i = 0; i < count; i++) {
+            rows.put("key" + i, new FilePos(0, i));
         }
     }
 
     private void writeCheckpoint() throws IOException {
-        try (CheckpointWriter writer = index.newCheckpointWriter()) {
-            writer.writeSst(tempDir);
-            index.completeCheckpoint(writer);
-        }
+        store(
+                index.createCheckpoint(new File(tempDir, UUID.randomUUID().toString())),
+                lakeIndex.latestDelta());
+    }
+
+    private void store(PendingCheckpoint checkpoint, RegisteredIndexDelta delta)
+            throws IOException {
+        index.completeCheckpoint(
+                checkpoint,
+                lakeIndex.writeCheckpoint(
+                        delta, checkpoint.localCheckpoint, index.getPreviousCheckpoint()));
     }
 
     private void ingest(String addedFile, List<String> removedFiles) throws IOException {

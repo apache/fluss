@@ -39,14 +39,17 @@ import java.io.IOException;
 import java.nio.file.Files;
 
 /**
- * A RocksDB instance in a local directory, with its configuration and native resources. It always
- * opens empty, since the log and the remote position index have everything it holds.
+ * A RocksDB instance in a local directory, with its configuration and native resources. It never
+ * reuses files that an earlier leader left on this server, since the log and the remote position
+ * index have everything they hold.
  */
 final class RocksDBInstance implements Closeable {
 
     private static final int MAX_OPEN_FILES = 64;
     private static final long WRITE_BUFFER_BYTES = 4L << 20;
     private static final long OWN_BLOCK_CACHE_BYTES = 8L << 20;
+
+    private final File dir;
 
     // set as they are allocated, so that a failed open closes what it has
     private DBOptions dbOptions;
@@ -55,7 +58,9 @@ final class RocksDBInstance implements Closeable {
     @Nullable private Cache ownBlockCache;
     private RocksDBHandle handle;
 
-    private RocksDBInstance() {}
+    private RocksDBInstance(File dir) {
+        this.dir = dir;
+    }
 
     /**
      * Opens an empty instance in {@code dir}, whose files it deletes, using the KV tablet's block
@@ -66,9 +71,25 @@ final class RocksDBInstance implements Closeable {
             throws IOException {
         FileUtils.deleteDirectory(dir);
         Files.createDirectories(dir.toPath());
-        RocksDBInstance instance = new RocksDBInstance();
+        return open(dir, true, blockCache, writeBufferManager);
+    }
+
+    /** Opens the RocksDB checkpoint in {@code dir}; see {@link #openEmpty}. */
+    static RocksDBInstance openCheckpoint(
+            File dir, @Nullable Cache blockCache, @Nullable WriteBufferManager writeBufferManager)
+            throws IOException {
+        return open(dir, false, blockCache, writeBufferManager);
+    }
+
+    private static RocksDBInstance open(
+            File dir,
+            boolean createIfMissing,
+            @Nullable Cache blockCache,
+            @Nullable WriteBufferManager writeBufferManager)
+            throws IOException {
+        RocksDBInstance instance = new RocksDBInstance(dir);
         try {
-            instance.open(dir, blockCache, writeBufferManager);
+            instance.openDB(createIfMissing, blockCache, writeBufferManager);
             return instance;
         } catch (Throwable t) {
             instance.close();
@@ -76,14 +97,14 @@ final class RocksDBInstance implements Closeable {
         }
     }
 
-    private void open(
-            File dir,
+    private void openDB(
+            boolean createIfMissing,
             @Nullable Cache sharedBlockCache,
             @Nullable WriteBufferManager writeBufferManager)
             throws IOException {
         dbOptions = new DBOptions();
         dbOptions
-                .setCreateIfMissing(true)
+                .setCreateIfMissing(createIfMissing)
                 .setMaxOpenFiles(MAX_OPEN_FILES)
                 .setKeepLogFileNum(2)
                 .setMaxLogFileSize(1 << 20);
@@ -122,6 +143,7 @@ final class RocksDBInstance implements Closeable {
         return blockCache;
     }
 
+    /** Closes the instance and deletes its files. */
     @Override
     public void close() {
         // the database before the options and the cache it uses
@@ -129,5 +151,6 @@ final class RocksDBInstance implements Closeable {
         IOUtils.closeQuietly(cfOptions);
         IOUtils.closeQuietly(dbOptions);
         IOUtils.closeQuietly(ownBlockCache);
+        FileUtils.deleteDirectoryQuietly(dir);
     }
 }

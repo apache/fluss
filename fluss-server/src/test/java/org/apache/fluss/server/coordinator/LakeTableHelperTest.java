@@ -30,7 +30,9 @@ import org.apache.fluss.fs.local.LocalFileSystem;
 import org.apache.fluss.lake.committer.LakeCommitResult;
 import org.apache.fluss.lake.deletionvectors.index.FlussPositionIndexStore;
 import org.apache.fluss.lake.deletionvectors.index.LakeIndexRegistration;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexDeltaWriter;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.LocalBucketCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.PositionIndexDeltaBase;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.Schema;
@@ -57,12 +59,16 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
 import javax.annotation.Nullable;
 
+import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -85,6 +91,8 @@ class LakeTableHelperTest {
 
     private static ZooKeeperClient zookeeperClient;
     private static String remoteDataDir;
+
+    @TempDir private Path tempDir;
 
     @BeforeAll
     static void beforeAll() {
@@ -651,7 +659,8 @@ class LakeTableHelperTest {
     void testRetentionNeedsCheckpointsOfLivePartitions(
             boolean idleCheckpoint, int expiredPartitions) throws Exception {
         long tableId = 43;
-        TablePath path = TablePath.of("test_db", "retention");
+        TablePath path =
+                TablePath.of("test_db", "retention_" + idleCheckpoint + "_" + expiredPartitions);
         zookeeperClient.registerTable(path, createTableReg(tableId));
         FsPath dir = lakeDir(path, tableId);
         FlussPositionIndexStore store = new FlussPositionIndexStore(dir);
@@ -711,13 +720,14 @@ class LakeTableHelperTest {
 
         // R21 succeeds while the check triggered by R20 is still pending.
         assertThat(history(tableId)).hasSize(21);
-        store.writeCheckpoint(deltas.get(0), a, null, Collections.emptyMap());
-        store.writeCheckpoint(deltas.get(16), a, null, Collections.emptyMap());
+        IndexCheckpoint firstOfA =
+                store.writeCheckpoint(deltas.get(0), a, localCheckpoint("1.sst", "2.sst"), null);
+        store.writeCheckpoint(deltas.get(16), a, localCheckpoint("2.sst", "3.sst"), firstOfA);
         if (idleCheckpoint) {
-            store.writeCheckpoint(deltas.get(19), b, null, Collections.emptyMap());
+            store.writeCheckpoint(deltas.get(19), b, localCheckpoint("1.sst"), null);
         }
         if (expiredPartitions > 0) {
-            store.writeCheckpoint(deltas.get(0), b, null, Collections.emptyMap());
+            store.writeCheckpoint(deltas.get(0), b, localCheckpoint("1.sst"), null);
             // The old ID remains in the offsets even when the partition name is reused.
             zookeeperClient.deletePartition(path, "p2");
             zookeeperClient.deletePartitionAssignment(22L);
@@ -766,16 +776,37 @@ class LakeTableHelperTest {
             // Keep R20, its two predecessors and both newer registrations.
             assertThat(history(tableId)).containsExactly(82L, 81L, 80L, 79L, 78L);
             assertThat(store.getCheckpoint(a, deltas.get(16))).isNull();
+            assertThat(sharedSsts(dir, a)).isEmpty();
+            assertThat(sharedSsts(dir, b)).isEmpty();
         } else {
             // A's R17 is the oldest checkpoint, so R15 (snapshot 85) and later survive.
             assertThat(history(tableId)).containsExactly(85L, 84L, 83L, 82L, 81L, 80L, 79L, 78L);
-            assertThat(store.getCheckpoint(a, deltas.get(16))).isNotNull();
+            // both SSTs of A's R17
+            assertThat(sharedSsts(dir, a)).hasSize(2);
+            assertThat(sharedSsts(dir, b)).hasSize(idleCheckpoint ? 1 : 0);
+            store.readCheckpoint(store.getCheckpoint(a, deltas.get(16)), tempDir.toFile()).close();
             assertThat(store.readDeltaManifest(deltas.get(14).getManifest())).isNotNull();
         }
         if (idleCheckpoint) {
             assertThat(store.getCheckpoint(b, deltas.get(19))).isNotNull();
         }
         assertThat(store.readDeltaManifest(deltas.get(17).getManifest())).isNotNull();
+    }
+
+    private LocalBucketCheckpoint localCheckpoint(String... files) throws IOException {
+        Path dir = Files.createTempDirectory(tempDir, "checkpoint");
+        for (String file : files) {
+            Files.createFile(dir.resolve(file));
+        }
+        return new LocalBucketCheckpoint(dir.toFile(), Collections.emptyMap());
+    }
+
+    private static String[] sharedSsts(FsPath lakeDir, TableBucket bucket) {
+        String partition = bucket.getPartitionId() == null ? "" : bucket.getPartitionId() + "/";
+        return new File(
+                        lakeDir.toUri().getPath(),
+                        "rowPos/shared/" + partition + bucket.getBucket())
+                .list();
     }
 
     private static List<Long> history(long tableId) throws Exception {

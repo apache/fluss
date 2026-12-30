@@ -33,8 +33,9 @@ import javax.annotation.Nullable;
  * rowPos/deltas/{deltaId}/[{partitionId}/]rowpos.manifest     manifest per partition
  * rowPos/deltas/{deltaId}/rowpos-delta.manifest               written last
  * rowPos/deltas/{deltaId}/checkpoints/[{partitionId}/]{bucket}/
- *     {attempt}.sst                                           full index per writer attempt
- *     rowpos-checkpoint.manifest                              written last
+ *     {uuid}                                                  a RocksDB file other than an SST
+ *     rowpos-checkpoint.manifest                              written after the files it lists
+ * rowPos/shared/[{partitionId}/]{bucket}/{uuid}               an SST of one or more checkpoints
  * </pre>
  *
  * <p>Stage and delta ids are random, so a retry never writes to the directory of an earlier
@@ -44,6 +45,7 @@ final class IndexLayout {
 
     private static final String ROW_POS_DIR = "rowPos";
     private static final String CHECKPOINTS_DIR = "checkpoints";
+    private static final String SHARED_DIR = "shared";
 
     /** The format version of staged SSTs, which the staged part records. */
     static final int STAGED_FORMAT_VERSION = 1;
@@ -70,11 +72,22 @@ final class IndexLayout {
      *     store
      */
     FsPath checkpointDir(TableBucket bucket, String deltaManifest) {
-        long deltaId = parseAndValidateDeltaId(deltaManifest);
-        Long partitionId = bucket.getPartitionId();
-        String partition = partitionId == null ? "" : partitionId + "/";
-        return new FsPath(
-                deltaDir(deltaId), CHECKPOINTS_DIR + "/" + partition + bucket.getBucket());
+        return bucketDir(checkpointsDir(deltaManifest), bucket);
+    }
+
+    /** The parent of the {@link #checkpointDir} of all buckets. */
+    FsPath checkpointsDir(String deltaManifest) {
+        return new FsPath(deltaDir(parseAndValidateDeltaId(deltaManifest)), CHECKPOINTS_DIR);
+    }
+
+    /** The directory of the SSTs that the checkpoints of a bucket can share. */
+    FsPath sharedDir(TableBucket bucket) {
+        return bucketDir(sharedDir(), bucket);
+    }
+
+    /** The parent of the {@link #sharedDir(TableBucket)} of all buckets. */
+    FsPath sharedDir() {
+        return new FsPath(rowPosDir, SHARED_DIR);
     }
 
     FsPath deltaManifestPath(long deltaId) {
@@ -86,8 +99,7 @@ final class IndexLayout {
     }
 
     FsPath bucketDir(long deltaId, TableBucket bucket) {
-        return new FsPath(
-                partitionDir(deltaId, bucket.getPartitionId()), String.valueOf(bucket.getBucket()));
+        return bucketDir(deltaDir(deltaId), bucket);
     }
 
     /**
@@ -107,6 +119,12 @@ final class IndexLayout {
                             manifest, rowPosDir));
         }
         return deltaId;
+    }
+
+    private static FsPath bucketDir(FsPath parent, TableBucket bucket) {
+        Long partitionId = bucket.getPartitionId();
+        String partition = partitionId == null ? "" : partitionId + "/";
+        return new FsPath(parent, partition + bucket.getBucket());
     }
 
     private FsPath partitionDir(long deltaId, @Nullable Long partitionId) {

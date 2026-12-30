@@ -23,9 +23,10 @@ import org.apache.fluss.exception.DeletionVectorsNotReadyException;
 import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StaleSnapshotException;
 import org.apache.fluss.exception.StorageBackpressureException;
+import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.IndexCheckpoint;
 import org.apache.fluss.lake.deletionvectors.index.PositionIndexStore.RegisteredIndexDelta;
 import org.apache.fluss.metadata.TableBucket;
-import org.apache.fluss.server.kv.deletionvectors.PositionIndex.CheckpointWriter;
+import org.apache.fluss.server.kv.deletionvectors.PositionIndex.PendingCheckpoint;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader.LoadedSnapshot;
 import org.apache.fluss.server.kv.deletionvectors.PositionIndexLoader.SnapshotMetadata;
 import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.KvEntry;
@@ -347,33 +348,55 @@ public final class DeletionVectorManager implements Closeable {
     private void writeCheckpointOfCurrentSnapshot(File tempDir) throws IOException {
         long startTimeMs = System.currentTimeMillis();
         RegisteredIndexDelta checkpointedDelta;
-        CheckpointWriter writer;
+        PendingCheckpoint checkpoint;
+        IndexCheckpoint previousCheckpoint;
         synchronized (this) {
             if (closed) {
                 return;
             }
             checkpointedDelta = currentSnapshot.registeredDelta;
-            writer = positionIndex.newCheckpointWriter();
+            checkpoint = positionIndex.createCheckpoint(tempDir);
+            previousCheckpoint = getReusableCheckpoint();
         }
-        File localIndexSst;
-        try {
-            localIndexSst = writer.writeSst(tempDir);
-        } finally {
-            // before the upload, which a close of the bucket must not wait for
-            writer.close();
+        // writes remote files, so without the lock
+        IndexCheckpoint storedCheckpoint =
+                positionIndexLoader
+                        .store()
+                        .writeCheckpoint(
+                                checkpointedDelta,
+                                tableBucket,
+                                checkpoint.localCheckpoint,
+                                previousCheckpoint);
+        if (storedCheckpoint == null) {
+            // It can be incomplete, so the next lake snapshot writes another one.
+            LOG.info(
+                    "There is already a checkpoint of the position index of {} at lake snapshot {}.",
+                    tableBucket,
+                    checkpointedDelta.getSnapshotId());
+            return;
         }
-        positionIndexLoader
-                .store()
-                .writeCheckpoint(
-                        checkpointedDelta, tableBucket, localIndexSst, writer.dataFileNamesById);
         synchronized (this) {
-            positionIndex.completeCheckpoint(writer);
+            positionIndex.completeCheckpoint(checkpoint, storedCheckpoint);
         }
         LOG.info(
                 "Wrote a checkpoint of the position index of {} at lake snapshot {} in {} ms.",
                 tableBucket,
                 checkpointedDelta.getSnapshotId(),
                 System.currentTimeMillis() - startTimeMs);
+    }
+
+    /**
+     * Returns the previous checkpoint, or null if there is none or its registration has been
+     * dropped. Its cleanup doesn't know later registrations, so it would delete the SSTs that their
+     * checkpoints reuse.
+     */
+    @GuardedBy("this")
+    @Nullable
+    private IndexCheckpoint getReusableCheckpoint() {
+        IndexCheckpoint previous = positionIndex.getPreviousCheckpoint();
+        return previous != null && currentSnapshot.isKnownOlderSnapshot(previous.getSnapshotId())
+                ? previous
+                : null;
     }
 
     /**
