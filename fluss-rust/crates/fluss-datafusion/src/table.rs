@@ -90,9 +90,12 @@ impl TableProvider for FlussTableProvider {
         _limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
         let table_path = &self.table_info.table_path;
-        let table_config = &self.table_info.table_config;
+        // Lake storage can be enabled after a view was created.
+        let admin = self.connection.get_admin().map_err(external)?;
+        let table_info = admin.get_table_info(table_path).await.map_err(external)?;
+        let table_config = &table_info.table_config;
         let lake_enabled = table_config.is_datalake_enabled().map_err(external)?;
-        if self.table_info.has_primary_key() || lake_enabled {
+        if table_info.has_primary_key() || lake_enabled {
             // Without KV snapshots and lake files, they are readable only while the log is complete.
             return not_impl_err!("Reading the primary key or lake-enabled table {table_path}");
         }

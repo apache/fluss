@@ -37,7 +37,7 @@ ctx.sql("SELECT region, count(*) FROM fluss.shop.orders GROUP BY region")
 # }
 ```
 
-`SELECT` and `INSERT INTO` work on log tables in the ARROW format. Primary key tables and tables with lake storage are listed but can't be queried yet.
+`SELECT` and `INSERT INTO` work on log tables in the ARROW format. With lake storage enabled, only `INSERT INTO` works for now. Primary key tables are listed but can't be queried yet.
 
 A query reads up to the latest offsets at the time it is planned. A table that a query references twice is planned twice, so the two scans can end at different offsets.
 

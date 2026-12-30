@@ -29,7 +29,7 @@ use fluss::TableId;
 use fluss::client::{FlussConnection, WriteResultFuture};
 use fluss::metadata::TablePath;
 use futures::stream::FuturesUnordered;
-use futures::{StreamExt, TryStreamExt, select_biased};
+use futures::{StreamExt, select_biased};
 use std::fmt::{self, Formatter};
 use std::sync::Arc;
 
@@ -100,9 +100,10 @@ impl DataSink for FlussAppendSink {
                     ack.map_err(external)?;
                     continue;
                 }
-                batch = data.try_next() => batch?,
+                batch = data.select_next_some() => batch?,
+                // No flush() for the last writes, it would also wait for other tables.
+                complete => break,
             };
-            let Some(batch) = batch else { break };
             rows += batch.num_rows() as u64;
             // The append blocks while the write buffer is full, and draining the buffer may need
             // this thread.
@@ -113,14 +114,6 @@ impl DataSink for FlussAppendSink {
                 .map_err(external)?
                 .map_err(external)?;
             acks.push(ack);
-        }
-        // flush() also sends other tables' rows, so skip it when no write is left.
-        if !acks.is_empty() {
-            writer.flush().await.map_err(external)?;
-        }
-        // flush() waits for the writes but doesn't return their errors.
-        while let Some(ack) = acks.next().await {
-            ack.map_err(external)?;
         }
         Ok(rows)
     }

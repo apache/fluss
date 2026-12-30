@@ -32,12 +32,14 @@ use datafusion::physical_plan::streaming::PartitionStream;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion::{assert_batches_eq, assert_batches_sorted_eq};
 use fluss::client::FlussConnection;
+use fluss::config::Config;
 use fluss::metadata::{
-    AddColumn, AlterTableChanges, ColumnPositionType, DataTypes, Schema, SchemaBuilder,
-    TableDescriptor, TablePath,
+    AddColumn, AlterConfig, AlterConfigOpType, AlterTableChanges, ColumnPositionType, DataTypes,
+    Schema, SchemaBuilder, TableDescriptor, TablePath,
 };
+use fluss::row::GenericRow;
 use fluss_datafusion::{FlussCatalogProvider, register_fluss};
-use futures::{StreamExt, stream};
+use futures::{FutureExt, StreamExt, stream};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -340,6 +342,36 @@ async fn a_failed_write_stops_the_insert() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_insert_does_not_flush_other_tables() {
+    let cluster = support::get_shared_cluster();
+    let config = Config {
+        bootstrap_servers: cluster.plaintext_bootstrap_servers().to_string(),
+        writer_batch_timeout_ms: 3_600_000,
+        ..Default::default()
+    };
+    let connection = Arc::new(cluster.connect_with_retry(config).await);
+    let ctx = SessionContext::new();
+    register_fluss(&ctx, "fluss", connection.clone())
+        .await
+        .unwrap();
+    create_log_table(&connection, "test_df_buffered").await;
+    create_log_table(&connection, "test_df_no_flush").await;
+
+    let table_path = TablePath::new("fluss", "test_df_buffered");
+    let table = connection.get_table(&table_path).await.unwrap();
+    let writer = table.new_append().unwrap().create_writer().unwrap();
+    let mut row = GenericRow::new(4);
+    row.set_field(0, 1);
+    row.set_field(1, "eu");
+    let buffered = writer.append(&row).unwrap();
+
+    let insert = "INSERT INTO fluss.fluss.test_df_no_flush VALUES (1, 'eu', 1.0, NULL)";
+    // The insert may wait for the batch timeout as well.
+    let _ = timeout(Duration::from_secs(2), query(&ctx, insert)).await;
+    assert!(buffered.now_or_never().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn planned_statements_notice_a_recreated_table() {
     let (ctx, connection, _) = session().await;
     create_log_table(&connection, "test_df_recreated").await;
@@ -397,19 +429,43 @@ async fn unsupported_tables_are_refused() {
         .build()
         .unwrap();
     create_table(&connection, "test_df_pk", descriptor).await;
-    let descriptor = TableDescriptor::builder()
-        .schema(orders_schema().build().unwrap())
-        .property("table.datalake.enabled", "true")
-        .build()
-        .unwrap();
-    create_table(&connection, "test_df_lake", descriptor).await;
 
     for sql in [
         "SELECT * FROM fluss.fluss.test_df_pk",
         "INSERT INTO fluss.fluss.test_df_pk VALUES (1, 'eu', 1.0, NULL)",
-        "SELECT * FROM fluss.fluss.test_df_lake",
     ] {
         let error = query(&ctx, sql).await.unwrap_err().to_string();
         assert!(error.contains("not implemented"), "{sql}: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn lake_enabled_tables_only_accept_inserts() {
+    let (ctx, connection, _) = session().await;
+    create_log_table(&connection, "test_df_lake").await;
+    let create_view = "CREATE VIEW older AS SELECT id FROM fluss.fluss.test_df_lake";
+    query(&ctx, create_view).await.unwrap();
+
+    let enabled = Some("true".to_string());
+    let changes = AlterTableChanges {
+        config_changes: vec![AlterConfig::new(
+            "table.datalake.enabled",
+            enabled,
+            AlterConfigOpType::Set,
+        )],
+        ..Default::default()
+    };
+    let table_path = TablePath::new("fluss", "test_df_lake");
+    let admin = connection.get_admin().unwrap();
+    admin
+        .alter_table(&table_path, false, changes)
+        .await
+        .unwrap();
+
+    insert_orders(&ctx, "test_df_lake").await;
+    for table in ["fluss.fluss.test_df_lake", "older"] {
+        let error = query(&ctx, &format!("SELECT * FROM {table}")).await;
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("not implemented"), "{table}: {error}");
     }
 }
