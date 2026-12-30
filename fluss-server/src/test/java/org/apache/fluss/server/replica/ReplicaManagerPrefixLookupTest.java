@@ -19,6 +19,7 @@ package org.apache.fluss.server.replica;
 
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.rpc.entity.PrefixLookupResultForBucket;
+import org.apache.fluss.rpc.messages.PbPrefixLookupKey;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.server.kv.KvTablet;
 import org.apache.fluss.server.metrics.group.TableMetricGroup;
@@ -50,8 +51,9 @@ class ReplicaManagerPrefixLookupTest extends ReplicaTestBase {
         Object[] healthyRow = {3, "healthy"};
         write(overflowing, new Object[] {1, "first"}, new Object[] {2, "second"});
         write(healthy, healthyRow);
-        List<byte[]> allKeys = Collections.singletonList(new byte[0]);
-        Map<TableBucket, List<byte[]>> request =
+        List<PbPrefixLookupKey> allKeys =
+                Collections.singletonList(new PbPrefixLookupKey().setPrefixKey(new byte[0]));
+        Map<TableBucket, List<PbPrefixLookupKey>> request =
                 ImmutableMap.of(overflowing, allKeys, healthy, allKeys);
         Map<TableBucket, PrefixLookupResultForBucket> results = new HashMap<>();
         replicaManager.prefixLookups(request, 1, (short) 2, results::putAll);

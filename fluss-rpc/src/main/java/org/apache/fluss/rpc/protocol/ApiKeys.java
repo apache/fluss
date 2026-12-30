@@ -60,12 +60,14 @@ public enum ApiKeys {
     // Version 3: Supports original_partition_name in requests and responses for historical writes.
     // Version 4: Adds optional per-record MutationType byte (enabled by batch attributes bit 0)
     //            to KvRecord format, enabling UPSERT/DELETE/RETRACT identification per record.
-    PUT_KV(1016, 0, 4, PUBLIC),
+    // Version 5: Supports ordered primary keys.
+    PUT_KV(1016, 0, 5, PUBLIC),
 
     // Version 0: Uses lake's encoder for primary key encoding (legacy behavior).
     // Version 1: Uses CompactedKeyEncoder for primary key encoding when bucket key differs from
     //            primary key, enabling prefix lookup support.
-    LOOKUP(1017, 0, 1, PUBLIC),
+    // Version 2: Supports ordered primary keys.
+    LOOKUP(1017, 0, 2, PUBLIC),
 
     NOTIFY_LEADER_AND_ISR(1018, 0, 0, PRIVATE),
     STOP_REPLICA(1019, 0, 0, PRIVATE),
@@ -90,7 +92,8 @@ public enum ApiKeys {
     // Version 1: Uses CompactedKeyEncoder for prefix key encoding when bucket key differs from
     //            primary key, ensuring encoded bucket key bytes are a prefix of primary key bytes.
     // Version 2: Supports an optional per-prefix max_candidates limit.
-    PREFIX_LOOKUP(1034, 0, 2, PUBLIC),
+    // Version 3: Supports ordered primary-key prefixes and per-lookup range bounds and direction.
+    PREFIX_LOOKUP(1034, 0, 3, PUBLIC),
 
     GET_DATABASE_INFO(1035, 0, 0, PUBLIC),
     CREATE_PARTITION(1036, 0, 0, PUBLIC),
@@ -123,7 +126,8 @@ public enum ApiKeys {
     DROP_KV_SNAPSHOT_LEASE(1058, 0, 0, PUBLIC),
     GET_TABLE_STATS(1059, 0, 0, PUBLIC),
     ALTER_DATABASE(1060, 0, 0, PUBLIC),
-    SCAN_KV(1061, 0, 0, PUBLIC),
+    // Version 1: Supports ordered reads with bounds and direction in new scan requests.
+    SCAN_KV(1061, 0, 1, PUBLIC),
     GET_CLUSTER_HEALTH(1062, 0, 0, PUBLIC),
     LIST_REMOTE_LOG_MANIFESTS(1063, 0, 0, PUBLIC),
     LIST_KV_SNAPSHOTS(1064, 0, 0, PUBLIC),
@@ -169,6 +173,15 @@ public enum ApiKeys {
     private static final Map<Integer, ApiKeys> ID_TO_TYPE =
             Arrays.stream(ApiKeys.values())
                     .collect(Collectors.toMap(key -> (int) key.id, Function.identity()));
+
+    /** First PUT_KV version that supports ordered primary keys. */
+    public static final short ORDERED_KEYS_PUT_KV_MIN_VERSION = 5;
+
+    /** First PREFIX_LOOKUP version that supports ordered primary keys. */
+    public static final short ORDERED_KEYS_PREFIX_LOOKUP_MIN_VERSION = 3;
+
+    /** First LOOKUP version that supports ordered primary keys. */
+    public static final short ORDERED_KEYS_LOOKUP_MIN_VERSION = 2;
 
     /** the permanent and immutable id of an API - this can't change ever. */
     public final short id;

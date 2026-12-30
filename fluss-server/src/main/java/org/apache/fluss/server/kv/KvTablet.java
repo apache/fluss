@@ -89,6 +89,7 @@ import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
+import io.github.fluss_contrib.rocksdb.RocksDBException;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
 import io.github.fluss_contrib.rocksdb.Slice;
 import io.github.fluss_contrib.rocksdb.Snapshot;
@@ -105,6 +106,7 @@ import java.io.IOException;
 import java.time.Duration;
 import java.time.ZoneId;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -1594,7 +1596,19 @@ public final class KvTablet {
     /** Returns the prefix matches subject to the candidate limit. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates)
             throws IOException {
-        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(prefixKey)) {
+        return prefixLookup(prefixKey, null, null, false, maxCandidates);
+    }
+
+    /** Reads a bounded prefix using a request-local iterator view. */
+    public List<ByteArraySlice> prefixLookup(
+            byte[] prefixKey,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey,
+            boolean reverse,
+            int maxCandidates)
+            throws IOException {
+        try (RocksDBKv.PrefixLookup lookup =
+                openPrefixLookup(prefixKey, startKey, endKey, reverse)) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEach(
@@ -1606,7 +1620,8 @@ public final class KvTablet {
     }
 
     public List<ByteArraySlice> limitScan(int limit) throws IOException {
-        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(keyLayout.dataPrefix())) {
+        try (RocksDBKv.PrefixLookup lookup =
+                openPrefixLookup(keyLayout.dataPrefix(), null, null, false)) {
             KvValueReader reader = valueReaderFactory.get();
             List<ByteArraySlice> results = new ArrayList<>();
             lookup.forEachUpTo(
@@ -1617,14 +1632,16 @@ public final class KvTablet {
         }
     }
 
-    private RocksDBKv.PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
+    private RocksDBKv.PrefixLookup openPrefixLookup(
+            byte[] prefixKey, @Nullable byte[] startKey, @Nullable byte[] endKey, boolean reverse)
+            throws IOException {
         return inReadLock(
                 kvLock,
                 () -> {
                     if (isClosed) {
                         throw new IOException("KV tablet is closing: " + tableBucket);
                     }
-                    return rocksDBKv.openPrefixLookup(prefixKey);
+                    return rocksDBKv.openPrefixLookup(prefixKey, startKey, endKey, reverse);
                 });
     }
 
@@ -1655,6 +1672,18 @@ public final class KvTablet {
      */
     public OpenScanResult openScan(String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
+        return openScan(scannerId, limit, initialAccessTimeMs, null, null, false);
+    }
+
+    /** Opens a fixed-view scan with an inclusive start and an exclusive end key. */
+    public OpenScanResult openScan(
+            String scannerId,
+            long limit,
+            long initialAccessTimeMs,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey,
+            boolean reverse)
+            throws IOException {
         return inReadLock(
                 kvLock,
                 () -> {
@@ -1662,19 +1691,27 @@ public final class KvTablet {
                     ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
                     Snapshot snapshot = null;
                     ReadOptions readOptions = null;
-                    Slice upperBound = null;
                     RocksIterator iterator = null;
+                    Slice iteratorBound = null;
                     boolean success = false;
                     try {
                         snapshot = rocksDBKv.getDb().getSnapshot();
                         // Capture under kvLock so the offset matches the data visible through
                         // the snapshot.
                         long capturedLogOffset = flushedLogOffset;
-                        readOptions = new ReadOptions().setSnapshot(snapshot);
-                        byte[] exclusiveUpperBound = keyLayout.dataUpperBound();
-                        if (exclusiveUpperBound != null) {
-                            upperBound = new Slice(exclusiveUpperBound);
-                            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
+                        readOptions =
+                                new ReadOptions().setSnapshot(snapshot).setTotalOrderSeek(true);
+                        byte[] bound =
+                                reverse
+                                        ? startKey
+                                        : endKey == null ? keyLayout.dataUpperBound() : endKey;
+                        if (bound != null) {
+                            iteratorBound = new Slice(bound);
+                            if (reverse) {
+                                readOptions.setIterateLowerBound(iteratorBound);
+                            } else {
+                                readOptions.setIterateUpperBound(iteratorBound);
+                            }
                         }
                         iterator =
                                 rocksDBKv
@@ -1682,8 +1719,26 @@ public final class KvTablet {
                                         .newIterator(
                                                 rocksDBKv.getDefaultColumnFamilyHandle(),
                                                 readOptions);
-                        iterator.seekToFirst();
+                        if (reverse) {
+                            if (endKey == null) {
+                                iterator.seekToLast();
+                            } else {
+                                iterator.seekForPrev(endKey);
+                                if (iterator.isValid() && Arrays.equals(iterator.key(), endKey)) {
+                                    iterator.prev();
+                                }
+                            }
+                        } else if (startKey == null) {
+                            iterator.seekToFirst();
+                        } else {
+                            iterator.seek(startKey);
+                        }
                         if (!iterator.isValid()) {
+                            try {
+                                iterator.status();
+                            } catch (RocksDBException e) {
+                                throw new IOException("Failed to open KV scan iterator.", e);
+                            }
                             return new OpenScanResult(null, capturedLogOffset);
                         }
                         ScannerContext context =
@@ -1699,7 +1754,8 @@ public final class KvTablet {
                                         capturedLogOffset,
                                         initialAccessTimeMs,
                                         valueReaderFactory.get(),
-                                        upperBound,
+                                        iteratorBound,
+                                        reverse,
                                         visibilityFilter);
                         if (!context.isValid()) {
                             context.checkIteratorStatus();
@@ -1711,7 +1767,7 @@ public final class KvTablet {
                         if (!success) {
                             IOUtils.closeQuietly(iterator);
                             IOUtils.closeQuietly(readOptions);
-                            IOUtils.closeQuietly(upperBound);
+                            IOUtils.closeQuietly(iteratorBound);
                             if (snapshot != null) {
                                 try {
                                     rocksDBKv.getDb().releaseSnapshot(snapshot);

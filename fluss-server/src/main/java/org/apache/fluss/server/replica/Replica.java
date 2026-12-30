@@ -2070,6 +2070,16 @@ public final class Replica {
 
     /** Returns the local prefix matches subject to the candidate limit. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates) {
+        return prefixLookup(prefixKey, null, null, false, maxCandidates);
+    }
+
+    /** Looks up a prefix intersected with inclusive start and exclusive end keys. */
+    public List<ByteArraySlice> prefixLookup(
+            byte[] prefixKey,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey,
+            boolean reverse,
+            int maxCandidates) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
@@ -2088,7 +2098,8 @@ public final class Replica {
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
                         kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
-                        return kvTablet.prefixLookup(prefixKey, maxCandidates);
+                        return kvTablet.prefixLookup(
+                                prefixKey, startKey, endKey, reverse, maxCandidates);
                     } catch (IOException e) {
                         String errorMsg =
                                 String.format(
@@ -2174,6 +2185,19 @@ public final class Replica {
     public OpenScanResult openScan(
             ScannerManager scannerManager, String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
+        return openScan(scannerManager, scannerId, limit, initialAccessTimeMs, null, null, false);
+    }
+
+    /** Opens and registers a fixed-view scan with optional physical key bounds. */
+    public OpenScanResult openScan(
+            ScannerManager scannerManager,
+            String scannerId,
+            long limit,
+            long initialAccessTimeMs,
+            @Nullable byte[] startKey,
+            @Nullable byte[] endKey,
+            boolean reverse)
+            throws IOException {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
@@ -2191,7 +2215,13 @@ public final class Replica {
                     checkNotNull(
                             kvTablet, "KvTablet for the replica to open scan shouldn't be null.");
                     OpenScanResult result =
-                            kvTablet.openScan(scannerId, limit, initialAccessTimeMs);
+                            kvTablet.openScan(
+                                    scannerId,
+                                    limit,
+                                    initialAccessTimeMs,
+                                    startKey,
+                                    endKey,
+                                    reverse);
                     ScannerContext context = result.getContext();
                     if (context == null) {
                         return result;

@@ -222,7 +222,8 @@ class PrimaryKeyLookuper extends AbstractLookuper implements Lookuper {
                         historicalLookup ? keyBytes : keyLayout.encode(KvNamespace.DATA, keyBytes),
                         insertIfNotExists,
                         historicalLookup ? originalPartitionName : null,
-                        bucketCount)
+                        bucketCount,
+                        tableInfo.getTableConfig().isOrderedKeyEnabled())
                 .whenComplete(
                         (result, error) -> {
                             if (error != null) {

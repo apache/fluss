@@ -80,6 +80,7 @@ abstract class AbstractLookuper implements Lookuper {
                     : KeyEncoder.ofIndexKeyEncoder(rowType, bucketKeys);
         }
         if (keys.equals(bucketKeys)
+                && !tableInfo.getTableConfig().isOrderedKeyEnabled()
                 && !tableInfo.getTableConfig().getDataLakeFormat().isPresent()) {
             return keyEncoder;
         }

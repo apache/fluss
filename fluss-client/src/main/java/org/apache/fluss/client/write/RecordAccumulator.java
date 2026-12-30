@@ -1318,7 +1318,8 @@ public final class RecordAccumulator {
                         writeRecord.getMergeMode(),
                         isHistoricalPartition,
                         writeRecord.hasMutationType(),
-                        clock.milliseconds());
+                        clock.milliseconds(),
+                        tableInfo.getTableConfig().isOrderedKeyEnabled());
 
             case ARROW_LOG:
                 VariantShreddingManager.TableState shreddingState =

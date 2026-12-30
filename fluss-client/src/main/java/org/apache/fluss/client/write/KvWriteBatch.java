@@ -54,6 +54,7 @@ public class KvWriteBatch extends WriteBatch {
     private final @Nullable int[] targetColumns;
     private final MergeMode mergeMode;
     private final boolean hasMutationType;
+    private final boolean orderedKeys;
 
     public KvWriteBatch(
             long tableId,
@@ -68,7 +69,8 @@ public class KvWriteBatch extends WriteBatch {
             MergeMode mergeMode,
             boolean isHistoricalPartition,
             boolean hasMutationType,
-            long createdMs) {
+            long createdMs,
+            boolean orderedKeys) {
         super(
                 tableId,
                 bucketId,
@@ -85,6 +87,12 @@ public class KvWriteBatch extends WriteBatch {
         this.targetColumns = targetColumns;
         this.mergeMode = mergeMode;
         this.hasMutationType = hasMutationType;
+        this.orderedKeys = orderedKeys;
+    }
+
+    /** Whether the keys in this batch use the ordered primary-key encoding. */
+    public boolean usesOrderedKeys() {
+        return orderedKeys;
     }
 
     @Override

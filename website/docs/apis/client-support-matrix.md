@@ -29,6 +29,9 @@ These data operations are available under TableAppend, TableScan, TableUpsert an
 | Primary Key  | Delete                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Lookup                     | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Prefix Lookup              | ✔️                                  | ✔️          | ✔️            | ✔️         |
+| Primary Key  | Prefix Lookup with Range Bounds | ✔️                             |             |               |            |
+| Primary Key  | Index Range Scan           | ✔️                                  |             |               |            |
+| Primary Key  | Ordered Index Reads (Forward/Reverse) | ✔️                        |             |               |            |
 | Primary Key  | Typed Lookup               | ✔️                                  |             |               |            |
 | Primary Key  | Batch Scan with Limit      | ✔️                                  | ✔️          | ✔️            | ✔️         |
 | Primary Key  | Batch Scan (Snapshot) | ✔️ | [Per bucket](./rust/example/primary-key-tables.md#reading-a-kv-snapshot) | | |
