@@ -66,12 +66,15 @@ import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MessageCodec;
 import org.apache.fluss.rpc.protocol.RequestType;
 import org.apache.fluss.rpc.protocol.ResponseType;
+import org.apache.fluss.security.acl.FlussPrincipal;
 import org.apache.fluss.security.auth.PlainTextAuthenticationPlugin;
+import org.apache.fluss.security.auth.ServerAuthenticator;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBuf;
 import org.apache.fluss.shaded.netty4.io.netty.buffer.ByteBufAllocator;
 import org.apache.fluss.shaded.netty4.io.netty.channel.Channel;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelHandlerContext;
 import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelId;
+import org.apache.fluss.shaded.netty4.io.netty.channel.ChannelInitializer;
 import org.apache.fluss.shaded.netty4.io.netty.channel.embedded.EmbeddedChannel;
 import org.apache.fluss.shaded.netty4.io.netty.handler.codec.TooLongFrameException;
 import org.apache.fluss.shaded.netty4.io.netty.util.concurrent.DefaultEventExecutor;
@@ -84,6 +87,8 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.net.InetSocketAddress;
+import java.net.SocketAddress;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.Collections;
@@ -182,6 +187,57 @@ final class NettyServerHandlerTest {
             request.releaseBuffer();
             assertThat(requestBuffer.refCnt()).isZero();
         } finally {
+            embeddedChannel.finishAndReleaseAll();
+        }
+    }
+
+    @Test
+    void testUnauthenticatedLazyRequestReleasesBuffer() throws Exception {
+        RequestChannel worker = new RequestChannel(100);
+        EmbeddedChannel embeddedChannel =
+                new EmbeddedChannel(
+                        new ChannelInitializer<Channel>() {
+                            @Override
+                            protected void initChannel(Channel ch) {
+                                ch.pipeline()
+                                        .addLast(
+                                                new NettyServerHandler(
+                                                        worker.newConnection(ch),
+                                                        new ApiManager(ServerType.TABLET_SERVER),
+                                                        "FLUSS",
+                                                        true,
+                                                        RequestsMetrics
+                                                                .createCoordinatorServerRequestMetrics(
+                                                                        NOPMetricsGroup
+                                                                                .newInstance()),
+                                                        new IncompleteServerAuthenticator()));
+                            }
+                        }) {
+                    @Override
+                    protected SocketAddress remoteAddress0() {
+                        return new InetSocketAddress("127.0.0.1", 8080);
+                    }
+
+                    @Override
+                    protected SocketAddress localAddress0() {
+                        return new InetSocketAddress("127.0.0.1", 18080);
+                    }
+                };
+        ByteBuf requestBuffer = encodeProduceLogRequest();
+
+        try {
+            NettyServerHandler handler = embeddedChannel.pipeline().get(NettyServerHandler.class);
+            handler.channelRead(embeddedChannel.pipeline().context(handler), requestBuffer);
+            embeddedChannel.runPendingTasks();
+
+            assertThat(worker.requestsCount()).isZero();
+            assertThat(worker.pollRequest(0)).isNull();
+            assertThat(requestBuffer.refCnt()).isZero();
+            assertResponse(embeddedChannel, ResponseType.ERROR_RESPONSE, 1);
+        } finally {
+            if (requestBuffer.refCnt() > 0) {
+                requestBuffer.release(requestBuffer.refCnt());
+            }
             embeddedChannel.finishAndReleaseAll();
         }
     }
@@ -941,6 +997,29 @@ final class NettyServerHandlerTest {
             throw new AssertionError("Interrupted while waiting for " + operation, e);
         } catch (Exception e) {
             throw new AssertionError("Failed while waiting for " + operation, e);
+        }
+    }
+
+    private static final class IncompleteServerAuthenticator implements ServerAuthenticator {
+
+        @Override
+        public String protocol() {
+            return "TEST";
+        }
+
+        @Override
+        public byte[] evaluateResponse(byte[] token) {
+            return new byte[0];
+        }
+
+        @Override
+        public boolean isCompleted() {
+            return false;
+        }
+
+        @Override
+        public FlussPrincipal createPrincipal() {
+            return FlussPrincipal.ANONYMOUS;
         }
     }
 
