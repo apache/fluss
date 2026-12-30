@@ -17,6 +17,7 @@
 
 use crate::client::WriterClient;
 use crate::client::admin::FlussAdmin;
+use crate::client::admin_gateway::GatewayTarget;
 use crate::client::credentials::SecurityTokenManager;
 use crate::client::lookup::LookupClient;
 use crate::client::metadata::Metadata;
@@ -265,10 +266,13 @@ impl FlussConnection {
     }
 
     pub async fn get_table(&self, table_path: &TablePath) -> Result<FlussTable<'_>> {
-        self.get_admin()?
-            .tablet_gateway
-            .refresh_table_routing(table_path)
-            .await?;
+        match self.metadata.update_table_metadata(table_path).await {
+            // The next refresh skips the failed server.
+            Err(e) if GatewayTarget::needs_refresh(&e) => {
+                self.metadata.update_table_metadata(table_path).await?
+            }
+            result => result?,
+        }
         let table_info = self
             .metadata
             .get_cluster()

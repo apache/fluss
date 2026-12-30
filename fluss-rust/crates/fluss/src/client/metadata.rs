@@ -528,7 +528,9 @@ impl Metadata {
         if let Err(err) = &result {
             // A schema that is not visible yet does not make the server unavailable for other
             // tables, or for the individual requests used to isolate a failed combined refresh.
-            if err.is_retriable() && err.api_error() != Some(FlussError::SchemaNotExist) {
+            if GatewayTarget::needs_refresh(err)
+                && err.api_error() != Some(FlussError::SchemaNotExist)
+            {
                 self.unavailable_tablet_servers
                     .write()
                     .insert(server.clone());
