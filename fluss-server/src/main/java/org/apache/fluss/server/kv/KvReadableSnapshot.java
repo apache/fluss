@@ -44,6 +44,10 @@ final class KvReadableSnapshot {
         return offset;
     }
 
+    long rowCount() {
+        return rowCount;
+    }
+
     /** Borrow the view while retained. Call release() instead of closing the view directly. */
     RocksDBKv.ReadView view() {
         return readView;
@@ -66,9 +70,5 @@ final class KvReadableSnapshot {
         if (references.decrementAndGet() == 0) {
             readView.close();
         }
-    }
-
-    long rowCount() {
-        return rowCount;
     }
 }

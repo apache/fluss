@@ -2151,9 +2151,9 @@ public final class Replica {
                     }
                     try {
                         scannerManager.register(context);
-                    } catch (TooManyScannersException e) {
+                    } catch (Throwable t) {
                         IOUtils.closeQuietly(context);
-                        throw e;
+                        throw t;
                     }
                     return result;
                 });
