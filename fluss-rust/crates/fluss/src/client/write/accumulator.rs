@@ -1643,6 +1643,12 @@ impl RecordAccumulator {
 
     #[allow(unused_must_use)]
     pub async fn await_flush_completion(&self) -> Result<()> {
+        // Always decrement flushes_in_progress on completion, error, panic, or cancellation.
+        // This mimics the Java finally block behavior while remaining safe if the future is dropped.
+        let _guard = scopeguard::guard((), |_| {
+            self.flushes_in_progress.fetch_sub(1, Ordering::SeqCst);
+        });
+
         // Clone handles before awaiting to avoid holding RwLock read guard across await points
         let handles: Vec<_> = self
             .incomplete_batches
@@ -1651,20 +1657,11 @@ impl RecordAccumulator {
             .map(|(h, _)| h.clone())
             .collect();
 
-        // Await on all handles
-        let result = async {
-            for result_handle in handles {
-                result_handle.wait().await?;
-            }
-            Ok(())
+        for result_handle in handles {
+            result_handle.wait().await?;
         }
-        .await;
 
-        // Always decrement flushes_in_progress, even if an error occurred
-        // This mimics the Java finally block behavior
-        self.flushes_in_progress.fetch_sub(1, Ordering::SeqCst);
-
-        result
+        Ok(())
     }
 }
 
@@ -2120,6 +2117,97 @@ mod tests {
         assert!(result.is_err());
 
         // Counter should still be decremented (this is the critical fix!)
+        assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 0);
+        assert!(!accumulator.flush_in_progress());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn flush_counter_decremented_on_cancellation() -> Result<()> {
+        use crate::client::write::broadcast::BroadcastOnce;
+
+        let config = Config {
+            writer_batch_timeout_ms: 3_000,
+            ..Config::default()
+        };
+        let accumulator = RecordAccumulator::new(config, disabled_idempotence());
+        let table_path = TablePath::new("db".to_string(), "tbl".to_string());
+        let cluster = build_cluster(&table_path, 1, 1);
+        let leader = cluster.get_tablet_server(1).expect("server");
+
+        // Keep the sender alive so await_flush_completion stays pending.
+        let broadcast = BroadcastOnce::default();
+        let handle = ResultHandle::new(broadcast.receiver());
+        let permit = accumulator.memory_limiter.acquire(1024).unwrap();
+        accumulator
+            .incomplete_batches
+            .write()
+            .insert(1, (handle, permit));
+
+        accumulator.begin_flush();
+        assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 1);
+        assert!(accumulator.flush_in_progress());
+
+        {
+            let flush = accumulator.await_flush_completion();
+            tokio::pin!(flush);
+            assert!(futures::poll!(&mut flush).is_pending());
+            assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 1);
+            // `flush` is dropped here while still pending.
+        }
+
+        assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 0);
+        assert!(!accumulator.flush_in_progress());
+
+        // Non-full, non-expired batch must wait for batch_timeout_ms again.
+        let mut ready_nodes = HashSet::new();
+        let next_delay = accumulator.batch_ready(leader, 0, false, false, &mut ready_nodes, 3_000);
+        assert!(ready_nodes.is_empty());
+        assert_eq!(next_delay, 3_000);
+
+        drop(broadcast);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cancelling_one_concurrent_flush_preserves_other() -> Result<()> {
+        use crate::client::write::broadcast::BroadcastOnce;
+
+        let config = Config::default();
+        let accumulator = RecordAccumulator::new(config, disabled_idempotence());
+
+        let broadcast = BroadcastOnce::default();
+        let handle = ResultHandle::new(broadcast.receiver());
+        let permit = accumulator.memory_limiter.acquire(1024).unwrap();
+        accumulator
+            .incomplete_batches
+            .write()
+            .insert(1, (handle, permit));
+
+        accumulator.begin_flush();
+        accumulator.begin_flush();
+        assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 2);
+
+        let flush2 = accumulator.await_flush_completion();
+        tokio::pin!(flush2);
+        assert!(futures::poll!(&mut flush2).is_pending());
+
+        {
+            let flush1 = accumulator.await_flush_completion();
+            tokio::pin!(flush1);
+            assert!(futures::poll!(&mut flush1).is_pending());
+            assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 2);
+            // Cancel only the first flush.
+        }
+
+        // The second flush is still in progress.
+        assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 1);
+        assert!(accumulator.flush_in_progress());
+
+        broadcast.broadcast(Ok(()));
+        flush2.await?;
+
         assert_eq!(accumulator.flushes_in_progress.load(Ordering::SeqCst), 0);
         assert!(!accumulator.flush_in_progress());
 
