@@ -21,6 +21,7 @@ package org.apache.fluss.lake.iceberg.source;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.predicate.Predicate;
 import org.apache.fluss.predicate.PredicateBuilder;
 import org.apache.fluss.types.IntType;
 import org.apache.fluss.types.RowType;
@@ -183,6 +184,50 @@ class IcebergSplitPlannerTest extends IcebergSourceTestBase {
         assertThat(icebergSplits).hasSize(1);
         assertThat(icebergSplits.get(0).fileScanTask().file().lowerBounds().keySet())
                 .containsOnly(1);
+    }
+
+    @Test
+    void testFilterOnAddedColumn() throws Exception {
+        TablePath tablePath = TablePath.of(DEFAULT_DB, "test_filter_added_column");
+        Schema schema =
+                new Schema(
+                        optional(1, "c1", Types.IntegerType.get()),
+                        optional(
+                                2,
+                                "nested",
+                                Types.StructType.of(optional(3, "f", Types.IntegerType.get()))));
+        createTable(tablePath, schema, PartitionSpec.builderFor(schema).bucket("c1", 2).build());
+
+        Table table = getTable(tablePath);
+        for (int value : new int[] {10, 20}) {
+            GenericRecord record = createIcebergRecord(schema, value);
+            writeRecord(table, Collections.singletonList(record), null, 0);
+        }
+        table.refresh();
+        Snapshot snapshot = table.currentSnapshot();
+        table.updateSchema().addColumn("c2", Types.IntegerType.get()).commit();
+
+        PredicateBuilder builder =
+                new PredicateBuilder(
+                        RowType.of(new IntType(), RowType.of(new IntType()), new IntType()));
+        LakeSource<IcebergSplit> lakeSource =
+                lakeStorage.createLakeSource(tablePath, DEFAULT_TABLE_CONFIG);
+
+        // The condition on c1 still prunes files.
+        Predicate filter = PredicateBuilder.and(builder.greaterThan(0, 10), builder.isNull(2));
+        lakeSource.withFilters(Collections.singletonList(filter));
+        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(1);
+
+        // Also within an OR, if every side has a condition on c1.
+        lakeSource.withFilters(
+                Collections.singletonList(PredicateBuilder.or(filter, builder.equal(0, 5))));
+        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(1);
+
+        // Without one, that side may match in any file.
+        lakeSource.withFilters(
+                Collections.singletonList(
+                        PredicateBuilder.or(builder.greaterThan(0, 10), builder.isNull(2))));
+        assertThat(lakeSource.createPlanner(snapshot::snapshotId).plan()).hasSize(2);
     }
 
     @Test
