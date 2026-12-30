@@ -146,7 +146,7 @@ public class TieringSplitReader<WriteResult>
     private final TieringMetrics tieringMetrics;
     private final boolean unshadedArrowAvailable;
     @Nullable private final String[] ioTmpDirs;
-    @Nullable private final LakeStorage lakeStorage;
+    private final LakeStorage lakeStorage;
     private final WriterMemoryPool writerMemoryPool =
             new WriterMemoryPool(DELETION_VECTORS_MEMORY_BYTES);
 
@@ -154,44 +154,11 @@ public class TieringSplitReader<WriteResult>
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
             ClassLoader userClassLoader,
-            TieringMetrics tieringMetrics) {
-        this(
-                connection,
-                lakeTieringFactory,
-                userClassLoader,
-                DEFAULT_POLL_TIMEOUT,
-                tieringMetrics,
-                null,
-                null);
-    }
-
-    @VisibleForTesting
-    protected TieringSplitReader(
-            Connection connection,
-            LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
-            ClassLoader userClassLoader,
-            Duration pollTimeout,
-            TieringMetrics tieringMetrics) {
-        this(
-                connection,
-                lakeTieringFactory,
-                userClassLoader,
-                pollTimeout,
-                tieringMetrics,
-                null,
-                null);
-    }
-
-    @VisibleForTesting
-    protected TieringSplitReader(
-            Connection connection,
-            LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
-            ClassLoader userClassLoader,
             Duration pollTimeout,
             TieringMetrics tieringMetrics,
             @Nullable String[] ioTmpDirs,
-            @Nullable LakeStorage lakeStorage) {
-        this.lakeStorage = lakeStorage;
+            LakeStorage lakeStorage) {
+        this.lakeStorage = checkNotNull(lakeStorage);
         this.lakeTieringFactory = lakeTieringFactory;
         // owned by TieringSourceReader
         this.connection = connection;

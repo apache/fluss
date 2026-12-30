@@ -627,15 +627,7 @@ class TieringSplitReaderTest extends FlinkTestBase {
     }
 
     private TieringSplitReader<TestingWriteResult> createTieringReader(Connection connection) {
-        final TieringMetrics tieringMetrics =
-                new TieringMetrics(
-                        InternalSourceReaderMetricGroup.mock(
-                                new MetricListener().getMetricGroup()));
-        return new TieringSplitReader<>(
-                connection,
-                new TestingLakeTieringFactory(),
-                Thread.currentThread().getContextClassLoader(),
-                tieringMetrics);
+        return createTieringReader(connection, new TestingLakeTieringFactory());
     }
 
     private TieringSplitReader<TestingWriteResult> createTieringReader(

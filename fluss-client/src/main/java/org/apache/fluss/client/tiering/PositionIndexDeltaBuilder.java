@@ -35,8 +35,6 @@ import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.utils.CloseableIterator;
 
-import javax.annotation.Nullable;
-
 import java.io.File;
 import java.io.IOException;
 import java.util.Arrays;
@@ -56,11 +54,11 @@ public final class PositionIndexDeltaBuilder {
 
     /**
      * Stages one bucket's removed files and the live primary keys in its replacement files. A
-     * removal-only update needs no lake storage or sort buffer.
+     * removal-only update needs no lake reads or sort buffer.
      */
     public static StagedBucketDelta buildFromFileChanges(
             WriterInitContext context,
-            @Nullable LakeStorage lakeStorage,
+            LakeStorage lakeStorage,
             List<byte[]> addedFileSplits,
             List<String> removedFileNames)
             throws IOException {
@@ -72,8 +70,8 @@ public final class PositionIndexDeltaBuilder {
             if (!addedFileSplits.isEmpty()) {
                 TableInfo table = context.tableInfo();
                 LakeSource<?> source =
-                        checkNotNull(lakeStorage)
-                                .createLakeSource(table.getLakeTablePath(), table.getTableConfig());
+                        lakeStorage.createLakeSource(
+                                table.getLakeTablePath(), table.getTableConfig());
                 try (PositionIndexBuffer buffer =
                         new PositionIndexBuffer(PositionIndexBuffer.memoryPool(context), tmp)) {
                     collectRowPositions(table, source, addedFileSplits, buffer);

@@ -36,8 +36,6 @@ import org.apache.flink.connector.base.source.reader.synchronization.FutureCompl
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-import javax.annotation.Nullable;
-
 import java.time.Duration;
 import java.util.Collections;
 import java.util.List;
@@ -62,7 +60,7 @@ public final class TieringSourceReader<WriteResult>
             SourceReaderContext context,
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
-            @Nullable LakeStorage lakeStorage,
+            LakeStorage lakeStorage,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
             String[] ioTmpDirs) {
@@ -89,7 +87,7 @@ public final class TieringSourceReader<WriteResult>
             SourceReaderContext context,
             Connection connection,
             LakeTieringFactory<WriteResult, ?> lakeTieringFactory,
-            @Nullable LakeStorage lakeStorage,
+            LakeStorage lakeStorage,
             TieringMetrics tieringMetrics,
             Duration pollTimeout,
             String[] ioTmpDirs) {

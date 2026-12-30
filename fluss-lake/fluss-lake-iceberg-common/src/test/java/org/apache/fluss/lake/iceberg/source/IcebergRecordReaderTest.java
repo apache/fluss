@@ -18,6 +18,7 @@
 
 package org.apache.fluss.lake.iceberg.source;
 
+import org.apache.fluss.lake.iceberg.tiering.writer.TaskWriterFactory;
 import org.apache.fluss.lake.source.LakeSource;
 import org.apache.fluss.lake.source.RecordReader;
 import org.apache.fluss.lake.source.RowWithPosResult;
@@ -57,6 +58,7 @@ import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.io.TaskWriter;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
@@ -237,6 +239,7 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
         writeRecord(table, Collections.singletonList(record), null, 0);
 
         LakeSource<IcebergSplit> source = lakeStorage.createLakeSource(path, DEFAULT_TABLE_CONFIG);
+        source.withProject(new int[][] {{0}, {1}});
         IcebergSplit split = planSplit(table, source);
         IcebergSplitSerializer serializer = new IcebergSplitSerializer();
         byte[] saved = serializer.serialize(split);
@@ -246,6 +249,36 @@ class IcebergRecordReaderTest extends IcebergSourceTestBase {
         source.withProject(new int[][] {{1}});
         IcebergSplit restored = serializer.deserialize(serializer.getVersion(), saved);
         assertThat(readWithPos(source, restored)).containsExactly(Row.of(0L, 100));
+    }
+
+    @Test
+    void testReadAddedColumnFromOlderSnapshotAfterRewrite() throws Exception {
+        TablePath path = TablePath.of(DEFAULT_DB, "read_added_column_after_rewrite");
+        Schema schema = new Schema(required(1, "id", Types.IntegerType.get()));
+        createTable(path, schema, PartitionSpec.builderFor(schema).bucket("id", 1).build());
+        Table table = getTable(path);
+        writeRecord(table, Collections.singletonList(createIcebergRecord(schema, 10)), null, 0);
+        Snapshot registered = table.currentSnapshot();
+        DataFile original = registered.addedDataFiles(table.io()).iterator().next();
+
+        table.updateSchema().addColumn("extra", Types.IntegerType.get()).commit();
+        try (TaskWriter<Record> writer = TaskWriterFactory.createTaskWriter(table, null, 0)) {
+            writer.write(createIcebergRecord(table.schema(), 10, null));
+            table.newRewrite().deleteFile(original).addFile(writer.dataFiles()[0]).commit();
+        }
+
+        // Union reads still use the snapshot registered in Fluss before the external rewrite.
+        LakeSource<IcebergSplit> source = lakeStorage.createLakeSource(path, DEFAULT_TABLE_CONFIG);
+        source.withProject(new int[][] {{0}, {1}});
+        List<IcebergSplit> splits = source.createPlanner(registered::snapshotId).plan();
+        assertThat(splits).hasSize(1);
+        try (RecordReader reader = source.createRecordReader(() -> splits.get(0));
+                CloseableIterator<LogRecord> rows = reader.read()) {
+            InternalRow row = rows.next().getRow();
+            assertThat(row.getInt(0)).isEqualTo(10);
+            assertThat(row.isNullAt(1)).isTrue();
+            assertThat(rows.hasNext()).isFalse();
+        }
     }
 
     private static IcebergSplit planSplit(Table table, LakeSource<IcebergSplit> lakeSource)

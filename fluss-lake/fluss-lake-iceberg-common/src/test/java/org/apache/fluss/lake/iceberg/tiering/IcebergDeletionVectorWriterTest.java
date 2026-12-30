@@ -946,17 +946,6 @@ class IcebergDeletionVectorWriterTest {
         assertThat(source.getDataFileChanges(base, null)).isNull();
     }
 
-    @Test
-    void testIndexPrimaryKeysAfterSchemaReorder() throws Exception {
-        createTable(2);
-        DataFile file = appendAndCommit(1, 2);
-        long base = table.currentSnapshot().snapshotId();
-        rewrite(file, 2, 1);
-        DataFileChanges<IcebergSplit> changes = source.getDataFileChanges(base, null);
-        table.updateSchema().moveFirst("val").commit();
-        assertStagedPositions(indexFiles(base, changes), 2);
-    }
-
     private LakeFileChangeSplit planFileChanges(
             long base, Map<TableBucket, Long> offsets, PartitionInfo... partitions)
             throws Exception {
@@ -1206,7 +1195,7 @@ class IcebergDeletionVectorWriterTest {
     }
 
     private File[] spillDirectories() {
-        return dir.listFiles(file -> file.getName().startsWith("fluss-iceberg-index-"));
+        return dir.listFiles(file -> file.getName().startsWith("fluss-position-index-"));
     }
 
     private long[] lineageOf(int key) throws IOException {

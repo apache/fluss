@@ -152,7 +152,7 @@ public final class PositionIndexBuffer implements WriterMemoryPool.MemoryOwner, 
     private void ensureSpillDir() throws IOException {
         if (spillDir == null) {
             Files.createDirectories(tmpDir.toPath());
-            spillDir = Files.createTempDirectory(tmpDir.toPath(), "fluss-iceberg-index-");
+            spillDir = Files.createTempDirectory(tmpDir.toPath(), "fluss-position-index-");
         }
     }
 

@@ -34,6 +34,7 @@ import org.apache.fluss.flink.tiering.TestingWriteResult;
 import org.apache.fluss.flink.tiering.source.metrics.TieringMetrics;
 import org.apache.fluss.flink.tiering.source.split.FlinkTieringSplit;
 import org.apache.fluss.flink.utils.FlinkTestBase;
+import org.apache.fluss.lake.values.TestingValuesLakeStorage;
 import org.apache.fluss.lake.writer.WriterInitContext;
 import org.apache.fluss.metadata.PartitionInfo;
 import org.apache.fluss.metadata.Schema;
@@ -93,7 +94,9 @@ class TieringSplitReaderDeletionVectorTest extends FlinkTestBase {
                         Duration.ofMillis(100),
                         new TieringMetrics(
                                 InternalSourceReaderMetricGroup.mock(
-                                        new MetricListener().getMetricGroup())));
+                                        new MetricListener().getMetricGroup())),
+                        null,
+                        new TestingValuesLakeStorage());
     }
 
     @AfterEach

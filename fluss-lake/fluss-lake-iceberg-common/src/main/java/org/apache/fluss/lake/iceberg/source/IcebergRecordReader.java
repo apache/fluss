@@ -65,8 +65,7 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
 
     public IcebergRecordReader(FileScanTask fileScanTask, Table table, @Nullable int[][] project) {
         this.fileScanTask = fileScanTask;
-        // Column positions refer to the schema captured in the split, even after a restore.
-        this.tableScan = table.newScan().project(applyProject(fileScanTask.schema(), project));
+        this.tableScan = project == null ? table.newScan() : applyProject(table.newScan(), project);
     }
 
     @Override
@@ -87,15 +86,17 @@ public class IcebergRecordReader implements RecordReader, SupportsRowPositions {
                 reader.open(fileScanTask), posIndex, IcebergSplit.getFileName(fileScanTask));
     }
 
-    private static Schema applyProject(Schema schema, @Nullable int[][] projects) {
-        if (projects == null) {
-            return schema;
-        }
+    private TableScan applyProject(TableScan tableScan, int[][] projects) {
+        Types.StructType structType = tableScan.schema().asStruct();
         List<Types.NestedField> cols = new ArrayList<>(projects.length);
+        // The projected column ids reference the user (business) columns; the log offset /
+        // timestamp
+        // are not read from the lake table (a clean table has none, and for a legacy table we no
+        // longer read them), so no system column needs to be projected.
         for (int[] project : projects) {
-            cols.add(schema.columns().get(project[0]));
+            cols.add(structType.fields().get(project[0]));
         }
-        return new Schema(cols);
+        return tableScan.project(new Schema(cols));
     }
 
     /** Base iterator that converts iceberg records to fluss rows of their first fields. */
