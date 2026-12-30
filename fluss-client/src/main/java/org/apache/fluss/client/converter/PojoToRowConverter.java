@@ -29,8 +29,11 @@ import javax.annotation.Nullable;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -43,13 +46,16 @@ public final class PojoToRowConverter<T> {
     private final RowType tableSchema;
     private final RowType projection;
     private final List<String> projectionFieldNames;
+    private final Set<String> keyColumns;
     private final FieldToRow[] fieldConverters; // index corresponds to projection position
 
-    private PojoToRowConverter(PojoType<T> pojoType, RowType tableSchema, RowType projection) {
+    private PojoToRowConverter(
+            PojoType<T> pojoType, RowType tableSchema, RowType projection, Set<String> keyColumns) {
         this.pojoType = pojoType;
         this.tableSchema = tableSchema;
         this.projection = projection;
         this.projectionFieldNames = projection.getFieldNames();
+        this.keyColumns = keyColumns;
         // For writer path, allow POJO to be a superset of the projection. It must contain all
         // projected fields.
         ConverterCommons.validatePojoMatchesProjection(pojoType, projection);
@@ -59,7 +65,21 @@ public final class PojoToRowConverter<T> {
 
     public static <T> PojoToRowConverter<T> of(
             Class<T> pojoClass, RowType tableSchema, RowType projection) {
-        return new PojoToRowConverter<>(PojoType.of(pojoClass), tableSchema, projection);
+        return new PojoToRowConverter<>(
+                PojoType.of(pojoClass), tableSchema, projection, Collections.emptySet());
+    }
+
+    public static <T> PojoToRowConverter<T> of(
+            Class<T> pojoClass,
+            RowType tableSchema,
+            RowType projection,
+            Collection<String> keyColumns) {
+        Set<String> keyColumnSet =
+                keyColumns == null || keyColumns.isEmpty()
+                        ? Collections.emptySet()
+                        : new HashSet<>(keyColumns);
+        return new PojoToRowConverter<>(
+                PojoType.of(pojoClass), tableSchema, projection, keyColumnSet);
     }
 
     public GenericRow toRow(@Nullable T pojo) {
@@ -93,7 +113,7 @@ public final class PojoToRowConverter<T> {
             DataType fieldType = projection.getTypeAt(i);
             PojoType.Property prop = requireProperty(fieldName);
             ConverterCommons.validateCompatibility(fieldType, prop);
-            arr[i] = createFieldConverter(prop, fieldType);
+            arr[i] = createFieldConverter(prop, fieldType, keyColumns.contains(fieldName));
         }
         return arr;
     }
@@ -111,7 +131,8 @@ public final class PojoToRowConverter<T> {
         return p;
     }
 
-    private static FieldToRow createFieldConverter(PojoType.Property prop, DataType fieldType) {
+    private static FieldToRow createFieldConverter(
+            PojoType.Property prop, DataType fieldType, boolean isKeyColumn) {
         switch (fieldType.getTypeRoot()) {
             case BOOLEAN:
             case TINYINT:
@@ -131,7 +152,7 @@ public final class PojoToRowConverter<T> {
             case DECIMAL:
                 return (obj) ->
                         PojoTypeToFlussTypeConverter.convertDecimalValue(
-                                (DecimalType) fieldType, prop.name, prop.read(obj));
+                                (DecimalType) fieldType, prop.name, prop.read(obj), isKeyColumn);
             case DATE:
                 return (obj) ->
                         PojoTypeToFlussTypeConverter.convertDateValue(prop.name, prop.read(obj));

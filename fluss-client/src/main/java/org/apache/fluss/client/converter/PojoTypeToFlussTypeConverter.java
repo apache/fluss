@@ -58,6 +58,17 @@ public class PojoTypeToFlussTypeConverter {
     /** Converts a BigDecimal POJO property to Fluss Decimal respecting precision and scale. */
     static @Nullable Decimal convertDecimalValue(
             DecimalType decimalType, String fieldName, @Nullable Object v) {
+        return convertDecimalValue(decimalType, fieldName, v, false);
+    }
+
+    /**
+     * Converts a BigDecimal POJO property to Fluss Decimal.
+     *
+     * <p>When {@code preserveScale} is {@code true} (for key columns), extra digits are kept so
+     * that the key encoder can rescale losslessly or reject values that would require rounding.
+     */
+    static @Nullable Decimal convertDecimalValue(
+            DecimalType decimalType, String fieldName, @Nullable Object v, boolean preserveScale) {
         if (v == null) {
             return null;
         }
@@ -68,10 +79,20 @@ public class PojoTypeToFlussTypeConverter {
         }
         final int precision = decimalType.getPrecision();
         final int scale = decimalType.getScale();
+        BigDecimal bd = (BigDecimal) v;
+
+        if (preserveScale) {
+            if (bd.scale() == scale && bd.precision() <= precision) {
+                return Decimal.fromBigDecimal(bd, precision, scale);
+            }
+            int rawScale = Math.max(bd.scale(), 0);
+            BigDecimal raw = bd.scale() < 0 ? bd.setScale(0, RoundingMode.UNNECESSARY) : bd;
+            int rawPrecision = Math.max(raw.precision(), Math.max(rawScale, 1));
+            return Decimal.fromBigDecimal(raw, rawPrecision, rawScale);
+        }
 
         // Scale with a deterministic rounding mode to avoid ArithmeticException when rounding is
         // needed.
-        BigDecimal bd = (BigDecimal) v;
         BigDecimal scaled = bd.setScale(scale, RoundingMode.HALF_UP);
 
         if (scaled.precision() > precision) {

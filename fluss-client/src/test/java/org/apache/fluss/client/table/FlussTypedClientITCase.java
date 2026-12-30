@@ -30,11 +30,13 @@ import org.apache.fluss.client.table.scanner.log.TypedScanRecords;
 import org.apache.fluss.client.table.writer.TypedAppendWriter;
 import org.apache.fluss.client.table.writer.TypedUpsertWriter;
 import org.apache.fluss.client.table.writer.Upsert;
+import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
+import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.testutils.TestTableNames;
@@ -1524,6 +1526,167 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
                     }
                 }
             }
+        }
+    }
+
+    /** POJO for end-to-end decimal scale tests on primary key tables. */
+    public static class DecimalScalePojo {
+        public BigDecimal pk;
+        public BigDecimal val;
+        public BigDecimal bigVal;
+
+        public DecimalScalePojo() {}
+
+        public DecimalScalePojo(BigDecimal pk, BigDecimal val, BigDecimal bigVal) {
+            this.pk = pk;
+            this.val = val;
+            this.bigVal = bigVal;
+        }
+    }
+
+    /** Key POJO for decimal primary key lookups. */
+    public static class DecimalKeyOnlyPojo {
+        public BigDecimal pk;
+
+        public DecimalKeyOnlyPojo() {}
+
+        public DecimalKeyOnlyPojo(BigDecimal pk) {
+            this.pk = pk;
+        }
+    }
+
+    @Test
+    void testDecimalScaleInPrimaryKeyTable() throws Exception {
+        Schema schema =
+                Schema.newBuilder()
+                        .column("pk", DataTypes.DECIMAL(10, 2))
+                        .column("val", DataTypes.DECIMAL(10, 2))
+                        .column("bigVal", DataTypes.DECIMAL(25, 2))
+                        .primaryKey("pk")
+                        .build();
+        TablePath path = tableNames.tablePath("pojo_db", "pk_decimal_scale");
+        createTable(path, TableDescriptor.builder().schema(schema).build(), true);
+
+        try (Table table = conn.getTable(path)) {
+            UpsertWriter rawWriter = table.newUpsert().createWriter();
+            Lookuper rawLookuper = table.newLookup().createLookuper();
+            TypedUpsertWriter<DecimalScalePojo> typedWriter =
+                    table.newUpsert().createTypedWriter(DecimalScalePojo.class);
+            TypedLookuper<DecimalKeyOnlyPojo> typedLookuper =
+                    table.newLookup().createTypedLookuper(DecimalKeyOnlyPojo.class);
+
+            // 1. GenericRow: lossless key scale (12.5 -> 12.50), normal columns round HALF_UP.
+            rawWriter
+                    .upsert(
+                            GenericRow.of(
+                                    Decimal.fromUnscaledLong(125, 3, 1),
+                                    Decimal.fromUnscaledLong(12345, 5, 3),
+                                    Decimal.fromUnscaledLong(-12345, 5, 3)))
+                    .get();
+            rawWriter.flush();
+
+            InternalRow byExact =
+                    rawLookuper
+                            .lookup(GenericRow.of(Decimal.fromUnscaledLong(1250, 10, 2)))
+                            .get()
+                            .getSingletonRow();
+            assertThat(byExact).isNotNull();
+            assertThat(byExact.getDecimal(0, 10, 2).toString()).isEqualTo("12.50");
+            assertThat(byExact.getDecimal(1, 10, 2).toString()).isEqualTo("12.35");
+            assertThat(byExact.getDecimal(2, 25, 2).toString()).isEqualTo("-12.35");
+
+            InternalRow byShorterScale =
+                    rawLookuper
+                            .lookup(GenericRow.of(Decimal.fromUnscaledLong(125, 3, 1)))
+                            .get()
+                            .getSingletonRow();
+            assertThat(byShorterScale).isNotNull();
+            assertThat(byShorterScale.getDecimal(0, 10, 2).toString()).isEqualTo("12.50");
+
+            // 2. Typed client: upsert row keyed by 12.35 with normal column rounding.
+            typedWriter
+                    .upsert(
+                            new DecimalScalePojo(
+                                    new BigDecimal("12.35"),
+                                    new BigDecimal("12.345"),
+                                    new BigDecimal("-99.995")))
+                    .get();
+            typedWriter.flush();
+
+            InternalRow row1235 =
+                    typedLookuper
+                            .lookup(new DecimalKeyOnlyPojo(new BigDecimal("12.35")))
+                            .get()
+                            .getSingletonRow();
+            assertThat(row1235).isNotNull();
+            assertThat(row1235.getDecimal(1, 10, 2).toString()).isEqualTo("12.35");
+            assertThat(row1235.getDecimal(2, 25, 2).toString()).isEqualTo("-100.00");
+
+            // 3. Extra fractional digits in key are rejected on upsert, lookup, and delete
+            //    for both GenericRow and typed client, leaving row 12.35 untouched.
+            Decimal lossyKey = Decimal.fromUnscaledLong(12345, 5, 3);
+            assertThatThrownBy(
+                            () ->
+                                    rawWriter.upsert(
+                                            GenericRow.of(
+                                                    lossyKey,
+                                                    Decimal.fromUnscaledLong(100, 10, 2),
+                                                    null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot be represented without rounding");
+            assertThatThrownBy(() -> rawLookuper.lookup(GenericRow.of(lossyKey)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot be represented without rounding");
+            assertThatThrownBy(() -> rawWriter.delete(GenericRow.of(lossyKey, null, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot be represented without rounding");
+
+            assertThatThrownBy(
+                            () ->
+                                    typedWriter.upsert(
+                                            new DecimalScalePojo(
+                                                    new BigDecimal("12.345"),
+                                                    new BigDecimal("1.00"),
+                                                    null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot be represented without rounding");
+            assertThatThrownBy(
+                            () ->
+                                    typedLookuper.lookup(
+                                            new DecimalKeyOnlyPojo(new BigDecimal("12.345"))))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot be represented without rounding");
+            assertThatThrownBy(
+                            () ->
+                                    typedWriter.delete(
+                                            new DecimalScalePojo(
+                                                    new BigDecimal("12.345"), null, null)))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("cannot be represented without rounding");
+
+            // Row 12.35 must still exist after rejected deletes of 12.345.
+            assertThat(
+                            typedLookuper
+                                    .lookup(new DecimalKeyOnlyPojo(new BigDecimal("12.35")))
+                                    .get()
+                                    .getSingletonRow())
+                    .isNotNull();
+
+            // 4. Typed client lossless key scale (12.5) finds and deletes row 12.50.
+            assertThat(
+                            typedLookuper
+                                    .lookup(new DecimalKeyOnlyPojo(new BigDecimal("12.5")))
+                                    .get()
+                                    .getSingletonRow())
+                    .isNotNull();
+            typedWriter.delete(new DecimalScalePojo(new BigDecimal("12.5"), null, null)).get();
+            typedWriter.flush();
+            assertThat(
+                            typedLookuper
+                                    .lookup(new DecimalKeyOnlyPojo(new BigDecimal("12.50")))
+                                    .get()
+                                    .getSingletonRow())
+                    .isNull();
         }
     }
 }

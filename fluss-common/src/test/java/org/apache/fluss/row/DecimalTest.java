@@ -30,8 +30,11 @@ import static org.apache.fluss.utils.DecimalUtils.castToDecimal;
 import static org.apache.fluss.utils.DecimalUtils.castToIntegral;
 import static org.apache.fluss.utils.DecimalUtils.compare;
 import static org.apache.fluss.utils.DecimalUtils.doubleValue;
+import static org.apache.fluss.utils.DecimalUtils.rescale;
+import static org.apache.fluss.utils.DecimalUtils.rescaleExact;
 import static org.apache.fluss.utils.DecimalUtils.subtract;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link org.apache.fluss.row.Decimal} class. */
 public class DecimalTest {
@@ -128,5 +131,84 @@ public class DecimalTest {
         assertThat(castFrom(val, 39, val.length() - 2).toString()).isEqualTo(val);
         val = "123456789012345678901234567890123456789";
         assertThat(castFrom(val, 39, 0).toString()).isEqualTo(val);
+    }
+
+    @Test
+    public void testRescale() {
+        // Exact match returns the same instance without copying.
+        Decimal exactCompact = Decimal.fromBigDecimal(new BigDecimal("12.50"), 10, 2);
+        assertThat(rescale(exactCompact, 10, 2)).isSameAs(exactCompact);
+        Decimal exactNonCompact = Decimal.fromBigDecimal(new BigDecimal("12.50"), 25, 2);
+        assertThat(rescale(exactNonCompact, 25, 2)).isSameAs(exactNonCompact);
+        assertThat(rescale(null, 10, 2)).isNull();
+
+        // Rescaling smaller scale pads zeros; extra fractional digits round HALF_UP.
+        assertThat(rescale(castFrom("12.5", 3, 1), 10, 2).toString()).isEqualTo("12.50");
+        assertThat(rescale(castFrom("-12.5", 3, 1), 10, 2).toString()).isEqualTo("-12.50");
+        assertThat(rescale(castFrom("12.5", 3, 1), 38, 10).toString()).isEqualTo("12.5000000000");
+        assertThat(rescale(castFrom("0", 1, 0), 4, 2).toString()).isEqualTo("0.00");
+        assertThat(rescale(castFrom("12.344", 5, 3), 10, 2).toString()).isEqualTo("12.34");
+        assertThat(rescale(castFrom("12.345", 5, 3), 10, 2).toString()).isEqualTo("12.35");
+        assertThat(rescale(castFrom("-12.345", 5, 3), 10, 2).toString()).isEqualTo("-12.35");
+        assertThat(rescale(castFrom("0.004", 4, 3), 10, 2).toString()).isEqualTo("0.00");
+        assertThat(rescale(castFrom("0.5", 2, 1), 1, 0).toString()).isEqualTo("1");
+
+        // Compact <-> non-compact rescaling.
+        Decimal toNonCompact = rescale(castFrom("12.345", 5, 3), 25, 2);
+        assertThat(toNonCompact.precision()).isEqualTo(25);
+        assertThat(toNonCompact.scale()).isEqualTo(2);
+        assertThat(toNonCompact.toString()).isEqualTo("12.35");
+        Decimal toCompact = rescale(castFrom("12.345", 25, 3), 10, 2);
+        assertThat(toCompact.precision()).isEqualTo(10);
+        assertThat(toCompact.scale()).isEqualTo(2);
+        assertThat(toCompact.toString()).isEqualTo("12.35");
+
+        // Precision overflow throws IllegalArgumentException.
+        assertThatThrownBy(() -> rescale(castFrom("123456789012.5", 13, 1), 10, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(10, 2)");
+        assertThatThrownBy(() -> rescale(castFrom("123.45", 5, 2), 4, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(4, 2)");
+        assertThatThrownBy(() -> rescale(castFrom("99.995", 5, 3), 4, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(4, 2)");
+    }
+
+    @Test
+    public void testRescaleExact() {
+        Decimal exactCompact = Decimal.fromBigDecimal(new BigDecimal("12.50"), 10, 2);
+        assertThat(rescaleExact(exactCompact, 10, 2)).isSameAs(exactCompact);
+        Decimal exactNonCompact = Decimal.fromBigDecimal(new BigDecimal("12.50"), 25, 2);
+        assertThat(rescaleExact(exactNonCompact, 25, 2)).isSameAs(exactNonCompact);
+        assertThat(rescaleExact(null, 10, 2)).isNull();
+
+        // Lossless rescaling succeeds (including trailing zeros).
+        assertThat(rescaleExact(castFrom("12.5", 3, 1), 10, 2).toString()).isEqualTo("12.50");
+        assertThat(rescaleExact(castFrom("-12.5", 3, 1), 10, 2).toString()).isEqualTo("-12.50");
+        assertThat(rescaleExact(castFrom("7", 1, 0), 10, 2).toString()).isEqualTo("7.00");
+        assertThat(rescaleExact(castFrom("0", 1, 0), 10, 2).toString()).isEqualTo("0.00");
+        assertThat(rescaleExact(castFrom("12.500", 5, 3), 10, 2).toString()).isEqualTo("12.50");
+        assertThat(rescaleExact(castFrom("12.5", 3, 1), 25, 2).toString()).isEqualTo("12.50");
+
+        // Extra non-zero fractional digits are rejected.
+        assertThatThrownBy(() -> rescaleExact(castFrom("12.345", 5, 3), 10, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be represented without rounding")
+                .hasMessageContaining("DECIMAL(10, 2)");
+        assertThatThrownBy(() -> rescaleExact(castFrom("-12.345", 5, 3), 10, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be represented without rounding");
+        assertThatThrownBy(() -> rescaleExact(castFrom("0.001", 4, 3), 25, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("cannot be represented without rounding");
+
+        // Precision overflow is rejected.
+        assertThatThrownBy(() -> rescaleExact(castFrom("123456789012.5", 13, 1), 10, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(10, 2)");
+        assertThatThrownBy(() -> rescaleExact(castFrom("123.45", 5, 2), 4, 2))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("overflows DECIMAL(4, 2)");
     }
 }

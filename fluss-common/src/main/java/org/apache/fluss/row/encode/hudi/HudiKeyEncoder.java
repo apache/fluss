@@ -18,11 +18,14 @@
 package org.apache.fluss.row.encode.hudi;
 
 import org.apache.fluss.row.BinaryString;
+import org.apache.fluss.row.Decimal;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.row.encode.KeyEncoder;
 import org.apache.fluss.types.DataType;
 import org.apache.fluss.types.DataTypeRoot;
+import org.apache.fluss.types.DecimalType;
 import org.apache.fluss.types.RowType;
+import org.apache.fluss.utils.DecimalUtils;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -112,11 +115,13 @@ public class HudiKeyEncoder implements KeyEncoder {
 
     private final InternalRow.FieldGetter[] fieldGetters;
     private final String[] keyFieldNames;
+    private final DataType[] keyFieldTypes;
 
     public HudiKeyEncoder(RowType rowType, List<String> keys) {
         // for getting key fields out of fluss internal row
         fieldGetters = new InternalRow.FieldGetter[keys.size()];
         keyFieldNames = new String[keys.size()];
+        keyFieldTypes = new DataType[keys.size()];
         for (int i = 0; i < keys.size(); i++) {
             String keyField = keys.get(i);
             int keyIndex = rowType.getFieldIndex(keyField);
@@ -128,6 +133,7 @@ public class HudiKeyEncoder implements KeyEncoder {
             validateSupportedBucketKeyType(keyField, keyDataType);
             fieldGetters[i] = InternalRow.createFieldGetter(keyDataType, keyIndex);
             keyFieldNames[i] = keyField;
+            keyFieldTypes[i] = keyDataType;
         }
     }
 
@@ -164,6 +170,14 @@ public class HudiKeyEncoder implements KeyEncoder {
         List<String> values = new ArrayList<>(fieldGetters.length);
         for (int i = 0; i < fieldGetters.length; i++) {
             Object value = fieldGetters[i].getFieldOrNull(row);
+            if (value != null && keyFieldTypes[i].getTypeRoot() == DataTypeRoot.DECIMAL) {
+                DecimalType decimalType = (DecimalType) keyFieldTypes[i];
+                value =
+                        DecimalUtils.rescaleExact(
+                                (Decimal) value,
+                                decimalType.getPrecision(),
+                                decimalType.getScale());
+            }
             values.add(toHudiHashElement(keyFieldNames[i], value, composite));
         }
         int hashCode = values.hashCode();

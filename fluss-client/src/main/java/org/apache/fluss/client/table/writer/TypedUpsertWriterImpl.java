@@ -64,12 +64,16 @@ class TypedUpsertWriterImpl<T> implements TypedUpsertWriter<T> {
         // Initialize reusable converters
         this.deleteConverter =
                 PojoToRowConverter.of(
-                        pojoClass, tableSchema, tableSchema.project(deleteColumnIndexes));
+                        pojoClass,
+                        tableSchema,
+                        tableSchema.project(deleteColumnIndexes),
+                        tableInfo.getPrimaryKeys());
         this.targetConverter =
                 PojoToRowConverter.of(
                         pojoClass,
                         tableSchema,
-                        targetColumns == null ? tableSchema : tableSchema.project(targetColumns));
+                        targetColumns == null ? tableSchema : tableSchema.project(targetColumns),
+                        tableInfo.getPrimaryKeys());
     }
 
     @Override
