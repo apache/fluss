@@ -59,7 +59,6 @@ import org.apache.fluss.server.kv.prewrite.KvPreWriteBuffer.PreparedFlush;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKv;
 import org.apache.fluss.server.kv.rocksdb.RocksDBKvBuilder;
 import org.apache.fluss.server.kv.rocksdb.RocksDBMemoryManager;
-import org.apache.fluss.server.kv.rocksdb.RocksDBPrefixBloomUtils;
 import org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatistics;
 import org.apache.fluss.server.kv.rocksdb.RocksDBStatisticsRegistry;
@@ -86,7 +85,6 @@ import org.apache.fluss.utils.concurrent.Scheduler;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
 import io.github.fluss_contrib.rocksdb.Cache;
-import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
 import io.github.fluss_contrib.rocksdb.RocksIterator;
@@ -391,7 +389,6 @@ public final class KvTablet {
                 autoIncrementManager,
                 SystemClock.getInstance(),
                 new TableConfig(new Configuration()),
-                null,
                 null);
     }
 
@@ -423,17 +420,6 @@ public final class KvTablet {
             @Nullable KvValueTagSpec valueTagSpec)
             throws IOException {
         TableConfig tableConfig = tableInfo.getTableConfig();
-        PrefixLayout prefixLayout = null;
-        if (serverConf.get(ConfigOptions.KV_USE_PREFIX_BLOOM_FILTER)) {
-            if (HISTORICAL_PARTITION_VALUE.equals(tablePath.getPartitionName())) {
-                LOG.debug(
-                        "Prefix Bloom filters disabled for historical KV tablet {} of {}: unsupported partition-name key envelope.",
-                        tableBucket,
-                        tablePath);
-            } else {
-                prefixLayout = RocksDBPrefixBloomUtils.createPrefixLayout(tableInfo);
-            }
-        }
         return create(
                 tablePath,
                 tableBucket,
@@ -463,7 +449,6 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
-                prefixLayout,
                 valueTagSpec);
     }
 
@@ -517,7 +502,6 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
-                null,
                 null);
     }
 
@@ -548,7 +532,6 @@ public final class KvTablet {
             AutoIncrementManager autoIncrementManager,
             Clock clock,
             TableConfig tableConfig,
-            @Nullable PrefixLayout prefixLayout,
             @Nullable KvValueTagSpec valueTagSpec)
             throws IOException {
         checkNotNull(tableConfig, "tableConfig must not be null.");
@@ -648,8 +631,7 @@ public final class KvTablet {
                                         .getRocksDBManagedMemoryMaxBudgetPerReplica()
                                         .map(MemorySize::getBytes)
                                         .orElse(0L),
-                        compactionFilterFactorySupplier,
-                        prefixLayout);
+                        compactionFilterFactorySupplier);
 
         DeletionVectorManager deletionVectorManager = null;
         if (deletionVectors) {
@@ -770,7 +752,6 @@ public final class KvTablet {
                 autoIncrementManager,
                 clock,
                 tableConfig,
-                null,
                 null);
     }
 
@@ -784,8 +765,7 @@ public final class KvTablet {
             long tableId,
             @Nullable RocksDBMemoryManager managedMemory,
             long budgetOverride,
-            @Nullable Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier,
-            @Nullable PrefixLayout prefixLayout)
+            @Nullable Supplier<AbstractCompactionFilterFactory<?>> compactionFilterFactorySupplier)
             throws IOException {
         @Nullable RocksDBResourceContainer rocksDBResourceContainer = null;
         boolean resourcesOwnedByBuilder = false;
@@ -799,18 +779,12 @@ public final class KvTablet {
                                 true,
                                 sharedRateLimiter,
                                 sharedBlockCache,
-                                sharedWriteBufferManager,
-                                prefixLayout);
+                                sharedWriteBufferManager);
             } else {
                 memoryLease = managedMemory.acquire(tableId, budgetOverride);
                 rocksDBResourceContainer =
                         RocksDBResourceContainer.forManagedMemory(
-                                configuration,
-                                kvDir,
-                                true,
-                                sharedRateLimiter,
-                                memoryLease,
-                                prefixLayout);
+                                configuration, kvDir, true, sharedRateLimiter, memoryLease);
                 memoryLease = null;
             }
             if (statisticsRegistry != null) {
