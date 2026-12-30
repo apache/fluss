@@ -66,6 +66,7 @@ public class LakeSnapshotAndLogSplitScanner implements BatchScanner {
 
     private final LogScanner logScanner;
     private final long stoppingOffset;
+    private final TableBucket tableBucket;
     private boolean logScanFinished;
 
     private SortMergeReader currentSortMergeReader;
@@ -82,6 +83,7 @@ public class LakeSnapshotAndLogSplitScanner implements BatchScanner {
         this.lakeSplits = lakeSplits;
         this.lakeSource = lakeSource;
         this.stoppingOffset = stoppingOffset;
+        this.tableBucket = tableBucket;
         ProjectionPlan projectionPlan =
                 ProjectionPlan.create(
                         table.getTableInfo().getRowType().getFieldCount(),
@@ -192,6 +194,10 @@ public class LakeSnapshotAndLogSplitScanner implements BatchScanner {
                 logScanFinished = true;
                 break;
             }
+        }
+        Long consumedUpToOffset = scanRecords.consumedUpToOffset(tableBucket);
+        if (consumedUpToOffset != null && consumedUpToOffset >= stoppingOffset) {
+            logScanFinished = true;
         }
     }
 
