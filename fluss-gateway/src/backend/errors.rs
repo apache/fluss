@@ -17,36 +17,52 @@
 
 //! Classification of native `fluss-rs` failures.
 
-use crate::backend::context::RequestContext;
+use crate::backend::context::{ClusterContext, RequestContext};
+use crate::config::IdentityMode;
 use crate::error::{ErrorKind, GatewayError, Resource};
 use fluss::error::{Error as FlussClientError, FlussError};
 
 /// Logs and classifies a native failure without exposing its detail to clients.
-pub(crate) fn map_fluss_error(
+pub(super) fn map_fluss_error(
     what: &str,
     error: FlussClientError,
+    cluster: &ClusterContext,
     ctx: Option<&RequestContext>,
 ) -> GatewayError {
-    let mapped = classify_fluss_error(what, &error);
+    let mapped = classify_fluss_error(what, &error, cluster.identity_mode);
     let level = match mapped.kind() {
         ErrorKind::Backend | ErrorKind::Internal => log::Level::Error,
         ErrorKind::Unavailable | ErrorKind::Unsupported => log::Level::Warn,
         _ => log::Level::Debug,
     };
+    let principal = ctx.map(RequestContext::principal);
+    let fluss_user = match cluster.identity_mode {
+        IdentityMode::Service => cluster.service_account.as_str(),
+        IdentityMode::User => principal
+            .and_then(|p| p.verified_name())
+            .map_or("-", AsRef::as_ref),
+    };
     log::log!(
         level,
-        "request_id={} cluster={} operation={what:?} error={error}",
+        "request_id={} cluster={} caller={:?} fluss_user={fluss_user:?} operation={what:?} error={error}",
         ctx.map_or("-", RequestContext::request_id),
-        ctx.map_or("-", |ctx| ctx.cluster_id().as_str()),
+        cluster.id,
+        principal
+            .and_then(|p| p.authenticated_caller())
+            .unwrap_or("-"),
     );
     mapped
 }
 
 /// Classifies a native failure without logging or exposing its detail.
-pub(crate) fn classify_fluss_error(what: &str, error: &FlussClientError) -> GatewayError {
+pub(super) fn classify_fluss_error(
+    what: &str,
+    error: &FlussClientError,
+    mode: IdentityMode,
+) -> GatewayError {
     error
         .api_error()
-        .and_then(|api_error| map_api_error(what, api_error))
+        .and_then(|api_error| map_api_error(what, api_error, mode))
         .unwrap_or_else(|| match error {
             FlussClientError::UnsupportedOperation { .. }
             | FlussClientError::UnsupportedVersion { .. } => GatewayError::unsupported(format!(
@@ -74,7 +90,7 @@ pub(crate) fn classify_fluss_error(what: &str, error: &FlussClientError) -> Gate
 
 /// Maps the protocol error codes that carry a meaning of their own. `None` falls through to the
 /// transport-level classification.
-fn map_api_error(what: &str, api_error: FlussError) -> Option<GatewayError> {
+fn map_api_error(what: &str, api_error: FlussError, mode: IdentityMode) -> Option<GatewayError> {
     Some(match api_error {
         FlussError::DatabaseNotExist => GatewayError::not_found(format!(
             "the database does not exist while trying to {what}"
@@ -158,9 +174,11 @@ fn map_api_error(what: &str, api_error: FlussError) -> Option<GatewayError> {
         FlussError::UnsupportedVersion => GatewayError::unsupported(format!(
             "Fluss does not support the request while trying to {what}"
         )),
-        // TODO: Map caller authorization failures to 403 when fluss-rs supports user mode.
         FlussError::AuthenticateException => {
             GatewayError::backend(format!("Fluss rejected the gateway while trying to {what}"))
+        }
+        FlussError::AuthorizationException if mode == IdentityMode::User => {
+            GatewayError::unauthorized(format!("Fluss denied permission to {what}"))
         }
         FlussError::AuthorizationException => {
             GatewayError::backend(format!("Fluss denied the gateway while trying to {what}"))
@@ -172,6 +190,8 @@ fn map_api_error(what: &str, api_error: FlussError) -> Option<GatewayError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::auth::GatewayPrincipal;
+    use crate::config::IdentityMode::{Service, User};
     use std::cell::RefCell;
     use std::time::Duration;
 
@@ -204,9 +224,16 @@ pub(crate) mod tests {
 
     #[test]
     fn native_failures_map_to_gateway_errors_and_logs() {
+        use log::Level::{Debug, Error};
+
         log::set_logger(&TestLogger).expect("install the test logger");
         log::set_max_level(log::LevelFilter::Debug);
         let ctx = RequestContext::for_test("default", Duration::from_secs(5));
+        let mut cluster = ClusterContext {
+            id: ctx.cluster_id().clone(),
+            identity_mode: Service,
+            service_account: "ANONYMOUS".into(),
+        };
         let operation = "complete the request";
         let cases = [
             (
@@ -261,11 +288,6 @@ pub(crate) mod tests {
             ),
             (
                 api_failure(FlussError::AuthenticateException),
-                ErrorKind::Backend,
-                "backend",
-            ),
-            (
-                api_failure(FlussError::AuthorizationException),
                 ErrorKind::Backend,
                 "backend",
             ),
@@ -334,7 +356,7 @@ pub(crate) mod tests {
         for (native, expected_kind, expected_code) in cases {
             let api_error = native.api_error();
             let rendered = native.to_string();
-            let mapped = map_fluss_error(operation, native, Some(&ctx));
+            let mapped = map_fluss_error(operation, native, &cluster, Some(&ctx));
             assert_eq!(mapped.kind(), expected_kind, "{rendered}");
             assert_eq!(mapped.code(), expected_code, "{rendered}");
             assert!(mapped.message().contains(operation), "{}", mapped.message());
@@ -372,8 +394,10 @@ pub(crate) mod tests {
             }
             let logs = LOGS.take();
             assert_eq!(logs.len(), 1, "{logs:?}");
-            if expected_kind == ErrorKind::InvalidArgument {
-                assert_eq!(logs[0].0, log::Level::Debug);
+            match expected_kind {
+                ErrorKind::Backend => assert_eq!(logs[0].0, Error),
+                ErrorKind::InvalidArgument => assert_eq!(logs[0].0, Debug),
+                _ => {}
             }
             assert!(logs[0].1.contains(&rendered), "{logs:?}");
             assert!(logs[0].1.contains("request_id=test-request"), "{logs:?}");
@@ -382,6 +406,31 @@ pub(crate) mod tests {
                 logs[0].1.contains(&format!("operation={operation:?}")),
                 "{logs:?}"
             );
+        }
+
+        let error = api_failure(FlussError::NetworkException);
+        map_fluss_error("close the Fluss connection", error, &cluster, None);
+        let close_log = &LOGS.take()[0].1;
+        assert!(close_log.contains("request_id=- cluster=default"));
+        assert!(close_log.contains(r#"caller="-" fluss_user="ANONYMOUS""#));
+
+        let ctx = ctx.with_principal(GatewayPrincipal::mapped("session", "alice").unwrap());
+        cluster.service_account = "gateway_svc".into();
+        for (mode, user, code, level) in [
+            (Service, "gateway_svc", "backend", Error),
+            (User, "alice", "unauthorized", Debug),
+        ] {
+            cluster.identity_mode = mode;
+            let denied = api_failure(FlussError::AuthorizationException);
+            let error = map_fluss_error(operation, denied, &cluster, Some(&ctx));
+            assert_eq!(error.code(), code);
+            assert!(!error.message().contains("server detail"));
+            assert!(!error.message().contains(user));
+            let logs = LOGS.take();
+            assert_eq!(logs.len(), 1, "{logs:?}");
+            assert_eq!(logs[0].0, level);
+            let identity = format!(r#"caller="session" fluss_user="{user}""#);
+            assert!(logs[0].1.contains(&identity), "{logs:?}");
         }
     }
 }
