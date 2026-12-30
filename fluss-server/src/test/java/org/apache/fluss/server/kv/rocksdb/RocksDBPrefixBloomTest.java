@@ -56,6 +56,8 @@ import java.util.List;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static org.apache.fluss.server.testutils.KvTestUtils.readPrefix;
+import static org.apache.fluss.server.testutils.KvTestUtils.readRawValues;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /** Tests compatible layouts, unsupported-table fallback and native prefix Bloom filtering. */
@@ -235,8 +237,10 @@ class RocksDBPrefixBloomTest {
                     byte[] missing =
                             prefixEncoder.encodeKey(
                                     prefixRow("t00" + marker, values.get(values.size() - 1), 0));
-                    try (RocksDBKv.PrefixLookup lookup = kv.openPrefixLookup(missing)) {
-                        assertThat(lookup.readAll()).as("missing candidate for %s", type).isEmpty();
+                    try (RocksDBKv.ReadView view = kv.openReadView()) {
+                        assertThat(readPrefix(view, missing, 0))
+                                .as("missing candidate for %s", type)
+                                .isEmpty();
                     }
                 }
                 if (enabled) {
@@ -451,9 +455,8 @@ class RocksDBPrefixBloomTest {
             int markerIndex,
             int valueIndex)
             throws Exception {
-        try (RocksDBKv.PrefixLookup lookup =
-                kv.openPrefixLookup(encoder.encodeKey(prefixRow(marker, value, 0)))) {
-            assertThat(lookup.readAll())
+        try (RocksDBKv.ReadView view = kv.openReadView()) {
+            assertThat(readPrefix(view, encoder.encodeKey(prefixRow(marker, value, 0)), 0))
                     .as("prefix %s, value %s", marker, valueIndex)
                     .containsExactlyInAnyOrder(
                             new byte[] {(byte) markerIndex, (byte) valueIndex, 0},
@@ -571,28 +574,31 @@ class RocksDBPrefixBloomTest {
                 assertThat(kv.get(oldKey)).isEqualTo(oldKey);
                 assertThat(kv.get(midKey)).isEqualTo(midKey);
                 assertThat(kv.get(missingKey)).isNull();
-                assertThat(kv.multiGet(Arrays.asList(oldKey, midKey, missingKey)))
+                assertThat(readRawValues(kv, Arrays.asList(oldKey, midKey, missingKey)))
                         .containsExactly(oldKey, midKey, null);
-                try (RocksDBKv.PrefixLookup lookup =
-                        kv.openPrefixLookup(prefixEncoder.encodeKey(compositeRow("old", 0)))) {
-                    assertThat(lookup.readAll()).containsExactly(oldKey);
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefixEncoder.encodeKey(compositeRow("old", 0)), 0))
+                            .containsExactly(oldKey);
                 }
                 byte[][] expected = new byte[3][];
                 int index = 0;
                 for (int id : new int[] {-1, 0, 128}) {
                     expected[index++] = encoder.encodeKey(compositeRow("mid", id));
                 }
-                try (RocksDBKv.PrefixLookup lookup =
-                        kv.openPrefixLookup(prefixEncoder.encodeKey(compositeRow("mid", 0)))) {
-                    assertThat(lookup.readAll()).containsExactlyInAnyOrder(expected);
+                try (RocksDBKv.ReadView view = kv.openReadView()) {
+                    assertThat(readPrefix(view, prefixEncoder.encodeKey(compositeRow("mid", 0)), 0))
+                            .containsExactlyInAnyOrder(expected);
                 }
                 long before = seekFiltered(resources);
                 for (int probe = 100; probe < 120; probe++) {
-                    try (RocksDBKv.PrefixLookup lookup =
-                            kv.openPrefixLookup(
-                                    prefixEncoder.encodeKey(
-                                            compositeRow(Integer.toString(probe), 0)))) {
-                        assertThat(lookup.readAll()).isEmpty();
+                    try (RocksDBKv.ReadView view = kv.openReadView()) {
+                        assertThat(
+                                        readPrefix(
+                                                view,
+                                                prefixEncoder.encodeKey(
+                                                        compositeRow(Integer.toString(probe), 0)),
+                                                0))
+                                .isEmpty();
                     }
                 }
                 assertThat(seekFiltered(resources)).isGreaterThan(before);

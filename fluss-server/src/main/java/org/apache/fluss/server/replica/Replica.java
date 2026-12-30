@@ -55,7 +55,6 @@ import org.apache.fluss.record.KvRecordBatch;
 import org.apache.fluss.record.LogRecordReadContext;
 import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
-import org.apache.fluss.row.encode.KvKeyLayout;
 import org.apache.fluss.row.encode.KvValueLayout;
 import org.apache.fluss.rpc.protocol.Errors;
 import org.apache.fluss.rpc.protocol.MergeMode;
@@ -753,13 +752,17 @@ public final class Replica {
                     int requestBucketEpoch = data.getBucketEpoch();
                     validateBucketEpoch(requestBucketEpoch);
 
+                    int requestLeaderEpoch = data.getLeaderEpoch();
+                    boolean isNewLeaderEpoch = requestLeaderEpoch > leaderEpoch;
+                    if (isNewLeaderEpoch) {
+                        leaderReplicaIdOpt.set(null);
+                    }
+
                     coordinatorEpoch = data.getCoordinatorEpoch();
                     updateRoutingState(data);
 
                     clearAssignmentAndIsr();
 
-                    int requestLeaderEpoch = data.getLeaderEpoch();
-                    boolean isNewLeaderEpoch = requestLeaderEpoch > leaderEpoch;
                     if (isNewLeaderEpoch) {
                         LOG.info(
                                 "Follower {} starts at leader epoch {} from end offset {}",
@@ -786,9 +789,9 @@ public final class Replica {
                         throw new FencedLeaderEpochException(errorMessage);
                     }
 
-                    leaderReplicaIdOpt.set(data.getLeader());
                     leaderEpoch = requestLeaderEpoch;
                     bucketEpoch = data.getBucketEpoch();
+                    leaderReplicaIdOpt.set(data.getLeader());
 
                     // We must restart the fetchers when the leader epoch changed regardless of
                     // whether the leader changed as well.
@@ -1098,13 +1101,6 @@ public final class Replica {
             checkNotNull(kvManager);
             kvManager.dropKv(tableBucket);
             kvTablet = null;
-        }
-    }
-
-    private void mayFlushKv(long newHighWatermark) {
-        KvTablet kvTablet = this.kvTablet;
-        if (kvTablet != null) {
-            kvTablet.requestFlush(newHighWatermark, fatalErrorHandler);
         }
     }
 
@@ -1822,8 +1818,8 @@ public final class Replica {
      * in sync. This way, if a replica is considered caught-up, but its log end offset is smaller
      * than HW, we will wait for this replica to catch up to the HW before advancing the HW.
      *
-     * <p>Note There is no need to acquire the leaderIsrUpdate lock here since all callers of this
-     * private API acquires that lock.
+     * <p>For KV tables, callers hold the leader/ISR lock through replication-bound selection and
+     * publication of the matching KV prefix.
      *
      * @return true if the high watermark is incremented, and false otherwise.
      */
@@ -1857,29 +1853,16 @@ public final class Replica {
         }
 
         KvTablet currentKv = this.kvTablet;
-        if (currentKv != null) {
-            long flushedOffset = currentKv.getFlushedLogOffset();
-            if (flushedOffset < newHighWatermark.getMessageOffset()) {
-                // The KV view must be flushed before the log high watermark becomes visible. Kick
-                // the asynchronous flush towards the full candidate (the flush runs on the shared
-                // KV flush scheduler so this RPC worker does not execute RocksDB writes), and
-                // clamp this advance to the already-flushed offset so completed flush work becomes
-                // visible immediately instead of waiting for the flush to catch up with an
-                // ever-newer candidate.
-                mayFlushKv(newHighWatermark.getMessageOffset());
-                if (flushedOffset <= leaderLog.getHighWatermark()) {
-                    return false;
-                }
-                // TODO: Under sustained writes, the KV high watermark may frequently advance with
-                // message-offset-only metadata. Materializing the missing segment metadata requires
-                // log-index and log-file I/O, adding overhead to the high-watermark hot path.
-                newHighWatermark = new LogOffsetMetadata(flushedOffset);
+        try {
+            boolean advanced;
+            if (currentKv != null) {
+                advanced = currentKv.maybeAdvanceHighWatermark(newHighWatermark);
+            } else {
+                advanced = leaderLog.maybeIncrementHighWatermark(newHighWatermark).isPresent();
             }
-        }
-
-        Optional<LogOffsetMetadata> oldWatermark =
-                leaderLog.maybeIncrementHighWatermark(newHighWatermark);
-        if (oldWatermark.isPresent()) {
+            if (!advanced) {
+                return false;
+            }
             if (currentKv != null) {
                 currentKv.onHighWatermarkAdvanced();
             }
@@ -1888,13 +1871,16 @@ public final class Replica {
                 replicator.onHighWatermarkAdvanced();
             }
             LOG.debug(
-                    "High watermark update from {} to {} for bucket {}.",
-                    oldWatermark.get(),
-                    newHighWatermark,
+                    "High watermark advanced to {} for bucket {}.",
+                    leaderLog.getHighWatermark(),
                     tableBucket);
             return true;
-        } else {
-            return false;
+        } finally {
+            // Publish the completed prefix before requesting work that may wait for a native write.
+            long bound = newHighWatermark.getMessageOffset();
+            if (currentKv != null && currentKv.getFlushedLogOffset() < bound) {
+                currentKv.requestFlush(bound, fatalErrorHandler);
+            }
         }
     }
 
@@ -1960,7 +1946,17 @@ public final class Replica {
         // the ISR and its LEO has just incremented
         boolean leaderHWIncremented = false;
         if (prevFollowerEndOffset != followerReplica.stateSnapshot().getLogEndOffset()) {
-            leaderHWIncremented = maybeIncrementLeaderHW(logTablet, followerFetchTimeMs);
+            if (isKvTable()) {
+                leaderHWIncremented =
+                        inReadLock(
+                                leaderIsrUpdateLock,
+                                () ->
+                                        isLeader()
+                                                && maybeIncrementLeaderHW(
+                                                        logTablet, followerFetchTimeMs));
+            } else {
+                leaderHWIncremented = maybeIncrementLeaderHW(logTablet, followerFetchTimeMs);
+            }
         }
 
         if (leaderHWIncremented) {
@@ -1990,42 +1986,27 @@ public final class Replica {
         return followerReplica;
     }
 
-    private void validateDataQueryKeys(List<byte[]> keys) {
-        if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
-            for (byte[] key : keys) {
-                kvTablet.getKvKeyLayout().validateDataKey(key);
-            }
+    private KvTablet requireLeaderKvTablet() {
+        // Read the tablet before the role: recovery installs it before activating the leader.
+        // Replacement closes the old tablet, which checks for close after retaining a snapshot.
+        KvTablet tablet = kvTablet;
+        if (tablet == null || !isLeader()) {
+            throw new NotLeaderOrFollowerException("No active KV view for " + tableBucket);
         }
+        return tablet;
     }
 
+    /** Reads the requested keys from one committed KV snapshot. */
     public List<ByteArraySlice> lookups(List<byte[]> keys) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
         }
-        return inReadLock(
-                leaderIsrUpdateLock,
-                () -> {
-                    try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
-                        checkNotNull(
-                                kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        validateDataQueryKeys(keys);
-                        return kvTablet.multiGet(keys);
-                    } catch (IOException e) {
-                        String errorMsg =
-                                String.format(
-                                        "Failed to lookup from local kv for table bucket %s, the cause is: %s",
-                                        tableBucket, e.getMessage());
-                        LOG.error(errorMsg, e);
-                        throw new KvStorageException(errorMsg, e);
-                    }
-                });
+        try {
+            return requireLeaderKvTablet().multiGet(keys);
+        } catch (IOException e) {
+            throw kvReadFailure("lookup", e);
+        }
     }
 
     /**
@@ -2074,30 +2055,11 @@ public final class Replica {
             throw new NonPrimaryKeyTableException(
                     "Try to do prefix lookup on a non primary key table: " + getTablePath());
         }
-
-        return inReadLock(
-                leaderIsrUpdateLock,
-                () -> {
-                    try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
-                        checkNotNull(
-                                kvTablet, "KvTablet for the replica to get key shouldn't be null.");
-                        kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
-                        return kvTablet.prefixLookup(prefixKey, maxCandidates);
-                    } catch (IOException e) {
-                        String errorMsg =
-                                String.format(
-                                        "Failed to do prefix lookup from local kv for table bucket %s, the cause is: %s",
-                                        tableBucket, e.getMessage());
-                        LOG.error(errorMsg, e);
-                        throw new KvStorageException(errorMsg, e);
-                    }
-                });
+        try {
+            return requireLeaderKvTablet().prefixLookup(prefixKey, maxCandidates);
+        } catch (IOException e) {
+            throw kvReadFailure("do prefix lookup", e);
+        }
     }
 
     /**
@@ -2124,40 +2086,31 @@ public final class Replica {
         return checkNotNull(deletionVectorManager).getDeletionVectors(requestedSnapshotId);
     }
 
+    /** Reads up to the given number of committed KV rows. */
     public DefaultValueRecordBatch limitKvScan(int limit) {
         if (!isKvTable()) {
             throw new NonPrimaryKeyTableException(
                     "the primary key table not exists for " + tableBucket);
         }
+        try {
+            List<ByteArraySlice> values = requireLeaderKvTablet().limitScan(limit);
+            DefaultValueRecordBatch.Builder builder = DefaultValueRecordBatch.builder();
+            for (ByteArraySlice value : values) {
+                builder.append(value.array(), value.offset(), value.length());
+            }
+            return builder.build();
+        } catch (IOException e) {
+            throw kvReadFailure("limit scan", e);
+        }
+    }
 
-        return inReadLock(
-                leaderIsrUpdateLock,
-                () -> {
-                    try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
-                        checkNotNull(
-                                kvTablet,
-                                "KvTablet for the replica to limit scan shouldn't be null.");
-                        List<ByteArraySlice> values = kvTablet.limitScan(limit);
-                        DefaultValueRecordBatch.Builder builder = DefaultValueRecordBatch.builder();
-                        for (ByteArraySlice value : values) {
-                            builder.append(value.array(), value.offset(), value.length());
-                        }
-                        return builder.build();
-                    } catch (IOException e) {
-                        String errorMsg =
-                                String.format(
-                                        "Failed to limit scan from local kv for table bucket %s, the cause is: %s",
-                                        tableBucket, e.getMessage());
-                        LOG.error(errorMsg, e);
-                        throw new KvStorageException(errorMsg, e);
-                    }
-                });
+    private KvStorageException kvReadFailure(String operation, IOException cause) {
+        String message =
+                String.format(
+                        "Failed to %s from local kv for table bucket %s, the cause is: %s",
+                        operation, tableBucket, cause.getMessage());
+        LOG.error(message, cause);
+        return new KvStorageException(message, cause);
     }
 
     /**
@@ -2198,9 +2151,9 @@ public final class Replica {
                     }
                     try {
                         scannerManager.register(context);
-                    } catch (TooManyScannersException e) {
+                    } catch (Throwable t) {
                         IOUtils.closeQuietly(context);
-                        throw e;
+                        throw t;
                     }
                     return result;
                 });
@@ -2282,8 +2235,7 @@ public final class Replica {
                 () -> {
                     KvTablet kv = this.kvTablet;
                     if (kv != null) {
-                        // return materialized row count for primary key table
-                        return kv.getRowCount();
+                        return kv.getCommittedRowCount();
                     } else {
                         // return log row count for non-primary key table
                         return logTablet.getRowCount();

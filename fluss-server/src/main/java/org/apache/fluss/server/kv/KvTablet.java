@@ -25,6 +25,7 @@ import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.config.TableConfig;
 import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.exception.KvStorageException;
+import org.apache.fluss.exception.NotLeaderOrFollowerException;
 import org.apache.fluss.exception.StorageBackpressureException;
 import org.apache.fluss.memory.MemorySegmentPool;
 import org.apache.fluss.metadata.ChangelogImage;
@@ -71,6 +72,7 @@ import org.apache.fluss.server.kv.snapshot.KvSnapshotDataUploader;
 import org.apache.fluss.server.kv.snapshot.RocksIncrementalSnapshot;
 import org.apache.fluss.server.kv.snapshot.TabletState;
 import org.apache.fluss.server.log.LogAppendInfo;
+import org.apache.fluss.server.log.LogOffsetMetadata;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.metrics.group.TabletServerMetricGroup;
 import org.apache.fluss.server.utils.FatalErrorHandler;
@@ -83,15 +85,12 @@ import org.apache.fluss.utils.IOUtils;
 import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.SystemClock;
 import org.apache.fluss.utils.concurrent.Scheduler;
+import org.apache.fluss.utils.function.FunctionWithException;
 
 import io.github.fluss_contrib.rocksdb.AbstractCompactionFilterFactory;
 import io.github.fluss_contrib.rocksdb.Cache;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
-import io.github.fluss_contrib.rocksdb.ReadOptions;
-import io.github.fluss_contrib.rocksdb.RocksIterator;
-import io.github.fluss_contrib.rocksdb.Slice;
-import io.github.fluss_contrib.rocksdb.Snapshot;
 import io.github.fluss_contrib.rocksdb.WriteBufferManager;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -144,11 +143,6 @@ public final class KvTablet {
     private static final int MAX_FLUSH_RETRY_BACKOFF_SHIFT =
             64 - Long.numberOfLeadingZeros(MAX_FLUSH_RETRY_DELAY_MS / MIN_FLUSH_RETRY_DELAY_MS);
 
-    // Keep small reads under the lock to avoid fixed snapshot and lease overhead. The 16-key
-    // threshold favors shorter writer lock waits for larger batches, accepting snapshot overhead
-    // even when there are no concurrent writes.
-    private static final int MIN_KEYS_FOR_SNAPSHOT_LOOKUP = 16;
-
     private static final long ROW_COUNT_DISABLED = -1;
 
     // Retain recent historical KV state within this WAL offset distance of lake progress.
@@ -196,11 +190,14 @@ public final class KvTablet {
     // the deletion vector state of the bucket, null without deletion vectors
     @Nullable private final DeletionVectorManager deletionVectorManager;
 
-    /**
-     * The kv data in pre-write buffer whose log offset is less than the flushedLogOffset has been
-     * flushed into kv.
-     */
-    private volatile long flushedLogOffset = 0;
+    // Serializes replacing the materialized view with publishing its offset. A retry can
+    // finish the next native write while the previous flush callback is advancing the HW.
+    private final Object viewLock = new Object();
+
+    @Nullable private volatile KvReadableSnapshot materializedView;
+    @Nullable private volatile KvReadableSnapshot committedView;
+
+    private final long initialRowCount;
 
     @GuardedBy("kvLock")
     private FlushState flushState = FlushState.IDLE;
@@ -216,11 +213,14 @@ public final class KvTablet {
 
     private volatile @Nullable FatalErrorHandler asyncFatalErrorHandler;
 
-    private volatile long rowCount;
+    // A native write may succeed before opening its read point fails. Never checkpoint
+    // the newer database with the old view's metadata while fatal shutdown is pending.
+    @GuardedBy("kvLock")
+    private boolean materializationFailed;
 
     @Nullable private Runnable beforeNativeWrite;
 
-    @GuardedBy("kvLock")
+    // Writes require kvLock; readers and high watermark updates check this flag without it.
     private volatile boolean isClosed = false;
 
     // isClosed stops admission; this future also waits for the native resources to be released.
@@ -336,7 +336,7 @@ public final class KvTablet {
         // TODO: Support row count for historical partitions.
         // Historical state only contains the WAL tail that has not been tiered to lake, so it
         // cannot maintain a table-level row count.
-        this.rowCount =
+        this.initialRowCount =
                 historicalPartition || changelogImage == ChangelogImage.WAL || rowTtlEnabled
                         ? ROW_COUNT_DISABLED
                         : 0L;
@@ -897,18 +897,140 @@ public final class KvTablet {
         return rocksDBStatistics;
     }
 
-    void setFlushedLogOffset(long flushedLogOffset) {
-        this.flushedLogOffset = flushedLogOffset;
+    void finishRecovery(long offset, @Nullable Long rowCount) throws IOException {
+        inWriteLock(
+                kvLock,
+                () -> {
+                    checkState(!isClosed, "Tablet is closing");
+                    long count =
+                            rowCount == null || initialRowCount == ROW_COUNT_DISABLED
+                                    ? initialRowCount
+                                    : rowCount;
+                    // TODO: For now, keep the restored state readable even when the local HW
+                    // checkpoint lags behind. Waiting for HW could block reads indefinitely below
+                    // min ISR, but readers may see restored data before its changelog is visible.
+                    // Revisit when recovery can restore a view at HW without waiting for replicas.
+                    replaceBothViews(createMaterializedView(offset, count));
+                });
     }
 
-    void setRowCount(long rowCount) {
-        if (this.rowCount != ROW_COUNT_DISABLED) {
-            this.rowCount = rowCount;
+    private void replaceBothViews(@Nullable KvReadableSnapshot next) {
+        if (next != null) {
+            checkState(next.tryRetain());
+        }
+        KvReadableSnapshot previousMaterialized;
+        KvReadableSnapshot previousCommitted;
+        synchronized (viewLock) {
+            previousMaterialized = materializedView;
+            previousCommitted = committedView;
+            materializedView = next;
+            committedView = next;
+        }
+        if (previousMaterialized != null) {
+            previousMaterialized.release();
+        }
+        if (previousCommitted != null) {
+            previousCommitted.release();
         }
     }
 
-    // row_count is volatile, so it's safe to read without lock
-    public long getRowCount() {
+    @GuardedBy("kvLock")
+    private KvReadableSnapshot createMaterializedView(long offset, long count) throws IOException {
+        try {
+            return new KvReadableSnapshot(offset, count, rocksDBKv.openReadView());
+        } catch (Throwable failure) {
+            materializationFailed = true;
+            throw failure;
+        }
+    }
+
+    @GuardedBy("kvLock")
+    private void installMaterializedView(long offset, long count) throws IOException {
+        KvReadableSnapshot next = createMaterializedView(offset, count);
+        KvReadableSnapshot previous;
+        synchronized (viewLock) {
+            previous = materializedView;
+            materializedView = next;
+        }
+        if (previous != null) {
+            previous.release();
+        }
+    }
+
+    /**
+     * Advances the log high watermark to a complete KV prefix within the replica's current
+     * replication bound. If the bound falls inside a completed flush, acknowledgments wait until
+     * the whole view is replicated. The caller protects the leader role and ISR during this check.
+     */
+    public boolean maybeAdvanceHighWatermark(LogOffsetMetadata bound) throws IOException {
+        KvReadableSnapshot retired = null;
+        try {
+            synchronized (viewLock) {
+                KvReadableSnapshot view = materializedView;
+                if (isClosed || view == null || view.offset() > bound.getMessageOffset()) {
+                    return false;
+                }
+
+                LogOffsetMetadata candidate = bound;
+                if (view.offset() < bound.getMessageOffset()) {
+                    if (view.offset() <= logTablet.getHighWatermark()) {
+                        return false;
+                    }
+                    // The log resolves the earlier offset's segment position lazily.
+                    candidate = new LogOffsetMetadata(view.offset());
+                }
+
+                try {
+                    return logTablet.maybeIncrementHighWatermark(candidate).isPresent();
+                } finally {
+                    // The log publishes HW before returning. Keep the matching view pinned
+                    // even if a notification fails after publication.
+                    if (view != committedView && view.offset() == logTablet.getHighWatermark()) {
+                        checkState(view.tryRetain());
+                        retired = committedView;
+                        committedView = view;
+                    }
+                }
+            }
+        } finally {
+            if (retired != null) {
+                retired.release();
+            }
+        }
+    }
+
+    private KvReadableSnapshot committedReadPoint() {
+        // HW can become visible before committedView is updated. Under viewLock the writer
+        // pins that version in committedView before materializedView can advance again.
+        long hw = logTablet.getHighWatermark();
+        KvReadableSnapshot materialized = materializedView;
+        if (materialized != null && materialized.offset() == hw) {
+            return materialized;
+        }
+        KvReadableSnapshot committed = committedView;
+        if (committed == null) {
+            throw new NotLeaderOrFollowerException("No committed KV view for " + tableBucket);
+        }
+        return committed;
+    }
+
+    /** Returns the count at the same publication point as primary-key lookups. */
+    public long getCommittedRowCount() {
+        return checkedRowCount(committedReadPoint().rowCount());
+    }
+
+    /** Row count of the physical read point, which may be ahead of the high watermark. */
+    @VisibleForTesting
+    long getMaterializedRowCount() {
+        return checkedRowCount(materializedRowCount());
+    }
+
+    private long materializedRowCount() {
+        KvReadableSnapshot view = materializedView;
+        return view == null ? initialRowCount : view.rowCount();
+    }
+
+    private long checkedRowCount(long rowCount) {
         if (rowCount == ROW_COUNT_DISABLED) {
             if (rowTtlEnabled) {
                 throw new InvalidTableException(
@@ -937,8 +1059,12 @@ public final class KvTablet {
      */
     @GuardedBy("kvLock")
     public TabletState getTabletState() {
+        checkState(
+                !isClosed && !materializationFailed, "No read point for the current RocksDB state");
+        KvReadableSnapshot view = materializedView;
+        long rowCount = view == null ? initialRowCount : view.rowCount();
         return new TabletState(
-                flushedLogOffset,
+                view == null ? 0L : view.offset(),
                 rowCount == ROW_COUNT_DISABLED ? null : rowCount,
                 autoIncrementManager.getCurrentIDRanges());
     }
@@ -1153,7 +1279,8 @@ public final class KvTablet {
     }
 
     public long getFlushedLogOffset() {
-        return flushedLogOffset;
+        KvReadableSnapshot view = materializedView;
+        return view == null ? 0L : view.offset();
     }
 
     /** Advances the exclusive historical cleanup offset without allowing it to move backwards. */
@@ -1183,7 +1310,7 @@ public final class KvTablet {
 
     @GuardedBy("kvLock")
     private void requestFlushInternal(long exclusiveUpToLogOffset) {
-        if (isClosed || exclusiveUpToLogOffset <= flushedLogOffset) {
+        if (isClosed || materializationFailed || exclusiveUpToLogOffset <= getFlushedLogOffset()) {
             return;
         }
         if (exclusiveUpToLogOffset > requestedFlushOffset) {
@@ -1211,14 +1338,14 @@ public final class KvTablet {
             return;
         }
         // Each run is bounded to the flush target captured at prepare time: work requested after
-        // that point is handed to a freshly scheduled run (see completeScheduledFlush) so that
+        // that point is handed to a freshly scheduled run (see finishScheduledFlush) so that
         // flush completion, and thus high watermark advancement, is published per bounded
         // target instead of chasing an ever-increasing requestedFlushOffset within one run.
-        long flushedOffsetBefore = flushedLogOffset;
+        long flushedOffsetBefore = getFlushedLogOffset();
         try {
             // The whole prepare -> write -> complete sequence runs under the kvLock write lock,
-            // so snapshots, scans and puts can only observe states where the RocksDB content
-            // matches flushedLogOffset/rowCount. The RocksDB lease is acquired strictly inside
+            // so checkpoints and puts can only observe states where the RocksDB content
+            // matches the materialized view. The RocksDB lease is acquired strictly inside
             // kvLock, keeping the lock order kvLock -> lease on every path.
             inWriteLock(kvLock, this::doScheduledFlush);
         } catch (StorageBackpressureException e) {
@@ -1230,7 +1357,7 @@ public final class KvTablet {
             // the high watermark can advance. Runs outside kvLock because the listener acquires
             // the replica's leaderIsrUpdateLock while the write path acquires
             // leaderIsrUpdateLock -> kvLock; invoking it under kvLock would invert that order.
-            if (flushedLogOffset > flushedOffsetBefore) {
+            if (getFlushedLogOffset() > flushedOffsetBefore) {
                 notifyFlushComplete();
             }
         }
@@ -1242,12 +1369,10 @@ public final class KvTablet {
         if (preparedFlush == null) {
             return;
         }
-        if (!preparedFlush.isEmpty()) {
-            writePreparedFlush(preparedFlush);
+        if (preparedFlush.isEmpty()) {
+            completeEmptyFlush(preparedFlush);
         } else {
-            // The empty flush already advanced flushedLogOffset in prepare; completing it here
-            // only resets the retry backoff.
-            completeFlushedSegment(preparedFlush);
+            writePreparedFlush(preparedFlush);
         }
         finishScheduledFlush();
     }
@@ -1271,7 +1396,7 @@ public final class KvTablet {
             return null;
         }
         long targetOffset = requestedFlushOffset;
-        if (targetOffset <= flushedLogOffset) {
+        if (targetOffset <= getFlushedLogOffset()) {
             transitionFlushState(FlushState.RUNNING, FlushState.IDLE);
             return null;
         }
@@ -1288,9 +1413,6 @@ public final class KvTablet {
             kvFlushScheduler.retryLater(this);
             return null;
         }
-        if (preparedFlush.isEmpty()) {
-            flushedLogOffset = targetOffset;
-        }
         return preparedFlush;
     }
 
@@ -1298,15 +1420,16 @@ public final class KvTablet {
      * Writes the prepared entries to RocksDB in complete WAL batch groups targeting {@code
      * TARGET_ENTRIES_PER_NATIVE_WRITE} entries / {@code writeBatchSize} bytes. Budgets are checked
      * after each complete WAL batch. Each segment forms exactly one atomic native write (the writer
-     * has implicit flushes disabled) and is completed immediately after it lands, so {@code
-     * flushedLogOffset}/{@code rowCount} stay consistent with the RocksDB content even if a later
-     * segment is rejected by the no-slowdown gate.
+     * has implicit flushes disabled) and is completed immediately after it lands, so a rejected
+     * suffix can be retried without replaying completed segments.
      */
     @GuardedBy("kvLock")
     private void writePreparedFlush(PreparedFlush preparedFlush) throws Exception {
         List<PreparedFlush> segments =
                 preparedFlush.split(writeBatchSize, TARGET_ENTRIES_PER_NATIVE_WRITE);
+        Throwable flushFailure = null;
         int nextSegment = 0;
+        long rowCount = materializedRowCount();
         try (ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
                 KvBatchWriter kvBatchWriter = createNoSlowdownKvBatchWriter()) {
             while (nextSegment < segments.size()) {
@@ -1341,10 +1464,16 @@ public final class KvTablet {
                     beforeNativeWrite.run();
                 }
                 kvBatchWriter.flush();
-                completeFlushedSegment(segment);
+                int delta = kvPreWriteBuffer.completeFlush(segment);
+                if (rowCount != ROW_COUNT_DISABLED) {
+                    rowCount += delta;
+                }
+                rocksDBKv.recordWriteSucceeded();
+                resetFlushRetryBackoff();
                 nextSegment++;
             }
         } catch (Throwable t) {
+            flushFailure = t;
             // Segments before nextSegment are already in RocksDB and stay completed; roll only
             // the not-yet-written rest back to ACTIVE so the retry re-prepares exactly the
             // remaining range.
@@ -1352,25 +1481,28 @@ public final class KvTablet {
                 kvPreWriteBuffer.abortFlush(segments.get(i));
             }
             throw t;
+        } finally {
+            // Even a rejected run may have completed a prefix. Open only one native read point.
+            if (nextSegment > 0) {
+                try {
+                    installMaterializedView(
+                            segments.get(nextSegment - 1).exclusiveUpToLogSequenceNumber(),
+                            rowCount);
+                } catch (Throwable viewFailure) {
+                    if (flushFailure != null) {
+                        viewFailure.addSuppressed(flushFailure);
+                    }
+                    throw viewFailure;
+                }
+            }
         }
     }
 
-    /**
-     * Publishes one flushed segment: removes its entries from the pre-write buffer and advances
-     * {@code flushedLogOffset}/{@code rowCount} to cover exactly the data now in RocksDB.
-     */
     @GuardedBy("kvLock")
-    private void completeFlushedSegment(PreparedFlush segment) {
-        int rowCountDiff = kvPreWriteBuffer.completeFlush(segment);
-        if (segment.exclusiveUpToLogSequenceNumber() > flushedLogOffset) {
-            flushedLogOffset = segment.exclusiveUpToLogSequenceNumber();
-        }
-        if (rowCount != ROW_COUNT_DISABLED) {
-            rowCount += rowCountDiff;
-        }
-        if (!segment.isEmpty()) {
-            rocksDBKv.recordWriteSucceeded();
-        }
+    private void completeEmptyFlush(PreparedFlush preparedFlush) throws IOException {
+        kvPreWriteBuffer.completeFlush(preparedFlush);
+        installMaterializedView(
+                preparedFlush.exclusiveUpToLogSequenceNumber(), materializedRowCount());
         resetFlushRetryBackoff();
     }
 
@@ -1380,7 +1512,7 @@ public final class KvTablet {
             // close() already forced the state machine to its terminal IDLE state.
             return;
         }
-        if (requestedFlushOffset > flushedLogOffset) {
+        if (requestedFlushOffset > getFlushedLogOffset()) {
             // More flush work arrived while this run was flushing: requeue a fresh run instead
             // of extending this one, so the completed target is published first via
             // notifyFlushComplete.
@@ -1389,18 +1521,6 @@ public final class KvTablet {
         } else {
             transitionFlushState(FlushState.RUNNING, FlushState.IDLE);
         }
-    }
-
-    @VisibleForTesting
-    void completeScheduledFlush(PreparedFlush preparedFlush) {
-        inWriteLock(
-                kvLock,
-                () -> {
-                    if (!isClosed) {
-                        completeFlushedSegment(preparedFlush);
-                    }
-                    finishScheduledFlush();
-                });
     }
 
     @VisibleForTesting
@@ -1426,7 +1546,7 @@ public final class KvTablet {
      *
      * <p>Retries are unbounded: a storage-blocked flush keeps retrying (at most every {@link
      * #MAX_FLUSH_RETRY_DELAY_MS}) until it makes progress or the tablet is closed, since giving up
-     * would permanently stall {@code flushedLogOffset} and thus the high watermark. Only the delay
+     * would permanently stall the materialized offset and thus the high watermark. Only the delay
      * saturates; the shift is capped at {@link #MAX_FLUSH_RETRY_BACKOFF_SHIFT} so the shifted value
      * stays bounded and cannot overflow.
      */
@@ -1508,32 +1628,38 @@ public final class KvTablet {
         return runnable -> inWriteLock(kvLock, runnable::run);
     }
 
-    /** Reads final physical keys as supplied; this layer does not transform namespaces. */
+    /** The caller must release the returned snapshot after its last native read. */
+    KvReadableSnapshot retainCommittedSnapshot() {
+        KvReadableSnapshot view;
+        do {
+            view = committedReadPoint();
+        } while (!view.tryRetain());
+
+        if (isClosed) {
+            view.release();
+            throw new NotLeaderOrFollowerException("No active KV leader for " + tableBucket);
+        }
+        return view;
+    }
+
+    private <T> T withCommittedView(
+            FunctionWithException<RocksDBKv.ReadView, T, IOException> action) throws IOException {
+        KvReadableSnapshot snapshot = retainCommittedSnapshot();
+        try {
+            return action.apply(snapshot.view());
+        } finally {
+            snapshot.release();
+        }
+    }
+
+    /** Reads all keys at one committed offset. */
     public List<ByteArraySlice> multiGet(List<byte[]> keys) throws IOException {
-        List<byte[]> values;
-        if (keys.size() < MIN_KEYS_FOR_SNAPSHOT_LOOKUP) {
-            values =
-                    inReadLock(
-                            kvLock,
-                            () -> {
-                                if (isClosed) {
-                                    throw new IOException("KV tablet is closing: " + tableBucket);
-                                }
-                                return rocksDBKv.multiGet(keys);
-                            });
-        } else {
-            try (RocksDBKv.MultiGetLookup lookup =
-                    inReadLock(
-                            kvLock,
-                            () -> {
-                                if (isClosed) {
-                                    throw new IOException("KV tablet is closing: " + tableBucket);
-                                }
-                                return rocksDBKv.openMultiGet();
-                            })) {
-                values = lookup.read(keys);
+        if (keyLayout == KvKeyLayout.NAMESPACED) {
+            for (byte[] key : keys) {
+                keyLayout.validateDataKey(key);
             }
         }
+        List<byte[]> values = withCommittedView(view -> view.multiGet(keys));
         return toValueBodySlices(keys, values, visibilityFilter);
     }
 
@@ -1543,8 +1669,8 @@ public final class KvTablet {
      * flush).
      *
      * <p>Only for internal server-side reads that must observe their own just-written data, e.g.
-     * the re-lookup of lookup-with-insert-if-not-exists. External lookups must keep using {@link
-     * #multiGet} so that clients only observe flushed data.
+     * the re-lookup of lookup-with-insert-if-not-exists. External point lookups read the committed
+     * snapshot.
      */
     public List<ByteArraySlice> multiGetFromBufferOrKv(List<byte[]> keys) throws IOException {
         checkState(
@@ -1586,45 +1712,42 @@ public final class KvTablet {
                 });
     }
 
-    /** Scans the supplied final physical prefix without interpreting its namespace. */
+    /** Returns all committed matches for the prefix. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey) throws IOException {
         return prefixLookup(prefixKey, 0);
     }
 
-    /** Returns the prefix matches subject to the candidate limit. */
+    /** Returns committed prefix matches, failing if the candidate limit is exceeded. */
     public List<ByteArraySlice> prefixLookup(byte[] prefixKey, int maxCandidates)
             throws IOException {
-        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(prefixKey)) {
-            KvValueReader reader = valueReaderFactory.get();
-            List<ByteArraySlice> results = new ArrayList<>();
-            lookup.forEach(
-                    maxCandidates,
-                    (key, value) -> results.add(reader.readValueBody(key, value)),
-                    visibilityFilter);
-            return results;
+        if (keyLayout == KvKeyLayout.NAMESPACED) {
+            keyLayout.validateDataKey(prefixKey);
         }
+        return withCommittedView(
+                view -> {
+                    KvValueReader reader = valueReaderFactory.get();
+                    List<ByteArraySlice> results = new ArrayList<>();
+                    view.forEachPrefix(
+                            prefixKey,
+                            maxCandidates,
+                            visibilityFilter,
+                            (key, value) -> results.add(reader.readValueBody(key, value)));
+                    return results;
+                });
     }
 
+    /** Returns up to the requested number of visible rows from one committed snapshot. */
     public List<ByteArraySlice> limitScan(int limit) throws IOException {
-        try (RocksDBKv.PrefixLookup lookup = openPrefixLookup(keyLayout.dataPrefix())) {
-            KvValueReader reader = valueReaderFactory.get();
-            List<ByteArraySlice> results = new ArrayList<>();
-            lookup.forEachUpTo(
-                    limit,
-                    (key, value) -> results.add(reader.readValueBody(key, value)),
-                    visibilityFilter);
-            return results;
-        }
-    }
-
-    private RocksDBKv.PrefixLookup openPrefixLookup(byte[] prefixKey) throws IOException {
-        return inReadLock(
-                kvLock,
-                () -> {
-                    if (isClosed) {
-                        throw new IOException("KV tablet is closing: " + tableBucket);
-                    }
-                    return rocksDBKv.openPrefixLookup(prefixKey);
+        return withCommittedView(
+                view -> {
+                    KvValueReader reader = valueReaderFactory.get();
+                    List<ByteArraySlice> results = new ArrayList<>();
+                    view.forEachPrefixUpTo(
+                            keyLayout.dataPrefix(),
+                            limit,
+                            visibilityFilter,
+                            (key, value) -> results.add(reader.readValueBody(key, value)));
+                    return results;
                 });
     }
 
@@ -1645,85 +1768,42 @@ public final class KvTablet {
     }
 
     /**
-     * Opens a new full-scan session under the {@code kvLock} read lock. Returns an empty-bucket
-     * result (context = {@code null}, all RocksDB resources released internally) when the bucket
-     * has no rows. The returned {@link ScannerContext} is unregistered; the caller owns
-     * registration and close.
+     * Opens a cursor on the committed snapshot. The caller holds the replica leadership read lock
+     * through registration. An empty scan returns the same offset without retaining a session.
      *
      * @param limit row-count cap across all batches ({@code ≤ 0} means unlimited)
-     * @throws IOException if RocksDB is shutting down
      */
     public OpenScanResult openScan(String scannerId, long limit, long initialAccessTimeMs)
             throws IOException {
-        return inReadLock(
-                kvLock,
-                () -> {
-                    rocksDBKv.checkIfRocksDBClosed();
-                    ResourceGuard.Lease lease = rocksDBKv.getResourceGuard().acquireResource();
-                    Snapshot snapshot = null;
-                    ReadOptions readOptions = null;
-                    Slice upperBound = null;
-                    RocksIterator iterator = null;
-                    boolean success = false;
-                    try {
-                        snapshot = rocksDBKv.getDb().getSnapshot();
-                        // Capture under kvLock so the offset matches the data visible through
-                        // the snapshot.
-                        long capturedLogOffset = flushedLogOffset;
-                        readOptions = new ReadOptions().setSnapshot(snapshot);
-                        byte[] exclusiveUpperBound = keyLayout.dataUpperBound();
-                        if (exclusiveUpperBound != null) {
-                            upperBound = new Slice(exclusiveUpperBound);
-                            readOptions.setTotalOrderSeek(true).setIterateUpperBound(upperBound);
-                        }
-                        iterator =
-                                rocksDBKv
-                                        .getDb()
-                                        .newIterator(
-                                                rocksDBKv.getDefaultColumnFamilyHandle(),
-                                                readOptions);
-                        iterator.seekToFirst();
-                        if (!iterator.isValid()) {
-                            return new OpenScanResult(null, capturedLogOffset);
-                        }
-                        ScannerContext context =
-                                new ScannerContext(
-                                        scannerId,
-                                        tableBucket,
-                                        rocksDBKv,
-                                        iterator,
-                                        readOptions,
-                                        snapshot,
-                                        lease,
-                                        limit,
-                                        capturedLogOffset,
-                                        initialAccessTimeMs,
-                                        valueReaderFactory.get(),
-                                        upperBound,
-                                        visibilityFilter);
-                        if (!context.isValid()) {
-                            context.checkIteratorStatus();
-                            return new OpenScanResult(null, capturedLogOffset);
-                        }
-                        success = true;
-                        return new OpenScanResult(context, capturedLogOffset);
-                    } finally {
-                        if (!success) {
-                            IOUtils.closeQuietly(iterator);
-                            IOUtils.closeQuietly(readOptions);
-                            IOUtils.closeQuietly(upperBound);
-                            if (snapshot != null) {
-                                try {
-                                    rocksDBKv.getDb().releaseSnapshot(snapshot);
-                                } catch (Throwable t) {
-                                    LOG.warn("Error releasing RocksDB snapshot.", t);
-                                }
-                                IOUtils.closeQuietly(snapshot);
-                            }
-                            IOUtils.closeQuietly(lease);
-                        }
-                    }
-                });
+        KvReadableSnapshot snapshot = retainCommittedSnapshot();
+        RocksDBKv.ScanCursor cursor = null;
+        boolean success = false;
+        try {
+            cursor = snapshot.view().openScanCursor(keyLayout.dataUpperBound());
+            ScannerContext context =
+                    new ScannerContext(
+                            scannerId,
+                            tableBucket,
+                            cursor,
+                            snapshot::release,
+                            limit,
+                            snapshot.offset(),
+                            initialAccessTimeMs,
+                            valueReaderFactory.get(),
+                            visibilityFilter);
+            if (!context.isValid()) {
+                context.checkIteratorStatus();
+                return new OpenScanResult(null, snapshot.offset());
+            }
+            OpenScanResult result = new OpenScanResult(context, snapshot.offset());
+            success = true;
+            return result;
+        } finally {
+            if (!success) {
+                IOUtils.closeQuietly(cursor);
+                snapshot.release();
+            }
+        }
     }
 
     public KvBatchWriter createKvBatchWriter() {
@@ -1772,6 +1852,7 @@ public final class KvTablet {
                     if (rocksDBKv != null) {
                         // Close outside kvLock so active reads and async flushes can release
                         // leases.
+                        replaceBothViews(null);
                         rocksDBKv.close(closeMode);
                     }
                 } finally {
@@ -1859,8 +1940,7 @@ public final class KvTablet {
      * Flush scheduling state for one KV tablet.
      *
      * <p>This state tracks scheduler ownership and retry backoff. Whether more data needs to be
-     * flushed is determined separately by {@code requestedFlushOffset} and {@code
-     * flushedLogOffset}.
+     * flushed is determined separately by {@code requestedFlushOffset} and the materialized offset.
      *
      * <pre>
      * Normal scheduling:

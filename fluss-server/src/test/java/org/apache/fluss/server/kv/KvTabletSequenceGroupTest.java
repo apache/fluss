@@ -262,12 +262,14 @@ class KvTabletSequenceGroupTest {
                 paid,
                 shipped);
         flushAndWait(kvTablet, Long.MAX_VALUE);
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
         assertThat(kvTablet.multiGet(Collections.singletonList(key)).get(0).toByteArray())
                 .containsExactly(
                         ValueEncoder.encodeValue(DEFAULT_SCHEMA_ID, compactedRow(type, shipped)));
         kvTablet.putAsLeader(
                 batches.ofRecords(records.ofRecord(key, new Object[] {1, 5, 101, 5, 203})), null);
         flushAndWait(kvTablet, Long.MAX_VALUE);
+        kvTablet.maybeAdvanceHighWatermark(logTablet.getLocalEndOffsetMetadata());
         assertThat(kvTablet.multiGet(Collections.singletonList(key)).get(0).toByteArray())
                 .containsExactly(
                         ValueEncoder.encodeValue(
@@ -405,7 +407,7 @@ class KvTabletSequenceGroupTest {
 
     private long flushAndReadTimestamp(byte[] key) throws Exception {
         flushAndWait(kvTablet, Long.MAX_VALUE);
-        byte[] value = kvTablet.getRocksDBKv().multiGet(Collections.singletonList(key)).get(0);
+        byte[] value = kvTablet.getRocksDBKv().get(key);
         return KvValueLayout.TAGGED.readValueTag(MemorySegment.wrap(value));
     }
 

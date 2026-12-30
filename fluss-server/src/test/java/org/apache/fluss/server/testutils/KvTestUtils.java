@@ -51,8 +51,10 @@ import io.github.fluss_contrib.rocksdb.RocksIterator;
 
 import javax.annotation.Nullable;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Set;
@@ -64,6 +66,21 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 /** Test utils related to Kv. */
 public class KvTestUtils {
+
+    /** Reads raw values from a fresh snapshot, without tablet decoding. */
+    public static List<byte[]> readRawValues(RocksDBKv kv, List<byte[]> keys) throws IOException {
+        try (RocksDBKv.ReadView view = kv.openReadView()) {
+            return view.multiGet(keys);
+        }
+    }
+
+    /** Collects matching values from the supplied snapshot. */
+    public static List<byte[]> readPrefix(RocksDBKv.ReadView view, byte[] prefix, int maxCandidates)
+            throws IOException {
+        List<byte[]> values = new ArrayList<>();
+        view.forEachPrefix(prefix, maxCandidates, null, (key, value) -> values.add(value));
+        return values;
+    }
 
     /** Registers an internal table without using the public create-table RPC. */
     public static long registerInternalTable(
