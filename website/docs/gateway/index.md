@@ -130,9 +130,9 @@ In `user` mode, each Gateway instance caches one connection per logical cluster
 and verified Fluss user. Callers mapped to the same user share its permissions
 and connection. Cached connections and pending dials count toward `connection.max`
 (default 128 per cluster). The Gateway checks for idle connections every
-30 seconds and when a new user needs a slot in a full cache. A connection
-is eligible for removal when no request holds it and its last acquisition
-was at least `connection.idle-timeout` ago (default 10 minutes). Removed
+30 seconds and removes those last acquired at least `connection.idle-timeout`
+ago (default 10 minutes). When a new user needs a slot in a full cache, the
+Gateway can evict the least recently used idle connection sooner. Removed
 connections drain in the background. If no slot is available, the new user
 receives HTTP 429.
 

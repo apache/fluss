@@ -303,7 +303,7 @@ impl<K: Connector> ConnectionCache<K> {
             return Ok(entry.clone());
         }
         if state.entries.len() >= self.max_entries {
-            self.retire_idle(&mut state);
+            self.evict_lru(&mut state);
             if state.entries.len() >= self.max_entries {
                 return Err(GatewayError::resource_exhausted(
                     "cluster connection limit reached",
@@ -333,6 +333,32 @@ impl<K: Connector> ConnectionCache<K> {
             ));
         }
         Ok(ConnectionKey::User(user.clone()))
+    }
+
+    fn evict_lru(&self, state: &mut CacheState<K::Conn>) {
+        let can_retire = state.retired.len() < self.max_entries;
+        let victim = state
+            .entries
+            .iter_mut()
+            .filter_map(|(key, entry)| {
+                let entry = Arc::get_mut(entry)?; // Skip pending dials and waiters.
+                let last_access = match entry.connection.get() {
+                    // Abandoned dials (None) sort before live connections.
+                    None => None,
+                    Some(conn) if can_retire && Arc::strong_count(conn) == 1 => {
+                        Some(entry.last_access_ms.load(Ordering::Relaxed))
+                    }
+                    Some(_) => return None,
+                };
+                Some((key, last_access))
+            })
+            .min_by_key(|(_, last_access)| *last_access)
+            .map(|(key, _)| key.clone());
+        if let Some(entry) = victim.and_then(|key| state.entries.remove(&key))
+            && let Some(connection) = entry.connection.get()
+        {
+            state.retired.push(connection.clone());
+        }
     }
 
     fn retire_idle(&self, state: &mut CacheState<K::Conn>) {
@@ -563,6 +589,40 @@ mod tests {
         assert_eq!(dialer.dialed().len(), 8);
         assert_eq!(dialer.max_active_dials(), 1);
         assert_eq!(cache.live_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_cache_evicts_the_least_recently_used_idle_connection() {
+        let dialer = Dialer::connecting();
+        let mut config = user_config();
+        config.connection_max = 2;
+        let cache = cache(&dialer, config);
+
+        for user in ["alice", "bob", "alice", "carol", "alice", "bob"] {
+            cache.connection(&caller(user)).await.unwrap();
+            tokio::time::advance(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            dialer.dialed(),
+            ["alice", "bob", "carol", "bob"].map(|user| ConnectionKey::User(user.into()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn full_cache_reclaims_an_abandoned_dial_before_an_idle_connection() {
+        let dialer = Dialer::connecting();
+        let mut config = user_config();
+        config.connection_max = 2;
+        let cache = cache(&dialer, config);
+
+        cache.connection(&caller("alice")).await.unwrap();
+        tokio::time::advance(Duration::from_millis(1)).await;
+        dialer.set(Outcome::Fail(FlussError::NetworkException));
+        assert!(cache.connection(&caller("bob")).await.is_err());
+
+        dialer.set(Outcome::Connect);
+        cache.connection(&caller("carol")).await.unwrap();
+        assert_eq!(cache.live_count(), 2);
     }
 
     #[tokio::test(start_paused = true)]
