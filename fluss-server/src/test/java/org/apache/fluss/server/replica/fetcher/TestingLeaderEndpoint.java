@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.apache.fluss.server.utils.ServerRpcMessageUtils.getFetchLogData;
 import static org.apache.fluss.utils.function.ThrowingRunnable.unchecked;
@@ -68,6 +69,9 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
 
     private volatile long delayMs;
 
+    private final AtomicInteger localLogStartOffsetRequests = new AtomicInteger();
+    private final AtomicInteger leaderEndOffsetSnapshotRequests = new AtomicInteger();
+
     /** All ByteBufs allocated for delayed fetch responses, for leak detection in tests. */
     private final java.util.concurrent.CopyOnWriteArrayList<ByteBuf> allocatedByteBufs =
             new java.util.concurrent.CopyOnWriteArrayList<>();
@@ -84,6 +88,16 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
                 (int) conf.get(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME).toMillis();
     }
 
+    /** Returns how many times the leader's local log start offset was requested. */
+    public int localLogStartOffsetRequests() {
+        return localLogStartOffsetRequests.get();
+    }
+
+    /** Returns how many times the leader end offset snapshot was requested. */
+    public int leaderEndOffsetSnapshotRequests() {
+        return leaderEndOffsetSnapshotRequests.get();
+    }
+
     @Override
     public int leaderServerId() {
         return localNode.id();
@@ -97,12 +111,14 @@ public class TestingLeaderEndpoint implements LeaderEndpoint {
 
     @Override
     public CompletableFuture<Long> fetchLocalLogStartOffset(TableBucket tableBucket) {
+        localLogStartOffsetRequests.incrementAndGet();
         Replica replica = replicaManager.getReplicaOrException(tableBucket);
         return CompletableFuture.completedFuture(replica.getLocalLogStartOffset());
     }
 
     @Override
     public CompletableFuture<Long> fetchLeaderEndOffsetSnapshot(TableBucket tableBucket) {
+        leaderEndOffsetSnapshotRequests.incrementAndGet();
         Replica replica = replicaManager.getReplicaOrException(tableBucket);
         return CompletableFuture.completedFuture(replica.getLeaderEndOffsetSnapshot());
     }

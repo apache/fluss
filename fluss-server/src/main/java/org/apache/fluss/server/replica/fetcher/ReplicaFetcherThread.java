@@ -28,11 +28,14 @@ import org.apache.fluss.exception.StorageException;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
+import org.apache.fluss.record.LogRecordBatch;
+import org.apache.fluss.record.LogRecords;
 import org.apache.fluss.record.MemoryLogRecords;
 import org.apache.fluss.remote.RemoteLogFetchInfo;
 import org.apache.fluss.remote.RemoteLogSegment;
 import org.apache.fluss.rpc.entity.FetchLogResultForBucket;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogAppendInfo;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.remote.RemoteLogManager;
@@ -61,8 +64,10 @@ import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
@@ -81,6 +86,12 @@ import static org.apache.fluss.utils.concurrent.LockUtils.inLock;
 /** Replica fetcher thread to fetch data from leader. */
 final class ReplicaFetcherThread extends ShutdownableThread {
     private static final Logger LOG = LoggerFactory.getLogger(ReplicaFetcherThread.class);
+
+    // Divergence is usually a few batches below the log end; the window doubles from here.
+    private static final long INITIAL_DIVERGENCE_SEARCH_OFFSETS = 1024L;
+
+    // The search blocks every bucket of this fetcher, so it gives up after this many fetches.
+    private static final int MAX_DIVERGENCE_SEARCH_FETCHES = 64;
 
     private final ReplicaManager replicaManager;
     private final LeaderEndpoint leader;
@@ -102,6 +113,13 @@ final class ReplicaFetcherThread extends ShutdownableThread {
     @GuardedBy("bucketStatusMapLock")
     private final FairBucketStatusMap<BucketFetchStatus> fairBucketStatusMap =
             new FairBucketStatusMap<>();
+
+    // Each recovery step runs at most once per leader; cleared when the bucket leaves this fetcher.
+    @GuardedBy("bucketStatusMapLock")
+    private final Set<TableBucket> snapshotTruncatedBuckets = new HashSet<>();
+
+    @GuardedBy("bucketStatusMapLock")
+    private final Set<TableBucket> divergenceSearchedBuckets = new HashSet<>();
 
     private final Lock bucketStatusMapLock = new ReentrantLock();
     private final Condition bucketStatusMapCondition = bucketStatusMapLock.newCondition();
@@ -173,6 +191,8 @@ final class ReplicaFetcherThread extends ShutdownableThread {
         bucketStatusMapLock.lockInterruptibly();
         try {
             tableBuckets.forEach(fairBucketStatusMap::remove);
+            snapshotTruncatedBuckets.removeAll(tableBuckets);
+            divergenceSearchedBuckets.removeAll(tableBuckets);
         } finally {
             bucketStatusMapLock.unlock();
         }
@@ -383,13 +403,13 @@ final class ReplicaFetcherThread extends ShutdownableThread {
                 // TODO this part of logic need to be removed after we introduce leader epoch cache.
                 // Trace by https://github.com/apache/fluss/issues/673
                 LOG.error(
-                        "Founding recoverable error while processing data for bucket {} at offset {}, try to "
-                                + "truncate to LeaderEndOffsetSnapshot",
+                        "Found recoverable error while processing data for bucket {} at offset {}, try to "
+                                + "truncate the diverged log",
                         tableBucket,
                         currentFetchStatus.fetchOffset(),
                         e);
                 try {
-                    truncateToLeaderEndOffsetSnapshot(tableBucket, currentFetchStatus.tablePath());
+                    recoverFromSequenceError(tableBucket, currentFetchStatus.tablePath());
                 } catch (Exception ex) {
                     LOG.error(
                             "Error while truncating bucket {} at offset {}",
@@ -409,39 +429,80 @@ final class ReplicaFetcherThread extends ShutdownableThread {
         }
     }
 
-    private void truncateToLeaderEndOffsetSnapshot(TableBucket tableBucket, TablePath tablePath)
+    private void recoverFromSequenceError(TableBucket tableBucket, TablePath tablePath)
             throws Exception {
         long leaderLocalEndOffsetWhileBecomeLeader =
-                leader.fetchLeaderEndOffsetSnapshot(tableBucket).get();
-        long localLogEndOffset =
-                replicaManager.getReplicaOrException(tableBucket).getLocalLogEndOffset();
-        long nextFetchOffset;
+                leader.fetchLeaderEndOffsetSnapshot(tableBucket)
+                        .get(timeoutSeconds, TimeUnit.SECONDS);
+        Replica replica = replicaManager.getReplicaOrException(tableBucket);
+        long localLogEndOffset = replica.getLocalLogEndOffset();
+        long nextFetchOffset = localLogEndOffset;
+        DelayedItem delay = null;
         if (leaderLocalEndOffsetWhileBecomeLeader != 0L
-                && leaderLocalEndOffsetWhileBecomeLeader < localLogEndOffset) {
+                && leaderLocalEndOffsetWhileBecomeLeader < localLogEndOffset
+                && snapshotTruncatedBuckets.add(tableBucket)) {
             // truncate to leaderEndOffsetSnapshot to reset follower's WriterState and fetch offset.
             truncate(tableBucket, leaderLocalEndOffsetWhileBecomeLeader);
             nextFetchOffset = leaderLocalEndOffsetWhileBecomeLeader;
-        } else {
-            // The logs diverge below the snapshot, so truncating to it would change nothing and
-            // the same batch would fail forever. Copy the leader's local log again instead.
-            long leaderStartOffset =
-                    leader.fetchLocalLogStartOffset(tableBucket)
-                            .get(timeoutSeconds, TimeUnit.SECONDS);
-            LOG.warn(
-                    "Leader end offset snapshot {} of bucket {} is not below the follower's log end "
-                            + "offset {}, truncating fully and fetching again from the leader's "
-                            + "start offset {}",
-                    leaderLocalEndOffsetWhileBecomeLeader,
+        } else if (!divergenceSearchedBuckets.add(tableBucket)) {
+            LOG.error(
+                    "Bucket {} still fails at offset {} after a divergence search against leader "
+                            + "{}, retrying after {} ms",
                     tableBucket,
                     localLogEndOffset,
-                    leaderStartOffset);
-            truncateFullyAndStartAt(tableBucket, leaderStartOffset);
-            nextFetchOffset = leaderStartOffset;
+                    leader.leaderServerId(),
+                    fetchBackOffMs);
+            delay = new DelayedItem(fetchBackOffMs);
+        } else {
+            // Truncate only from where the logs differ: the follower may still be in the ISR and be
+            // elected with whatever it keeps.
+            OptionalLong divergenceOffset =
+                    new DivergenceSearch(replica, tablePath).find(localLogEndOffset);
+            if (divergenceOffset.isPresent()) {
+                LOG.warn(
+                        "Log of bucket {} diverges from leader {} at offset {}, truncating to it",
+                        tableBucket,
+                        leader.leaderServerId(),
+                        divergenceOffset.getAsLong());
+                truncate(tableBucket, divergenceOffset.getAsLong());
+                nextFetchOffset = divergenceOffset.getAsLong();
+            } else {
+                LOG.error(
+                        "Bucket {} fails at offset {} and no divergence from leader {} was found, "
+                                + "retrying after {} ms",
+                        tableBucket,
+                        localLogEndOffset,
+                        leader.leaderServerId(),
+                        fetchBackOffMs);
+                delay = new DelayedItem(fetchBackOffMs);
+            }
         }
 
         BucketFetchStatus bucketFetchStatus =
-                new BucketFetchStatus(tableBucket.getTableId(), tablePath, nextFetchOffset, null);
+                new BucketFetchStatus(tableBucket.getTableId(), tablePath, nextFetchOffset, delay);
         fairBucketStatusMap.updateAndMoveToEnd(tableBucket, bucketFetchStatus);
+    }
+
+    /** Fetches the leader's batches from the given offset, or returns null if none can be sent. */
+    @Nullable
+    private FetchData fetchFromLeader(TableBucket tableBucket, TablePath tablePath, long offset)
+            throws Exception {
+        Optional<FetchLogContext> fetchLogContext =
+                leader.buildFetchLogContext(
+                        Collections.singletonMap(
+                                tableBucket,
+                                new BucketFetchStatus(
+                                        tableBucket.getTableId(), tablePath, offset, null)));
+        if (!fetchLogContext.isPresent()) {
+            return null;
+        }
+        CompletableFuture<FetchData> fetchFuture = leader.fetchLog(fetchLogContext.get());
+        try {
+            return fetchFuture.get(timeoutSeconds, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            fetchFuture.thenAccept(ReplicaFetcherThread::releaseFetchDataBuffer);
+            throw e;
+        }
     }
 
     private boolean handleOutOfRangeError(TableBucket tableBucket, BucketFetchStatus fetchStatus) {
@@ -743,5 +804,113 @@ final class ReplicaFetcherThread extends ShutdownableThread {
         initiateShutdown();
         inLock(bucketStatusMapLock, bucketStatusMapCondition::signalAll);
         awaitShutdown();
+    }
+
+    /**
+     * Finds where the follower's log diverges from the leader's. Batches match when their offsets
+     * and checksums are equal; the checksum covers the writer id, batch sequence and records.
+     */
+    private final class DivergenceSearch {
+        private final Replica replica;
+        private final TablePath tablePath;
+        private int fetchesLeft = MAX_DIVERGENCE_SEARCH_FETCHES;
+
+        private DivergenceSearch(Replica replica, TablePath tablePath) {
+            this.replica = replica;
+            this.tablePath = tablePath;
+        }
+
+        /**
+         * Returns the base offset of the follower's first batch that differs from the leader's,
+         * searching back from the log end in growing windows.
+         */
+        private OptionalLong find(long logEndOffset) throws Exception {
+            long localLogStartOffset = replica.getLocalLogStartOffset();
+            long firstComparableOffset =
+                    Math.max(
+                            localLogStartOffset,
+                            leader.fetchLocalLogStartOffset(replica.getTableBucket())
+                                    .get(timeoutSeconds, TimeUnit.SECONDS));
+            if (firstComparableOffset >= logEndOffset) {
+                return OptionalLong.empty();
+            }
+
+            long window = INITIAL_DIVERGENCE_SEARCH_OFFSETS;
+            long startOffset;
+            OptionalLong mismatchOffset;
+            // The window doubles each pass, so startOffset reaches firstComparableOffset.
+            do {
+                startOffset = Math.max(firstComparableOffset, logEndOffset - window);
+                mismatchOffset = firstMismatch(startOffset, logEndOffset);
+                if (!mismatchOffset.isPresent() || mismatchOffset.getAsLong() > startOffset) {
+                    // No mismatch, or the batch holding startOffset matched, so the logs agree up
+                    // to the mismatch.
+                    return mismatchOffset;
+                }
+                window *= 2;
+            } while (startOffset > firstComparableOffset);
+
+            // Even the first comparable batch differs. Truncate there only if the follower has no
+            // batches below the leader's local log start.
+            return firstComparableOffset == localLogStartOffset
+                    ? mismatchOffset
+                    : OptionalLong.empty();
+        }
+
+        /**
+         * Returns the base offset of the first follower batch from {@code startOffset} up to {@code
+         * endOffset} that differs from the leader's. Returns empty if all match, or if the leader's
+         * batches can't be compared within the fetch limit.
+         */
+        private OptionalLong firstMismatch(long startOffset, long endOffset) throws Exception {
+            TableBucket tableBucket = replica.getTableBucket();
+            long offset = startOffset;
+            while (offset < endOffset && fetchesLeft-- > 0) {
+                FetchData fetchData = fetchFromLeader(tableBucket, tablePath, offset);
+                if (fetchData == null) {
+                    return OptionalLong.empty();
+                }
+                try {
+                    FetchLogResultForBucket result =
+                            fetchData.getFetchLogResultMap().get(tableBucket);
+                    if (result == null || result.failed() || result.fetchFromRemote()) {
+                        return OptionalLong.empty();
+                    }
+                    LogRecords leaderRecords = result.recordsOrEmpty();
+                    // Matching batches have equal sizes, so this many bytes covers the same range.
+                    Iterator<LogRecordBatch> followerBatches =
+                            replica.getLogTablet()
+                                    .read(
+                                            offset,
+                                            leaderRecords.sizeInBytes(),
+                                            FetchIsolation.LOG_END,
+                                            true)
+                                    .getRecords()
+                                    .batches()
+                                    .iterator();
+                    long nextOffset = offset;
+                    for (LogRecordBatch leaderBatch : leaderRecords.batches()) {
+                        if (nextOffset >= endOffset || !followerBatches.hasNext()) {
+                            break;
+                        }
+                        LogRecordBatch followerBatch = followerBatches.next();
+                        if (followerBatch.baseLogOffset() != leaderBatch.baseLogOffset()
+                                || followerBatch.lastLogOffset() != leaderBatch.lastLogOffset()
+                                || followerBatch.checksum() != leaderBatch.checksum()) {
+                            return OptionalLong.of(followerBatch.baseLogOffset());
+                        }
+                        nextOffset = followerBatch.nextLogOffset();
+                    }
+                    if (nextOffset == offset) {
+                        // The leader returned nothing to compare; fetching again would loop.
+                        return OptionalLong.empty();
+                    }
+                    offset = nextOffset;
+                } finally {
+                    releaseFetchDataBuffer(fetchData);
+                }
+            }
+            return OptionalLong.empty();
+        }
     }
 }

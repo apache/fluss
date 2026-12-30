@@ -21,6 +21,7 @@ import org.apache.fluss.cluster.ServerNode;
 import org.apache.fluss.cluster.ServerType;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
+import org.apache.fluss.config.MemorySize;
 import org.apache.fluss.fs.FsPath;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.IndexVisibility;
@@ -43,6 +44,7 @@ import org.apache.fluss.server.entity.NotifyLeaderAndIsrResultForBucket;
 import org.apache.fluss.server.kv.KvManager;
 import org.apache.fluss.server.kv.scan.ScannerManager;
 import org.apache.fluss.server.kv.snapshot.TestingCompletedKvSnapshotCommitter;
+import org.apache.fluss.server.log.FetchIsolation;
 import org.apache.fluss.server.log.LogManager;
 import org.apache.fluss.server.log.LogTablet;
 import org.apache.fluss.server.log.WriterStateEntry;
@@ -476,9 +478,11 @@ public class ReplicaFetcherThreadTest {
     }
 
     @Test
-    void testFollowerResyncsWhenLogsDivergeBelowLeaderEndOffsetSnapshot() throws Exception {
+    void testFollowerTruncatesToDivergenceBelowLeaderEndOffsetSnapshot() throws Exception {
         Replica leaderReplica = leaderRM.getReplicaOrException(tb);
         Replica followerReplica = followerRM.getReplicaOrException(tb);
+        // the leader stamps its own commit timestamps, so a batch copied from it gets a new one.
+        manualClock.advanceTime(Duration.ofMinutes(1));
 
         // 1. leader and follower share five batches of writer 100.
         CompletableFuture<List<ProduceLogResultForBucket>> future;
@@ -531,7 +535,10 @@ public class ReplicaFetcherThreadTest {
                 future::complete);
         assertThat(future.get()).containsOnly(new ProduceLogResultForBucket(tb, 60L, 70L));
 
-        // 5. the follower copies the leader's log again and drops the divergent batch.
+        // 5. the follower drops only the divergent batch and keeps the batches it shares.
+        long sharedBatchCommitTimestamp = firstBatchCommitTimestamp(followerReplica);
+        assertThat(sharedBatchCommitTimestamp)
+                .isNotEqualTo(firstBatchCommitTimestamp(leaderReplica));
         retry(
                 Duration.ofSeconds(20),
                 () -> {
@@ -546,6 +553,104 @@ public class ReplicaFetcherThreadTest {
                                             .map(WriterStateEntry::lastBatchSequence))
                             .hasValue(6);
                 });
+        assertThat(firstBatchCommitTimestamp(followerReplica))
+                .isEqualTo(sharedBatchCommitTimestamp);
+    }
+
+    @Test
+    void testFollowerTruncatesToSnapshotOnlyOncePerLeader() throws Exception {
+        // one batch per fetch, so other writers' batches land between truncation and failure.
+        Configuration conf = new Configuration();
+        conf.set(ConfigOptions.LOG_REPLICA_FETCH_WAIT_MAX_TIME, Duration.ofSeconds(5));
+        conf.set(ConfigOptions.LOG_REPLICA_FETCH_MAX_BYTES_FOR_BUCKET, MemorySize.parse("1b"));
+        followerFetcher =
+                new ReplicaFetcherThread(
+                        "test-fetcher-thread",
+                        followerRM,
+                        new TestingLeaderEndpoint(conf, leaderRM, follower),
+                        1000);
+        Replica leaderReplica = leaderRM.getReplicaOrException(tb);
+        Replica followerReplica = followerRM.getReplicaOrException(tb);
+
+        // 1. leader and follower share four batches of writer 100.
+        for (int i = 0; i < 4; i++) {
+            appendToLeader(genMemoryLogRecordsWithWriterId(DATA1, 100L, i, i * 10L));
+            followerReplica.appendRecordsToFollower(
+                    genMemoryLogRecordsWithWriterId(DATA1, 100L, i, i * 10L));
+        }
+
+        // 2. offsets 40 to 50 diverge below the snapshot, and the follower also kept a batch
+        // above it.
+        appendToLeader(genMemoryLogRecordsWithWriterId(DATA1, 100L, 4, 40L));
+        followerReplica.appendRecordsToFollower(
+                genMemoryLogRecordsWithWriterId(DATA1, 101L, 0, 40L));
+        leaderReplica.updateLeaderEndOffsetSnapshot();
+        followerReplica.appendRecordsToFollower(
+                genMemoryLogRecordsWithWriterId(DATA1, 102L, 0, 50L));
+
+        // 3. writer 200 adds two batches before the next batch of writer 100.
+        appendToLeader(genMemoryLogRecordsWithWriterId(DATA1, 200L, 0, 50L));
+        appendToLeader(genMemoryLogRecordsWithWriterId(DATA1, 200L, 1, 60L));
+        appendToLeader(genMemoryLogRecordsWithWriterId(DATA1, 100L, 5, 70L));
+
+        followerFetcher.addBuckets(
+                Collections.singletonMap(
+                        tb,
+                        new InitialFetchStatus(
+                                DATA1_TABLE_ID, DATA1_TABLE_PATH, leader.id(), 60L)));
+        followerFetcher.start();
+
+        // 4. after one truncation to the snapshot, the follower truncates to the divergence.
+        retry(
+                Duration.ofSeconds(20),
+                () -> {
+                    assertThat(followerReplica.getLocalLogEndOffset()).isEqualTo(80L);
+                    assertThat(followerReplica.getLogTablet().writerStateManager().activeWriters())
+                            .containsOnlyKeys(100L, 200L);
+                    assertThat(
+                                    followerReplica
+                                            .getLogTablet()
+                                            .writerStateManager()
+                                            .lastEntry(100L)
+                                            .map(WriterStateEntry::lastBatchSequence))
+                            .hasValue(5);
+                });
+    }
+
+    @Test
+    void testFollowerBacksOffWhenLeaderLogHasSequenceGap() throws Exception {
+        Replica leaderReplica = leaderRM.getReplicaOrException(tb);
+        Replica followerReplica = followerRM.getReplicaOrException(tb);
+
+        // 1. the leader's log jumps from seq 0 to seq 2 of writer 100, as after a writer expired
+        // on the leader only.
+        CompletableFuture<List<ProduceLogResultForBucket>> future = new CompletableFuture<>();
+        leaderRM.appendRecordsToLog(
+                1000,
+                1,
+                Collections.singletonMap(tb, genMemoryLogRecordsWithWriterId(DATA1, 100L, 0, 0L)),
+                null,
+                future::complete);
+        assertThat(future.get()).containsOnly(new ProduceLogResultForBucket(tb, 0L, 10L));
+        leaderReplica.getLogTablet().writerStateManager().removeExpiredWriters(Long.MAX_VALUE);
+        leaderReplica.appendRecordsToFollower(genMemoryLogRecordsWithWriterId(DATA1, 100L, 2, 10L));
+        leaderReplica.updateLeaderEndOffsetSnapshot();
+
+        followerFetcher.addBuckets(
+                Collections.singletonMap(
+                        tb,
+                        new InitialFetchStatus(DATA1_TABLE_ID, DATA1_TABLE_PATH, leader.id(), 0L)));
+        followerFetcher.start();
+
+        // 2. no follower batch differs from the leader's, so the follower searches once and backs
+        // off without truncating.
+        retry(
+                Duration.ofSeconds(20),
+                () ->
+                        assertThat(leaderEndpoint.leaderEndOffsetSnapshotRequests())
+                                .isGreaterThanOrEqualTo(3));
+        assertThat(leaderEndpoint.localLogStartOffsetRequests()).isEqualTo(1);
+        assertThat(followerReplica.getLocalLogEndOffset()).isEqualTo(0L);
     }
 
     @Test
@@ -1027,5 +1132,22 @@ public class ReplicaFetcherThreadTest {
                 }
             }
         }
+    }
+
+    private void appendToLeader(MemoryLogRecords records) throws Exception {
+        CompletableFuture<List<ProduceLogResultForBucket>> future = new CompletableFuture<>();
+        leaderRM.appendRecordsToLog(
+                1000, 1, Collections.singletonMap(tb, records), null, future::complete);
+        assertThat(future.get().get(0).failed()).isFalse();
+    }
+
+    private static long firstBatchCommitTimestamp(Replica replica) throws Exception {
+        return replica.getLogTablet()
+                .read(0L, Integer.MAX_VALUE, FetchIsolation.LOG_END, true)
+                .getRecords()
+                .batches()
+                .iterator()
+                .next()
+                .commitTimestamp();
     }
 }
