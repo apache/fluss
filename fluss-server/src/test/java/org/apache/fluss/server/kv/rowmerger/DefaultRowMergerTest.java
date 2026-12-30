@@ -240,7 +240,8 @@ class DefaultRowMergerTest {
 
     @Test
     void testOverwriteIgnoresSequenceGroups() {
-        DefaultRowMerger merger = DefaultRowMerger.forOverwrite(KvFormat.COMPACTED);
+        DefaultRowMerger merger =
+                DefaultRowMerger.forOverwrite(KvFormat.COMPACTED, DeleteBehavior.ALLOW);
         BinaryValue stored = value(GROUPED, 1, "stored", 100, "keep");
         BinaryValue older = value(GROUPED, 1, "older", 99, "new");
         BinaryValue missing = value(GROUPED, 1, "missing", null, "new");

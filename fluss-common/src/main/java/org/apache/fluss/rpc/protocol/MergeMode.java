@@ -20,10 +20,8 @@ package org.apache.fluss.rpc.protocol;
 import org.apache.fluss.annotation.PublicEvolving;
 
 /**
- * Merge mode for write operations on tables with merge engines.
- *
- * <p>This enum controls how the server handles data merging when writing to tables with merge
- * engines. It applies uniformly to all merge engine types (aggregation, first-row, versioned).
+ * Controls how the server merges writes on tables with a configured merge engine or sequence
+ * groups.
  *
  * @since 0.9
  */
@@ -37,6 +35,8 @@ public enum MergeMode {
      * configured merge engine type:
      *
      * <ul>
+     *   <li>For the default merge engine with sequence groups: compares sequences on upserts and
+     *       conditional deletes.
      *   <li>For aggregation merge engine: applies configured aggregation functions (e.g., SUM, MAX,
      *       MIN) to merge new values with existing values.
      *   <li>For first-row merge engine: retains the first observed row for each primary key.
@@ -56,7 +56,10 @@ public enum MergeMode {
      * <p>This is similar to an "OVERWRITE INTO" statement and is typically used internally by the
      * Flink connector during failover recovery to restore the state to a previous checkpoint.
      *
-     * <p>This mode applies to all merge engine types.
+     * <p>On default merge engine tables with sequence groups, writes bypass sequence comparisons
+     * and {@code remove-record-on-delete}. The {@code table.delete.behavior} option still
+     * determines whether deletes are allowed. Unavailable when {@code table.upsert.skip-unchanged}
+     * is enabled.
      */
     OVERWRITE(1);
 

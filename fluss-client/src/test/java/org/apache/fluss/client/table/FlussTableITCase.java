@@ -36,6 +36,7 @@ import org.apache.fluss.client.table.writer.UpsertWriter;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.config.MemorySize;
+import org.apache.fluss.exception.DeletionDisabledException;
 import org.apache.fluss.exception.InvalidKvMutationException;
 import org.apache.fluss.exception.TableNotExistException;
 import org.apache.fluss.fs.FsPath;
@@ -110,6 +111,16 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** IT case for {@link FlussTable}. */
 class FlussTableITCase extends ClientToServerITCaseBase {
+
+    private static final Schema SEQUENCE_SCHEMA =
+            Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("ts", DataTypes.INT().copy(false))
+                    .column("v", DataTypes.INT())
+                    .primaryKey("id")
+                    .sequenceGroup(
+                            Schema.SequenceGroup.builder("g").sequenceBy("ts").columns("v").build())
+                    .build();
 
     private final TestTableNames tableNames = new TestTableNames();
     private final TablePath data1TablePath = tableNames.tablePath(TestData.DATA1_TABLE_PATH);
@@ -1172,10 +1183,6 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                     .isEqualTo(
                             compactedRow(schema.getRowType(), new Object[] {1, 100L, 2, 3, 4, 5}));
 
-            assertThatThrownBy(
-                            () -> table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter())
-                    .isInstanceOf(IllegalArgumentException.class)
-                    .hasMessageContaining("does not have a merge engine configured");
             Lookuper lookup = table.newLookup().createLookuper();
             RowType type = schema.getRowType();
             grouped.delete(row(1, 100L, 3, null, null, null)).get();
@@ -1201,6 +1208,113 @@ class FlussTableITCase extends ClientToServerITCaseBase {
                         .isInstanceOf(IllegalArgumentException.class)
                         .hasMessageContaining("sequence group");
             }
+
+            Upsert overwrite = table.newUpsert().mergeMode(MergeMode.OVERWRITE);
+            UpsertWriter group =
+                    overwrite.partialUpdate("id", "ts", "tie", "a", "b").createWriter();
+            group.upsert(row(1, 50L, 1, 7, 8, null)).get();
+            grouped.upsert(row(1, 40L, 2, 3, 4, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 50L, 1, 7, 8, null));
+            UpsertWriter sequence = overwrite.partialUpdate("id", "ts").createWriter();
+            sequence.upsert(row(1, 30L, null, null, null, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 30L, 1, 7, 8, null));
+            grouped.upsert(row(1, 40L, 2, 3, 4, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 40L, 2, 3, 4, null));
+            UpsertWriter split = overwrite.partialUpdate("id", "a").createWriter();
+            split.upsert(row(1, null, null, 9, null, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 40L, 2, 9, 4, null));
+            split.delete(row(1, null, null, null, null, null)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(type)
+                    .isEqualTo(row(1, 40L, 2, null, 4, null));
+            group.delete(row(1, null, null, null, null, null)).get();
+            assertThat(lookupRow(lookup, row(1))).isNull();
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"allow", "ignore", "disable"})
+    void testSequenceGroupOverwrite(String behavior) throws Exception {
+        TablePath path = tableNames.tablePath("test_db_1", "overwrite_" + behavior);
+        createTable(
+                path,
+                TableDescriptor.builder()
+                        .schema(SEQUENCE_SCHEMA)
+                        .distributedBy(1)
+                        .properties(
+                                Collections.singletonMap(
+                                        ConfigOptions.TABLE_DELETE_BEHAVIOR.key(), behavior))
+                        .build(),
+                false);
+        try (Table table = conn.getTable(path)) {
+            Lookuper lookup = table.newLookup().createLookuper();
+            UpsertWriter normal = table.newUpsert().createWriter();
+            UpsertWriter overwrite =
+                    table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter();
+            normal.upsert(row(1, 999, 1)).get();
+            overwrite.upsert(row(1, 10, 2)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(SEQUENCE_SCHEMA.getRowType())
+                    .isEqualTo(row(1, 10, 2));
+            normal.upsert(row(1, 11, 3)).get();
+            normal.upsert(row(1, 9, 4)).get();
+            assertThatRow(lookupRow(lookup, row(1)))
+                    .withSchema(SEQUENCE_SCHEMA.getRowType())
+                    .isEqualTo(row(1, 11, 3));
+            if ("disable".equals(behavior)) {
+                assertThatThrownBy(() -> overwrite.delete(row(1, null, null)).get())
+                        .isInstanceOf(ExecutionException.class)
+                        .hasCauseInstanceOf(DeletionDisabledException.class);
+            } else {
+                overwrite.delete(row(1, null, null)).get();
+            }
+            if ("allow".equals(behavior)) {
+                assertThat(lookupRow(lookup, row(1))).isNull();
+            } else {
+                assertThatRow(lookupRow(lookup, row(1)))
+                        .withSchema(SEQUENCE_SCHEMA.getRowType())
+                        .isEqualTo(row(1, 11, 3));
+            }
+        }
+    }
+
+    @Test
+    void testOverwriteWithoutMergeEngineOrSequenceGroups() throws Exception {
+        createTable(data1TablePathPk, DATA1_TABLE_DESCRIPTOR_PK, false);
+        try (Table table = conn.getTable(data1TablePathPk)) {
+            assertThatThrownBy(
+                            () -> table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("has neither configured");
+        }
+    }
+
+    @Test
+    void testSequenceGroupOverwriteWithSkipUnchanged() throws Exception {
+        createTable(
+                data1TablePathPk,
+                TableDescriptor.builder()
+                        .schema(SEQUENCE_SCHEMA)
+                        .distributedBy(1)
+                        .properties(
+                                Collections.singletonMap(
+                                        ConfigOptions.TABLE_UPSERT_SKIP_UNCHANGED.key(), "true"))
+                        .build(),
+                false);
+        try (Table table = conn.getTable(data1TablePathPk)) {
+            assertThatThrownBy(
+                            () -> table.newUpsert().mergeMode(MergeMode.OVERWRITE).createWriter())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage(
+                            "MergeMode.OVERWRITE cannot be used with table.upsert.skip-unchanged enabled.");
         }
     }
 

@@ -162,9 +162,11 @@ public final class KvWriteProcessor {
         this.logFormat = logTablet.getLogFormat();
         this.kvFormat = kvFormat;
         this.rowMerger = rowMerger;
-        // Pre-create DefaultRowMerger for OVERWRITE mode to avoid creating new instances
-        // on every putAsLeader call. Used for undo recovery scenarios.
-        this.overwriteRowMerger = DefaultRowMerger.forOverwrite(kvFormat);
+        DeleteBehavior overwriteDeleteBehavior =
+                rowMerger instanceof DefaultRowMerger
+                        ? rowMerger.deleteBehavior()
+                        : DeleteBehavior.ALLOW;
+        this.overwriteRowMerger = DefaultRowMerger.forOverwrite(kvFormat, overwriteDeleteBehavior);
         this.arrowCompressionInfo = arrowCompressionInfo;
         this.schemaGetter = schemaGetter;
         this.changelogImage = changelogImage;

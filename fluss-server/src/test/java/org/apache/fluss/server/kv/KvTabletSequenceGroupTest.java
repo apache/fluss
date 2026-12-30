@@ -20,6 +20,8 @@ package org.apache.fluss.server.kv;
 import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.DeletionDisabledException;
+import org.apache.fluss.exception.InvalidKvMutationException;
+import org.apache.fluss.exception.InvalidTableException;
 import org.apache.fluss.memory.MemorySegment;
 import org.apache.fluss.metadata.DeleteBehavior;
 import org.apache.fluss.metadata.PhysicalTablePath;
@@ -275,9 +277,73 @@ class KvTabletSequenceGroupTest {
                                 compactedRow(type, new Object[] {1, 2, 102, 5, 203})));
     }
 
+    @ParameterizedTest
+    @EnumSource(DeleteBehavior.class)
+    void testOverwriteDelete(DeleteBehavior behavior) throws Exception {
+        initTablet(
+                ORDERS,
+                Collections.singletonMap(
+                        ConfigOptions.TABLE_DELETE_BEHAVIOR.key(), behavior.name()));
+        KvRecordFactory records = KvRecordFactory.of(ORDERS.getRowType());
+        byte[] key = "k1".getBytes();
+        KvRecord current = records.ofRecord(key, new Object[] {1, 2, 100, 3, 200});
+        kvTablet.putAsLeader(batches.ofRecords(current), null);
+        assertThatThrownBy(
+                        () ->
+                                kvTablet.putAsLeader(
+                                        batches.ofRecordsWithMutationType(
+                                                Collections.singletonList(delete(current))),
+                                        null,
+                                        MergeMode.OVERWRITE))
+                .isInstanceOf(InvalidKvMutationException.class);
+        assertOrder(key, 1, 2, 100, 3, 200);
+        int[] pay = {0, 1, 2};
+        for (int[] targets : new int[][] {pay, null}) {
+            KvRecordBatch delete = batches.ofRecords(records.ofRecord(key, null));
+            if (behavior == DeleteBehavior.DISABLE) {
+                assertThatThrownBy(() -> kvTablet.putAsLeader(delete, targets, MergeMode.OVERWRITE))
+                        .isInstanceOf(DeletionDisabledException.class);
+                assertOrder(key, 1, 2, 100, 3, 200);
+                continue;
+            }
+            long offset = logTablet.localLogEndOffset();
+            kvTablet.putAsLeader(delete, targets, MergeMode.OVERWRITE);
+            if (behavior == DeleteBehavior.IGNORE) {
+                assertOrder(key, 1, 2, 100, 3, 200);
+                assertThat(readLogRecords(offset).batches().iterator().next().getRecordCount())
+                        .isZero();
+            } else if (targets != null) {
+                assertOrder(key, 1, null, null, 3, 200);
+            } else {
+                assertThat(kvTablet.multiGetFromBufferOrKv(Collections.singletonList(key)).get(0))
+                        .isNull();
+            }
+        }
+    }
+
     @Test
-    void testOverwriteIgnoresSequenceGroupsOnFullAndPartialWrites() throws Exception {
-        initTablet(ORDERS, Collections.emptyMap());
+    void testOverwriteWithSkipUnchanged() throws Exception {
+        initTablet(
+                ORDERS,
+                Collections.singletonMap(ConfigOptions.TABLE_UPSERT_SKIP_UNCHANGED.key(), "true"));
+        KvRecord record =
+                KvRecordFactory.of(ORDERS.getRowType())
+                        .ofRecord("k1", new Object[] {1, 2, 100, 3, 200});
+        assertThatThrownBy(
+                        () ->
+                                kvTablet.putAsLeader(
+                                        batches.ofRecords(record), null, MergeMode.OVERWRITE))
+                .isInstanceOf(InvalidTableException.class)
+                .hasMessageContaining("table.upsert.skip-unchanged");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testOverwriteIgnoresSequenceGroupsOnFullAndPartialWrites(boolean wal) throws Exception {
+        initTablet(
+                ORDERS,
+                Collections.singletonMap(
+                        ConfigOptions.TABLE_CHANGELOG_IMAGE.key(), wal ? "WAL" : "FULL"));
         RowType type = ORDERS.getRowType();
         KvRecordFactory records = KvRecordFactory.of(type);
         byte[] key = "k1".getBytes();
@@ -288,17 +354,32 @@ class KvTabletSequenceGroupTest {
         kvTablet.putAsLeader(
                 batches.ofRecords(records.ofRecord(key, restored)), null, MergeMode.OVERWRITE);
         assertOrder(key, restored);
-        assertChanges(type, 1L, Arrays.asList(UPDATE_BEFORE, UPDATE_AFTER), initial, restored);
+        assertUpdate(wal, 1L, initial, restored);
 
         int[] pay = {0, 1, 2};
+        long offset = logTablet.localLogEndOffset();
         kvTablet.putAsLeader(
                 batches.ofRecords(records.ofRecord(key, new Object[] {1, 6, 50, null, null})),
                 pay,
                 MergeMode.OVERWRITE);
-        assertOrder(key, 1, 6, 50, 5, 199);
+        Object[] partial = {1, 6, 50, 5, 199};
+        assertOrder(key, partial);
+        assertUpdate(wal, offset, restored, partial);
         kvTablet.putAsLeader(
                 batches.ofRecords(records.ofRecord(key, new Object[] {1, 7, 60, null, null})), pay);
         assertOrder(key, 1, 7, 60, 5, 199);
+
+        offset = logTablet.localLogEndOffset();
+        Object[] cleared = {1, null, null, 5, 199};
+        kvTablet.putAsLeader(
+                batches.ofRecords(records.ofRecord(key, null)), pay, MergeMode.OVERWRITE);
+        assertOrder(key, cleared);
+        assertUpdate(wal, offset, new Object[] {1, 7, 60, 5, 199}, cleared);
+
+        offset = logTablet.localLogEndOffset();
+        kvTablet.putAsLeader(
+                batches.ofRecords(records.ofRecord(key, null)), null, MergeMode.OVERWRITE);
+        assertChanges(type, offset, Collections.singletonList(DELETE), cleared);
 
         byte[] newKey = "k2".getBytes();
         Object[] missingSequences = {2, 8, null, 9, null};
@@ -307,6 +388,21 @@ class KvTabletSequenceGroupTest {
                 null,
                 MergeMode.OVERWRITE);
         assertOrder(newKey, missingSequences);
+    }
+
+    private void assertUpdate(boolean wal, long offset, Object[] before, Object[] after)
+            throws Exception {
+        if (wal) {
+            assertChanges(
+                    ORDERS.getRowType(), offset, Collections.singletonList(UPDATE_AFTER), after);
+        } else {
+            assertChanges(
+                    ORDERS.getRowType(),
+                    offset,
+                    Arrays.asList(UPDATE_BEFORE, UPDATE_AFTER),
+                    before,
+                    after);
+        }
     }
 
     @Test

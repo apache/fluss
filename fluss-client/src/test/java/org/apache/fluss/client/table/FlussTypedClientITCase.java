@@ -37,6 +37,7 @@ import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.record.ChangeType;
 import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
+import org.apache.fluss.rpc.protocol.MergeMode;
 import org.apache.fluss.testutils.TestTableNames;
 import org.apache.fluss.types.DataTypes;
 import org.apache.fluss.types.RowType;
@@ -93,6 +94,13 @@ public class FlussTypedClientITCase extends ClientToServerITCaseBase {
                         .build();
         createTable(path, TableDescriptor.builder().schema(schema).build(), true);
         try (Table table = conn.getTable(path)) {
+            assertThatThrownBy(
+                            () ->
+                                    table.newUpsert()
+                                            .mergeMode(MergeMode.OVERWRITE)
+                                            .createTypedWriter(AllTypesPojo.class))
+                    .isInstanceOf(UnsupportedOperationException.class)
+                    .hasMessageContaining("OVERWRITE");
             TypedUpsertWriter<AllTypesPojo> writer =
                     table.newUpsert().createTypedWriter(AllTypesPojo.class);
             AllTypesPojo record = newAllTypesPojo(1);
