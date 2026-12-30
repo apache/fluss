@@ -34,12 +34,14 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
+import io.github.fluss_contrib.rocksdb.Env;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
 import io.github.fluss_contrib.rocksdb.LRUCache;
 import io.github.fluss_contrib.rocksdb.Options;
+import io.github.fluss_contrib.rocksdb.OptionsUtil;
 import io.github.fluss_contrib.rocksdb.PrefixLayout;
 import io.github.fluss_contrib.rocksdb.RateLimiter;
 import io.github.fluss_contrib.rocksdb.ReadOptions;
@@ -70,6 +72,20 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Tests to guard {@link org.apache.fluss.server.kv.rocksdb.RocksDBResourceContainer}. */
 class RocksDBResourceContainerTest {
+
+    @Test
+    void testBottommostFileCompactionDelay(@TempDir Path dbPath) throws Exception {
+        try (RocksDBResourceContainer container = new RocksDBResourceContainer();
+                Options options =
+                        new Options(container.getDbOptions(), container.getColumnOptions())
+                                .setCreateIfMissing(true);
+                RocksDB db = RocksDB.open(options, dbPath.toString())) {
+            String file = OptionsUtil.getLatestOptionsFileName(db.getName(), Env.getDefault());
+            assertThat(Files.readAllLines(dbPath.resolve(file)))
+                    .extracting(String::trim)
+                    .contains("bottommost_file_compaction_delay=2592000");
+        }
+    }
 
     @Test
     void testManagedMemoryConfigurationMatrix() throws Exception {

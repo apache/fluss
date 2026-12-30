@@ -1206,9 +1206,6 @@ final class ReplicaTest extends ReplicaTestBase {
 
     @Test
     void testKvReplicaSnapshot(@TempDir File snapshotKvTabletDir) throws Exception {
-        // Keep the first SST live so the second checkpoint must reuse it. Releasing a lookup
-        // snapshot can otherwise schedule bottommost compaction and replace that file.
-        conf.set(ConfigOptions.KV_COMPACTION_STYLE, ConfigOptions.CompactionStyle.NONE);
         TableBucket tableBucket = new TableBucket(DATA1_TABLE_ID_PK, 1);
 
         // create test context

@@ -79,6 +79,19 @@ class KvTabletLookupTest extends ReplicaTestBase {
     }
 
     @Test
+    void testLookupAfterHighWatermarkAdvancesBeforeCommittedView() throws Exception {
+        Replica replica = createTablet();
+        kvTablet.setFlushCompleteListener(null);
+        List<byte[]> keys = Collections.singletonList("k".getBytes());
+        kvTablet.putAsLeader(genKvRecordBatch(Tuple2.of("k", new Object[] {1, "value"})), null);
+        flushAndWait(kvTablet, 1);
+        assertThat(replica.lookups(keys)).containsOnlyNulls();
+
+        replica.getLogTablet().updateHighWatermark(1);
+        assertThat(replica.lookups(keys)).hasSize(1).doesNotContainNull();
+    }
+
+    @Test
     void testReadsAndPublicationProceedDuringNativeWrite() throws Exception {
         Replica replica = createTablet();
         kvTablet.setFlushCompleteListener(null);

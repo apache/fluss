@@ -54,9 +54,11 @@ import javax.annotation.Nullable;
 
 import java.io.File;
 import java.io.IOException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
+import java.util.Properties;
 
 import static org.apache.fluss.utils.Preconditions.checkArgument;
 import static org.apache.fluss.utils.Preconditions.checkNotNull;
@@ -84,6 +86,17 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     private static final int MIN_AUTO_BACKGROUND_JOBS = 2;
     private static final int MAX_AUTO_BACKGROUND_JOBS = 16;
+
+    // Releasing rolling KV read snapshots advances oldest_snapshot_seqnum. With the default
+    // zero delay, RocksDB can schedule a single-file BottommostFiles compaction for each
+    // bottommost SST with largest_seqno > 0, even on insert-only tables. These rewrites can
+    // double write amplification and prevent incremental KV snapshots from reusing SSTs.
+    // Thirty days leaves time for normal compaction of hot data, outlasts Fluss's default
+    // retention of seven daily partitions and matches RocksDB's 30-day maintenance timescale.
+    // A finite delay still allows obsolete versions to be reclaimed on cold tables without
+    // a CompactionFilter.
+    private static final long BOTTOMMOST_FILE_COMPACTION_DELAY_SECONDS =
+            Duration.ofDays(30).getSeconds();
 
     @Nullable private final File instanceRocksDBPath;
 
@@ -387,7 +400,14 @@ public class RocksDBResourceContainer implements AutoCloseable {
 
     /** Create a {@link ColumnFamilyOptions} for RocksDB, including some common settings. */
     ColumnFamilyOptions createBaseCommonColumnOptions() {
-        return new ColumnFamilyOptions();
+        // RocksDB's Java API has no setter for bottommost_file_compaction_delay.
+        Properties props = new Properties();
+        props.setProperty(
+                "bottommost_file_compaction_delay",
+                Long.toString(BOTTOMMOST_FILE_COMPACTION_DELAY_SECONDS));
+        return checkNotNull(
+                ColumnFamilyOptions.getColumnFamilyOptionsFromProps(props),
+                "Failed to configure RocksDB bottommost_file_compaction_delay");
     }
 
     @Nullable
