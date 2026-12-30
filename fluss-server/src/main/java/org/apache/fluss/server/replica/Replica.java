@@ -507,6 +507,25 @@ public final class Replica {
         return leaderEpoch;
     }
 
+    /**
+     * Fences work prepared outside the leader lock. The action must only initiate the write and
+     * return its future without waiting for replication.
+     */
+    public <T> T inLeaderEpoch(int expectedEpoch, Supplier<T> action) {
+        return inReadLock(
+                leaderIsrUpdateLock,
+                () -> {
+                    if (!isLeader() || leaderEpoch != expectedEpoch) {
+                        throw new FencedLeaderEpochException(
+                                "No longer leader of "
+                                        + tableBucket
+                                        + " at epoch "
+                                        + expectedEpoch);
+                    }
+                    return action.get();
+                });
+    }
+
     public int getCoordinatorEpoch() {
         return coordinatorEpoch;
     }
@@ -1990,6 +2009,15 @@ public final class Replica {
         return followerReplica;
     }
 
+    private void ensureLeader() {
+        if (!isLeader()) {
+            throw new NotLeaderOrFollowerException(
+                    String.format(
+                            "Leader not local for bucket %s on tabletServer %d",
+                            tableBucket, localTabletServerId));
+        }
+    }
+
     private void validateDataQueryKeys(List<byte[]> keys) {
         if (kvTablet.getKvKeyLayout() == KvKeyLayout.NAMESPACED) {
             for (byte[] key : keys) {
@@ -2007,12 +2035,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
+                        ensureLeader();
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
                         validateDataQueryKeys(keys);
@@ -2044,12 +2067,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
+                        ensureLeader();
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
                         return kvTablet.multiGetFromBufferOrKv(keys);
@@ -2079,12 +2097,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
+                        ensureLeader();
                         checkNotNull(
                                 kvTablet, "KvTablet for the replica to get key shouldn't be null.");
                         kvTablet.getKvKeyLayout().validateDataKey(prefixKey);
@@ -2134,12 +2147,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
+                        ensureLeader();
                         checkNotNull(
                                 kvTablet,
                                 "KvTablet for the replica to limit scan shouldn't be null.");
@@ -2182,12 +2190,7 @@ public final class Replica {
         return inReadLock(
                 leaderIsrUpdateLock,
                 () -> {
-                    if (!isLeader()) {
-                        throw new NotLeaderOrFollowerException(
-                                String.format(
-                                        "Leader not local for bucket %s on tabletServer %d",
-                                        tableBucket, localTabletServerId));
-                    }
+                    ensureLeader();
                     checkNotNull(
                             kvTablet, "KvTablet for the replica to open scan shouldn't be null.");
                     OpenScanResult result =
@@ -2211,12 +2214,7 @@ public final class Replica {
                 leaderIsrUpdateLock,
                 () -> {
                     try {
-                        if (!isLeader()) {
-                            throw new NotLeaderOrFollowerException(
-                                    String.format(
-                                            "Leader not local for bucket %s on tabletServer %d",
-                                            tableBucket, localTabletServerId));
-                        }
+                        ensureLeader();
 
                         checkNotNull(
                                 logTablet,

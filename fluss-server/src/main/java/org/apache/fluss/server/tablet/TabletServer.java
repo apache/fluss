@@ -329,6 +329,7 @@ public class TabletServer extends ServerBase {
                             coordinatorGateway,
                             interListenerName,
                             ConsumerOffsetTableConfig.from(conf));
+            tabletService.startConsumerGroups(serverId, conf, clock, ioExecutor);
 
             RequestsMetrics requestsMetrics =
                     RequestsMetrics.createTabletServerRequestMetrics(tabletServerMetricGroup);

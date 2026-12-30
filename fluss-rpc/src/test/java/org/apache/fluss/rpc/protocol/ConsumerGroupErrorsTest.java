@@ -21,10 +21,13 @@ import org.apache.fluss.exception.ConsumerGroupIdNotFoundException;
 import org.apache.fluss.exception.ConsumerGroupOwnerLoadingException;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.ConsumerOffsetMetadataTooLargeException;
+import org.apache.fluss.exception.FencedMemberEpochException;
+import org.apache.fluss.exception.GroupMaxSizeReachedException;
 import org.apache.fluss.exception.InvalidConsumerGroupIdException;
 import org.apache.fluss.exception.InvalidRequestException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
 import org.apache.fluss.exception.RetriableException;
+import org.apache.fluss.exception.UnknownMemberIdException;
 
 import org.junit.jupiter.api.Test;
 
@@ -42,6 +45,10 @@ class ConsumerGroupErrorsTest {
         assertThat(Errors.CONSUMER_GROUP_ID_NOT_FOUND.code()).isEqualTo(79);
         assertThat(Errors.CONSUMER_OFFSET_METADATA_TOO_LARGE.code()).isEqualTo(80);
         assertThat(Errors.INVALID_REQUEST.code()).isEqualTo(81);
+        assertThat(ApiKeys.forId(1085)).isEqualTo(ApiKeys.CONSUMER_GROUP_HEARTBEAT);
+        assertThat(Errors.GROUP_MAX_SIZE_REACHED.code()).isEqualTo(93);
+        assertThat(Errors.FENCED_MEMBER_EPOCH.code()).isEqualTo(94);
+        assertThat(Errors.UNKNOWN_MEMBER_ID.code()).isEqualTo(95);
     }
 
     @Test
@@ -61,6 +68,12 @@ class ConsumerGroupErrorsTest {
         assertThat(Errors.forException(new InvalidRequestException("invalid request")))
                 .isEqualTo(Errors.INVALID_REQUEST);
         assertThat(Errors.INVALID_REQUEST.exception()).isNotInstanceOf(RetriableException.class);
+        assertThat(Errors.forException(new FencedMemberEpochException("invalid")))
+                .isEqualTo(Errors.FENCED_MEMBER_EPOCH);
+        assertThat(Errors.forException(new UnknownMemberIdException("invalid")))
+                .isEqualTo(Errors.UNKNOWN_MEMBER_ID);
+        assertThat(Errors.forException(new GroupMaxSizeReachedException("invalid")))
+                .isEqualTo(Errors.GROUP_MAX_SIZE_REACHED);
     }
 
     @Test

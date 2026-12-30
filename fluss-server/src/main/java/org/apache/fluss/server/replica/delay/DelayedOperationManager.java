@@ -80,6 +80,11 @@ public final class DelayedOperationManager<T extends DelayedOperation> {
         expirationReaper.start();
     }
 
+    /** Schedules an expiry-only operation. Its owner can cancel it directly without a watch key. */
+    public void addTimeout(T operation) {
+        timeoutTimer.add(operation);
+    }
+
     /**
      * Check if the operation can be completed, if not watch it based on the given watch keys.
      *
