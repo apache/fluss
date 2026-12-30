@@ -38,6 +38,9 @@ import org.apache.fluss.rpc.metrics.ClientMetricGroup;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
+import java.util.Collection;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
 import java.util.HashMap;
@@ -51,13 +54,9 @@ import java.util.concurrent.ExecutionException;
 /**
  * Default implementation of {@link MultiTableLogScanner}.
  *
- * <p>This scanner subscribes to log data from multiple tables simultaneously. Tables are registered
- * dynamically on the first {@code subscribe(...)} call to a given {@link TablePath}: the scanner
- * resolves the {@link TableInfo} via the admin client and registers the table on the underlying
- * {@link LogFetcher} with no projection / filter (phase 1 surface).
- *
- * <p>Internally, it delegates to a single shared {@link LogFetcher} that manages per-table read
- * contexts.
+ * <p>On the first manual bucket subscription or managed assignment for a table, the scanner
+ * resolves its {@link TableInfo} via the admin client and registers it with the shared {@link
+ * LogFetcher}.
  *
  * <p>{@code MultiTableLogScannerImpl} is NOT thread-safe. It is the responsibility of the user to
  * ensure that multithreaded access is properly synchronized. Un-synchronized access will result in
@@ -74,7 +73,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     private final MetadataUpdater metadataUpdater;
     private final Admin admin;
 
-    /** Per-table {@link TableInfo}, populated lazily on first subscribe to the table. */
+    /** Per-table metadata cached while the scanner owns buckets of the table. */
     private final Map<TablePath, TableInfo> registeredByPath = new HashMap<>();
 
     /** tableId -> tablePath, for poll-time record enrichment. */
@@ -83,10 +82,8 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     private final Map<Long, SchemaGetter> schemaGetters = new HashMap<>();
 
     /**
-     * Currently subscribed buckets per table. When the last bucket of a table is unsubscribed, the
-     * table registration is evicted so that a subsequent {@code subscribe(...)} re-resolves a fresh
-     * {@link TableInfo}. This is what lets callers recover from a drop+recreate (tableId change) by
-     * unsubscribing all buckets of the stale table and subscribing again.
+     * Tracks manual subscriptions and managed assignments so the last bucket released for a table
+     * evicts its registration. The next assignment can then pick up a recreated table's new ID.
      */
     private final Map<TablePath, Set<TableBucket>> subscribedBucketsByPath = new HashMap<>();
 
@@ -147,13 +144,49 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
 
     @Override
     protected String notSubscribedMessage() {
-        return "MultiTableLogScanner is not subscribed to any buckets.";
+        return "MultiTableLogScanner is not subscribed to any buckets. Call subscribe(...) or consume(...) before polling.";
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public void consume(
+            Collection<TablePath> tables, @Nullable ConsumerRebalanceListener listener) {
+        consume(tables, null, listener);
+    }
+
+    @Override
+    public Set<TablePath> subscription() {
+        return subscribedTables();
+    }
+
+    @Override
+    boolean registerAssignment(Set<TableBucket> added, Map<Long, TablePath> paths) {
+        Map<TablePath, TableInfo> resolved = new HashMap<>();
+        for (TableBucket bucket : added) {
+            TablePath path = paths.get(bucket.getTableId());
+            TableInfo info = resolved.computeIfAbsent(path, this::getTableInfo);
+            if (info.getTableId() != bucket.getTableId()) {
+                return false;
+            }
+        }
+        super.registerAssignment(added, paths);
+        resolved.forEach(this::registerIfAbsent);
+        for (TableBucket bucket : added) {
+            trackSubscription(paths.get(bucket.getTableId()), bucket);
+        }
+        return true;
+    }
+
+    @Override
+    void onBucketRemoved(TableBucket bucket) {
+        untrackSubscription(pathByTableId.get(bucket.getTableId()), bucket);
     }
 
     @Override
     public void subscribe(TablePath tablePath, int bucket, long offset) {
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableInfo tableInfo = getTableInfo(tablePath);
             if (tableInfo.isPartitioned()) {
                 throw new IllegalStateException(
@@ -179,6 +212,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     public void subscribeFromCommittedOffset(TablePath tablePath, int bucket) {
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableInfo tableInfo = getTableInfo(tablePath);
             if (tableInfo.isPartitioned()) {
                 throw new IllegalStateException(
@@ -198,6 +232,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     public void unsubscribe(TablePath tablePath, int bucket) {
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableInfo tableInfo = requireRegistered(tablePath);
             if (tableInfo.isPartitioned()) {
                 throw new IllegalStateException(
@@ -207,9 +242,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
                                 + "\"unsubscribe(TablePath, long partitionId, int bucket)\" "
                                 + "to unsubscribe a partitioned bucket instead.");
             }
-            TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), bucket);
-            logScannerStatus.unassignScanBuckets(Collections.singletonList(tableBucket));
-            untrackSubscription(tablePath, tableBucket);
+            unsubscribeBucket(new TableBucket(tableInfo.getTableId(), bucket));
         } finally {
             release();
         }
@@ -219,6 +252,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     public void subscribe(TablePath tablePath, long partitionId, int bucket, long offset) {
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableInfo tableInfo = getTableInfo(tablePath);
             if (!tableInfo.isPartitioned()) {
                 throw new IllegalStateException(
@@ -247,6 +281,7 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     public void subscribeFromCommittedOffset(TablePath tablePath, long partitionId, int bucket) {
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableInfo tableInfo = getTableInfo(tablePath);
             if (!tableInfo.isPartitioned()) {
                 throw new IllegalStateException("Table " + tablePath + " is not partitioned.");
@@ -267,14 +302,13 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     public void unsubscribe(TablePath tablePath, long partitionId, int bucket) {
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableInfo tableInfo = requireRegistered(tablePath);
             if (!tableInfo.isPartitioned()) {
                 throw new IllegalStateException(
                         "Table " + tablePath + " is not a partitioned table.");
             }
-            TableBucket tableBucket = new TableBucket(tableInfo.getTableId(), partitionId, bucket);
-            logScannerStatus.unassignScanBuckets(Collections.singletonList(tableBucket));
-            untrackSubscription(tablePath, tableBucket);
+            unsubscribeBucket(new TableBucket(tableInfo.getTableId(), partitionId, bucket));
         } finally {
             release();
         }
@@ -317,10 +351,8 @@ public class MultiTableLogScannerImpl extends AbstractLogScanner<MultiTableRecor
     }
 
     /**
-     * Drop a bucket from its table's subscription set. When the table has no remaining subscribed
-     * buckets, evict its cached registration so a later {@code subscribe(...)} re-resolves the
-     * table (picking up a new tableId after a drop+recreate). Must be called under the
-     * acquire-lock.
+     * Removes a bucket and evicts the table registration when its last bucket is released. Must be
+     * called under the acquire-lock.
      */
     private void untrackSubscription(TablePath tablePath, TableBucket tableBucket) {
         Set<TableBucket> buckets = subscribedBucketsByPath.get(tablePath);

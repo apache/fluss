@@ -45,6 +45,7 @@ import org.apache.fluss.rpc.messages.AlterTableRequest;
 import org.apache.fluss.rpc.messages.ApiMessage;
 import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
+import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitKvSnapshotRequest;
 import org.apache.fluss.rpc.messages.CreateTableRequest;
 import org.apache.fluss.rpc.messages.CreateTableResponse;
@@ -52,6 +53,7 @@ import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.GetLatestKvSnapshotsRequest;
 import org.apache.fluss.rpc.messages.GetTableSchemaRequest;
+import org.apache.fluss.rpc.messages.ListConsumerGroupsRequest;
 import org.apache.fluss.rpc.messages.ListDatabasesRequest;
 import org.apache.fluss.rpc.messages.LookupRequest;
 import org.apache.fluss.rpc.messages.PbApiVersion;
@@ -139,6 +141,49 @@ import static org.mockito.Mockito.when;
 
 /** Test for {@link ServerConnection}. */
 public class ServerConnectionTest {
+
+    @Test
+    void testConsumerGroupFeaturesRequireVersionOne() throws Exception {
+        ServerConnection connection =
+                new ServerConnection(
+                        bootstrap,
+                        serverNode,
+                        TestingClientMetricGroup.newInstance(),
+                        clientAuthenticator,
+                        null,
+                        null,
+                        null,
+                        (con, ignored) -> {});
+        try {
+            CommitConsumerOffsetsRequest commit =
+                    new CommitConsumerOffsetsRequest().setGroupId("group");
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_CONSUMER_OFFSETS, (short) 0, commit);
+            commit.setMemberEpoch(-1);
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_CONSUMER_OFFSETS, (short) 0, commit);
+            commit.setMemberEpoch(0).setMemberId("member");
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.COMMIT_CONSUMER_OFFSETS, (short) 0, commit))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(
+                    ApiKeys.COMMIT_CONSUMER_OFFSETS, (short) 1, commit);
+
+            ListConsumerGroupsRequest list = new ListConsumerGroupsRequest();
+            connection.validateVersionCompatibility(ApiKeys.LIST_CONSUMER_GROUPS, (short) 0, list);
+            list.addStatesFilter(1);
+            assertThatThrownBy(
+                            () ->
+                                    connection.validateVersionCompatibility(
+                                            ApiKeys.LIST_CONSUMER_GROUPS, (short) 0, list))
+                    .isInstanceOf(UnsupportedVersionException.class);
+            connection.validateVersionCompatibility(ApiKeys.LIST_CONSUMER_GROUPS, (short) 1, list);
+        } finally {
+            connection.close().get();
+        }
+    }
 
     @Test
     void testReadModeRequiresNegotiatedSupport() throws Exception {

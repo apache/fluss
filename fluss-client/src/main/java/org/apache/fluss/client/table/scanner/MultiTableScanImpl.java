@@ -27,9 +27,8 @@ import static org.apache.fluss.utils.Preconditions.checkNotNull;
 /**
  * Default implementation of {@link MultiTableScan}.
  *
- * <p>Phase 1: a thin pass-through that creates a {@link MultiTableLogScanner} bound to the {@link
- * FlussConnection}. Tables are registered dynamically on the scanner via {@code subscribe(...)} —
- * no upfront declaration is required.
+ * <p>Creates a {@link MultiTableLogScanner} bound to the {@link FlussConnection}. The scanner
+ * registers tables as buckets are subscribed manually or assigned by the consumer group.
  *
  * @since 0.7
  */

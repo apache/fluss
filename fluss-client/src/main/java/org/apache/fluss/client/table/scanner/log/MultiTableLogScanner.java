@@ -22,31 +22,126 @@ import org.apache.fluss.client.admin.OffsetMetadata;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TablePath;
 
+import javax.annotation.Nullable;
+
 import java.time.Duration;
+import java.util.Collection;
 import java.util.Map;
+import java.util.Set;
 
 /**
- * Reads log data from multiple tables through a single client. All subscribed buckets (across
- * different tables) are polled fairly and returned in one {@link MultiTableRecords} result.
- *
- * <p>Unlike {@link LogScanner} which is bound to a single table, {@code MultiTableLogScanner}
- * allows subscribing to buckets across different tables. Per-table projection and filter pushdown
- * are configured on the {@link org.apache.fluss.client.table.scanner.MultiTableScan} builder, not
- * on {@code subscribe}.
+ * Reads log data from multiple tables through a single client. The scanner polls buckets fairly
+ * across tables and returns their records in one {@link MultiTableRecords} result.
  *
  * <p>{@code MultiTableLogScanner} is NOT thread-safe (consistent with {@link LogScanner}). It is
  * the responsibility of the user to ensure that multithreaded access is properly synchronized.
  *
- * <p>With automatic commits enabled, both {@link #poll(Duration)} and {@link #close()} submit the
- * current consumed offsets asynchronously when the configured interval has elapsed. Closing waits
- * for outstanding commits using {@code client.request-timeout}. To confirm the final positions have
- * been committed, call {@link #commitSync()} before closing. See {@link OffsetCommitCallback} for
- * callback delivery.
+ * <p>{@link #consume(Collection)} subscribes by table path. If a table is dropped and recreated,
+ * the scanner picks up the new table ID and its own group offsets when the coordinator recomputes
+ * the assignment. Recreating a table alone does not trigger a rebalance. Passing an empty
+ * collection of table paths is equivalent to calling {@link #stopConsume()}.
+ *
+ * <p>Use {@code subscribe(...)} to select buckets manually or {@code consume(...)} to let the
+ * consumer group assign them. Mixing active modes throws {@link IllegalStateException}. To switch
+ * to managed consumption, unsubscribe all manual buckets first. To switch to manual subscriptions,
+ * call {@link #stopConsume()} first, even if the group has assigned no buckets yet.
+ *
+ * <p>Managed consumption requires {@code client.consumer.group.id} on the connection and starts at
+ * the committed offset or follows the configured reset policy. Poll regularly to receive assignment
+ * changes and maintain membership.
+ *
+ * <p>With automatic commits enabled, polling periodically submits consumed offsets asynchronously.
+ * Managed scanners also commit the positions of buckets they release during a rebalance or when you
+ * call {@link #stopConsume()} or {@link #close()}. Manual scanners check the periodic interval once
+ * more on close. See {@link OffsetCommitCallback} for callback delivery.
  *
  * @since 0.7
  */
 @PublicEvolving
 public interface MultiTableLogScanner extends AutoCloseable {
+
+    /** Starts or updates managed consumption of the given tables without a rebalance listener. */
+    default void consume(Collection<TablePath> tables) {
+        consume(tables, null);
+    }
+
+    /**
+     * Joins the consumer group or replaces the current table paths and optional rebalance listener.
+     * Call {@link #poll(Duration)} to receive assignments.
+     *
+     * @throws org.apache.fluss.exception.InvalidConsumerGroupIdException if the configured group ID
+     *     is missing or invalid
+     * @throws IllegalStateException if any manual subscriptions remain or the call is made from a
+     *     rebalance callback
+     */
+    default void consume(
+            Collection<TablePath> tables, @Nullable ConsumerRebalanceListener listener) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns an immutable snapshot of the managed subscription, including currently absent tables.
+     */
+    default Set<TablePath> subscription() {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Releases assigned buckets and leaves the consumer group, if joined. The scanner can then
+     * accept manual subscriptions or resume managed consumption.
+     *
+     * @throws IllegalStateException if any manual subscriptions remain or the call is made from a
+     *     rebalance callback
+     */
+    default void stopConsume() {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Returns an immutable snapshot of the currently assigned or manually subscribed buckets. */
+    default Set<TableBucket> assignment() {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the next fetch offset. Throws {@link IllegalStateException} if the bucket is
+     * unassigned.
+     */
+    default long position(TableBucket bucket) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the group's committed offsets, omitting buckets with no commit, using the request
+     * timeout.
+     */
+    default Map<TableBucket, OffsetMetadata> committed(Set<TableBucket> buckets) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Returns the group's committed offsets, omitting uncommitted buckets. Throws {@link
+     * org.apache.fluss.exception.TimeoutException} on timeout.
+     */
+    default Map<TableBucket, OffsetMetadata> committed(Set<TableBucket> buckets, Duration timeout) {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Sets the next fetch position of an assigned bucket to a non-negative offset. */
+    default void seek(TableBucket bucket, long offset) {
+        throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Seeks to the earliest available offsets. An empty collection selects all assigned buckets.
+     */
+    default void seekToBeginning(Collection<TableBucket> buckets) {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Seeks to the log end. An empty collection selects all assigned buckets. */
+    default void seekToEnd(Collection<TableBucket> buckets) {
+        throw new UnsupportedOperationException();
+    }
 
     /**
      * The earliest offset to fetch from. Fluss uses "-2" to indicate fetching from log start
@@ -61,18 +156,18 @@ public interface MultiTableLogScanner extends AutoCloseable {
     long NO_STOPPING_OFFSET = LogScanner.NO_STOPPING_OFFSET;
 
     /**
-     * Poll log data from all subscribed table buckets.
+     * Polls log data from all manually subscribed or group-assigned buckets.
      *
      * <p>On each poll, the scanner will try to use the last scanned offset as the starting offset
-     * and fetch sequentially for each subscribed bucket. The result may contain records from
-     * multiple tables.
+     * and fetch sequentially for each bucket. The result may contain records from multiple tables.
      *
      * <p>The timeout is shared by committed-offset lookup and waiting for fetched records.
      *
      * @param timeout the timeout to poll.
      * @return the result of poll, organized by {@link TablePath} and {@link
      *     org.apache.fluss.metadata.TableBucket}.
-     * @throws IllegalStateException if the scanner is not subscribed to any buckets.
+     * @throws IllegalStateException if the scanner has neither an active consumer group
+     *     subscription nor manually subscribed buckets.
      * @throws org.apache.fluss.exception.LogDecodeException if a log batch cannot be decoded. The
      *     exception provides a verified resume offset when available.
      */

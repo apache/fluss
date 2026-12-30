@@ -229,6 +229,46 @@ public class TabletServerMetadataCacheTest {
     }
 
     @Test
+    void testTableTopologyChanges() {
+        updateMetadata(tableMetadataList, Collections.emptyList());
+        Map<Long, TableTopologyMeta> original =
+                serverMetadataCache.getSnapshot().getTableTopologyByTableId();
+        assertThat(original.get(DATA1_TABLE_ID).isPartitioned()).isFalse();
+        assertThat(original.get(partitionTableId).isPartitioned()).isTrue();
+        assertThatThrownBy(original::clear).isInstanceOf(UnsupportedOperationException.class);
+
+        TableInfo expanded =
+                TableInfo.of(
+                        partitionedTablePath,
+                        partitionTableId,
+                        0,
+                        DATA1_PARTITIONED_TABLE_DESCRIPTOR.withBucketCount(6),
+                        DEFAULT_REMOTE_DATA_DIR,
+                        100L,
+                        101L,
+                        1L);
+        pushTable(new TableMetadata(expanded, Collections.emptyList()));
+        pushTable(tableMetadataList.get(1)); // A stale epoch must not undo the expansion.
+        TableTopologyMeta topology =
+                serverMetadataCache.getSnapshot().getTableTopologyByTableId().get(partitionTableId);
+        assertThat(topology.getNumBuckets()).isEqualTo(6);
+        assertThat(topology.getBucketCountEpoch()).isEqualTo(1L);
+        assertThat(original.get(partitionTableId).getNumBuckets()).isEqualTo(3);
+        assertThat(original.get(partitionTableId).getBucketCountEpoch()).isZero();
+
+        long replacementId = partitionTableId + 1;
+        TableInfo replacement = partitionTableInfo(replacementId, 0);
+        pushTable(new TableMetadata(replacement, Collections.emptyList()));
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsOnlyKeys(DATA1_TABLE_ID, replacementId)
+                .containsEntry(replacementId, new TableTopologyMeta(replacement));
+
+        pushTable(new TableMetadata(replacement, Collections.emptyList(), true));
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsOnlyKeys(DATA1_TABLE_ID);
+    }
+
+    @Test
     void testUpdateClusterMetadataRequest() {
         serverMetadataCache.updateClusterMetadata(
                 new ClusterMetadata(
@@ -1404,12 +1444,15 @@ public class TabletServerMetadataCacheTest {
 
     @Test
     void testCacheAsideLoadPopulatesPartitionMetadata() {
-        updateMetadata(tableMetadataList, Collections.emptyList());
+        serverMetadataCache.updateTableMetadata(
+                tableMetadataList, serverMetadataCache.getSnapshot());
         PhysicalTablePath partitionPath =
                 PhysicalTablePath.of(partitionedTablePath, partitionName1);
 
         loadPartitionMetadata(() -> {});
 
+        assertThat(serverMetadataCache.getSnapshot().getTableTopologyByTableId())
+                .containsEntry(partitionTableId, new TableTopologyMeta(partitionTableInfo));
         assertThat(serverMetadataCache.getPhysicalTablePath(partitionId1)).hasValue(partitionPath);
         assertThat(serverMetadataCache.getPartitionMetadata(partitionPath))
                 .hasValueSatisfying(

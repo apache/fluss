@@ -27,6 +27,7 @@ import org.apache.fluss.config.Configuration;
 import org.apache.fluss.exception.ConsumerGroupOwnerNotAvailableException;
 import org.apache.fluss.exception.NetworkException;
 import org.apache.fluss.exception.NotConsumerGroupOwnerException;
+import org.apache.fluss.exception.UnknownMemberIdException;
 import org.apache.fluss.metadata.TableBucket;
 import org.apache.fluss.metadata.TableInfo;
 import org.apache.fluss.metadata.TablePath;
@@ -51,6 +52,8 @@ import org.apache.fluss.utils.clock.Clock;
 import org.apache.fluss.utils.clock.ManualClock;
 
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.time.Duration;
 import java.util.ArrayList;
@@ -465,6 +468,9 @@ class ConsumerGroupClientTest {
 
         CommitConsumerOffsetsRequest request = captured.get();
         assertThat(request.getGroupId()).isEqualTo("group-1");
+        assertThat(request.hasMemberId()).isFalse();
+        assertThat(request.hasMemberEpoch()).isFalse();
+        assertThat(request.hasInstanceId()).isFalse();
         assertThat(request.getTablesList()).hasSize(2);
         // Verify both tables are present regardless of order
         assertThat(request.getTablesList())
@@ -488,6 +494,109 @@ class ConsumerGroupClientTest {
                 .isEqualTo(5L);
         manager.invokeCompletedOffsetCommitCallbacks();
         assertThat(callbackError.get(5, TimeUnit.SECONDS)).isNull();
+    }
+
+    @Test
+    void testManagedCommitsPreserveOrderAcrossDiscovery() {
+        CompletableFuture<FindConsumerGroupOwnerResponse> discovery = new CompletableFuture<>();
+        List<Long> received = new ArrayList<>();
+        TestTabletServerGateway gateway =
+                gateway(
+                        request -> discovery,
+                        request -> {
+                            received.add(request.getTableAt(0).getBucketAt(0).getOffset());
+                            return CompletableFuture.completedFuture(
+                                    new CommitConsumerOffsetsResponse());
+                        });
+        try (ConsumerGroupClient manager =
+                new ConsumerGroupClient(conf, metadataUpdater(gateway), logScannerStatus)) {
+            manager.updateMembership("member", 3);
+            manager.commitOffsetsAsync(sampleOffsets(), (offsets, error) -> {});
+            manager.commitOffsetsAsync(
+                    Collections.singletonMap(new TableBucket(1L, 0), new OffsetMetadata(20L)),
+                    (offsets, error) -> {});
+            discovery.complete(ownerResponse(TestingMetadataUpdater.NODE1));
+            assertThat(received).containsExactly(10L, 20L);
+        }
+    }
+
+    @Test
+    void testManagedCommitsUseMembershipAtSubmission() {
+        CompletableFuture<FindConsumerGroupOwnerResponse> discovery = new CompletableFuture<>();
+        List<CommitConsumerOffsetsRequest> commits = new ArrayList<>();
+        TestTabletServerGateway gateway =
+                gateway(
+                        request -> discovery,
+                        request -> {
+                            commits.add(request);
+                            return CompletableFuture.completedFuture(
+                                    new CommitConsumerOffsetsResponse());
+                        });
+        ManualClock clock = new ManualClock();
+        conf.set(ConfigOptions.CLIENT_CONSUMER_AUTO_COMMIT_ENABLED, true);
+        try (ConsumerGroupClient manager =
+                new ConsumerGroupClient(
+                        conf, metadataUpdater(gateway), logScannerStatus, clock, 0L)) {
+            manager.updateMembership("member", 3);
+            CompletableFuture<Exception> callback = new CompletableFuture<>();
+            manager.commitOffsetsAsync(
+                    sampleOffsets(), (ignored, error) -> callback.complete(error));
+            // An in-flight commit must not acquire a newer epoch during owner discovery.
+            manager.updateMembership("member", 4);
+            discovery.complete(ownerResponse(TestingMetadataUpdater.NODE2));
+            manager.invokeCompletedOffsetCommitCallbacks();
+            assertThat(callback).isCompletedWithValue(null);
+            assertThat(manager.commitOffsetsSync(sampleOffsets(), 5000L)).isTrue();
+
+            manager.updateMembership("member", 5);
+            clock.advanceTime(conf.get(ConfigOptions.CLIENT_CONSUMER_AUTO_COMMIT_INTERVAL));
+            assertThat(manager.maybeAutoCommitOffsetsAsync()).isTrue();
+            manager.resetMembership();
+            assertThatThrownBy(() -> manager.commitOffsetsSync(sampleOffsets(), 5000L))
+                    .isInstanceOf(UnknownMemberIdException.class);
+            assertThat(commits)
+                    .extracting(CommitConsumerOffsetsRequest::getMemberEpoch)
+                    .containsExactly(3, 4, 5);
+            assertThat(commits)
+                    .allSatisfy(
+                            request -> {
+                                assertThat(request.getMemberId()).isEqualTo("member");
+                                assertThat(request.hasInstanceId()).isFalse();
+                            });
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = Errors.class,
+            names = {"STALE_MEMBER_EPOCH", "UNKNOWN_MEMBER_ID"})
+    void testManagedCommitFencingIsPropagatedWithoutRetry(Errors fencingError) {
+        AtomicInteger attempts = new AtomicInteger();
+        TestTabletServerGateway gateway =
+                gateway(
+                        request ->
+                                CompletableFuture.completedFuture(
+                                        ownerResponse(TestingMetadataUpdater.NODE2)),
+                        request -> {
+                            attempts.incrementAndGet();
+                            return completedExceptionally(fencingError.exception());
+                        });
+        try (ConsumerGroupClient manager =
+                new ConsumerGroupClient(
+                        conf, metadataUpdater(gateway), logScannerStatus, new TickingClock(), 0L)) {
+            manager.updateMembership("member", 3);
+            assertThatThrownBy(() -> manager.commitOffsetsSync(sampleOffsets(), 100L))
+                    .isExactlyInstanceOf(fencingError.exception().getClass());
+            assertThat(attempts).hasValue(1);
+
+            AtomicReference<Exception> callbackError = new AtomicReference<>();
+            manager.commitOffsetsAsync(
+                    sampleOffsets(), (ignored, error) -> callbackError.set(error));
+            manager.invokeCompletedOffsetCommitCallbacks();
+            assertThat(callbackError.get())
+                    .isExactlyInstanceOf(fencingError.exception().getClass());
+            assertThat(attempts).hasValue(2);
+        }
     }
 
     @Test

@@ -44,6 +44,8 @@ import javax.annotation.Nullable;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.ConcurrentModificationException;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.BiPredicate;
 
 /**
@@ -181,7 +183,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
 
     @Override
     protected String notSubscribedMessage() {
-        return "LogScanner is not subscribed any buckets.";
+        return "LogScanner is not subscribed to any buckets. Call subscribe(...) or consume() before polling.";
     }
 
     /**
@@ -232,23 +234,15 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         try {
             long startNanos = System.nanoTime();
             long timeoutNanos = timeout.toNanos();
-            if (!logScannerStatus.prepareToPoll()) {
-                throw new IllegalStateException("LogScanner is not subscribed any buckets.");
-            }
-
-            if (!initializeCommittedOffsets(startNanos, timeoutNanos)) {
+            if (!startPoll(startNanos, timeoutNanos)) {
                 return ArrowScanRecords.EMPTY;
             }
-            maybeAutoCommit();
-            invokeCompletedOffsetCommitCallbacks();
-
-            scannerMetricGroup.recordPollStart(System.currentTimeMillis());
             do {
-                logFetcher.resetPositionsIfNeeded();
+                prepareFetch();
                 ArrowScanRecords scanRecords = pollForRecordBatches();
                 if (scanRecords.isEmpty()) {
                     try {
-                        if (!logFetcher.awaitNotEmpty(startNanos + timeoutNanos)) {
+                        if (!awaitFetch(startNanos + timeoutNanos)) {
                             return scanRecords;
                         }
                     } catch (WakeupException e) {
@@ -278,6 +272,19 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         return logFetcher.collectArrowFetch();
     }
 
+    /** {@inheritDoc} */
+    @Override
+    public void consume(@Nullable ConsumerRebalanceListener listener) {
+        consume(Collections.singleton(tablePath), tableId, listener);
+    }
+
+    @Override
+    boolean registerAssignment(Set<TableBucket> added, Map<Long, TablePath> paths) {
+        super.registerAssignment(added, paths);
+        logFetcher.registerTable(scanSpec, schemaGetter);
+        return true;
+    }
+
     @Override
     public void subscribe(int bucket, long offset) {
         if (isPartitionedTable) {
@@ -288,6 +295,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableBucket tableBucket = new TableBucket(tableId, bucket);
             this.logFetcher.registerTable(scanSpec, schemaGetter);
             this.metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
@@ -304,6 +312,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableBucket tableBucket = new TableBucket(tableId, bucket);
             logFetcher.registerTable(scanSpec, schemaGetter);
             metadataUpdater.checkAndUpdateTableMetadata(Collections.singleton(tablePath));
@@ -323,6 +332,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableBucket tableBucket = new TableBucket(tableId, partitionId, bucket);
             this.logFetcher.registerTable(scanSpec, schemaGetter);
             // we make assumption that the partition id must belong to the current table
@@ -343,6 +353,7 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
+            requireManualMode();
             TableBucket tableBucket = new TableBucket(tableId, partitionId, bucket);
             logFetcher.registerTable(scanSpec, schemaGetter);
             metadataUpdater.checkAndUpdatePartitionMetadata(
@@ -361,8 +372,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
-            TableBucket tableBucket = new TableBucket(tableId, partitionId, bucket);
-            logScannerStatus.unassignScanBuckets(Collections.singletonList(tableBucket));
+            requireManualMode();
+            unsubscribeBucket(new TableBucket(tableId, partitionId, bucket));
         } finally {
             release();
         }
@@ -378,8 +389,8 @@ public class LogScannerImpl extends AbstractLogScanner<ScanRecords> implements L
         }
         acquireAndEnsureOpen();
         try {
-            TableBucket tableBucket = new TableBucket(tableId, bucket);
-            logScannerStatus.unassignScanBuckets(Collections.singletonList(tableBucket));
+            requireManualMode();
+            unsubscribeBucket(new TableBucket(tableId, bucket));
         } finally {
             release();
         }

@@ -26,6 +26,8 @@ import org.apache.fluss.rpc.messages.ApiVersionsRequest;
 import org.apache.fluss.rpc.messages.ApiVersionsResponse;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsRequest;
 import org.apache.fluss.rpc.messages.CommitConsumerOffsetsResponse;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatRequest;
+import org.apache.fluss.rpc.messages.ConsumerGroupHeartbeatResponse;
 import org.apache.fluss.rpc.messages.DatabaseExistsRequest;
 import org.apache.fluss.rpc.messages.DatabaseExistsResponse;
 import org.apache.fluss.rpc.messages.DeleteConsumerGroupsRequest;
@@ -36,6 +38,8 @@ import org.apache.fluss.rpc.messages.DescribeBucketsRequest;
 import org.apache.fluss.rpc.messages.DescribeBucketsResponse;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsRequest;
 import org.apache.fluss.rpc.messages.DescribeClusterConfigsResponse;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupRequest;
+import org.apache.fluss.rpc.messages.DescribeConsumerGroupResponse;
 import org.apache.fluss.rpc.messages.FetchLogRequest;
 import org.apache.fluss.rpc.messages.FetchLogResponse;
 import org.apache.fluss.rpc.messages.FindConsumerGroupOwnerRequest;
@@ -407,6 +411,22 @@ public class TestTabletServerGateway implements TabletServerGateway {
             FindConsumerGroupOwnerRequest request) {
         return completedExceptionally(
                 new UnsupportedOperationException("findConsumerGroupOwner is not supported"));
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<ConsumerGroupHeartbeatResponse> consumerGroupHeartbeat(
+            ConsumerGroupHeartbeatRequest request) {
+        return completedExceptionally(
+                new UnsupportedOperationException("consumerGroupHeartbeat is not supported"));
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public CompletableFuture<DescribeConsumerGroupResponse> describeConsumerGroup(
+            DescribeConsumerGroupRequest request) {
+        return completedExceptionally(
+                new UnsupportedOperationException("describeConsumerGroup is not supported"));
     }
 
     @Override
