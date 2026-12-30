@@ -34,7 +34,6 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
-import io.github.fluss_contrib.rocksdb.DataBlockIndexType;
 import io.github.fluss_contrib.rocksdb.FlushOptions;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
@@ -548,8 +547,6 @@ class RocksDBResourceContainerTest {
             assertThat(columnOptions.maxWriteBufferNumber()).isEqualTo(4);
             assertThat(columnOptions.minWriteBufferNumberToMerge()).isEqualTo(2);
             assertThat(columnOptions.writeBufferSize()).isEqualTo(64 * SizeUnit.MB);
-            assertThat(columnOptions.memtableWholeKeyFiltering()).isTrue();
-            assertThat(columnOptions.memtablePrefixBloomSizeRatio()).isEqualTo(0.02);
             assertThat(columnOptions.compressionPerLevel())
                     .isEqualTo(
                             Arrays.asList(
@@ -561,9 +558,6 @@ class RocksDBResourceContainerTest {
                     (BlockBasedTableConfig) columnOptions.tableFormatConfig();
             assertThat(tableConfig.blockSize()).isEqualTo(4 * SizeUnit.KB);
             assertThat(tableConfig.metadataBlockSize()).isEqualTo(8 * SizeUnit.KB);
-            assertThat(tableConfig.dataBlockIndexType())
-                    .isEqualTo(DataBlockIndexType.kDataBlockBinaryAndHash);
-            assertThat(tableConfig.dataBlockHashTableUtilRatio()).isEqualTo(0.75);
             assertThat(optionsContainer.getBlockCache()).isInstanceOf(HyperClockCache.class);
             assertThat(tableConfig.filterPolicy() instanceof BloomFilter).isTrue();
         }

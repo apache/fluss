@@ -36,7 +36,6 @@ import io.github.fluss_contrib.rocksdb.ColumnFamilyOptions;
 import io.github.fluss_contrib.rocksdb.CompactionStyle;
 import io.github.fluss_contrib.rocksdb.CompressionType;
 import io.github.fluss_contrib.rocksdb.DBOptions;
-import io.github.fluss_contrib.rocksdb.DataBlockIndexType;
 import io.github.fluss_contrib.rocksdb.HyperClockCache;
 import io.github.fluss_contrib.rocksdb.IndexType;
 import io.github.fluss_contrib.rocksdb.InfoLogLevel;
@@ -484,9 +483,6 @@ public class RocksDBResourceContainer implements AutoCloseable {
         currentOptions.setWriteBufferSize(
                 internalGetOption(ConfigOptions.KV_WRITE_BUFFER_SIZE).getBytes());
 
-        // OptimizeForPointLookup would replace the table factory and its block cache.
-        currentOptions.setMemtableWholeKeyFiltering(true).setMemtablePrefixBloomSizeRatio(0.02);
-
         currentOptions.setMaxWriteBufferNumber(
                 internalGetOption(ConfigOptions.KV_MAX_WRITE_BUFFER_NUMBER));
 
@@ -513,10 +509,6 @@ public class RocksDBResourceContainer implements AutoCloseable {
                 .setFormatVersion(FROCKSDB_COMPATIBLE_FORMAT_VERSION)
                 .setChecksumType(ChecksumType.kCRC32c)
                 .setUniformCvThreshold(-1);
-
-        blockBasedTableConfig
-                .setDataBlockIndexType(DataBlockIndexType.kDataBlockBinaryAndHash)
-                .setDataBlockHashTableUtilRatio(0.75);
 
         blockBasedTableConfig.setBlockSize(
                 internalGetOption(ConfigOptions.KV_BLOCK_SIZE).getBytes());
