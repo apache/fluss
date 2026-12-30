@@ -201,9 +201,8 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
         }
         flinkMetricRegistry = null;
 
-        // Rethrow exception for the case in which close is called before writer() and flush().
-        checkAsyncException();
-
+        // Failed writes are reported by flush(). Throwing them here would shut down the task
+        // manager in Flink 2.2+.
         LOG.info("Finished closing Fluss sink function.");
     }
 
@@ -237,7 +236,7 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
      * Logic needs to be invoked by write AND flush since we support various semantics.
      */
     protected void checkAsyncException() throws IOException {
-        // reset this exception since we could close the writer later on
+        // reset the exception to report it only once
         Throwable throwable = asyncWriterException;
         if (throwable != null) {
             asyncWriterException = null;

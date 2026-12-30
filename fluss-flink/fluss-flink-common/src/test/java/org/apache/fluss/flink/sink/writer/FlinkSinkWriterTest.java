@@ -41,6 +41,7 @@ import org.apache.fluss.row.GenericRow;
 import org.apache.fluss.row.InternalRow;
 import org.apache.fluss.server.testutils.FlussClusterExtension;
 import org.apache.fluss.types.DataTypes;
+import org.apache.fluss.utils.function.ThrowingRunnable;
 
 import org.apache.flink.api.common.operators.MailboxExecutor;
 import org.apache.flink.api.connector.sink2.SinkWriter;
@@ -72,6 +73,7 @@ import java.util.function.BiConsumer;
 
 import static org.apache.fluss.testutils.DataTestUtils.row;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link org.apache.fluss.flink.sink.writer.FlinkSinkWriter}. */
@@ -386,14 +388,13 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
     }
 
     @Test
-    void testCloseExceptionWhenFlussUnavailable() throws Exception {
+    void testCloseWithFailedWrites() throws Exception {
         testExceptionWhenFlussUnavailable(
                 (writer, mailboxExecutor) -> {
                     // Flush client here to make sure last write is finished but not check
                     // exception.
                     writer.getTableWriter().flush();
-                    assertThatThrownBy(writer::close)
-                            .hasRootCauseExactlyInstanceOf(NetworkException.class);
+                    assertThatCode(writer::close).doesNotThrowAnyException();
                 });
     }
 
@@ -427,17 +428,10 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
             writer.write(
                     GenericRowData.of(1, StringData.fromString("a")), new MockSinkWriterContext());
 
-            // close must return promptly instead of waiting for the pending record
+            // close must return promptly instead of waiting for the pending record, and must not
+            // throw its failure
             CompletableFuture<Void> closeFuture =
-                    CompletableFuture.runAsync(
-                            () -> {
-                                try {
-                                    writer.close();
-                                } catch (Exception e) {
-                                    // exceptions (e.g. pending record failures) are
-                                    // acceptable; blocking is not
-                                }
-                            });
+                    CompletableFuture.runAsync(ThrowingRunnable.unchecked(writer::close));
             assertThat(closeFuture).succeedsWithin(Duration.ofSeconds(30));
         } finally {
             flussClusterExtension.close();
