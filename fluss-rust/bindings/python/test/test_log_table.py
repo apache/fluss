@@ -831,6 +831,57 @@ async def test_write_pandas(connection, admin):
     await admin.drop_table(table_path, ignore_if_not_exists=False)
 
 
+async def test_append_pandas_timestamps(connection, admin):
+    """Test that rows of a DataFrame store what write_pandas() stores."""
+    import pandas as pd
+
+    table_path = fluss.TablePath("fluss", "py_test_append_pandas_timestamps")
+    await admin.drop_table(table_path, ignore_if_not_exists=True)
+
+    pa_schema = pa.schema(
+        [
+            pa.field("id", pa.int32()),
+            pa.field("ntz", pa.timestamp("ns")),
+            pa.field("ltz", pa.timestamp("ns", tz="UTC")),
+        ]
+    )
+    table_descriptor = fluss.TableDescriptor(fluss.Schema(pa_schema))
+    await admin.create_table(table_path, table_descriptor, ignore_if_exists=False)
+
+    ntz = pd.to_datetime(
+        [
+            "2026-01-01 00:00:00.123456789",
+            None,
+            "1969-12-31 23:59:59.999999999",
+            "1900-01-01 00:00:00.000000001",
+        ],
+        format="ISO8601",
+    ).as_unit("ns")
+    df = pd.DataFrame(
+        {"id": range(4), "ntz": ntz, "ltz": ntz.tz_localize("America/New_York")}
+    )
+
+    table = await connection.get_table(table_path)
+    writer = table.new_append().create_writer()
+    for row in df.to_dict("records"):
+        writer.append(row)
+    await writer.flush()
+    writer.write_pandas(df.assign(id=df["id"] + 4))
+    await writer.flush()
+
+    num_buckets = (await admin.get_table_info(table_path)).num_buckets
+    scanner = await table.new_scan().create_record_batch_log_scanner()
+    scanner.subscribe_buckets({i: fluss.EARLIEST_OFFSET for i in range(num_buckets)})
+    result = (await scanner.to_arrow()).sort_by("id")
+
+    for name in ("ntz", "ltz"):
+        expected = pa.array(df[name], type=pa_schema.field(name).type)
+        assert result[name].slice(0, 4).combine_chunks().equals(expected)
+        assert result[name].slice(4, 4).combine_chunks().equals(expected)
+
+    await admin.drop_table(table_path, ignore_if_not_exists=False)
+
+
 async def test_partitioned_table_to_arrow(connection, admin, wait_for_table_ready):
     """Test to_arrow() on partitioned tables."""
     table_path = fluss.TablePath("fluss", "py_test_partitioned_to_arrow")

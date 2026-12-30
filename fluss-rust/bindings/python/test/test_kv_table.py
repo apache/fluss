@@ -860,6 +860,90 @@ async def test_datetime_before_epoch(connection, admin):
     await admin.drop_table(table_path, ignore_if_not_exists=False)
 
 
+async def test_pandas_nat_is_null(connection, admin):
+    """Test that pd.NaT is null in date and time columns, also when nested."""
+    import pandas as pd
+
+    table_path = fluss.TablePath("fluss", "py_test_kv_pandas_nat")
+    await admin.drop_table(table_path, ignore_if_not_exists=True)
+
+    ts = pa.timestamp("ns")
+    schema = fluss.Schema(
+        pa.schema(
+            [
+                pa.field("id", pa.int32()),
+                pa.field("ntz", ts),
+                pa.field("ltz", pa.timestamp("us", tz="UTC")),
+                pa.field("d", pa.date32()),
+                pa.field("t", pa.time32("ms")),
+                pa.field("arr", pa.list_(ts)),
+                pa.field("m", pa.map_(pa.string(), ts)),
+                pa.field("r", pa.struct([pa.field("ts", ts)])),
+            ]
+        ),
+        primary_keys=["id"],
+    )
+    await admin.create_table(table_path, fluss.TableDescriptor(schema))
+
+    table = await connection.get_table(table_path)
+    writer = table.new_upsert().create_writer()
+    row = {
+        "id": 1,
+        "ntz": pd.NaT,
+        "ltz": pd.NaT,
+        "d": pd.NaT,
+        "t": pd.NaT,
+        "arr": [pd.NaT, pd.Timestamp("2026-01-01")],
+        "m": {"a": pd.NaT},
+        "r": {"ts": pd.NaT},
+    }
+    await _upsert_and_wait(writer, row)
+
+    result = await table.new_lookup().create_lookuper().lookup({"id": 1})
+    assert result == {
+        "id": 1,
+        "ntz": None,
+        "ltz": None,
+        "d": None,
+        "t": None,
+        "arr": [None, datetime(2026, 1, 1)],
+        "m": [("a", None)],
+        "r": {"ts": None},
+    }
+
+    await admin.drop_table(table_path, ignore_if_not_exists=False)
+
+
+async def test_pandas_timestamp_primary_key(connection, admin):
+    """Test pd.Timestamp and pd.NaT in a TIMESTAMP(6) primary key."""
+    import pandas as pd
+
+    table_path = fluss.TablePath("fluss", "py_test_kv_pandas_timestamp_key")
+    await admin.drop_table(table_path, ignore_if_not_exists=True)
+
+    schema = fluss.Schema(
+        pa.schema([pa.field("ts", pa.timestamp("us")), pa.field("v", pa.int32())]),
+        primary_keys=["ts"],
+    )
+    await admin.create_table(table_path, fluss.TableDescriptor(schema))
+
+    table = await connection.get_table(table_path)
+    writer = table.new_upsert().create_writer()
+    lookuper = table.new_lookup().create_lookuper()
+
+    # Digits the column can't hold must not end up in the key
+    key = pd.Timestamp("2026-01-01 00:00:00.123456789")
+    await _upsert_and_wait(writer, {"ts": key, "v": 1})
+    for lookup_key in (key, datetime(2026, 1, 1, 0, 0, 0, 123456)):
+        result = await lookuper.lookup({"ts": lookup_key})
+        assert result is not None and result["v"] == 1
+
+    with pytest.raises(fluss.FlussError):
+        await _upsert_and_wait(writer, {"ts": pd.NaT, "v": 2})
+
+    await admin.drop_table(table_path, ignore_if_not_exists=False)
+
+
 async def test_prefix_lookup_partitioned(connection, admin):
     """Test ordered prefix results and key isolation across populated partitions."""
     table_path = fluss.TablePath("fluss", "py_test_prefix_lookup_partitioned")

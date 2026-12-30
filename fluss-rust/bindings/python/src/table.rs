@@ -1398,6 +1398,14 @@ fn python_value_to_datum(value: &Bound<PyAny>, data_type: &DataType) -> PyResult
     }
 
     match data_type {
+        DataType::Date(_)
+        | DataType::Time(_)
+        | DataType::Timestamp(_)
+        | DataType::TimestampLTz(_)
+            if is_pandas_nat(value) =>
+        {
+            Ok(Datum::Null)
+        }
         DataType::Variant(_) => Err(FlussError::new_err(
             "VARIANT row conversion is not supported",
         )),
@@ -1474,8 +1482,8 @@ fn python_value_to_datum(value: &Bound<PyAny>, data_type: &DataType) -> PyResult
         }
         DataType::Date(_) => python_date_to_datum(value),
         DataType::Time(_) => python_time_to_datum(value),
-        DataType::Timestamp(_) => python_datetime_to_timestamp_ntz(value),
-        DataType::TimestampLTz(_) => python_datetime_to_timestamp_ltz(value),
+        DataType::Timestamp(dt) => python_datetime_to_timestamp_ntz(value, dt.precision()),
+        DataType::TimestampLTz(dt) => python_datetime_to_timestamp_ltz(value, dt.precision()),
         DataType::Array(array_type) => {
             let element_type = array_type.get_element_type();
             if value.is_instance_of::<PyString>() {
@@ -2179,8 +2187,12 @@ fn python_time_to_datum(value: &Bound<PyAny>) -> PyResult<fcore::row::Datum<'sta
 
 /// Convert Python datetime-like object to Datum::TimestampNtz.
 /// Supports: datetime.datetime (naive preferred), pd.Timestamp, np.datetime64
-fn python_datetime_to_timestamp_ntz(value: &Bound<PyAny>) -> PyResult<fcore::row::Datum<'static>> {
+fn python_datetime_to_timestamp_ntz(
+    value: &Bound<PyAny>,
+    precision: u32,
+) -> PyResult<fcore::row::Datum<'static>> {
     let (epoch_millis, nano_of_milli) = extract_datetime_components_ntz(value)?;
+    let nano_of_milli = nano_of_milli + pandas_sub_micro_nanos(value, precision)?;
 
     let ts = fcore::row::TimestampNtz::from_millis_nanos(epoch_millis, nano_of_milli)
         .map_err(|e| FlussError::new_err(format!("Failed to create TimestampNtz: {e}")))?;
@@ -2191,8 +2203,12 @@ fn python_datetime_to_timestamp_ntz(value: &Bound<PyAny>) -> PyResult<fcore::row
 /// Convert Python datetime-like object to Datum::TimestampLtz.
 /// For naive datetimes, assumes UTC. For aware datetimes, converts to UTC.
 /// Supports: datetime.datetime, pd.Timestamp, np.datetime64
-fn python_datetime_to_timestamp_ltz(value: &Bound<PyAny>) -> PyResult<fcore::row::Datum<'static>> {
+fn python_datetime_to_timestamp_ltz(
+    value: &Bound<PyAny>,
+    precision: u32,
+) -> PyResult<fcore::row::Datum<'static>> {
     let (epoch_millis, nano_of_milli) = extract_datetime_components_ltz(value)?;
+    let nano_of_milli = nano_of_milli + pandas_sub_micro_nanos(value, precision)?;
 
     let ts = fcore::row::TimestampLtz::from_millis_nanos(epoch_millis, nano_of_milli)
         .map_err(|e| FlussError::new_err(format!("Failed to create TimestampLtz: {e}")))?;
@@ -2204,7 +2220,7 @@ fn python_datetime_to_timestamp_ltz(value: &Bound<PyAny>) -> PyResult<fcore::row
 /// Uses integer arithmetic to avoid float precision issues.
 /// For clarity, tz-aware datetimes are rejected - use TimestampLtz for those.
 fn extract_datetime_components_ntz(value: &Bound<PyAny>) -> PyResult<(i64, i32)> {
-    // Try PyDateTime first
+    // Try PyDateTime first (pd.Timestamp is a subclass)
     if let Ok(dt) = value.cast::<PyDateTime>() {
         // Reject tz-aware datetime for NTZ - it's ambiguous what the user wants
         let tzinfo = dt.getattr("tzinfo")?;
@@ -2215,22 +2231,6 @@ fn extract_datetime_components_ntz(value: &Bound<PyAny>) -> PyResult<(i64, i32)>
             ));
         }
         return datetime_to_epoch_millis_as_utc(dt);
-    }
-
-    // Check for pandas Timestamp by verifying module name
-    if is_pandas_timestamp(value) {
-        // For NTZ, reject tz-aware pandas Timestamps for consistency with datetime behavior
-        if let Ok(tz) = value.getattr("tz") {
-            if !tz.is_none() {
-                return Err(FlussError::new_err(
-                    "TIMESTAMP (without timezone) requires a naive pd.Timestamp. \
-                     Got timezone-aware Timestamp. Either use tz_localize(None) or use TIMESTAMP_LTZ column.",
-                ));
-            }
-        }
-        // Naive pandas Timestamp: .value is nanoseconds since epoch (wall-clock as UTC)
-        let nanos: i64 = value.getattr("value")?.extract()?;
-        return Ok(nanos_to_millis_and_submillis(nanos.into()));
     }
 
     // Try to_pydatetime() for objects that support it
@@ -2256,7 +2256,7 @@ fn extract_datetime_components_ntz(value: &Bound<PyAny>) -> PyResult<(i64, i32)>
 /// Extract epoch milliseconds for TimestampLtz (instant in time, UTC-based).
 /// For naive datetimes, assumes UTC. For aware datetimes, converts to UTC.
 fn extract_datetime_components_ltz(value: &Bound<PyAny>) -> PyResult<(i64, i32)> {
-    // Try PyDateTime first
+    // Try PyDateTime first (pd.Timestamp is a subclass)
     if let Ok(dt) = value.cast::<PyDateTime>() {
         // Check if timezone-aware
         let tzinfo = dt.getattr("tzinfo")?;
@@ -2267,13 +2267,6 @@ fn extract_datetime_components_ltz(value: &Bound<PyAny>) -> PyResult<(i64, i32)>
             // Aware datetime: use timedelta from epoch to get correct UTC instant
             return datetime_to_epoch_millis_utc_aware(dt);
         }
-    }
-
-    // Check for pandas Timestamp
-    if is_pandas_timestamp(value) {
-        // pandas Timestamp.value is always nanoseconds since UTC epoch
-        let nanos: i64 = value.getattr("value")?.extract()?;
-        return Ok(nanos_to_millis_and_submillis(nanos.into()));
     }
 
     // Try to_pydatetime()
@@ -2361,21 +2354,32 @@ fn nanos_to_millis_and_submillis(nanos: i128) -> (i64, i32) {
     )
 }
 
-/// Check if value is a pandas Timestamp by examining its type.
-fn is_pandas_timestamp(value: &Bound<PyAny>) -> bool {
-    // Check module and class name to avoid importing pandas
-    if let Ok(cls) = value.get_type().getattr("__module__") {
-        if let Ok(module) = cls.extract::<&str>() {
-            if module.starts_with("pandas") {
-                if let Ok(name) = value.get_type().getattr("__name__") {
-                    if let Ok(name_str) = name.extract::<&str>() {
-                        return name_str == "Timestamp";
-                    }
-                }
-            }
-        }
+/// Nanoseconds below the microsecond of a pd.Timestamp, truncated to `precision`.
+/// 0 for a plain datetime, which has no nanoseconds.
+fn pandas_sub_micro_nanos(value: &Bound<PyAny>, precision: u32) -> PyResult<i32> {
+    if precision <= 6 || !is_pandas_datetime(value, "Timestamp") {
+        return Ok(0);
     }
-    false
+    let nanos: i32 = value.getattr("nanosecond")?.extract()?;
+    Ok(nanos - nanos % 10_i32.pow(9_u32.saturating_sub(precision)))
+}
+
+/// Check if value is pd.NaT, the missing value of pandas date and time columns.
+fn is_pandas_nat(value: &Bound<PyAny>) -> bool {
+    is_pandas_datetime(value, "NaTType")
+}
+
+/// Check if value is an instance of the given pandas subclass of datetime.
+fn is_pandas_datetime(value: &Bound<PyAny>, class_name: &str) -> bool {
+    if !value.is_instance_of::<PyDateTime>() || value.is_exact_instance_of::<PyDateTime>() {
+        return false;
+    }
+    // Check module and class name to avoid importing pandas
+    let cls = value.get_type();
+    cls.name().is_ok_and(|name| name == class_name)
+        && cls
+            .module()
+            .is_ok_and(|module| module.to_string_lossy().starts_with("pandas"))
 }
 
 /// Get type name

@@ -24,6 +24,9 @@ The Python client uses PyArrow types for schema definitions:
 
 All Python native types (`date`, `time`, `datetime`, `Decimal`) work when appending rows via dicts.
 
+`pandas.Timestamp` works for `TIMESTAMP` and `TIMESTAMP_LTZ` columns too. Digits beyond
+the column's precision are cut off. `pandas.NaT` is written as `null`.
+
 ## Nullability
 
 PyArrow field nullability is preserved when constructing Fluss schemas. By default, fields are nullable. Use `nullable=False` on `pa.field()` to create a `NOT NULL` column:
