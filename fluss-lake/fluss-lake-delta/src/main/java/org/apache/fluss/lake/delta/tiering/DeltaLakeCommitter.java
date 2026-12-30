@@ -187,6 +187,13 @@ public class DeltaLakeCommitter implements LakeCommitter<DeltaWriteResult, Delta
             return null;
         }
         Optional<String> properties = latest.getDomainMetadata(FLUSS_DOMAIN);
+        if (latestLakeSnapshotIdOfFluss != null
+                && (latest.getVersion() < latestLakeSnapshotIdOfFluss || !properties.isPresent())) {
+            throw new IllegalStateException(
+                    String.format(
+                            "Delta table %s was recreated after Fluss registered version %s.",
+                            tablePath, latestLakeSnapshotIdOfFluss));
+        }
         if (!properties.isPresent()) {
             return null;
         }

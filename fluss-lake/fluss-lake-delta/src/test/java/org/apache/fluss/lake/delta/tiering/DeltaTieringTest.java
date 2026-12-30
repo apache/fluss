@@ -249,6 +249,24 @@ class DeltaTieringTest {
     }
 
     @Test
+    void testMissingLakeSnapshotOnRecreatedTable() throws Exception {
+        TablePath tablePath = TablePath.of("fluss", "recreated_table");
+        TableInfo tableInfo = createTable(tablePath, false);
+        commitAsOtherWriter(DeltaConfig.tablePath(configuration, tablePath));
+
+        try (LakeCommitter<DeltaWriteResult, DeltaCommittable> committer =
+                createLakeCommitter(tablePath, tableInfo)) {
+            // the Delta table never had the version known to Fluss
+            assertThatThrownBy(() -> committer.getMissingLakeSnapshot(1000L))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("recreated_table");
+            assertThatThrownBy(() -> committer.getMissingLakeSnapshot(1L))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessageContaining("recreated_table");
+        }
+    }
+
+    @Test
     void testCommitFailsWhenOtherEngineChangesSchema() throws Exception {
         TablePath tablePath = TablePath.of("fluss", "schema_changed");
         TableInfo tableInfo = createTable(tablePath, false);
