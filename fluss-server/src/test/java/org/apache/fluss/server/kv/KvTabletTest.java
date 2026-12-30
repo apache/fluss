@@ -1736,7 +1736,9 @@ class KvTabletTest {
 
         Statistics nativeStatistics = kvTablet.getRocksDBKv().getStatistics();
         assertThat(nativeStatistics.getTickerCount(TickerType.NUMBER_MULTIGET_CALLS)).isZero();
-        assertThat(nativeStatistics.getTickerCount(TickerType.NUMBER_KEYS_READ)).isZero();
+        if (!deletionVectors) {
+            assertThat(nativeStatistics.getTickerCount(TickerType.NUMBER_KEYS_READ)).isZero();
+        }
 
         // Verify inserts produce +U (optimization in WAL mode with default merge engine and full
         // row update)

@@ -532,7 +532,8 @@ public final class KvWriteProcessor {
         switch (record.getMutationType()) {
             case DELETE:
                 return context.rowMerger.deleteBehavior() == DeleteBehavior.ALLOW
-                        && (record.getRow() == null || context.rowMerger.supportsConditionalDelete());
+                        && (record.getRow() == null
+                                || context.rowMerger.supportsConditionalDelete());
             case RETRACT:
                 return record.getRow() != null;
             case UPSERT:

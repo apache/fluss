@@ -196,7 +196,12 @@ public final class KvStateAccessor {
             }
         }
         return new KvStateAccessor(
-                preWriteBuffer, rocksDBKv, historicalPartition, keyLayout, visibilityFilter, values);
+                preWriteBuffer,
+                rocksDBKv,
+                historicalPartition,
+                keyLayout,
+                visibilityFilter,
+                values);
     }
 
     /** Adds an insert mutation to the prewrite buffer. */
