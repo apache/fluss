@@ -34,13 +34,13 @@ import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Catalog;
-import org.apache.iceberg.expressions.And;
 import org.apache.iceberg.expressions.BoundPredicate;
 import org.apache.iceberg.expressions.Expression;
+import org.apache.iceberg.expressions.ExpressionUtil;
 import org.apache.iceberg.expressions.ExpressionVisitors;
-import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.expressions.UnboundPredicate;
 import org.apache.iceberg.io.CloseableIterable;
+import org.apache.iceberg.types.Types;
 
 import javax.annotation.Nullable;
 
@@ -76,7 +76,8 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
         Table table = catalog.loadTable(toIceberg(tablePath));
         TableScan tableScan = table.newScan().useSnapshot(snapshotId);
         if (filter != null) {
-            Expression snapshotFilter = removeMissingColumns(filter, tableScan.schema());
+            Expression snapshotFilter =
+                    removeMissingColumns(filter, table.schema(), tableScan.schema());
             Set<String> filterColumns = referencedColumns(snapshotFilter);
             if (!filterColumns.isEmpty()) {
                 tableScan = tableScan.includeColumnStats(filterColumns);
@@ -93,17 +94,24 @@ public class IcebergSplitPlanner implements Planner<IcebergSplit> {
      * Removes the conditions on columns added after the snapshot, because Iceberg can't evaluate
      * them. This only prunes fewer files, since the engine filters the rows again.
      */
-    private Expression removeMissingColumns(Expression expression, Schema snapshotSchema) {
-        if (expression instanceof And) {
-            And and = (And) expression;
-            return Expressions.and(
-                    removeMissingColumns(and.left(), snapshotSchema),
-                    removeMissingColumns(and.right(), snapshotSchema));
+    private static Expression removeMissingColumns(
+            Expression expression, Schema currentSchema, Schema snapshotSchema) {
+        if (snapshotSchema.schemaId() == currentSchema.schemaId()) {
+            return expression;
         }
-        boolean hasAllColumns =
-                referencedColumns(expression).stream()
-                        .allMatch(column -> snapshotSchema.findField(column) != null);
-        return hasAllColumns ? expression : Expressions.alwaysTrue();
+        List<Integer> snapshotColumnIds = new ArrayList<>();
+        for (Types.NestedField column : currentSchema.columns()) {
+            // Iceberg 1.10 rejects the IDs of ROW, ARRAY and MAP columns.
+            if (column.type().isPrimitiveType()
+                    && column.name().equals(snapshotSchema.findColumnName(column.fieldId()))) {
+                snapshotColumnIds.add(column.fieldId());
+            }
+        }
+        return ExpressionUtil.extractByIdInclusive(
+                expression,
+                currentSchema,
+                true,
+                snapshotColumnIds.stream().mapToInt(Integer::intValue).toArray());
     }
 
     @VisibleForTesting
